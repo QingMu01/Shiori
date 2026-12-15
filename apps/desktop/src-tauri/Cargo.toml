@@ -1,0 +1,17 @@
+[package]
+name = "shiori-desktop"
+version.workspace = true
+edition.workspace = true
+description = "Shiori desktop shell"
+publish = false
+
+[lib]
+name = "shiori_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# Keep the same major/minor as @tauri-apps/api; the Tauri CLI verifies this alignment.
+tauri = { version = "~2.12.4", features = [] }

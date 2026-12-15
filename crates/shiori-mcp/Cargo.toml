@@ -1,0 +1,9 @@
+[package]
+name = "shiori-mcp"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "shiori-mcp"
+path = "src/main.rs"

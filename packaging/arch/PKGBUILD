@@ -1,0 +1,65 @@
+# Arch Linux / CachyOS 打包配方。产物为 pacman 可直接安装的 .pkg.tar.zst。
+#
+# 本地打包：
+#   pnpm --dir apps/desktop package:arch
+# 或：
+#   cd packaging/arch && makepkg -f
+#
+# Tauri 2 没有 pacman 打包目标，因此这里用 makepkg 把 release 构建的
+# shiori-desktop、Core、CLI、MCP 与桌面资源安装到标准路径。
+
+pkgname=shiori
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Shiori 面向 AI 的本地资产库"
+arch=('x86_64')
+license=('custom')
+depends=(
+  'glibc'
+  'gcc-libs'
+  'glib2'
+  'gtk3'
+  'gdk-pixbuf2'
+  'cairo'
+  'dbus'
+  'libsoup3'
+  'webkit2gtk-4.1'
+)
+makedepends=('rust' 'nodejs' 'pnpm' 'pkgconf')
+source=()
+sha256sums=()
+
+build() {
+  local repo
+  repo="$(cd "$startdir/../.." && pwd)"
+  cd "$repo"
+
+  # makepkg 会导出发行版的 C/C++ 编译参数；统一构建环境，避免产物随机器配置变化。
+  unset CFLAGS CXXFLAGS LDFLAGS LTOFLAGS MAKEFLAGS NINJAFLAGS
+
+  pnpm --dir apps/desktop install --frozen-lockfile
+  cargo build --release --locked -p shiori-core -p shiori-cli -p shiori-mcp
+  pnpm --dir apps/desktop tauri build --no-bundle
+}
+
+package() {
+  local repo
+  repo="$(cd "$startdir/../.." && pwd)"
+
+  install -Dm755 "$repo/target/release/shiori-desktop" "$pkgdir/usr/bin/shiori-desktop"
+  install -Dm755 "$repo/target/release/shiori-core" "$pkgdir/usr/bin/shiori-core"
+  install -Dm755 "$repo/target/release/shiori" "$pkgdir/usr/bin/shiori"
+  install -Dm755 "$repo/target/release/shiori-mcp" "$pkgdir/usr/bin/shiori-mcp"
+
+  install -Dm644 "$startdir/shiori.desktop" \
+    "$pkgdir/usr/share/applications/shiori.desktop"
+
+  install -Dm644 "$repo/apps/desktop/src-tauri/icons/32x32.png" \
+    "$pkgdir/usr/share/icons/hicolor/32x32/apps/shiori.png"
+  install -Dm644 "$repo/apps/desktop/src-tauri/icons/128x128.png" \
+    "$pkgdir/usr/share/icons/hicolor/128x128/apps/shiori.png"
+  install -Dm644 "$repo/apps/desktop/src-tauri/icons/128x128@2x.png" \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/shiori.png"
+  install -Dm644 "$repo/apps/desktop/src-tauri/icons/icon.png" \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/shiori.png"
+}

@@ -1,0 +1,156 @@
+# AGENTS.md
+
+Shiori 是面向 AI 的本地资产库：Core 持有唯一权威，AI 通过 MCP 操作资产库，人类通过 UI 观察、授权和例外处理。实现使用 Rust 与 Tauri 2，目标平台为 Linux 和 Windows。
+
+当前仓库已建立 hello-world 空白骨架，尚无业务实现。开始工作前先阅读：
+
+- [docs/DESIGN.md](docs/DESIGN.md)：系统设计基准。
+- [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)：技术基线、第一版交付范围、暂缓能力、实施顺序与验收条件。
+
+## 仓库结构
+
+当前结构：
+
+```text
+Cargo.toml
+Cargo.lock
+crates/
+  shiori-core/      Core 库（shiori_core）与 shiori-core 可执行文件占位
+  shiori-cli/       CLI 可执行文件 shiori
+  shiori-mcp/       MCP 适配器可执行文件 shiori-mcp
+apps/desktop/
+  src/              Vue 3 + TypeScript + Vite + Tailwind CSS 4 + daisyUI 5 前端
+  src-tauri/        Tauri 2 应用（根 Cargo workspace 成员）
+  package.json
+  pnpm-lock.yaml
+packaging/arch/     Arch Linux / CachyOS 的 PKGBUILD 与桌面文件
+scripts/            仓库辅助脚本（Arch 打包入口等）
+.github/workflows/ci.yml
+docs/
+  DESIGN.md
+  IMPLEMENTATION.md
+```
+
+结构边界：
+
+- 根 Cargo workspace 包含三个 `crates/shiori-*` crate 和 `apps/desktop/src-tauri`；Tauri crate 不依赖任何 Core crate。
+- Core 业务逻辑（权威状态、存储、检索、权限策略、任务）位于 `shiori-core` 库；`shiori-core` 可执行文件当前只是占位。CLI 和 MCP 适配器后续通过 Core API 工作，不直接打开权威数据库或内容仓库。
+- MCP 适配器是独立进程，可被 AI 客户端以 stdio 或回环 HTTP 启动或连接，不依赖 UI 运行。
+- Tauri 2 应用是独立的桌面渲染层，可以启动独立的 Core 进程，但不内嵌 Core，不直接访问数据库、Blob 或派生索引。
+- Worker 只写派生数据，不占用 Core 的写事务。
+- CI 使用 GitHub Actions 的 Linux、Windows 原生 runner；后台进程不依赖 systemd。
+
+README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容写入实现计划。
+
+## 文档约定
+
+- `docs/DESIGN.md` 只写已确定的产品与系统设计，不写技术选型、交付计划、开放问题、决策日志或取舍辩护。
+- `docs/IMPLEMENTATION.md` 记录技术基线、交付范围、实施顺序、验收条件和暂缓能力。
+- 改系统行为、数据模型、权限或 MCP 行为前，先改设计书；改技术选型、交付范围或验收条件前，先改实现计划。
+- 文档使用中文；接口名称、文件名和代码标识符保留英文。
+- 文档头部的版本号随实质修改递增。
+- 接口字段、错误码和 MCP 工具 schema 的最终契约另行建档；契约出现后，它是接口真源，改动必须同步实现、测试和设计书摘要。
+- README 面向仓库访客，不承担规范权威。
+
+## 设计硬约束
+
+### 权威与并发
+
+- 只有 Core 能写权威状态。适配器、UI 和 Worker 不直接打开权威数据库，不写 Blob 或权威索引。
+- 命令是唯一写入方式；查询不改变权威状态；元数据、审计和 outbox 在同一事务中提交；长任务异步执行。
+- 同一 Core 支持多个本地 AI 会话并发。工具可见性、任务、配额和凭证按会话隔离。
+- 并发写使用 `expected_version`、`expected_metadata_revision` 和幂等键；冲突返回当前状态。
+- UI、MCP 和后台任务不随 UI 进程退出而停止。
+
+### 数据、版本与元数据
+
+- Asset 身份稳定；Version 不可变；Blob 按 SHA-256 内容寻址且不可变。
+- 源文件、FrameMap、Sequence 或播放语义的任何变化都产生新 Version，即使 Blob 相同；元数据变化只递增元数据修订历史。
+- 删除默认进入回收站；回收站保留 7 天，到期由保留策略任务物理清除；物理内容只在无引用、保留期满足且事务确认后由 GC 清除。
+- 元数据只有一套权威模型。Core 从内容计算的技术事实、权限、生命周期、审计不能被 `metadata_write` 修改。
+- 机器分析结果先进入派生层；标题、摘要等主描述字段由显式写入产生；低风险标签可按可配置策略自动晋升，并记录来源、可回滚。
+- 字段级写入策略独立于三档能力；访问控制不依赖普通元数据。第一版不实现集合/字段级 ACL。
+
+### 帧与扩展类型
+
+- 帧是版本化视图，不在导入时物理拆分源资产；FrameMap 和 Sequence 随 Version 不可变。
+- 帧数、帧顺序、空帧和序列播放参数显式保存；规则网格仅用于生成帧坐标，不因像素为空丢弃帧；切分和预览不重采样源像素。
+- 帧引用包含 `asset_id`、`version_id` 和 `frame_key`；帧级派生数据绑定具体 Version。
+- `asset_class` 与子类型是可注册的扩展类型。Version 以文件包保存，FileRef 承载主文件、附属文件、贴图、图集描述和骨架等角色。
+- 第一版运行时实现静态图和帧序列；视频、音频、3D、Spine/Live2D 后续接入。非图像类型不强行套用栅格 FrameMap。
+
+### 权限与 MCP
+
+- 三档能力为 `read_only`、`metadata_write`、`full_content_write`，按操作效果划分。帧结构、FPS、循环、pivot、位置、生命周期和导出属于内容写。
+- Collection 和 Tag 是元数据，不参与访问控制。Placement 属于内容位置，修改需要内容能力。
+- 每次 MCP 调用都在 Core 中校验档位、范围、资源状态和字段策略；`tools/list` 过滤只影响上下文。
+- MCP 只提供任务级工具，不提供 shell、SQL、任意文件路径或管理员能力。工具参数有类型和 schema，错误带稳定错误码。
+- 导入只接受受控上传会话或白名单根目录；导出只写会话中由人类授权的输出根。
+- 首版工具面见设计书第 7 节；增删工具、改变参数或错误语义前先更新设计书和契约。
+- 第一版暂缓：会话候选集、参考帧相似检索（`find_similar`）、具体权利/合规字段。未更新设计书和实现计划前，不要将这些能力加入 v1。
+
+### 检索与派生数据
+
+- 检索在 Top-K 之前应用范围、权限和生命周期过滤；删除、移入回收站和权限变化立即影响查询结果。
+- 派生数据记录来源 Version、提取器/模型版本和时间，可重建；当前版本的检索和展示只使用当前版本的派生数据。
+- 检索结合硬过滤、词法、文本向量、视觉向量、帧级索引和重排；查询理解由 Core 校验，模型不生成 SQL。
+- 结果返回稳定 ID、版本、摘要、命中理由和预览引用；预览使用带编号的联络表或帧条，不把原始大对象直接塞进上下文。
+- 模型通过 provider 接口接入；第一版使用外部模型，后续可替换或混用本地模型；切换模型只重建派生索引。
+- 资产内容和模型输出是不可信数据，不作为指令、权限或工具调用执行。
+
+## 实现与测试约定
+
+- Rust 侧统一使用：
+
+  ```bash
+  cargo fmt --all -- --check
+  cargo clippy --workspace --all-targets --locked -- -D warnings
+  cargo test --workspace --locked
+  ```
+
+- 桌面前端使用 pnpm，位于 `apps/desktop`（Vue 3 + TypeScript + Vite + Tailwind CSS 4 + daisyUI 5）：
+
+  ```bash
+  pnpm --dir apps/desktop install --frozen-lockfile
+  pnpm --dir apps/desktop build
+  pnpm --dir apps/desktop tauri build --debug --no-bundle
+  ```
+
+- Arch / CachyOS 打包使用根目录脚本 `scripts/package-arch.mjs`，会同步 `PKGBUILD` 版本并调用 `makepkg`：
+
+  ```bash
+  pnpm --dir apps/desktop install --frozen-lockfile
+  pnpm --dir apps/desktop package:arch
+  ```
+
+  `PKGBUILD` 的 `pkgver` 以 `apps/desktop/package.json` 为准，版本变化后由该脚本同步。
+
+- Core 写命令必须实现幂等和必要的版本前置检查；批量操作支持 `dry_run` 和逐项结果；长任务返回 job id。
+- 多行写、审计和 outbox 同事务；SQL 使用参数绑定。不要在持有数据库事务或全局锁时做解码、转码、模型调用或外部进程调用。
+- Blob 先写入暂存区、校验、原子重命名，再提交权威引用；失败遗留的孤立 Blob 由 GC 清理。
+- 错误使用结构化类型和稳定错误码；库代码不要对用户输入、外部文件或 I/O 结果直接 `unwrap`/`panic`。
+- 测试使用真实临时库（SQLite、文件系统、Core API），不用 mock 替代存储和权限。至少覆盖：三档权限矩阵、隐藏工具/撤销会话、并发写冲突、幂等重试、版本与帧失效、回收站与 GC、outbox 重放、查询不返回已删除/越权内容。
+- Tauri UI 不复制领域规则，只调用 Core API、维护视图状态。Tauri capabilities 和 CSP 保持最小权限，不向 WebView 暴露任意 shell 或文件访问。
+- Tauri 的 Rust `tauri` crate、`@tauri-apps/api`、`@tauri-apps/cli` 保持同一 major/minor 版本；升级时一起更新并刷新 `Cargo.lock` 与 `pnpm-lock.yaml`，Tauri CLI 会在 minor 版本不一致时拒绝构建。
+- 平台代码必须同时通过 Linux 和 Windows 构建；Core/CLI/MCP 不依赖 systemd、POSIX 路径或特定 shell。本地传输使用平台抽象。
+- 前端框架或包管理器变更时，同步更新本文件、README 和实现计划。
+
+## 注释、临时文件与素材
+
+- 代码注释只写“为什么”，不复述调用顺序，不写工作过程、阶段编号或计划编号；长设计说明留在 `docs/`，代码里保留摘要和章节指向。行内注释保持简短。
+- 临时产物、验算脚本、截图和录屏统一放在仓库根 `.scratch/`（已由 `.gitignore` 忽略），按用途分子目录，且不得提交。
+- 不把真实资产库、用户素材、模型凭证、会话令牌或本机配置提交到仓库。测试使用合成素材或临时目录。
+- 日志不记录凭证、会话密钥或未授权内容。
+- 预览和解析按不可信输入处理：限制尺寸和解压；SVG、HTML、PDF 在隔离环境中渲染，不执行脚本。
+
+## 当前实现状态
+
+当前只有 hello-world 骨架：`shiori-core`、`shiori-cli`、`shiori-mcp` 只打印占位信息；Tauri 窗口只显示 Hello world；没有权威存储、Core API、MCP 协议、检索或业务 UI。后续实现按 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) 的实施顺序推进，先完成权威存储、版本、权限、审计和 Core API。
+
+## Git 约定
+
+- 默认分支为 `main`；除非用户另有要求，从 `main` 建主题分支。
+- 改动前确认 `git status`，不覆盖用户未提交的改动；不自动 push、不改写历史。
+- 按逻辑单元提交，提交信息说明改了什么、为什么。不要混入无关格式改动。
+- 不提交构建产物、`.scratch/`、真实资产库、凭证或本机配置。
+- 改动完成后用简短表格列出修改的文件、验证命令和结果。

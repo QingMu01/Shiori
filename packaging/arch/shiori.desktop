@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Shiori
+GenericName=Asset Library
+Comment=AI-first local asset library
+Exec=shiori-desktop
+Icon=shiori
+Terminal=false
+Categories=Graphics;
+Keywords=asset;library;dam;

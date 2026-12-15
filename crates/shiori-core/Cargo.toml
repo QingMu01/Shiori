@@ -1,0 +1,13 @@
+[package]
+name = "shiori-core"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+name = "shiori_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "shiori-core"
+path = "src/main.rs"

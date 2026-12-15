@@ -1,0 +1,9 @@
+[package]
+name = "shiori-cli"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "shiori"
+path = "src/main.rs"

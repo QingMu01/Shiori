@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.28.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf
+
+      - name: Install frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Build frontend
+        run: pnpm --dir apps/desktop build
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint Rust
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test Rust
+        run: cargo test --workspace --locked
+
+      - name: Build desktop app
+        run: pnpm --dir apps/desktop tauri build --debug --no-bundle
+
+  arch-package:
+    name: Arch package
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build .pkg.tar.zst in Arch container
+        run: |
+          mkdir -p artifacts
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/artifacts:/out" \
+            archlinux:base-devel bash -c '
+              set -euxo pipefail
+              pacman -Syu --noconfirm
+              pacman -S --noconfirm --needed \
+                rust nodejs pnpm pkgconf webkit2gtk-4.1 gtk3 librsvg ca-certificates
+              useradd -m builder
+              cp -a /src /build
+              chown -R builder:builder /build
+              su - builder -c "cd /build && node scripts/package-arch.mjs"
+              install -m 0644 /build/target/release/bundle/arch/*.pkg.tar.zst /out/
+            '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shiori-arch-package
+          path: artifacts/*.pkg.tar.zst
+          if-no-files-found: error

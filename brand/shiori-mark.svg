@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="-8 -2 272 272" role="img" aria-labelledby="title">
+  <title id="title">Shiori</title>
+  <path fill="#0B88B8" d="M 40 47 Q 41 28 60 26 L 212 12 Q 235 10 233 32 L 215 240 C 214 248 211 248 205 245 L 119 206 L 31 254 Q 20 261 21 249 Z"/>
+  <path fill="#fff" transform="translate(36 54) rotate(-7) scale(.715 .56)"
+        d="M 149 86 C 180 67 214 38 205 31 C 194 20 123 51 104 82
+           C 91 103 112 107 148 120 C 190 135 209 157 194 188 C 171 236 37 276 13 235
+           C -14 192 72 155 124 167 C 80 176 37 203 44 214 C 54 231 146 200 154 182
+           C 161 168 138 164 107 152 C 62 134 47 112 67 78 C 99 26 210 -23 244 11
+           C 272 41 216 93 181 114 L 186 84 Z"/>
+  <path fill="#FFFA9F" transform="translate(175 179)" d="M -38 13 L -8 -4 L 5 -26 L 6 -6 L 37 -13 L 8 3 L -7 27 L -6 7 Z M 13 9 L 30 3 L 21 10 Z M 10 -14 L 14 -21 L 15 -16 Z M -22 14 L -12 11 L -19 17 Z M -29 1 L -13 -6 L -18 0 Z"/>
+</svg>
