@@ -10,17 +10,20 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use base64::Engine as _;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use shiori_api::{
-    ApiError, AssetClass, DEFAULT_SEARCH_LIMIT, ErrorCode, FacetField, FacetValue, FacetValueType,
-    FacetsListResult, FileRole, FrameStructureMode, HitReason, HitReasonKind, InlinePreview,
-    LifecycleState, MAX_SEARCH_LIMIT, MetadataFields, PreviewBackground, PreviewKind,
-    PreviewManifest, PreviewRef, ProcessingState, ProcessingStatus, RetrievalCoverage,
-    RetrievalInfo, RetrievalMode, SearchCard, SearchFacts, SearchFilters, SearchInterpretation,
-    SearchParams, SearchResult, SequenceView,
+    AliasMatch, ApiError, AssetClass, DEFAULT_SEARCH_LIMIT, ErrorCode, FacetField, FacetValue,
+    FacetValueType, FacetsListResult, FileRole, FrameStructureMode, FrameView, HitReason,
+    HitReasonKind, InlinePreview, LifecycleState, MAX_SEARCH_LIMIT, MetadataFields,
+    PreviewBackground, PreviewKind, PreviewManifest, PreviewRef, ProcessingState, ProcessingStatus,
+    RetrievalCoverage, RetrievalInfo, RetrievalMode, SearchCard, SearchFacts, SearchFilters,
+    SearchInterpretation, SearchParams, SearchResult, SearchResultLevel, SequenceView, SoftIntent,
+    TaskKind,
 };
 
+use crate::analysis;
 use crate::assets::{self, VersionRow};
 use crate::auth::sha256_hex;
 use crate::db;
@@ -32,7 +35,12 @@ use crate::state::CoreState;
 use crate::store;
 use crate::time::now_rfc3339;
 
-const SEARCH_CURSOR_VERSION: u32 = 1;
+const SEARCH_CURSOR_VERSION: u32 = 2;
+const RRF_K: f64 = 60.0;
+const RERANK_WEIGHT: f64 = 0.05;
+const VECTOR_MIN_SIMILARITY: f64 = 0.05;
+const ROUTE_TOP_K_MIN: usize = 20;
+const ROUTE_TOP_K_MAX: usize = 200;
 const MAX_INLINE_PREVIEW_BASE64_BYTES: usize = 16 * 1024 * 1024;
 const LOW_CONFIDENCE_SCORE: i64 = 500;
 const MISSING_FIELD_NAMES: &[&str] = &[
@@ -89,6 +97,60 @@ struct LexicalDoc {
     description: String,
     tags: Vec<String>,
     aliases: Vec<String>,
+    semantic_summary: String,
+    semantic_description: String,
+    semantic_tags: Vec<String>,
+    semantic_scenes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct StageFrames {
+    #[serde(default)]
+    start_frame: Option<String>,
+    #[serde(default)]
+    peak_frame: Option<String>,
+    #[serde(default)]
+    fade_frame: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct FrameDerivedFeatures {
+    #[serde(default)]
+    frame_key: String,
+    #[serde(default)]
+    transparent_ratio: f64,
+    #[serde(default)]
+    brightness: f64,
+    #[serde(default)]
+    dominant_colors: Vec<String>,
+    #[serde(default)]
+    contour_ratio: f64,
+    #[serde(default)]
+    visible_pixels: u32,
+    #[serde(default)]
+    subject_bbox: Option<shiori_api::Rect>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct DerivedFeatures {
+    #[serde(default)]
+    transparency_ratio: f64,
+    #[serde(default)]
+    brightness: f64,
+    #[serde(default)]
+    dominant_colors: Vec<String>,
+    #[serde(default)]
+    contour_ratio: f64,
+    #[serde(default)]
+    motion_direction: String,
+    #[serde(default)]
+    representative_frame: Option<String>,
+    #[serde(default)]
+    subject_bbox: Option<shiori_api::Rect>,
+    #[serde(default)]
+    stage_frames: StageFrames,
+    #[serde(default)]
+    frames: Vec<FrameDerivedFeatures>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +161,10 @@ struct Candidate {
     version: VersionRow,
     doc: LexicalDoc,
     search_index_state: ProcessingState,
+    semantic: Option<analysis::SemanticEvidence>,
+    derived: Option<DerivedFeatures>,
+    text_vector: Option<Vec<f32>>,
+    visual_vectors: Vec<(String, Vec<f32>)>,
 }
 
 struct Snapshot {
@@ -108,6 +174,14 @@ struct Snapshot {
     index_generation: u64,
     total_active: u64,
     lexical_indexed: u64,
+    semantic_indexed: u64,
+    derived_features_indexed: u64,
+    text_vector_indexed: u64,
+    visual_vector_indexed: u64,
+    text_provider_configured: bool,
+    visual_provider_configured: bool,
+    text_provider_state: &'static str,
+    visual_provider_state: &'static str,
 }
 
 fn load_alias_groups(conn: &Connection) -> Result<Vec<AliasGroup>, ApiError> {
@@ -165,7 +239,145 @@ fn build_lexical_doc(
         description: metadata.description.clone().unwrap_or_default(),
         tags: metadata.tags.clone(),
         aliases,
+        semantic_summary: String::new(),
+        semantic_description: String::new(),
+        semantic_tags: Vec::new(),
+        semantic_scenes: Vec::new(),
     }
+}
+
+fn apply_semantic_to_doc(
+    mut doc: LexicalDoc,
+    semantic: Option<&analysis::SemanticEvidence>,
+) -> LexicalDoc {
+    if let Some(evidence) = semantic {
+        let value = &evidence.suggestion;
+        doc.semantic_summary = value
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        doc.semantic_description = value
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        doc.semantic_tags = value
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        doc.semantic_scenes = value
+            .get("applicable_scenes")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    doc
+}
+
+fn semantic_doc_json(semantic: Option<&analysis::SemanticEvidence>) -> Result<String, ApiError> {
+    let Some(evidence) = semantic else {
+        return Ok("{}".to_string());
+    };
+    let value = &evidence.suggestion;
+    let payload = json!({
+        "input_digest": evidence.input_digest,
+        "provider_id": evidence.provider_id,
+        "model": evidence.model,
+        "model_version": evidence.model_version,
+        "summary": value.get("summary").cloned().unwrap_or(Value::Null),
+        "description": value.get("description").cloned().unwrap_or(Value::Null),
+        "tags": value.get("tags").cloned().unwrap_or_else(|| json!([])),
+        "applicable_scenes": value.get("applicable_scenes").cloned().unwrap_or_else(|| json!([])),
+    });
+    Ok(store::canonical_json(&payload))
+}
+
+fn load_candidate_derived(
+    conn: &Connection,
+    version_id: &str,
+) -> Result<Option<DerivedFeatures>, ApiError> {
+    let raw: Option<String> = db::map_db(
+        "derived features lookup",
+        conn.query_row(
+            "SELECT manifest_json FROM derived_outputs
+             WHERE version_id = ?1 AND output_kind = 'version_stats'
+               AND manifest_json IS NOT NULL
+             ORDER BY generated_at DESC, cache_key DESC LIMIT 1",
+            params![version_id],
+            |row| row.get(0),
+        )
+        .optional(),
+    )?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(None);
+    };
+    let Some(derived) = value.get("derived") else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_value::<DerivedFeatures>(derived.clone()).ok())
+}
+
+fn load_current_vector(
+    conn: &Connection,
+    task_kind: &str,
+    asset_id: &str,
+    version_id: &str,
+    frame_key: &str,
+    input_digest: &str,
+    identity: &(String, String, String),
+) -> Result<Option<Vec<f32>>, ApiError> {
+    let raw: Option<(i64, String)> = db::map_db(
+        "analysis vector lookup",
+        conn.query_row(
+            "SELECT dimensions, vector_json FROM analysis_vectors
+             WHERE task_kind = ?1 AND asset_id = ?2 AND version_id = ?3
+               AND frame_key = ?4 AND input_digest = ?5
+               AND provider_id = ?6 AND model = ?7 AND model_version = ?8
+             ORDER BY created_at DESC LIMIT 1",
+            params![
+                task_kind,
+                asset_id,
+                version_id,
+                frame_key,
+                input_digest,
+                identity.0,
+                identity.1,
+                identity.2
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional(),
+    )?;
+    let Some((dimensions, text)) = raw else {
+        return Ok(None);
+    };
+    let Ok(vector) = serde_json::from_str::<Vec<f32>>(&text) else {
+        return Ok(None);
+    };
+    if dimensions <= 0 || dimensions as usize != vector.len() || vector.is_empty() {
+        return Ok(None);
+    }
+    if vector.iter().any(|value| !value.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some(vector))
 }
 
 fn primary_filename(version: &VersionRow) -> String {
@@ -184,6 +396,11 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
     let index_generation = store::get_setting(conn, "index_generation")?
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
+    let text_identity = analysis::effective_provider_identity(conn, TaskKind::TextEmbedding)?;
+    let visual_identity = analysis::effective_provider_identity(conn, TaskKind::VisualEmbedding)?;
+    let text_provider_state = analysis::embedding_provider_state(conn, TaskKind::TextEmbedding)?;
+    let visual_provider_state =
+        analysis::embedding_provider_state(conn, TaskKind::VisualEmbedding)?;
 
     let index_rows: Vec<(
         String,
@@ -251,6 +468,10 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
                     description,
                     tags,
                     aliases: doc_aliases,
+                    semantic_summary: String::new(),
+                    semantic_description: String::new(),
+                    semantic_tags: Vec::new(),
+                    semantic_scenes: Vec::new(),
                 },
             ),
         );
@@ -273,6 +494,10 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
 
     let mut candidates = Vec::with_capacity(asset_ids.len());
     let mut lexical_indexed = 0u64;
+    let mut semantic_indexed = 0u64;
+    let mut derived_features_indexed = 0u64;
+    let mut text_vector_indexed = 0u64;
+    let mut visual_vector_indexed = 0u64;
     for asset_id in asset_ids {
         let Some(asset) = assets::load_asset(conn, &asset_id)? else {
             continue;
@@ -288,8 +513,12 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         };
         let filename = primary_filename(&version);
         let authoritative_doc = build_lexical_doc(filename, &asset.metadata, &aliases);
+        let semantic = analysis::current_semantic_evidence(conn, &asset_id, &version)?;
+        if semantic.is_some() {
+            semantic_indexed += 1;
+        }
         let mut fresh_index = false;
-        let doc = match index_docs.get(&asset_id) {
+        let base_doc = match index_docs.get(&asset_id) {
             Some((indexed_version, indexed_revision, indexed_doc))
                 if *indexed_version == version.version_id
                     && *indexed_revision == asset.metadata_revision =>
@@ -299,6 +528,7 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
             }
             _ => authoritative_doc,
         };
+        let doc = apply_semantic_to_doc(base_doc, semantic.as_ref());
         if fresh_index {
             lexical_indexed += 1;
         }
@@ -309,6 +539,47 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         } else {
             ProcessingState::Missing
         };
+        let derived_features = load_candidate_derived(conn, &version.version_id)?;
+        if derived_features.is_some() {
+            derived_features_indexed += 1;
+        }
+        let text_vector = if let Some(identity) = &text_identity {
+            let digest = analysis::text_digest_for(conn, &asset, &version)?;
+            load_current_vector(
+                conn,
+                "text_embedding",
+                &asset_id,
+                &version.version_id,
+                "",
+                &digest,
+                identity,
+            )?
+        } else {
+            None
+        };
+        if text_vector.is_some() {
+            text_vector_indexed += 1;
+        }
+        let mut visual_vectors = Vec::new();
+        if let Some(identity) = &visual_identity {
+            for frame in analysis::applicable_frames(&version) {
+                let digest = analysis::visual_digest_for(&version, &frame, identity)?;
+                if let Some(vector) = load_current_vector(
+                    conn,
+                    "visual_embedding",
+                    &asset_id,
+                    &version.version_id,
+                    &frame.key,
+                    &digest,
+                    identity,
+                )? {
+                    visual_vectors.push((frame.key.clone(), vector));
+                }
+            }
+        }
+        if !visual_vectors.is_empty() {
+            visual_vector_indexed += 1;
+        }
         candidates.push(Candidate {
             asset_id,
             asset_class: asset.asset_class,
@@ -316,6 +587,10 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
             version,
             doc,
             search_index_state,
+            semantic,
+            derived: derived_features,
+            text_vector,
+            visual_vectors,
         });
     }
     let total_active = candidates.len() as u64;
@@ -326,6 +601,14 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         index_generation,
         total_active,
         lexical_indexed,
+        semantic_indexed,
+        derived_features_indexed,
+        text_vector_indexed,
+        visual_vector_indexed,
+        text_provider_configured: text_identity.is_some(),
+        visual_provider_configured: visual_identity.is_some(),
+        text_provider_state,
+        visual_provider_state,
     })
 }
 
@@ -562,23 +845,6 @@ fn parse_filters(raw: &Value) -> Result<SearchFilters, ApiError> {
         filters.tags = Some(parse_string_list(value, "tags")?);
     }
     Ok(filters)
-}
-
-fn filters_present(filters: &SearchFilters) -> bool {
-    filters.asset_class.is_some()
-        || filters.mime.is_some()
-        || filters.width.is_some()
-        || filters.height.is_some()
-        || filters.cell_size.is_some()
-        || filters.transparent.is_some()
-        || filters.has_alpha_channel.is_some()
-        || filters.frame_structure_mode.is_some()
-        || filters.slot_count.is_some()
-        || filters.playback_frame_count.is_some()
-        || filters.fps.is_some()
-        || filters.loop_play.is_some()
-        || filters.missing_fields.is_some()
-        || filters.tags.is_some()
 }
 
 fn scalar_missing(value: &Option<String>) -> bool {
@@ -1000,30 +1266,71 @@ fn build_query_units(
 
 fn evaluate_lexical(
     candidate: &Candidate,
-    query: Option<&str>,
+    query_phrase: &str,
     terms: &[String],
     groups: &[AliasGroup],
 ) -> (i64, Vec<HitReason>) {
-    let units = build_query_units(query, terms, groups);
+    let units = build_query_units(Some(query_phrase), terms, groups);
     if units.is_empty() {
         return (0, Vec::new());
     }
-    let tags_text = normalize_text(&format!(
-        "{} {}",
-        candidate.doc.tags.join(" "),
-        candidate.doc.aliases.join(" ")
-    ));
-    let fields: [(&str, String, i64); 5] = [
-        ("title", normalize_text(&candidate.doc.title), 10),
-        ("tags", tags_text, 8),
-        ("filename", normalize_text(&candidate.doc.filename), 6),
-        ("summary", normalize_text(&candidate.doc.summary), 4),
-        ("description", normalize_text(&candidate.doc.description), 2),
+    let doc = &candidate.doc;
+    let tags_text = normalize_text(&format!("{} {}", doc.tags.join(" "), doc.aliases.join(" ")));
+    let fields: [(&str, String, i64, HitReasonKind); 9] = [
+        (
+            "title",
+            normalize_text(&doc.title),
+            10,
+            HitReasonKind::Lexical,
+        ),
+        ("tags", tags_text, 8, HitReasonKind::Lexical),
+        (
+            "filename",
+            normalize_text(&doc.filename),
+            6,
+            HitReasonKind::Lexical,
+        ),
+        (
+            "summary",
+            normalize_text(&doc.summary),
+            4,
+            HitReasonKind::Lexical,
+        ),
+        (
+            "semantic_tags",
+            normalize_text(&doc.semantic_tags.join(" ")),
+            5,
+            HitReasonKind::Semantic,
+        ),
+        (
+            "description",
+            normalize_text(&doc.description),
+            2,
+            HitReasonKind::Lexical,
+        ),
+        (
+            "semantic_summary",
+            normalize_text(&doc.semantic_summary),
+            3,
+            HitReasonKind::Semantic,
+        ),
+        (
+            "semantic_description",
+            normalize_text(&doc.semantic_description),
+            2,
+            HitReasonKind::Semantic,
+        ),
+        (
+            "semantic_scenes",
+            normalize_text(&doc.semantic_scenes.join(" ")),
+            3,
+            HitReasonKind::Semantic,
+        ),
     ];
     let mut matched: Vec<Option<Vec<String>>> = vec![None; fields.len()];
     let mut score: i64 = 0;
     for unit in &units {
-        for (index, (_, field_text, weight)) in fields.iter().enumerate() {
+        for (index, (_, field_text, weight, _)) in fields.iter().enumerate() {
             if field_text.contains(&unit.needle) {
                 let occurrences = field_text.matches(&unit.needle).count() as i64;
                 score += weight * unit.factor;
@@ -1041,18 +1348,1174 @@ fn evaluate_lexical(
         return (0, Vec::new());
     }
     let mut reasons = Vec::new();
-    for (index, (field_name, _, _)) in fields.iter().enumerate() {
+    for (index, (field_name, _, _, kind)) in fields.iter().enumerate() {
         if let Some(needles) = &matched[index]
             && !needles.is_empty()
         {
             reasons.push(HitReason {
-                kind: HitReasonKind::Lexical,
+                kind: *kind,
                 field: (*field_name).to_string(),
                 detail: format!("{} matches {}", field_name, needles.join(", ")),
             });
         }
     }
     (score, reasons)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic query understanding
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Understanding {
+    terms: Vec<String>,
+    explicit_filters: SearchFilters,
+    parsed_constraints: SearchFilters,
+    effective_filters: SearchFilters,
+    soft_intents: Vec<SoftIntent>,
+    alias_matches: Vec<AliasMatch>,
+    frame_stage: Option<String>,
+    frame_direction: Option<String>,
+    semantic_query: Option<String>,
+}
+
+struct QueryParser {
+    chars: Vec<char>,
+    masked: Vec<bool>,
+    constraints: SearchFilters,
+}
+
+fn char_slice(chars: &[char], start: usize, end: usize) -> String {
+    chars[start..end].iter().collect()
+}
+
+fn is_ascii_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+}
+
+fn phrase_chars(phrase: &str) -> Vec<char> {
+    phrase.chars().flat_map(|ch| ch.to_lowercase()).collect()
+}
+
+impl QueryParser {
+    fn new(query: &str) -> Self {
+        let chars: Vec<char> = query.chars().flat_map(|ch| ch.to_lowercase()).collect();
+        let len = chars.len();
+        Self {
+            chars,
+            masked: vec![false; len],
+            constraints: SearchFilters::default(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.chars.len()
+    }
+
+    fn match_at(&self, start: usize, phrase: &str) -> Option<usize> {
+        let p = phrase_chars(phrase);
+        if p.is_empty() || start + p.len() > self.len() {
+            return None;
+        }
+        for (offset, ch) in p.iter().enumerate() {
+            if self.chars[start + offset] != *ch {
+                return None;
+            }
+        }
+        Some(start + p.len())
+    }
+
+    fn range_unmasked(&self, start: usize, end: usize) -> bool {
+        start < end && end <= self.len() && !self.masked[start..end].iter().any(|flag| *flag)
+    }
+
+    fn mark(&mut self, start: usize, end: usize) {
+        if start < end && end <= self.masked.len() {
+            for slot in &mut self.masked[start..end] {
+                *slot = true;
+            }
+        }
+    }
+
+    fn number_backward(&self, mut pos: usize) -> Option<(f64, usize, usize)> {
+        while pos > 0
+            && matches!(
+                self.chars[pos - 1],
+                ' ' | '\t' | '-' | '_' | ':' | '：' | '=' | '/'
+            )
+            && !self.masked[pos - 1]
+        {
+            pos -= 1;
+        }
+        let end = pos;
+        while pos > 0
+            && (self.chars[pos - 1].is_ascii_digit() || self.chars[pos - 1] == '.')
+            && !self.masked[pos - 1]
+        {
+            pos -= 1;
+        }
+        if pos == end {
+            return None;
+        }
+        let text: String = self.chars[pos..end].iter().collect();
+        let value = text.parse::<f64>().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        Some((value, pos, end))
+    }
+
+    fn number_forward(&self, mut pos: usize) -> Option<(f64, usize, usize)> {
+        while pos < self.len()
+            && matches!(self.chars[pos], ' ' | '\t' | ':' | '：' | '=' | '/')
+            && !self.masked[pos]
+        {
+            pos += 1;
+        }
+        let start = pos;
+        while pos < self.len()
+            && (self.chars[pos].is_ascii_digit() || self.chars[pos] == '.')
+            && !self.masked[pos]
+        {
+            pos += 1;
+        }
+        if start == pos {
+            return None;
+        }
+        let text: String = self.chars[start..pos].iter().collect();
+        let value = text.parse::<f64>().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        Some((value, start, pos))
+    }
+
+    fn integral(value: f64) -> Option<u32> {
+        if value.is_finite() && value.fract() == 0.0 && value >= 1.0 && value <= u32::MAX as f64 {
+            Some(value as u32)
+        } else {
+            None
+        }
+    }
+
+    fn parse_number_keyword(
+        &mut self,
+        phrases: &[&str],
+        forward_first: bool,
+        handler: impl Fn(&mut Self, f64, usize, usize) -> bool,
+    ) {
+        let mut i = 0;
+        while i < self.len() {
+            if self.masked[i] {
+                i += 1;
+                continue;
+            }
+            let mut matched: Option<(usize, &str)> = None;
+            for phrase in phrases {
+                if let Some(end) = self.match_at(i, phrase)
+                    && self.range_unmasked(i, end)
+                {
+                    matched = Some((end, *phrase));
+                    break;
+                }
+            }
+            if let Some((end, _phrase)) = matched {
+                let mut candidate = None;
+                if let Some((value, start, num_end)) = self.number_backward(i) {
+                    candidate = Some((value, start, num_end));
+                }
+                if candidate.is_none()
+                    && let Some((value, start, num_end)) = self.number_forward(end)
+                {
+                    candidate = Some((value, start, num_end));
+                }
+                if candidate.is_none()
+                    && forward_first
+                    && let Some((value, start, num_end)) = self.number_forward(i)
+                {
+                    candidate = Some((value, start, num_end));
+                }
+                if let Some((value, start, num_end)) = candidate
+                    && handler(self, value, start, num_end)
+                {
+                    self.mark(i, end);
+                    self.mark(start, num_end);
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn parse_tags(&mut self) {
+        let prefixes = ["标签：", "标签:", "标签=", "tag:", "tag="];
+        let mut i = 0;
+        while i < self.len() {
+            if self.masked[i] {
+                i += 1;
+                continue;
+            }
+            let mut matched = None;
+            for prefix in prefixes {
+                if let Some(end) = self.match_at(i, prefix) {
+                    matched = Some(end);
+                    break;
+                }
+            }
+            if let Some(mut value_start) = matched {
+                while value_start < self.len() && matches!(self.chars[value_start], ' ' | '\t') {
+                    value_start += 1;
+                }
+                let mut value_end = value_start;
+                while value_end < self.len() && !is_query_delimiter(self.chars[value_end]) {
+                    value_end += 1;
+                }
+                if value_end > value_start {
+                    let tag = char_slice(&self.chars, value_start, value_end);
+                    let tag = tag.trim().to_string();
+                    if !tag.is_empty() {
+                        let tags = self.constraints.tags.get_or_insert_with(Vec::new);
+                        if !tags.iter().any(|existing| existing == &tag) {
+                            tags.push(tag);
+                        }
+                    }
+                    self.mark(i, value_end);
+                    i = value_end;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn parse_dimensions(&mut self) {
+        let mut i = 0;
+        while i < self.len() {
+            if self.masked[i] || !self.chars[i].is_ascii_digit() {
+                i += 1;
+                continue;
+            }
+            let mut first_end = i;
+            while first_end < self.len() && self.chars[first_end].is_ascii_digit() {
+                first_end += 1;
+            }
+            let first_text = char_slice(&self.chars, i, first_end);
+            let Ok(first_value) = first_text.parse::<u32>() else {
+                i = first_end;
+                continue;
+            };
+            let mut cursor = first_end;
+            while cursor < self.len() && matches!(self.chars[cursor], ' ' | '\t') {
+                cursor += 1;
+            }
+            if cursor >= self.len() || !matches!(self.chars[cursor], 'x' | '×') {
+                i = first_end;
+                continue;
+            }
+            cursor += 1;
+            while cursor < self.len() && matches!(self.chars[cursor], ' ' | '\t') {
+                cursor += 1;
+            }
+            let second_start = cursor;
+            while cursor < self.len() && self.chars[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            if cursor == second_start {
+                i = first_end;
+                continue;
+            }
+            let second_text = char_slice(&self.chars, second_start, cursor);
+            let Ok(second_value) = second_text.parse::<u32>() else {
+                i = cursor;
+                continue;
+            };
+            if first_value == 0 || second_value == 0 {
+                i = cursor;
+                continue;
+            }
+            let start = i;
+            let end = cursor;
+            let before_start = start.saturating_sub(24);
+            let after_end = (end + 16).min(self.len());
+            let context = char_slice(&self.chars, before_start, after_end);
+            let cell_keywords = [
+                "cell",
+                "单帧",
+                "帧尺寸",
+                "单格",
+                "单元",
+                "每帧",
+                "frame size",
+                "格子",
+                "帧宽",
+            ];
+            let source_keywords = [
+                "source",
+                "原图",
+                "源图",
+                "原尺寸",
+                "source size",
+                "image size",
+                "图片尺寸",
+                "分辨率",
+            ];
+            let cell_match = cell_keywords
+                .iter()
+                .filter_map(|word| context.find(word).map(|pos| (*word, pos)))
+                .min_by_key(|(_, pos)| *pos);
+            let source_match = source_keywords
+                .iter()
+                .filter_map(|word| context.find(word).map(|pos| (*word, pos)))
+                .min_by_key(|(_, pos)| *pos);
+            let use_cell = match (cell_match, source_match) {
+                (Some((word, _)), Some((_, src_pos))) => {
+                    let cell_pos = context.find(word).unwrap_or(usize::MAX);
+                    cell_pos <= src_pos
+                }
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if use_cell {
+                if self.constraints.cell_size.is_none() {
+                    self.constraints.cell_size = Some(shiori_api::Size {
+                        width: first_value,
+                        height: second_value,
+                    });
+                }
+            } else if self.constraints.width.is_none() && self.constraints.height.is_none() {
+                self.constraints.width = Some(first_value);
+                self.constraints.height = Some(second_value);
+            }
+            self.mark(start, end);
+            if let Some((word, _)) = if use_cell { cell_match } else { source_match }
+                && let Some(offset) = context.find(word)
+            {
+                let abs_start = before_start + offset;
+                self.mark(abs_start, abs_start + word.chars().count());
+            }
+            i = end;
+        }
+    }
+
+    fn parse_width_height_keywords(&mut self) {
+        let mut i = 0;
+        while i < self.len() {
+            if self.masked[i] {
+                i += 1;
+                continue;
+            }
+            let mut matched: Option<(usize, bool)> = None;
+            for (phrase, is_width) in [
+                ("source width", true),
+                ("source height", false),
+                ("width", true),
+                ("height", false),
+                ("宽", true),
+                ("高", false),
+            ] {
+                if let Some(end) = self.match_at(i, phrase)
+                    && self.range_unmasked(i, end)
+                {
+                    matched = Some((end, is_width));
+                    break;
+                }
+            }
+            if let Some((end, is_width)) = matched {
+                let number = self.number_forward(end).or_else(|| self.number_backward(i));
+                if let Some((value, start, num_end)) = number
+                    && let Some(value) = Self::integral(value)
+                {
+                    if is_width && self.constraints.width.is_none() {
+                        self.constraints.width = Some(value);
+                    } else if !is_width && self.constraints.height.is_none() {
+                        self.constraints.height = Some(value);
+                    }
+                    self.mark(i, end);
+                    self.mark(start, num_end);
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn parse_phrases_with_flag(
+        &mut self,
+        table: &[(&str, bool)],
+        setter: impl Fn(&mut Self, bool),
+    ) {
+        let mut table = table.to_vec();
+        table.sort_by(|left, right| {
+            right
+                .0
+                .chars()
+                .count()
+                .cmp(&left.0.chars().count())
+                .then_with(|| left.0.cmp(right.0))
+        });
+        let mut i = 0;
+        while i < self.len() {
+            if self.masked[i] {
+                i += 1;
+                continue;
+            }
+            let mut matched = None;
+            for (phrase, flag) in &table {
+                if let Some(end) = self.match_at(i, phrase)
+                    && self.range_unmasked(i, end)
+                {
+                    matched = Some((end, *flag));
+                    break;
+                }
+            }
+            if let Some((end, flag)) = matched {
+                setter(self, flag);
+                self.mark(i, end);
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn parse_mode_and_class(&mut self) {
+        let table: &[(&str, Option<FrameStructureMode>, Option<AssetClass>)] = &[
+            ("frame sequence", None, Some(AssetClass::FrameSequence)),
+            (
+                "single image",
+                Some(FrameStructureMode::Single),
+                Some(AssetClass::StaticImage),
+            ),
+            (
+                "static image",
+                Some(FrameStructureMode::Single),
+                Some(AssetClass::StaticImage),
+            ),
+            (
+                "static_image",
+                Some(FrameStructureMode::Single),
+                Some(AssetClass::StaticImage),
+            ),
+            ("sprite sheet", Some(FrameStructureMode::Grid), None),
+            ("spritesheet", Some(FrameStructureMode::Grid), None),
+            ("file sequence", Some(FrameStructureMode::Files), None),
+            ("atlas", Some(FrameStructureMode::Grid), None),
+            ("grid", Some(FrameStructureMode::Grid), None),
+            (
+                "single",
+                Some(FrameStructureMode::Single),
+                Some(AssetClass::StaticImage),
+            ),
+            ("explicit", Some(FrameStructureMode::Explicit), None),
+            ("files", Some(FrameStructureMode::Files), None),
+            ("帧序列", None, Some(AssetClass::FrameSequence)),
+            ("动画序列", None, Some(AssetClass::FrameSequence)),
+            (
+                "静态图片",
+                Some(FrameStructureMode::Single),
+                Some(AssetClass::StaticImage),
+            ),
+            (
+                "静态图",
+                Some(FrameStructureMode::Single),
+                Some(AssetClass::StaticImage),
+            ),
+            (
+                "单图",
+                Some(FrameStructureMode::Single),
+                Some(AssetClass::StaticImage),
+            ),
+            ("显式帧", Some(FrameStructureMode::Explicit), None),
+            ("显式", Some(FrameStructureMode::Explicit), None),
+            ("多文件", Some(FrameStructureMode::Files), None),
+            ("文件序列", Some(FrameStructureMode::Files), None),
+            ("序列文件", Some(FrameStructureMode::Files), None),
+            ("网格", Some(FrameStructureMode::Grid), None),
+            ("图集", Some(FrameStructureMode::Grid), None),
+        ];
+        let mut table = table.to_vec();
+        table.sort_by(|left, right| {
+            right
+                .0
+                .chars()
+                .count()
+                .cmp(&left.0.chars().count())
+                .then_with(|| left.0.cmp(right.0))
+        });
+        let mut i = 0;
+        while i < self.len() {
+            if self.masked[i] {
+                i += 1;
+                continue;
+            }
+            let mut matched = None;
+            for (phrase, mode, class) in &table {
+                if let Some(end) = self.match_at(i, phrase)
+                    && self.range_unmasked(i, end)
+                {
+                    matched = Some((end, *mode, *class));
+                    break;
+                }
+            }
+            if let Some((end, mode, class)) = matched {
+                if let Some(mode) = mode
+                    && self.constraints.frame_structure_mode.is_none()
+                {
+                    self.constraints.frame_structure_mode = Some(mode);
+                }
+                if let Some(class) = class
+                    && self.constraints.asset_class.is_none()
+                {
+                    self.constraints.asset_class = Some(class);
+                }
+                self.mark(i, end);
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn residual(&self) -> String {
+        let mut out = String::with_capacity(self.chars.len());
+        for (index, ch) in self.chars.iter().enumerate() {
+            if self.masked[index] {
+                out.push(' ');
+            } else {
+                out.push(*ch);
+            }
+        }
+        out
+    }
+}
+
+fn push_term(terms: &mut Vec<String>, term: &str) {
+    let trimmed = term.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let key = normalize_text(trimmed);
+    if key.is_empty() || terms.iter().any(|existing| normalize_text(existing) == key) {
+        return;
+    }
+    terms.push(trimmed.to_string());
+}
+
+fn chinese_stopwords() -> &'static [&'static str] {
+    &[
+        "适合",
+        "用于",
+        "用来",
+        "需要",
+        "想要",
+        "寻找",
+        "找到",
+        "素材",
+        "图片",
+        "一个",
+        "一种",
+        "一张",
+        "一些",
+        "可以",
+        "用于做",
+        "做",
+        "的",
+        "了",
+        "和",
+        "与",
+        "或",
+        "在",
+        "为",
+        "是",
+        "有",
+    ]
+}
+
+fn english_stopwords() -> &'static [&'static str] {
+    &[
+        "a", "an", "the", "for", "of", "to", "with", "and", "or", "suitable", "fit", "fitting",
+        "good", "that", "is", "are", "in", "on", "use", "used", "asset", "assets", "image",
+        "images", "picture", "pictures", "sprite", "sprites",
+    ]
+}
+
+fn is_stopword(term: &str) -> bool {
+    let lower = term.trim().to_lowercase();
+    chinese_stopwords().contains(&lower.as_str()) || english_stopwords().contains(&lower.as_str())
+}
+
+fn has_cjk(text: &str) -> bool {
+    text.chars()
+        .any(|ch| matches!(ch, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{2ffff}'))
+}
+
+fn extract_terms(residual: &str, groups: &[AliasGroup]) -> (Vec<String>, Vec<AliasMatch>) {
+    let mut terms = Vec::new();
+    let mut alias_matches = Vec::new();
+    let mut forms: Vec<(String, Vec<char>)> = Vec::new();
+    for group in groups {
+        for form in group.all_forms() {
+            let trimmed = form.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if forms.iter().any(|(canonical, chars)| {
+                canonical == &group.canonical && *chars == phrase_chars(trimmed)
+            }) {
+                continue;
+            }
+            forms.push((group.canonical.clone(), phrase_chars(trimmed)));
+        }
+    }
+    forms.sort_by(|left, right| {
+        right
+            .1
+            .len()
+            .cmp(&left.1.len())
+            .then_with(|| left.0.cmp(&right.0))
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    let tokens = parse_query_terms(residual);
+    for token in tokens {
+        if is_stopword(&token) {
+            continue;
+        }
+        if has_cjk(&token) {
+            let chars: Vec<char> = token.chars().flat_map(|ch| ch.to_lowercase()).collect();
+            let mut i = 0;
+            let mut unknown = String::new();
+            let flush = |unknown: &mut String, terms: &mut Vec<String>| {
+                let value = unknown.trim().to_string();
+                unknown.clear();
+                if value.is_empty() || is_stopword(&value) {
+                    return;
+                }
+                if has_cjk(&value) && value.chars().count() < 2 {
+                    return;
+                }
+                push_term(terms, &value);
+            };
+            while i < chars.len() {
+                let mut matched: Option<(usize, String, String)> = None;
+                for (canonical, form) in &forms {
+                    if i + form.len() > chars.len() {
+                        continue;
+                    }
+                    if chars[i..i + form.len()] == form[..] {
+                        matched = Some((form.len(), canonical.clone(), form.iter().collect()));
+                        break;
+                    }
+                }
+                if let Some((len, canonical, form_text)) = matched {
+                    flush(&mut unknown, &mut terms);
+                    push_term(&mut terms, &canonical);
+                    if !alias_matches.iter().any(|existing: &AliasMatch| {
+                        existing.canonical == canonical && existing.matched == form_text
+                    }) {
+                        alias_matches.push(AliasMatch {
+                            canonical,
+                            matched: form_text,
+                        });
+                    }
+                    i += len;
+                    continue;
+                }
+                let mut stop_len = 0;
+                for stop in chinese_stopwords() {
+                    let stop_chars: Vec<char> = stop.chars().collect();
+                    if i + stop_chars.len() <= chars.len()
+                        && chars[i..i + stop_chars.len()] == stop_chars[..]
+                    {
+                        stop_len = stop_chars.len();
+                        break;
+                    }
+                }
+                if stop_len > 0 {
+                    flush(&mut unknown, &mut terms);
+                    i += stop_len;
+                    continue;
+                }
+                unknown.push(chars[i]);
+                i += 1;
+            }
+            flush(&mut unknown, &mut terms);
+        } else {
+            let cleaned = token.trim().to_lowercase();
+            if !cleaned.is_empty() && !is_stopword(&cleaned) {
+                push_term(&mut terms, &cleaned);
+            }
+        }
+    }
+    (terms, alias_matches)
+}
+
+fn scan_alias_terms(residual: &str, groups: &[AliasGroup]) -> Vec<AliasMatch> {
+    let chars: Vec<char> = residual.chars().flat_map(|ch| ch.to_lowercase()).collect();
+    let mut candidates: Vec<(usize, usize, String, String)> = Vec::new();
+    for group in groups {
+        for form in group.all_forms() {
+            let form = form.trim();
+            if form.is_empty() {
+                continue;
+            }
+            let form_chars = phrase_chars(form);
+            if form_chars.is_empty() {
+                continue;
+            }
+            let ascii_only = form_chars.iter().all(|ch| ch.is_ascii());
+            let mut i = 0;
+            while i + form_chars.len() <= chars.len() {
+                if chars[i..i + form_chars.len()] == form_chars[..] {
+                    let boundary_ok = if ascii_only {
+                        let before_ok = i == 0 || !is_ascii_word_char(chars[i - 1]);
+                        let after_idx = i + form_chars.len();
+                        let after_ok =
+                            after_idx >= chars.len() || !is_ascii_word_char(chars[after_idx]);
+                        before_ok && after_ok
+                    } else {
+                        true
+                    };
+                    if boundary_ok {
+                        candidates.push((
+                            i,
+                            i + form_chars.len(),
+                            group.canonical.clone(),
+                            form.to_string(),
+                        ));
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    candidates.sort_by(|left, right| {
+        (right.1 - right.0)
+            .cmp(&(left.1 - left.0))
+            .then_with(|| left.0.cmp(&right.0))
+            .then_with(|| left.2.cmp(&right.2))
+            .then_with(|| left.3.cmp(&right.3))
+    });
+    let mut occupied = vec![false; chars.len()];
+    let mut selected = Vec::new();
+    for (start, end, canonical, matched) in candidates {
+        if occupied[start..end].iter().any(|flag| *flag) {
+            continue;
+        }
+        for slot in &mut occupied[start..end] {
+            *slot = true;
+        }
+        selected.push(AliasMatch { canonical, matched });
+    }
+    selected
+}
+
+fn extract_soft_intents(residual: &str) -> (Vec<SoftIntent>, Option<String>, Option<String>) {
+    let chars: Vec<char> = residual.chars().flat_map(|ch| ch.to_lowercase()).collect();
+    let tables: &[(&str, &[(&str, &str)])] = &[
+        (
+            "color",
+            &[
+                ("灰白", "gray-white"),
+                ("gray-white", "gray-white"),
+                ("grey-white", "gray-white"),
+                ("gray white", "gray-white"),
+                ("grey white", "gray-white"),
+                ("gray", "gray"),
+                ("grey", "gray"),
+                ("white", "white"),
+                ("灰", "gray"),
+                ("白", "white"),
+                ("red", "red"),
+                ("红", "red"),
+                ("blue", "blue"),
+                ("蓝", "blue"),
+                ("green", "green"),
+                ("绿", "green"),
+                ("orange", "orange"),
+                ("橙", "orange"),
+                ("yellow", "yellow"),
+                ("黄", "yellow"),
+                ("purple", "purple"),
+                ("紫", "purple"),
+                ("black", "black"),
+                ("黑", "black"),
+                ("gold", "gold"),
+                ("金", "gold"),
+                ("pink", "pink"),
+                ("粉", "pink"),
+            ],
+        ),
+        (
+            "direction",
+            &[
+                ("向上", "up"),
+                ("上升", "up"),
+                ("upward", "up"),
+                ("rising", "up"),
+                ("up", "up"),
+                ("向下", "down"),
+                ("下降", "down"),
+                ("downward", "down"),
+                ("falling", "down"),
+                ("down", "down"),
+                ("向左", "left"),
+                ("leftward", "left"),
+                ("left", "left"),
+                ("向右", "right"),
+                ("rightward", "right"),
+                ("right", "right"),
+            ],
+        ),
+        (
+            "effect",
+            &[
+                ("爆发", "burst"),
+                ("burst", "burst"),
+                ("explosion", "burst"),
+                ("特效", "effect"),
+                ("effects", "effect"),
+                ("effect", "effect"),
+                ("vfx", "effect"),
+                ("fx", "effect"),
+                ("受击", "impact"),
+                ("impact", "impact"),
+                ("hit", "impact"),
+                ("反馈", "feedback"),
+                ("feedback", "feedback"),
+                ("能量", "energy"),
+                ("energy", "energy"),
+                ("火花", "spark"),
+                ("spark", "spark"),
+                ("烟雾", "smoke"),
+                ("smoke", "smoke"),
+                ("魔法", "magic"),
+                ("magic", "magic"),
+                ("卡通", "cartoon"),
+                ("cartoon", "cartoon"),
+                ("像素", "pixel"),
+                ("pixel", "pixel"),
+            ],
+        ),
+        (
+            "scenario",
+            &[
+                ("角色脚下", "underfoot"),
+                ("脚下", "underfoot"),
+                ("at character feet", "underfoot"),
+                ("character feet", "underfoot"),
+                ("underfoot", "underfoot"),
+                ("feet", "underfoot"),
+            ],
+        ),
+        (
+            "stage",
+            &[
+                ("起始", "start"),
+                ("开始", "start"),
+                ("首帧", "start"),
+                ("initial", "start"),
+                ("begin", "start"),
+                ("start", "start"),
+                ("峰值", "peak"),
+                ("最高", "peak"),
+                ("peak", "peak"),
+                ("max", "peak"),
+                ("消散", "fade"),
+                ("消失", "fade"),
+                ("末帧", "fade"),
+                ("dissipate", "fade"),
+                ("disappear", "fade"),
+                ("fade", "fade"),
+            ],
+        ),
+    ];
+    let mut intents: Vec<SoftIntent> = Vec::new();
+    let mut frame_stage: Option<String> = None;
+    let mut frame_direction: Option<String> = None;
+    for (kind, entries) in tables {
+        let mut entries = entries.to_vec();
+        entries.sort_by(|left, right| {
+            right
+                .0
+                .chars()
+                .count()
+                .cmp(&left.0.chars().count())
+                .then_with(|| left.0.cmp(right.0))
+        });
+        let mut candidates: Vec<(usize, usize, String)> = Vec::new();
+        for (form, value) in &entries {
+            let form_chars = phrase_chars(form);
+            if form_chars.is_empty() {
+                continue;
+            }
+            let ascii_only = form_chars.iter().all(|ch| ch.is_ascii());
+            let mut i = 0;
+            while i + form_chars.len() <= chars.len() {
+                if chars[i..i + form_chars.len()] == form_chars[..] {
+                    let boundary_ok = if ascii_only {
+                        let before_ok = i == 0 || !is_ascii_word_char(chars[i - 1]);
+                        let after_idx = i + form_chars.len();
+                        let after_ok =
+                            after_idx >= chars.len() || !is_ascii_word_char(chars[after_idx]);
+                        before_ok && after_ok
+                    } else {
+                        true
+                    };
+                    if boundary_ok {
+                        candidates.push((i, i + form_chars.len(), (*value).to_string()));
+                    }
+                }
+                i += 1;
+            }
+        }
+        candidates.sort_by(|left, right| {
+            (right.1 - right.0)
+                .cmp(&(left.1 - left.0))
+                .then_with(|| left.0.cmp(&right.0))
+                .then_with(|| left.2.cmp(&right.2))
+        });
+        let mut occupied = vec![false; chars.len()];
+        for (start, end, value) in candidates {
+            if occupied[start..end].iter().any(|flag| *flag) {
+                continue;
+            }
+            for slot in &mut occupied[start..end] {
+                *slot = true;
+            }
+            let term: String = chars[start..end].iter().collect();
+            if intents
+                .iter()
+                .any(|existing| existing.kind == *kind && existing.value == value)
+            {
+                continue;
+            }
+            intents.push(SoftIntent {
+                kind: (*kind).to_string(),
+                value: value.clone(),
+                term,
+            });
+            if *kind == "direction" && frame_direction.is_none() {
+                frame_direction = Some(value.clone());
+            }
+            if *kind == "stage" && frame_stage.is_none() {
+                frame_stage = Some(value);
+            }
+        }
+    }
+    (intents, frame_stage, frame_direction)
+}
+
+fn merge_filters(explicit: SearchFilters, parsed: SearchFilters) -> SearchFilters {
+    SearchFilters {
+        asset_class: explicit.asset_class.or(parsed.asset_class),
+        mime: explicit.mime.or(parsed.mime),
+        width: explicit.width.or(parsed.width),
+        height: explicit.height.or(parsed.height),
+        cell_size: explicit.cell_size.or(parsed.cell_size),
+        transparent: explicit.transparent.or(parsed.transparent),
+        has_alpha_channel: explicit.has_alpha_channel.or(parsed.has_alpha_channel),
+        frame_structure_mode: explicit
+            .frame_structure_mode
+            .or(parsed.frame_structure_mode),
+        slot_count: explicit.slot_count.or(parsed.slot_count),
+        playback_frame_count: explicit
+            .playback_frame_count
+            .or(parsed.playback_frame_count),
+        fps: explicit.fps.or(parsed.fps),
+        loop_play: explicit.loop_play.or(parsed.loop_play),
+        missing_fields: explicit.missing_fields.or(parsed.missing_fields),
+        tags: explicit.tags.or(parsed.tags),
+    }
+}
+
+fn understand_query(
+    query: Option<&str>,
+    explicit: &SearchFilters,
+    groups: &[AliasGroup],
+) -> Understanding {
+    let Some(raw) = query.filter(|value| !value.trim().is_empty()) else {
+        return Understanding {
+            terms: Vec::new(),
+            explicit_filters: explicit.clone(),
+            parsed_constraints: SearchFilters::default(),
+            effective_filters: explicit.clone(),
+            soft_intents: Vec::new(),
+            alias_matches: Vec::new(),
+            frame_stage: None,
+            frame_direction: None,
+            semantic_query: None,
+        };
+    };
+    let mut parser = QueryParser::new(raw);
+    let parsed_constraints = {
+        parser.parse_dimensions();
+        parser.parse_width_height_keywords();
+        parser.parse_number_keyword(
+            &[
+                "frames per second",
+                "frame per second",
+                "帧每秒",
+                "帧/秒",
+                "fps",
+                "帧率",
+            ],
+            false,
+            |parser, value, _, _| {
+                if value > 0.0 {
+                    if parser.constraints.fps.is_none() {
+                        parser.constraints.fps = Some(value);
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        parser.parse_number_keyword(
+            &[
+                "playback frame count",
+                "frame count",
+                "frames count",
+                "帧数",
+            ],
+            true,
+            |parser, value, _, _| {
+                if let Some(count) = QueryParser::integral(value) {
+                    if parser.constraints.playback_frame_count.is_none() {
+                        parser.constraints.playback_frame_count = Some(count);
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        parser.parse_number_keyword(&["frames", "frame", "帧"], false, |parser, value, _, _| {
+            if let Some(count) = QueryParser::integral(value) {
+                if parser.constraints.playback_frame_count.is_none() {
+                    parser.constraints.playback_frame_count = Some(count);
+                }
+                true
+            } else {
+                false
+            }
+        });
+        parser.parse_number_keyword(
+            &[
+                "slot count",
+                "个格子",
+                "个槽位",
+                "slots",
+                "slot",
+                "槽位",
+                "槽",
+                "格子",
+                "格",
+            ],
+            true,
+            |parser, value, _, _| {
+                if let Some(count) = QueryParser::integral(value) {
+                    if parser.constraints.slot_count.is_none() {
+                        parser.constraints.slot_count = Some(count);
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        parser.parse_phrases_with_flag(
+            &[
+                ("non-looping", false),
+                ("non looping", false),
+                ("not loop", false),
+                ("no loop", false),
+                ("loop=false", false),
+                ("loop:false", false),
+                ("play once", false),
+                ("single play", false),
+                ("once", false),
+                ("不循环", false),
+                ("非循环", false),
+                ("不重复", false),
+                ("单次播放", false),
+                ("播放一次", false),
+                ("单次", false),
+                ("一次", false),
+                ("循环播放", true),
+                ("可循环", true),
+                ("反复播放", true),
+                ("loop=true", true),
+                ("loop:true", true),
+                ("looping", true),
+                ("loop", true),
+                ("循环", true),
+            ],
+            |parser, flag| {
+                if parser.constraints.loop_play.is_none() {
+                    parser.constraints.loop_play = Some(flag);
+                }
+            },
+        );
+        parser.parse_phrases_with_flag(
+            &[
+                ("not transparent", false),
+                ("no transparency", false),
+                ("不透明", false),
+                ("无透明", false),
+                ("非透明", false),
+                ("opaque", false),
+                ("透明", true),
+                ("transparent", true),
+                ("transparency", true),
+            ],
+            |parser, flag| {
+                if parser.constraints.transparent.is_none() {
+                    parser.constraints.transparent = Some(flag);
+                }
+            },
+        );
+        parser.parse_mode_and_class();
+        parser.parse_tags();
+        parser.constraints.clone()
+    };
+    let residual = parser.residual();
+    let (mut terms, mut alias_matches) = extract_terms(&residual, groups);
+    let (soft_intents, frame_stage, frame_direction) = extract_soft_intents(&residual);
+    for alias in scan_alias_terms(&residual, groups) {
+        if !alias_matches.iter().any(|existing| {
+            existing.canonical == alias.canonical && existing.matched == alias.matched
+        }) {
+            alias_matches.push(alias.clone());
+        }
+        push_term(&mut terms, &alias.canonical);
+    }
+    alias_matches.sort_by(|left, right| {
+        left.canonical
+            .cmp(&right.canonical)
+            .then_with(|| left.matched.cmp(&right.matched))
+    });
+    let effective_filters = merge_filters(explicit.clone(), parsed_constraints.clone());
+    let semantic_query = if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    };
+    Understanding {
+        terms,
+        explicit_filters: explicit.clone(),
+        parsed_constraints,
+        effective_filters,
+        soft_intents,
+        alias_matches,
+        frame_stage,
+        frame_direction,
+        semantic_query,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1068,11 +2531,11 @@ struct ParsedPreview {
 
 struct ParsedSearch {
     query: Option<String>,
-    terms: Vec<String>,
     filters: SearchFilters,
     limit: u32,
     cursor: Option<String>,
     preview: Option<ParsedPreview>,
+    result_level: SearchResultLevel,
 }
 
 fn parse_preview_request(raw: &Value) -> Result<ParsedPreview, ApiError> {
@@ -1199,7 +2662,7 @@ fn parse_search_params(values: &Value) -> Result<ParsedSearch, ApiError> {
     for key in object.keys() {
         if !matches!(
             key.as_str(),
-            "query" | "filters" | "limit" | "cursor" | "preview"
+            "query" | "filters" | "limit" | "cursor" | "preview" | "result_level"
         ) {
             return Err(params::unknown_field(key, "assets.search params"));
         }
@@ -1245,17 +2708,39 @@ fn parse_search_params(values: &Value) -> Result<ParsedSearch, ApiError> {
         None => None,
         Some(value) => Some(parse_preview_request(value)?),
     };
-    let terms = query.as_deref().map(parse_query_terms).unwrap_or_default();
+    let result_level = match object.get("result_level") {
+        None => SearchResultLevel::Asset,
+        Some(value) => {
+            let Some(text) = value.as_str() else {
+                return Err(invalid(
+                    "result_level must be a string",
+                    "result_level",
+                    "invalid_type",
+                ));
+            };
+            match text {
+                "asset" => SearchResultLevel::Asset,
+                "frame" => SearchResultLevel::Frame,
+                _ => {
+                    return Err(invalid(
+                        "result_level must be asset or frame",
+                        "result_level",
+                        "invalid_value",
+                    ));
+                }
+            }
+        }
+    };
     // Validate DTO deserialization too so any future DTO drift is caught.
     let _: SearchParams =
         serde_json::from_value(values.clone()).map_err(params::map_serde_error)?;
     Ok(ParsedSearch {
         query,
-        terms,
         filters,
         limit,
         cursor,
         preview,
+        result_level,
     })
 }
 
@@ -1267,6 +2752,7 @@ fn cursor_payload(
     query: &Option<String>,
     filters: &SearchFilters,
     limit: u32,
+    result_level: SearchResultLevel,
     offset: u64,
 ) -> Value {
     json!({
@@ -1275,6 +2761,7 @@ fn cursor_payload(
         "q": serde_json::to_value(query).unwrap_or(Value::Null),
         "f": serde_json::to_value(filters).unwrap_or(Value::Null),
         "l": limit,
+        "r": serde_json::to_value(result_level).unwrap_or(Value::Null),
     })
 }
 
@@ -1294,6 +2781,7 @@ fn decode_cursor(
     query: &Option<String>,
     filters: &SearchFilters,
     limit: u32,
+    result_level: SearchResultLevel,
 ) -> Result<u64, ApiError> {
     let invalid_cursor = || invalid("invalid cursor", "cursor", "invalid_cursor");
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -1327,6 +2815,7 @@ fn decode_cursor(
     }
     let query_expected = serde_json::to_value(query).unwrap_or(Value::Null);
     let filters_expected = serde_json::to_value(filters).unwrap_or(Value::Null);
+    let result_level_expected = serde_json::to_value(result_level).unwrap_or(Value::Null);
     let query_matches = fields
         .get("q")
         .map(|value| store::canonical_json(value) == store::canonical_json(&query_expected))
@@ -1336,7 +2825,11 @@ fn decode_cursor(
         .map(|value| store::canonical_json(value) == store::canonical_json(&filters_expected))
         .unwrap_or(false);
     let limit_matches = fields.get("l").and_then(Value::as_u64) == Some(limit as u64);
-    if !query_matches || !filters_match || !limit_matches {
+    let result_level_matches = fields
+        .get("r")
+        .map(|value| store::canonical_json(value) == store::canonical_json(&result_level_expected))
+        .unwrap_or(false);
+    if !query_matches || !filters_match || !limit_matches || !result_level_matches {
         return Err(invalid_cursor());
     }
     fields
@@ -1348,13 +2841,6 @@ fn decode_cursor(
 // ---------------------------------------------------------------------------
 // Cards and previews
 // ---------------------------------------------------------------------------
-
-struct ScoredCandidate {
-    candidate_index: usize,
-    score: i64,
-    matched_sequence: Option<String>,
-    reasons: Vec<HitReason>,
-}
 
 fn facts_for(candidate: &Candidate, matched_sequence: Option<&str>) -> SearchFacts {
     let facts = &candidate.version.technical_facts;
@@ -1703,61 +3189,1348 @@ pub fn search(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bo
     }
 }
 
+struct FilterMatch {
+    candidate_index: usize,
+    matched_sequence: Option<String>,
+    filter_reasons: Vec<HitReason>,
+}
+
+#[derive(Debug, Clone)]
+struct SequenceFrameInfo {
+    frame_key: String,
+    sequence: Option<String>,
+    order: usize,
+    frame_index: u32,
+    frame_label: u32,
+    time_ms: Option<f64>,
+    height: u32,
+}
+
+struct ScoredAsset {
+    candidate_index: usize,
+    final_score: f64,
+    lexical_score: i64,
+    matched_sequence: Option<String>,
+    matched_frame_key: Option<String>,
+    reasons: Vec<HitReason>,
+}
+
+struct ScoredFrame {
+    candidate_index: usize,
+    frame: SequenceFrameInfo,
+    final_score: f64,
+    reasons: Vec<HitReason>,
+}
+
+fn hit_reason(
+    kind: HitReasonKind,
+    field: impl Into<String>,
+    detail: impl Into<String>,
+) -> HitReason {
+    HitReason {
+        kind,
+        field: field.into(),
+        detail: detail.into(),
+    }
+}
+
+fn dedup_reasons(reasons: Vec<HitReason>) -> Vec<HitReason> {
+    let mut output = Vec::new();
+    for reason in reasons {
+        if !output.iter().any(|existing: &HitReason| {
+            existing.kind == reason.kind
+                && existing.field == reason.field
+                && existing.detail == reason.detail
+        }) {
+            output.push(reason);
+        }
+    }
+    output
+}
+
+fn cosine_similarity(left: &[f32], right: &[f32]) -> Option<f64> {
+    if left.len() != right.len() || left.is_empty() {
+        return None;
+    }
+    let mut dot = 0.0f64;
+    let mut left_norm = 0.0f64;
+    let mut right_norm = 0.0f64;
+    for (l, r) in left.iter().zip(right.iter()) {
+        let l = *l as f64;
+        let r = *r as f64;
+        dot += l * r;
+        left_norm += l * l;
+        right_norm += r * r;
+    }
+    if left_norm == 0.0 || right_norm == 0.0 {
+        return Some(0.0);
+    }
+    let value = dot / (left_norm.sqrt() * right_norm.sqrt());
+    value.is_finite().then_some(value)
+}
+
+fn frame_lookup<'a>(version: &'a VersionRow, frame_key: &str) -> Option<&'a FrameView> {
+    version
+        .frame_map
+        .frames
+        .iter()
+        .find(|frame| frame.key == frame_key)
+}
+
+fn sequence_by_name<'a>(version: &'a VersionRow, name: &str) -> Option<&'a SequenceView> {
+    version
+        .sequences
+        .iter()
+        .find(|sequence| sequence.name == name)
+}
+
+fn sequence_time_ms(sequence: &SequenceView, position: usize) -> Option<f64> {
+    if let Some(fps) = sequence.fps {
+        return (fps > 0.0).then(|| position as f64 * 1000.0 / fps);
+    }
+    let durations = sequence.frame_durations_ms.as_ref()?;
+    if position == 0 {
+        return Some(0.0);
+    }
+    if position > durations.len() {
+        return None;
+    }
+    Some(
+        durations
+            .iter()
+            .take(position)
+            .map(|value| *value as f64)
+            .sum(),
+    )
+}
+
+fn candidate_frames(
+    candidate: &Candidate,
+    matched_sequence: Option<&str>,
+) -> Vec<SequenceFrameInfo> {
+    let version = &candidate.version;
+    let sequence = matched_sequence
+        .and_then(|name| sequence_by_name(version, name))
+        .or_else(|| {
+            version
+                .default_sequence
+                .as_deref()
+                .and_then(|name| sequence_by_name(version, name))
+        })
+        .or_else(|| version.sequences.first());
+    let mut frames = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(sequence) = sequence {
+        for (position, frame_key) in sequence.frames.iter().enumerate() {
+            if !seen.insert(frame_key.clone()) {
+                continue;
+            }
+            let Some(frame) = frame_lookup(version, frame_key) else {
+                continue;
+            };
+            if frame.empty {
+                continue;
+            }
+            frames.push(SequenceFrameInfo {
+                frame_key: frame.key.clone(),
+                sequence: Some(sequence.name.clone()),
+                order: position,
+                frame_index: frame.index,
+                frame_label: frame.index + 1,
+                time_ms: sequence_time_ms(sequence, position),
+                height: frame.frame_size().height,
+            });
+        }
+    } else {
+        for (position, frame) in version.frame_map.frames.iter().enumerate() {
+            if frame.empty || !seen.insert(frame.key.clone()) {
+                continue;
+            }
+            frames.push(SequenceFrameInfo {
+                frame_key: frame.key.clone(),
+                sequence: None,
+                order: position,
+                frame_index: frame.index,
+                frame_label: frame.index + 1,
+                time_ms: None,
+                height: frame.frame_size().height,
+            });
+        }
+    }
+    frames
+}
+
+fn resolve_stage_value(value: &Value, version: &VersionRow) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            if frame_lookup(version, text).is_some() {
+                return Some(text.clone());
+            }
+            text.parse::<u32>().ok().and_then(|label| {
+                version
+                    .frame_map
+                    .frames
+                    .iter()
+                    .find(|frame| frame.index + 1 == label)
+                    .map(|frame| frame.key.clone())
+            })
+        }
+        Value::Number(number) => {
+            let label = number.as_u64()? as u32;
+            version
+                .frame_map
+                .frames
+                .iter()
+                .find(|frame| frame.index + 1 == label)
+                .map(|frame| frame.key.clone())
+        }
+        _ => None,
+    }
+}
+
+fn semantic_stage_frame(candidate: &Candidate, stage: &str) -> Option<String> {
+    let key = match stage {
+        "start" => "start_frame",
+        "peak" => "peak_frame",
+        "fade" => "fade_frame",
+        _ => return None,
+    };
+    let value = candidate
+        .semantic
+        .as_ref()?
+        .suggestion
+        .get("stage_hints")?
+        .get(key)?
+        .clone();
+    resolve_stage_value(&value, &candidate.version)
+}
+
+fn derived_stage_frame(candidate: &Candidate, stage: &str) -> Option<String> {
+    let derived = candidate.derived.as_ref()?;
+    let key = match stage {
+        "start" => derived.stage_frames.start_frame.as_ref(),
+        "peak" => derived.stage_frames.peak_frame.as_ref(),
+        "fade" => derived.stage_frames.fade_frame.as_ref(),
+        _ => None,
+    }?;
+    frame_lookup(&candidate.version, key).map(|_| key.clone())
+}
+
+fn resolve_stage_target(
+    candidate: &Candidate,
+    stage: &str,
+    frames: &[SequenceFrameInfo],
+) -> Option<(String, &'static str)> {
+    if let Some(key) = semantic_stage_frame(candidate, stage)
+        && frames.iter().any(|frame| frame.frame_key == key)
+    {
+        return Some((key, "semantic_hint"));
+    }
+    if let Some(key) = derived_stage_frame(candidate, stage)
+        && frames.iter().any(|frame| frame.frame_key == key)
+    {
+        return Some((key, "derived"));
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    let key = match stage {
+        "start" => frames.first()?.frame_key.clone(),
+        "fade" => frames.last()?.frame_key.clone(),
+        "peak" => {
+            if let Some(representative) = &candidate.derived.as_ref()?.representative_frame
+                && frames
+                    .iter()
+                    .any(|frame| &frame.frame_key == representative)
+            {
+                representative.clone()
+            } else {
+                frames.last()?.frame_key.clone()
+            }
+        }
+        _ => return None,
+    };
+    Some((key, "sequence_order"))
+}
+
+fn intent_synonyms(value: &str) -> &'static [&'static str] {
+    match value {
+        "burst" => &["爆发", "burst", "explosion"],
+        "effect" => &["特效", "effect", "effects", "vfx", "fx"],
+        "impact" => &["受击", "hit", "impact"],
+        "feedback" => &["反馈", "feedback"],
+        "underfoot" => &[
+            "角色脚下",
+            "脚下",
+            "underfoot",
+            "character feet",
+            "feet",
+            "ground",
+        ],
+        "energy" => &["能量", "energy"],
+        "spark" => &["火花", "spark"],
+        "smoke" => &["烟雾", "smoke"],
+        "magic" => &["魔法", "magic"],
+        "cartoon" => &["卡通", "cartoon"],
+        "pixel" => &["像素", "pixel"],
+        _ => &[],
+    }
+}
+
+fn text_contains_intent(normalized_text: &str, value: &str, term: &str) -> bool {
+    for needle in intent_synonyms(value) {
+        let normalized = normalize_text(needle);
+        if !normalized.is_empty() && normalized_text.contains(&normalized) {
+            return true;
+        }
+    }
+    let normalized_term = normalize_text(term);
+    !normalized_term.is_empty() && normalized_text.contains(&normalized_term)
+}
+
+fn color_intent_matches(intent: &str, colors: &[String]) -> Option<String> {
+    for color in colors {
+        let color_lower = color.to_lowercase();
+        let matched = match intent {
+            "gray-white" => matches!(color_lower.as_str(), "gray" | "white" | "gray-white"),
+            "gray" => color_lower == "gray",
+            "white" => color_lower == "white",
+            _ => color_lower == intent,
+        };
+        if matched {
+            return Some(color.clone());
+        }
+    }
+    None
+}
+
+fn authoritative_text(doc: &LexicalDoc) -> String {
+    normalize_text(&format!(
+        "{} {} {} {} {}",
+        doc.title,
+        doc.tags.join(" "),
+        doc.filename,
+        doc.summary,
+        doc.description
+    ))
+}
+
+fn semantic_text(doc: &LexicalDoc) -> String {
+    normalize_text(&format!(
+        "{} {} {} {}",
+        doc.semantic_summary,
+        doc.semantic_description,
+        doc.semantic_tags.join(" "),
+        doc.semantic_scenes.join(" ")
+    ))
+}
+
+fn combined_text(doc: &LexicalDoc) -> String {
+    format!("{} {}", authoritative_text(doc), semantic_text(doc))
+}
+
+fn derived_feature_reason(candidate: &Candidate) -> Option<HitReason> {
+    let derived = candidate.derived.as_ref()?;
+    let bbox = derived
+        .subject_bbox
+        .map(|rect| format!("({},{},{},{})", rect.x, rect.y, rect.width, rect.height))
+        .unwrap_or_else(|| "-".to_string());
+    Some(hit_reason(
+        HitReasonKind::Derived,
+        "derived.features",
+        format!(
+            "transparency_ratio={:.4} brightness={:.4} contour_ratio={:.4} motion_direction={} representative_frame={} subject_bbox={}",
+            derived.transparency_ratio,
+            derived.brightness,
+            derived.contour_ratio,
+            if derived.motion_direction.is_empty() {
+                "none"
+            } else {
+                derived.motion_direction.as_str()
+            },
+            derived.representative_frame.as_deref().unwrap_or("-"),
+            bbox
+        ),
+    ))
+}
+
+fn intent_evidence(
+    candidate: &Candidate,
+    understanding: &Understanding,
+    colors: &[String],
+    bbox: Option<shiori_api::Rect>,
+    frame_height: Option<u32>,
+) -> (f64, Vec<HitReason>) {
+    let mut score = 0.0f64;
+    let mut reasons = Vec::new();
+    let auth_text = authoritative_text(&candidate.doc);
+    let sem_text = semantic_text(&candidate.doc);
+    let all_text = combined_text(&candidate.doc);
+    let motion = candidate
+        .derived
+        .as_ref()
+        .map(|derived| derived.motion_direction.as_str())
+        .unwrap_or("");
+    for intent in &understanding.soft_intents {
+        match intent.kind.as_str() {
+            "color" => {
+                if let Some(matched) = color_intent_matches(&intent.value, colors) {
+                    score += 0.15;
+                    reasons.push(hit_reason(
+                        HitReasonKind::Derived,
+                        "derived.dominant_colors",
+                        format!(
+                            "dominant colors include {matched} for color intent {}",
+                            intent.value
+                        ),
+                    ));
+                }
+            }
+            "direction" => {
+                if motion == intent.value {
+                    score += 0.15;
+                    reasons.push(hit_reason(
+                        HitReasonKind::Derived,
+                        "derived.motion_direction",
+                        format!("derived motion direction {} matches intent", intent.value),
+                    ));
+                } else if text_contains_intent(&all_text, &intent.value, &intent.term) {
+                    score += 0.05;
+                    reasons.push(hit_reason(
+                        HitReasonKind::Derived,
+                        "soft_intent",
+                        format!("direction intent {} matched text evidence", intent.value),
+                    ));
+                }
+            }
+            "scenario" => {
+                if intent.value == "underfoot"
+                    && let (Some(bbox), Some(height)) = (bbox, frame_height)
+                    && height > 0
+                {
+                    let center_y = bbox.y as f64 + bbox.height as f64 / 2.0;
+                    if center_y > height as f64 * 0.6 {
+                        score += 0.10;
+                        reasons.push(hit_reason(
+                            HitReasonKind::Derived,
+                            "derived.subject_bbox",
+                            format!(
+                                "subject bbox center y {:.1} is in the lower region of frame height {}",
+                                center_y, height
+                            ),
+                        ));
+                    }
+                }
+                if !sem_text.is_empty()
+                    && text_contains_intent(&sem_text, &intent.value, &intent.term)
+                {
+                    score += 0.08;
+                    reasons.push(hit_reason(
+                        HitReasonKind::Semantic,
+                        "semantic_summary",
+                        format!("semantic evidence matches scenario {}", intent.value),
+                    ));
+                } else if text_contains_intent(&auth_text, &intent.value, &intent.term) {
+                    score += 0.06;
+                    reasons.push(hit_reason(
+                        HitReasonKind::Derived,
+                        "soft_intent",
+                        format!("authoritative text matches scenario {}", intent.value),
+                    ));
+                }
+            }
+            "effect" | "usage" | "style" => {
+                if !sem_text.is_empty()
+                    && text_contains_intent(&sem_text, &intent.value, &intent.term)
+                {
+                    score += 0.08;
+                    reasons.push(hit_reason(
+                        HitReasonKind::Semantic,
+                        "semantic_summary",
+                        format!(
+                            "semantic evidence matches {} intent {}",
+                            intent.kind, intent.value
+                        ),
+                    ));
+                } else if text_contains_intent(&auth_text, &intent.value, &intent.term) {
+                    score += 0.06;
+                    reasons.push(hit_reason(
+                        HitReasonKind::Derived,
+                        "soft_intent",
+                        format!(
+                            "authoritative text matches {} intent {}",
+                            intent.kind, intent.value
+                        ),
+                    ));
+                }
+            }
+            "stage" => {
+                // Stage intents are scored on frame selection; asset-level
+                // cards still record that the stage was understood.
+                reasons.push(hit_reason(
+                    HitReasonKind::Frame,
+                    "stage_intent",
+                    format!("query requests {} frame", intent.value),
+                ));
+            }
+            _ => {}
+        }
+    }
+    (score, reasons)
+}
+
+fn clamp_evidence(score: f64) -> f64 {
+    score.clamp(0.0, 1.0)
+}
+
+fn build_understanding_notes(snapshot: &Snapshot, understanding: &Understanding) -> Vec<String> {
+    let mut notes = Vec::new();
+    if !snapshot.text_provider_configured && !snapshot.visual_provider_configured {
+        if snapshot.text_provider_state == "disabled"
+            || snapshot.visual_provider_state == "disabled"
+        {
+            push_unique(
+                &mut notes,
+                "vector provider is disabled; vector recall is unavailable",
+            );
+        } else {
+            push_unique(&mut notes, "semantic vectors are not configured");
+        }
+    }
+    if snapshot.text_provider_state == "disabled" {
+        push_unique(
+            &mut notes,
+            "text vector query embedding unavailable: provider_disabled",
+        );
+    }
+    if snapshot.visual_provider_state == "disabled" {
+        push_unique(
+            &mut notes,
+            "visual vector query embedding unavailable: provider_disabled",
+        );
+    }
+    if snapshot.total_active == 0 {
+        push_unique(&mut notes, "no active assets in scope");
+    } else if snapshot.lexical_indexed < snapshot.total_active {
+        if snapshot.derived_paused {
+            push_unique(
+                &mut notes,
+                "derived processing is paused; lexical index may lag the authoritative catalog",
+            );
+        } else {
+            push_unique(
+                &mut notes,
+                "lexical index is behind the authoritative catalog; authoritative fallback used",
+            );
+        }
+    }
+    if snapshot.semantic_indexed > 0 && snapshot.semantic_indexed < snapshot.total_active {
+        push_unique(
+            &mut notes,
+            &format!(
+                "semantic analysis index is partial ({}/{} active assets)",
+                snapshot.semantic_indexed, snapshot.total_active
+            ),
+        );
+    }
+    if snapshot.derived_features_indexed > 0
+        && snapshot.derived_features_indexed < snapshot.total_active
+    {
+        push_unique(
+            &mut notes,
+            &format!(
+                "derived feature stats are partial ({}/{} active assets)",
+                snapshot.derived_features_indexed, snapshot.total_active
+            ),
+        );
+    }
+    if snapshot.text_vector_indexed > 0 && snapshot.text_vector_indexed < snapshot.total_active {
+        push_unique(
+            &mut notes,
+            &format!(
+                "text vector index is partial ({}/{} active assets)",
+                snapshot.text_vector_indexed, snapshot.total_active
+            ),
+        );
+    }
+    if snapshot.visual_vector_indexed > 0 && snapshot.visual_vector_indexed < snapshot.total_active
+    {
+        push_unique(
+            &mut notes,
+            &format!(
+                "visual vector index is partial ({}/{} active assets)",
+                snapshot.visual_vector_indexed, snapshot.total_active
+            ),
+        );
+    }
+    if snapshot.text_provider_configured
+        && snapshot.text_vector_indexed == 0
+        && !understanding.terms.is_empty()
+    {
+        push_unique(
+            &mut notes,
+            "no valid text vectors for the current provider and inputs",
+        );
+    }
+    if snapshot.visual_provider_configured
+        && snapshot.visual_vector_indexed == 0
+        && !understanding.terms.is_empty()
+    {
+        push_unique(
+            &mut notes,
+            "no valid visual vectors for the current provider and inputs",
+        );
+    }
+    notes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_asset_card(
+    candidate: &Candidate,
+    candidate_index: usize,
+    matched_sequence: Option<String>,
+    matched_frame_key: Option<String>,
+    reasons: Vec<HitReason>,
+    derived_paused: bool,
+) -> CardWork {
+    let facts = facts_for(candidate, matched_sequence.as_deref());
+    let card = SearchCard {
+        asset_id: candidate.asset_id.clone(),
+        version_id: candidate.version.version_id.clone(),
+        asset_class: candidate.asset_class,
+        title: candidate.metadata.title.clone(),
+        summary: candidate.metadata.summary.clone(),
+        tags: candidate.metadata.tags.clone(),
+        facts,
+        matched_sequence,
+        matched_frame_key,
+        result_level: None,
+        frame_key: None,
+        sequence: None,
+        frame_index: None,
+        frame_label: None,
+        time_ms: None,
+        reasons: dedup_reasons(reasons),
+        processing: ProcessingStatus {
+            previews: ProcessingState::Missing,
+            search_index: candidate.search_index_state,
+            derived_paused,
+        },
+        preview_ref: None,
+        inline_preview: None,
+    };
+    CardWork {
+        candidate_index,
+        card,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame_card(
+    candidate: &Candidate,
+    candidate_index: usize,
+    frame: &SequenceFrameInfo,
+    reasons: Vec<HitReason>,
+    derived_paused: bool,
+) -> CardWork {
+    let matched_sequence = frame.sequence.clone();
+    let facts = facts_for(candidate, matched_sequence.as_deref());
+    let card = SearchCard {
+        asset_id: candidate.asset_id.clone(),
+        version_id: candidate.version.version_id.clone(),
+        asset_class: candidate.asset_class,
+        title: candidate.metadata.title.clone(),
+        summary: candidate.metadata.summary.clone(),
+        tags: candidate.metadata.tags.clone(),
+        facts,
+        matched_sequence: matched_sequence.clone(),
+        matched_frame_key: Some(frame.frame_key.clone()),
+        result_level: Some(SearchResultLevel::Frame),
+        frame_key: Some(frame.frame_key.clone()),
+        sequence: matched_sequence,
+        frame_index: Some(frame.frame_index),
+        frame_label: Some(frame.frame_label),
+        time_ms: frame.time_ms,
+        reasons: dedup_reasons(reasons),
+        processing: ProcessingStatus {
+            previews: ProcessingState::Missing,
+            search_index: candidate.search_index_state,
+            derived_paused,
+        },
+        preview_ref: None,
+        inline_preview: None,
+    };
+    CardWork {
+        candidate_index,
+        card,
+    }
+}
+
 fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
     let parsed = parse_search_params(values)?;
     let snapshot = {
         let conn = state.db.lock();
         load_snapshot(&conn)?
     };
-    let scoped_candidates = snapshot.candidates;
-    let aliases = snapshot.aliases;
+    let aliases = snapshot.aliases.clone();
     let derived_paused = snapshot.derived_paused;
     let total_active = snapshot.total_active;
-    let lexical_indexed = snapshot.lexical_indexed;
     let index_generation = snapshot.index_generation;
+    let result_level = parsed.result_level;
+    let understanding = understand_query(parsed.query.as_deref(), &parsed.filters, &aliases);
+    let effective_filters = understanding.effective_filters.clone();
+    let mut notes = build_understanding_notes(&snapshot, &understanding);
 
-    let mut scored: Vec<ScoredCandidate> = Vec::new();
-    let has_terms = !parsed.terms.is_empty();
-    for (index, candidate) in scoped_candidates.iter().enumerate() {
-        let filter_outcome = evaluate_filters(candidate, &parsed.filters);
-        if !filter_outcome.matched {
-            continue;
+    let mut filtered: Vec<FilterMatch> = Vec::new();
+    for (index, candidate) in snapshot.candidates.iter().enumerate() {
+        let outcome = evaluate_filters(candidate, &effective_filters);
+        if outcome.matched {
+            filtered.push(FilterMatch {
+                candidate_index: index,
+                matched_sequence: outcome.matched_sequence,
+                filter_reasons: outcome.reasons,
+            });
         }
-        let (score, lexical_reasons) = if has_terms {
-            evaluate_lexical(candidate, parsed.query.as_deref(), &parsed.terms, &aliases)
-        } else {
-            (0, Vec::new())
-        };
-        if has_terms && score <= 0 {
-            continue;
-        }
-        let mut reasons = lexical_reasons;
-        reasons.extend(filter_outcome.reasons);
-        scored.push(ScoredCandidate {
-            candidate_index: index,
-            score,
-            matched_sequence: filter_outcome.matched_sequence,
-            reasons,
-        });
     }
 
-    if has_terms {
-        scored.sort_by(|left, right| {
-            right.score.cmp(&left.score).then_with(|| {
-                scoped_candidates[left.candidate_index]
+    let route_top_k = (parsed.limit as usize * 4).clamp(ROUTE_TOP_K_MIN, ROUTE_TOP_K_MAX);
+    let mut route_truncated = false;
+    let query_text = understanding.semantic_query.clone().unwrap_or_default();
+    let lexical_attempt = !understanding.terms.is_empty();
+
+    // Lexical route (includes current valid semantic-derived text).
+    let mut lex_ranks: HashMap<usize, usize> = HashMap::new();
+    let mut lex_scores: HashMap<usize, i64> = HashMap::new();
+    let mut lex_reasons: HashMap<usize, Vec<HitReason>> = HashMap::new();
+    if lexical_attempt {
+        let query_phrase = query_text.as_str();
+        let mut hits: Vec<(usize, i64, Vec<HitReason>)> = Vec::new();
+        for filter in &filtered {
+            let candidate = &snapshot.candidates[filter.candidate_index];
+            let (score, reasons) =
+                evaluate_lexical(candidate, query_phrase, &understanding.terms, &aliases);
+            if score > 0 {
+                hits.push((filter.candidate_index, score, reasons));
+            }
+        }
+        hits.sort_by(|left, right| {
+            right.1.cmp(&left.1).then_with(|| {
+                snapshot.candidates[left.0]
                     .asset_id
-                    .cmp(&scoped_candidates[right.candidate_index].asset_id)
+                    .cmp(&snapshot.candidates[right.0].asset_id)
             })
         });
-    } else {
-        scored.sort_by(|left, right| {
-            scoped_candidates[left.candidate_index]
-                .asset_id
-                .cmp(&scoped_candidates[right.candidate_index].asset_id)
-        });
+        if hits.len() > route_top_k {
+            route_truncated = true;
+        }
+        for (position, (candidate_index, score, reasons)) in
+            hits.into_iter().take(route_top_k).enumerate()
+        {
+            lex_ranks.insert(candidate_index, position + 1);
+            lex_scores.insert(candidate_index, score);
+            lex_reasons.insert(candidate_index, reasons);
+        }
     }
 
-    let total_matches = scored.len();
+    // Text vector route: one query embedding at most, only when valid vectors
+    // exist inside the pre-filtered candidate set.
+    let mut text_ranks: HashMap<usize, usize> = HashMap::new();
+    let mut text_sims: HashMap<usize, f64> = HashMap::new();
+    let mut text_reasons: HashMap<usize, HitReason> = HashMap::new();
+    let mut text_used = false;
+    let text_candidate_exists = filtered.iter().any(|filter| {
+        snapshot.candidates[filter.candidate_index]
+            .text_vector
+            .is_some()
+    });
+    if !query_text.is_empty() && text_candidate_exists {
+        let outcome = analysis::query_embedding(state, analysis::QueryModality::Text, &query_text);
+        if let Some(note) = outcome.note {
+            push_unique(&mut notes, &note);
+        }
+        if let Some(query_vector) = outcome.vector {
+            let mut hits = Vec::new();
+            let mut dimension_mismatch = false;
+            for filter in &filtered {
+                if let Some(vector) = &snapshot.candidates[filter.candidate_index].text_vector {
+                    if vector.len() != query_vector.len() {
+                        dimension_mismatch = true;
+                        continue;
+                    }
+                    if let Some(similarity) = cosine_similarity(&query_vector, vector)
+                        && similarity > VECTOR_MIN_SIMILARITY
+                    {
+                        hits.push((filter.candidate_index, similarity));
+                    }
+                }
+            }
+            if hits.is_empty() && dimension_mismatch {
+                push_unique(
+                    &mut notes,
+                    &format!(
+                        "text vector dimensions do not match query embedding ({} dimensions)",
+                        query_vector.len()
+                    ),
+                );
+            }
+            hits.sort_by(|left, right| {
+                right.1.total_cmp(&left.1).then_with(|| {
+                    snapshot.candidates[left.0]
+                        .asset_id
+                        .cmp(&snapshot.candidates[right.0].asset_id)
+                })
+            });
+            if hits.len() > route_top_k {
+                route_truncated = true;
+            }
+            for (position, (candidate_index, similarity)) in
+                hits.into_iter().take(route_top_k).enumerate()
+            {
+                text_used = true;
+                text_ranks.insert(candidate_index, position + 1);
+                text_sims.insert(candidate_index, similarity);
+                text_reasons.insert(
+                    candidate_index,
+                    hit_reason(
+                        HitReasonKind::TextVector,
+                        "text_vector",
+                        format!("text embedding similarity {:.4}", similarity),
+                    ),
+                );
+            }
+        }
+    }
+
+    // Visual vector route. Asset-level uses each asset's best frame; frame-level
+    // ranks frame hits globally before pagination.
+    let mut visual_asset_ranks: HashMap<usize, usize> = HashMap::new();
+    let mut visual_asset_best: HashMap<usize, (String, f64)> = HashMap::new();
+    let mut visual_asset_reasons: HashMap<usize, HitReason> = HashMap::new();
+    let mut visual_frame_ranks: HashMap<(usize, String), usize> = HashMap::new();
+    let mut visual_frame_sims: HashMap<(usize, String), f64> = HashMap::new();
+    let mut visual_used = false;
+    let visual_candidate_exists = filtered.iter().any(|filter| {
+        !snapshot.candidates[filter.candidate_index]
+            .visual_vectors
+            .is_empty()
+    });
+    if !query_text.is_empty() && visual_candidate_exists {
+        let outcome =
+            analysis::query_embedding(state, analysis::QueryModality::Visual, &query_text);
+        if let Some(note) = outcome.note {
+            push_unique(&mut notes, &note);
+        }
+        if let Some(query_vector) = outcome.vector {
+            let mut frame_hits: Vec<(usize, String, f64)> = Vec::new();
+            let mut dimension_mismatch = false;
+            for filter in &filtered {
+                let candidate = &snapshot.candidates[filter.candidate_index];
+                for (frame_key, vector) in &candidate.visual_vectors {
+                    if vector.len() != query_vector.len() {
+                        dimension_mismatch = true;
+                        continue;
+                    }
+                    if let Some(similarity) = cosine_similarity(&query_vector, vector)
+                        && similarity > VECTOR_MIN_SIMILARITY
+                    {
+                        frame_hits.push((filter.candidate_index, frame_key.clone(), similarity));
+                    }
+                }
+            }
+            if frame_hits.is_empty() && dimension_mismatch {
+                push_unique(
+                    &mut notes,
+                    &format!(
+                        "visual vector dimensions do not match query embedding ({} dimensions)",
+                        query_vector.len()
+                    ),
+                );
+            }
+            frame_hits.sort_by(|left, right| {
+                right
+                    .2
+                    .total_cmp(&left.2)
+                    .then_with(|| {
+                        snapshot.candidates[left.0]
+                            .asset_id
+                            .cmp(&snapshot.candidates[right.0].asset_id)
+                    })
+                    .then_with(|| left.1.cmp(&right.1))
+            });
+            for (candidate_index, frame_key, similarity) in &frame_hits {
+                let replace = visual_asset_best
+                    .get(candidate_index)
+                    .map(|(current_key, current_sim)| {
+                        similarity > current_sim
+                            || (similarity == current_sim && frame_key < current_key)
+                    })
+                    .unwrap_or(true);
+                if replace {
+                    visual_asset_best.insert(*candidate_index, (frame_key.clone(), *similarity));
+                }
+            }
+            let mut asset_hits: Vec<(usize, String, f64)> = visual_asset_best
+                .iter()
+                .map(|(index, (key, similarity))| (*index, key.clone(), *similarity))
+                .collect();
+            asset_hits.sort_by(|left, right| {
+                right.2.total_cmp(&left.2).then_with(|| {
+                    snapshot.candidates[left.0]
+                        .asset_id
+                        .cmp(&snapshot.candidates[right.0].asset_id)
+                })
+            });
+            if asset_hits.len() > route_top_k {
+                route_truncated = true;
+            }
+            for (position, (candidate_index, frame_key, similarity)) in
+                asset_hits.into_iter().take(route_top_k).enumerate()
+            {
+                visual_used = true;
+                visual_asset_ranks.insert(candidate_index, position + 1);
+                visual_asset_reasons.insert(
+                    candidate_index,
+                    hit_reason(
+                        HitReasonKind::VisualVector,
+                        format!("frame:{frame_key}"),
+                        format!(
+                            "visual embedding similarity {:.4} on frame {frame_key}",
+                            similarity
+                        ),
+                    ),
+                );
+            }
+            if result_level == SearchResultLevel::Frame {
+                if frame_hits.len() > route_top_k {
+                    route_truncated = true;
+                }
+                for (position, (candidate_index, frame_key, similarity)) in
+                    frame_hits.into_iter().take(route_top_k).enumerate()
+                {
+                    visual_used = true;
+                    visual_frame_ranks.insert((candidate_index, frame_key.clone()), position + 1);
+                    visual_frame_sims.insert((candidate_index, frame_key), similarity);
+                }
+            } else {
+                // Asset-level cards still record best-frame similarity evidence.
+                for (candidate_index, (frame_key, similarity)) in &visual_asset_best {
+                    visual_frame_sims.insert((*candidate_index, frame_key.clone()), *similarity);
+                }
+            }
+        }
+    }
+
+    let any_semantic = filtered.iter().any(|filter| {
+        snapshot.candidates[filter.candidate_index]
+            .semantic
+            .is_some()
+    });
+    let rerank_active = !understanding.terms.is_empty()
+        && (text_used
+            || visual_used
+            || result_level == SearchResultLevel::Frame
+            || understanding.frame_stage.is_some()
+            || any_semantic);
+
+    let structured_search = understanding.terms.is_empty() && understanding.soft_intents.is_empty();
+
+    let mut scored_assets: Vec<ScoredAsset> = Vec::new();
+    if result_level == SearchResultLevel::Asset {
+        for filter in &filtered {
+            let index = filter.candidate_index;
+            let candidate = &snapshot.candidates[index];
+            let has_route = lex_ranks.contains_key(&index)
+                || text_ranks.contains_key(&index)
+                || visual_asset_ranks.contains_key(&index);
+            if !structured_search && !has_route {
+                continue;
+            }
+            let mut fused = 0.0f64;
+            if let Some(rank) = lex_ranks.get(&index) {
+                fused += 1.0 / (RRF_K + *rank as f64);
+            }
+            if let Some(rank) = text_ranks.get(&index) {
+                fused += 1.0 / (RRF_K + *rank as f64);
+            }
+            if let Some(rank) = visual_asset_ranks.get(&index) {
+                fused += 1.0 / (RRF_K + *rank as f64);
+            }
+            let matched_sequence = filter.matched_sequence.clone().or_else(|| {
+                candidate.version.default_sequence.clone().or_else(|| {
+                    candidate
+                        .version
+                        .sequences
+                        .first()
+                        .map(|seq| seq.name.clone())
+                })
+            });
+            let mut reasons = lex_reasons.get(&index).cloned().unwrap_or_default();
+            if let Some(reason) = text_reasons.get(&index) {
+                reasons.push(reason.clone());
+            }
+            if let Some(reason) = visual_asset_reasons.get(&index) {
+                reasons.push(reason.clone());
+            }
+            let frames = candidate_frames(candidate, matched_sequence.as_deref());
+            let stage_target = understanding
+                .frame_stage
+                .as_deref()
+                .and_then(|stage| resolve_stage_target(candidate, stage, &frames));
+            let best_visual_frame = visual_asset_best
+                .get(&index)
+                .map(|(frame_key, _)| frame_key.clone());
+            let chosen_frame = if let Some((frame_key, source)) = &stage_target {
+                reasons.push(hit_reason(
+                    HitReasonKind::Frame,
+                    "stage",
+                    format!(
+                        "selected {} frame {} from {}",
+                        understanding.frame_stage.as_deref().unwrap_or("target"),
+                        frame_key,
+                        source
+                    ),
+                ));
+                Some(frame_key.clone())
+            } else if let Some(frame_key) = best_visual_frame {
+                Some(frame_key)
+            } else if let Some(representative) = &candidate
+                .derived
+                .as_ref()
+                .and_then(|d| d.representative_frame.clone())
+            {
+                if rerank_active {
+                    reasons.push(hit_reason(
+                        HitReasonKind::Derived,
+                        "representative_frame",
+                        format!("derived representative frame is {representative}"),
+                    ));
+                }
+                Some(representative.clone())
+            } else {
+                frames.first().map(|frame| frame.frame_key.clone())
+            };
+            let chosen_frame_info = chosen_frame
+                .as_deref()
+                .and_then(|key| frames.iter().find(|frame| frame.frame_key == key));
+            let derived_frame = chosen_frame.as_deref().and_then(|key| {
+                candidate
+                    .derived
+                    .as_ref()?
+                    .frames
+                    .iter()
+                    .find(|frame| frame.frame_key == key)
+            });
+            let frame_colors: &[String] = derived_frame
+                .map(|frame| frame.dominant_colors.as_slice())
+                .or_else(|| {
+                    candidate
+                        .derived
+                        .as_ref()
+                        .map(|d| d.dominant_colors.as_slice())
+                })
+                .unwrap_or(&[]);
+            let frame_bbox = derived_frame
+                .and_then(|frame| frame.subject_bbox)
+                .or_else(|| candidate.derived.as_ref().and_then(|d| d.subject_bbox));
+            let frame_height = chosen_frame_info.map(|frame| frame.height);
+            let position_frame = frames.first();
+            let position_derived = position_frame.and_then(|frame| {
+                candidate
+                    .derived
+                    .as_ref()?
+                    .frames
+                    .iter()
+                    .find(|feature| feature.frame_key == frame.frame_key)
+            });
+            let position_bbox = position_derived
+                .and_then(|feature| feature.subject_bbox)
+                .or(frame_bbox);
+            let position_height = position_frame.map(|frame| frame.height).or(frame_height);
+            let evidence_base = if rerank_active {
+                if let Some(reason) = derived_feature_reason(candidate) {
+                    reasons.push(reason);
+                }
+                let (score, intent_reasons) = intent_evidence(
+                    candidate,
+                    &understanding,
+                    frame_colors,
+                    position_bbox,
+                    position_height,
+                );
+                reasons.extend(intent_reasons);
+                let mut evidence = score
+                    + if candidate.derived.is_some() {
+                        0.02
+                    } else {
+                        0.0
+                    };
+                if let Some(similarity) = text_sims.get(&index) {
+                    evidence += 0.20 * ((similarity + 1.0) / 2.0);
+                }
+                if let Some((frame_key, similarity)) = visual_asset_best.get(&index) {
+                    let _ = frame_key;
+                    evidence += 0.20 * ((similarity + 1.0) / 2.0);
+                }
+                if let Some(frame) = derived_frame {
+                    let bbox = frame
+                        .subject_bbox
+                        .map(|rect| {
+                            format!("({},{},{},{})", rect.x, rect.y, rect.width, rect.height)
+                        })
+                        .unwrap_or_else(|| "-".to_string());
+                    reasons.push(hit_reason(
+                            HitReasonKind::Derived,
+                            "derived.frame_features",
+                            format!(
+                                "frame {} transparent_ratio={:.4} brightness={:.4} contour_ratio={:.4} visible_pixels={} subject_bbox={}",
+                                frame.frame_key,
+                                frame.transparent_ratio,
+                                frame.brightness,
+                                frame.contour_ratio,
+                                frame.visible_pixels,
+                                bbox
+                            ),
+                        ));
+                }
+                clamp_evidence(evidence)
+            } else {
+                0.0
+            };
+            let final_score = fused + RERANK_WEIGHT * evidence_base;
+            if rerank_active {
+                reasons.push(hit_reason(
+                    HitReasonKind::Rerank,
+                    "score",
+                    format!(
+                        "fused={:.6} evidence={:.4} final={:.6}",
+                        fused, evidence_base, final_score
+                    ),
+                ));
+            }
+            reasons.extend(filter.filter_reasons.clone());
+            let lexical_score = lex_scores.get(&index).copied().unwrap_or(0);
+            scored_assets.push(ScoredAsset {
+                candidate_index: index,
+                final_score,
+                lexical_score,
+                matched_sequence,
+                matched_frame_key: chosen_frame,
+                reasons,
+            });
+        }
+        if structured_search {
+            scored_assets.sort_by(|left, right| {
+                snapshot.candidates[left.candidate_index]
+                    .asset_id
+                    .cmp(&snapshot.candidates[right.candidate_index].asset_id)
+            });
+        } else {
+            scored_assets.sort_by(|left, right| {
+                right
+                    .final_score
+                    .total_cmp(&left.final_score)
+                    .then_with(|| {
+                        snapshot.candidates[left.candidate_index]
+                            .asset_id
+                            .cmp(&snapshot.candidates[right.candidate_index].asset_id)
+                    })
+            });
+        }
+    }
+
+    let mut scored_frames: Vec<ScoredFrame> = Vec::new();
+    let mut frame_rank_positions: HashMap<(usize, String), usize> = HashMap::new();
+    if result_level == SearchResultLevel::Frame {
+        for filter in &filtered {
+            let index = filter.candidate_index;
+            let candidate = &snapshot.candidates[index];
+            let frames = candidate_frames(candidate, filter.matched_sequence.as_deref());
+            let stage_target = understanding
+                .frame_stage
+                .as_deref()
+                .and_then(|stage| resolve_stage_target(candidate, stage, &frames));
+            for frame in &frames {
+                let has_route = lex_ranks.contains_key(&index)
+                    || text_ranks.contains_key(&index)
+                    || visual_frame_ranks.contains_key(&(index, frame.frame_key.clone()))
+                    || visual_asset_best
+                        .get(&index)
+                        .is_some_and(|(key, _)| key == &frame.frame_key);
+                if !structured_search && !has_route {
+                    continue;
+                }
+                let mut fused = 0.0f64;
+                if let Some(rank) = lex_ranks.get(&index) {
+                    fused += 1.0 / (RRF_K + *rank as f64);
+                }
+                if let Some(rank) = text_ranks.get(&index) {
+                    fused += 1.0 / (RRF_K + *rank as f64);
+                }
+                if let Some(rank) = visual_frame_ranks.get(&(index, frame.frame_key.clone())) {
+                    fused += 1.0 / (RRF_K + *rank as f64);
+                }
+                let mut reasons = lex_reasons.get(&index).cloned().unwrap_or_default();
+                if let Some(reason) = text_reasons.get(&index) {
+                    reasons.push(reason.clone());
+                }
+                let visual_sim = visual_frame_sims
+                    .get(&(index, frame.frame_key.clone()))
+                    .copied();
+                if let Some(similarity) = visual_sim {
+                    reasons.push(hit_reason(
+                        HitReasonKind::VisualVector,
+                        format!("frame:{}", frame.frame_key),
+                        format!(
+                            "visual embedding similarity {:.4} on frame {}",
+                            similarity, frame.frame_key
+                        ),
+                    ));
+                }
+                let derived_frame = candidate.derived.as_ref().and_then(|derived| {
+                    derived
+                        .frames
+                        .iter()
+                        .find(|feature| feature.frame_key == frame.frame_key)
+                });
+                let colors: &[String] = derived_frame
+                    .map(|feature| feature.dominant_colors.as_slice())
+                    .or_else(|| {
+                        candidate
+                            .derived
+                            .as_ref()
+                            .map(|d| d.dominant_colors.as_slice())
+                    })
+                    .unwrap_or(&[]);
+                let bbox = derived_frame
+                    .and_then(|feature| feature.subject_bbox)
+                    .or_else(|| candidate.derived.as_ref().and_then(|d| d.subject_bbox));
+                let evidence_base = if rerank_active {
+                    let (mut evidence, intent_reasons) = intent_evidence(
+                        candidate,
+                        &understanding,
+                        colors,
+                        bbox,
+                        Some(frame.height),
+                    );
+                    reasons.extend(intent_reasons);
+                    if let Some((target_key, source)) = &stage_target {
+                        if &frame.frame_key == target_key {
+                            let stage = understanding.frame_stage.as_deref().unwrap_or("");
+                            if !stage.is_empty() {
+                                evidence += 0.35;
+                                reasons.push(hit_reason(
+                                    HitReasonKind::Frame,
+                                    "stage",
+                                    format!(
+                                        "frame {} is the requested {} frame from {}",
+                                        frame.frame_key, stage, source
+                                    ),
+                                ));
+                            }
+                        }
+                    } else if let Some(representative) = candidate
+                        .derived
+                        .as_ref()
+                        .and_then(|d| d.representative_frame.as_ref())
+                        && &frame.frame_key == representative
+                    {
+                        evidence += 0.03;
+                        reasons.push(hit_reason(
+                            HitReasonKind::Derived,
+                            "representative_frame",
+                            format!("derived representative frame is {}", frame.frame_key),
+                        ));
+                    }
+                    if let Some(similarity) = visual_sim {
+                        evidence += 0.20 * ((similarity + 1.0) / 2.0);
+                    }
+                    if let Some(similarity) = text_sims.get(&index) {
+                        evidence += 0.08 * ((similarity + 1.0) / 2.0);
+                    }
+                    if let Some(feature) = derived_frame {
+                        let bbox_text = feature
+                            .subject_bbox
+                            .map(|rect| {
+                                format!("({},{},{},{})", rect.x, rect.y, rect.width, rect.height)
+                            })
+                            .unwrap_or_else(|| "-".to_string());
+                        reasons.push(hit_reason(
+                            HitReasonKind::Derived,
+                            "derived.frame_features",
+                            format!(
+                                "transparent_ratio={:.4} brightness={:.4} contour_ratio={:.4} visible_pixels={} subject_bbox={}",
+                                feature.transparent_ratio,
+                                feature.brightness,
+                                feature.contour_ratio,
+                                feature.visible_pixels,
+                                bbox_text
+                            ),
+                        ));
+                        evidence += 0.02;
+                    }
+                    clamp_evidence(evidence)
+                } else {
+                    0.0
+                };
+                let final_score = fused + RERANK_WEIGHT * evidence_base;
+                if rerank_active {
+                    reasons.push(hit_reason(
+                        HitReasonKind::Rerank,
+                        "score",
+                        format!(
+                            "fused={:.6} evidence={:.4} final={:.6}",
+                            fused, evidence_base, final_score
+                        ),
+                    ));
+                }
+                reasons.extend(filter.filter_reasons.clone());
+                frame_rank_positions.insert((index, frame.frame_key.clone()), frame.order);
+                scored_frames.push(ScoredFrame {
+                    candidate_index: index,
+                    frame: frame.clone(),
+                    final_score,
+                    reasons,
+                });
+            }
+        }
+        // Sort deterministically before collapsing adjacent frame hits.
+        scored_frames.sort_by(|left, right| {
+            right
+                .final_score
+                .total_cmp(&left.final_score)
+                .then_with(|| {
+                    snapshot.candidates[left.candidate_index]
+                        .asset_id
+                        .cmp(&snapshot.candidates[right.candidate_index].asset_id)
+                })
+                .then_with(|| left.frame.order.cmp(&right.frame.order))
+                .then_with(|| left.frame.frame_key.cmp(&right.frame.frame_key))
+        });
+        let mut kept: Vec<ScoredFrame> = Vec::new();
+        let mut kept_positions: HashMap<(usize, Option<String>), Vec<usize>> = HashMap::new();
+        for scored in scored_frames {
+            let key = (scored.candidate_index, scored.frame.sequence.clone());
+            let positions = kept_positions.entry(key).or_default();
+            let position = *frame_rank_positions
+                .get(&(scored.candidate_index, scored.frame.frame_key.clone()))
+                .unwrap_or(&scored.frame.order);
+            if positions
+                .iter()
+                .any(|existing| existing.abs_diff(position) <= 1)
+            {
+                continue;
+            }
+            positions.push(position);
+            kept.push(scored);
+        }
+        scored_frames = kept;
+    }
+
+    let total_matches = if result_level == SearchResultLevel::Frame {
+        scored_frames.len()
+    } else {
+        scored_assets.len()
+    };
     let offset = match &parsed.cursor {
         None => 0u64,
         Some(cursor) => decode_cursor(
@@ -1766,6 +4539,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             &parsed.query,
             &parsed.filters,
             parsed.limit,
+            result_level,
         )?,
     };
     if offset > total_matches as u64 || (offset == total_matches as u64 && offset > 0) {
@@ -1775,44 +4549,58 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
     let end = (start + parsed.limit as usize).min(total_matches);
     let has_more = end < total_matches;
     let next_cursor = if has_more {
-        let payload = cursor_payload(&parsed.query, &parsed.filters, parsed.limit, end as u64);
+        let payload = cursor_payload(
+            &parsed.query,
+            &parsed.filters,
+            parsed.limit,
+            result_level,
+            end as u64,
+        );
         Some(encode_cursor(state.library_id(), &payload))
     } else {
         None
     };
 
     let mut cards: Vec<CardWork> = Vec::with_capacity(end - start);
-    for scored_candidate in &scored[start..end] {
-        let candidate = &scoped_candidates[scored_candidate.candidate_index];
-        let facts = facts_for(candidate, scored_candidate.matched_sequence.as_deref());
-        let card = SearchCard {
-            asset_id: candidate.asset_id.clone(),
-            version_id: candidate.version.version_id.clone(),
-            asset_class: candidate.asset_class,
-            title: candidate.metadata.title.clone(),
-            summary: candidate.metadata.summary.clone(),
-            tags: candidate.metadata.tags.clone(),
-            facts,
-            matched_sequence: scored_candidate.matched_sequence.clone(),
-            matched_frame_key: None,
-            reasons: scored_candidate.reasons.clone(),
-            processing: ProcessingStatus {
-                previews: ProcessingState::Missing,
-                search_index: ProcessingState::Missing,
+    let mut top_lexical_score = 0i64;
+    if result_level == SearchResultLevel::Asset {
+        for scored in &scored_assets[start..end] {
+            let candidate = &snapshot.candidates[scored.candidate_index];
+            cards.push(build_asset_card(
+                candidate,
+                scored.candidate_index,
+                scored.matched_sequence.clone(),
+                scored.matched_frame_key.clone(),
+                scored.reasons.clone(),
                 derived_paused,
-            },
-            preview_ref: None,
-            inline_preview: None,
-        };
-        cards.push(CardWork {
-            candidate_index: scored_candidate.candidate_index,
-            card,
-        });
+            ));
+            top_lexical_score = top_lexical_score.max(scored.lexical_score);
+        }
+    } else {
+        for scored in &scored_frames[start..end] {
+            let candidate = &snapshot.candidates[scored.candidate_index];
+            cards.push(build_frame_card(
+                candidate,
+                scored.candidate_index,
+                &scored.frame,
+                scored.reasons.clone(),
+                derived_paused,
+            ));
+            top_lexical_score = top_lexical_score.max(
+                lex_scores
+                    .get(&scored.candidate_index)
+                    .copied()
+                    .unwrap_or(0),
+            );
+        }
     }
 
     let mut truncation_reasons: Vec<String> = Vec::new();
     if has_more {
         push_unique(&mut truncation_reasons, "page_limit");
+    }
+    if route_truncated {
+        push_unique(&mut truncation_reasons, "route_top_k");
     }
     let mut inline_omitted = false;
     if let Some(preview_request) = &parsed.preview
@@ -1822,17 +4610,11 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             state,
             preview_request,
             &mut cards,
-            &scoped_candidates,
+            &snapshot.candidates,
             derived_paused,
             &mut truncation_reasons,
         )?;
         inline_omitted = apply.inline_requested && apply.inline_omitted;
-    }
-    if let Some(preview_request) = &parsed.preview
-        && cards.is_empty()
-        && preview_request.inline
-    {
-        inline_omitted = false;
     }
 
     let mut final_generation = index_generation;
@@ -1843,7 +4625,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(final_generation);
         for work in &mut cards {
-            let candidate = &scoped_candidates[work.candidate_index];
+            let candidate = &snapshot.candidates[work.candidate_index];
             let previews = derived::preview_processing_state(&conn, &candidate.version.version_id)?;
             work.card.processing = ProcessingStatus {
                 previews,
@@ -1855,47 +4637,49 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
 
     let interpretation = SearchInterpretation {
         raw_query: parsed.query.clone(),
-        terms: parsed.terms.clone(),
+        terms: understanding.terms.clone(),
         explicit_filters: parsed.filters.clone(),
-        effective_filters: parsed.filters.clone(),
+        parsed_constraints: understanding.parsed_constraints.clone(),
+        effective_filters: effective_filters.clone(),
+        soft_intents: understanding.soft_intents.clone(),
+        alias_matches: understanding.alias_matches.clone(),
+        frame_stage: understanding.frame_stage.clone(),
+        frame_direction: understanding.frame_direction.clone(),
     };
 
     let mut modes_used = Vec::new();
-    if has_terms {
+    if lexical_attempt {
         modes_used.push(RetrievalMode::Lexical);
     }
-    let mut notes = vec!["semantic vectors are not configured".to_string()];
-    if total_active == 0 {
-        notes.push("no active assets in scope".to_string());
-    } else if lexical_indexed < total_active {
-        if derived_paused {
-            notes.push(
-                "derived processing is paused; lexical index may lag the authoritative catalog"
-                    .to_string(),
-            );
-        } else {
-            notes.push(
-                "lexical index is behind the authoritative catalog; authoritative fallback used"
-                    .to_string(),
-            );
-        }
+    if text_used {
+        modes_used.push(RetrievalMode::TextVector);
+    }
+    if visual_used {
+        modes_used.push(RetrievalMode::VisualVector);
+    }
+    if result_level == SearchResultLevel::Frame || understanding.frame_stage.is_some() {
+        modes_used.push(RetrievalMode::FrameIndex);
+    }
+    if rerank_active {
+        modes_used.push(RetrievalMode::Rerank);
     }
     let retrieval = RetrievalInfo {
         modes_used,
         coverage: RetrievalCoverage {
             total_active,
-            lexical_indexed,
-            text_vector_indexed: 0,
-            visual_vector_indexed: 0,
+            lexical_indexed: snapshot.lexical_indexed,
+            semantic_indexed: snapshot.semantic_indexed,
+            derived_features_indexed: snapshot.derived_features_indexed,
+            text_vector_indexed: snapshot.text_vector_indexed,
+            visual_vector_indexed: snapshot.visual_vector_indexed,
         },
         notes,
     };
 
     let items_empty = cards.is_empty();
-    let top_score = scored.get(start).map(|item| item.score).unwrap_or(0);
-    let suggestions = build_suggestions(has_terms, items_empty, top_score, &parsed.filters);
+    let suggestions = build_suggestions(&understanding, items_empty, top_lexical_score);
 
-    let truncated = has_more || inline_omitted;
+    let truncated = has_more || inline_omitted || route_truncated;
     let result = SearchResult {
         interpretation,
         items: cards.into_iter().map(|work| work.card).collect(),
@@ -1910,33 +4694,43 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
     serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
 }
 
+fn filter_value_summary(filters: &SearchFilters) -> Value {
+    serde_json::to_value(filters).unwrap_or_else(|_| json!({}))
+}
+
 fn build_suggestions(
-    has_terms: bool,
+    understanding: &Understanding,
     items_empty: bool,
-    top_score: i64,
-    filters: &SearchFilters,
+    top_lexical_score: i64,
 ) -> Vec<String> {
     let mut suggestions = Vec::new();
+    let has_terms = !understanding.terms.is_empty();
     if items_empty {
+        let explicit = filter_value_summary(&understanding.explicit_filters);
+        let effective = filter_value_summary(&understanding.effective_filters);
+        if let Some(effective_object) = effective.as_object() {
+            for (field, value) in effective_object {
+                let from_explicit = explicit
+                    .as_object()
+                    .is_some_and(|object| object.contains_key(field));
+                let rendered = store::canonical_json(value);
+                if from_explicit {
+                    suggestions.push(format!("Relax explicit filter {field}={rendered}."));
+                } else {
+                    suggestions.push(format!("Relax parsed constraint {field}={rendered}."));
+                }
+            }
+        }
         if has_terms {
             suggestions.push("Try fewer or more general query terms.".to_string());
         }
-        if has_sequence_filters(filters) {
-            suggestions.push("Relax playback_frame_count, fps or loop filters.".to_string());
-        }
-        if filters.missing_fields.is_some() {
-            suggestions.push("Remove or shorten the missing_fields filter.".to_string());
-        }
-        if filters.tags.is_some() {
-            suggestions.push("Remove or reduce required tags.".to_string());
-        }
-        if filters_present(filters) && suggestions.is_empty() {
-            suggestions.push("Relax or remove structured filters.".to_string());
+        if !understanding.soft_intents.is_empty() {
+            suggestions.push("Try a broader query or a synonym for soft intents.".to_string());
         }
         if suggestions.is_empty() {
             suggestions.push("Add descriptive keywords or tags.".to_string());
         }
-    } else if has_terms && top_score < LOW_CONFIDENCE_SCORE {
+    } else if has_terms && top_lexical_score < LOW_CONFIDENCE_SCORE {
         suggestions
             .push("Add terms from an asset title or tags to improve match confidence.".to_string());
     }
@@ -2215,6 +5009,8 @@ fn upsert_search_document_from_authority(
     };
     let filename = primary_filename(&version);
     let doc = build_lexical_doc(filename, &asset.metadata, groups);
+    let semantic = analysis::current_semantic_evidence(conn, asset_id, &version)?;
+    let semantic_json = semantic_doc_json(semantic.as_ref())?;
     let tags_json = serde_json::to_string(&doc.tags)
         .map_err(|error| db::internal_error("search tags encode", error))?;
     let aliases_json = serde_json::to_string(&doc.aliases)
@@ -2224,8 +5020,8 @@ fn upsert_search_document_from_authority(
         conn.execute(
             "INSERT INTO search_documents(
                 asset_id, version_id, metadata_revision, filename, title, summary,
-                description, tags_json, aliases_json, indexed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                description, tags_json, aliases_json, indexed_at, semantic_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(asset_id) DO UPDATE SET
                 version_id = excluded.version_id,
                 metadata_revision = excluded.metadata_revision,
@@ -2235,7 +5031,8 @@ fn upsert_search_document_from_authority(
                 description = excluded.description,
                 tags_json = excluded.tags_json,
                 aliases_json = excluded.aliases_json,
-                indexed_at = excluded.indexed_at",
+                indexed_at = excluded.indexed_at,
+                semantic_json = excluded.semantic_json",
             params![
                 asset_id,
                 version.version_id,
@@ -2247,6 +5044,7 @@ fn upsert_search_document_from_authority(
                 tags_json,
                 aliases_json,
                 now_text,
+                semantic_json,
             ],
         ),
     )?;
@@ -2304,7 +5102,10 @@ pub fn reconcile_search_index(state: &CoreState) -> Result<bool, ApiError> {
     if derived::derived_paused_conn(&conn)? {
         return Ok(false);
     }
-    if !search_index_needs_rebuild(&conn)? {
+    let flagged = store::get_setting(&conn, "search_documents_reconcile")?
+        .map(|value| value == "true")
+        .unwrap_or(false);
+    if !flagged && !search_index_needs_rebuild(&conn)? {
         return Ok(false);
     }
     let groups = load_alias_groups(&conn)?;
@@ -2331,6 +5132,7 @@ pub fn reconcile_search_index(state: &CoreState) -> Result<bool, ApiError> {
     for asset_id in asset_ids {
         upsert_search_document_from_authority(&tx, &asset_id, &groups, &now_text)?;
     }
+    store::set_setting(&tx, "search_documents_reconcile", "false")?;
     store::bump_index_generation(&tx)?;
     db::map_db("search index rebuild commit", tx.commit())?;
     Ok(true)
@@ -2342,4 +5144,164 @@ pub fn current_index_generation(conn: &Connection) -> Result<u64, ApiError> {
     Ok(store::get_setting(conn, "index_generation")?
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_groups() -> Vec<AliasGroup> {
+        let raw = [
+            (
+                "向上爆发",
+                vec!["upward_burst", "upward burst", "upward-burst"],
+            ),
+            (
+                "灰白",
+                vec!["gray", "grey", "gray-white", "grey-white", "white"],
+            ),
+            ("爆发", vec!["burst", "explosion"]),
+            ("特效", vec!["effect", "effects", "vfx", "fx"]),
+            ("透明", vec!["transparent", "transparency"]),
+            ("单次", vec!["once", "single play", "play once"]),
+            ("循环", vec!["loop", "looping"]),
+            ("向上", vec!["upward", "up", "rising"]),
+            ("向下", vec!["downward", "down", "falling"]),
+            ("角色脚下", vec!["underfoot", "character feet", "feet"]),
+            ("受击", vec!["hit", "impact"]),
+            ("反馈", vec!["feedback"]),
+            ("起始", vec!["start", "initial"]),
+            ("峰值", vec!["peak", "max"]),
+            ("消散", vec!["fade", "dissipate"]),
+            ("能量", vec!["energy"]),
+        ];
+        raw.into_iter()
+            .map(|(canonical, aliases)| AliasGroup {
+                canonical: canonical.to_string(),
+                aliases: aliases.into_iter().map(str::to_string).collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parser_extracts_multiconstraint_chinese_and_english() {
+        let groups = test_groups();
+        let zh = understand_query(
+            Some("7帧 12fps 单次 透明"),
+            &SearchFilters::default(),
+            &groups,
+        );
+        assert!(zh.terms.is_empty(), "terms: {:?}", zh.terms);
+        assert_eq!(zh.effective_filters.playback_frame_count, Some(7));
+        assert_eq!(zh.effective_filters.fps, Some(12.0));
+        assert_eq!(zh.effective_filters.loop_play, Some(false));
+        assert_eq!(zh.effective_filters.transparent, Some(true));
+
+        let en = understand_query(
+            Some("7 frames 12 FPS loop transparent"),
+            &SearchFilters::default(),
+            &groups,
+        );
+        assert_eq!(en.effective_filters.playback_frame_count, Some(7));
+        assert_eq!(en.effective_filters.fps, Some(12.0));
+        assert_eq!(en.effective_filters.loop_play, Some(true));
+        assert_eq!(en.effective_filters.transparent, Some(true));
+    }
+
+    #[test]
+    fn parser_extracts_exploratory_soft_intents_and_aliases() {
+        let groups = test_groups();
+        let understanding = understand_query(
+            Some("适合角色脚下的灰白色向上爆发特效"),
+            &SearchFilters::default(),
+            &groups,
+        );
+        assert_eq!(
+            understanding.terms,
+            vec!["角色脚下", "灰白", "向上爆发", "特效"]
+        );
+        assert_eq!(understanding.frame_direction.as_deref(), Some("up"));
+        let intents: Vec<(String, String)> = understanding
+            .soft_intents
+            .iter()
+            .map(|intent| (intent.kind.clone(), intent.value.clone()))
+            .collect();
+        assert!(intents.contains(&("color".to_string(), "gray-white".to_string())));
+        assert!(intents.contains(&("direction".to_string(), "up".to_string())));
+        assert!(intents.contains(&("effect".to_string(), "burst".to_string())));
+        assert!(intents.contains(&("scenario".to_string(), "underfoot".to_string())));
+        assert!(
+            understanding
+                .alias_matches
+                .iter()
+                .any(|alias| alias.canonical == "向上爆发" && alias.matched == "向上爆发")
+        );
+    }
+
+    #[test]
+    fn parser_explicit_filters_override_parsed_constraints() {
+        let groups = test_groups();
+        let explicit = SearchFilters {
+            transparent: Some(false),
+            playback_frame_count: Some(8),
+            ..SearchFilters::default()
+        };
+        let understanding = understand_query(Some("7帧 transparent 12fps"), &explicit, &groups);
+        assert_eq!(understanding.parsed_constraints.transparent, Some(true));
+        assert_eq!(
+            understanding.parsed_constraints.playback_frame_count,
+            Some(7)
+        );
+        assert_eq!(understanding.parsed_constraints.fps, Some(12.0));
+        assert_eq!(understanding.effective_filters.transparent, Some(false));
+        assert_eq!(
+            understanding.effective_filters.playback_frame_count,
+            Some(8)
+        );
+        assert_eq!(understanding.effective_filters.fps, Some(12.0));
+    }
+
+    #[test]
+    fn parser_dimensions_slots_modes_tags_and_stage() {
+        let groups = test_groups();
+        let source = understand_query(
+            Some("256x128 source png tag:向上爆发"),
+            &SearchFilters::default(),
+            &groups,
+        );
+        assert_eq!(source.effective_filters.width, Some(256));
+        assert_eq!(source.effective_filters.height, Some(128));
+        assert_eq!(
+            source.effective_filters.tags,
+            Some(vec!["向上爆发".to_string()])
+        );
+
+        let cell = understand_query(
+            Some("64×64 cell 8 slots grid"),
+            &SearchFilters::default(),
+            &groups,
+        );
+        assert_eq!(
+            cell.effective_filters.cell_size,
+            Some(shiori_api::Size {
+                width: 64,
+                height: 64
+            })
+        );
+        assert_eq!(cell.effective_filters.slot_count, Some(8));
+        assert_eq!(
+            cell.effective_filters.frame_structure_mode,
+            Some(FrameStructureMode::Grid)
+        );
+
+        let stage = understand_query(
+            Some("peak frame up 灰白 burst"),
+            &SearchFilters::default(),
+            &groups,
+        );
+        assert_eq!(stage.frame_stage.as_deref(), Some("peak"));
+        assert_eq!(stage.frame_direction.as_deref(), Some("up"));
+        assert!(stage.terms.iter().any(|term| term == "灰白"));
+        assert!(stage.terms.iter().any(|term| term == "burst"));
+    }
 }

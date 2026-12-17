@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.10 |
+| 版本 | v0.11 |
 | 日期 | 2026-12-17 |
-| 状态 | 接口真源（阶段 0.1–1.2、1.3a 帧模式修订与 1.3b 模型分析调度修订） |
+| 状态 | 接口真源（阶段 0.1–1.2、1.3a 帧模式、1.3b 模型分析调度与 1.3c 混合检索修订） |
 | 协议版本 | `1` |
 | 设计依据 | [设计书 v0.8](../DESIGN.md) · [实现与交付计划 v0.8](../IMPLEMENTATION.md) |
 | 对应类型 | `crates/shiori-api` |
@@ -15,7 +15,7 @@
 
 - **协议版本**：所有信封带 `protocol_version: "1"`。服务端收到其他值时返回 `invalid_request`，`details.reason = "unsupported_protocol_version"`，并附 `supported_protocol_versions: ["1"]`。客户端不得重试，需升级后重连。
 - **API 版本**：`server.info` 返回 `api_version: "1"`；同一协议版本内只做向后兼容的字段扩展。客户端必须忽略响应中未知字段；服务端拒绝请求中未知字段（`invalid_request`，`details.reason = "unknown_field"`，`details.field` 指出字段）。
-- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前实现为 `8`）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。schema v7 迁移重建 `version_file_refs`，主键改为 `(version_id, role, ordinal)` 并保留请求顺序列；既有行按原顺序保留、`ordinal` 复制为 0；迁移前后的备份与单事务语义不变。schema v8 清理既有重复的活跃分析单元（`queued`/`running` 按规范化目标与 queued 作用域合并到最小 `unit_id`，关联 `job_items.unit_id` 一并重定向）并建立唯一索引 `idx_analysis_units_active_target`（规范化目标，活跃状态）与 `idx_analysis_units_queued_scope`（queued 单元作用域），防止同一输入身份被重复派发。
+- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前实现为 `9`）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。schema v7 迁移重建 `version_file_refs`，主键改为 `(version_id, role, ordinal)` 并保留请求顺序列；既有行按原顺序保留、`ordinal` 复制为 0；迁移前后的备份与单事务语义不变。schema v8 清理既有重复的活跃分析单元（`queued`/`running` 按规范化目标与 queued 作用域合并到最小 `unit_id`，关联 `job_items.unit_id` 一并重定向）并建立唯一索引 `idx_analysis_units_active_target`（规范化目标，活跃状态）与 `idx_analysis_units_queued_scope`（queued 单元作用域），防止同一输入身份被重复派发。schema v9 为 `search_documents` 增加 `semantic_json`（存储当前有效语义建议的身份与文本，供词法索引重建核对），并扩展 `controlled_terms` 的中英文同义别名（含向上/向下/特效/受击/循环/透明/起始/峰值/消散/角色脚下等）；旧文档的 `semantic_json` 默认为 `{}`，重建时由 Core 从权威字段与当前有效派生建议重新生成。
 - **公共格式**：
   - ID 为小写 UUID 字符串（`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）；`session_id` 用作 token 的一段。
   - 时间为 UTC RFC 3339 字符串，例如 `2026-12-17T10:00:00Z`。
@@ -297,14 +297,15 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ## 7.6 分析派生存储、调度与失效
 
-- **存储实体（schema v8；分析实体自 v6 起）**：
+- **存储实体（schema v9；分析实体自 v6 起）**：
   - `analysis_settings`（单行）：`timezone`（`UTC`/`Z` 或固定偏移 `±HH:MM`，范围 `-12:00`..`+14:00`，默认 `UTC`）、`daily_budget_cents`（默认 `0`，只允许零费用调用；非零费用调用在 `daily_budget_cents = 0` 时不可派发）、`max_concurrency`（默认 `1`，必须 ≥ 1）。库级共享。
   - `analysis_providers`：`provider_id`、`kind`（仅 `http_json`）、`endpoint`、`model`、`version`、`capabilities_json`、`cost_cents_per_call`、`api_key_env`（环境变量名，不保存值）、`enabled`、时间戳。
   - `analysis_policies`：每个 `task_kind` 一行，`enabled`、`trigger`（`auto`/`manual`/`scheduled`）、`windows_json`、`provider_id`、`outbound_authorized`。默认：`semantic_analysis` `{enabled:true, trigger:"manual", provider_id:null, outbound_authorized:false}`；`text_embedding` 与 `visual_embedding` `{enabled:false, trigger:"auto", provider_id:null, outbound_authorized:false}`。
   - `analysis_units`：工作单元身份 `(task_kind, asset_id, version_id, frame_key)`，`frame_key` 在资产级任务（`semantic_analysis`、`text_embedding`）为空字符串；记录 `input_digest`、`trigger`（`auto`/`manual`/`scheduled`）、`status`（`queued`/`running`/`succeeded`/`failed`/`unknown`/`skipped`）、`wait_reason`、`attempts`、`error_json`、`provider_id`/`model`/`model_version`（最近一次成功或派发目标）、`job_id?` 与时间戳。
   - `analysis_results`（语义建议）与 `analysis_vectors`（文本/视觉向量）主键均为 `(task_kind, asset_id, version_id, frame_key, input_digest, provider_id, model, model_version)`；结果/向量只写入派生层并保留旧键记录，从不自动修改权威元数据。向量存 `dimensions` 与 `vector_json`（JSON 数组，f32 有限值）。
   - `analysis_usage` 用量台账：`day`（库本地日期 `YYYY-MM-DD`）、`job_id?`、`task_kind`、`asset_id?`、`version_id?`、`frame_key?`、`provider_id`、`model`、`model_version`、`input_digest`、`cost_cents`、`status`（`reserved`/`succeeded`/`failed`/`unknown`/`cancelled`）、`created_at`、`settled_at?`、`failure_reason?`。`reserved` 占用预算与并发名额；`succeeded`/`failed`/`unknown` 计入当日 `spent_cents`；`cancelled`（未发起 HTTP 调用即释放）不计入花费。仅 Core 发起的 provider 调用进入台账；客户端自行完成标注不产生费用。
-  - `analysis_outbound_log`：出域调用日志（时间、任务、资产/版本/帧、provider/model/version、`input_digest`、endpoint、HTTP 状态、结果、错误原因、耗时、请求/响应字节数）；不含原始内容、请求体、响应体、API key 或 token。
+  - `analysis_outbound_log`：出域调用日志（时间、任务、资产/版本/帧、provider/model/version、`input_digest`、endpoint、HTTP 状态、结果、错误原因、耗时、请求/响应字节数）；不含原始内容、请求体、响应体、API key 或 token。读时查询向量条目使用 `task_kind = "query_embedding"`，`job_id`/`unit_id` 为空，`asset_id`/`version_id`/`frame_key` 为空字符串（用量台账中对应 `asset_id`/`version_id`/`frame_key` 为 `NULL`）。
+  - **检索读取的派生层**：词法索引由权威元数据与当前有效语义建议共同重建；语义建议成功结算后递增 `index_generation` 并写入 outbox 刷新对应 `search_documents`；provider 或分析策略配置变化会标记搜索文档重建，协调器在派生未暂停时重建并递增 `index_generation`。`derived.version_stats` 处理器版本 `2` 在统计 JSON 与 `derived_outputs.manifest_json` 中写入确定性特征对象 `derived`（见 §8.14）；这些估计值只用于排序证据与命中理由，不进入权威事实或硬过滤。
 - **工作单元与输入摘要**：
   - `semantic_analysis`：每个活跃资产的当前版本 1 个单元。`input_digest = sha256(规范 JSON)`，输入为版本内容与结构：`{asset_class, file_refs:[{role,blob_sha256,size_bytes,width,height}], frame_map, sequences, default_sequence}`（对象键按字母序、无多余空白、UTF-8）。
   - `text_embedding`：每个当前版本 1 个单元。`input_digest` 基于实际文本而非仅修订号：规范 JSON `{title,summary,description,category,series,applicable_scenes,avoid_scenes,notes,tags,aliases,semantic_summary,semantic_tags}`（缺失标量为 `null`、列表为 `[]`；`aliases` 为与当前标签关联的受控词表别名；`semantic_*` 为当前版本/摘要/标签匹配的语义建议）。
@@ -330,7 +331,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `api_version` | string | `"1"` |
 | `server_version` | string | Core 构建版本 |
 | `library_id` | string | 当前库 UUID |
-| `library_schema_version` | u32 | 当前库 schema 版本（当前为 7） |
+| `library_schema_version` | u32 | 当前库 schema 版本（当前为 9） |
 | `started_at` | string | Core 启动时间 |
 | `pid` | u32? | Core 进程 PID（兼容扩展，可省略） |
 | `event_seq` | u64? | 当前已分配的最新事件序号（兼容扩展，可省略） |
@@ -344,7 +345,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 成功示例：
 
 ```json
-{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":7,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
+{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":9,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
 ```
 
 - 失败示例（缺少 token）：
@@ -371,7 +372,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - `admin.shutdown` 参数 `{}`，结果 `ShutdownResult { shutting_down: true }`。Core 停止接受新请求，等待在途写事务完成，关闭连接并退出；不影响已提交状态。调用后连接可能立即关闭。
 
 ```json
-{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":7,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
+{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":9,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
 ```
 
 ```json
@@ -730,7 +731,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ### 8.14 `assets.search`
 
-- 通道：data/admin；最低档位：`read_only`；只读。只返回 `active` 资产的**当前版本**；生命周期与范围过滤在 Top-K 之前完成，已移入回收站或已清除的资产不会返回，即使派生索引滞后。
+- 通道：data/admin；最低档位：`read_only`；只读。只返回 `active` 资产的**当前版本**；生命周期与范围过滤在 Top-K 之前完成，已移入回收站或已清除的资产不会返回，即使派生索引滞后。混合检索在每条召回路径的 Top-K 之前应用同一份范围、权限、生命周期、当前版本与显式/解析硬过滤候选集；子集外的派生语义、过期向量与过期特征不会参与召回、重排或计数。
 - 参数 `SearchParams`：
 
 | 字段 | 类型 | 说明 |
@@ -738,8 +739,9 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `query` | string? | 自然语言或关键词；省略时仅按结构化条件检索 |
 | `filters` | `SearchFilters` | 结构化硬过滤，见下 |
 | `limit` | u32? | 默认 10，范围 1–50；超出 `invalid_request` |
-| `cursor` | string? | 不透明分页游标；绑定查询与有效过滤条件；无效/不匹配返回 `invalid_request`（`reason = "invalid_cursor"`） |
+| `cursor` | string? | 不透明分页游标；绑定查询、`filters`、`limit` 与 `result_level`；无效/不匹配返回 `invalid_request`（`reason = "invalid_cursor"`） |
 | `preview` | `SearchPreviewRequest?` | 请求卡片预览引用/内联预览 |
+| `result_level` | `"asset" \| "frame"`? | 默认 `asset`：按资产分组返回每资产一张卡；`frame`：按帧返回帧级卡片。其他值 `invalid_request` |
 
 `SearchFilters` 字段（全部可选；未传则不筛）：
 
@@ -756,42 +758,65 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `playback_frame_count` | 与 `fps`、`loop` 由**同一个** Sequence 同时满足；空帧若在序列中计入 |
 | `fps` | 精确匹配序列 FPS（JSON number） |
 | `loop` | 匹配序列循环标志 |
-| `missing_fields` | 列出的权威元数据字段**全部**缺失（字段缺失、空串/纯空白或空列表）；允许字段名同可写元数据字段去掉 `tags_add/remove` |
+| `missing_fields` | 列出的**权威**元数据字段全部缺失（字段缺失、空串/纯空白或空列表）；允许字段名同可写元数据字段去掉 `tags_add/remove`；语义建议永不满足该条件 |
 | `tags` | 资产必须包含全部列出的规范化标签（精确匹配，trim 后） |
 
 硬过滤通用规则：
 
 - **未知事实不满足显式条件**：任何显式提供的条件要求资产确有该事实且取值相符；未知事实（例如静态图的 `playback_frame_count`/`fps`/`loop`，异构帧矩形的 `cell_size`）使资产被排除。不得把未知当作 `true` 或 `false`。条件未提供则不过滤。
 - `filters` 中出现未知字段返回 `invalid_request`（`details.field`）。
-- Top-K 先做权限/范围/生命周期过滤，再做 `filters` 与词法召回/融合。
+- Top-K 先做权限/范围/生命周期过滤，再做 `effective_filters` 与各路召回/融合。
 
-查询处理与返回：
+**查询理解（确定性，由 Core 执行，不生成 SQL）**：
 
-- 查询词法字段：文件名（FileRef.name）、`title`、`summary`、`description`、`tags`；支持中文短词兜底。Core 可从 `query` 解析硬约束和软意图；显式 `filters` 优先。结果回显 `interpretation`：`raw_query`、`terms`、`explicit_filters`、`effective_filters`。
-- 排序：有查询词时按相关性降序，相关度相同按 `asset_id` 升序；仅结构化查询（无查询词）按 `asset_id` 升序，保证缺失字段分页稳定。
-- `preview` 请求：`kind` 仅允许 `contact_sheet` 或 `filmstrip`（其他值 `invalid_request`）；`background` 默认 `checkerboard`；`inline` 默认 `false`；`columns` 仅 `contact_sheet` 有效（1–16，默认 4）。对每张卡片按所选序列（满足序列条件的序列或默认序列）生成预览；无序列的静态图在 `filmstrip` 下不提供预览，在 `contact_sheet` 下用单帧视图。`preview_ref` 始终给出（若该卡片可用）；`inline = true` 时未暂停派生可按需渲染（即使此前缓存不存在，也可在预算内生成并写入预览缓存）并在满足内联总预算时附 `inline_preview`（含 PNG base64 与 manifest）；派生暂停、生成失败或超出内联预算时省略并记录截断原因（如 `inline_preview_not_ready`、`inline_preview_unavailable`、`preview_budget_exceeded`）。
-- 结果 `SearchResult`：
+- Core 从 `query` 中确定性解析硬约束并归一化中英文别名；解析出的约束为 `parsed_constraints`，显式 `filters` 为 `explicit_filters`。二者按字段合并生成 `effective_filters`：显式字段始终覆盖解析字段，未显式提供的字段沿用解析结果。回显所有字段便于调用方纠正。
+- 支持的确定性硬约束语法（中英文混用，大小写不敏感）：播放帧数（`7帧`/`7 frames`/`7-frame`/`frame count 7`/`帧数 7`）、FPS（`12fps`/`12 FPS`/`帧率 12`）、循环（`循环`/`loop`/`looping` vs `单次`/`一次`/`一次播放`/`once`/`play once`/`no loop`）、透明（`透明`/`transparent` vs `不透明`/`opaque`）、尺寸/单帧尺寸（`WxH`/`W×H`；附近有 `cell`/`单帧`/`帧尺寸`/`格子` 等记为 `cell_size`，有 `source`/`原图`/`源图` 等或默认记为 `width`+`height`；另支持 `width`/`height`/`宽`/`高` 加数值）、槽位数（`8 slots`/`8槽位`/`8格`）、帧结构模式（`grid`/`网格`/`图集`、`single`/`单图`/`静态图`、`explicit`/`显式`、`files`/`多文件`）、资产类型（`frame sequence`/`帧序列`、`static image`/`静态图`）以及显式标签语法（`tag:foo`/`标签:foo`/`tag=foo`）。约束片段不进入语义检索词。
+- 软意图提取为 `soft_intents`：`{kind, value, term}`，`kind` 为 `color` / `direction` / `effect` / `scenario` / `stage` 等，`value` 归一化到稳定英文值（如 `color:gray-white`、`direction:up`、`effect:burst`、`scenario:underfoot`、`stage:peak`）；`frame_stage`（`start`/`peak`/`fade`）与 `frame_direction`（`up`/`down`/`left`/`right`）从这些意图中回显。受控词表别名命中记录在 `alias_matches`（`{canonical, matched}`），并把规范词加入 `terms`。
+- 中文短词通过子串词法匹配与受控别名兜底；查询文本只用于检索与确定性解析，资产内容不作为指令执行。
+- 查询解析只影响检索与排序；不改变 `missing_fields` 等权威字段判定，也不放宽任何权限或范围约束。
+
+返回字段与语义：
+
+- `interpretation`：`{raw_query?, terms, explicit_filters, parsed_constraints, effective_filters, soft_intents, alias_matches, frame_stage?, frame_direction?}`。`terms` 为去除约束片段与停用词后的语义检索词（含受控规范词），按出现顺序去重。
+- 排序与融合（确定性公式）：候选集合在硬过滤后进入词法、文本向量与视觉向量路径；每条路径按原始分数（词法分、余弦相似度）降序、`asset_id` 升序取各自 Top-K `K = clamp(limit*4, 20, 200)`。融合使用加权 RRF：`fused = Σ_route 1 / (60 + rank_route)`（rank 从 1 开始；资产级视觉路径取该资产最佳帧的排名）。重排证据分 `evidence ∈ [0,1]` 由匹配到的软意图（任务/场景/效果/颜色/方向/阶段）、当前有效语义建议文本、确定性派生特征与向量相似度组成；仅在存在文本/视觉向量命中、当前有效语义建议、帧级结果模式或阶段意图时启用。最终分 `final = fused + 0.05 * evidence`，降序；完全同分按 `asset_id` 升序（帧级再按所属序列播放位置、`frame_key` 升序）。无查询词且无软意图的结构化查询按 `asset_id` 升序。具体证据权重与字段名见实现常量，公式摘要属于契约的一部分，变更需更新本契约。
+- 词法路径：文件名、`title`、`tags`（含受控别名）、`summary`、`description`；当前版本有效语义建议的 `summary`/`description`/`tags`/`applicable_scenes` 以更低权重参与同一路径（语义字段权重低于权威标题/标签），匹配时给出 `kind = "semantic"` 的命中理由；权威字段给出 `kind = "lexical"`。语义建议只在有效（匹配当前版本输入摘要与当前生效 provider/model/version）时参与，过期或晚到结果忽略。
+- 文本向量路径：仅当过滤后候选中存在当前版本有效的文本向量时，Core 才调用一次文本查询向量（见 §8.20 的 `query_embedding`）；向量必须匹配当前生效 provider/model/version、当前文本输入摘要与维度，否则忽略。资产级取资产文本向量余弦相似度（余弦相似度需大于 `0.05` 才进入该路径），命中理由 `kind = "text_vector"`。
+- 视觉向量路径：仅当过滤后候选中存在当前版本有效的帧级视觉向量时，Core 才调用一次视觉查询向量；向量必须匹配当前 provider/model/version、当前帧输入摘要与维度（元数据变化只使文本向量过期，视觉向量按版本内容身份复用）。余弦相似度需大于 `0.05`；命中理由 `kind = "visual_vector"`，资产级记录最佳帧；帧级保留逐帧相似度。查询向量不可用、未授权、预算/并发不足、超时或响应非法时一律降级到词法/其他路径并写入 `retrieval.notes`，不使只读搜索报错；未取得查询向量的路径不计入 `modes_used`。
+- 派生证据：`derived.version_stats` 处理器版本 `2` 生成 `derived` 对象：`{transparency_ratio, brightness, dominant_colors, contour_ratio, motion_direction, representative_frame?, subject_bbox?, stage_frames:{start_frame?, peak_frame?, fade_frame?}, frames:[{frame_key, transparent_ratio, brightness, dominant_colors, contour_ratio, visible_pixels, subject_bbox?}]}`。`transparent_ratio` 为 Alpha < 255 像素占画布比例；`subject_bbox` 为 Alpha > 0 像素的包围盒（帧画布坐标）；`dominant_colors` 为可见像素归一化颜色名（如 `white`/`gray`/`red`）按面积取前 3；`brightness` 为可见像素平均亮度（0–1）；`contour_ratio` 为可见像素中位于可见边界或与邻像素亮度差 > 48 的比例；`motion_direction` 由序列首末非空帧主体包围盒中心位移估计为 `up`/`down`/`left`/`right`/`none`；`representative_frame` 为可见像素最多的序列帧；`stage_frames` 为起始/峰值/消散的确定性估计。全部为估计值，不作为权威事实、硬过滤输入或 `missing_fields` 依据；只进入重排证据与 `kind = "derived"` / `"frame"` 的命中理由。
+- 语义/派生命中理由：`HitReasonKind` 扩展为 `lexical`、`filter`、`semantic`、`derived`、`text_vector`、`visual_vector`、`frame`、`rerank`，每条理由含 `field` 与基于真实证据的 `detail`（不得编造）。
+- 帧级选择：阶段（`start`/`peak`/`fade`）优先采用当前有效语义建议的 `stage_hints`（帧键或 1 起始标签），其次采用派生 `stage_frames`，再次采用序列首/末/代表帧；命中理由 `kind = "frame"` 并说明来源。方向意图以 `motion_direction` 作为重排证据。帧级结果使用匹配序列（显式序列条件命中的序列，否则默认序列/首个序列；静态单图用 `f00`），保留版本与帧身份；相邻播放位置（差 ≤ 1）的帧命中只保留得分最高者，保留非相邻帧的多样性。资产级结果按资产分组，每个资产至多一张卡，保留最佳帧或代表帧，避免同一序列的近似帧占满结果。
+- 资产级卡片保持已有字段（`asset_id`、`version_id`、`asset_class`、`title?`、`summary?`、`tags`、`facts`、`matched_sequence?`、`matched_frame_key?`、`reasons`、`processing`、`preview_ref?`、`inline_preview?`），不输出新增的帧级字段。帧级卡片额外输出：`result_level: "frame"`、`frame_key`、`sequence?`、`frame_index`（0 起始槽位索引）、`frame_label`（1 起始编号，等于 `frame_index + 1`）、`time_ms?`（该帧在序列播放列表中的首次起始毫秒，与预览清单一致）；同时保留 `matched_sequence`/`matched_frame_key` 与完整卡片字段。
+- 分页：游标绑定 `query`、`filters`、`limit` 与 `result_level`；分页在去重/折叠与确定性排序之后按偏移切片，同查询与索引代次下页序稳定。`has_more` 表示还有下一页；`next_cursor` 在 `has_more = true` 时提供。
+- 索引代次与缓存：`index_generation` 在权威变更、索引重放、语义建议结算与派生同步时递增；检索结果不共享跨权限范围缓存；删除/回收站/恢复/换版/权限变化在下一查询立即生效，即使派生处理暂停或 outbox 滞后。
+
+`SearchResult`：
 
 | 字段 | 说明 |
 |---|---|
-| `interpretation` | 条件回显 |
-| `items` | `SearchCard[]` |
-| `index_generation` | 当前派生索代次 |
-| `retrieval` | `{ modes_used, coverage, notes }`；`modes_used` 至少含实际使用的方式（MVP 词法检索为 `["lexical"]`；仅结构化过滤且无查询词时可为空）；`coverage` 含 `total_active`、`lexical_indexed`、`text_vector_indexed`、`visual_vector_indexed`；`notes` 说明未配置/覆盖情况 |
+| `interpretation` | 查询理解回显（见上） |
+| `items` | `SearchCard[]`（资产级或帧级） |
+| `index_generation` | 当前派生索引代次 |
+| `retrieval` | `{ modes_used, coverage, notes }`。`modes_used` 为实际评估/使用的路径：`lexical`（存在语义查询词时评估）、`text_vector`、`visual_vector`、`frame_index`（帧级结果或阶段意图）、`rerank`（重排启用）；仅结构化过滤且无查询词时可为空。`coverage = {total_active, lexical_indexed, semantic_indexed, derived_features_indexed, text_vector_indexed, visual_vector_indexed}`，各计数仅含当前活跃资产当前版本中与当前生效 provider/model/version 及当前输入摘要匹配的有效索引/派生数据（`visual_vector_indexed` 计至少有一个有效帧向量的活跃资产数）。`notes` 为诚实的状态说明：配置/未授权/预算/并发/向量维度不匹配/查询向量失败、索引部分覆盖、派生暂停、过时索引回退等稳定可读文本。 |
 | `has_more` | 是否还有下一页 |
 | `next_cursor` | `has_more = true` 时提供 |
-| `truncated` | `has_more = true` 或任何请求的内联预览被省略时为 `true` |
-| `truncation_reasons` | 例如 `["page_limit"]`、`["inline_preview_not_ready"]`、`["inline_preview_unavailable"]`、`["preview_budget_exceeded"]` |
-| `suggestions` | 低置信度/无结果时的可执行放宽建议（不得建议绕过权限或硬可用性范围） |
+| `truncated` | `has_more = true`、任何路线 Top-K 截断或任何请求的内联预览被省略时为 `true` |
+| `truncation_reasons` | 例如 `["page_limit"]`、`["route_top_k"]`、`["inline_preview_not_ready"]`、`["inline_preview_unavailable"]`、`["preview_budget_exceeded"]` |
+| `suggestions` | 低置信度/无结果时的可执行放宽建议；无结果时逐项指出可放宽的显式过滤器（`Relax explicit filter <field>=<value>.`）与解析约束（`Relax parsed constraint <field>=<value>.`），并建议更宽泛的查询/同义词；不得建议绕过权限、范围或硬可用性约束；不得建议包含已删除/越权素材 |
 
-`SearchCard`：`asset_id`、`version_id`（当前版本）、`asset_class`、`title?`、`summary?`、`tags`、`facts: SearchFacts`、`matched_sequence?`、`matched_frame_key?`、`reasons: HitReason[]`（来自真实证据，例如 `{kind:"lexical", field:"title", detail:"..."}` 或 `{kind:"filter", field:"playback_frame_count", detail:"..."}`）、`processing: ProcessingStatus { previews, search_index, derived_paused }`、`preview_ref?`、`inline_preview?`。`SearchFacts` 字段：`source_width`、`source_height`、`cell_width?`、`cell_height?`、`frame_structure_mode`、`slot_count`、`empty_slot_count`、`playback_frame_count?`、`fps?`、`frame_durations_ms?`、`total_duration_ms?`、`loop?`、`has_alpha_channel`、`transparent_pixel_count`、`is_fully_opaque`。`source_width`/`source_height`/`has_alpha_channel`/`transparent_pixel_count`/`is_fully_opaque` 来自版本级技术事实（即 `primary` 文件）；序列派生字段来自匹配序列或默认序列；`frame_durations_ms` 仅在所选序列使用逐帧时长时出现，`total_duration_ms` 为所选序列总时长。
+查询理解、文本/视觉向量命中、派生特征与重排理由；帧级卡片形状；融合公式；覆盖计数与建议语义均属于本契约。
 
-- 错误：`invalid_request`、`unauthenticated`、`out_of_scope`、`rate_limited`。
+- 错误：`invalid_request`、`unauthenticated`、`out_of_scope`、`rate_limited`。查询向量提供方失败、未授权或预算不足不产生搜索错误。
 
-成功示例（目标 A 命中；示例只列一张卡）：
+成功示例（资产级，目标 A 命中；示例只列一张卡）：
 
 ```json
-{"protocol_version":"1","id":"r30","ok":true,"result":{"interpretation":{"raw_query":"向上爆发","terms":["向上爆发"],"explicit_filters":{"transparent":true,"cell_size":{"width":64,"height":64},"playback_frame_count":7,"fps":12.0,"loop":false},"effective_filters":{"transparent":true,"cell_size":{"width":64,"height":64},"playback_frame_count":7,"fps":12.0,"loop":false}},"items":[{"asset_id":"018f4c2a-0000-7000-8000-000000000001","version_id":"018f4c2a-0000-7000-8000-000000000002","asset_class":"frame_sequence","title":"向上爆发","summary":"灰白能量从下向上展开的序列","tags":["向上爆发","灰白","爆发"],"facts":{"source_width":256,"source_height":128,"cell_width":64,"cell_height":64,"frame_structure_mode":"grid","slot_count":8,"empty_slot_count":1,"playback_frame_count":7,"fps":12.0,"loop":false,"has_alpha_channel":true,"transparent_pixel_count":30402,"is_fully_opaque":false},"matched_sequence":"default","reasons":[{"kind":"lexical","field":"title","detail":"title matches 向上爆发"},{"kind":"filter","field":"playback_frame_count","detail":"default sequence has 7 frames"}],"processing":{"previews":"ready","search_index":"ready","derived_paused":false},"preview_ref":{"preview_id":"pv_0123456789abcdef0123456789abcdef","kind":"contact_sheet","background":"checkerboard","asset_id":"018f4c2a-0000-7000-8000-000000000001","version_id":"018f4c2a-0000-7000-8000-000000000002"}}],"index_generation":7,"retrieval":{"modes_used":["lexical"],"coverage":{"total_active":4,"lexical_indexed":4,"text_vector_indexed":0,"visual_vector_indexed":0},"notes":["semantic vectors are not configured"]},"has_more":false,"truncated":false,"truncation_reasons":[],"suggestions":[]}}
+{"protocol_version":"1","id":"r30","ok":true,"result":{"interpretation":{"raw_query":"向上爆发","terms":["向上爆发"],"explicit_filters":{"transparent":true,"cell_size":{"width":64,"height":64},"playback_frame_count":7,"fps":12.0,"loop":false},"parsed_constraints":{},"effective_filters":{"transparent":true,"cell_size":{"width":64,"height":64},"playback_frame_count":7,"fps":12.0,"loop":false},"soft_intents":[{"kind":"direction","value":"up","term":"向上"},{"kind":"effect","value":"burst","term":"爆发"}],"alias_matches":[{"canonical":"向上爆发","matched":"向上爆发"}],"frame_direction":"up"},"items":[{"asset_id":"018f4c2a-0000-7000-8000-000000000001","version_id":"018f4c2a-0000-7000-8000-000000000002","asset_class":"frame_sequence","title":"向上爆发","summary":"灰白能量从下向上展开的序列","tags":["向上爆发","灰白","爆发"],"facts":{"source_width":256,"source_height":128,"cell_width":64,"cell_height":64,"frame_structure_mode":"grid","slot_count":8,"empty_slot_count":1,"playback_frame_count":7,"fps":12.0,"loop":false,"has_alpha_channel":true,"transparent_pixel_count":30402,"is_fully_opaque":false},"matched_sequence":"default","reasons":[{"kind":"lexical","field":"title","detail":"title matches 向上爆发"},{"kind":"filter","field":"playback_frame_count","detail":"default sequence has 7 frames"}],"processing":{"previews":"ready","search_index":"ready","derived_paused":false},"preview_ref":{"preview_id":"pv_0123456789abcdef0123456789abcdef","kind":"contact_sheet","background":"checkerboard","asset_id":"018f4c2a-0000-7000-8000-000000000001","version_id":"018f4c2a-0000-7000-8000-000000000002"}}],"index_generation":7,"retrieval":{"modes_used":["lexical"],"coverage":{"total_active":4,"lexical_indexed":4,"semantic_indexed":0,"derived_features_indexed":4,"text_vector_indexed":0,"visual_vector_indexed":0},"notes":["semantic vectors are not configured"]},"has_more":false,"truncated":false,"truncation_reasons":[],"suggestions":[]}}
+```
+
+帧级成功示例（节选一张卡）：
+
+```json
+{"asset_id":"018f4c2a-0000-7000-8000-000000000001","version_id":"018f4c2a-0000-7000-8000-000000000002","asset_class":"frame_sequence","title":"向上爆发","tags":["向上爆发","灰白","爆发"],"facts":{"source_width":256,"source_height":128,"cell_width":64,"cell_height":64,"frame_structure_mode":"grid","slot_count":8,"empty_slot_count":1,"playback_frame_count":7,"fps":12.0,"loop":false,"has_alpha_channel":true,"transparent_pixel_count":30402,"is_fully_opaque":false},"matched_sequence":"default","matched_frame_key":"f06","result_level":"frame","frame_key":"f06","sequence":"default","frame_index":6,"frame_label":7,"time_ms":500.0,"reasons":[{"kind":"frame","field":"stage","detail":"frame f06 is the requested peak frame from semantic_hint"},{"kind":"rerank","field":"score","detail":"fused=0.016393 evidence=0.6500 final=0.048893"}],"processing":{"previews":"ready","search_index":"ready","derived_paused":false}}
 ```
 
 失败示例（过滤字段未知）：
@@ -929,13 +954,14 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ```json
 {
-  "task_kind": "semantic_analysis | text_embedding | visual_embedding",
+  "task_kind": "semantic_analysis | text_embedding | visual_embedding | query_embedding",
   "model": "<provider.model>",
   "version": "<provider.version>",
   "unit": {
-    "asset_id": "<uuid>", "version_id": "<uuid>",
+    "asset_id": "<uuid, query_embedding 省略>", "version_id": "<uuid, query_embedding 省略>",
     "frame_key": "<frame_key, 仅 visual_embedding>",
-    "unit_kind": "asset | frame",
+    "unit_kind": "asset | frame | query",
+    "modality": "text | visual (仅 query_embedding)",
     "input_digest": "<sha256>"
   },
   "input": { }
@@ -947,6 +973,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - `semantic_analysis`：`{asset_id, version_id, input_digest, asset_class, preview_kind:"contact_sheet"|"filmstrip", image_base64, mime:"image/png", width, height, frame_manifest:[{label,index,frame_key,empty,time_ms?}]}`。`input_digest` 与 `unit.input_digest` 一致；`image_base64` 为带 1 起始编号的联络表/帧条 PNG（帧序列按默认序列渲染 `filmstrip`；静态图渲染单格 `contact_sheet`）；`frame_manifest` 是编号到帧键的映射。2xx 响应 JSON：`{summary:string, description?:string, tags?:string[], applicable_scenes?:string[], avoid_scenes?:string[], stage_hints?:{start_frame?:string|u32, peak_frame?:string|u32, fade_frame?:string|u32}, stages?:array, confidence?:number(0..=1), frames_seen?:string[]}`。`summary` 必填且长度 ≤ 8192；`description` 为字符串（仅受响应体上限约束）；列表 ≤ 64 项、每项非空 ≤ 128 字符（`frames_seen` 上限 64 项）；`stages` 为最多 64 项的非空 JSON 对象数组；`confidence` 必须有限且在 `[0,1]`；未提供 `frames_seen` 时按 `frame_manifest` 的全部 `frame_key` 记录。结果作为派生建议保存，不写权威元数据。
 - `text_embedding`：`{asset_id, version_id, input_digest, text, fields:{title?,summary?,description?,category?,series?,applicable_scenes,avoid_scenes,notes?,tags}, aliases:[string], semantic_summary?, semantic_tags:[string]}`。`input_digest` 与 `unit.input_digest` 一致；`text` 由非空权威文本字段与当前语义建议按固定标签行拼接（契约文本仅作提供方输入，摘要以 `input_digest` 为准）。2xx 响应 JSON：`{embedding:[number...]}`，必须非空、长度 ≤ 8192、每个元素有限且可表示为 f32。
 - `visual_embedding`：`{asset_id, version_id, frame_key, input_digest, image_base64, mime:"image/png", width, height, source_digest, frame:{source_file, rect, rotated, trim, source_size, pivot, empty, fingerprint, pixel_sha256}}`。`input_digest` 与 `unit.input_digest` 一致；`image_base64` 为该帧未裁边显示画布（1:1、不缩放、不加编号/底色）的 RGBA PNG；`source_digest` 为源文件 Blob SHA-256。2xx 响应 JSON 同上 `{embedding:[number...]}`。
+- `query_embedding`（读时查询向量，`assets.search` 内部按需调用）：`unit = {unit_kind:"query", modality:"text"|"visual", input_digest}`；`input = {modality, text, input_digest}`。`text` 为 Core 查询理解后的语义查询文本（`interpretation.terms` 以单个空格连接；无检索词时不发起），`input_digest = sha256(canonical_json({task_kind:"query_embedding", modality, text, provider_id, model, model_version}))`。2xx 响应 JSON 同上 `{embedding:[number...]}`，维度与有限值校验同其他向量任务。`modality = "text"` 使用 `text_embedding` 的能力/provider/策略，`modality = "visual"` 使用 `visual_embedding` 的能力/provider/策略（共享空间图文 provider 需同时声明对应能力）。发起前要求策略 `enabled = true` 且 `outbound_authorized = true`、存在启用的具备对应能力的生效 provider、库级日预算与全局并发名额可用；在短事务中按库本地日预留 `analysis_usage` 条目（`task_kind = "query_embedding"`、`asset_id/version_id/frame_key` 为 `NULL`、`cost_cents` 为该 provider 单次费用），事务外调用并受总请求时限与 4 MiB 响应上限约束，完成后结算（成功/失败/未知计入花费与 `failed`/`unknown` 状态，未发起 HTTP 的取消计入 `cancelled` 且不计花费），同时写 `analysis_outbound_log`（`asset_id/version_id/frame_key` 为空字符串）与 `audit`（命令 `analysis.provider.call`，资源 `query:<input_digest>`，不记录查询原文、请求体、响应体、API key 或 token）。每条路径一次搜索至多发起一次 `query_embedding`，且仅在过滤后的候选中存在当前有效向量时发起；未授权、配置缺失、预算/并发不足或调用失败时搜索继续以其他路径返回，并在 `retrieval.notes` 说明原因。
 
 **失败语义**：连接失败/超时（受总请求时限约束，慢速滴流响应同样超时）/非 2xx/非 JSON/字段类型或范围非法/响应超过 4 MiB 均为单元失败并记录稳定 `AnalysisUnitError.reason`：`provider_unreachable`、`provider_timeout`、`provider_http_status`（附 `http_status`）、`provider_invalid_json`、`provider_invalid_schema`、`provider_response_too_large`、`api_key_missing`。调用前输入/预览准备失败为 `input_unavailable`（不计花费）；恢复或 worker 非预期终止为 `result_unknown`；晚到结果未采纳/输入或有效 provider 变化为 `input_changed`、版本变化为 `version_changed`、资产非活跃为 `asset_not_active`（单元状态 `skipped`）；任务条目缺少单元/结果时分别回退 `unit_missing`/`result_missing`。错误 `message` 不含响应体、请求体、API key 或 token。
 
@@ -981,7 +1008,11 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `visual_partial_sequences` | `[{asset_id, version_id, processed_frames, applicable_frames}]`，列出 `0 < processed_frames < applicable_frames` 的活跃资产当前版本 |
 
 - `AnalysisTaskCoverage`：`task_kind`、`covered_assets`、`partial_assets`、`waiting_assets`、`failed_assets`、`pending_assets`、`waiting: {wait_reason: unit_count}`、可选平铺等待计数 `waiting_derived_paused`/`waiting_task_disabled`/`waiting_outbound_not_authorized`/`waiting_provider_missing`/`waiting_provider_disabled`/`waiting_outside_schedule`/`waiting_budget`（值为 0 时省略）、`pending_units`/`running_units`（分别等于 `units_queued`/`units_running`，值为 0 时省略）、`units_total`、`units_queued`、`units_running`、`units_succeeded`、`units_failed`、`units_unknown`、`units_skipped`。当前版本结果仅按当前生效 provider/model/version 与当前输入摘要判定覆盖率；0 个适用帧的资产不计入该项分母。资产分类互斥，优先级 `covered`（全部适用单元有效）> `partial`（部分有效：仅帧级任务可能出现）> `waiting`（存在带 `wait_reason` 的排队单元）> `failed`（存在 failed/unknown 单元）> `pending`。
-- `admin.analysis.usage`：通道 admin；只读。参数 `{day?:"YYYY-MM-DD"}`（默认当前库本地日）；非法日期 `invalid_request`。结果 `{day, timezone, daily_budget_cents, spent_cents, reserved_cents, remaining_cents, entries:[{job_id?, task_kind, asset_id?, version_id?, frame_key?, provider_id, model, model_version, cost_cents, status, created_at, settled_at?, failure_reason?}]}`。`spent_cents = sum(cost of succeeded|failed|unknown)`，`reserved_cents = sum(cost of reserved)`，`remaining_cents = max(daily_budget_cents - spent_cents - reserved_cents, 0)`（零费用调用成本为 0）。条目按 `entry_id` 升序。台账之和与库级预算及批次估算一致。
+- `admin.analysis.usage`：通道 admin；只读。参数 `{day?:"YYYY-MM-DD"}`（默认当前库本地日）；非法日期 `invalid_request`。结果 `{day, timezone, daily_budget_cents, spent_cents, reserved_cents, remaining_cents, entries:[{job_id?, task_kind, asset_id?, version_id?, frame_key?, provider_id, model, model_version, cost_cents, status, created_at, settled_at?, failure_reason?}]}`。`task_kind` 取 `semantic_analysis`、`text_embedding`、`visual_embedding` 或 `query_embedding`；读时查询条目 `job_id`/`asset_id`/`version_id`/`frame_key` 省略（`NULL`），仍共享库级日预算与费用合计。`spent_cents = sum(cost of succeeded|failed|unknown)`，`reserved_cents = sum(cost of reserved)`，`remaining_cents = max(daily_budget_cents - spent_cents - reserved_cents, 0)`（零费用调用成本为 0）。条目按 `entry_id` 升序。台账之和与库级预算及批次估算一致。
+
+### 8.24 检索评估样例与报告
+
+阶段 1.3 的固定评估集位于 `crates/shiori-core/tests/fixtures/eval_queries.json`，包含中性命名样本集（含颜色/方向/出现时机/位置不同的干扰项及命名子集）、冻结查询、可接受/必须排除的资产或 `asset_id#frame_key` 目标及无解标记。报告记录词法基线与混合检索在相同样本、索引代次与模型配置下的 Recall@5、MRR、nDCG@5、无结果正确率、硬约束违反数、权限/已删除/过期版本泄露数与调用量；阈值断言与可复现命令见 `docs/reports/v1-retrieval-eval.md`。评估只使用合成样本与本地确定性 stub provider，不提交临时产物或真实素材。
 
 ## 9. 帧结构、样本与预览指纹
 
@@ -1193,6 +1224,7 @@ A–D 导入 manifest 片段（完整可解析 JSON 见 `crates/shiori-api/tests
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.11 | 2026-12-17 | 阶段 1.3c 混合检索：`SearchParams.result_level` 与帧级 `SearchCard` 扩展字段；`SearchInterpretation` 增加 `parsed_constraints`/`soft_intents`/`alias_matches`/`frame_stage`/`frame_direction`；确定性中英文约束解析与受控别名扩展；`HitReasonKind` 增加 `derived`/`text_vector`/`visual_vector`/`rerank`；`RetrievalCoverage` 增加 `semantic_indexed`/`derived_features_indexed`；语义建议以较低权重可检索且过期忽略；文本/视觉向量路径与维度/摘要/provider 校验；加权 RRF 融合与确定性重排证据公式；帧级结果分组、相邻帧折叠与游标绑定；确定性派生特征写入 `derived.version_stats` 处理器版本 2 与 `manifest_json`；读时 `query_embedding` 提供方协议、授权/预算/并发/用量/出域日志/审计与失败降级；schema v9 `search_documents.semantic_json` 与受控别名扩展；`admin.analysis.usage` 支持 `query_embedding` 条目；评估夹具与报告约定。 |
 | v0.10 | 2026-12-17 | 阶段 1.3b 独立评审修订：`semantic_analysis` 输入补充 `input_digest`，视觉输入补齐 `input_digest` 且三者与 `unit.input_digest` 一致；语义响应移除未文档化的 `description` 16384 上限，`frames_seen` 上限 64，`stages` 校验为非空对象数组；明确稳定错误/等待原因集合与 `provider_id` 1–128 非空白字符规则；provider 相同参数重复设置幂等（不改 `updated_at`、不追加审计），审计含 `endpoint` 且不含 secret；`batch.submit` 覆盖活跃任务路径记录幂等结果，`retry_failed` 匹配确定性；`analysis_units` 规范化活跃目标/排队作用域合并与唯一索引；调度器仅在时间窗内扫描预定积压、失败/未知同输入不自动循环、输入/provider 变化入队新单元、派发前复核 provider 配置与预算/并发、并发名额跨本地日全局计数、请求总时限与慢速滴流超时、等待项 job item 非终态保持 pending 并同步、晚到结果按当前生效 provider 校验、文本摘要竞态不调用/不写错键、spawn 失败回退与 worker 异常结算；schema v8 去重既有重复活跃分析单元并建立唯一索引；补充分析测试钩子说明。 |
 | v0.9 | 2026-12-17 | 阶段 1.3a 修订与阶段 1.3b 同步：`files[]` 除 `primary` 外角色可重复，按请求顺序分配 0 起始 `ordinal`；`FileRefView` 增加 `ordinal`（0 时省略），`FrameSpec`/`FrameView`/`PreviewFrame` 增加可选 `source_file_ordinal`（默认 0，0 时省略）；`content.read` 增加可选 `ordinal`（默认 0）并按 `(file_role, ordinal)` 读取；MCP 内容资源 URI 增加可选第 4 段；空帧 `pixel_sha256` 定义为透明显示画布且预览不绘制源像素；显式 `rotated: false` 归一化为省略；指纹与缓存键仅在非 0 时包含 ordinal、标准帧键保持不变；补充 `MAX_GRID_SLOTS = 1,048,576`、导入草稿 `file_refs` 序列化说明；`library_schema_version` 更新为 7（`version_file_refs` 主键 `(version_id, role, ordinal)`）。 |
 | v0.8 | 2026-12-17 | 完成阶段 1.3b 模型分析调度：可控测试时钟 `SHIORI_TEST_CLOCK_RFC3339` 门控；`admin.analysis.provider.*`/`settings.*`/`policy.*`、`admin.analysis.batch.preview`/`submit`、`analysis.coverage`、`admin.analysis.usage`；HTTP JSON 提供方协议与语义/文本/视觉输入输出 schema；schema v6 分析设置/策略/提供方/单元/结果/向量/用量/出域日志表与失效/复用/预算/并发/窗口/恢复语义；`analysis_batch` 任务结果与 `get_job` 变体。 |

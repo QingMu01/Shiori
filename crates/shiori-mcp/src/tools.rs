@@ -127,7 +127,11 @@ fn format_reason(reason: &HitReason) -> String {
         shiori_api::HitReasonKind::Lexical => "lexical",
         shiori_api::HitReasonKind::Filter => "filter",
         shiori_api::HitReasonKind::Semantic => "semantic",
+        shiori_api::HitReasonKind::Derived => "derived",
+        shiori_api::HitReasonKind::TextVector => "text_vector",
+        shiori_api::HitReasonKind::VisualVector => "visual_vector",
         shiori_api::HitReasonKind::Frame => "frame",
+        shiori_api::HitReasonKind::Rerank => "rerank",
     };
     format!("{}:{} - {}", kind, reason.field, reason.detail)
 }
@@ -165,6 +169,30 @@ fn format_card(index: usize, card: &SearchCard) -> String {
     }
     if let Some(frame_key) = &card.matched_frame_key {
         lines.push(format!("matched_frame_key: {frame_key}"));
+    }
+    if let Some(level) = card.result_level {
+        lines.push(format!(
+            "result_level: {}",
+            match level {
+                shiori_api::SearchResultLevel::Asset => "asset",
+                shiori_api::SearchResultLevel::Frame => "frame",
+            }
+        ));
+    }
+    if let Some(frame_key) = &card.frame_key {
+        lines.push(format!("frame_key: {frame_key}"));
+    }
+    if let Some(sequence) = &card.sequence {
+        lines.push(format!("sequence: {sequence}"));
+    }
+    if let Some(frame_index) = card.frame_index {
+        lines.push(format!("frame_index: {frame_index}"));
+    }
+    if let Some(frame_label) = card.frame_label {
+        lines.push(format!("frame_label: {frame_label}"));
+    }
+    if let Some(time_ms) = card.time_ms {
+        lines.push(format!("time_ms: {time_ms}"));
     }
     if !card.reasons.is_empty() {
         let reasons = card

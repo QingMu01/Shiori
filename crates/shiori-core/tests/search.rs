@@ -361,6 +361,7 @@ fn search(
         limit,
         cursor,
         preview,
+        result_level: None,
     })
 }
 
@@ -1679,11 +1680,18 @@ fn facets_counts_unknowns_aliases_ordering_and_validation() {
     assert_eq!(tags["爆发"].0, 4);
     assert_eq!(
         tags["向上爆发"].1,
-        vec!["upward_burst".to_string(), "upward burst".to_string()]
+        vec![
+            "upward_burst".to_string(),
+            "upward burst".to_string(),
+            "upward-burst".to_string()
+        ]
     );
     assert!(tags["灰白"].1.iter().any(|alias| alias == "gray"));
     assert!(tags["灰白"].1.iter().any(|alias| alias == "grey"));
-    assert_eq!(tags["爆发"].1, vec!["burst".to_string()]);
+    assert_eq!(
+        tags["爆发"].1,
+        vec!["burst".to_string(), "explosion".to_string()]
+    );
     assert_eq!(by_name["tags"].unknown_count, 0);
     assert_eq!(
         by_name["tags"].value_type,

@@ -62,6 +62,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     "filters": search_filters_schema(),
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
                     "cursor": { "type": "string" },
+                    "result_level": { "type": "string", "enum": ["asset", "frame"] },
                     "preview": {
                         "type": "object",
                         "additionalProperties": false,

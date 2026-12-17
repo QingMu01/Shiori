@@ -62,6 +62,27 @@ enum Commands {
         #[command(subcommand)]
         command: PreviewCommands,
     },
+    /// Search active assets by query and structured filters
+    Search {
+        /// Natural-language or keyword query
+        #[arg(value_name = "QUERY")]
+        query: Option<String>,
+        /// Filters as a JSON object, or a path to a JSON file
+        #[arg(long, value_name = "JSON_OR_FILE", conflicts_with = "filters_file")]
+        filters: Option<String>,
+        /// Path to a JSON filters file
+        #[arg(long, value_name = "FILE")]
+        filters_file: Option<PathBuf>,
+        /// Maximum number of results (1-50)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Result granularity: asset or frame
+        #[arg(long, default_value = "asset", value_name = "asset|frame")]
+        result_level: String,
+        /// Opaque pagination cursor
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     /// Manage model analysis providers, settings, policies, batches and coverage
     Analysis {
         #[command(subcommand)]
@@ -412,6 +433,25 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
             JobCommands::Get { job_id } => cmd_job_get(&runtime_dir, cli.json, job_id),
         },
         Commands::Analysis { command } => cmd_analysis(&runtime_dir, cli.json, command),
+        Commands::Search {
+            query,
+            filters,
+            filters_file,
+            limit,
+            result_level,
+            cursor,
+        } => cmd_search(
+            &runtime_dir,
+            cli.json,
+            SearchArgs {
+                query,
+                filters,
+                filters_file,
+                limit,
+                result_level,
+                cursor,
+            },
+        ),
         Commands::Preview { command } => match command {
             PreviewCommands::Get {
                 asset_id,
@@ -1901,4 +1941,167 @@ fn cmd_analysis(
             Ok(())
         }
     }
+}
+
+struct SearchArgs {
+    query: Option<String>,
+    filters: Option<String>,
+    filters_file: Option<PathBuf>,
+    limit: Option<u32>,
+    result_level: String,
+    cursor: Option<String>,
+}
+
+fn load_search_filters(args: &SearchArgs) -> Result<Option<Value>, CliError> {
+    if let Some(path) = &args.filters_file {
+        let bytes = fs::read(path).map_err(|error| {
+            CliError::new(format!(
+                "failed to read filters {}: {error}",
+                path.display()
+            ))
+        })?;
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|error| CliError::new(format!("filters file is not valid JSON: {error}")))?;
+        if !value.is_object() {
+            return Err(CliError::new("filters must be a JSON object"));
+        }
+        return Ok(Some(value));
+    }
+    if let Some(raw) = &args.filters {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::new("filters must not be empty"));
+        }
+        let value = if trimmed.starts_with('{') {
+            serde_json::from_str::<Value>(trimmed)
+                .map_err(|error| CliError::new(format!("filters are not valid JSON: {error}")))?
+        } else {
+            let bytes = fs::read(trimmed).map_err(|error| {
+                CliError::new(format!("failed to read filters {trimmed}: {error}"))
+            })?;
+            serde_json::from_slice::<Value>(&bytes).map_err(|error| {
+                CliError::new(format!("filters file is not valid JSON: {error}"))
+            })?
+        };
+        if !value.is_object() {
+            return Err(CliError::new("filters must be a JSON object"));
+        }
+        return Ok(Some(value));
+    }
+    Ok(None)
+}
+
+fn cmd_search(runtime_dir: &Path, json_output: bool, args: SearchArgs) -> Result<(), CliError> {
+    if !matches!(args.result_level.as_str(), "asset" | "frame") {
+        return Err(CliError::new("result-level must be asset or frame"));
+    }
+    let mut params = serde_json::Map::new();
+    let filters = load_search_filters(&args)?;
+    if let Some(query) = args.query {
+        params.insert("query".to_string(), Value::String(query));
+    }
+    if let Some(filters) = filters {
+        params.insert("filters".to_string(), filters);
+    }
+    if let Some(limit) = args.limit {
+        params.insert("limit".to_string(), Value::from(limit));
+    }
+    if let Some(cursor) = args.cursor {
+        params.insert("cursor".to_string(), Value::String(cursor));
+    }
+    params.insert("result_level".to_string(), Value::String(args.result_level));
+    let mut client = admin_client(runtime_dir)?;
+    let value = client
+        .call_value("assets.search", Value::Object(params), None)
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    let result: shiori_api::SearchResult = serde_json::from_value(value.clone())
+        .map_err(|error| CliError::new(format!("failed to decode search result: {error}")))?;
+    if json_output {
+        print_json(&value)?;
+        return Ok(());
+    }
+    println!(
+        "Results: {} (has_more={}, truncated={}, index_generation={})",
+        result.items.len(),
+        result.has_more,
+        result.truncated,
+        result.index_generation
+    );
+    let modes: Vec<String> = result
+        .retrieval
+        .modes_used
+        .iter()
+        .map(|mode| format!("{mode:?}").to_lowercase())
+        .collect();
+    println!(
+        "Retrieval: modes=[{}] coverage=active:{}, lexical:{}, semantic:{}, features:{}, text_vectors:{}, visual_vectors:{}",
+        modes.join(","),
+        result.retrieval.coverage.total_active,
+        result.retrieval.coverage.lexical_indexed,
+        result.retrieval.coverage.semantic_indexed,
+        result.retrieval.coverage.derived_features_indexed,
+        result.retrieval.coverage.text_vector_indexed,
+        result.retrieval.coverage.visual_vector_indexed
+    );
+    for note in &result.retrieval.notes {
+        println!("  note: {note}");
+    }
+    if !result.interpretation.terms.is_empty() {
+        println!("Terms: {}", result.interpretation.terms.join(", "));
+    }
+    if !result.interpretation.soft_intents.is_empty() {
+        let intents = result
+            .interpretation
+            .soft_intents
+            .iter()
+            .map(|intent| format!("{}:{}", intent.kind, intent.value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("Soft intents: {intents}");
+    }
+    println!(
+        "Effective filters: {}",
+        serde_json::to_string(&result.interpretation.effective_filters).unwrap_or_default()
+    );
+    for (index, card) in result.items.iter().enumerate() {
+        let mut identity = format!("{} @ {}", card.asset_id, card.version_id);
+        if let Some(frame_key) = &card.frame_key {
+            identity.push_str(&format!(" frame={frame_key}"));
+        }
+        if let Some(sequence) = &card.sequence {
+            identity.push_str(&format!(" sequence={sequence}"));
+        }
+        if let Some(time_ms) = card.time_ms {
+            identity.push_str(&format!(" time_ms={time_ms}"));
+        }
+        println!("[{:>2}] {identity}", index + 1);
+        if let Some(title) = &card.title {
+            println!("     title: {title}");
+        }
+        if let Some(sequence) = &card.matched_sequence {
+            println!("     matched_sequence: {sequence}");
+        }
+        if let Some(frame_key) = &card.matched_frame_key {
+            println!("     matched_frame_key: {frame_key}");
+        }
+        if !card.reasons.is_empty() {
+            let reasons = card
+                .reasons
+                .iter()
+                .map(|reason| format!("{:?}:{} - {}", reason.kind, reason.field, reason.detail))
+                .collect::<Vec<_>>()
+                .join("; ");
+            println!("     reasons: {reasons}");
+        }
+        if let Some(preview) = &card.preview_ref {
+            println!("     preview: {}", preview.preview_id);
+        }
+    }
+    for suggestion in &result.suggestions {
+        println!("Suggestion: {suggestion}");
+    }
+    if let Some(cursor) = &result.next_cursor {
+        println!("Next cursor: {cursor}");
+    }
+    Ok(())
 }

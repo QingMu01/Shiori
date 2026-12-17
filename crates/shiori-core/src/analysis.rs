@@ -103,7 +103,7 @@ fn invalid(field: &str, reason: &str, message: impl Into<String>) -> ApiError {
 // Timezone and local time helpers
 // ---------------------------------------------------------------------------
 
-fn parse_timezone_offset(value: &str) -> Result<i32, ApiError> {
+pub(crate) fn parse_timezone_offset(value: &str) -> Result<i32, ApiError> {
     if value == "UTC" || value == "Z" {
         return Ok(0);
     }
@@ -164,7 +164,7 @@ fn parse_timezone_offset(value: &str) -> Result<i32, ApiError> {
     Ok(total)
 }
 
-fn local_date_and_minutes(epoch: i64, offset_minutes: i32) -> (String, u32) {
+pub(crate) fn local_date_and_minutes(epoch: i64, offset_minutes: i32) -> (String, u32) {
     let utc = chrono::DateTime::<chrono::Utc>::from_timestamp(epoch, 0)
         .unwrap_or_else(|| chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap());
     let local = utc + chrono::Duration::minutes(offset_minutes as i64);
@@ -470,6 +470,13 @@ fn parse_set_provider(values: &Value) -> Result<SetAnalysisProviderParams, ApiEr
     }
     let mut seen = Vec::new();
     for capability in &parsed.capabilities {
+        if !is_configurable_task(*capability) {
+            return Err(invalid(
+                "capabilities",
+                "invalid_value",
+                "capabilities must be semantic_analysis, text_embedding or visual_embedding",
+            ));
+        }
         if seen.contains(capability) {
             return Err(invalid(
                 "capabilities",
@@ -593,6 +600,10 @@ fn provider_set_inner(
         .map_err(|error| db::internal_error("audit insert", error))?;
         provider
     };
+    if !unchanged {
+        store::set_setting(&tx, "search_documents_reconcile", "true")?;
+        store::bump_index_generation(&tx)?;
+    }
     let result = SetAnalysisProviderResult {
         provider: provider.info(),
     };
@@ -697,6 +708,8 @@ fn provider_remove_inner(
         ),
     )
     .map_err(|error| db::internal_error("audit insert", error))?;
+    store::set_setting(&tx, "search_documents_reconcile", "true")?;
+    store::bump_index_generation(&tx)?;
     let result = RemoveAnalysisProviderResult {
         provider_id: parsed.provider_id.clone(),
         removed: true,
@@ -933,6 +946,17 @@ fn parse_task_kind(value: &str) -> Option<TaskKind> {
     }
 }
 
+fn parse_usage_task_kind(value: &str) -> Option<TaskKind> {
+    if let Some(kind) = parse_task_kind(value) {
+        return Some(kind);
+    }
+    (value == "query_embedding").then_some(TaskKind::QueryEmbedding)
+}
+
+fn is_configurable_task(task: TaskKind) -> bool {
+    !matches!(task, TaskKind::QueryEmbedding)
+}
+
 fn default_policy_rows() -> Vec<PolicyRow> {
     vec![
         PolicyRow {
@@ -1076,6 +1100,13 @@ fn policy_set_inner(
         "policy set params",
     )?;
     let parsed: AnalysisPolicy = params::deserialize(values)?;
+    if !is_configurable_task(parsed.task_kind) {
+        return Err(invalid(
+            "task_kind",
+            "invalid_value",
+            "task_kind must be semantic_analysis, text_embedding or visual_embedding",
+        ));
+    }
     if parsed.trigger == AnalysisTrigger::Scheduled {
         let Some(windows) = &parsed.windows else {
             return Err(invalid(
@@ -1167,6 +1198,8 @@ fn policy_set_inner(
         ),
     )
     .map_err(|error| db::internal_error("audit insert", error))?;
+    store::set_setting(&tx, "search_documents_reconcile", "true")?;
+    store::bump_index_generation(&tx)?;
     let value = serde_json::to_value(stored.to_api())
         .map_err(|error| db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
@@ -1201,7 +1234,7 @@ enum ProviderState {
 }
 
 #[derive(Debug, Clone)]
-struct EffectiveProvider {
+pub(crate) struct EffectiveProvider {
     state: ProviderState,
     provider: Option<ProviderRow>,
 }
@@ -1223,7 +1256,7 @@ impl EffectiveProvider {
     }
 }
 
-fn resolve_effective_provider(
+pub(crate) fn resolve_effective_provider(
     conn: &Connection,
     task: TaskKind,
 ) -> Result<EffectiveProvider, ApiError> {
@@ -1408,12 +1441,22 @@ fn text_aliases(conn: &Connection, tags: &[String]) -> Result<Vec<String>, ApiEr
     Ok(aliases)
 }
 
-fn load_semantic_suggestion(
+#[derive(Debug, Clone)]
+pub(crate) struct SemanticEvidence {
+    pub suggestion: Value,
+    pub input_digest: String,
+    pub provider_id: String,
+    pub model: String,
+    pub model_version: String,
+}
+
+impl SemanticEvidence {}
+
+pub(crate) fn current_semantic_evidence(
     conn: &Connection,
     asset_id: &str,
-    version_id: &str,
     version: &VersionRow,
-) -> Result<Option<Value>, ApiError> {
+) -> Result<Option<SemanticEvidence>, ApiError> {
     let digest = semantic_digest(version)?;
     let provider = resolve_effective_provider(conn, TaskKind::SemanticAnalysis)?;
     let Some(provider) = provider.provider() else {
@@ -1429,7 +1472,7 @@ fn load_semantic_suggestion(
              ORDER BY created_at DESC LIMIT 1",
             params![
                 asset_id,
-                version_id,
+                version.version_id,
                 digest,
                 provider.provider_id,
                 provider.model,
@@ -1440,11 +1483,54 @@ fn load_semantic_suggestion(
         .optional(),
     )?;
     match raw {
-        Some(text) => Ok(Some(serde_json::from_str::<Value>(&text).map_err(
-            |error| db::internal_error("semantic suggestion decode", error),
-        )?)),
+        Some(text) => Ok(Some(SemanticEvidence {
+            suggestion: serde_json::from_str::<Value>(&text)
+                .map_err(|error| db::internal_error("semantic suggestion decode", error))?,
+            input_digest: digest,
+            provider_id: provider.provider_id.clone(),
+            model: provider.model.clone(),
+            model_version: provider.version.clone(),
+        })),
         None => Ok(None),
     }
+}
+
+pub(crate) fn effective_provider_identity(
+    conn: &Connection,
+    task: TaskKind,
+) -> Result<Option<(String, String, String)>, ApiError> {
+    let provider = resolve_effective_provider(conn, task)?;
+    Ok(provider.provider().map(|row| {
+        (
+            row.provider_id.clone(),
+            row.model.clone(),
+            row.version.clone(),
+        )
+    }))
+}
+
+/// Returns the effective provider readiness for retrieval notes:
+/// `"ready"`, `"missing"` or `"disabled"`.
+pub(crate) fn embedding_provider_state(
+    conn: &Connection,
+    task: TaskKind,
+) -> Result<&'static str, ApiError> {
+    let provider = resolve_effective_provider(conn, task)?;
+    Ok(match provider.state {
+        ProviderState::Ready => "ready",
+        ProviderState::Missing => "missing",
+        ProviderState::Disabled => "disabled",
+    })
+}
+
+fn load_semantic_suggestion(
+    conn: &Connection,
+    asset_id: &str,
+    version_id: &str,
+    version: &VersionRow,
+) -> Result<Option<Value>, ApiError> {
+    let _ = version_id;
+    Ok(current_semantic_evidence(conn, asset_id, version)?.map(|evidence| evidence.suggestion))
 }
 
 pub(crate) fn text_input_for(
@@ -1488,7 +1574,7 @@ pub(crate) fn text_input_for(
     })
 }
 
-fn text_digest_for(
+pub(crate) fn text_digest_for(
     conn: &Connection,
     asset: &AssetRow,
     version: &VersionRow,
@@ -1496,7 +1582,7 @@ fn text_digest_for(
     text_input_for(conn, asset, version)?.digest()
 }
 
-fn visual_digest_for(
+pub(crate) fn visual_digest_for(
     version: &VersionRow,
     frame: &shiori_api::FrameView,
     provider_identity: &(String, String, String),
@@ -1573,7 +1659,7 @@ fn load_active_asset_version(
     Ok(Some(ScopeAsset { asset, version }))
 }
 
-fn applicable_frames(version: &VersionRow) -> Vec<shiori_api::FrameView> {
+pub(crate) fn applicable_frames(version: &VersionRow) -> Vec<shiori_api::FrameView> {
     let mut seen = Vec::new();
     let mut frames = Vec::new();
     for frame in &version.frame_map.frames {
@@ -1647,6 +1733,7 @@ fn asset_unit_specs(
             }
             Ok(specs)
         }
+        TaskKind::QueryEmbedding => Ok(Vec::new()),
     }
 }
 
@@ -2026,6 +2113,13 @@ fn parse_batch_params(values: &Value) -> Result<AnalysisBatchParams, ApiError> {
         "analysis batch params",
     )?;
     let parsed: AnalysisBatchParams = params::deserialize(values)?;
+    if !is_configurable_task(parsed.task_kind) {
+        return Err(invalid(
+            "task_kind",
+            "invalid_value",
+            "task_kind must be semantic_analysis, text_embedding or visual_embedding",
+        ));
+    }
     Ok(parsed)
 }
 
@@ -2661,7 +2755,7 @@ pub(crate) fn usage(state: &CoreState, values: &Value) -> (Result<Value, ApiErro
             failure_reason,
         ) in rows
         {
-            let Some(task_kind) = parse_task_kind(&task_kind_text) else {
+            let Some(task_kind) = parse_usage_task_kind(&task_kind_text) else {
                 continue;
             };
             let cost = cost_cents.max(0) as u64;
@@ -3106,6 +3200,7 @@ fn current_unit_digest(
             let identity = provider.identity();
             Ok(Some(visual_digest_for(version, &frame, &identity)?))
         }
+        TaskKind::QueryEmbedding => Ok(None),
     }
 }
 
@@ -3127,14 +3222,19 @@ fn schedule_allows(policy: &PolicyRow, trigger: AnalysisTrigger, local_minutes: 
     })
 }
 
-fn budget_allows(settings: &AnalysisSettings, spent: u64, reserved: u64, cost: u64) -> bool {
+pub(crate) fn budget_allows(
+    settings: &AnalysisSettings,
+    spent: u64,
+    reserved: u64,
+    cost: u64,
+) -> bool {
     if cost == 0 {
         return true;
     }
     spent.saturating_add(reserved).saturating_add(cost) <= settings.daily_budget_cents
 }
 
-fn usage_totals(conn: &Connection, day: &str) -> Result<(u64, u64), ApiError> {
+pub(crate) fn usage_totals(conn: &Connection, day: &str) -> Result<(u64, u64), ApiError> {
     db::map_db(
         "analysis usage totals",
         conn.query_row(
@@ -3153,7 +3253,7 @@ fn usage_totals(conn: &Connection, day: &str) -> Result<(u64, u64), ApiError> {
     )
 }
 
-fn active_reservation_count(conn: &Connection) -> Result<u64, ApiError> {
+pub(crate) fn active_reservation_count(conn: &Connection) -> Result<u64, ApiError> {
     db::map_db(
         "analysis active reservations",
         conn.query_row(
@@ -4222,6 +4322,10 @@ fn prepare_request(
             );
             build_visual_input(state, &version, &reservation.frame_key, &identity)
         }
+        TaskKind::QueryEmbedding => Err(PrepError::NoCall(unit_error(
+            "input_unavailable",
+            "query embeddings are not background analysis units",
+        ))),
     }
 }
 
@@ -5453,6 +5557,19 @@ fn settle_call(
                         &outcome_value,
                         &now_text,
                     )?;
+                    store::bump_index_generation(&tx)?;
+                    if reservation.task_kind == TaskKind::SemanticAnalysis {
+                        store::insert_outbox(
+                            &tx,
+                            "derived.search_document",
+                            &json!({
+                                "asset_id": reservation.asset_id,
+                                "version_id": reservation.version_id,
+                            }),
+                            &now_text,
+                        )
+                        .map_err(|error| db::internal_error("outbox insert", error))?;
+                    }
                     if reservation.task_kind == TaskKind::SemanticAnalysis
                         && let Some(asset) = assets::load_asset(&tx, &reservation.asset_id)?
                         && asset.lifecycle == shiori_api::LifecycleState::Active
@@ -5691,6 +5808,553 @@ fn settle_call(
         mark_analysis_dirty();
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Read-time query embeddings (search route support)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryModality {
+    Text,
+    Visual,
+}
+
+impl QueryModality {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            QueryModality::Text => "text",
+            QueryModality::Visual => "visual",
+        }
+    }
+
+    fn policy_task(self) -> TaskKind {
+        match self {
+            QueryModality::Text => TaskKind::TextEmbedding,
+            QueryModality::Visual => TaskKind::VisualEmbedding,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct QueryEmbeddingOutcome {
+    pub vector: Option<Vec<f32>>,
+    pub note: Option<String>,
+}
+
+impl QueryEmbeddingOutcome {
+    fn ok(vector: Vec<f32>) -> Self {
+        Self {
+            vector: Some(vector),
+            note: None,
+        }
+    }
+
+    fn unavailable(modality: QueryModality, reason: &str) -> Self {
+        Self {
+            vector: None,
+            note: Some(format!(
+                "{} vector query embedding unavailable: {reason}",
+                modality.as_str()
+            )),
+        }
+    }
+
+    fn failed(modality: QueryModality, reason: &str) -> Self {
+        Self {
+            vector: None,
+            note: Some(format!(
+                "{} vector query embedding failed: {reason}",
+                modality.as_str()
+            )),
+        }
+    }
+}
+
+struct QueryReservation {
+    entry_id: i64,
+    modality: QueryModality,
+    input_digest: String,
+    provider: ProviderRow,
+}
+
+enum QueryReserveOutcome {
+    Reserved(Box<QueryReservation>),
+    Unavailable(&'static str),
+}
+
+enum QueryCallOutcome {
+    Success {
+        vector: Vec<f32>,
+        http_status: u16,
+        duration_ms: u64,
+        request_bytes: u64,
+        response_bytes: u64,
+    },
+    Failed {
+        reason: &'static str,
+        consume_budget: bool,
+        http_status: Option<u16>,
+        duration_ms: u64,
+        request_bytes: u64,
+        response_bytes: u64,
+        attempted: bool,
+    },
+}
+
+fn query_input_digest(
+    modality: QueryModality,
+    text: &str,
+    provider_id: &str,
+    model: &str,
+    model_version: &str,
+) -> String {
+    let payload = json!({
+        "task_kind": "query_embedding",
+        "modality": modality.as_str(),
+        "text": text,
+        "provider_id": provider_id,
+        "model": model,
+        "model_version": model_version,
+    });
+    sha256_hex(store::canonical_json(&payload))
+}
+
+fn reserve_query_embedding(
+    state: &CoreState,
+    modality: QueryModality,
+    query_text: &str,
+) -> Result<QueryReserveOutcome, ApiError> {
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let settings = load_settings(&tx)?;
+    let offset = parse_timezone_offset(&settings.timezone)?;
+    let (day, _) = local_date_and_minutes(now, offset);
+    let policy = load_policy(&tx, modality.policy_task())?;
+    if !policy.enabled {
+        return Ok(QueryReserveOutcome::Unavailable("task_disabled"));
+    }
+    if !policy.outbound_authorized {
+        return Ok(QueryReserveOutcome::Unavailable("outbound_not_authorized"));
+    }
+    let provider_state = resolve_effective_provider(&tx, modality.policy_task())?;
+    let provider = match provider_state.state {
+        ProviderState::Missing => {
+            return Ok(QueryReserveOutcome::Unavailable("provider_missing"));
+        }
+        ProviderState::Disabled => {
+            return Ok(QueryReserveOutcome::Unavailable("provider_disabled"));
+        }
+        ProviderState::Ready => match provider_state.provider() {
+            Some(provider) => provider.clone(),
+            None => return Ok(QueryReserveOutcome::Unavailable("provider_missing")),
+        },
+    };
+    let active_slots = active_reservation_count(&tx)?;
+    if active_slots >= settings.max_concurrency as u64 {
+        return Ok(QueryReserveOutcome::Unavailable("concurrency_limit"));
+    }
+    let (spent, reserved) = usage_totals(&tx, &day)?;
+    if !budget_allows(&settings, spent, reserved, provider.cost_cents_per_call) {
+        return Ok(QueryReserveOutcome::Unavailable("budget_exhausted"));
+    }
+    let input_digest = query_input_digest(
+        modality,
+        query_text,
+        &provider.provider_id,
+        &provider.model,
+        &provider.version,
+    );
+    db::map_db(
+        "query embedding usage reserve",
+        tx.execute(
+            "INSERT INTO analysis_usage(
+                day, job_id, unit_id, task_kind, asset_id, version_id, frame_key,
+                provider_id, model, model_version, input_digest, cost_cents,
+                status, created_at, settled_at, failure_reason
+             ) VALUES (?1, NULL, NULL, 'query_embedding', NULL, NULL, NULL,
+                       ?2, ?3, ?4, ?5, ?6, 'reserved', ?7, NULL, NULL)",
+            params![
+                day,
+                provider.provider_id,
+                provider.model,
+                provider.version,
+                input_digest,
+                provider.cost_cents_per_call.min(i64::MAX as u64) as i64,
+                now_text,
+            ],
+        ),
+    )?;
+    let entry_id: i64 = db::map_db(
+        "query embedding usage entry id",
+        tx.query_row("SELECT last_insert_rowid()", [], |row| row.get(0)),
+    )?;
+    db::map_db("transaction commit", tx.commit())?;
+    Ok(QueryReserveOutcome::Reserved(Box::new(QueryReservation {
+        entry_id,
+        modality,
+        input_digest,
+        provider,
+    })))
+}
+
+fn settle_query_embedding(
+    state: &CoreState,
+    reservation: &QueryReservation,
+    outcome: QueryCallOutcome,
+) -> Result<Option<Vec<f32>>, ApiError> {
+    let now_text = now_rfc3339();
+    let cost = reservation.provider.cost_cents_per_call;
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let (
+        usage_status,
+        outcome_text,
+        error_reason,
+        http_status,
+        duration_ms,
+        request_bytes,
+        response_bytes,
+        attempted,
+        vector,
+    ) = match outcome {
+        QueryCallOutcome::Success {
+            vector,
+            http_status,
+            duration_ms,
+            request_bytes,
+            response_bytes,
+        } => (
+            "succeeded",
+            "succeeded",
+            None,
+            Some(http_status),
+            duration_ms,
+            request_bytes,
+            response_bytes,
+            true,
+            Some(vector),
+        ),
+        QueryCallOutcome::Failed {
+            reason,
+            consume_budget,
+            http_status,
+            duration_ms,
+            request_bytes,
+            response_bytes,
+            attempted,
+            ..
+        } => (
+            if consume_budget {
+                "failed"
+            } else {
+                "cancelled"
+            },
+            "failed",
+            Some(reason),
+            http_status,
+            duration_ms,
+            request_bytes,
+            response_bytes,
+            attempted,
+            None,
+        ),
+    };
+    update_usage(
+        &tx,
+        reservation.entry_id,
+        usage_status,
+        &now_text,
+        error_reason,
+    )?;
+    if attempted {
+        db::map_db(
+            "query outbound log insert",
+            tx.execute(
+                "INSERT INTO analysis_outbound_log(
+                    at, job_id, unit_id, task_kind, asset_id, version_id, frame_key,
+                    provider_id, model, model_version, input_digest, endpoint,
+                    http_status, outcome, error_reason, duration_ms,
+                    request_bytes, response_bytes
+                 ) VALUES (?1, NULL, NULL, 'query_embedding', '', '', '', ?2, ?3, ?4,
+                           ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    now_text,
+                    reservation.provider.provider_id,
+                    reservation.provider.model,
+                    reservation.provider.version,
+                    reservation.input_digest,
+                    reservation.provider.endpoint,
+                    http_status.map(|value| value as i64),
+                    outcome_text,
+                    error_reason,
+                    duration_ms.min(i64::MAX as u64) as i64,
+                    request_bytes.min(i64::MAX as u64) as i64,
+                    response_bytes.min(i64::MAX as u64) as i64,
+                ],
+            ),
+        )?;
+    }
+    let mut detail = Map::new();
+    detail.insert(
+        "task_kind".to_string(),
+        Value::String("query_embedding".to_string()),
+    );
+    detail.insert(
+        "modality".to_string(),
+        Value::String(reservation.modality.as_str().to_string()),
+    );
+    detail.insert(
+        "provider_id".to_string(),
+        Value::String(reservation.provider.provider_id.clone()),
+    );
+    detail.insert(
+        "model".to_string(),
+        Value::String(reservation.provider.model.clone()),
+    );
+    detail.insert(
+        "model_version".to_string(),
+        Value::String(reservation.provider.version.clone()),
+    );
+    detail.insert(
+        "input_digest".to_string(),
+        Value::String(reservation.input_digest.clone()),
+    );
+    detail.insert(
+        "cost_cents".to_string(),
+        Value::from(if usage_status == "succeeded" || usage_status == "failed" {
+            cost
+        } else {
+            0
+        }),
+    );
+    detail.insert(
+        "outcome".to_string(),
+        Value::String(outcome_text.to_string()),
+    );
+    detail.insert(
+        "usage_status".to_string(),
+        Value::String(usage_status.to_string()),
+    );
+    if let Some(reason) = error_reason {
+        detail.insert(
+            "failure_reason".to_string(),
+            Value::String(reason.to_string()),
+        );
+    }
+    if let Some(status) = http_status {
+        detail.insert("http_status".to_string(), Value::from(status));
+    }
+    detail.insert("duration_ms".to_string(), Value::from(duration_ms));
+    detail.insert("request_bytes".to_string(), Value::from(request_bytes));
+    detail.insert("response_bytes".to_string(), Value::from(response_bytes));
+    let resource = format!("query:{}", reservation.input_digest);
+    store::insert_audit(
+        &tx,
+        &store::AuditRecord {
+            at: &now_text,
+            principal_kind: Some("system"),
+            principal_id: Some("core-search"),
+            session_id: None,
+            adapter: None,
+            request_id: None,
+            command: PROVIDER_CALL_COMMAND,
+            resource: Some(&resource),
+            result: outcome_text,
+            error_code: None,
+            detail: Value::Object(detail),
+        },
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    db::map_db("transaction commit", tx.commit())?;
+    Ok(vector)
+}
+
+fn query_embedding_inner(
+    state: &CoreState,
+    modality: QueryModality,
+    query_text: &str,
+) -> Result<QueryEmbeddingOutcome, ApiError> {
+    let reservation = match reserve_query_embedding(state, modality, query_text)? {
+        QueryReserveOutcome::Reserved(reservation) => *reservation,
+        QueryReserveOutcome::Unavailable(reason) => {
+            return Ok(QueryEmbeddingOutcome::unavailable(modality, reason));
+        }
+    };
+    let authorization = match &reservation.provider.api_key_env {
+        Some(env_name) => match std::env::var(env_name) {
+            Ok(value) if !value.is_empty() => Some(value),
+            _ => {
+                settle_query_embedding(
+                    state,
+                    &reservation,
+                    QueryCallOutcome::Failed {
+                        reason: "api_key_missing",
+                        consume_budget: false,
+                        http_status: None,
+                        duration_ms: 0,
+                        request_bytes: 0,
+                        response_bytes: 0,
+                        attempted: false,
+                    },
+                )?;
+                return Ok(QueryEmbeddingOutcome::failed(modality, "api_key_missing"));
+            }
+        },
+        None => None,
+    };
+    let request_body = json!({
+        "task_kind": "query_embedding",
+        "model": reservation.provider.model,
+        "version": reservation.provider.version,
+        "unit": {
+            "unit_kind": "query",
+            "modality": reservation.modality.as_str(),
+            "input_digest": reservation.input_digest,
+        },
+        "input": {
+            "modality": reservation.modality.as_str(),
+            "text": query_text,
+            "input_digest": reservation.input_digest,
+        },
+    });
+    let body_bytes = match serde_json::to_vec(&request_body) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            settle_query_embedding(
+                state,
+                &reservation,
+                QueryCallOutcome::Failed {
+                    reason: "input_unavailable",
+                    consume_budget: false,
+                    http_status: None,
+                    duration_ms: 0,
+                    request_bytes: 0,
+                    response_bytes: 0,
+                    attempted: false,
+                },
+            )?;
+            return Ok(QueryEmbeddingOutcome::failed(modality, "input_unavailable"));
+        }
+    };
+    let request_bytes = body_bytes.len() as u64;
+    let started = Instant::now();
+    let response = http_post(
+        &reservation.provider.endpoint,
+        &body_bytes,
+        authorization.as_deref(),
+    );
+    let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let outcome = match response {
+        Err(error) => {
+            let reason = match error {
+                HttpError::Unreachable => "provider_unreachable",
+                HttpError::Timeout => "provider_timeout",
+                HttpError::ResponseTooLarge => "provider_response_too_large",
+                HttpError::Protocol => "provider_unreachable",
+            };
+            QueryCallOutcome::Failed {
+                reason,
+                consume_budget: true,
+                http_status: None,
+                duration_ms,
+                request_bytes,
+                response_bytes: 0,
+                attempted: true,
+            }
+        }
+        Ok(response) => {
+            let response_bytes = response.response_bytes as u64;
+            if !(200..300).contains(&response.status) {
+                QueryCallOutcome::Failed {
+                    reason: "provider_http_status",
+                    consume_budget: true,
+                    http_status: Some(response.status),
+                    duration_ms,
+                    request_bytes,
+                    response_bytes,
+                    attempted: true,
+                }
+            } else if response.body.len() > MAX_RESPONSE_BYTES {
+                QueryCallOutcome::Failed {
+                    reason: "provider_response_too_large",
+                    consume_budget: true,
+                    http_status: Some(response.status),
+                    duration_ms,
+                    request_bytes,
+                    response_bytes,
+                    attempted: true,
+                }
+            } else {
+                match serde_json::from_slice::<Value>(&response.body) {
+                    Err(_) => QueryCallOutcome::Failed {
+                        reason: "provider_invalid_json",
+                        consume_budget: true,
+                        http_status: Some(response.status),
+                        duration_ms,
+                        request_bytes,
+                        response_bytes,
+                        attempted: true,
+                    },
+                    Ok(value) => match validate_embedding_response(&value) {
+                        Ok(ValidatedOutput::Embedding(vector)) => QueryCallOutcome::Success {
+                            vector,
+                            http_status: response.status,
+                            duration_ms,
+                            request_bytes,
+                            response_bytes,
+                        },
+                        Ok(_) => QueryCallOutcome::Failed {
+                            reason: "provider_invalid_schema",
+                            consume_budget: true,
+                            http_status: Some(response.status),
+                            duration_ms,
+                            request_bytes,
+                            response_bytes,
+                            attempted: true,
+                        },
+                        Err(_) => QueryCallOutcome::Failed {
+                            reason: "provider_invalid_schema",
+                            consume_budget: true,
+                            http_status: Some(response.status),
+                            duration_ms,
+                            request_bytes,
+                            response_bytes,
+                            attempted: true,
+                        },
+                    },
+                }
+            }
+        }
+    };
+    let reason_for_note = match &outcome {
+        QueryCallOutcome::Success { .. } => None,
+        QueryCallOutcome::Failed { reason, .. } => Some(*reason),
+    };
+    let vector = settle_query_embedding(state, &reservation, outcome)?;
+    match vector {
+        Some(vector) => Ok(QueryEmbeddingOutcome::ok(vector)),
+        None => Ok(QueryEmbeddingOutcome::failed(
+            modality,
+            reason_for_note.unwrap_or("unknown"),
+        )),
+    }
+}
+
+/// Requests a read-time query embedding using the configured task provider and
+/// the shared library budget/concurrency limits. Never fails search: every
+/// unavailable or failed call degrades to a retrieval note instead.
+pub(crate) fn query_embedding(
+    state: &CoreState,
+    modality: QueryModality,
+    query_text: &str,
+) -> QueryEmbeddingOutcome {
+    match query_embedding_inner(state, modality, query_text) {
+        Ok(outcome) => outcome,
+        Err(_) => QueryEmbeddingOutcome::unavailable(modality, "internal"),
+    }
 }
 
 fn settle_call_fallback(state: &CoreState, reservation: &Reservation) -> Result<(), ApiError> {

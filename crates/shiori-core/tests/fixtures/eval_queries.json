@@ -1,0 +1,312 @@
+{
+  "version": 1,
+  "description": "Frozen retrieval evaluation set for synthetic neutral and named assets (see docs/reports/v1-retrieval-eval.md).",
+  "assets": [
+    {
+      "key": "n_gray_up_bottom",
+      "group": "neutral",
+      "summary": "gray-white upward burst anchored at bottom; 7 frames, 12fps, once, transparent"
+    },
+    {
+      "key": "n_red_up",
+      "group": "neutral",
+      "summary": "red upward burst; color distractor"
+    },
+    {
+      "key": "n_blue_up",
+      "group": "neutral",
+      "summary": "blue upward burst; color distractor"
+    },
+    {
+      "key": "n_gray_down",
+      "group": "neutral",
+      "summary": "gray-white downward burst; direction distractor"
+    },
+    {
+      "key": "n_gray_up_top",
+      "group": "neutral",
+      "summary": "gray-white upward burst anchored at top; position distractor"
+    },
+    {
+      "key": "n_gray_up_8f_loop",
+      "group": "neutral",
+      "summary": "gray-white upward burst 8 frames looping; timing distractor"
+    },
+    {
+      "key": "n_gray_up_24fps",
+      "group": "neutral",
+      "summary": "gray-white upward burst 24fps; timing distractor"
+    },
+    {
+      "key": "n_opaque_static",
+      "group": "neutral",
+      "summary": "opaque gray-white static image; opacity/timing distractor"
+    },
+    {
+      "key": "named_upward",
+      "group": "named",
+      "summary": "向上爆发 named gray-white upward burst"
+    },
+    {
+      "key": "named_en",
+      "group": "named",
+      "summary": "Upward Burst named gray-white upward burst"
+    },
+    {
+      "key": "named_red",
+      "group": "named",
+      "summary": "赤红下坠 named red downward burst"
+    },
+    {
+      "key": "named_series",
+      "group": "named",
+      "summary": "星火系列 named blue asset"
+    }
+  ],
+  "queries": [
+    {
+      "id": "exact_zh_title",
+      "category": "exact",
+      "language": "zh",
+      "query": "向上爆发",
+      "acceptable": [
+        "named_upward"
+      ],
+      "excluded": []
+    },
+    {
+      "id": "exact_short_zh",
+      "category": "exact",
+      "language": "zh",
+      "query": "能量",
+      "acceptable": [
+        "named_upward"
+      ],
+      "excluded": []
+    },
+    {
+      "id": "exact_en_alias",
+      "category": "exact",
+      "language": "en",
+      "query": "upward burst",
+      "acceptable": [
+        "named_upward",
+        "named_en"
+      ],
+      "excluded": []
+    },
+    {
+      "id": "exact_series",
+      "category": "exact",
+      "language": "zh",
+      "query": "星火系列",
+      "acceptable": [
+        "named_series"
+      ],
+      "excluded": []
+    },
+    {
+      "id": "multilingual_alias",
+      "category": "alias",
+      "language": "mixed",
+      "query": "向上 burst",
+      "acceptable": [
+        "named_upward",
+        "named_en"
+      ],
+      "excluded": []
+    },
+    {
+      "id": "multi_zh",
+      "category": "multi_constraint",
+      "language": "zh",
+      "query": "灰白色向上爆发特效 7帧 12fps 单次 透明",
+      "acceptable": [
+        "n_gray_up_bottom",
+        "named_upward"
+      ],
+      "excluded": [
+        "n_gray_up_8f_loop",
+        "n_gray_up_24fps",
+        "n_opaque_static"
+      ]
+    },
+    {
+      "id": "multi_en",
+      "category": "multi_constraint",
+      "language": "en",
+      "query": "gray-white upward burst 7 frames 12 FPS once transparent",
+      "acceptable": [
+        "n_gray_up_bottom",
+        "named_upward"
+      ],
+      "excluded": [
+        "n_gray_up_8f_loop",
+        "n_gray_up_24fps",
+        "n_opaque_static"
+      ]
+    },
+    {
+      "id": "explore_zh",
+      "category": "exploratory",
+      "language": "zh",
+      "query": "适合角色脚下的灰白色向上爆发特效",
+      "filters": {
+        "missing_fields": [
+          "title",
+          "summary",
+          "description",
+          "tags"
+        ]
+      },
+      "acceptable": [
+        "n_gray_up_bottom",
+        "n_gray_up_24fps",
+        "n_gray_up_8f_loop"
+      ],
+      "excluded": [
+        "n_red_up",
+        "n_blue_up",
+        "n_gray_down",
+        "n_gray_up_top",
+        "n_opaque_static"
+      ]
+    },
+    {
+      "id": "explore_en",
+      "category": "exploratory",
+      "language": "en",
+      "query": "suitable gray-white upward burst effect under character feet",
+      "filters": {
+        "missing_fields": [
+          "title",
+          "summary",
+          "description",
+          "tags"
+        ]
+      },
+      "acceptable": [
+        "n_gray_up_bottom",
+        "n_gray_up_24fps",
+        "n_gray_up_8f_loop"
+      ],
+      "excluded": [
+        "n_red_up",
+        "n_blue_up",
+        "n_gray_down",
+        "n_gray_up_top",
+        "n_opaque_static"
+      ]
+    },
+    {
+      "id": "no_result_hard_spec",
+      "category": "no_result",
+      "language": "en",
+      "query": "gray-white upward burst cell 512x512 12 frames 12fps",
+      "filters": {
+        "transparent": true
+      },
+      "expect_empty": true,
+      "acceptable": [],
+      "excluded": []
+    },
+    {
+      "id": "frame_peak",
+      "category": "frame",
+      "language": "en",
+      "query": "peak frame gray-white upward burst",
+      "filters": {
+        "missing_fields": [
+          "title",
+          "summary",
+          "description",
+          "tags"
+        ]
+      },
+      "result_level": "frame",
+      "acceptable": [
+        "n_gray_up_bottom#f03",
+        "n_gray_up_24fps#f03",
+        "n_gray_up_8f_loop#f03",
+        "n_gray_up_top#f03"
+      ],
+      "excluded": [
+        "n_red_up#f03",
+        "n_blue_up#f03",
+        "n_gray_down#f03",
+        "n_opaque_static#f00"
+      ]
+    },
+    {
+      "id": "frame_start",
+      "category": "frame",
+      "language": "en",
+      "query": "start frame gray-white upward burst",
+      "filters": {
+        "missing_fields": [
+          "title",
+          "summary",
+          "description",
+          "tags"
+        ]
+      },
+      "result_level": "frame",
+      "acceptable": [
+        "n_gray_up_bottom#f00",
+        "n_gray_up_24fps#f00",
+        "n_gray_up_8f_loop#f00",
+        "n_gray_up_top#f00"
+      ],
+      "excluded": [
+        "n_red_up#f00",
+        "n_blue_up#f00",
+        "n_gray_down#f00",
+        "n_opaque_static#f00"
+      ]
+    },
+    {
+      "id": "frame_fade",
+      "category": "frame",
+      "language": "en",
+      "query": "fade frame gray-white upward burst",
+      "filters": {
+        "missing_fields": [
+          "title",
+          "summary",
+          "description",
+          "tags"
+        ]
+      },
+      "result_level": "frame",
+      "acceptable": [
+        "n_gray_up_bottom#f06",
+        "n_gray_up_24fps#f06",
+        "n_gray_up_8f_loop#f07",
+        "n_gray_up_top#f06"
+      ],
+      "excluded": [
+        "n_red_up#f06",
+        "n_blue_up#f06",
+        "n_gray_down#f06",
+        "n_opaque_static#f00"
+      ]
+    },
+    {
+      "id": "direction_zh",
+      "category": "frame",
+      "language": "zh",
+      "query": "灰白色向上爆发方向 7帧 12fps 单次 透明",
+      "acceptable": [
+        "n_gray_up_bottom",
+        "n_gray_up_top",
+        "named_upward"
+      ],
+      "excluded": [
+        "n_gray_down",
+        "n_red_up",
+        "n_blue_up",
+        "n_opaque_static"
+      ]
+    }
+  ]
+}

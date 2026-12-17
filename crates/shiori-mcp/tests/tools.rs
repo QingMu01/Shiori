@@ -137,9 +137,20 @@ fn tools_list_schema_visibility_and_session_restart() {
             )
         );
         let search_props = search["inputSchema"]["properties"].as_object().unwrap();
-        for key in ["query", "filters", "limit", "cursor", "preview"] {
+        for key in [
+            "query",
+            "filters",
+            "limit",
+            "cursor",
+            "preview",
+            "result_level",
+        ] {
             assert!(search_props.contains_key(key), "search missing {key}");
         }
+        assert_eq!(
+            search_props["result_level"]["enum"],
+            json!(["asset", "frame"])
+        );
         assert_eq!(search_props["limit"]["minimum"], json!(1));
         assert_eq!(search_props["limit"]["maximum"], json!(50));
         assert_eq!(search_props["preview"]["required"], json!(["kind"]));
@@ -1675,4 +1686,54 @@ fn read_content_ordinal_and_content_resource_uri_variants() {
 
     drop(client);
     fixture.stop();
+}
+
+#[test]
+fn search_assets_frame_level_cards_and_result_level_validation() {
+    let mut fixture = Fixture::setup();
+    let session = issue_session(&mut fixture.admin, "frame-search", CapabilityTier::ReadOnly);
+    let mut client = McpClient::start(&fixture.runtime, &session.token);
+    client.initialize_and_notify();
+
+    let mut args = target_search_args(None);
+    args["result_level"] = json!("frame");
+    args["limit"] = json!(2);
+    let response = client.tools_call("search_assets", args);
+    let result = tool_ok(&response);
+    let structured = &result["structuredContent"];
+    let items = structured["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2);
+    let card = &items[0];
+    assert_eq!(card["result_level"], json!("frame"));
+    assert_eq!(card["asset_id"], json!(fixture.a.asset_id));
+    assert!(card["frame_key"].as_str().is_some());
+    assert!(card["sequence"].as_str().is_some());
+    assert!(card["frame_index"].as_u64().is_some());
+    assert!(card["frame_label"].as_u64().is_some());
+    assert!(card["time_ms"].is_number());
+    assert_eq!(
+        card["frame_label"].as_u64().unwrap(),
+        card["frame_index"].as_u64().unwrap() + 1
+    );
+    assert_eq!(structured["has_more"], json!(true));
+    assert!(structured["next_cursor"].as_str().is_some());
+    let interpretation = &structured["interpretation"];
+    assert!(interpretation["parsed_constraints"].is_object());
+    assert!(interpretation["effective_filters"].is_object());
+    assert!(interpretation["soft_intents"].is_array());
+    assert!(interpretation["alias_matches"].is_array());
+    let content = result["content"].as_array().expect("content");
+    let card_text = content[1]["text"].as_str().expect("card text");
+    assert!(card_text.contains("result_level: frame"));
+    assert!(card_text.contains("frame_key:"));
+    assert!(card_text.contains("frame_label:"));
+    assert!(structured["retrieval"]["coverage"]["semantic_indexed"].is_number());
+    assert!(structured["retrieval"]["coverage"]["derived_features_indexed"].is_number());
+
+    let invalid = client.tools_call(
+        "search_assets",
+        json!({ "query": "向上爆发", "result_level": "sequence" }),
+    );
+    let error = assert_tool_error(&invalid, ErrorCode::InvalidRequest);
+    assert_eq!(error["details"]["field"], json!("result_level"));
 }

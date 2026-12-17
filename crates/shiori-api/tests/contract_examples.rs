@@ -841,7 +841,8 @@ fn search_facets_previews_content_dtos() {
             "kind": "contact_sheet",
             "background": "checkerboard",
             "inline": true
-        }
+        },
+        "result_level": "asset"
     }));
     assert_eq!(search_params.filters.transparent, Some(true));
     assert_eq!(search_params.filters.loop_play, Some(false));
@@ -857,13 +858,22 @@ fn search_facets_previews_content_dtos() {
                 "fps": 12.0,
                 "loop": false
             },
+            "parsed_constraints": {},
             "effective_filters": {
                 "transparent": true,
                 "cell_size": { "width": 64, "height": 64 },
                 "playback_frame_count": 7,
                 "fps": 12.0,
                 "loop": false
-            }
+            },
+            "soft_intents": [
+                { "kind": "direction", "value": "up", "term": "向上" },
+                { "kind": "effect", "value": "burst", "term": "爆发" }
+            ],
+            "alias_matches": [
+                { "canonical": "向上爆发", "matched": "向上爆发" }
+            ],
+            "frame_direction": "up"
         },
         "items": [{
             "asset_id": "018f4c2a-0000-7000-8000-000000000001",
@@ -911,6 +921,8 @@ fn search_facets_previews_content_dtos() {
             "coverage": {
                 "total_active": 4,
                 "lexical_indexed": 4,
+                "semantic_indexed": 0,
+                "derived_features_indexed": 4,
                 "text_vector_indexed": 0,
                 "visual_vector_indexed": 0
             },
@@ -923,6 +935,39 @@ fn search_facets_previews_content_dtos() {
     }));
     assert_eq!(search_result.items[0].facts.slot_count, 8);
     assert_eq!(search_result.items[0].facts.playback_frame_count, Some(7));
+
+    let frame_card: SearchCard = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "version_id": "018f4c2a-0000-7000-8000-000000000002",
+        "asset_class": "frame_sequence",
+        "tags": ["向上爆发"],
+        "facts": {
+            "source_width": 256,
+            "source_height": 128,
+            "frame_structure_mode": "grid",
+            "slot_count": 8,
+            "empty_slot_count": 1,
+            "has_alpha_channel": true,
+            "transparent_pixel_count": 20000,
+            "is_fully_opaque": false
+        },
+        "matched_sequence": "default",
+        "matched_frame_key": "f02",
+        "result_level": "frame",
+        "frame_key": "f02",
+        "sequence": "default",
+        "frame_index": 2,
+        "frame_label": 3,
+        "time_ms": 166.66666666666666,
+        "reasons": [
+            { "kind": "frame", "field": "stage", "detail": "frame f02 is the requested peak frame from derived" },
+            { "kind": "rerank", "field": "score", "detail": "fused=0.016393 evidence=0.6000 final=0.046393" }
+        ],
+        "processing": { "previews": "ready", "search_index": "ready", "derived_paused": false }
+    }));
+    assert_eq!(frame_card.frame_key.as_deref(), Some("f02"));
+    assert_eq!(frame_card.frame_label, Some(3));
+    assert_eq!(frame_card.result_level, Some(SearchResultLevel::Frame));
 
     let facets: FacetsListResult = roundtrip(json!({
         "fields": [{

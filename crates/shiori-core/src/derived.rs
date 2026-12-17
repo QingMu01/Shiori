@@ -9,7 +9,9 @@ use std::path::Path;
 
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
-use shiori_api::{ApiError, FrameStructureMode, PreviewBackground, PreviewKind, ProcessingState};
+use shiori_api::{
+    ApiError, FrameStructureMode, PreviewBackground, PreviewKind, ProcessingState, Rect,
+};
 
 use crate::auth::sha256_hex;
 use crate::db;
@@ -22,7 +24,7 @@ use crate::store;
 use crate::time::now_rfc3339;
 
 const PROCESSOR_ID: &str = "shiori-derived-stats";
-const PROCESSOR_VERSION: &str = "1";
+const PROCESSOR_VERSION: &str = "2";
 
 struct DerivedOutputFile {
     relative_path: String,
@@ -255,21 +257,7 @@ fn compute_outputs(
     payload: &Value,
 ) -> Result<Vec<DerivedOutputFile>, ApiError> {
     match kind {
-        "derived.version_stats" => {
-            let (relative_path, bytes, cache_key, asset_id, version_id, output_kind) =
-                compute_version_stats(state, payload)?;
-            Ok(vec![DerivedOutputFile {
-                relative_path,
-                bytes,
-                cache_key,
-                asset_id,
-                version_id,
-                processor_id: PROCESSOR_ID.to_string(),
-                processor_version: PROCESSOR_VERSION.to_string(),
-                output_kind,
-                manifest_json: None,
-            }])
-        }
+        "derived.version_stats" => Ok(vec![compute_version_stats(state, payload)?]),
         "derived.metadata_stats" => {
             let (relative_path, bytes, cache_key, asset_id, version_id, output_kind) =
                 compute_metadata_stats(state, payload)?;
@@ -286,6 +274,7 @@ fn compute_outputs(
             }])
         }
         "derived.preview" => compute_preview_outputs(state, payload),
+        "derived.search_document" => Ok(Vec::new()),
         other => {
             let (relative_path, bytes, cache_key, asset_id, version_id, output_kind) =
                 compute_generic_stats(other, payload)?;
@@ -458,8 +447,354 @@ pub fn preview_processing_state(
     }
 }
 
+fn round4(value: f64) -> f64 {
+    (value * 10_000.0).round() / 10_000.0
+}
+
+struct FrameFeatureMetrics {
+    frame_key: String,
+    transparent_ratio: f64,
+    brightness: f64,
+    dominant_colors: Vec<String>,
+    contour_ratio: f64,
+    visible_pixels: u32,
+    subject_bbox: Option<Rect>,
+}
+
+impl FrameFeatureMetrics {
+    fn to_json(&self) -> Value {
+        let mut value = json!({
+            "frame_key": self.frame_key,
+            "transparent_ratio": self.transparent_ratio,
+            "brightness": self.brightness,
+            "dominant_colors": self.dominant_colors,
+            "contour_ratio": self.contour_ratio,
+            "visible_pixels": self.visible_pixels,
+        });
+        if let Some(bbox) = self.subject_bbox
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("subject_bbox".to_string(), json!(bbox));
+        }
+        value
+    }
+}
+
+fn classify_color(r: u8, g: u8, b: u8) -> &'static str {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let sat = max.saturating_sub(min);
+    if max < 48 {
+        return "black";
+    }
+    if sat < 32 {
+        return if max > 200 {
+            "white"
+        } else if max > 96 {
+            "gray"
+        } else {
+            "black"
+        };
+    }
+    if r >= g && r >= b {
+        if g > b.saturating_add(32) {
+            if g > 160 { "yellow" } else { "orange" }
+        } else if b > g.saturating_add(32) {
+            "magenta"
+        } else {
+            "red"
+        }
+    } else if g >= r && g >= b {
+        if b > r.saturating_add(32) {
+            "cyan"
+        } else if r > b.saturating_add(32) {
+            "yellow"
+        } else {
+            "green"
+        }
+    } else if r > g.saturating_add(32) {
+        "purple"
+    } else if g > r.saturating_add(32) {
+        "cyan"
+    } else {
+        "blue"
+    }
+}
+
+fn frame_feature_metrics(
+    frame_key: &str,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> FrameFeatureMetrics {
+    let total = (width as usize).saturating_mul(height as usize);
+    if total == 0 || rgba.len() < total * 4 {
+        return FrameFeatureMetrics {
+            frame_key: frame_key.to_string(),
+            transparent_ratio: 0.0,
+            brightness: 0.0,
+            dominant_colors: Vec::new(),
+            contour_ratio: 0.0,
+            visible_pixels: 0,
+            subject_bbox: None,
+        };
+    }
+    let pixel = |x: usize, y: usize| -> (u8, u8, u8, u8) {
+        let index = (y * width as usize + x) * 4;
+        (
+            rgba[index],
+            rgba[index + 1],
+            rgba[index + 2],
+            rgba[index + 3],
+        )
+    };
+    let mut transparent_pixels = 0usize;
+    let mut visible_pixels = 0u32;
+    let mut luminance_sum = 0.0f64;
+    let mut color_counts: std::collections::BTreeMap<&'static str, u32> =
+        std::collections::BTreeMap::new();
+    let mut boundary_pixels = 0u32;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let (r, g, b, a) = pixel(x, y);
+            if a < 255 {
+                transparent_pixels += 1;
+            }
+            if a == 0 {
+                continue;
+            }
+            visible_pixels += 1;
+            luminance_sum += 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+            *color_counts.entry(classify_color(r, g, b)).or_insert(0) += 1;
+            let x32 = x as u32;
+            let y32 = y as u32;
+            min_x = min_x.min(x32);
+            min_y = min_y.min(y32);
+            max_x = max_x.max(x32);
+            max_y = max_y.max(y32);
+            let mut edge = x == 0 || y == 0 || x + 1 == width as usize || y + 1 == height as usize;
+            if !edge {
+                let neighbors = [
+                    pixel(x - 1, y),
+                    pixel(x + 1, y),
+                    pixel(x, y - 1),
+                    pixel(x, y + 1),
+                ];
+                for (nr, ng, nb, na) in neighbors {
+                    if na == 0 {
+                        edge = true;
+                        break;
+                    }
+                    let lum_here = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+                    let lum_there = 0.299 * nr as f64 + 0.587 * ng as f64 + 0.114 * nb as f64;
+                    if (lum_here - lum_there).abs() > 48.0 {
+                        edge = true;
+                        break;
+                    }
+                }
+            }
+            if edge {
+                boundary_pixels += 1;
+            }
+        }
+    }
+    let mut colors: Vec<(&'static str, u32)> = color_counts.into_iter().collect();
+    colors.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
+    let dominant_colors = colors
+        .into_iter()
+        .take(3)
+        .map(|(name, _)| name.to_string())
+        .collect();
+    FrameFeatureMetrics {
+        frame_key: frame_key.to_string(),
+        transparent_ratio: round4(transparent_pixels as f64 / total as f64),
+        brightness: round4(if visible_pixels > 0 {
+            luminance_sum / (visible_pixels as f64 * 255.0)
+        } else {
+            0.0
+        }),
+        dominant_colors,
+        contour_ratio: round4(if visible_pixels > 0 {
+            boundary_pixels as f64 / visible_pixels as f64
+        } else {
+            0.0
+        }),
+        visible_pixels,
+        subject_bbox: if visible_pixels > 0 {
+            Some(Rect {
+                x: min_x,
+                y: min_y,
+                width: max_x - min_x + 1,
+                height: max_y - min_y + 1,
+            })
+        } else {
+            None
+        },
+    }
+}
+
+fn compute_derived_features(
+    state: &CoreState,
+    version: &crate::assets::VersionRow,
+) -> Option<Value> {
+    let files = preview::load_version_preview_files(state.library.root(), version).ok()?;
+    let mut metrics_by_key: std::collections::BTreeMap<String, FrameFeatureMetrics> =
+        std::collections::BTreeMap::new();
+    let mut frame_order = Vec::new();
+    for frame in &version.frame_map.frames {
+        if frame.empty || metrics_by_key.contains_key(&frame.key) {
+            continue;
+        }
+        let file = files.iter().find(|file| {
+            file.info.role == frame.source_file && file.info.ordinal == frame.source_file_ordinal
+        })?;
+        let display = frame.frame_size();
+        let canvas = processor::compose_frame_pixels(
+            &file.pixels.rgba,
+            file.pixels.width,
+            file.pixels.height,
+            frame.rect,
+            frame.rotated.unwrap_or(false),
+            frame.trim,
+            display.width,
+            display.height,
+        )
+        .ok()?;
+        let metrics = frame_feature_metrics(&frame.key, &canvas, display.width, display.height);
+        metrics_by_key.insert(frame.key.clone(), metrics);
+        frame_order.push(frame.key.clone());
+    }
+    let sequence = version
+        .default_sequence
+        .as_deref()
+        .and_then(|name| version.sequences.iter().find(|seq| seq.name == name))
+        .or_else(|| version.sequences.first());
+    let mut ordered_keys: Vec<String> = Vec::new();
+    if let Some(sequence) = sequence {
+        for key in &sequence.frames {
+            if metrics_by_key.contains_key(key) && !ordered_keys.contains(key) {
+                ordered_keys.push(key.clone());
+            }
+        }
+    }
+    if ordered_keys.is_empty() {
+        ordered_keys = frame_order
+            .iter()
+            .filter(|key| metrics_by_key.contains_key(*key))
+            .cloned()
+            .collect();
+    }
+    let aggregate_keys = if ordered_keys.is_empty() {
+        &frame_order
+    } else {
+        &ordered_keys
+    };
+    let mut transparency_sum = 0.0f64;
+    let mut brightness_sum = 0.0f64;
+    let mut contour_sum = 0.0f64;
+    let mut aggregate_colors: std::collections::BTreeMap<String, u32> =
+        std::collections::BTreeMap::new();
+    let mut representative: Option<String> = None;
+    let mut representative_visible = 0u32;
+    for key in aggregate_keys {
+        let Some(metrics) = metrics_by_key.get(key) else {
+            continue;
+        };
+        transparency_sum += metrics.transparent_ratio;
+        brightness_sum += metrics.brightness;
+        contour_sum += metrics.contour_ratio;
+        for color in &metrics.dominant_colors {
+            *aggregate_colors.entry(color.clone()).or_insert(0) += 1;
+        }
+        if metrics.visible_pixels > representative_visible {
+            representative_visible = metrics.visible_pixels;
+            representative = Some(key.clone());
+        }
+    }
+    let count = aggregate_keys.len().max(1) as f64;
+    let mut colors: Vec<(String, u32)> = aggregate_colors.into_iter().collect();
+    colors.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    let dominant_colors: Vec<String> = colors.into_iter().take(3).map(|(name, _)| name).collect();
+    let motion_direction = {
+        let mut first: Option<(f64, f64)> = None;
+        let mut last: Option<(f64, f64)> = None;
+        for key in aggregate_keys {
+            let Some(metrics) = metrics_by_key.get(key) else {
+                continue;
+            };
+            let Some(bbox) = metrics.subject_bbox else {
+                continue;
+            };
+            let cx = bbox.x as f64 + bbox.width as f64 / 2.0;
+            let cy = bbox.y as f64 + bbox.height as f64 / 2.0;
+            if first.is_none() {
+                first = Some((cx, cy));
+            }
+            last = Some((cx, cy));
+        }
+        match (first, last) {
+            (Some((fx, fy)), Some((lx, ly))) => {
+                let dx = lx - fx;
+                let dy = ly - fy;
+                if dx.abs() < 0.5 && dy.abs() < 0.5 {
+                    "none".to_string()
+                } else if dy.abs() >= dx.abs() {
+                    if dy < 0.0 {
+                        "up".to_string()
+                    } else {
+                        "down".to_string()
+                    }
+                } else if dx > 0.0 {
+                    "right".to_string()
+                } else {
+                    "left".to_string()
+                }
+            }
+            _ => "none".to_string(),
+        }
+    };
+    let subject_bbox = representative
+        .as_ref()
+        .and_then(|key| metrics_by_key.get(key))
+        .and_then(|metrics| metrics.subject_bbox);
+    let frames_json: Vec<Value> = frame_order
+        .iter()
+        .filter_map(|key| metrics_by_key.get(key))
+        .map(FrameFeatureMetrics::to_json)
+        .collect();
+    let start_frame = aggregate_keys.first().cloned();
+    let fade_frame = aggregate_keys.last().cloned();
+    let mut derived = json!({
+        "transparency_ratio": round4(transparency_sum / count),
+        "brightness": round4(brightness_sum / count),
+        "dominant_colors": dominant_colors,
+        "contour_ratio": round4(contour_sum / count),
+        "motion_direction": motion_direction,
+        "stage_frames": {
+            "start_frame": start_frame,
+            "peak_frame": representative,
+            "fade_frame": fade_frame,
+        },
+        "frames": frames_json,
+    });
+    if let Some(object) = derived.as_object_mut() {
+        if let Some(bbox) = subject_bbox {
+            object.insert("subject_bbox".to_string(), json!(bbox));
+        }
+        object.insert("representative_frame".to_string(), json!(representative));
+    }
+    Some(derived)
+}
+
 #[allow(clippy::type_complexity)]
-fn compute_version_stats(state: &CoreState, payload: &Value) -> Result<Output, ApiError> {
+fn compute_version_stats(
+    state: &CoreState,
+    payload: &Value,
+) -> Result<DerivedOutputFile, ApiError> {
     let asset_id = payload
         .get("asset_id")
         .and_then(Value::as_str)
@@ -514,6 +849,13 @@ fn compute_version_stats(state: &CoreState, payload: &Value) -> Result<Output, A
         actual_asset_id,
     )) = row
     {
+        let version = {
+            let conn = state.db.lock();
+            crate::assets::load_version(&conn, &version_id)?
+        };
+        let derived = version
+            .as_ref()
+            .and_then(|version| compute_derived_features(state, version));
         let facts: Value = serde_json::from_str(&facts_json).unwrap_or(Value::Null);
         let frame_map: Value = serde_json::from_str(&frame_map_json).unwrap_or(Value::Null);
         let summary: Value = serde_json::from_str(&summary_json).unwrap_or(Value::Null);
@@ -528,7 +870,7 @@ fn compute_version_stats(state: &CoreState, payload: &Value) -> Result<Output, A
                     .collect()
             })
             .unwrap_or_default();
-        json!({
+        let mut content = json!({
             "asset_id": actual_asset_id,
             "version_id": version_id,
             "asset_class": asset_class,
@@ -540,7 +882,13 @@ fn compute_version_stats(state: &CoreState, payload: &Value) -> Result<Output, A
             "playback_frame_count": summary.get("playback_frame_count").cloned().unwrap_or(Value::Null),
             "frame_keys": frame_keys,
             "processor": { "id": PROCESSOR_ID, "version": PROCESSOR_VERSION },
-        })
+        });
+        if let Some(derived) = derived
+            && let Some(object) = content.as_object_mut()
+        {
+            object.insert("derived".to_string(), derived);
+        }
+        content
     } else {
         json!({
             "asset_id": asset_id,
@@ -554,22 +902,27 @@ fn compute_version_stats(state: &CoreState, payload: &Value) -> Result<Output, A
     ));
     let relative_path = format!("derived/stats/{cache_key}.json");
     let bytes = canonical_bytes(&content);
-    Ok((
+    let manifest_json = serde_json::to_string(&content)
+        .map_err(|error| db::internal_error("version stats manifest encode", error))?;
+    Ok(DerivedOutputFile {
         relative_path,
         bytes,
         cache_key,
-        if asset_id.is_empty() {
+        asset_id: if asset_id.is_empty() {
             None
         } else {
             Some(asset_id)
         },
-        if version_id.is_empty() {
+        version_id: if version_id.is_empty() {
             None
         } else {
             Some(version_id)
         },
-        "version_stats".to_string(),
-    ))
+        processor_id: PROCESSOR_ID.to_string(),
+        processor_version: PROCESSOR_VERSION.to_string(),
+        output_kind: "version_stats".to_string(),
+        manifest_json: Some(manifest_json),
+    })
 }
 
 fn compute_metadata_stats(state: &CoreState, payload: &Value) -> Result<Output, ApiError> {

@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 struct Migration {
     version: u32,
@@ -51,6 +51,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 8,
         sql: V8_SCHEMA,
+    },
+    Migration {
+        version: 9,
+        sql: V9_SCHEMA,
     },
 ];
 
@@ -587,6 +591,29 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_analysis_units_active_target
 CREATE UNIQUE INDEX IF NOT EXISTS idx_analysis_units_queued_scope
     ON analysis_units(task_kind, asset_id, version_id, frame_key)
     WHERE status = 'queued';
+"#;
+
+const V9_SCHEMA: &str = r#"
+ALTER TABLE search_documents ADD COLUMN semantic_json TEXT NOT NULL DEFAULT '{}';
+INSERT OR REPLACE INTO controlled_terms(canonical, aliases_json) VALUES
+    ('向上爆发', '["upward_burst","upward burst","upward-burst"]'),
+    ('灰白', '["gray","grey","gray-white","grey-white","gray white","grey white","white"]'),
+    ('爆发', '["burst","explosion"]'),
+    ('特效', '["effect","effects","vfx","fx"]'),
+    ('透明', '["transparent","transparency"]'),
+    ('单次', '["once","single play","play once","non-looping","no loop"]'),
+    ('循环', '["loop","looping"]'),
+    ('向上', '["upward","up","rising"]'),
+    ('向下', '["downward","down","falling"]'),
+    ('向左', '["leftward","left"]'),
+    ('向右', '["rightward","right"]'),
+    ('角色脚下', '["underfoot","at character feet","character feet","feet"]'),
+    ('受击', '["hit","impact","damage"]'),
+    ('反馈', '["feedback"]'),
+    ('起始', '["start","initial","begin"]'),
+    ('峰值', '["peak","max"]'),
+    ('消散', '["fade","dissipate","disappear"]'),
+    ('能量', '["energy"]');
 "#;
 
 pub struct Database {

@@ -1145,6 +1145,7 @@ fn multiple_named_sequences_and_same_sequence_filters() {
                 limit: None,
                 cursor: None,
                 preview: None,
+                result_level: None,
             })
             .expect("search")
     };
@@ -2121,6 +2122,7 @@ fn hold_duplicate_empty_frame_playback_and_search_semantics() {
                 limit: None,
                 cursor: None,
                 preview: None,
+                result_level: None,
             })
             .expect("search")
             .items
@@ -2148,6 +2150,7 @@ fn hold_duplicate_empty_frame_playback_and_search_semantics() {
             limit: None,
             cursor: None,
             preview: None,
+            result_level: None,
         })
         .expect("search 2 frames");
     assert!(excluded.items.iter().all(|item| item.asset_id != asset_id));

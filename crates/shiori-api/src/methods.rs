@@ -631,6 +631,14 @@ pub struct SearchPreviewRequest {
     pub columns: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchResultLevel {
+    #[default]
+    Asset,
+    Frame,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchParams {
@@ -644,6 +652,27 @@ pub struct SearchParams {
     pub cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<SearchPreviewRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_level: Option<SearchResultLevel>,
+}
+
+impl SearchParams {
+    pub fn result_level(&self) -> SearchResultLevel {
+        self.result_level.unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftIntent {
+    pub kind: String,
+    pub value: String,
+    pub term: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AliasMatch {
+    pub canonical: String,
+    pub matched: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -652,7 +681,17 @@ pub struct SearchInterpretation {
     pub raw_query: Option<String>,
     pub terms: Vec<String>,
     pub explicit_filters: SearchFilters,
+    #[serde(default)]
+    pub parsed_constraints: SearchFilters,
     pub effective_filters: SearchFilters,
+    #[serde(default)]
+    pub soft_intents: Vec<SoftIntent>,
+    #[serde(default)]
+    pub alias_matches: Vec<AliasMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_direction: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -669,6 +708,10 @@ pub enum RetrievalMode {
 pub struct RetrievalCoverage {
     pub total_active: u64,
     pub lexical_indexed: u64,
+    #[serde(default)]
+    pub semantic_indexed: u64,
+    #[serde(default)]
+    pub derived_features_indexed: u64,
     pub text_vector_indexed: u64,
     pub visual_vector_indexed: u64,
 }
@@ -687,7 +730,11 @@ pub enum HitReasonKind {
     Lexical,
     Filter,
     Semantic,
+    Derived,
+    TextVector,
+    VisualVector,
     Frame,
+    Rerank,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -739,6 +786,19 @@ pub struct SearchCard {
     pub matched_sequence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_frame_key: Option<String>,
+    /// Present only for frame-level result cards; asset-level cards omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_level: Option<SearchResultLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_label: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_ms: Option<f64>,
     #[serde(default)]
     pub reasons: Vec<HitReason>,
     pub processing: ProcessingStatus,
@@ -926,6 +986,9 @@ pub enum TaskKind {
     SemanticAnalysis,
     TextEmbedding,
     VisualEmbedding,
+    /// Usage-ledger-only variant for read-time query embeddings; not a
+    /// configured provider capability or policy task.
+    QueryEmbedding,
 }
 
 impl TaskKind {
@@ -934,6 +997,7 @@ impl TaskKind {
             TaskKind::SemanticAnalysis => "semantic_analysis",
             TaskKind::TextEmbedding => "text_embedding",
             TaskKind::VisualEmbedding => "visual_embedding",
+            TaskKind::QueryEmbedding => "query_embedding",
         }
     }
 }

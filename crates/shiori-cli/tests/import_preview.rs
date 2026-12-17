@@ -288,7 +288,7 @@ fn cli_import_plan_preview_commit_job_e2e() {
     assert_eq!((fw, fh), (512, 96));
 
     let status = parse_json(&run_shiori(&runtime, &["core", "status", "--json"]));
-    assert_eq!(status["server"]["library_schema_version"], json!(8));
+    assert_eq!(status["server"]["library_schema_version"], json!(9));
 
     // Error paths return non-zero exit status.
     let bad_plan = run_shiori(

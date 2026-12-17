@@ -6,7 +6,7 @@ Shiori 是一个面向 AI 的资产存储、理解、检索与交付系统。
 
 Shiori 把资产的事实、内容、版本与权限集中在单一 Core 进程。AI 通过 MCP 操作资产库，人类通过桌面 UI 观察、授权、校验和处理例外。大部分时间由 AI 操作，Core、MCP 和后台任务在 UI 关闭时照常工作。
 
-> 当前已完成阶段 0.1–1.2（MVP 试用版）：`docs/contracts/` 冻结 Core API 与 MCP 契约，`crates/shiori-api` 提供契约类型与客户端，`shiori-core` 提供常驻 daemon、权威存储/版本/权限/审计/outbox、导入与预览、只读检索 `assets.search` / `facets.list`，`shiori` CLI 提供 Core/会话/导入根/导入/预览命令，`crates/shiori-mcp` 提供独立 stdio MCP 适配器（6 个只读工具与预览/内容资源）。语义向量检索、写工具与桌面业务界面尚未实现；系统设计见[设计书](docs/DESIGN.md)，技术选型与交付计划见[实现与交付计划](docs/IMPLEMENTATION.md)。
+> 当前已完成阶段 0.1–1.2（MVP 试用版）：`docs/contracts/` 冻结 Core API 与 MCP 契约，`crates/shiori-api` 提供契约类型与客户端，`shiori-core` 提供常驻 daemon、权威存储/版本/权限/审计/outbox、导入与预览、只读检索 `assets.search` / `facets.list`，`shiori` CLI 提供 Core/会话/导入根/导入/预览/检索命令，`crates/shiori-mcp` 提供独立 stdio MCP 适配器（6 个只读工具与预览/内容资源）。语义向量检索、写工具与桌面业务界面尚未实现；系统设计见[设计书](docs/DESIGN.md)，技术选型与交付计划见[实现与交付计划](docs/IMPLEMENTATION.md)。
 
 ## 设计重点
 
@@ -91,6 +91,11 @@ cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime import commit \
   --draft-id <draft-id> --wait --json
 cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime preview get \
   --asset-id <asset-id> --kind filmstrip --output /tmp/filmstrip.png
+
+# 检索：JSON/文本输出、filters JSON 或文件、资产级或帧级结果
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime search "向上爆发" --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime search \
+  --filters '{"transparent":true}' --result-level frame --json
 
 cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime core stop
 
