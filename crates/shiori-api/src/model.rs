@@ -117,12 +117,20 @@ pub struct GridSpec {
     pub order: FrameOrder,
 }
 
+pub(crate) fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 /// One normalized FrameMap slot, including confirmed empty slots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameView {
     pub key: String,
     pub index: u32,
     pub source_file: FileRole,
+    /// 0-based occurrence of `source_file` among FileRefs with that role;
+    /// omitted when zero for backward-compatible JSON.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub source_file_ordinal: u32,
     pub rect: Rect,
     pub empty: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,6 +217,10 @@ pub struct FrameStructureSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRefView {
     pub role: FileRole,
+    /// 0-based occurrence of this role within the version; omitted when zero
+    /// for backward-compatible JSON.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub ordinal: u32,
     pub name: String,
     pub mime: String,
     pub blob_sha256: String,
@@ -537,6 +549,9 @@ pub struct PreviewFrame {
     /// manifests omit it and default to `primary`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_file: Option<FileRole>,
+    /// 0-based occurrence of `source_file` role; omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub source_file_ordinal: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

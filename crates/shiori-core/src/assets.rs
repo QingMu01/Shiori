@@ -358,25 +358,26 @@ pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<Versio
     let mut statement = db::map_db(
         "file refs prepare",
         conn.prepare(
-            "SELECT role, name, mime, blob_sha256, size_bytes, technical_facts_json
-             FROM version_file_refs WHERE version_id = ?1 ORDER BY ordinal ASC, role ASC",
+            "SELECT role, ordinal, name, mime, blob_sha256, size_bytes, technical_facts_json
+             FROM version_file_refs WHERE version_id = ?1 ORDER BY position ASC",
         ),
     )?;
     let ref_rows = statement
         .query_map(params![version_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
+                row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
     let ref_rows = db::map_db("file refs query", ref_rows)?;
     let mut file_refs = Vec::with_capacity(ref_rows.len());
-    for (role_text, name, mime, blob_sha256, size_bytes, facts_json) in ref_rows {
+    for (role_text, ordinal, name, mime, blob_sha256, size_bytes, facts_json) in ref_rows {
         let Some(role) = parse_role(&role_text) else {
             return Err(ApiError::new(ErrorCode::Internal, "invalid file role"));
         };
@@ -389,6 +390,7 @@ pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<Versio
         };
         file_refs.push(FileRefView {
             role,
+            ordinal: ordinal.max(0) as u32,
             name,
             mime,
             blob_sha256,
@@ -1165,23 +1167,29 @@ fn replace_content_inner(
         crate::import::resolve_import_source_for_import(state, root_path, &parsed.source)?;
     let primary_staged =
         blob::stage_source_file(state.library.root(), &source_path, source_name.clone())?;
-    let mut staged_files: Vec<(FileRole, String, String, blob::StagedBlob)> = vec![(
+    let mut staged_files: Vec<(FileRole, u32, String, String, blob::StagedBlob)> = vec![(
         FileRole::Primary,
+        0,
         source_name,
         parsed.source.clone(),
         primary_staged,
     )];
     for spec in validated_files {
         let path = crate::import::resolve_import_source_for_import(state, root_path, &spec.source)
-            .map_err(|error| crate::import::with_file_context(error, &spec.source, spec.role))?;
+            .map_err(|error| {
+                crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
+            })?;
         let staged = blob::stage_source_file(state.library.root(), &path, spec.name.clone())
-            .map_err(|error| crate::import::with_file_context(error, &spec.source, spec.role))?;
-        staged_files.push((spec.role, spec.name, spec.source, staged));
+            .map_err(|error| {
+                crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
+            })?;
+        staged_files.push((spec.role, spec.ordinal, spec.name, spec.source, staged));
     }
     let file_infos: Vec<frames::SourceFileInfo> = staged_files
         .iter()
-        .map(|(role, _, _, staged)| frames::SourceFileInfo {
+        .map(|(role, ordinal, _, _, staged)| frames::SourceFileInfo {
             role: *role,
+            ordinal: *ordinal,
             width: staged.decoded.width,
             height: staged.decoded.height,
         })
@@ -1192,8 +1200,9 @@ fn replace_content_inner(
     if dry_run {
         let file_refs: Vec<FileRefView> = staged_files
             .iter()
-            .map(|(role, name, _, staged)| FileRefView {
+            .map(|(role, ordinal, name, _, staged)| FileRefView {
                 role: *role,
+                ordinal: *ordinal,
                 name: name.clone(),
                 mime: "image/png".to_string(),
                 blob_sha256: staged.sha256.clone(),
@@ -1203,7 +1212,7 @@ fn replace_content_inner(
             .collect();
         let plan = PlannedVersion {
             asset_class: normalized.asset_class,
-            technical_facts: staged_files[0].3.technical_facts(),
+            technical_facts: staged_files[0].4.technical_facts(),
             file_refs,
             frame_map: normalized.frame_map,
             sequences: normalized.sequences,
@@ -1226,10 +1235,10 @@ fn replace_content_inner(
         return Ok(value);
     }
 
-    let mut placed_files: Vec<(FileRole, String, PlacedBlob)> =
+    let mut placed_files: Vec<(FileRole, u32, String, PlacedBlob)> =
         Vec::with_capacity(staged_files.len());
-    for (role, name, _source, staged) in staged_files {
-        placed_files.push((role, name, staged.finalize()?));
+    for (role, ordinal, name, _source, staged) in staged_files {
+        placed_files.push((role, ordinal, name, staged.finalize()?));
     }
 
     let now = now_epoch();
@@ -1272,11 +1281,12 @@ fn replace_content_inner(
     let version_number = next_version_number.max(1) as u32;
     let version_id = uuid::Uuid::new_v4().to_string();
     let created_by = auth.actor_ref();
-    let technical_facts = placed_files[0].2.technical_facts.clone();
+    let technical_facts = placed_files[0].3.technical_facts.clone();
     let file_refs: Vec<FileRefView> = placed_files
         .iter()
-        .map(|(role, name, placed)| FileRefView {
+        .map(|(role, ordinal, name, placed)| FileRefView {
             role: *role,
+            ordinal: *ordinal,
             name: name.clone(),
             mime: "image/png".to_string(),
             blob_sha256: placed.sha256.clone(),
@@ -1284,7 +1294,7 @@ fn replace_content_inner(
             technical_facts: Some(placed.technical_facts.clone()),
         })
         .collect();
-    let primary_blob_sha256 = placed_files[0].2.sha256.clone();
+    let primary_blob_sha256 = placed_files[0].3.sha256.clone();
     insert_version_row(
         &tx,
         &version_id,
@@ -1314,7 +1324,7 @@ fn replace_content_inner(
             ],
         ),
     )?;
-    for (_, _, placed) in &placed_files {
+    for (_, _, _, placed) in &placed_files {
         ensure_blob_row(&tx, &placed.sha256, placed.size_bytes, &now_text)?;
     }
     let version_view = VersionRow {
@@ -1872,7 +1882,7 @@ fn content_read_inner(state: &CoreState, values: &Value) -> Result<Value, ApiErr
     for key in object.keys() {
         if !matches!(
             key.as_str(),
-            "asset_id" | "version_id" | "file_role" | "offset" | "max_bytes"
+            "asset_id" | "version_id" | "file_role" | "ordinal" | "offset" | "max_bytes"
         ) {
             return Err(params::unknown_field(key, "content.read params"));
         }
@@ -1899,6 +1909,19 @@ fn content_read_inner(state: &CoreState, values: &Value) -> Result<Value, ApiErr
                 .with_detail("field", "file_role")
                 .with_detail("reason", "invalid_type"));
         }
+    };
+    let ordinal = match object.get("ordinal") {
+        None => 0u32,
+        Some(value) => match value.as_u64() {
+            Some(raw) if raw <= u32::MAX as u64 => raw as u32,
+            _ => {
+                return Err(
+                    params::invalid_params("ordinal must be a non-negative integer")
+                        .with_detail("field", "ordinal")
+                        .with_detail("reason", "invalid_type"),
+                );
+            }
+        },
     };
     let offset = match object.get("offset") {
         None => 0u64,
@@ -1956,7 +1979,7 @@ fn content_read_inner(state: &CoreState, values: &Value) -> Result<Value, ApiErr
         let Some(file_ref) = version
             .file_refs
             .iter()
-            .find(|file_ref| file_ref.role == file_role)
+            .find(|file_ref| file_ref.role == file_role && file_ref.ordinal == ordinal)
             .cloned()
         else {
             return Err(not_found_error());
@@ -1998,6 +2021,7 @@ fn content_read_inner(state: &CoreState, values: &Value) -> Result<Value, ApiErr
         asset_id,
         version_id,
         file_role,
+        ordinal,
         name: file_ref.name,
         mime: file_ref.mime,
         sha256: file_ref.blob_sha256,
@@ -2064,7 +2088,7 @@ pub fn insert_version_row(
             ],
         ),
     )?;
-    for (ordinal, file_ref) in file_refs.iter().enumerate() {
+    for (position, file_ref) in file_refs.iter().enumerate() {
         let facts_json = match &file_ref.technical_facts {
             Some(facts) => Some(
                 serde_json::to_string(facts)
@@ -2076,13 +2100,14 @@ pub fn insert_version_row(
             "file ref insert",
             conn.execute(
                 "INSERT INTO version_file_refs(
-                    version_id, role, ordinal, name, mime, blob_sha256, size_bytes,
+                    version_id, role, ordinal, position, name, mime, blob_sha256, size_bytes,
                     technical_facts_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     version_id,
                     role_as_str(file_ref.role),
-                    ordinal as i64,
+                    file_ref.ordinal as i64,
+                    position as i64,
                     file_ref.name,
                     file_ref.mime,
                     file_ref.blob_sha256,

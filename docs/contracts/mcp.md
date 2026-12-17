@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.6 |
+| 版本 | v0.7 |
 | 日期 | 2026-12-17 |
 | 状态 | 接口真源（阶段 1.2、1.3a 帧模式与 1.3b 分析任务结果；工具表覆盖 MVP 6 个只读工具） |
 | 设计依据 | [设计书 v0.8](../DESIGN.md) · [Core API 契约](./core-api.md) |
@@ -97,7 +97,7 @@
 
 - **`resources/list`**：恒返回静态空列表 `{"resources":[]}`，不访问 Core，也不读取、枚举或暴露任何资产、预览或其他资源数据；它不是资源发现入口，资源访问只在 `resources/read` 经 Core 校验。资源 URI 由工具结果的 `resource_link`/`structuredContent` 给出。不提供 `resources/subscribe`。
 - **`resources/read`**：参数 `{"uri": "<资源 URI>"}`；只接受第 5 节的两种 URI 形式：
-  - `shiori://content/{asset_id}/{version_id}/{file_role}` → Core `content.read`（`offset=0`，`max_bytes=MAX_CONTENT_READ_BYTES=16,777,216`）；
+  - `shiori://content/{asset_id}/{version_id}/{file_role}` 或 `shiori://content/{asset_id}/{version_id}/{file_role}/{ordinal}` → Core `content.read`（`ordinal` 省略按 0，`offset=0`，`max_bytes=MAX_CONTENT_READ_BYTES=16,777,216`）；
   - `shiori://preview/{preview_id}` → Core `previews.read`；仅已提交预览 ID（`pv_` 前缀），草稿预览 `dpv_` 在 MCP 资源入口按 `not_found` 拒绝。
 - 资源读取与工具调用同权：绑定当前适配器会话 token，Core 每次复核认证、范围、生命周期和版本；URI 本身不含令牌，**不是永久公共链接**，跨会话/跨客户端或撤销后不可用；预览 ID 在派生缓存清除后需重新生成。URI 中显式携带 `version_id`：旧版本与 `trashed`（未清除）资产可按授权读取，`purged` 返回 `not_found`。
 - 成功结果格式（MCP `contents` 数组，二进制用 `blob`）：
@@ -113,6 +113,7 @@
             "asset_id": "018f4c2a-0000-7000-8000-000000000001",
             "version_id": "018f4c2a-0000-7000-8000-000000000002",
             "file_role": "primary",
+            "ordinal": 0,
             "sha256": "04ca6e555d6d28bd91d495009749d285cbee2feec8c493b37243e36abdf3907d",
             "size_bytes": 5347
           }
@@ -280,6 +281,7 @@
     "asset_id": { "type": "string" },
     "version_id": { "type": "string" },
     "file_role": { "type": "string", "enum": ["primary", "attachment", "atlas_metadata", "texture", "skeleton", "other"] },
+    "ordinal": { "type": "integer", "minimum": 0 },
     "offset": { "type": "integer", "minimum": 0 },
     "max_bytes": { "type": "integer", "minimum": 1, "maximum": 16777216 }
   },
@@ -288,12 +290,12 @@
 ```
 
 - 映射 Core `content.read`。
-- `structuredContent`：`{ "asset_id", "version_id", "file_role", "name", "mime", "sha256", "total_size", "offset", "bytes_returned", "truncated", "encoding": "base64", "resource_uri": "shiori://content/{asset_id}/{version_id}/{file_role}" }`。完整内联时（完整图片或完整合法 UTF-8 的 `text/*` 文本）不重复放入 `data_base64`；其他情况（分块、截断、二进制或非完整文本）加入 `data_base64`，值为本次范围字节的 base64。
+- `structuredContent`：`{ "asset_id", "version_id", "file_role", "ordinal", "name", "mime", "sha256", "total_size", "offset", "bytes_returned", "truncated", "encoding": "base64", "resource_uri": "shiori://content/{asset_id}/{version_id}/{file_role}[/{ordinal}]" }`。`ordinal` 默认 0；`resource_uri` 在 `ordinal == 0` 时使用三段形式（省略 0），非 0 时附加第 4 段 `{ordinal}`。完整内联时（完整图片或完整合法 UTF-8 的 `text/*` 文本）不重复放入 `data_base64`；其他情况（分块、截断、二进制或非完整文本）加入 `data_base64`，值为本次范围字节的 base64。
 - `content` 块顺序：
   1. 文本块：文件名、MIME、完整 SHA-256、总字节数、本次范围、`truncated` 标记（截断必须明确标注）；分块或截断时说明可用 `offset`/`max_bytes` 继续读取，且本次范围字节在 `structuredContent.data_base64`，不得声称字节被省略；
   2. 只有完整文件读取（`offset == 0 && bytes_returned == total_size && !truncated`）且 MIME 以 `image/` 开头时才生成 `{"type":"image","data":"<base64>","mimeType":"<mime>"}` 块，局部字节即使 `truncated == false` 也不得作为完整图片放入 `image` 块；只有完整文件读取且 MIME 以 `text/` 开头且字节为合法 UTF-8 时才内联文本内容块；其他情况（分块、截断、二进制、非完整文本）不在 content 块内联原始字节；
-  3. `resource_link` 块：`{"type":"resource_link","uri":"shiori://content/{asset_id}/{version_id}/{file_role}","name":"<name>","mimeType":"<mime>"}`。
-- 默认只读取 `primary` 角色；需要指定版本时显式传 `version_id`。旧版本和未清除的 `trashed` 资产可按 ID 读取；`purged`/不存在为 `not_found`。默认与上限见 Core API 契约 8.18；需更大文件时用 `offset`/`max_bytes` 分块（每次 ≤ 16 MiB）。
+  3. `resource_link` 块：`{"type":"resource_link","uri":"shiori://content/{asset_id}/{version_id}/{file_role}[/{ordinal}]","name":"<name>","mimeType":"<mime>"}`（规则同上，`ordinal == 0` 省略第 4 段）。
+- 默认只读取 `primary` 角色、`ordinal = 0`；多文件版本可用 `file_role` + `ordinal` 定位重复角色中的具体文件；需要指定版本时显式传 `version_id`。旧版本和未清除的 `trashed` 资产可按 ID 读取；`purged`/不存在为 `not_found`。默认与上限见 Core API 契约 8.18；需更大文件时用 `offset`/`max_bytes` 分块（每次 ≤ 16 MiB）。
 - 错误映射同第 2.3 节；`not_found` 不泄露存在性。
 
 ### 3.5 `list_facets`
@@ -383,10 +385,10 @@
 
 | URI | 解析 | 对应 Core 调用 | 授权与失效 |
 |---|---|---|---|
-| `shiori://content/{asset_id}/{version_id}/{file_role}` | 三个非空路径段；UUID 与角色名按字面校验，不接受查询串、片段、`..` 或额外段 | `content.read { asset_id, version_id, file_role, offset: 0, max_bytes: 16777216 }` | 每次读取由 Core 校验会话、范围、生命周期与版本；绑定当前适配器会话；非永久公共链接；撤销会话立即失败；`purged`/不存在/未知角色返回同一 `not_found` |
+| `shiori://content/{asset_id}/{version_id}/{file_role}[/{ordinal}]` | 3 或 4 个非空路径段；第 4 段存在时必须是非负十进制 `ordinal`（缺省按 0）；UUID 与角色名按字面校验，不接受查询串、片段、`..` 或额外段 | `content.read { asset_id, version_id, file_role, ordinal, offset: 0, max_bytes: 16777216 }` | 每次读取由 Core 校验会话、范围、生命周期与版本；绑定当前适配器会话；非永久公共链接；撤销会话立即失败；`purged`/不存在/未知 `(file_role, ordinal)` 返回同一 `not_found` |
 | `shiori://preview/{preview_id}` | 单个路径段；仅接受已提交 `pv_` 开头的 ID；`dpv_` 草稿 ID 在此入口拒绝（`not_found`） | `previews.read { preview_id }` | 每次读取由 Core 复核预览索引归属、资产与版本、生命周期与会话范围；派生缓存清空后 ID 失效需重新生成；绑定会话，不可分享 |
 
-- 资源读取结果 `contents[].uri` 必须与请求 URI 完全一致；`_meta.shiori` 携带来源元数据（见 2.4）。
+- 资源读取结果 `contents[].uri` 必须与请求 URI 完全一致；`_meta.shiori` 携带来源元数据（见 2.4），其中内容资源包含 `file_role` 与 `ordinal`（0 默认）。
 - 资源读取不返回库内路径、数据库行或 Blob 内部路径。
 - 资源 URI 可由工具结果中的 `resource_link` 或 `structuredContent` 中的 `preview_id`/`asset_id`/`version_id` 构造，但任何构造出的 URI 仍经过 Core 授权检查。
 
@@ -483,8 +485,9 @@ MVP 构建若尚未实现该工具的映射，则对未知工具名返回工具�
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.7 | 2026-12-17 | 同步 Core API v0.9：`read_content` 增加可选 `ordinal`（默认 0）并在 `structuredContent` 返回；内容资源 URI 接受可选第 4 段 `{ordinal}`（三段默认 0），`resource_link`/`resource_uri` 仅在非 0 时附第 4 段；`_meta.shiori` 增加 `ordinal`；预览文本卡片在非 0 时显示 `source_file_ordinal`。 |
 | v0.6 | 2026-12-17 | 同步 Core API v0.8：`get_job` 支持 `analysis_batch` 结果变体（counts/等待原因/逐单元结果，最多 200 项摘要），管理员创建的库级可见分析批次对 data 会话可见。 |
-| v0.5 | 2026-12-17 | 同步 Core API v0.7 帧模式：预览帧可携带 `source_file`/`rotated`/`trim`/`source_size`/`pivot`，搜索卡片事实可携带 `frame_durations_ms`/`total_duration_ms`；多文件版本的 `content.read` 可按角色读取。 |
+| v0.5 | 2026-12-17 | 同步 Core API v0.7 帧模式：预览帧可携带 `source_file`/`source_file_ordinal`/`rotated`/`trim`/`source_size`/`pivot`，搜索卡片事实可携带 `frame_durations_ms`/`total_duration_ms`；多文件版本的 `content.read` 可按角色与 ordinal 读取。 |
 | v0.4 | 2026-12-17 | 统一 `read_content` 分块契约：只有完整文件读取（`offset == 0 && bytes_returned == total_size && !truncated`）且 MIME 为 `image/` 时才产生 image 块，完整合法 UTF-8 文本才内联文本；其他情况在 `structuredContent.data_base64` 返回本次范围字节，完整内联时不重复 `data_base64`；`resources/read` 的 `content_too_large` 提示改用 `read_content` 分块并从 `structuredContent.data_base64` 取得每块。 |
 | v0.3 | 2026-12-17 | 明确会话请求配额统计所有通过鉴权的 data 通道 Core 方法调用，包括适配器内部 `session.info` 复核（`initialize`、`tools/list`、已知工具 `tools/call`）与多步工具调用（`get_previews` 的 `previews.get` + `previews.read`），配置配额时需计入。 |
 | v0.2 | 2026-12-17 | 澄清 `tools/call` 检查优先级：已知工具先复核会话再校验参数，撤销会话下已知工具（含非法参数）返回会话错误，未知工具名仍直接返回 `unknown_tool` 且不调用 Core；明确 `resources/list` 为不访问 Core 的静态空列表，资源访问只在 `resources/read` 经 Core 校验。 |

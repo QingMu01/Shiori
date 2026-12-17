@@ -17,6 +17,7 @@ enum ParsedUri {
         asset_id: String,
         version_id: String,
         file_role: FileRole,
+        ordinal: u32,
         role_text: &'static str,
     },
     Preview {
@@ -75,7 +76,7 @@ fn parse_uri(uri: &str) -> Result<ParsedUri, ResourceReadError> {
     }
     if let Some(rest) = uri.strip_prefix("shiori://content/") {
         let segments: Vec<&str> = rest.split('/').collect();
-        if segments.len() != 3 || segments.iter().any(|segment| segment.is_empty()) {
+        if !(3..=4).contains(&segments.len()) || segments.iter().any(|segment| segment.is_empty()) {
             return Err(ResourceReadError::InvalidUri);
         }
         if !is_uuid(segments[0]) || !is_uuid(segments[1]) {
@@ -84,10 +85,21 @@ fn parse_uri(uri: &str) -> Result<ParsedUri, ResourceReadError> {
         let Some((file_role, role_text)) = parse_file_role(segments[2]) else {
             return Err(ResourceReadError::InvalidUri);
         };
+        let ordinal = match segments.get(3) {
+            None => 0,
+            Some(text) => {
+                if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(ResourceReadError::InvalidUri);
+                }
+                text.parse::<u32>()
+                    .map_err(|_| ResourceReadError::InvalidUri)?
+            }
+        };
         return Ok(ParsedUri::Content {
             asset_id: segments[0].to_string(),
             version_id: segments[1].to_string(),
             file_role,
+            ordinal,
             role_text,
         });
     }
@@ -122,12 +134,14 @@ pub fn read_resource(config: &CoreConfig, uri: &str) -> Result<Value, ResourceRe
             asset_id,
             version_id,
             file_role,
+            ordinal,
             role_text,
         } => {
             let params = json!({
                 "asset_id": asset_id,
                 "version_id": version_id,
                 "file_role": role_text,
+                "ordinal": ordinal,
                 "offset": 0,
                 "max_bytes": MAX_CONTENT_READ_BYTES,
             });
@@ -155,6 +169,7 @@ pub fn read_resource(config: &CoreConfig, uri: &str) -> Result<Value, ResourceRe
                             "asset_id": result.asset_id,
                             "version_id": result.version_id,
                             "file_role": role_text,
+                            "ordinal": result.ordinal,
                             "sha256": result.sha256,
                             "size_bytes": result.total_size,
                         }

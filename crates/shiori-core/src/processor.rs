@@ -83,6 +83,7 @@ pub struct RenderFrame {
     pub label: u32,
     pub empty: bool,
     pub source_file: FileRole,
+    pub source_file_ordinal: u32,
     pub source_rect: Rect,
     pub preview_rect: Rect,
     pub rotated: bool,
@@ -91,6 +92,7 @@ pub struct RenderFrame {
 
 pub struct RenderSource<'a> {
     pub role: FileRole,
+    pub ordinal: u32,
     pub width: u32,
     pub height: u32,
     pub rgba: &'a [u8],
@@ -457,11 +459,9 @@ fn render_layout_png(
         if frame.empty {
             continue;
         }
-        let Some(source) = request
-            .sources
-            .iter()
-            .find(|source| source.role == frame.source_file)
-        else {
+        let Some(source) = request.sources.iter().find(|source| {
+            source.role == frame.source_file && source.ordinal == frame.source_file_ordinal
+        }) else {
             return Err(ApiError::new(
                 ErrorCode::Internal,
                 "preview frame references a missing source file",

@@ -995,15 +995,44 @@ fn search_facets_previews_content_dtos() {
         "data_base64": "iVBORw0KGgo="
     }));
     assert_eq!(content.file_role, FileRole::Primary);
+    assert_eq!(content.ordinal, 0);
+    assert!(
+        serde_json::to_value(&content)
+            .unwrap()
+            .get("ordinal")
+            .is_none()
+    );
+
+    let content_ordinal: ContentReadResult = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "version_id": "018f4c2a-0000-7000-8000-000000000002",
+        "file_role": "attachment",
+        "ordinal": 2,
+        "name": "page2.png",
+        "mime": "image/png",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "total_size": 1234,
+        "offset": 0,
+        "bytes_returned": 1234,
+        "truncated": false,
+        "encoding": "base64",
+        "data_base64": "iVBORw0KGgo="
+    }));
+    assert_eq!(content_ordinal.ordinal, 2);
 
     let content_params: ContentReadParams = roundtrip(json!({
         "asset_id": "018f4c2a-0000-7000-8000-000000000001",
         "version_id": "018f4c2a-0000-7000-8000-000000000002",
-        "file_role": "primary",
+        "file_role": "attachment",
+        "ordinal": 2,
         "offset": 0,
         "max_bytes": 1048576
     }));
     assert_eq!(content_params.max_bytes, Some(1048576));
+    assert_eq!(content_params.ordinal, Some(2));
+    let default_params: ContentReadParams =
+        serde_json::from_value(json!({ "asset_id": "asset" })).expect("defaults");
+    assert_eq!(default_params.ordinal, None);
 }
 
 #[test]
@@ -1029,7 +1058,7 @@ fn frame_modes_multifile_and_playback_dtos() {
                         "pivot": { "x": 10, "y": 8 },
                         "empty": false
                     },
-                    { "key": "f01", "rect": { "x": 0, "y": 0, "width": 4, "height": 4 }, "empty": true }
+                    { "key": "f01", "source_file": "attachment", "source_file_ordinal": 2, "rect": { "x": 0, "y": 0, "width": 4, "height": 4 }, "empty": true }
                 ],
                 "sequences": [{
                     "name": "default",
@@ -1057,6 +1086,7 @@ fn frame_modes_multifile_and_playback_dtos() {
         })
     );
     assert_eq!(explicit[0].pivot, Some(Point { x: 10, y: 8 }));
+    assert_eq!(explicit[1].source_file_ordinal, Some(2));
     assert_eq!(
         manifest.items[0].files.as_ref().unwrap()[1].role,
         FileRole::Texture
@@ -1098,13 +1128,29 @@ fn frame_modes_multifile_and_playback_dtos() {
     });
     let file_ref: FileRefView = roundtrip(json!({
         "role": "attachment",
+        "ordinal": 2,
         "name": "page2.png",
         "mime": "image/png",
         "blob_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "size_bytes": 1234,
         "technical_facts": facts
     }));
+    assert_eq!(file_ref.ordinal, 2);
     assert_eq!(file_ref.technical_facts.as_ref().unwrap().source_width, 32);
+    let zero_ordinal: FileRefView = roundtrip(json!({
+        "role": "primary",
+        "name": "page1.png",
+        "mime": "image/png",
+        "blob_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "size_bytes": 1234
+    }));
+    assert_eq!(zero_ordinal.ordinal, 0);
+    assert!(
+        serde_json::to_value(&zero_ordinal)
+            .unwrap()
+            .get("ordinal")
+            .is_none()
+    );
 
     let summary: FrameStructureSummary = roundtrip(json!({
         "mode": "explicit",
@@ -1138,7 +1184,8 @@ fn frame_modes_multifile_and_playback_dtos() {
             "preview_rect": { "x": 8, "y": 24, "width": 20, "height": 16 },
             "fingerprint": "fp1_example",
             "pixel_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "source_file": "primary",
+            "source_file": "attachment",
+            "source_file_ordinal": 1,
             "rotated": true,
             "trim": { "x": 1, "y": 2, "width": 12, "height": 8 },
             "source_size": { "width": 20, "height": 16 },
@@ -1147,8 +1194,9 @@ fn frame_modes_multifile_and_playback_dtos() {
     }));
     assert_eq!(
         manifest_preview.frames[0].source_file,
-        Some(FileRole::Primary)
+        Some(FileRole::Attachment)
     );
+    assert_eq!(manifest_preview.frames[0].source_file_ordinal, 1);
 
     let facts_card: SearchFacts = roundtrip(json!({
         "source_width": 32,

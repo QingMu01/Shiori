@@ -508,6 +508,7 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
     let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
 
     let params = ContentReadParams {
+        ordinal: None,
         asset_id: seeded.asset_id.clone(),
         version_id: None,
         file_role: None,
@@ -553,6 +554,7 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
 
     let head = admin
         .content_read(&ContentReadParams {
+            ordinal: None,
             max_bytes: Some(100),
             ..params.clone()
         })
@@ -566,6 +568,7 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
 
     let rest = admin
         .content_read(&ContentReadParams {
+            ordinal: None,
             offset: Some(100),
             max_bytes: Some(1024 * 1024),
             ..params.clone()
@@ -580,6 +583,7 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
 
     let at_end = admin
         .content_read(&ContentReadParams {
+            ordinal: None,
             offset: Some(d_bytes.len() as u64),
             ..params.clone()
         })
@@ -589,6 +593,7 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
     assert_eq!(at_end.data_base64, "");
 
     let past_end = expect_api_error(admin.content_read(&ContentReadParams {
+        ordinal: None,
         offset: Some(d_bytes.len() as u64 + 1),
         ..params.clone()
     }));
@@ -599,6 +604,7 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
     );
 
     let zero_max = expect_api_error(admin.content_read(&ContentReadParams {
+        ordinal: None,
         max_bytes: Some(0),
         ..params.clone()
     }));
@@ -608,12 +614,14 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
         Some(shiori_api::MAX_CONTENT_READ_BYTES)
     );
     let over_max = expect_api_error(admin.content_read(&ContentReadParams {
+        ordinal: None,
         max_bytes: Some(shiori_api::MAX_CONTENT_READ_BYTES + 1),
         ..params.clone()
     }));
     assert_eq!(over_max.code, ErrorCode::InvalidRequest);
 
     let missing_role = expect_api_error(admin.content_read(&ContentReadParams {
+        ordinal: None,
         file_role: Some(shiori_api::FileRole::Attachment),
         ..params.clone()
     }));
@@ -621,11 +629,13 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
 
     // Unknown asset/version.
     let unknown_asset = expect_api_error(admin.content_read(&ContentReadParams {
+        ordinal: None,
         asset_id: uuid::Uuid::new_v4().to_string(),
         ..params.clone()
     }));
     assert_eq!(unknown_asset.code, ErrorCode::NotFound);
     let unknown_version = expect_api_error(admin.content_read(&ContentReadParams {
+        ordinal: None,
         version_id: Some(uuid::Uuid::new_v4().to_string()),
         ..params.clone()
     }));
@@ -650,6 +660,7 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
     assert_eq!(replaced.current_version_id, new_version);
     let old_read = admin
         .content_read(&ContentReadParams {
+            ordinal: None,
             version_id: Some(seeded.version_id.clone()),
             ..params.clone()
         })
@@ -1417,6 +1428,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
             ErrorCode::NotFound
         );
         let read = expect_api_error(admin.content_read(&ContentReadParams {
+            ordinal: None,
             asset_id: id.clone(),
             version_id: Some(version.clone()),
             file_role: None,
@@ -3731,7 +3743,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
 
     let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
     let info = admin.server_info().expect("server info after migration");
-    assert_eq!(info.library_schema_version, 6);
+    assert_eq!(info.library_schema_version, 7);
     assert_eq!(info.library_id, library_id);
     assert_eq!(info.index_generation, 7);
     assert!(info.derived_paused);
@@ -3752,7 +3764,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v1-to-v6-")
+            .starts_with("migration-v1-to-v7-")
     );
     let backup_meta: Value = serde_json::from_slice(
         &fs::read(backup_dir.join("library.json")).expect("backup library.json"),
@@ -3774,7 +3786,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
 
     let meta: Value =
         serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
-    assert_eq!(meta["schema_version"], json!(6));
+    assert_eq!(meta["schema_version"], json!(7));
 
     let mut data_client = ApiClient::connect_data(&runtime, &token).expect("connect legacy token");
     let who = data_client.session_info().expect("legacy session info");
@@ -3803,7 +3815,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(schema_version, 6);
+        assert_eq!(schema_version, 7);
     }
     proc.stop();
 
@@ -3814,7 +3826,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        6
+        7
     );
     let backup_count = fs::read_dir(&backups_root)
         .unwrap()
@@ -3944,7 +3956,7 @@ fn failed_migration_rolls_back_all_pending_steps_and_keeps_v1_library() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v1-to-v6-")
+            .starts_with("migration-v1-to-v7-")
     );
     let backup_db =
         Connection::open(backup_dirs[0].join("catalog.db")).expect("open backup catalog.db");
@@ -3965,7 +3977,7 @@ fn fresh_library_does_not_create_migration_backup() {
             .server_info()
             .expect("fresh library info")
             .library_schema_version,
-        6
+        7
     );
     proc.stop();
     assert!(
@@ -4330,6 +4342,7 @@ fn session_quota_rate_batch_and_content_limits() {
     assert_eq!(large_read.code, ErrorCode::RateLimited);
     let one_byte = content_client
         .content_read(&ContentReadParams {
+            ordinal: None,
             asset_id: seeded.asset_id.clone(),
             version_id: None,
             file_role: None,
@@ -4346,6 +4359,7 @@ fn session_quota_rate_batch_and_content_limits() {
 
     // Non-rate errors stay non-retryable.
     let not_found = expect_api_error(admin.content_read(&ContentReadParams {
+        ordinal: None,
         asset_id: uuid::Uuid::new_v4().to_string(),
         version_id: None,
         file_role: None,
@@ -4944,4 +4958,121 @@ fn prepare_replay_root(parent: &Path) -> PathBuf {
     let path = parent.join(format!("replay-root-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&path).unwrap();
     path
+}
+
+#[test]
+fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let seeded = seed_sample_asset(&library, &samples_root, SampleCode::D, &single_spec());
+    {
+        let db = open_db(&library);
+        let row: (String, String, String, String, i64, Option<String>) = db
+            .query_row(
+                "SELECT role, name, mime, blob_sha256, size_bytes, technical_facts_json
+                 FROM version_file_refs WHERE version_id = ?1",
+                [&seeded.version_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .expect("existing file ref");
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE version_file_refs;
+             CREATE TABLE version_file_refs (
+                 version_id TEXT NOT NULL REFERENCES asset_versions(version_id) ON DELETE CASCADE,
+                 role TEXT NOT NULL,
+                 ordinal INTEGER NOT NULL DEFAULT 0,
+                 name TEXT NOT NULL,
+                 mime TEXT NOT NULL,
+                 blob_sha256 TEXT NOT NULL,
+                 size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+                 technical_facts_json TEXT,
+                 PRIMARY KEY (version_id, role)
+             );
+             CREATE INDEX idx_file_refs_blob ON version_file_refs(blob_sha256);",
+        )
+        .expect("recreate v6 file refs");
+        db.execute(
+            "INSERT INTO version_file_refs(
+                version_id, role, ordinal, name, mime, blob_sha256, size_bytes, technical_facts_json
+             ) VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7),
+                      (?1, 'attachment', 1, 'extra.png', ?4, ?5, ?6, ?7)",
+            rusqlite::params![seeded.version_id, row.0, row.1, row.2, row.3, row.4, row.5,],
+        )
+        .expect("insert v6 file refs");
+        db.execute("DELETE FROM schema_migrations WHERE version = 7", [])
+            .expect("downgrade schema marker");
+    }
+    let meta_path = library.join("library.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    meta["schema_version"] = json!(6);
+    fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    assert_eq!(
+        admin
+            .server_info()
+            .expect("server info")
+            .library_schema_version,
+        7
+    );
+    let backups: Vec<PathBuf> = fs::read_dir(library.join("backups"))
+        .expect("backups")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert!(
+        backups[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("migration-v6-to-v7-")
+    );
+
+    let asset = admin
+        .assets_get(&AssetsGetParams {
+            items: vec![AssetGetRequest {
+                asset_id: seeded.asset_id.clone(),
+                version_id: None,
+            }],
+        })
+        .expect("assets.get")
+        .items[0]
+        .asset
+        .clone()
+        .unwrap();
+    assert_eq!(asset.version.file_refs.len(), 2);
+    assert_eq!(
+        asset.version.file_refs[0].role,
+        shiori_api::FileRole::Primary
+    );
+    assert_eq!(asset.version.file_refs[0].ordinal, 0);
+    assert_eq!(
+        asset.version.file_refs[1].role,
+        shiori_api::FileRole::Attachment
+    );
+    assert_eq!(asset.version.file_refs[1].ordinal, 0);
+    assert_eq!(asset.version.file_refs[1].name, "extra.png");
+    let content = admin
+        .content_read(&ContentReadParams {
+            asset_id: seeded.asset_id,
+            version_id: None,
+            file_role: Some(shiori_api::FileRole::Attachment),
+            ordinal: Some(0),
+            offset: None,
+            max_bytes: None,
+        })
+        .expect("migrated attachment read");
+    assert_eq!(content.name, "extra.png");
+    proc.stop();
 }

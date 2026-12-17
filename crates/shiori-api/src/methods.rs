@@ -192,7 +192,8 @@ pub struct ImportManifest {
 }
 
 /// Additional FileRef input for multi-file versions. The primary file always
-/// comes from `source`; `role` must not be `primary` and roles must be unique.
+/// comes from `source`; `role` must not be `primary` and non-primary roles may
+/// repeat. Each role's 0-based occurrence in request order is its ordinal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileSpec {
@@ -223,6 +224,8 @@ pub struct FrameSpec {
     pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_file: Option<FileRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file_ordinal: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rect: Option<Rect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -851,6 +854,8 @@ pub struct ContentReadParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_role: Option<FileRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
@@ -861,6 +866,8 @@ pub struct ContentReadResult {
     pub asset_id: String,
     pub version_id: String,
     pub file_role: FileRole,
+    #[serde(default, skip_serializing_if = "crate::model::is_zero_u32")]
+    pub ordinal: u32,
     pub name: String,
     pub mime: String,
     pub sha256: String,

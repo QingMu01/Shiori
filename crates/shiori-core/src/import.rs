@@ -38,6 +38,8 @@ pub const DRAFT_RETENTION_SECONDS: i64 = 3600;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct DraftExtraFileRecord {
     pub role: FileRole,
+    #[serde(default)]
+    pub ordinal: u32,
     pub source: String,
     pub name: String,
     pub sha256: String,
@@ -66,6 +68,7 @@ pub(crate) struct DraftItemRecord {
 #[derive(Debug, Clone)]
 pub(crate) struct ValidatedFileSpec {
     pub role: FileRole,
+    pub ordinal: u32,
     pub source: String,
     pub name: String,
 }
@@ -78,9 +81,11 @@ pub(crate) fn validate_file_specs(
     let Some(files) = files else {
         return Ok(Vec::new());
     };
-    let mut roles: Vec<FileRole> = Vec::new();
+    let mut next_ordinal: std::collections::HashMap<FileRole, u32> =
+        std::collections::HashMap::new();
     let mut validated = Vec::with_capacity(files.len());
     for (file_index, file) in files.iter().enumerate() {
+        let ordinal = *next_ordinal.get(&file.role).unwrap_or(&0);
         if file.role == FileRole::Primary {
             return Err(ApiError::new(
                 ErrorCode::InvalidRequest,
@@ -89,19 +94,9 @@ pub(crate) fn validate_file_specs(
             .with_detail("field", "files")
             .with_detail("reason", "invalid_file_role")
             .with_detail("file_index", file_index as u64)
-            .with_detail("role", role_as_str(file.role)));
+            .with_detail("role", role_as_str(file.role))
+            .with_detail("file_ordinal", ordinal));
         }
-        if roles.contains(&file.role) {
-            return Err(ApiError::new(
-                ErrorCode::InvalidRequest,
-                format!("duplicate file role `{}`", role_as_str(file.role)),
-            )
-            .with_detail("field", "files")
-            .with_detail("reason", "duplicate_file_role")
-            .with_detail("file_index", file_index as u64)
-            .with_detail("role", role_as_str(file.role)));
-        }
-        roles.push(file.role);
         let name = match &file.name {
             Some(name) if !name.trim().is_empty() => name.clone(),
             Some(_) => {
@@ -111,12 +106,15 @@ pub(crate) fn validate_file_specs(
                 )
                 .with_detail("field", "name")
                 .with_detail("reason", "invalid_value")
-                .with_detail("file_index", file_index as u64));
+                .with_detail("file_index", file_index as u64)
+                .with_detail("file_ordinal", ordinal));
             }
             None => basename_or_default(&file.source),
         };
+        next_ordinal.insert(file.role, ordinal.saturating_add(1));
         validated.push(ValidatedFileSpec {
             role: file.role,
+            ordinal,
             source: file.source.clone(),
             name,
         });
@@ -144,7 +142,12 @@ pub(crate) fn basename_or_default(source: &str) -> String {
         .to_string()
 }
 
-pub(crate) fn with_file_context(mut error: ApiError, source: &str, role: FileRole) -> ApiError {
+pub(crate) fn with_file_context(
+    mut error: ApiError,
+    source: &str,
+    role: FileRole,
+    ordinal: u32,
+) -> ApiError {
     if !error.details.contains_key("source") {
         error
             .details
@@ -156,11 +159,17 @@ pub(crate) fn with_file_context(mut error: ApiError, source: &str, role: FileRol
             Value::String(role_as_str(role).to_string()),
         );
     }
+    if !error.details.contains_key("file_ordinal") {
+        error
+            .details
+            .insert("file_ordinal".to_string(), Value::from(ordinal));
+    }
     error
 }
 
 struct DraftFileData {
     role: FileRole,
+    ordinal: u32,
     source: String,
     name: String,
     decoded: media::DecodedSource,
@@ -173,6 +182,7 @@ fn draft_file_pixels(files: &[DraftFileData]) -> Vec<PreviewFilePixels> {
         .map(|file| PreviewFilePixels {
             info: PreviewFileInfo {
                 role: file.role,
+                ordinal: file.ordinal,
                 blob_sha256: file.decoded.sha256.clone(),
                 width: file.decoded.pixels.width,
                 height: file.decoded.pixels.height,
@@ -187,6 +197,7 @@ fn draft_file_refs(files: &[DraftFileData]) -> Vec<FileRefView> {
         .iter()
         .map(|file| FileRefView {
             role: file.role,
+            ordinal: file.ordinal,
             name: file.name.clone(),
             mime: "image/png".to_string(),
             blob_sha256: file.decoded.sha256.clone(),
@@ -652,6 +663,7 @@ fn process_plan_item(
     let mut files = Vec::with_capacity(1 + validated_files.len());
     files.push(DraftFileData {
         role: FileRole::Primary,
+        ordinal: 0,
         source: item.source.clone(),
         name: file_name.clone(),
         decoded,
@@ -661,18 +673,29 @@ fn process_plan_item(
         let file_path = match resolve_import_source_for_import(state, root_path, &spec.source) {
             Ok(path) => path,
             Err(error) => {
-                return Ok(fail(with_file_context(error, &spec.source, spec.role)));
+                return Ok(fail(with_file_context(
+                    error,
+                    &spec.source,
+                    spec.role,
+                    spec.ordinal,
+                )));
             }
         };
         let decoded = match media::read_and_decode_source(&file_path) {
             Ok(decoded) => decoded,
             Err(error) => {
-                return Ok(fail(with_file_context(error, &spec.source, spec.role)));
+                return Ok(fail(with_file_context(
+                    error,
+                    &spec.source,
+                    spec.role,
+                    spec.ordinal,
+                )));
             }
         };
         let facts = decoded.technical_facts();
         files.push(DraftFileData {
             role: spec.role,
+            ordinal: spec.ordinal,
             source: spec.source,
             name: spec.name,
             decoded,
@@ -690,6 +713,7 @@ fn process_plan_item(
         .iter()
         .map(|file| frames::SourceFileInfo {
             role: file.role,
+            ordinal: file.ordinal,
             width: file.decoded.pixels.width,
             height: file.decoded.pixels.height,
         })
@@ -709,6 +733,7 @@ fn process_plan_item(
         .skip(1)
         .map(|file| DraftExtraFileRecord {
             role: file.role,
+            ordinal: file.ordinal,
             source: file.source.clone(),
             name: file.name.clone(),
             sha256: file.decoded.sha256.clone(),
@@ -1338,9 +1363,11 @@ fn conflict_source_changed_with_role(
     actual_sha256: Option<&str>,
     actual_size: Option<u64>,
     role: FileRole,
+    ordinal: u32,
 ) -> ApiError {
     conflict_source_changed(source, actual_sha256, actual_size)
         .with_detail("file_role", role_as_str(role))
+        .with_detail("file_ordinal", ordinal)
 }
 
 fn root_not_authorized_error() -> ApiError {
@@ -1405,6 +1432,7 @@ enum ItemFailure {
 
 struct CommitSourceFile {
     role: FileRole,
+    ordinal: u32,
     source: String,
     name: String,
     source_sha256: String,
@@ -1413,6 +1441,7 @@ struct CommitSourceFile {
 
 struct StagedCommitFile {
     role: FileRole,
+    ordinal: u32,
     name: String,
     placed: blob::PlacedBlob,
 }
@@ -1438,6 +1467,7 @@ fn commit_item(
     let mut planned = Vec::with_capacity(1 + record.extra_files.len());
     planned.push(CommitSourceFile {
         role: FileRole::Primary,
+        ordinal: 0,
         source: record.source.clone(),
         name: record.file_name.clone(),
         source_sha256: record.source_sha256.clone(),
@@ -1446,6 +1476,7 @@ fn commit_item(
     for extra in &record.extra_files {
         planned.push(CommitSourceFile {
             role: extra.role,
+            ordinal: extra.ordinal,
             source: extra.source.clone(),
             name: extra.name.clone(),
             source_sha256: extra.sha256.clone(),
@@ -1462,6 +1493,7 @@ fn commit_item(
                         error,
                         &file.source,
                         file.role,
+                        file.ordinal,
                     )));
                 }
             };
@@ -1474,6 +1506,7 @@ fn commit_item(
                             Some(&actual_sha),
                             Some(actual_size),
                             file.role,
+                            file.ordinal,
                         ),
                     ));
                 }
@@ -1503,7 +1536,13 @@ fn commit_item(
                 }
                 Err(_error) => {
                     return Err(ItemFailure::Deterministic(
-                        conflict_source_changed_with_role(&file.source, None, None, file.role),
+                        conflict_source_changed_with_role(
+                            &file.source,
+                            None,
+                            None,
+                            file.role,
+                            file.ordinal,
+                        ),
                     ));
                 }
             };
@@ -1514,6 +1553,7 @@ fn commit_item(
                     Some(&staged.sha256),
                     Some(staged.size_bytes),
                     file.role,
+                    file.ordinal,
                 ),
             ));
         }
@@ -1528,6 +1568,7 @@ fn commit_item(
         };
         staged_files.push(StagedCommitFile {
             role: file.role,
+            ordinal: file.ordinal,
             name: file.name,
             placed,
         });
@@ -1539,6 +1580,7 @@ fn commit_item(
         .iter()
         .map(|file| FileRefView {
             role: file.role,
+            ordinal: file.ordinal,
             name: file.name.clone(),
             mime: "image/png".to_string(),
             blob_sha256: file.placed.sha256.clone(),

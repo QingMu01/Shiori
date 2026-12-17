@@ -12,6 +12,7 @@ use shiori_api::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceFileInfo {
     pub role: FileRole,
+    pub ordinal: u32,
     pub width: u32,
     pub height: u32,
 }
@@ -63,6 +64,7 @@ pub fn normalize_frame_structure(
         spec,
         &[SourceFileInfo {
             role: FileRole::Primary,
+            ordinal: 0,
             width: source_width,
             height: source_height,
         }],
@@ -138,6 +140,7 @@ fn normalize_single(
         key: "f00".to_string(),
         index: 0,
         source_file: FileRole::Primary,
+        source_file_ordinal: 0,
         rect: Rect {
             x: 0,
             y: 0,
@@ -266,6 +269,7 @@ fn normalize_grid(
             key: frame_key,
             index: index as u32,
             source_file: FileRole::Primary,
+            source_file_ordinal: 0,
             rect: Rect {
                 x: x as u32,
                 y: y as u32,
@@ -440,19 +444,21 @@ fn normalize_explicit_or_files(
             "empty_frames",
         ));
     }
-    let mut role_sizes: HashMap<FileRole, (u32, u32)> = HashMap::new();
+    let mut file_sizes: HashMap<(FileRole, u32), (u32, u32)> = HashMap::new();
     for file in files {
-        role_sizes.insert(file.role, (file.width, file.height));
+        file_sizes.insert((file.role, file.ordinal), (file.width, file.height));
     }
 
     let mut frames = Vec::with_capacity(frame_specs.len());
     let mut keys = BTreeSet::new();
     for (slot_index, frame_spec) in frame_specs.iter().enumerate() {
         let slot_index_u64 = slot_index as u64;
+        let source_file_ordinal = frame_spec.source_file_ordinal.unwrap_or(0);
         if frame_spec.key.trim().is_empty() {
             return Err(
                 invalid("frame key must not be empty", "key", "empty_frame_key")
-                    .with_detail("slot_index", slot_index_u64),
+                    .with_detail("slot_index", slot_index_u64)
+                    .with_detail("source_file_ordinal", source_file_ordinal),
             );
         }
         if !keys.insert(frame_spec.key.clone()) {
@@ -462,18 +468,25 @@ fn normalize_explicit_or_files(
                 "duplicate_frame_key",
             )
             .with_detail("slot_index", slot_index_u64)
-            .with_detail("frame_key", frame_spec.key.clone()));
+            .with_detail("frame_key", frame_spec.key.clone())
+            .with_detail("source_file_ordinal", source_file_ordinal));
         }
         let source_file = frame_spec.source_file.unwrap_or(FileRole::Primary);
-        let Some(&(file_width, file_height)) = role_sizes.get(&source_file) else {
+        let Some(&(file_width, file_height)) = file_sizes.get(&(source_file, source_file_ordinal))
+        else {
             return Err(invalid(
-                format!("unknown source file role `{}`", role_str(source_file)),
+                format!(
+                    "unknown source file `{}` ordinal {}",
+                    role_str(source_file),
+                    source_file_ordinal
+                ),
                 "source_file",
                 "unknown_source_file",
             )
             .with_detail("slot_index", slot_index_u64)
             .with_detail("frame_key", frame_spec.key.clone())
-            .with_detail("source_file", role_str(source_file)));
+            .with_detail("source_file", role_str(source_file))
+            .with_detail("source_file_ordinal", source_file_ordinal));
         };
         let rect = match frame_spec.rect {
             Some(rect) => {
@@ -485,6 +498,7 @@ fn normalize_explicit_or_files(
                     )
                     .with_detail("slot_index", slot_index_u64)
                     .with_detail("frame_key", frame_spec.key.clone())
+                    .with_detail("source_file_ordinal", source_file_ordinal)
                     .with_detail("rect", rect_json(rect)));
                 }
                 rect
@@ -499,7 +513,8 @@ fn normalize_explicit_or_files(
                 return Err(
                     invalid("explicit frame requires rect", "rect", "missing_frame_rect")
                         .with_detail("slot_index", slot_index_u64)
-                        .with_detail("frame_key", frame_spec.key.clone()),
+                        .with_detail("frame_key", frame_spec.key.clone())
+                        .with_detail("source_file_ordinal", source_file_ordinal),
                 );
             }
         };
@@ -518,11 +533,12 @@ fn normalize_explicit_or_files(
             .with_detail("slot_index", slot_index_u64)
             .with_detail("frame_key", frame_spec.key.clone())
             .with_detail("source_file", role_str(source_file))
+            .with_detail("source_file_ordinal", source_file_ordinal)
             .with_detail("rect", rect_json(rect))
             .with_detail("source_width", file_width)
             .with_detail("source_height", file_height));
         }
-        let rotated = frame_spec.rotated;
+        let rotated = frame_spec.rotated.filter(|value| *value);
         let (content_width, content_height) = if rotated.unwrap_or(false) {
             (rect.height, rect.width)
         } else {
@@ -538,6 +554,7 @@ fn normalize_explicit_or_files(
             )
             .with_detail("slot_index", slot_index_u64)
             .with_detail("frame_key", frame_spec.key.clone())
+            .with_detail("source_file_ordinal", source_file_ordinal)
             .with_detail(
                 "source_size",
                 serde_json::json!({"width": size.width, "height": size.height}),
@@ -556,6 +573,7 @@ fn normalize_explicit_or_files(
                 )
                 .with_detail("slot_index", slot_index_u64)
                 .with_detail("frame_key", frame_spec.key.clone())
+                .with_detail("source_file_ordinal", source_file_ordinal)
                 .with_detail("trim", rect_json(trim)));
             }
             if trim.width != content_width || trim.height != content_height {
@@ -566,6 +584,7 @@ fn normalize_explicit_or_files(
                 )
                 .with_detail("slot_index", slot_index_u64)
                 .with_detail("frame_key", frame_spec.key.clone())
+                .with_detail("source_file_ordinal", source_file_ordinal)
                 .with_detail("trim", rect_json(trim))
                 .with_detail("content_width", content_width)
                 .with_detail("content_height", content_height));
@@ -580,6 +599,7 @@ fn normalize_explicit_or_files(
                 )
                 .with_detail("slot_index", slot_index_u64)
                 .with_detail("frame_key", frame_spec.key.clone())
+                .with_detail("source_file_ordinal", source_file_ordinal)
                 .with_detail("trim", rect_json(trim))
                 .with_detail("untrimmed_width", untrimmed_width)
                 .with_detail("untrimmed_height", untrimmed_height));
@@ -592,6 +612,7 @@ fn normalize_explicit_or_files(
             )
             .with_detail("slot_index", slot_index_u64)
             .with_detail("frame_key", frame_spec.key.clone())
+            .with_detail("source_file_ordinal", source_file_ordinal)
             .with_detail(
                 "source_size",
                 serde_json::json!({"width": untrimmed_width, "height": untrimmed_height}),
@@ -612,6 +633,7 @@ fn normalize_explicit_or_files(
             )
             .with_detail("slot_index", slot_index_u64)
             .with_detail("frame_key", frame_spec.key.clone())
+            .with_detail("source_file_ordinal", source_file_ordinal)
             .with_detail("pivot", serde_json::json!({"x": pivot.x, "y": pivot.y}))
             .with_detail("untrimmed_width", untrimmed_width)
             .with_detail("untrimmed_height", untrimmed_height));
@@ -620,6 +642,7 @@ fn normalize_explicit_or_files(
             key: frame_spec.key.clone(),
             index: slot_index as u32,
             source_file,
+            source_file_ordinal,
             rect,
             empty: frame_spec.empty.unwrap_or(false),
             rotated,

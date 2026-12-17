@@ -282,6 +282,7 @@ fn frame_spec(key: &str, rect: Option<Rect>) -> FrameSpec {
     FrameSpec {
         key: key.to_string(),
         source_file: None,
+        source_file_ordinal: None,
         rect,
         rotated: None,
         trim: None,
@@ -365,6 +366,7 @@ fn explicit_atlas_geometry_preview_and_validation() {
     );
     f00.source_file = Some(FileRole::Primary);
     let f01 = FrameSpec {
+        source_file_ordinal: None,
         key: "f01".to_string(),
         source_file: Some(FileRole::Primary),
         rect: Some(Rect {
@@ -958,32 +960,28 @@ fn explicit_atlas_geometry_preview_and_validation() {
             )]),
         ),
     ));
-    // 11: duplicate file role
+    // 11: unknown source file ordinal (repeated roles are valid)
+    let mut bad_ordinal = frame_spec(
+        "f00",
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        }),
+    );
+    bad_ordinal.source_file = Some(FileRole::Attachment);
+    bad_ordinal.source_file_ordinal = Some(1);
     items.push(manifest_item(
         "atlas.png",
-        Some(vec![
-            FileSpec {
-                role: FileRole::Attachment,
-                source: "atlas.png".to_string(),
-                name: None,
-            },
-            FileSpec {
-                role: FileRole::Attachment,
-                source: "atlas.png".to_string(),
-                name: None,
-            },
-        ]),
+        Some(vec![FileSpec {
+            role: FileRole::Attachment,
+            source: "atlas.png".to_string(),
+            name: None,
+        }]),
         frame_structure(
             FrameStructureMode::Explicit,
-            Some(vec![frame_spec(
-                "f00",
-                Some(Rect {
-                    x: 0,
-                    y: 0,
-                    width: 4,
-                    height: 4,
-                }),
-            )]),
+            Some(vec![bad_ordinal]),
             Some(vec![sequence_spec(
                 "default",
                 &["f00"],
@@ -1043,7 +1041,9 @@ fn explicit_atlas_geometry_preview_and_validation() {
     assert_eq!(error(8).details["reason"], json!("trim_out_of_bounds"));
     assert_eq!(error(9).details["reason"], json!("pivot_out_of_bounds"));
     assert_eq!(error(10).details["reason"], json!("invalid_file_role"));
-    assert_eq!(error(11).details["reason"], json!("duplicate_file_role"));
+    assert_eq!(error(11).details["reason"], json!("unknown_source_file"));
+    assert_eq!(error(11).details["source_file"], json!("attachment"));
+    assert_eq!(error(11).details["source_file_ordinal"], json!(1));
 
     proc.stop();
 }
@@ -1396,6 +1396,7 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
     for (index, role) in roles.iter().enumerate() {
         let content = admin
             .content_read(&ContentReadParams {
+                ordinal: None,
                 asset_id: seq_asset_id.clone(),
                 version_id: None,
                 file_role: Some(*role),
@@ -1415,6 +1416,7 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
         assert_eq!(decoded, seq_bytes[index]);
     }
     let missing_role = expect_api_error(admin.content_read(&ContentReadParams {
+        ordinal: None,
         asset_id: seq_asset_id.clone(),
         version_id: None,
         file_role: Some(FileRole::Other),
@@ -1850,6 +1852,7 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
     let attachment_bytes = fs::read(workspace.root.join("seq/1.png")).unwrap();
     let content = admin
         .content_read(&ContentReadParams {
+            ordinal: None,
             asset_id: base_asset_id.clone(),
             version_id: Some(new_version_id.clone()),
             file_role: Some(FileRole::Attachment),
@@ -1917,6 +1920,1250 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
     ));
     assert_eq!(invalid_files.code, ErrorCode::InvalidRequest);
     assert_eq!(invalid_files.details["reason"], json!("invalid_file_role"));
+
+    proc.stop();
+}
+
+#[test]
+fn hold_duplicate_empty_frame_playback_and_search_semantics() {
+    let workspace = make_workspace();
+    let rgba = pattern_rgba(16, 16, 77);
+    write_png(&workspace.root, "hold/source.png", 16, 16, &rgba);
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let root_id = add_root(&mut admin, &workspace.root);
+
+    let h0 = frame_spec(
+        "h0",
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        }),
+    );
+    // Empty frame points at opaque source pixels to prove source pixels are ignored.
+    let mut h1 = frame_spec(
+        "h1",
+        Some(Rect {
+            x: 8,
+            y: 0,
+            width: 8,
+            height: 8,
+        }),
+    );
+    h1.empty = Some(true);
+    let spec = frame_structure(
+        FrameStructureMode::Explicit,
+        Some(vec![h0, h1]),
+        Some(vec![sequence_spec(
+            "default",
+            &["h0", "h1", "h0"],
+            None,
+            Some(vec![100, 150, 200]),
+            false,
+        )]),
+    );
+    let plan = admin
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id: root_id.clone(),
+                manifest: ImportManifest {
+                    items: vec![manifest_item("hold/source.png", None, spec)],
+                },
+            },
+            None,
+        )
+        .expect("hold plan");
+    assert_eq!(plan.success_count, 1, "{:?}", plan.items[0].error);
+    let draft = plan.items[0].draft.as_ref().unwrap();
+    assert_eq!(draft.frame_structure_summary.slot_count, 2);
+    assert_eq!(draft.frame_structure_summary.empty_slot_count, 1);
+    assert_eq!(draft.frame_structure_summary.playback_frame_count, Some(3));
+    assert_eq!(
+        draft.frame_structure_summary.frame_durations_ms,
+        Some(vec![100, 150, 200])
+    );
+    assert_eq!(draft.frame_structure_summary.total_duration_ms, Some(450.0));
+    let job_id = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: plan.draft_id,
+            },
+            None,
+        )
+        .expect("hold commit")
+        .job_id;
+    let job = wait_job(&mut admin, &job_id);
+    assert_eq!(job.status, JobStatus::Succeeded);
+    let JobResult::ImportCommit(result) = job.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
+    let asset_id = result.items[0].asset_id.clone().unwrap();
+    let asset = get_asset(&mut admin, &asset_id);
+    assert_eq!(
+        asset.version.frame_structure_summary.playback_frame_count,
+        Some(3)
+    );
+
+    let manifest = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::Filmstrip,
+            sequence: None,
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("hold filmstrip");
+    assert_eq!(manifest.frames.len(), 3);
+    assert_eq!(manifest.frames[0].label, 1);
+    assert_eq!(manifest.frames[1].label, 2);
+    assert_eq!(manifest.frames[2].label, 3);
+    assert_eq!(manifest.frames[0].frame_key, "h0");
+    assert_eq!(manifest.frames[1].frame_key, "h1");
+    assert_eq!(manifest.frames[2].frame_key, "h0");
+    assert_eq!(manifest.frames[0].time_ms, Some(0.0));
+    assert_eq!(manifest.frames[1].time_ms, Some(100.0));
+    assert_eq!(manifest.frames[2].time_ms, Some(250.0));
+    assert!(!manifest.frames[0].empty);
+    assert!(manifest.frames[1].empty);
+    assert!(!manifest.frames[2].empty);
+
+    let h0_pixels = raw_crop_rgba(
+        &rgba,
+        16,
+        Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        },
+    );
+    let h0_hash = shiori_core::auth::sha256_hex(&h0_pixels);
+    assert_eq!(manifest.frames[0].pixel_sha256, h0_hash);
+    assert_eq!(manifest.frames[2].pixel_sha256, h0_hash);
+    assert_eq!(
+        manifest.frames[0].fingerprint,
+        manifest.frames[2].fingerprint
+    );
+    assert_ne!(
+        manifest.frames[0].fingerprint,
+        manifest.frames[1].fingerprint
+    );
+
+    // Empty frame digest is over the fully transparent display canvas.
+    let transparent_canvas = vec![0u8; 8 * 8 * 4];
+    let empty_hash = shiori_core::auth::sha256_hex(&transparent_canvas);
+    assert_eq!(manifest.frames[1].pixel_sha256, empty_hash);
+    assert_ne!(
+        manifest.frames[1].pixel_sha256,
+        raw_crop_sha256(
+            &rgba,
+            16,
+            Rect {
+                x: 8,
+                y: 0,
+                width: 8,
+                height: 8,
+            }
+        )
+    );
+    for frame in &manifest.frames {
+        assert_eq!(frame.preview_rect.width, 8);
+        assert_eq!(frame.preview_rect.height, 8);
+    }
+    assert_ne!(
+        manifest.frames[0].preview_rect.x,
+        manifest.frames[1].preview_rect.x
+    );
+    assert_ne!(
+        manifest.frames[1].preview_rect.x,
+        manifest.frames[2].preview_rect.x
+    );
+
+    let read = admin
+        .previews_read(&PreviewReadParams {
+            preview_id: manifest.preview_id.clone(),
+        })
+        .expect("read hold filmstrip");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(&read.data_base64)
+        .unwrap();
+    let (width, _height, png_rgba) = decode_png_rgba(&png);
+    let h0_rect = manifest.frames[0].preview_rect;
+    assert_eq!(
+        pixel_at(&png_rgba, width, h0_rect.x, h0_rect.y),
+        pixel_at(&rgba, 16, 0, 0)
+    );
+    // The empty cell contains only the dark background (no opaque source pixels).
+    let empty_rect = manifest.frames[1].preview_rect;
+    for y in 0..empty_rect.height {
+        for x in 0..empty_rect.width {
+            assert_eq!(
+                pixel_at(&png_rgba, width, empty_rect.x + x, empty_rect.y + y),
+                [0x20, 0x20, 0x20, 255],
+                "empty cell ({x},{y}) must stay background"
+            );
+        }
+    }
+
+    // Search playback filters include the empty frame in playback_frame_count.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let card = loop {
+        let found = admin
+            .assets_search(&SearchParams {
+                query: None,
+                filters: SearchFilters {
+                    playback_frame_count: Some(3),
+                    ..SearchFilters::default()
+                },
+                limit: None,
+                cursor: None,
+                preview: None,
+            })
+            .expect("search")
+            .items
+            .into_iter()
+            .find(|card| card.asset_id == asset_id);
+        if let Some(card) = found {
+            break card;
+        }
+        assert!(Instant::now() < deadline, "search index did not update");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    assert_eq!(card.matched_sequence.as_deref(), Some("default"));
+    assert_eq!(card.facts.slot_count, 2);
+    assert_eq!(card.facts.empty_slot_count, 1);
+    assert_eq!(card.facts.playback_frame_count, Some(3));
+    assert_eq!(card.facts.frame_durations_ms, Some(vec![100, 150, 200]));
+    assert_eq!(card.facts.total_duration_ms, Some(450.0));
+    let excluded = admin
+        .assets_search(&SearchParams {
+            query: None,
+            filters: SearchFilters {
+                playback_frame_count: Some(2),
+                ..SearchFilters::default()
+            },
+            limit: None,
+            cursor: None,
+            preview: None,
+        })
+        .expect("search 2 frames");
+    assert!(excluded.items.iter().all(|item| item.asset_id != asset_id));
+
+    proc.stop();
+}
+
+#[test]
+fn rotated_false_normalizes_to_omitted() {
+    use shiori_core::frames::{SourceFileInfo, normalize_frame_structure_with_files};
+    use shiori_core::media;
+    use shiori_core::preview::{
+        PreviewFileInfo, PreviewFilePixels, PreviewIdentityInput, PreviewInput, SelectedFrame,
+        frame_fingerprint, plan_preview, preview_identity,
+    };
+
+    let spec = |rotated: Option<bool>| FrameStructureSpec {
+        mode: FrameStructureMode::Explicit,
+        grid: None,
+        empty_keys: None,
+        frames: Some(vec![FrameSpec {
+            key: "f00".to_string(),
+            source_file: Some(FileRole::Primary),
+            source_file_ordinal: None,
+            rect: Some(Rect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            }),
+            rotated,
+            trim: None,
+            source_size: None,
+            pivot: None,
+            empty: None,
+        }]),
+        sequences: Some(vec![sequence_spec(
+            "default",
+            &["f00"],
+            Some(12.0),
+            None,
+            false,
+        )]),
+    };
+    let files_info = [SourceFileInfo {
+        role: FileRole::Primary,
+        ordinal: 0,
+        width: 16,
+        height: 16,
+    }];
+    let omitted = normalize_frame_structure_with_files(&spec(None), &files_info).expect("omitted");
+    let explicit_false =
+        normalize_frame_structure_with_files(&spec(Some(false)), &files_info).expect("false");
+    assert_eq!(omitted.frame_map.frames[0].rotated, None);
+    assert_eq!(explicit_false.frame_map.frames[0].rotated, None);
+    assert_eq!(
+        serde_json::to_value(&omitted.frame_map).unwrap(),
+        serde_json::to_value(&explicit_false.frame_map).unwrap()
+    );
+
+    let rgba = pattern_rgba(16, 16, 5);
+    let png = encode_png(16, 16, &rgba);
+    let pixels = media::decode_png_bytes(&png).expect("decode");
+    let file_info = PreviewFileInfo {
+        role: FileRole::Primary,
+        ordinal: 0,
+        blob_sha256: shiori_core::auth::sha256_hex(&png),
+        width: 16,
+        height: 16,
+    };
+    let files = [PreviewFilePixels {
+        info: file_info.clone(),
+        pixels,
+    }];
+    let processor = shiori_core::processor::selected_processor(PreviewKind::Frame).expect("proc");
+    let make_selected = |rotated: Option<bool>| SelectedFrame {
+        frame_key: "f00".to_string(),
+        empty: false,
+        source_file: FileRole::Primary,
+        source_file_ordinal: 0,
+        source_rect: Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        },
+        rotated,
+        trim: None,
+        source_size: None,
+        pivot: None,
+        time_ms: None,
+    };
+    let selected_omitted = make_selected(None);
+    let selected_false = make_selected(Some(false));
+    assert_eq!(
+        frame_fingerprint(&file_info.blob_sha256, "version-1", &selected_omitted, None),
+        frame_fingerprint(&file_info.blob_sha256, "version-1", &selected_false, None)
+    );
+
+    let identity = |frame: &SelectedFrame| {
+        preview_identity(&PreviewIdentityInput {
+            asset_id: "asset-1",
+            version_id: "version-1",
+            kind: PreviewKind::Frame,
+            background: PreviewBackground::Light,
+            sequence: None,
+            frames: std::slice::from_ref(frame),
+            columns: 1,
+            processor: &processor,
+            draft: None,
+            files: std::slice::from_ref(&file_info),
+        })
+        .expect("identity")
+    };
+    let id_omitted = identity(&selected_omitted);
+    let id_false = identity(&selected_false);
+    assert_eq!(id_omitted.preview_id, id_false.preview_id);
+    assert_eq!(id_omitted.width, id_false.width);
+    assert_eq!(id_omitted.height, id_false.height);
+
+    let plan = |frame: SelectedFrame| {
+        plan_preview(&PreviewInput {
+            asset_id: "asset-1".to_string(),
+            version_id: "version-1".to_string(),
+            kind: PreviewKind::Frame,
+            background: PreviewBackground::Light,
+            sequence: None,
+            manifest_sequence: None,
+            frames: vec![frame],
+            columns: 1,
+            processor: processor.clone(),
+            draft: None,
+            files: &files,
+        })
+        .expect("plan")
+    };
+    let plan_omitted = plan(selected_omitted);
+    let plan_false = plan(selected_false);
+    assert_eq!(plan_omitted.manifest, plan_false.manifest);
+    let manifest_json = serde_json::to_value(&plan_omitted.manifest).unwrap();
+    assert!(manifest_json["frames"][0].get("rotated").is_none());
+}
+
+#[test]
+fn validation_error_branches_include_exact_reasons_and_details() {
+    let workspace = make_workspace();
+    let rgba = pattern_rgba(32, 32, 9);
+    write_png(&workspace.root, "valid.png", 32, 32, &rgba);
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let root_id = add_root(&mut admin, &workspace.root);
+
+    let valid_rect = Rect {
+        x: 0,
+        y: 0,
+        width: 8,
+        height: 8,
+    };
+    let valid_seq = || {
+        Some(vec![sequence_spec(
+            "default",
+            &["f00"],
+            Some(5.0),
+            None,
+            false,
+        )])
+    };
+    let mut items: Vec<ImportManifestItem> = Vec::new();
+
+    // 0: empty_frame_key
+    let mut empty_key = frame_spec("   ", Some(valid_rect));
+    empty_key.key = "   ".to_string();
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![empty_key]),
+            valid_seq(),
+        ),
+    ));
+    // 1: missing_frame_rect
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![frame_spec("f00", None)]),
+            valid_seq(),
+        ),
+    ));
+    // 2: invalid_frame_rect
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![frame_spec(
+                "f00",
+                Some(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 8,
+                }),
+            )]),
+            valid_seq(),
+        ),
+    ));
+    // 3: invalid_source_size
+    let mut bad_source_size = frame_spec("f00", Some(valid_rect));
+    bad_source_size.source_size = Some(Size {
+        width: 0,
+        height: 8,
+    });
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![bad_source_size]),
+            valid_seq(),
+        ),
+    ));
+    // 4: invalid_trim
+    let mut bad_trim = frame_spec("f00", Some(valid_rect));
+    bad_trim.trim = Some(Rect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 8,
+    });
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![bad_trim]),
+            valid_seq(),
+        ),
+    ));
+    // 5: trim_size_mismatch
+    let mut trim_mismatch = frame_spec("f00", Some(valid_rect));
+    trim_mismatch.trim = Some(Rect {
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 4,
+    });
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![trim_mismatch]),
+            valid_seq(),
+        ),
+    ));
+    // 6: trim_out_of_bounds
+    let mut trim_bounds = frame_spec("f00", Some(valid_rect));
+    trim_bounds.trim = Some(Rect {
+        x: 4,
+        y: 4,
+        width: 8,
+        height: 8,
+    });
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![trim_bounds]),
+            valid_seq(),
+        ),
+    ));
+    // 7: source_size_too_small
+    let mut small_source = frame_spec(
+        "f00",
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 12,
+        }),
+    );
+    small_source.source_size = Some(Size {
+        width: 8,
+        height: 8,
+    });
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![small_source]),
+            valid_seq(),
+        ),
+    ));
+    // 8: pivot_out_of_bounds
+    let mut pivot_bounds = frame_spec("f00", Some(valid_rect));
+    pivot_bounds.pivot = Some(Point { x: 9, y: 0 });
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![pivot_bounds]),
+            valid_seq(),
+        ),
+    ));
+    // 9: empty_frames
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(FrameStructureMode::Explicit, Some(vec![]), valid_seq()),
+    ));
+    // 10: missing sequences (missing_field)
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![frame_spec("f00", Some(valid_rect))]),
+            None,
+        ),
+    ));
+    // 11: empty_sequences
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![frame_spec("f00", Some(valid_rect))]),
+            Some(vec![]),
+        ),
+    ));
+    // 12: not_allowed_in_explicit (grid)
+    let mut with_grid = frame_structure(
+        FrameStructureMode::Explicit,
+        Some(vec![frame_spec("f00", Some(valid_rect))]),
+        valid_seq(),
+    );
+    with_grid.grid = Some(samples::grid_spec());
+    items.push(manifest_item("valid.png", None, with_grid));
+    // 13: not_allowed_in_explicit (empty_keys)
+    let mut with_empty_keys = frame_structure(
+        FrameStructureMode::Explicit,
+        Some(vec![frame_spec("f00", Some(valid_rect))]),
+        valid_seq(),
+    );
+    with_empty_keys.empty_keys = Some(vec!["f00".to_string()]);
+    items.push(manifest_item("valid.png", None, with_empty_keys));
+    // 14: not_allowed_in_files (grid)
+    let mut files_grid = frame_structure(
+        FrameStructureMode::Files,
+        Some(vec![frame_spec("f00", None)]),
+        valid_seq(),
+    );
+    files_grid.grid = Some(samples::grid_spec());
+    items.push(manifest_item("valid.png", None, files_grid));
+    // 15: not_allowed_in_files (empty_keys)
+    let mut files_empty_keys = frame_structure(
+        FrameStructureMode::Files,
+        Some(vec![frame_spec("f00", None)]),
+        valid_seq(),
+    );
+    files_empty_keys.empty_keys = Some(vec!["f00".to_string()]);
+    items.push(manifest_item("valid.png", None, files_empty_keys));
+    // 16: duplicate_frame_key
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![
+                frame_spec("dup", Some(valid_rect)),
+                frame_spec("dup", Some(valid_rect)),
+            ]),
+            Some(vec![sequence_spec(
+                "default",
+                &["dup"],
+                Some(5.0),
+                None,
+                false,
+            )]),
+        ),
+    ));
+    // 17: unknown_source_file role
+    let mut unknown_role = frame_spec("f00", Some(valid_rect));
+    unknown_role.source_file = Some(FileRole::Texture);
+    items.push(manifest_item(
+        "valid.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![unknown_role]),
+            valid_seq(),
+        ),
+    ));
+    // 18: unknown_source_file ordinal
+    let mut unknown_ordinal = frame_spec("f00", Some(valid_rect));
+    unknown_ordinal.source_file = Some(FileRole::Attachment);
+    unknown_ordinal.source_file_ordinal = Some(1);
+    items.push(manifest_item(
+        "valid.png",
+        Some(vec![FileSpec {
+            role: FileRole::Attachment,
+            source: "valid.png".to_string(),
+            name: Some("a0.png".to_string()),
+        }]),
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![unknown_ordinal]),
+            valid_seq(),
+        ),
+    ));
+    // 19: grid MAX_GRID_SLOTS
+    let mut huge_grid = frame_structure(FrameStructureMode::Grid, None, valid_seq());
+    huge_grid.grid = Some(shiori_api::GridSpec {
+        columns: 1025,
+        rows: 1024,
+        origin: [0, 0],
+        cell: [1, 1],
+        gap: [0, 0],
+        order: shiori_api::FrameOrder::RowMajor,
+    });
+    items.push(manifest_item("valid.png", None, huge_grid));
+    // 20: grid overflow
+    let mut overflow_grid = frame_structure(FrameStructureMode::Grid, None, valid_seq());
+    overflow_grid.grid = Some(shiori_api::GridSpec {
+        columns: u32::MAX,
+        rows: u32::MAX,
+        origin: [0, 0],
+        cell: [1, 1],
+        gap: [0, 0],
+        order: shiori_api::FrameOrder::RowMajor,
+    });
+    items.push(manifest_item("valid.png", None, overflow_grid));
+
+    let plan = admin
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id,
+                manifest: ImportManifest { items },
+            },
+            None,
+        )
+        .expect("validation plan");
+    assert_eq!(plan.failure_count, 21, "{:?}", plan.items);
+    let error = |index: usize| plan.items[index].error.as_ref().unwrap();
+
+    let e = error(0);
+    assert_eq!(e.code, ErrorCode::InvalidRequest);
+    assert_eq!(e.details["reason"], json!("empty_frame_key"));
+    assert_eq!(e.details["field"], json!("key"));
+    assert_eq!(e.details["slot_index"], json!(0));
+    assert_eq!(e.details["source_file_ordinal"], json!(0));
+
+    let e = error(1);
+    assert_eq!(e.details["reason"], json!("missing_frame_rect"));
+    assert_eq!(e.details["field"], json!("rect"));
+    assert_eq!(e.details["slot_index"], json!(0));
+    assert_eq!(e.details["frame_key"], json!("f00"));
+    assert_eq!(e.details["source_file_ordinal"], json!(0));
+
+    let e = error(2);
+    assert_eq!(e.details["reason"], json!("invalid_frame_rect"));
+    assert_eq!(e.details["field"], json!("rect"));
+    assert_eq!(e.details["slot_index"], json!(0));
+    assert_eq!(e.details["frame_key"], json!("f00"));
+    assert_eq!(e.details["source_file_ordinal"], json!(0));
+    assert_eq!(
+        e.details["rect"],
+        json!({"x": 0, "y": 0, "width": 0, "height": 8})
+    );
+
+    let e = error(3);
+    assert_eq!(e.details["reason"], json!("invalid_source_size"));
+    assert_eq!(e.details["field"], json!("source_size"));
+    assert_eq!(e.details["slot_index"], json!(0));
+    assert_eq!(e.details["frame_key"], json!("f00"));
+    assert_eq!(e.details["source_file_ordinal"], json!(0));
+    assert_eq!(e.details["source_size"], json!({"width": 0, "height": 8}));
+
+    let e = error(4);
+    assert_eq!(e.details["reason"], json!("invalid_trim"));
+    assert_eq!(e.details["field"], json!("trim"));
+    assert_eq!(e.details["slot_index"], json!(0));
+    assert_eq!(e.details["frame_key"], json!("f00"));
+    assert_eq!(e.details["source_file_ordinal"], json!(0));
+    assert_eq!(
+        e.details["trim"],
+        json!({"x": 0, "y": 0, "width": 0, "height": 8})
+    );
+
+    let e = error(5);
+    assert_eq!(e.details["reason"], json!("trim_size_mismatch"));
+    assert_eq!(e.details["field"], json!("trim"));
+    assert_eq!(e.details["slot_index"], json!(0));
+    assert_eq!(e.details["frame_key"], json!("f00"));
+    assert_eq!(
+        e.details["trim"],
+        json!({"x": 0, "y": 0, "width": 4, "height": 4})
+    );
+    assert_eq!(e.details["content_width"], json!(8));
+    assert_eq!(e.details["content_height"], json!(8));
+
+    let e = error(6);
+    assert_eq!(e.details["reason"], json!("trim_out_of_bounds"));
+    assert_eq!(e.details["field"], json!("trim"));
+    assert_eq!(
+        e.details["trim"],
+        json!({"x": 4, "y": 4, "width": 8, "height": 8})
+    );
+    assert_eq!(e.details["untrimmed_width"], json!(8));
+    assert_eq!(e.details["untrimmed_height"], json!(8));
+
+    let e = error(7);
+    assert_eq!(e.details["reason"], json!("source_size_too_small"));
+    assert_eq!(e.details["field"], json!("source_size"));
+    assert_eq!(e.details["source_size"], json!({"width": 8, "height": 8}));
+    assert_eq!(e.details["content_width"], json!(8));
+    assert_eq!(e.details["content_height"], json!(12));
+
+    let e = error(8);
+    assert_eq!(e.details["reason"], json!("pivot_out_of_bounds"));
+    assert_eq!(e.details["field"], json!("pivot"));
+    assert_eq!(e.details["pivot"], json!({"x": 9, "y": 0}));
+    assert_eq!(e.details["untrimmed_width"], json!(8));
+    assert_eq!(e.details["untrimmed_height"], json!(8));
+
+    let e = error(9);
+    assert_eq!(e.details["reason"], json!("empty_frames"));
+    assert_eq!(e.details["field"], json!("frames"));
+
+    let e = error(10);
+    assert_eq!(e.details["reason"], json!("missing_field"));
+    assert_eq!(e.details["field"], json!("sequences"));
+
+    let e = error(11);
+    assert_eq!(e.details["reason"], json!("empty_sequences"));
+    assert_eq!(e.details["field"], json!("sequences"));
+
+    let e = error(12);
+    assert_eq!(e.details["reason"], json!("not_allowed_in_explicit"));
+    assert_eq!(e.details["field"], json!("grid"));
+
+    let e = error(13);
+    assert_eq!(e.details["reason"], json!("not_allowed_in_explicit"));
+    assert_eq!(e.details["field"], json!("empty_keys"));
+
+    let e = error(14);
+    assert_eq!(e.details["reason"], json!("not_allowed_in_files"));
+    assert_eq!(e.details["field"], json!("grid"));
+
+    let e = error(15);
+    assert_eq!(e.details["reason"], json!("not_allowed_in_files"));
+    assert_eq!(e.details["field"], json!("empty_keys"));
+
+    let e = error(16);
+    assert_eq!(e.details["reason"], json!("duplicate_frame_key"));
+    assert_eq!(e.details["field"], json!("key"));
+    assert_eq!(e.details["slot_index"], json!(1));
+    assert_eq!(e.details["frame_key"], json!("dup"));
+
+    let e = error(17);
+    assert_eq!(e.details["reason"], json!("unknown_source_file"));
+    assert_eq!(e.details["field"], json!("source_file"));
+    assert_eq!(e.details["slot_index"], json!(0));
+    assert_eq!(e.details["frame_key"], json!("f00"));
+    assert_eq!(e.details["source_file"], json!("texture"));
+    assert_eq!(e.details["source_file_ordinal"], json!(0));
+
+    let e = error(18);
+    assert_eq!(e.details["reason"], json!("unknown_source_file"));
+    assert_eq!(e.details["source_file"], json!("attachment"));
+    assert_eq!(e.details["source_file_ordinal"], json!(1));
+    assert_eq!(e.details["slot_index"], json!(0));
+    assert_eq!(e.details["frame_key"], json!("f00"));
+
+    let e = error(19);
+    assert_eq!(e.details["reason"], json!("out_of_range"));
+    assert_eq!(e.details["field"], json!("grid"));
+
+    let e = error(20);
+    assert_eq!(e.details["reason"], json!("out_of_range"));
+    assert_eq!(e.details["field"], json!("grid"));
+
+    proc.stop();
+}
+
+#[test]
+fn multifile_repeated_role_ordinals_content_preview_and_replace() {
+    let workspace = make_workspace();
+    let rgba_files: Vec<Vec<u8>> = (0..8u32)
+        .map(|index| {
+            let mut rgba = pattern_rgba(8, 8, 100 + index);
+            if index > 0 {
+                // One transparent pixel distinguishes per-file facts.
+                rgba[3] = 0;
+            }
+            rgba
+        })
+        .collect();
+    let png_files: Vec<Vec<u8>> = rgba_files
+        .iter()
+        .map(|rgba| encode_png(8, 8, rgba))
+        .collect();
+    for (index, bytes) in png_files.iter().enumerate() {
+        let relative = format!("multi/{index}.png");
+        let path = workspace.root.join(&relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let root_id = add_root(&mut admin, &workspace.root);
+
+    let mut frames = Vec::new();
+    for index in 0..8u32 {
+        let mut frame = frame_spec(
+            &format!("f{index:02}"),
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            }),
+        );
+        if index == 0 {
+            frame.source_file = Some(FileRole::Primary);
+        } else {
+            frame.source_file = Some(FileRole::Attachment);
+            let ordinal = index - 1;
+            if ordinal > 0 {
+                frame.source_file_ordinal = Some(ordinal);
+            }
+        }
+        frames.push(frame);
+    }
+    let files_specs: Vec<FileSpec> = (1..8u32)
+        .map(|index| FileSpec {
+            role: FileRole::Attachment,
+            source: format!("multi/{index}.png"),
+            name: Some(format!("frame{index}.png")),
+        })
+        .collect();
+    let sequence = sequence_spec(
+        "default",
+        &["f00", "f01", "f02", "f03", "f04", "f05", "f06", "f07"],
+        Some(10.0),
+        None,
+        false,
+    );
+    let item = manifest_item(
+        "multi/0.png",
+        Some(files_specs),
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(frames),
+            Some(vec![sequence]),
+        ),
+    );
+    let plan = admin
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id: root_id.clone(),
+                manifest: ImportManifest { items: vec![item] },
+            },
+            None,
+        )
+        .expect("multi plan");
+    assert_eq!(plan.success_count, 1, "{:?}", plan.items[0].error);
+    let draft = plan.items[0].draft.as_ref().unwrap();
+    assert_eq!(draft.file_refs.len(), 8);
+    assert_eq!(draft.file_refs[0].role, FileRole::Primary);
+    assert_eq!(draft.file_refs[0].ordinal, 0);
+    assert_eq!(draft.file_refs[0].name, "0.png");
+    for (index, file_ref) in draft.file_refs.iter().enumerate().skip(1) {
+        assert_eq!(file_ref.role, FileRole::Attachment);
+        assert_eq!(file_ref.ordinal, (index - 1) as u32);
+        assert_eq!(file_ref.name, format!("frame{index}.png"));
+        let facts = file_ref.technical_facts.as_ref().unwrap();
+        assert_eq!(
+            facts.sha256,
+            shiori_core::auth::sha256_hex(&png_files[index])
+        );
+        assert_eq!(facts.source_width, 8);
+        assert_eq!(facts.source_height, 8);
+        assert_eq!(facts.transparent_pixel_count, 1);
+        assert!(!facts.is_fully_opaque);
+    }
+    for (index, frame) in draft.frame_map.frames.iter().enumerate() {
+        assert_eq!(frame.key, format!("f{index:02}"));
+        if index == 0 {
+            assert_eq!(frame.source_file, FileRole::Primary);
+            assert_eq!(frame.source_file_ordinal, 0);
+        } else {
+            assert_eq!(frame.source_file, FileRole::Attachment);
+            assert_eq!(frame.source_file_ordinal, (index - 1) as u32);
+        }
+    }
+    assert_eq!(draft.frame_structure_summary.slot_count, 8);
+    assert_eq!(draft.frame_structure_summary.playback_frame_count, Some(8));
+
+    let job_id = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: plan.draft_id,
+            },
+            None,
+        )
+        .expect("multi commit")
+        .job_id;
+    let job = wait_job(&mut admin, &job_id);
+    assert_eq!(job.status, JobStatus::Succeeded);
+    let JobResult::ImportCommit(result) = job.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
+    let asset_id = result.items[0].asset_id.clone().unwrap();
+    let version_id = result.items[0].version_id.clone().unwrap();
+    let asset = get_asset(&mut admin, &asset_id);
+    assert_eq!(asset.version.file_refs.len(), 8);
+    assert_eq!(asset.version.file_refs[0].role, FileRole::Primary);
+    assert_eq!(asset.version.file_refs[0].ordinal, 0);
+    for (index, file_ref) in asset.version.file_refs.iter().enumerate().skip(1) {
+        assert_eq!(file_ref.role, FileRole::Attachment);
+        assert_eq!(file_ref.ordinal, (index - 1) as u32);
+        assert_eq!(
+            file_ref.technical_facts.as_ref().unwrap().sha256,
+            shiori_core::auth::sha256_hex(&png_files[index])
+        );
+    }
+
+    // content.read resolves each (role, ordinal) pair.
+    for (index, file_png) in png_files.iter().enumerate() {
+        let (role, ordinal) = if index == 0 {
+            (FileRole::Primary, 0)
+        } else {
+            (FileRole::Attachment, (index - 1) as u32)
+        };
+        let content = admin
+            .content_read(&ContentReadParams {
+                asset_id: asset_id.clone(),
+                version_id: Some(version_id.clone()),
+                file_role: Some(role),
+                ordinal: Some(ordinal),
+                offset: None,
+                max_bytes: None,
+            })
+            .expect("content.read ordinal");
+        assert_eq!(content.file_role, role);
+        assert_eq!(content.ordinal, ordinal);
+        assert_eq!(
+            content.name,
+            if index == 0 {
+                "0.png".to_string()
+            } else {
+                format!("frame{index}.png")
+            }
+        );
+        assert_eq!(content.sha256, shiori_core::auth::sha256_hex(file_png));
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&content.data_base64)
+                .unwrap(),
+            *file_png
+        );
+    }
+    for (role, ordinal) in [(FileRole::Attachment, 7u32), (FileRole::Primary, 1u32)] {
+        let error = expect_api_error(admin.content_read(&ContentReadParams {
+            asset_id: asset_id.clone(),
+            version_id: Some(version_id.clone()),
+            file_role: Some(role),
+            ordinal: Some(ordinal),
+            offset: None,
+            max_bytes: None,
+        }));
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(error.details.is_empty());
+    }
+
+    let preview = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: Some(version_id.clone()),
+            kind: PreviewKind::Filmstrip,
+            sequence: None,
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("multi filmstrip");
+    assert_eq!(preview.frames.len(), 8);
+    for (index, frame) in preview.frames.iter().enumerate() {
+        assert_eq!(frame.frame_key, format!("f{index:02}"));
+        assert_eq!(frame.time_ms, Some(index as f64 * 100.0));
+        if index == 0 {
+            assert_eq!(frame.source_file, Some(FileRole::Primary));
+            assert_eq!(frame.source_file_ordinal, 0);
+        } else {
+            assert_eq!(frame.source_file, Some(FileRole::Attachment));
+            assert_eq!(frame.source_file_ordinal, (index - 1) as u32);
+        }
+        assert_eq!(
+            frame.pixel_sha256,
+            shiori_core::auth::sha256_hex(&rgba_files[index])
+        );
+    }
+    let blob_sha_ordinal1 = shiori_core::auth::sha256_hex(&png_files[2]);
+    let expected_fp_text = format!(
+        "shiori-frame-fingerprint-v1\n{blob_sha_ordinal1}\n{version_id}\nf02\nx=0;y=0;width=8;height=8\ndefault\nf00,f01,f02,f03,f04,f05,f06,f07\n10.000\nfalse\nsource_file_ordinal=1"
+    );
+    assert_eq!(
+        preview.frames[2].fingerprint,
+        format!(
+            "fp1_{}",
+            shiori_core::auth::sha256_hex(expected_fp_text.as_bytes())
+        )
+    );
+    let expected_fp_ordinal0 = format!(
+        "shiori-frame-fingerprint-v1\n{}\n{version_id}\nf01\nx=0;y=0;width=8;height=8\ndefault\nf00,f01,f02,f03,f04,f05,f06,f07\n10.000\nfalse",
+        shiori_core::auth::sha256_hex(&png_files[1])
+    );
+    assert_eq!(
+        preview.frames[1].fingerprint,
+        format!(
+            "fp1_{}",
+            shiori_core::auth::sha256_hex(expected_fp_ordinal0.as_bytes())
+        )
+    );
+    let preview_again = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: Some(version_id.clone()),
+            kind: PreviewKind::Filmstrip,
+            sequence: None,
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("multi filmstrip again");
+    assert_eq!(preview_again.preview_id, preview.preview_id);
+    assert_eq!(preview_again.frames, preview.frames);
+    let preview_read = admin
+        .previews_read(&PreviewReadParams {
+            preview_id: preview.preview_id.clone(),
+        })
+        .expect("read multi filmstrip");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(&preview_read.data_base64)
+        .unwrap();
+    let (png_width, _png_height, png_rgba) = decode_png_rgba(&png);
+    for (index, frame) in preview.frames.iter().enumerate() {
+        let expected = pixel_at(&rgba_files[index], 8, 1, 1);
+        assert_eq!(
+            pixel_at(
+                &png_rgba,
+                png_width,
+                frame.preview_rect.x + 1,
+                frame.preview_rect.y + 1
+            ),
+            expected,
+            "filmstrip cell {index}"
+        );
+    }
+
+    // replace_content multi-file with repeated attachment roles/ordinals.
+    let rep_rgba: Vec<Vec<u8>> = (0..4u32)
+        .map(|index| pattern_rgba(8, 8, 200 + index))
+        .collect();
+    let rep_png: Vec<Vec<u8>> = rep_rgba.iter().map(|rgba| encode_png(8, 8, rgba)).collect();
+    for (index, bytes) in rep_png.iter().enumerate() {
+        let path = workspace.root.join(format!("rep/{index}.png"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let mut rep_frames = Vec::new();
+    for (index, key) in ["r0", "r1", "r2", "r3"].iter().enumerate() {
+        let mut frame = frame_spec(
+            key,
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            }),
+        );
+        if index == 0 {
+            frame.source_file = Some(FileRole::Primary);
+        } else {
+            frame.source_file = Some(FileRole::Attachment);
+            if index > 1 {
+                frame.source_file_ordinal = Some((index - 1) as u32);
+            }
+        }
+        rep_frames.push(frame);
+    }
+    let rep_files = vec![
+        FileSpec {
+            role: FileRole::Attachment,
+            source: "rep/1.png".to_string(),
+            name: Some("r1.png".to_string()),
+        },
+        FileSpec {
+            role: FileRole::Attachment,
+            source: "rep/2.png".to_string(),
+            name: Some("r2.png".to_string()),
+        },
+        FileSpec {
+            role: FileRole::Attachment,
+            source: "rep/3.png".to_string(),
+            name: Some("r3.png".to_string()),
+        },
+    ];
+    let replace_structure = frame_structure(
+        FrameStructureMode::Explicit,
+        Some(rep_frames),
+        Some(vec![sequence_spec(
+            "default",
+            &["r0", "r1", "r2", "r3"],
+            Some(20.0),
+            None,
+            false,
+        )]),
+    );
+    let mut replace_params = ReplaceContentParams {
+        asset_id: asset_id.clone(),
+        expected_version: version_id.clone(),
+        root_id: root_id.clone(),
+        source: "rep/0.png".to_string(),
+        files: Some(rep_files),
+        frame_structure: Some(replace_structure),
+        dry_run: Some(true),
+    };
+    let dry = admin
+        .assets_replace_content(&replace_params, None)
+        .expect("replace dry");
+    let plan_version = dry.plan.as_ref().expect("plan");
+    assert_eq!(plan_version.file_refs.len(), 4);
+    assert_eq!(plan_version.file_refs[0].role, FileRole::Primary);
+    assert_eq!(plan_version.file_refs[0].ordinal, 0);
+    for index in 1..4usize {
+        assert_eq!(plan_version.file_refs[index].role, FileRole::Attachment);
+        assert_eq!(plan_version.file_refs[index].ordinal, (index - 1) as u32);
+    }
+    assert_eq!(
+        plan_version
+            .frame_map
+            .frames
+            .iter()
+            .map(|frame| frame.source_file_ordinal)
+            .collect::<Vec<_>>(),
+        vec![0, 0, 1, 2]
+    );
+    replace_params.dry_run = Some(false);
+    let applied = admin
+        .assets_replace_content(&replace_params, Some("multi-replace"))
+        .expect("replace apply");
+    assert_eq!(applied.previous_version_id, version_id);
+    let new_version_id = applied.new_version_id.clone().unwrap();
+    let new_version = applied.version.as_ref().expect("new version");
+    assert_eq!(new_version.file_refs.len(), 4);
+    for index in 1..4usize {
+        assert_eq!(new_version.file_refs[index].role, FileRole::Attachment);
+        assert_eq!(new_version.file_refs[index].ordinal, (index - 1) as u32);
+    }
+    let content = admin
+        .content_read(&ContentReadParams {
+            asset_id: asset_id.clone(),
+            version_id: Some(new_version_id.clone()),
+            file_role: Some(FileRole::Attachment),
+            ordinal: Some(2),
+            offset: None,
+            max_bytes: None,
+        })
+        .expect("read replaced ordinal 2");
+    assert_eq!(content.ordinal, 2);
+    assert_eq!(content.name, "r3.png");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&content.data_base64)
+            .unwrap(),
+        rep_png[3]
+    );
+    let new_preview = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: Some(new_version_id.clone()),
+            kind: PreviewKind::Filmstrip,
+            sequence: None,
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("new multi filmstrip");
+    assert_eq!(new_preview.frames.len(), 4);
+    for (index, frame) in new_preview.frames.iter().enumerate() {
+        assert_eq!(
+            frame.pixel_sha256,
+            shiori_core::auth::sha256_hex(&rep_rgba[index])
+        );
+    }
+    // Old version remains fully readable.
+    let old_content = admin
+        .content_read(&ContentReadParams {
+            asset_id,
+            version_id: Some(version_id),
+            file_role: Some(FileRole::Attachment),
+            ordinal: Some(6),
+            offset: None,
+            max_bytes: None,
+        })
+        .expect("old version ordinal 6");
+    assert_eq!(
+        old_content.sha256,
+        shiori_core::auth::sha256_hex(&png_files[7])
+    );
 
     proc.stop();
 }

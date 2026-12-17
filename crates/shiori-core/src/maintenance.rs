@@ -517,8 +517,8 @@ mod tests {
         .expect("insert asset");
         conn.execute(
             "INSERT INTO version_file_refs(
-                version_id, role, ordinal, name, mime, blob_sha256, size_bytes
-             ) VALUES ('version-1', 'primary', 0, 'a.png', 'image/png', ?1, 1)",
+                version_id, role, ordinal, position, name, mime, blob_sha256, size_bytes
+             ) VALUES ('version-1', 'primary', 0, 0, 'a.png', 'image/png', ?1, 1)",
             params![sha],
         )
         .expect("insert file ref");

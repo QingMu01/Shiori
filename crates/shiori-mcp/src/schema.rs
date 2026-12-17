@@ -129,6 +129,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     "asset_id": { "type": "string" },
                     "version_id": { "type": "string" },
                     "file_role": { "type": "string", "enum": ["primary", "attachment", "atlas_metadata", "texture", "skeleton", "other"] },
+                    "ordinal": { "type": "integer", "minimum": 0 },
                     "offset": { "type": "integer", "minimum": 0 },
                     "max_bytes": { "type": "integer", "minimum": 1, "maximum": 16777216 }
                 },

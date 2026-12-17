@@ -1468,15 +1468,9 @@ fn visual_digest_for(
     let file_ref = version
         .file_refs
         .iter()
-        .find(|file| file.role == frame.source_file)
-        .or_else(|| {
-            version
-                .file_refs
-                .iter()
-                .find(|file| file.role == FileRole::Primary)
-        })
+        .find(|file| file.role == frame.source_file && file.ordinal == frame.source_file_ordinal)
         .ok_or_else(|| ApiError::new(ErrorCode::Internal, "frame source file is missing"))?;
-    let payload = json!({
+    let mut payload = json!({
         "renderer": { "id": "shiori-frame-preview", "version": "1" },
         "provider_id": provider_identity.0,
         "model": provider_identity.1,
@@ -1490,6 +1484,20 @@ fn visual_digest_for(
         "pivot": frame.pivot.map(|pivot| serialize_value(&pivot)).transpose()?,
         "empty": frame.empty,
     });
+    if let Some(object) = payload.as_object_mut() {
+        if frame.source_file != FileRole::Primary {
+            object.insert(
+                "source_file".to_string(),
+                json!(crate::assets::role_as_str(frame.source_file)),
+            );
+        }
+        if frame.source_file_ordinal != 0 {
+            object.insert(
+                "source_file_ordinal".to_string(),
+                json!(frame.source_file_ordinal),
+            );
+        }
+    }
     Ok(sha256_hex(store::canonical_json(&payload)))
 }
 
@@ -3705,7 +3713,9 @@ fn build_visual_input(
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
     let file = files
         .iter()
-        .find(|file| file.info.role == frame.source_file)
+        .find(|file| {
+            file.info.role == frame.source_file && file.info.ordinal == frame.source_file_ordinal
+        })
         .ok_or_else(|| {
             PrepError::NoCall(unit_error(
                 "input_unavailable",
@@ -3731,6 +3741,7 @@ fn build_visual_input(
         frame_key: frame.key.clone(),
         empty: frame.empty,
         source_file: frame.source_file,
+        source_file_ordinal: frame.source_file_ordinal,
         source_rect: frame.rect,
         rotated: frame.rotated,
         trim: frame.trim,
@@ -3741,7 +3752,7 @@ fn build_visual_input(
     let fingerprint =
         preview::frame_fingerprint(&file.info.blob_sha256, &version.version_id, &selected, None);
     let pixel_sha256 = sha256_hex(&canvas);
-    let input = json!({
+    let mut input = json!({
         "asset_id": version.asset_id,
         "version_id": version.version_id,
         "frame_key": frame.key,
@@ -3762,6 +3773,14 @@ fn build_visual_input(
             "pixel_sha256": pixel_sha256,
         },
     });
+    if frame.source_file_ordinal != 0
+        && let Some(frame_object) = input.get_mut("frame").and_then(Value::as_object_mut)
+    {
+        frame_object.insert(
+            "source_file_ordinal".to_string(),
+            json!(frame.source_file_ordinal),
+        );
+    }
     Ok(PreparedRequest {
         body: input,
         semantic_frame_keys: None,

@@ -53,6 +53,7 @@ impl From<&SequenceView> for SequenceContext {
 #[derive(Debug, Clone)]
 pub struct PreviewFileInfo {
     pub role: FileRole,
+    pub ordinal: u32,
     pub blob_sha256: String,
     pub width: u32,
     pub height: u32,
@@ -69,6 +70,7 @@ pub struct SelectedFrame {
     pub frame_key: String,
     pub empty: bool,
     pub source_file: FileRole,
+    pub source_file_ordinal: u32,
     pub source_rect: Rect,
     pub rotated: Option<bool>,
     pub trim: Option<Rect>,
@@ -100,6 +102,7 @@ impl SelectedFrame {
             frame_key: frame.key.clone(),
             empty: frame.empty,
             source_file: frame.source_file,
+            source_file_ordinal: frame.source_file_ordinal,
             source_rect: frame.rect,
             rotated: frame.rotated,
             trim: frame.trim,
@@ -262,7 +265,7 @@ pub fn frame_fingerprint(
         frame.source_rect.width,
         frame.source_rect.height
     );
-    if let Some(rotated) = frame.rotated {
+    if let Some(rotated) = frame.rotated.filter(|value| *value) {
         text.push_str(&format!("\nrotated={rotated}"));
     }
     if let Some(trim) = frame.trim {
@@ -279,6 +282,12 @@ pub fn frame_fingerprint(
     }
     if let Some(pivot) = frame.pivot {
         text.push_str(&format!("\npivot=x={};y={}", pivot.x, pivot.y));
+    }
+    if frame.source_file_ordinal != 0 {
+        text.push_str(&format!(
+            "\nsource_file_ordinal={}",
+            frame.source_file_ordinal
+        ));
     }
     format!("fp1_{}", sha256_hex(text.as_bytes()))
 }
@@ -327,7 +336,13 @@ fn build_cache_key_parts(
                         json!(assets::role_as_str(frame.source_file)),
                     );
                 }
-                if let Some(rotated) = frame.rotated {
+                if frame.source_file_ordinal != 0 {
+                    object.insert(
+                        "source_file_ordinal".to_string(),
+                        json!(frame.source_file_ordinal),
+                    );
+                }
+                if let Some(rotated) = frame.rotated.filter(|value| *value) {
                     object.insert("rotated".to_string(), json!(rotated));
                 }
                 if let Some(trim) = frame.trim {
@@ -383,12 +398,18 @@ fn build_cache_key_parts(
             let list: Vec<Value> = files
                 .iter()
                 .map(|file| {
-                    json!({
+                    let mut entry = json!({
                         "role": assets::role_as_str(file.role),
                         "blob_sha256": file.blob_sha256,
                         "width": file.width,
                         "height": file.height,
-                    })
+                    });
+                    if file.ordinal != 0
+                        && let Some(object) = entry.as_object_mut()
+                    {
+                        object.insert("ordinal".to_string(), json!(file.ordinal));
+                    }
+                    entry
                 })
                 .collect();
             object.insert("files".to_string(), json!(list));
@@ -523,7 +544,10 @@ pub fn plan_preview(input: &PreviewInput<'_>) -> Result<PreviewPlan, ApiError> {
         let file = input
             .files
             .iter()
-            .find(|file| file.info.role == frame.source_file)
+            .find(|file| {
+                file.info.role == frame.source_file
+                    && file.info.ordinal == frame.source_file_ordinal
+            })
             .ok_or_else(|| {
                 ApiError::new(
                     ErrorCode::Internal,
@@ -531,16 +555,21 @@ pub fn plan_preview(input: &PreviewInput<'_>) -> Result<PreviewPlan, ApiError> {
                 )
             })?;
         let display = frame.display_size();
-        let canvas = processor::compose_frame_pixels(
-            &file.pixels.rgba,
-            file.pixels.width,
-            file.pixels.height,
-            frame.source_rect,
-            frame.rotated.unwrap_or(false),
-            frame.trim,
-            display.width,
-            display.height,
-        )?;
+        // Empty frames display a transparent canvas regardless of source tiles.
+        let canvas = if frame.empty {
+            vec![0u8; (display.width as usize) * (display.height as usize) * 4]
+        } else {
+            processor::compose_frame_pixels(
+                &file.pixels.rgba,
+                file.pixels.width,
+                file.pixels.height,
+                frame.source_rect,
+                frame.rotated.unwrap_or(false),
+                frame.trim,
+                display.width,
+                display.height,
+            )?
+        };
         let pixel_sha256 = sha256_hex(&canvas);
         let fingerprint = frame_fingerprint(
             &file.info.blob_sha256,
@@ -559,7 +588,8 @@ pub fn plan_preview(input: &PreviewInput<'_>) -> Result<PreviewPlan, ApiError> {
             fingerprint,
             pixel_sha256,
             source_file: Some(frame.source_file),
-            rotated: frame.rotated,
+            source_file_ordinal: frame.source_file_ordinal,
+            rotated: frame.rotated.filter(|value| *value),
             trim: frame.trim,
             source_size: frame.source_size,
             pivot: frame.pivot,
@@ -596,6 +626,7 @@ fn render_frames_from_manifest(manifest: &PreviewManifest) -> Vec<RenderFrame> {
             label: frame.label,
             empty: frame.empty,
             source_file: frame.source_file.unwrap_or(FileRole::Primary),
+            source_file_ordinal: frame.source_file_ordinal,
             source_rect: frame.source_rect,
             preview_rect: frame.preview_rect,
             rotated: frame.rotated.unwrap_or(false),
@@ -609,6 +640,7 @@ fn render_sources(files: &[PreviewFilePixels]) -> Vec<RenderSource<'_>> {
         .iter()
         .map(|file| RenderSource {
             role: file.info.role,
+            ordinal: file.info.ordinal,
             width: file.pixels.width,
             height: file.pixels.height,
             rgba: &file.pixels.rgba,
@@ -981,10 +1013,10 @@ pub fn file_ref_facts<'a>(
     version: &'a VersionRow,
     file_ref: &'a FileRefView,
 ) -> Option<&'a TechnicalFacts> {
-    file_ref
-        .technical_facts
-        .as_ref()
-        .or_else(|| (file_ref.role == FileRole::Primary).then_some(&version.technical_facts))
+    file_ref.technical_facts.as_ref().or_else(|| {
+        (file_ref.role == FileRole::Primary && file_ref.ordinal == 0)
+            .then_some(&version.technical_facts)
+    })
 }
 
 pub fn version_preview_file_infos(version: &VersionRow) -> Result<Vec<PreviewFileInfo>, ApiError> {
@@ -1002,6 +1034,7 @@ pub fn version_preview_file_infos(version: &VersionRow) -> Result<Vec<PreviewFil
         };
         infos.push(PreviewFileInfo {
             role: file_ref.role,
+            ordinal: file_ref.ordinal,
             blob_sha256: file_ref.blob_sha256.clone(),
             width: facts.source_width,
             height: facts.source_height,
@@ -1424,17 +1457,23 @@ fn read_draft(
         let planned = crate::import::find_draft_item_in_plan(&lookup.plan_json, lookup.item_index)?;
         (root.path, planned)
     };
-    let mut source_files: Vec<(FileRole, String, String)> = Vec::new();
+    let mut source_files: Vec<(FileRole, u32, String, String)> = Vec::new();
     source_files.push((
         FileRole::Primary,
+        0,
         planned.source.clone(),
         planned.source_sha256.clone(),
     ));
     for extra in &planned.extra_files {
-        source_files.push((extra.role, extra.source.clone(), extra.sha256.clone()));
+        source_files.push((
+            extra.role,
+            extra.ordinal,
+            extra.source.clone(),
+            extra.sha256.clone(),
+        ));
     }
     let mut files = Vec::with_capacity(source_files.len());
-    for (role, source, expected_sha) in source_files {
+    for (role, ordinal, source, expected_sha) in source_files {
         let canonical =
             crate::import::resolve_import_source_for_import(state, Path::new(&root_path), &source)?;
         let decoded = media::read_and_decode_source(&canonical)?;
@@ -1444,6 +1483,7 @@ fn read_draft(
         files.push(PreviewFilePixels {
             info: PreviewFileInfo {
                 role,
+                ordinal,
                 blob_sha256: decoded.sha256.clone(),
                 width: decoded.pixels.width,
                 height: decoded.pixels.height,

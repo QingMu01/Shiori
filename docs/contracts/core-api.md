@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.8 |
+| 版本 | v0.9 |
 | 日期 | 2026-12-17 |
-| 状态 | 接口真源（阶段 0.1–1.2、1.3a 帧模式与 1.3b 模型分析调度） |
+| 状态 | 接口真源（阶段 0.1–1.2、1.3a 帧模式修订与 1.3b 模型分析调度） |
 | 协议版本 | `1` |
 | 设计依据 | [设计书 v0.8](../DESIGN.md) · [实现与交付计划 v0.8](../IMPLEMENTATION.md) |
 | 对应类型 | `crates/shiori-api` |
@@ -15,7 +15,7 @@
 
 - **协议版本**：所有信封带 `protocol_version: "1"`。服务端收到其他值时返回 `invalid_request`，`details.reason = "unsupported_protocol_version"`，并附 `supported_protocol_versions: ["1"]`。客户端不得重试，需升级后重连。
 - **API 版本**：`server.info` 返回 `api_version: "1"`；同一协议版本内只做向后兼容的字段扩展。客户端必须忽略响应中未知字段；服务端拒绝请求中未知字段（`invalid_request`，`details.reason = "unknown_field"`，`details.field` 指出字段）。
-- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前实现为 `6`）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。
+- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前实现为 `7`）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。schema v7 迁移重建 `version_file_refs`，主键改为 `(version_id, role, ordinal)` 并保留请求顺序列；既有行按原顺序保留、`ordinal` 复制为 0；迁移前后的备份与单事务语义不变。
 - **公共格式**：
   - ID 为小写 UUID 字符串（`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）；`session_id` 用作 token 的一段。
   - 时间为 UTC RFC 3339 字符串，例如 `2026-12-17T10:00:00Z`。
@@ -247,9 +247,9 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 - **Asset**：稳定 UUID；`asset_class`（`static_image` | `frame_sequence`）；生命周期、位置（默认根 `/`）、当前版本、`metadata_revision`、创建/更新时间。Asset 身份不随内容或位置变化。
 - **Version**：不可变快照，UUID、`version_number`（每个资产从 1 递增）、`origin`（`import` | `replace_content` | `restore` | `structure_update`）、创建者、文件引用、技术事实、FrameMap、Sequence 列表、`default_sequence`。源文件或任何帧结构/播放语义变化都创建新版本，即使 Blob 相同；旧版本永久可读直到资产被物理清除。
-- **FileRef**：版本内文件角色（`primary`、`attachment`、`atlas_metadata`、`texture`、`skeleton`、`other`）、显示名、MIME、Blob SHA-256、字节数、可选 `technical_facts`（该文件的完整技术事实；新版本对每个 FileRef 填写，旧版本可省略）。每个版本必有一个 `primary` FileRef；文件角色在版本内唯一。`file_refs` 顺序固定为 `primary` 在前，其余按请求 `files` 顺序。多文件版本由 `files` 提供附加 FileRef（角色不得为 `primary`），主文件仍由 `source` 提供。
+- **FileRef**：版本内文件角色（`primary`、`attachment`、`atlas_metadata`、`texture`、`skeleton`、`other`）、该角色的 0 起始 `ordinal`、显示名、MIME、Blob SHA-256、字节数、可选 `technical_facts`（该文件的完整技术事实；新版本对每个 FileRef 填写，旧版本可省略）。每个版本必有一个 `primary` FileRef（ordinal 0）；除 `primary` 外角色可重复，身份唯一性按 `(role, ordinal)`，持久化表 `version_file_refs` 主键为 `(version_id, role, ordinal)`（另存请求顺序 `position`）。`file_refs` 顺序固定为 `primary` 在前，其余按请求 `files` 顺序。多文件版本由 `files` 提供附加 FileRef（角色不得为 `primary`，按角色在 `files` 中的出现顺序分配 0 起始 ordinal），主文件仍由 `source` 提供。
 - **Blob**：按 SHA-256 内容寻址、不可变。相同字节跨资产/版本只保存一份。引用来自 FileRef。
-- **FrameMap**：模式 `single` / `grid` / `explicit` / `files`，运行时全部实现。`single` 生成覆盖整图的单帧 `f00`（`empty: false`），不含 Sequence；`grid` 将规则网格规范化为显式帧列表并保留网格描述；`explicit` 由显式帧列表描述不规则图集；`files` 由显式帧列表引用多文件角色的帧。每个 FrameView 含 `key`、`index`（槽位顺序，0 起始）、`source_file`（FileRef 角色）、`rect`（源文件像素矩形，左上原点）、`empty`、可选 `rotated`/`trim`/`source_size`/`pivot`。空帧是已确认槽位，始终保留。
+- **FrameMap**：模式 `single` / `grid` / `explicit` / `files`，运行时全部实现。`single` 生成覆盖整图的单帧 `f00`（`empty: false`），不含 Sequence；`grid` 将规则网格规范化为显式帧列表并保留网格描述；`explicit` 由显式帧列表描述不规则图集；`files` 由显式帧列表引用多文件角色的帧。每个 FrameView 含 `key`、`index`（槽位顺序，0 起始）、`source_file`（FileRef 角色）、`source_file_ordinal`（该角色 ordinal，默认 0，0 时省略）、`rect`（源文件像素矩形，左上原点）、`empty`、可选 `rotated`（显式 false 归一化为省略）/`trim`/`source_size`/`pivot`。空帧是已确认槽位，始终保留。
 - **Sequence**：`name`、有序 `frames`（帧键列表，允许重复以表达停留）、且必须且只能提供 `fps` 或 `frame_durations_ms` 之一、`loop`、可选 `pivot`。`fps` 为正有限数且 ≤ 1000；`frame_durations_ms` 与 `frames` 等长且每个时长 > 0。`default_sequence` 选名为 `default` 的序列，否则为第一条序列；静态图没有序列。
 - **帧数语义**：`slot_count` = FrameMap 槽位数（含空槽）；`empty_slot_count` = `empty: true` 的槽位数；`playback_frame_count` = 所选 Sequence 的 `frames` 长度（可包含空帧）。`cell_width`/`cell_height` 在 `single`（等于源图尺寸）或全部帧的未裁边显示尺寸（`source_size`，否则旋转后的 `rect` 尺寸）相同时已知，否则未知。`frame_structure_summary` 由默认序列得出 `playback_frame_count`、`fps?`、`frame_durations_ms?`、`loop?`、`total_duration_ms?`（FPS 序列为 `playback_frame_count * 1000 / fps`，逐帧时长序列为时长之和）和 `default_sequence?`。
 - **技术事实**：`mime`、`size_bytes`、`sha256`、`source_width`、`source_height`、`has_alpha_channel`、`total_pixel_count`、`transparent_pixel_count`、`is_fully_opaque`。版本级 `technical_facts` 始终描述 `primary` 文件（保持单文件版本语义）；其他文件的技术事实在对应 `FileRefView.technical_facts` 中给出。`has_alpha_channel` 表示源格式含 Alpha 通道或 tRNS 透明信息；`transparent_pixel_count` 按解码为 RGBA8 后 Alpha < 255 的像素数计算；`is_fully_opaque` 当且仅当 `transparent_pixel_count == 0`。技术事实只由 Core 计算，`metadata_write` 不可修改。检索过滤 `width`/`height`/`mime`/`transparent`/`has_alpha_channel` 按版本级 `technical_facts`（即 `primary` 文件）判定，不跨文件聚合；`cell_size` 按 FrameMap 帧的未裁边显示尺寸判定。
@@ -297,7 +297,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ## 7.6 分析派生存储、调度与失效
 
-- **存储实体（schema v6）**：
+- **存储实体（schema v7；分析实体自 v6 起）**：
   - `analysis_settings`（单行）：`timezone`（`UTC`/`Z` 或固定偏移 `±HH:MM`，范围 `-12:00`..`+14:00`，默认 `UTC`）、`daily_budget_cents`（默认 `0`，只允许零费用调用；非零费用调用在 `daily_budget_cents = 0` 时不可派发）、`max_concurrency`（默认 `1`，必须 ≥ 1）。库级共享。
   - `analysis_providers`：`provider_id`、`kind`（仅 `http_json`）、`endpoint`、`model`、`version`、`capabilities_json`、`cost_cents_per_call`、`api_key_env`（环境变量名，不保存值）、`enabled`、时间戳。
   - `analysis_policies`：每个 `task_kind` 一行，`enabled`、`trigger`（`auto`/`manual`/`scheduled`）、`windows_json`、`provider_id`、`outbound_authorized`。默认：`semantic_analysis` `{enabled:true, trigger:"manual", provider_id:null, outbound_authorized:false}`；`text_embedding` 与 `visual_embedding` `{enabled:false, trigger:"auto", provider_id:null, outbound_authorized:false}`。
@@ -308,7 +308,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - **工作单元与输入摘要**：
   - `semantic_analysis`：每个活跃资产的当前版本 1 个单元。`input_digest = sha256(规范 JSON)`，输入为版本内容与结构：`{asset_class, file_refs:[{role,blob_sha256,size_bytes,width,height}], frame_map, sequences, default_sequence}`（对象键按字母序、无多余空白、UTF-8）。
   - `text_embedding`：每个当前版本 1 个单元。`input_digest` 基于实际文本而非仅修订号：规范 JSON `{title,summary,description,category,series,applicable_scenes,avoid_scenes,notes,tags,aliases,semantic_summary,semantic_tags}`（缺失标量为 `null`、列表为 `[]`；`aliases` 为与当前标签关联的受控词表别名；`semantic_*` 为当前版本/摘要/标签匹配的语义建议）。
-  - `visual_embedding`：当前版本每个适用的非空 FrameMap 槽位键 1 个单元（`single` 静态图为其唯一 `f00` 帧）；空槽不产生单元，也不计入适用帧数。`input_digest` 基于 `{renderer:{id:"shiori-frame-preview",version:"1"}, provider_id, model, model_version, source_blob_sha256, frame_key, rect, rotated, trim, source_size, pivot, empty}`。
+  - `visual_embedding`：当前版本每个适用的非空 FrameMap 槽位键 1 个单元（`single` 静态图为其唯一 `f00` 帧）；空槽不产生单元，也不计入适用帧数。`input_digest` 基于 `{renderer:{id:"shiori-frame-preview",version:"1"}, provider_id, model, model_version, source_blob_sha256, frame_key, rect, rotated, trim, source_size, pivot, empty}`；多文件帧另含 `source_file`（非 `primary` 时）与 `source_file_ordinal`（非 0 时）。
 - **复用与失效**：仅当当前输入摘要以及当前生效配置的 provider/model/version 与已存结果/向量一致时，结果才视为有效并可复用、计入覆盖率和检索。元数据或语义建议变化只改变文本摘要，重算文本向量并复用视觉向量；内容或版本变化产生新 `version_id`，旧单元/结果只服务旧版本；切换 provider/model/version 或移除 provider 使旧结果保留但不再可复用（覆盖回到待处理）。`metadata_write` 不自动产生权威描述；语义建议单独统计。
 - **等待原因（`wait_reason`）**：`derived_paused`、`task_disabled`、`outbound_not_authorized`、`provider_missing`、`provider_disabled`、`outside_schedule`、`waiting_budget`。`enabled + outbound_authorized + 存在具备该任务能力且启用的 provider + 预算/并发/时间窗` 均满足才允许发出 provider 调用；默认新库不产生任何外部调用。
 - **触发器**：`auto` 单元仅在 import/version 创建或相关输入（元数据变更对文本向量；语义建议成功对文本向量）变化时，且策略 `enabled`、`trigger=auto`、`outbound_authorized`、存在可用 provider 时入队；启用 auto 不回填既有积压。`manual` 由 `admin.analysis.batch.submit` 提交并忽略时间窗。`scheduled` 策略在配置的本地时间窗内扫描符合条件的积压并入队；窗口结束停止派发新调用、允许在途完成，剩余项等待下一窗口。派发前重新校验生命周期（活跃）、当前版本、输入摘要、授权、provider、时间窗、`derived_paused`、预算与并发。
@@ -330,7 +330,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `api_version` | string | `"1"` |
 | `server_version` | string | Core 构建版本 |
 | `library_id` | string | 当前库 UUID |
-| `library_schema_version` | u32 | 当前库 schema 版本（当前为 6） |
+| `library_schema_version` | u32 | 当前库 schema 版本（当前为 7） |
 | `started_at` | string | Core 启动时间 |
 | `pid` | u32? | Core 进程 PID（兼容扩展，可省略） |
 | `event_seq` | u64? | 当前已分配的最新事件序号（兼容扩展，可省略） |
@@ -344,7 +344,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 成功示例：
 
 ```json
-{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":6,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
+{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":7,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
 ```
 
 - 失败示例（缺少 token）：
@@ -371,7 +371,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - `admin.shutdown` 参数 `{}`，结果 `ShutdownResult { shutting_down: true }`。Core 停止接受新请求，等待在途写事务完成，关闭连接并退出；不影响已提交状态。调用后连接可能立即关闭。
 
 ```json
-{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":6,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
+{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":7,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
 ```
 
 ```json
@@ -556,14 +556,14 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 ### 8.8 `assets.import.plan`
 
 - 通道：data（需 `full_content_write`）或 admin；不写权威资产/版本/Blob 引用，仅读取受控导入根、校验并创建草稿（草稿不是权威资产）。
-- 参数 `ImportPlanParams { root_id, manifest }`。`manifest: ImportManifest { items: ImportManifestItem[] }`（1–100 项）。每项 schema 见第 9 节：`source` 必填；`files?` 为附加 FileRef 列表（`role` 不得为 `primary`，角色唯一）；`metadata?` 默认空；`frame_structure?` 默认 `{"mode":"single"}`。
+- 参数 `ImportPlanParams { root_id, manifest }`。`manifest: ImportManifest { items: ImportManifestItem[] }`（1–100 项）。每项 schema 见第 9 节：`source` 必填；`files?` 为附加 FileRef 列表（`role` 不得为 `primary`；除 `primary` 外角色可重复，按该角色在 `files[]` 中的请求出现顺序分配 0 起始 `ordinal`；`file_refs` 顺序为主文件在前，其余按 `files[]` 请求顺序，唯一性按 `(role, ordinal)`）；`metadata?` 默认空；`frame_structure?` 默认 `{"mode":"single"}`。
 - 前置条件：`root_id` 存在且为已授权导入根，否则请求级 `not_found`。`source` 解析到根内普通文件；根外/符号链接逃逸为逐项 `out_of_scope`（`details.reason = "source_outside_root"`），不存在为逐项 `not_found`。
 - 逐项计算与校验：
   - 仅接受 PNG（`image/png`）；读取上限 64 MiB、单边 ≤ 8192、总像素 ≤ 16,777,216。对 `source` 与每个 `files[].source` 分别解析、校验与解码；解码失败/超限为逐项 `invalid_request`；其他文件类型为逐项 `unsupported_type`。
   - 对 `primary` 与每个附加文件分别计算 `sha256`、`size_bytes`、`source_width`、`source_height`、`has_alpha_channel`、`total_pixel_count`、`transparent_pixel_count`、`is_fully_opaque`（定义见 7.1）。版本级 `technical_facts` 取 `primary` 值；每个 `FileRefView.technical_facts` 给出该文件事实。读取并解码在事务外完成。
   - 帧结构校验见第 9 节：`single` 生成 1 个槽位 `f00`、`slot_count = 1`、无序列、`asset_class = static_image`；`grid` 生成 `columns * rows` 个槽位、`explicit` 与 `files` 按显式帧列表生成槽位，均为 `asset_class = frame_sequence`。`grid` 需要 `grid` 对象与至少一个 `sequences`；`explicit` / `files` 需要非空 `frames` 与至少一个 `sequences`。
   - 网格越界返回逐项 `invalid_request`，`details` 含 `reason = "grid_out_of_bounds"`、`slot_index`、`frame_key`、`column`、`row`、`rect`、`source_width`、`source_height`，指出按帧序首个越界槽位。未覆盖的右侧/底部剩余边距记录警告 `grid_margin_unused`，不转换为帧。
-  - 显式/多文件帧校验（细节见 §9.1）：`rect` 必须落在其 `source_file` 指向文件边界内；显式模式必须提供 `rect`，`files` 模式省略 `rect` 时取该文件整图矩形；键必须非空且唯一；`source_file` 必须存在于版本的 `primary` 或 `files` 中；`trim`、`source_size`、`pivot` 按 §9.1 校验。失败返回逐项 `invalid_request` 及对应 `reason`/`details`。
+  - 显式/多文件帧校验（细节见 §9.1）：`rect` 必须落在其 `source_file`/`source_file_ordinal`（默认 0）指向的文件边界内；显式模式必须提供 `rect`，`files` 模式省略 `rect` 时取该文件整图矩形；键必须非空且唯一；`(source_file, source_file_ordinal)` 必须存在于版本的 `primary`（ordinal 0）或 `files` 中；`trim`、`source_size`、`pivot` 按 §9.1 校验；帧级校验错误 details 含 `source_file_ordinal`。失败返回逐项 `invalid_request` 及对应 `reason`/`details`。
   - `empty_keys` 仅用于 `grid`，其中的键必须存在且不重复，否则逐项 `invalid_request`（`unknown_frame_key` / `duplicate_empty_key`）。`explicit`/`files` 通过帧对象的 `empty` 字段标记空槽。空槽不参与播放除非序列显式列出。
   - 序列：名称非空且唯一；`frames` 非空且全部引用现有帧键；每个序列必须且只能提供 `fps`（正有限数且 ≤ 1000）或 `frame_durations_ms`（与 `frames` 等长、每项 > 0）；`loop` 必填；`pivot` 可选。违反时逐项 `invalid_request`，`details.reason` 分别为 `timing_required`、`timing_conflict`、`invalid_fps`、`frame_durations_length_mismatch`、`invalid_frame_duration`。序列引用空帧允许，产生警告 `sequence_includes_empty_frame`；空槽未被任何序列引用产生警告 `empty_slot_not_in_sequence`。
   - 生成草稿预览清单 `draft_previews`：`grid`/`explicit`/`files` 产出 `slot_overlay`（全部槽位）与 `filmstrip`（默认序列）；`single` 产出 `frame`（`f00`）。底色默认 `checkerboard`；草稿预览的 `preview_id` 以 `dpv_` 开头，`asset_id = "draft:<draft_id>:<item_index>"`、`version_id = "draft"`。
@@ -576,7 +576,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `items` | `ImportPlanItemResult[]`：`index`（原始 manifest 下标）、`source`、`ok`、`error?`、`warnings[]`、`draft?` |
 | `success_count` / `failure_count` / `status` | 汇总；`status`：全部成功 `succeeded`、部分 `partial`、全部失败 `failed` |
 
-`ImportPlanItemResult.draft`（`ok = true` 时存在）：`asset_class`、`source_sha256`、`size_bytes`、`technical_facts`、`file_refs?`（新版本对每个 FileRef 给出角色、名称、Blob 摘要与每文件 `technical_facts`）、`frame_map`、`sequences`、`frame_structure_summary`、`metadata`、`draft_previews`。
+`ImportPlanItemResult.draft`（`ok = true` 时存在）：`asset_class`、`source_sha256`、`size_bytes`、`technical_facts`、`file_refs`（实现始终序列化且至少包含 `primary`；按 `primary` 在前、`files[]` 请求顺序给出每个 FileRef 的 `role`、`ordinal`（0 时省略，缺失按 0）、`name`、`mime`、`blob_sha256`、`size_bytes` 与每文件 `technical_facts`）、`frame_map`、`sequences`、`frame_structure_summary`、`metadata`、`draft_previews`。
 
 - 草稿只保存成功的项；若全部失败，`draft_id` 仍返回但草稿为空，提交时返回 `invalid_request`（`reason = "draft_empty"`）。同一请求重复调用（同键同参）返回原结果；草案访问限于创建它的管理员/会话。
 - 错误汇总：请求级 `not_found`（根）、`capability_required`、`invalid_request`（manifest 结构、批大小、未知字段）；逐项错误在该项 `error`。
@@ -584,7 +584,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 成功示例（D 单图条目，含草稿预览清单）：
 
 ```json
-{"protocol_version":"1","id":"r17","ok":true,"result":{"draft_id":"018f4c2a-0000-7000-8000-0000000000cc","expires_at":"2026-12-17T11:00:00Z","items":[{"index":0,"source":"d/upward_burst.png","ok":true,"warnings":[],"draft":{"asset_class":"static_image","source_sha256":"319b53160e0bd5ce163eb8c4497b70d952ff9aca619687a7e0c950b696d7bc8d","size_bytes":8249,"technical_facts":{"mime":"image/png","size_bytes":8249,"sha256":"319b53160e0bd5ce163eb8c4497b70d952ff9aca619687a7e0c950b696d7bc8d","source_width":64,"source_height":64,"has_alpha_channel":true,"total_pixel_count":4096,"transparent_pixel_count":0,"is_fully_opaque":true},"frame_map":{"mode":"single","frames":[{"key":"f00","index":0,"source_file":"primary","rect":{"x":0,"y":0,"width":64,"height":64},"empty":false}]},"sequences":[],"frame_structure_summary":{"mode":"single","slot_count":1,"empty_slot_count":0,"cell_width":64,"cell_height":64},"metadata":{"title":"向上爆发","summary":"向上爆发静态图","description":"同名静态图，图案从下向上展开，全部不透明。","tags":["向上爆发","灰白","爆发"]},"draft_previews":[{"preview_id":"dpv_0123456789abcdef0123456789abcdef","kind":"frame","asset_id":"draft:018f4c2a-0000-7000-8000-0000000000cc:0","version_id":"draft","background":"checkerboard","width":80,"height":96,"processor":{"id":"shiori-frame-preview","version":"1"},"frames":[{"index":0,"label":1,"frame_key":"f00","empty":false,"source_rect":{"x":0,"y":0,"width":64,"height":64},"preview_rect":{"x":8,"y":24,"width":64,"height":64},"fingerprint":"fp1_example","pixel_sha256":"4f9a7f218c8cf9979b1f53add76f85ab58fd7ac6cdd0a6037db706c75f74eadf"}]}]}}],"success_count":1,"failure_count":0,"status":"succeeded"}}
+{"protocol_version":"1","id":"r17","ok":true,"result":{"draft_id":"018f4c2a-0000-7000-8000-0000000000cc","expires_at":"2026-12-17T11:00:00Z","items":[{"index":0,"source":"d/upward_burst.png","ok":true,"warnings":[],"draft":{"asset_class":"static_image","source_sha256":"319b53160e0bd5ce163eb8c4497b70d952ff9aca619687a7e0c950b696d7bc8d","size_bytes":8249,"technical_facts":{"mime":"image/png","size_bytes":8249,"sha256":"319b53160e0bd5ce163eb8c4497b70d952ff9aca619687a7e0c950b696d7bc8d","source_width":64,"source_height":64,"has_alpha_channel":true,"total_pixel_count":4096,"transparent_pixel_count":0,"is_fully_opaque":true},"file_refs":[{"role":"primary","name":"upward_burst.png","mime":"image/png","blob_sha256":"319b53160e0bd5ce163eb8c4497b70d952ff9aca619687a7e0c950b696d7bc8d","size_bytes":8249,"technical_facts":{"mime":"image/png","size_bytes":8249,"sha256":"319b53160e0bd5ce163eb8c4497b70d952ff9aca619687a7e0c950b696d7bc8d","source_width":64,"source_height":64,"has_alpha_channel":true,"total_pixel_count":4096,"transparent_pixel_count":0,"is_fully_opaque":true}}],"frame_map":{"mode":"single","frames":[{"key":"f00","index":0,"source_file":"primary","rect":{"x":0,"y":0,"width":64,"height":64},"empty":false}]},"sequences":[],"frame_structure_summary":{"mode":"single","slot_count":1,"empty_slot_count":0,"cell_width":64,"cell_height":64},"metadata":{"title":"向上爆发","summary":"向上爆发静态图","description":"同名静态图，图案从下向上展开，全部不透明。","tags":["向上爆发","灰白","爆发"]},"draft_previews":[{"preview_id":"dpv_0123456789abcdef0123456789abcdef","kind":"frame","asset_id":"draft:018f4c2a-0000-7000-8000-0000000000cc:0","version_id":"draft","background":"checkerboard","width":80,"height":96,"processor":{"id":"shiori-frame-preview","version":"1"},"frames":[{"index":0,"label":1,"frame_key":"f00","empty":false,"source_rect":{"x":0,"y":0,"width":64,"height":64},"preview_rect":{"x":8,"y":24,"width":64,"height":64},"fingerprint":"fp1_example","pixel_sha256":"4f9a7f218c8cf9979b1f53add76f85ab58fd7ac6cdd0a6037db706c75f74eadf"}]}]}}],"success_count":1,"failure_count":0,"status":"succeeded"}}
 ```
 
 失败示例（网格越界，逐项错误；源图高 120 时 `f04` 越界）：
@@ -604,9 +604,9 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 通道：data（需 `full_content_write`）或 admin；写命令，支持幂等键。
 - 参数 `ImportCommitParams { draft_id }`。前置条件：草稿由同一主体/会话创建、未过期、未提交且非空；否则 `not_found`（不可见/不存在/过期）或 `conflict`（`reason = "draft_already_committed"`，附原 `job_id`）或 `invalid_request`（`draft_empty`）。
 - 行为：短事务持久化 `queued` 任务（`kind = import_commit`，`owner = admin` 且 `library_visible = true`，或 `owner = session` 且 `library_visible = false`），返回 `ImportCommitResult { job_id, draft_id, status: "queued" }`；worker 异步逐项：
-  1. 重新授权导入根并核对 `source` 与每个 `files[].source` 的源文件字节（SHA-256 与长度）；根已移除 → 逐项 `out_of_scope`（`reason = "root_not_authorized"`）；任一文件消失 → `not_found`；内容变化 → 逐项 `conflict`（`reason = "source_changed"`，附实际哈希与该文件的 `source`/`file_role`）。
+  1. 重新授权导入根并核对 `source` 与每个 `files[].source` 的源文件字节（SHA-256 与长度）；根已移除 → 逐项 `out_of_scope`（`reason = "root_not_authorized"`）；任一文件消失 → `not_found`；内容变化 → 逐项 `conflict`（`reason = "source_changed"`，附实际哈希与该文件的 `source`/`file_role`/`file_ordinal`）。
   2. 对所有文件逐一 Blob 暂存、校验、原子落位（7.2，事务外）；全部完成后再进入权威事务。
-  3. 逐项事务：创建 Asset（新 UUID）、初始 Version（`version_number = 1`，`origin = "import"`）、全部 FileRef（`primary` 名称取主源文件名，附加文件名称取 `name` 或源文件名，角色唯一）、每个 FileRef 的技术事实、版本级 `technical_facts`（取 `primary`）、FrameMap、Sequence、默认序列、元数据修订 1 与历史（`FieldSource.kind = "import"`）、审计、outbox、事件 `asset.created`，并在同一事务写入该任务条目结果（避免重复创建）。
+  3. 逐项事务：创建 Asset（新 UUID）、初始 Version（`version_number = 1`，`origin = "import"`）、全部 FileRef（`primary` 名称取主源文件名、ordinal 0；附加文件名称取 `name` 或源文件名，按 `(role, ordinal)` 保存）、每个 FileRef 的技术事实、版本级 `technical_facts`（取 `primary`）、FrameMap、Sequence、默认序列、元数据修订 1 与历史（`FieldSource.kind = "import"`）、审计、outbox、事件 `asset.created`，并在同一事务写入该任务条目结果（避免重复创建）。
   4. 任务终态：全部成功 `succeeded`；部分 `partial`；全部失败 `failed`；`JobView.result = {"import_commit": ImportCommitJobResult}`，其中 `items` 按草稿项原始顺序列出 `index`（原始 manifest 下标）、`source`、`ok`、`asset_id?`、`version_id?`、`error?`；`success_count`/`failure_count`。
 - 草稿在提交受理后失效；草稿预览 ID 变为不可用（`not_found`）。成功后资产以新版本可查；失败条目无资产创建。重试同键返回同一 `job_id`；同草稿不同键返回 `conflict`。
 - 错误：`not_found`、`conflict`、`invalid_request`、`capability_required`、`rate_limited`。
@@ -825,7 +825,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 规则：
   - `kind` 见 9.3 预览布局与指纹定义。`frame_key` 仅 `frame` 可用：非 `single` 版本必填；`single` 版本省略时默认 `f00`。`sequence` 仅 `contact_sheet`/`filmstrip` 可用：`filmstrip` 必须能解析到序列（指定或默认），否则 `invalid_request`（`reason = "sequence_required"`）或 `not_found`（指定名称不存在）；`contact_sheet` 省略序列时优先默认序列，否则使用全部 FrameMap 槽位。`columns` 仅 `contact_sheet`/`slot_overlay` 可用，范围 1–16（`contact_sheet` 默认 4；`slot_overlay` 默认网格列数或 `min(4, slot_count)`）。其他组合的 `frame_key`/`sequence`/`columns` 返回 `invalid_request`（`reason = "..._not_allowed"`）。
   - 资产不存在/已清除或版本不属于该资产：`not_found`；资产为 `trashed` 时按显式 ID 允许读取并照常生成（生命周期仍为 `trashed`）；`purged` → `not_found`。不支持的资产类型/预览种类：`unsupported_type` 或 `invalid_request`。
-  - 返回 `PreviewManifest`（第 9.3 节）：含 `preview_id`、`kind`、`asset_id`、`version_id`、`sequence?`、`background`（默认 `checkerboard`）、`width`、`height`、`processor`、`frames[]`。每帧按 `frame_map` 中该帧的 `source_file` 从对应 FileRef 解码；支持 `rotated`、`trim`、`source_size`（语义见第 9.1、9.3 节）。`previews.get` 不生成 PNG；缺缓存时也可由权威数据和确定性规则计算清单。`preview_id` 的确定性计算与缓存键见第 9.3 节；`previews.get` 在派生层记录清单索引以支持未经 `previews.read` 直接按 ID 读取。
+  - 返回 `PreviewManifest`（第 9.3 节）：含 `preview_id`、`kind`、`asset_id`、`version_id`、`sequence?`、`background`（默认 `checkerboard`）、`width`、`height`、`processor`、`frames[]`。每帧按 `frame_map` 中该帧的 `(source_file, source_file_ordinal)` 从对应 FileRef 解码；支持 `rotated`、`trim`、`source_size`（语义见第 9.1、9.3 节）。`previews.get` 不生成 PNG；缺缓存时也可由权威数据和确定性规则计算清单。`preview_id` 的确定性计算与缓存键见第 9.3 节；`previews.get` 在派生层记录清单索引以支持未经 `previews.read` 直接按 ID 读取。
 - 错误：`invalid_request`、`not_found`、`unsupported_type`、`unauthenticated`。
 
 成功示例（A 的 7 帧帧条，首帧节选）：
@@ -865,8 +865,8 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 ### 8.18 `content.read`
 
 - 通道：data/admin；最低档位：`read_only`；只读。
-- 参数 `ContentReadParams { asset_id, version_id?, file_role?, offset?, max_bytes? }`：`version_id` 默认当前；`file_role` 默认 `primary`，可读取 `version.file_refs` 中的任意角色（含多文件版本的附加角色）；`offset` 默认 0；`max_bytes` 默认 `4,194,304`，范围 1–`16,777,216`（`MAX_CONTENT_READ_BYTES`）。超范围 `invalid_request`；`offset > total_size` 为 `invalid_request`（`offset == total_size` 返回空数据且 `truncated = false`）。
-- 结果 `ContentReadResult { asset_id, version_id, file_role, name, mime, sha256, total_size, offset, bytes_returned, truncated, encoding: "base64", data_base64 }`。`sha256` 为完整 Blob 哈希；`truncated = offset + bytes_returned < total_size`。按指定版本读取，旧版本与 `trashed` 资产（未清除）可按显式 ID 读取；`purged`/不存在/角色不存在统一 `not_found`。
+- 参数 `ContentReadParams { asset_id, version_id?, file_role?, ordinal?, offset?, max_bytes? }`：`version_id` 默认当前；`file_role` 默认 `primary`；`ordinal` 默认 0，与 `file_role` 共同定位 `version.file_refs` 中的文件（含多文件版本的重复角色）；`offset` 默认 0；`max_bytes` 默认 `4,194,304`，范围 1–`16,777,216`（`MAX_CONTENT_READ_BYTES`）。超范围 `invalid_request`；`offset > total_size` 为 `invalid_request`（`offset == total_size` 返回空数据且 `truncated = false`）。
+- 结果 `ContentReadResult { asset_id, version_id, file_role, ordinal?, name, mime, sha256, total_size, offset, bytes_returned, truncated, encoding: "base64", data_base64 }`：`ordinal` 在非 0 时给出，省略视为 0。`sha256` 为完整 Blob 哈希；`truncated = offset + bytes_returned < total_size`。按指定版本读取，旧版本与 `trashed` 资产（未清除）可按显式 ID 读取；`purged`/不存在/`(file_role, ordinal)` 不存在统一 `not_found`。
 - 错误：`invalid_request`、`not_found`、`rate_limited`、`unauthenticated`。大文件通过 `offset`/`max_bytes` 分块读取；不返回库内路径。会话配置 `max_content_bytes` 时，有效 `max_bytes`（显式值或默认 4 MiB）超过配额返回 `rate_limited`（`details.limit = "max_content_bytes"`、`details.retry_after_ms = 0`），不会静默裁剪到配额；未超过配额时按正常 `offset`/`max_bytes` 读取，并可能按 `max_bytes` 截断。
 
 成功示例：
@@ -993,10 +993,10 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 {
   source: string;                       // 主文件；相对授权导入根，`/` 分隔，位于根内
   files?: [{
-    role: FileRole;                     // 不得为 `primary`；版本内唯一
+    role: FileRole;                     // 不得为 `primary`；除 primary 外可重复
     source: string;                     // 附加文件，规则同 source
     name?: string;                      // 显示名；省略取 source 文件名
-  }];
+  }];                                   // 按角色在 files[] 中出现的顺序分配 0 起始 ordinal
   metadata?: MetadataFields;            // 仅导入 manifest：title/summary/description/category/series/applicable_scenes/avoid_scenes/notes/tags
   frame_structure?: FrameStructureSpec; // 省略默认 { mode: "single" }
 }
@@ -1017,9 +1017,10 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
   empty_keys?: string[];                // 仅 grid：已确认空槽的帧键
   frames?: [{
     key: string,                        // 非空（去除首尾空白后非空）、唯一
-    source_file?: FileRole,             // 默认 `primary`；必须存在于版本 FileRef 中
+    source_file?: FileRole,             // 默认 `primary`；与 source_file_ordinal 一起必须存在
+    source_file_ordinal?: u32,          // 默认 0，按该角色在 files[] 中的 0 起始序号
     rect?: { x: u32, y: u32, width: u32, height: u32 }, // explicit 必填；files 省略时为该文件整图
-    rotated?: boolean,                  // 默认 false；见下
+    rotated?: boolean,                  // 默认 false；显式 false 归一化为省略；见下
     trim?: { x: u32, y: u32, width: u32, height: u32 },
     source_size?: { width: u32, height: u32 },
     pivot?: { x: i32, y: i32 },
@@ -1040,16 +1041,17 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 网格坐标（`row_major`）：`index = row * columns + column`；`column_major`：`index = column * rows + row`。`rect = { x: origin_x + column*(cell_w + gap_x), y: origin_y + row*(cell_h + gap_y), width: cell_w, height: cell_h }`。全部使用整数计算，不隐式取整。
 - 越界校验：按索引顺序检查每个槽位；首个 `x + cell_w > source_width` 或 `y + cell_h > source_height` 的槽位触发 `grid_out_of_bounds`，错误 details 带该槽位位置。`extent_x = origin_x + columns*cell_w + (columns-1)*gap_x` 小于 `source_width` 时（同理 `extent_y`）产生 `grid_margin_unused` 警告（`details` 含 `right_margin`/`bottom_margin`），剩余像素不生成额外槽位、不被裁剪进帧矩形。
 - `single`：不允许 `grid`/`empty_keys`/`frames`/`sequences`（提供则逐项 `invalid_request`，`reason = "not_allowed_in_single"`）；生成 `FrameMap { mode: "single", frames: [f00 rect=(0,0,primary_width,primary_height)] }`，`slot_count = 1`，`cell_width = primary_width`，`cell_height = primary_height`，没有 Sequence，因此 `playback_frame_count`/`fps`/`loop`/`total_duration_ms` 为空。
-- `grid`：不允许 `frames`（`reason = "not_allowed_in_grid"`）；帧的 `source_file` 固定为 `primary`；`cell`/`columns`/`rows` 必须 > 0，`origin` 必须 >= 0；每帧 `rect` 从网格计算。
+- `grid`：不允许 `frames`（`reason = "not_allowed_in_grid"`）；帧的 `source_file` 固定为 `primary`（ordinal 0）；`cell`/`columns`/`rows` 必须 > 0，`origin` 必须 >= 0；`columns * rows` 超过 `MAX_GRID_SLOTS = 1,048,576`（或乘法溢出）返回逐项 `invalid_request`（`field = "grid"`、`reason = "out_of_range"`）；每帧 `rect` 从网格计算。
 - `explicit` / `files`：不允许 `grid`/`empty_keys`（`reason = "not_allowed_in_explicit"` / `"not_allowed_in_files"`）；`frames` 缺失为 `missing_field`，空列表为 `empty_frames`；`sequences` 规则同 `grid`。
   - 帧键：空或纯空白 `key` → `invalid_value` / `empty_frame_key`；重复键 → `duplicate_frame_key`（details 含 `slot_index`、`frame_key`）。
-  - `source_file`：省略按 `primary`；引用的角色不在版本 FileRef 中（`primary` + `files`）→ `unknown_source_file`（details 含 `slot_index`、`frame_key`、`source_file`）。
-  - `rect`：`explicit` 必须提供，否则 `missing_frame_rect`（field `rect`，details 含 `slot_index`、`frame_key`）；`files` 省略时取该 `source_file` 的整图矩形 `(0,0,file_width,file_height)`。`width`/`height` 必须 > 0，否则 `invalid_frame_rect`；`rect` 超出对应文件边界（`x + width > file_width` 或 `y + height > file_height`）→ `frame_out_of_bounds`（details 含 `slot_index`、`frame_key`、`source_file`、`rect`、`source_width`、`source_height`，其中宽高为该源文件尺寸）。
-  - `rotated`：默认 false。`true` 表示源 `rect` 内像素在显示/预览时顺时针旋转 90°；旋转后内容尺寸为 `(content_w, content_h) = (rect.height, rect.width)`，否则为 `(rect.width, rect.height)`。`rect` 始终是源文件坐标（旋转前）。
+  - `source_file` / `source_file_ordinal`：`source_file` 省略按 `primary`，`source_file_ordinal` 省略按 0；`primary` 只在 ordinal 0 存在。`(source_file, source_file_ordinal)` 不在版本 FileRef 中（`primary` ordinal 0 + `files[]` 按角色分配的 ordinal）→ `unknown_source_file`（details 含 `slot_index`、`frame_key`、`source_file`、`source_file_ordinal`）。
+  - `rect`：`explicit` 必须提供，否则 `missing_frame_rect`（field `rect`，details 含 `slot_index`、`frame_key`、`source_file_ordinal`）；`files` 省略时取该源文件的整图矩形 `(0,0,file_width,file_height)`。`width`/`height` 必须 > 0，否则 `invalid_frame_rect`；`rect` 超出对应文件边界（`x + width > file_width` 或 `y + height > file_height`）→ `frame_out_of_bounds`（details 含 `slot_index`、`frame_key`、`source_file`、`source_file_ordinal`、`rect`、`source_width`、`source_height`，其中宽高为该源文件尺寸）。
+  - `rotated`：默认 false，显式 `false` 归一化为省略（`None`）；归一化后的 `FrameView`、指纹、缓存键与 `preview_id` 对省略与显式 false 完全一致。`true` 表示源 `rect` 内像素在显示/预览时顺时针旋转 90°；旋转后内容尺寸为 `(content_w, content_h) = (rect.height, rect.width)`，否则为 `(rect.width, rect.height)`。`rect` 始终是源文件坐标（旋转前）。
   - 未裁边显示尺寸 `U = source_size`；省略 `source_size` 时 `U = (content_w, content_h)`。`source_size` 的 `width`/`height` 必须 > 0，否则 `invalid_source_size`。
   - `trim`（可选）：在 `U` 坐标系中的内容位置矩形（`x`/`y` 为内容在未裁边帧中的左上位置）。`trim` 宽高必须 > 0（`invalid_trim`），必须满足 `trim.x + trim.width <= U.width` 且 `trim.y + trim.height <= U.height`（`trim_out_of_bounds`），且 `trim.width`/`trim.height` 必须等于 `(content_w, content_h)`（`trim_size_mismatch`）。省略 `trim` 时内容放置在 `(0,0)`，并要求 `(content_w, content_h) <= U`（否则 `source_size_too_small`）。
   - `pivot`（可选）：相对未裁边帧 `U` 的坐标，必须满足 `0 <= x <= U.width` 且 `0 <= y <= U.height`，否则 `pivot_out_of_bounds`。
-  - `empty`：默认 false；`empty = true` 的槽位保留几何并仍渲染占位格/编号。显式/多文件模式不使用 `empty_keys`。
+  - `empty`：默认 false；`empty = true` 的槽位保留几何并仍渲染占位格/编号，显示画布按 §9.3 规则为全透明。显式/多文件模式不使用 `empty_keys`。
+  - 上述显式/多文件帧级校验错误（`empty_frame_key`、`duplicate_frame_key`、`missing_frame_rect`、`invalid_frame_rect`、`unknown_source_file`、`invalid_source_size`、`invalid_trim`、`trim_size_mismatch`、`trim_out_of_bounds`、`source_size_too_small`、`pivot_out_of_bounds` 等）的 details 均含 `source_file_ordinal`。
 - 空槽与警告：`empty` 槽位（或 grid 的 `empty_keys`）仍在 FrameMap 中；`slot_count` 包含它；序列可引用或不引用。警告码：`empty_slot_not_in_sequence`、`sequence_includes_empty_frame`、`grid_margin_unused`（仅 grid）。
 - 序列：`name` 非空且唯一；`frames` 非空且全部引用现有帧键；`loop` 必填；`pivot` 可选。计时字段必须且只能提供其一：
   - 仅 `fps`：必须有限、`> 0` 且 `<= 1000`，否则 `invalid_fps`。
@@ -1149,14 +1151,15 @@ A–D 导入 manifest 片段（完整可解析 JSON 见 `crates/shiori-api/tests
   - 清单 `width = 2*margin + columns*cell_width + (columns-1)*gap`；`rows = ceil(n/columns)`；`height = 2*margin + rows*(label_height+cell_height) + (rows-1)*gap`。
   - `filmstrip` 固定单行（等价 `columns = n`）；`contact_sheet`/`slot_overlay` 按 `columns`；`frame` 为单帧单列布局。
 - 每个格子以底色填充整个格子（含标签区和 `preview_rect` 区域）：`checkerboard` 为 8×8 像素交替 `#CCCCCC`/`#FFFFFF`；`light` 为 `#F5F5F5`；`dark` 为 `#202020`。源像素按 straight alpha 以 source-over 合成到底色上，仅使用 `preview_rect` 覆盖的帧画布，不改变其他格子像素。
-- 帧画布合成规则（`rotated`/`trim`/`source_size` 与多文件帧共用）：从该帧 `source_file` 指向的源文件解码像素；取 `rect` 区域；若 `rotated = true` 将该区域顺时针旋转 90° 得到 `(content_w, content_h)`；在尺寸为 `U` 的透明帧画布上把内容放到 `(trim.x, trim.y)`（无 `trim` 时放到 `(0,0)`），其余像素透明。`preview_rect` 尺寸等于 `U`，帧画布在 `preview_rect` 内以 straight alpha 合成到底色。
+- **空帧**：显示画布为帧的未裁边显示尺寸 `frame_size`（§9.1，`source_size` 优先，否则按 `rotated` 处理后的 `rect` 尺寸）的完全透明 RGBA8 画布（所有字节为 0）；`pixel_sha256` 对这块透明画布计算。预览渲染只填充格子底色并绘制编号，不读取、不合成任何源像素（即使 `rect` 指向不透明源区域）；这与全透明画布合成到底色的结果一致。
+- 帧画布合成规则（`rotated`/`trim`/`source_size` 与多文件帧共用）：从该帧 `(source_file, source_file_ordinal)` 指向的源文件解码像素；取 `rect` 区域；若 `rotated = true` 将该区域顺时针旋转 90° 得到 `(content_w, content_h)`；在尺寸为 `U` 的透明帧画布上把内容放到 `(trim.x, trim.y)`（无 `trim` 时放到 `(0,0)`），其余像素透明。`preview_rect` 尺寸等于 `U`，帧画布在 `preview_rect` 内以 straight alpha 合成到底色。空帧跳过源像素并直接使用上述全透明画布。
 - 标签区绘制十进制编号 `label = index + 1`（1 起始），字体为处理器版本内的固定点阵/固定字形；标签像素位于标签区，不覆盖 `preview_rect`。清单同时给出 `index`（0 起始）、`label`（1 起始）和 `frame_key` 的映射；联络表按行优先 `index` 顺序放置。空帧仍显示占位格与编号（内容区域按透明像素合成底色）。
 - `time_ms`：帧属于序列播放列表时，为从播放开始到该帧的毫秒数：`sum(此前帧时长)`；FPS 序列每帧时长 `1000.0/fps`（第 k 个播放位置为 `k * 1000.0 / fps`），逐帧时长序列第 k 个位置为前 k 个 `frame_durations_ms` 之和；不依赖序列的预览（`frame`、`slot_overlay`、无序列 `contact_sheet`）省略 `time_ms`。
-- `PreviewFrame` 字段：`index`、`label`、`frame_key`、`empty`、`time_ms?`、`source_rect`、`preview_rect`、`fingerprint`、`pixel_sha256`，以及向后兼容的可选字段 `source_file?`、`rotated?`、`trim?`、`source_size?`、`pivot?`（新版本清单填写来源文件角色与帧几何；旧清单缺失时按 `primary` 与省略几何处理）。`source_rect` 为源文件中的 `rect`（旋转前），`preview_rect` 尺寸为 `U`。
+- `PreviewFrame` 字段：`index`、`label`、`frame_key`、`empty`、`time_ms?`、`source_rect`、`preview_rect`、`fingerprint`、`pixel_sha256`，以及向后兼容的可选字段 `source_file?`、`source_file_ordinal?`（默认 0，省略时为 0）、`rotated?`、`trim?`、`source_size?`、`pivot?`（新版本清单填写来源文件角色/序号与帧几何；旧清单缺失时按 `primary`、ordinal 0 与省略几何处理）。`source_rect` 为源文件中的 `rect`（旋转前），`preview_rect` 尺寸为 `U`。
 
 **帧像素摘要与帧指纹**
 
-- `pixel_sha256`：对上述帧画布（尺寸 `U`，straight alpha、行优先、`width*height*4` 字节、不叠加底色、不缩放）计算的 SHA-256，小写十六进制。标准帧（无旋转/裁边/`source_size`）与源矩形原始像素 RGBA8 摘要一致；空帧同样计算。用于逐帧核对源像素。
+- `pixel_sha256`：对上述帧画布（尺寸 `U`，straight alpha、行优先、`width*height*4` 字节、不叠加底色、不缩放）计算的 SHA-256，小写十六进制。标准帧（无旋转/裁边/`source_size`）与源矩形原始像素 RGBA8 摘要一致；空帧按上述全透明显示画布计算。用于逐帧核对源像素。
 - `fingerprint`：版本化证据摘要，格式 `fp1_` + 64 位小写十六进制，输入为以下 UTF-8 文本（字段以 `\n` 分隔，末尾无额外换行）的 SHA-256：
   ```text
   shiori-frame-fingerprint-v1
@@ -1175,20 +1178,22 @@ A–D 导入 manifest 片段（完整可解析 JSON 见 `crates/shiori-api/tests
   trim=x=<x>;y=<y>;width=<w>;height=<h>
   source_size=width=<w>;height=<h>
   pivot=x=<x>;y=<y>
+  source_file_ordinal=<n>
   ```
-  序列字段在预览帧来自 Sequence 时填写该序列名称与完整播放列表；否则填 `-`。多文件帧使用该帧 `source_file` 指向文件的 Blob SHA-256。指纹用于校验引用是否仍指向同一版本/几何/序列证据，不是权限令牌。帧级派生与写入前检查须携带 `asset_id`、`version_id`、`frame_key` 与指纹。
+  `source_file_ordinal` 行仅在该帧 `source_file_ordinal` 非 0 时追加；`rotated` 行仅在归一化后为 `true` 时追加（省略与显式 false 归一化相同，不产生该行）。序列字段在预览帧来自 Sequence 时填写该序列名称与完整播放列表；否则填 `-`。多文件帧使用该帧 `(source_file, source_file_ordinal)` 指向文件的 Blob SHA-256。指纹用于校验引用是否仍指向同一版本/几何/序列证据，不是权限令牌。帧级派生与写入前检查须携带 `asset_id`、`version_id`、`frame_key` 与指纹。
 
 **预览 ID 与缓存键**
 
-- 缓存键由以下确定性数据构成：`processor {id, version}`、`preview kind`、`background`、`asset_id`、`version_id`、`primary` 文件 Blob SHA-256 与 `source_width`/`source_height`、所用 FrameMap 帧（键、源矩形、空标志；存在时附加 `source_file`、`rotated`、`trim`、`source_size`、`pivot`）与序列定义（名称、播放帧列表、FPS/逐帧时长、循环）、布局参数（`columns`、`margin`、`gap`、`label_height`）。版本含有附加文件时，缓存键另含按 `file_refs` 顺序的 `files[]`（`role`、`blob_sha256`、`width`、`height`）。单文件且标准帧的缓存键形状与旧版本一致。
+- 缓存键由以下确定性数据构成：`processor {id, version}`、`preview kind`、`background`、`asset_id`、`version_id`、`primary` 文件 Blob SHA-256 与 `source_width`/`source_height`、所用 FrameMap 帧（键、源矩形、空标志；存在时附加 `source_file`、`source_file_ordinal`（仅非 0 时）、`rotated`（仅归一化后为 `true` 时）、`trim`、`source_size`、`pivot`）与序列定义（名称、播放帧列表、FPS/逐帧时长、循环）、布局参数（`columns`、`margin`、`gap`、`label_height`）。版本含有附加文件时，缓存键另含按 `file_refs` 顺序的 `files[]`（`role`、`ordinal`（仅非 0 时）、`blob_sha256`、`width`、`height`）。单文件且标准帧的缓存键形状与旧版本一致（不含 ordinal/rotated 字段）。
 - 已提交预览 ID：`"pv_"` + `sha256(规范化缓存键 JSON)` 的前 32 位小写十六进制（规范化 JSON：对象键按字母序、无多余空白、UTF-8）。草稿预览 ID：`"dpv_"` + `sha256(规范化草稿预览键)` 的前 32 位，草稿键额外包含 `draft_id` 与项索引，并以 `"draft"` 代替 `version_id`。
 - 缓存键包含处理器标识与版本，切换处理器或升级版本产生不同缓存条目；缓存条目位于 `derived/`，可随派生层清空重建。相同输入重建得到相同 `preview_id`、清单与 PNG 字节（同一处理器版本）。
-- 预览清单/PNG 的授权每次读取都重新校验，不复用缓存绕过权限或生命周期（`purged` 不可读）。已提交帧可从多个 FileRef 读取：`previews.read` 与派生预览按清单中的 `source_file` 加载对应文件 Blob。
+- 预览清单/PNG 的授权每次读取都重新校验，不复用缓存绕过权限或生命周期（`purged` 不可读）。已提交帧可从多个 FileRef 读取：`previews.read` 与派生预览按清单中的 `(source_file, source_file_ordinal)` 加载对应文件 Blob；缺失 `source_file_ordinal` 按 0 处理。
 
 ## 10. 变更记录
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.9 | 2026-12-17 | 阶段 1.3a 修订与阶段 1.3b 同步：`files[]` 除 `primary` 外角色可重复，按请求顺序分配 0 起始 `ordinal`；`FileRefView` 增加 `ordinal`（0 时省略），`FrameSpec`/`FrameView`/`PreviewFrame` 增加可选 `source_file_ordinal`（默认 0，0 时省略）；`content.read` 增加可选 `ordinal`（默认 0）并按 `(file_role, ordinal)` 读取；MCP 内容资源 URI 增加可选第 4 段；空帧 `pixel_sha256` 定义为透明显示画布且预览不绘制源像素；显式 `rotated: false` 归一化为省略；指纹与缓存键仅在非 0 时包含 ordinal、标准帧键保持不变；补充 `MAX_GRID_SLOTS = 1,048,576`、导入草稿 `file_refs` 序列化说明；`library_schema_version` 更新为 7（`version_file_refs` 主键 `(version_id, role, ordinal)`）。 |
 | v0.8 | 2026-12-17 | 完成阶段 1.3b 模型分析调度：可控测试时钟 `SHIORI_TEST_CLOCK_RFC3339` 门控；`admin.analysis.provider.*`/`settings.*`/`policy.*`、`admin.analysis.batch.preview`/`submit`、`analysis.coverage`、`admin.analysis.usage`；HTTP JSON 提供方协议与语义/文本/视觉输入输出 schema；schema v6 分析设置/策略/提供方/单元/结果/向量/用量/出域日志表与失效/复用/预算/并发/窗口/恢复语义；`analysis_batch` 任务结果与 `get_job` 变体。 |
 | v0.7 | 2026-12-17 | 完成阶段 1.3a 帧模式：`explicit`/`files` 与多文件 `files[]` FileRef（角色唯一、每文件技术事实）；`FrameStructureSpec.frames` 与 `rotated`/`trim`/`source_size`/`pivot`/`empty` 语义和校验错误；Sequence 支持 `fps` 或等长正 `frame_durations_ms`；`frame_structure_summary`/`SearchFacts` 增加 `frame_durations_ms?`/`total_duration_ms?`；预览按帧来源文件渲染并支持旋转/裁边，指纹使用帧来源文件 Blob 与时长/几何证据；`library_schema_version` 更新为 5（`version_file_refs.technical_facts_json`）。 |
 | v0.6 | 2026-12-17 | 澄清 `facets.list` 序列派生 facet（§8.15）：传入 `playback_frame_count`、`fps`、`loop` 任一过滤条件时，三个 facet 按候选匹配到的同一序列统计；未传序列相关条件时按默认序列/版本摘要统计，与 `assets.search` 卡片的 `facts` 一致。 |

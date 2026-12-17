@@ -433,6 +433,7 @@ fn import_plan_commit_and_previews_end_to_end() {
     // Content read matches source blob.
     let content = admin
         .content_read(&ContentReadParams {
+            ordinal: None,
             asset_id: asset_ids[0].clone(),
             version_id: None,
             file_role: None,

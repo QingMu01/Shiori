@@ -9,9 +9,9 @@ use common::{
 };
 use serde_json::{Value, json};
 use shiori_api::{
-    ApiClient, CapabilityTier, ErrorCode, FacetsListParams, FrameStructureMode, FrameStructureSpec,
-    ImportManifest, ImportManifestItem, MetadataFields, PreviewReadParams, PreviewReadResult,
-    RevokeSessionParams,
+    ApiClient, CapabilityTier, ErrorCode, FacetsListParams, FileRole, FileSpec, FrameSpec,
+    FrameStructureMode, FrameStructureSpec, ImportManifest, ImportManifestItem, MetadataFields,
+    PreviewReadParams, PreviewReadResult, RevokeSessionParams, SequenceSpec,
 };
 
 fn png_bytes(base64_text: &str) -> Vec<u8> {
@@ -228,6 +228,10 @@ fn tools_list_schema_visibility_and_session_restart() {
         assert_eq!(
             read_content["inputSchema"]["properties"]["max_bytes"]["maximum"],
             json!(16777216)
+        );
+        assert_eq!(
+            read_content["inputSchema"]["properties"]["ordinal"]["minimum"],
+            json!(0)
         );
         let list_facets = by_name("list_facets");
         assert_eq!(
@@ -1443,4 +1447,232 @@ fn resource_read_rejects_content_larger_than_limit() {
 
     drop(client);
     proc.stop();
+}
+
+#[test]
+fn read_content_ordinal_and_content_resource_uri_variants() {
+    let mut fixture = Fixture::setup();
+    let frames = ["p0", "p1", "p2"]
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let (role, ordinal) = match index {
+                0 => (FileRole::Primary, None),
+                1 => (FileRole::Attachment, None),
+                _ => (FileRole::Attachment, Some(1u32)),
+            };
+            FrameSpec {
+                key: (*key).to_string(),
+                source_file: Some(role),
+                source_file_ordinal: ordinal,
+                rect: None,
+                rotated: None,
+                trim: None,
+                source_size: None,
+                pivot: None,
+                empty: None,
+            }
+        })
+        .collect();
+    let item = ImportManifestItem {
+        source: "a/upward_burst.png".to_string(),
+        files: Some(vec![
+            FileSpec {
+                role: FileRole::Attachment,
+                source: "d/upward_burst.png".to_string(),
+                name: Some("d.png".to_string()),
+            },
+            FileSpec {
+                role: FileRole::Attachment,
+                source: "b/upward_burst.png".to_string(),
+                name: Some("b.png".to_string()),
+            },
+        ]),
+        metadata: Some(MetadataFields {
+            title: Some("多文件序".to_string()),
+            ..MetadataFields::default()
+        }),
+        frame_structure: Some(FrameStructureSpec {
+            mode: FrameStructureMode::Files,
+            grid: None,
+            empty_keys: None,
+            frames: Some(frames),
+            sequences: Some(vec![SequenceSpec {
+                name: "default".to_string(),
+                frames: vec!["p0".to_string(), "p1".to_string(), "p2".to_string()],
+                fps: Some(12.0),
+                frame_durations_ms: None,
+                loop_play: false,
+                pivot: None,
+            }]),
+        }),
+    };
+    let (_job, items) = commit_manifest(
+        &mut fixture.admin,
+        &fixture.root_id,
+        ImportManifest { items: vec![item] },
+    );
+    let asset_id = items[0].asset_id.clone().expect("asset id");
+    let version_id = items[0].version_id.clone().expect("version id");
+
+    let session = issue_session(&mut fixture.admin, "ordinal-ro", CapabilityTier::ReadOnly);
+    let mut client = McpClient::start(&fixture.runtime, &session.token);
+    client.initialize_and_notify();
+
+    let d_bytes = fs::read(fixture.samples.root.join("d/upward_burst.png")).unwrap();
+    let b_bytes = fs::read(fixture.samples.root.join("b/upward_burst.png")).unwrap();
+
+    // Tool: attachment ordinal 1 uses a 4th URI segment.
+    let response = client.tools_call(
+        "read_content",
+        json!({
+            "asset_id": asset_id,
+            "version_id": version_id,
+            "file_role": "attachment",
+            "ordinal": 1
+        }),
+    );
+    let result = tool_ok(&response);
+    let structured = &result["structuredContent"];
+    assert_eq!(structured["file_role"], json!("attachment"));
+    assert_eq!(structured["ordinal"], json!(1));
+    assert_eq!(structured["name"], json!("b.png"));
+    assert_eq!(structured["sha256"], json!(fixture.samples.atlas_sha256));
+    let uri_ordinal_one = format!("shiori://content/{asset_id}/{version_id}/attachment/1");
+    assert_eq!(structured["resource_uri"], json!(uri_ordinal_one));
+    let content = result["content"].as_array().unwrap();
+    assert!(
+        content
+            .iter()
+            .any(|block| block["type"] == json!("resource_link")
+                && block["uri"] == json!(uri_ordinal_one))
+    );
+    let image = content
+        .iter()
+        .find(|block| block["type"] == json!("image"))
+        .expect("image block");
+    assert_eq!(png_bytes(image["data"].as_str().unwrap()), b_bytes);
+
+    // Tool: attachment ordinal 0 (explicit) keeps the 3-segment URI.
+    let response = client.tools_call(
+        "read_content",
+        json!({
+            "asset_id": asset_id,
+            "version_id": version_id,
+            "file_role": "attachment",
+            "ordinal": 0
+        }),
+    );
+    let result = tool_ok(&response);
+    let structured = &result["structuredContent"];
+    assert_eq!(structured["ordinal"], json!(0));
+    assert_eq!(structured["name"], json!("d.png"));
+    assert_eq!(structured["sha256"], json!(fixture.samples.d_sha256));
+    let uri_attachment = format!("shiori://content/{asset_id}/{version_id}/attachment");
+    assert_eq!(structured["resource_uri"], json!(uri_attachment));
+    let image = result["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|block| block["type"] == json!("image"))
+        .expect("image block");
+    assert_eq!(png_bytes(image["data"].as_str().unwrap()), d_bytes);
+
+    // Tool: default primary read keeps the existing 3-segment URI.
+    let response = client.tools_call(
+        "read_content",
+        json!({ "asset_id": asset_id, "version_id": version_id }),
+    );
+    let result = tool_ok(&response);
+    let structured = &result["structuredContent"];
+    assert_eq!(structured["file_role"], json!("primary"));
+    assert_eq!(structured["ordinal"], json!(0));
+    let uri_primary = format!("shiori://content/{asset_id}/{version_id}/primary");
+    assert_eq!(structured["resource_uri"], json!(uri_primary));
+
+    // Resource URI: 3 segments default ordinal 0, 4 segments select ordinal.
+    let read = client.resources_read(&uri_attachment);
+    assert!(read["error"].is_null(), "3-segment read failed: {read}");
+    let entry = &read["result"]["contents"][0];
+    assert_eq!(entry["uri"], json!(uri_attachment));
+    assert_eq!(png_bytes(entry["blob"].as_str().unwrap()), d_bytes);
+    assert_eq!(entry["_meta"]["shiori"]["file_role"], json!("attachment"));
+    assert_eq!(entry["_meta"]["shiori"]["ordinal"], json!(0));
+    assert_eq!(
+        entry["_meta"]["shiori"]["sha256"],
+        json!(fixture.samples.d_sha256)
+    );
+
+    let read = client.resources_read(&uri_ordinal_one);
+    assert!(read["error"].is_null(), "4-segment read failed: {read}");
+    let entry = &read["result"]["contents"][0];
+    assert_eq!(entry["uri"], json!(uri_ordinal_one));
+    assert_eq!(png_bytes(entry["blob"].as_str().unwrap()), b_bytes);
+    assert_eq!(entry["_meta"]["shiori"]["file_role"], json!("attachment"));
+    assert_eq!(entry["_meta"]["shiori"]["ordinal"], json!(1));
+
+    let uri_attachment_zero = format!("shiori://content/{asset_id}/{version_id}/attachment/0");
+    let read = client.resources_read(&uri_attachment_zero);
+    assert!(read["error"].is_null(), "explicit ordinal 0 failed: {read}");
+    let entry = &read["result"]["contents"][0];
+    assert_eq!(entry["uri"], json!(uri_attachment_zero));
+    assert_eq!(png_bytes(entry["blob"].as_str().unwrap()), d_bytes);
+
+    let uri_primary_zero = format!("shiori://content/{asset_id}/{version_id}/primary/0");
+    let read = client.resources_read(&uri_primary_zero);
+    assert!(read["error"].is_null(), "primary/0 failed: {read}");
+    let entry = &read["result"]["contents"][0];
+    assert_eq!(entry["uri"], json!(uri_primary_zero));
+    assert_eq!(
+        png_bytes(entry["blob"].as_str().unwrap()),
+        fs::read(fixture.samples.root.join("a/upward_burst.png")).unwrap()
+    );
+
+    // Missing ordinal is generic not_found at both tool and resource levels.
+    let missing = client.tools_call(
+        "read_content",
+        json!({
+            "asset_id": asset_id,
+            "version_id": version_id,
+            "file_role": "attachment",
+            "ordinal": 9
+        }),
+    );
+    let error = assert_tool_error(&missing, ErrorCode::NotFound);
+    assert_eq!(error["details"], json!({}));
+    let missing_uri = format!("shiori://content/{asset_id}/{version_id}/attachment/9");
+    let response = client.resources_read(&missing_uri);
+    assert_eq!(response["error"]["code"], json!(-32000));
+    assert_eq!(response["error"]["data"]["code"], json!("not_found"));
+    assert_eq!(response["error"]["data"]["details"], json!({}));
+
+    // Malformed ordinal segment is invalid params; negative/invalid tool
+    // ordinal is rejected by the adapter schema before calling Core.
+    for uri in [
+        format!("shiori://content/{asset_id}/{version_id}/attachment/xyz"),
+        format!("shiori://content/{asset_id}/{version_id}/attachment/-1"),
+        format!("shiori://content/{asset_id}/{version_id}/attachment/4294967296"),
+    ] {
+        let response = client.resources_read(&uri);
+        assert_eq!(
+            response["error"]["code"],
+            json!(-32602),
+            "uri {uri}: {response}"
+        );
+    }
+    let bad_schema = client.tools_call(
+        "read_content",
+        json!({ "asset_id": asset_id, "ordinal": -1 }),
+    );
+    let error = assert_tool_error(&bad_schema, ErrorCode::InvalidRequest);
+    assert_eq!(error["details"]["field"], json!("ordinal"));
+    let bad_type = client.tools_call(
+        "read_content",
+        json!({ "asset_id": asset_id, "ordinal": "1" }),
+    );
+    let error = assert_tool_error(&bad_type, ErrorCode::InvalidRequest);
+    assert_eq!(error["details"]["field"], json!("ordinal"));
+
+    drop(client);
+    fixture.stop();
 }

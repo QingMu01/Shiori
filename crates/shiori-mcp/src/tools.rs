@@ -425,6 +425,12 @@ fn format_preview_frame(frame: &PreviewFrame) -> String {
     if let Some(source_file) = frame.source_file {
         text.push_str(&format!(" source_file={}", file_role_str(source_file)));
     }
+    if frame.source_file_ordinal != 0 {
+        text.push_str(&format!(
+            " source_file_ordinal={}",
+            frame.source_file_ordinal
+        ));
+    }
     if let Some(rotated) = frame.rotated {
         text.push_str(&format!(" rotated={rotated}"));
     }
@@ -555,10 +561,17 @@ fn read_content(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, Co
     let raw = config.call_value("content.read", arguments.clone())?;
     let result: ContentReadResult = parse_result(raw)?;
     let role = file_role_str(result.file_role);
-    let resource_uri = format!(
-        "shiori://content/{}/{}/{}",
-        result.asset_id, result.version_id, role
-    );
+    let resource_uri = if result.ordinal == 0 {
+        format!(
+            "shiori://content/{}/{}/{}",
+            result.asset_id, result.version_id, role
+        )
+    } else {
+        format!(
+            "shiori://content/{}/{}/{}/{}",
+            result.asset_id, result.version_id, role, result.ordinal
+        )
+    };
     let full_file =
         result.offset == 0 && result.bytes_returned == result.total_size && !result.truncated;
     let inline_image = full_file && result.mime.starts_with("image/");
@@ -608,6 +621,7 @@ fn read_content(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, Co
         "asset_id": result.asset_id,
         "version_id": result.version_id,
         "file_role": role,
+        "ordinal": result.ordinal,
         "name": result.name,
         "mime": result.mime,
         "sha256": result.sha256,

@@ -102,6 +102,7 @@ pub fn seed_imported_asset(
         };
         let file_refs = vec![FileRefView {
             role: FileRole::Primary,
+            ordinal: 0,
             name: spec.source_name.to_string(),
             mime: "image/png".to_string(),
             blob_sha256: placed.sha256.clone(),

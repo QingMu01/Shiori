@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 struct Migration {
     version: u32,
@@ -43,6 +43,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 6,
         sql: V6_SCHEMA,
+    },
+    Migration {
+        version: 7,
+        sql: V7_SCHEMA,
     },
 ];
 
@@ -485,6 +489,32 @@ CREATE INDEX IF NOT EXISTS idx_analysis_outbound_log_at ON analysis_outbound_log
 
 ALTER TABLE job_items ADD COLUMN unit_id INTEGER;
 CREATE INDEX IF NOT EXISTS idx_job_items_unit ON job_items(unit_id);
+"#;
+
+const V7_SCHEMA: &str = r#"
+CREATE TABLE version_file_refs_v7 (
+    version_id TEXT NOT NULL REFERENCES asset_versions(version_id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    ordinal INTEGER NOT NULL DEFAULT 0 CHECK (ordinal >= 0),
+    position INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    blob_sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    technical_facts_json TEXT,
+    PRIMARY KEY (version_id, role, ordinal)
+);
+INSERT INTO version_file_refs_v7(
+    version_id, role, ordinal, position, name, mime, blob_sha256, size_bytes,
+    technical_facts_json
+)
+SELECT version_id, role, 0, ordinal, name, mime, blob_sha256, size_bytes,
+       technical_facts_json
+FROM version_file_refs;
+DROP TABLE version_file_refs;
+ALTER TABLE version_file_refs_v7 RENAME TO version_file_refs;
+CREATE INDEX IF NOT EXISTS idx_file_refs_blob ON version_file_refs(blob_sha256);
+CREATE INDEX IF NOT EXISTS idx_file_refs_version ON version_file_refs(version_id, position);
 "#;
 
 pub struct Database {

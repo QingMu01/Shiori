@@ -521,12 +521,13 @@ fn manual_semantic_batch_and_coverage_smoke() {
             .iter()
             .all(|call| call["task_kind"] == "semantic_analysis")
     );
-    assert!(calls[0]["input"]["image_base64"].as_str().unwrap().len() > 20);
+    let a_call = calls
+        .iter()
+        .find(|call| call["input"]["asset_id"] == json!(assets[&SampleCode::A].asset_id))
+        .expect("semantic call for asset A");
+    assert!(a_call["input"]["image_base64"].as_str().unwrap().len() > 20);
     assert_eq!(
-        calls[0]["input"]["frame_manifest"]
-            .as_array()
-            .unwrap()
-            .len(),
+        a_call["input"]["frame_manifest"].as_array().unwrap().len(),
         7
     );
 
