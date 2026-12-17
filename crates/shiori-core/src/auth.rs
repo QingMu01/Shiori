@@ -98,9 +98,8 @@ impl MethodSpec {
 pub fn method_spec(method: &str) -> Option<MethodSpec> {
     let spec = match method {
         "server.info" | "session.info" | "events.read" | "assets.get" | "assets.search"
-        | "facets.list" | "previews.get" | "previews.read" | "content.read" | "jobs.get" => {
-            MethodSpec::regular(CapabilityTier::ReadOnly, false)
-        }
+        | "facets.list" | "previews.get" | "previews.read" | "content.read" | "jobs.get"
+        | "analysis.coverage" => MethodSpec::regular(CapabilityTier::ReadOnly, false),
         "assets.update_metadata" => MethodSpec::regular(CapabilityTier::MetadataWrite, true),
         "assets.import.plan"
         | "assets.import.commit"
@@ -110,7 +109,13 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         "admin.server.info"
         | "admin.shutdown"
         | "admin.session.list"
-        | "admin.import_root.list" => MethodSpec::admin(false),
+        | "admin.import_root.list"
+        | "admin.analysis.provider.list"
+        | "admin.analysis.settings.get"
+        | "admin.analysis.policy.get"
+        | "admin.analysis.policy.list"
+        | "admin.analysis.batch.preview"
+        | "admin.analysis.usage" => MethodSpec::admin(false),
         "admin.session.issue" => MethodSpec::admin(false),
         "admin.session.refresh"
         | "admin.session.set_tier"
@@ -119,7 +124,12 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.import_root.remove"
         | "admin.maintenance.gc"
         | "admin.maintenance.pause_derived"
-        | "admin.maintenance.resume_derived" => MethodSpec::admin(true),
+        | "admin.maintenance.resume_derived"
+        | "admin.analysis.provider.set"
+        | "admin.analysis.provider.remove"
+        | "admin.analysis.settings.set"
+        | "admin.analysis.policy.set"
+        | "admin.analysis.batch.submit" => MethodSpec::admin(true),
         _ => return None,
     };
     Some(spec)
@@ -236,6 +246,17 @@ mod tests {
             "admin.maintenance.gc",
             "admin.maintenance.pause_derived",
             "admin.maintenance.resume_derived",
+            "admin.analysis.provider.set",
+            "admin.analysis.provider.list",
+            "admin.analysis.provider.remove",
+            "admin.analysis.settings.get",
+            "admin.analysis.settings.set",
+            "admin.analysis.policy.get",
+            "admin.analysis.policy.list",
+            "admin.analysis.policy.set",
+            "admin.analysis.batch.preview",
+            "admin.analysis.batch.submit",
+            "admin.analysis.usage",
         ] {
             let spec = method_spec(method).expect("admin method must exist");
             assert!(spec.admin_only, "{method} must be admin-only");

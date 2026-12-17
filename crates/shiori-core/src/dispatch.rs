@@ -459,6 +459,13 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "previews.read"
             | "content.read"
             | "jobs.get"
+            | "analysis.coverage"
+            | "admin.analysis.provider.list"
+            | "admin.analysis.settings.get"
+            | "admin.analysis.policy.get"
+            | "admin.analysis.policy.list"
+            | "admin.analysis.batch.preview"
+            | "admin.analysis.usage"
     )
 }
 
@@ -562,6 +569,28 @@ fn dispatch_authenticated(
         ),
         "content.read" => crate::assets::content_read(state, params_value),
         "jobs.get" => crate::jobs::get(state, auth, params_value),
+        "admin.analysis.provider.set" => {
+            crate::analysis::provider_set(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.analysis.provider.list" => crate::analysis::provider_list(state, params_value),
+        "admin.analysis.provider.remove" => {
+            crate::analysis::provider_remove(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.analysis.settings.get" => crate::analysis::settings_get(state, params_value),
+        "admin.analysis.settings.set" => {
+            crate::analysis::settings_set(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.analysis.policy.get" => crate::analysis::policy_get(state, params_value),
+        "admin.analysis.policy.list" => crate::analysis::policy_list(state, params_value),
+        "admin.analysis.policy.set" => {
+            crate::analysis::policy_set(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.analysis.batch.preview" => crate::analysis::batch_preview(state, params_value),
+        "admin.analysis.batch.submit" => {
+            crate::analysis::batch_submit(state, auth, params_value, idempotency_key, request_id)
+        }
+        "analysis.coverage" => crate::analysis::coverage(state, params_value),
+        "admin.analysis.usage" => crate::analysis::usage(state, params_value),
         _ => {
             let _ = channel;
             (

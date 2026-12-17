@@ -1580,6 +1580,7 @@ fn commit_item(
             &record.frame_structure_summary,
             &field_source,
         )?;
+        crate::analysis::on_version_created_tx(&tx, &asset_id, &version_id, &now_text)?;
         let resource = format!("asset:{asset_id}");
         store::insert_audit(
             &tx,

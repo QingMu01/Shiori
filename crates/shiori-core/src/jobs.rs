@@ -88,12 +88,14 @@ pub fn find_runner(kind: &str) -> Option<Arc<dyn JobRunner>> {
 pub fn kind_as_str(kind: JobKind) -> &'static str {
     match kind {
         JobKind::ImportCommit => "import_commit",
+        JobKind::AnalysisBatch => "analysis_batch",
     }
 }
 
 pub fn parse_kind(kind: &str) -> Option<JobKind> {
     match kind {
         "import_commit" => Some(JobKind::ImportCommit),
+        "analysis_batch" => Some(JobKind::AnalysisBatch),
         _ => None,
     }
 }
@@ -158,12 +160,17 @@ pub fn insert_job(conn: &Connection, job: &NewJob, items: &[JobItemInput]) -> Re
     for item in items {
         let item_payload = serde_json::to_string(&item.payload)
             .map_err(|error| db::internal_error("job item payload encode", error))?;
+        let unit_id = item
+            .payload
+            .get("unit_id")
+            .and_then(Value::as_u64)
+            .map(|v| v as i64);
         db::map_db(
             "job item insert",
             conn.execute(
-                "INSERT INTO job_items(job_id, item_index, payload_json, status, updated_at)
-                 VALUES (?1, ?2, ?3, 'pending', ?4)",
-                params![job.job_id, item.index, item_payload, job.created_at],
+                "INSERT INTO job_items(job_id, item_index, payload_json, status, updated_at, unit_id)
+                 VALUES (?1, ?2, ?3, 'pending', ?4, ?5)",
+                params![job.job_id, item.index, item_payload, job.created_at, unit_id],
             ),
         )?;
     }
@@ -192,7 +199,11 @@ fn internal_event(
     Ok(())
 }
 
-fn refresh_job_progress(conn: &Connection, job_id: &str, now_text: &str) -> Result<(), ApiError> {
+pub(crate) fn refresh_job_progress(
+    conn: &Connection,
+    job_id: &str,
+    now_text: &str,
+) -> Result<(), ApiError> {
     let (completed, total, status): (i64, i64, String) = db::map_db(
         "job progress read",
         conn.query_row(
@@ -710,6 +721,78 @@ pub fn load_job_view(conn: &Connection, job_id: &str) -> Result<Option<JobView>,
         },
         library_visible: library_visible != 0,
     }))
+}
+
+/// Updates all pending job items linked to an analysis unit and refreshes
+/// their jobs' progress in the caller's transaction.
+pub fn mark_items_for_unit(
+    conn: &Connection,
+    unit_id: u64,
+    item_status: &str,
+    result: &Value,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    let result_json = serde_json::to_string(result)
+        .map_err(|error| db::internal_error("job item result encode", error))?;
+    let mut statement = db::map_db(
+        "job items by unit prepare",
+        conn.prepare(
+            "SELECT DISTINCT job_id FROM job_items
+             WHERE unit_id = ?1 AND status = 'pending' ORDER BY job_id",
+        ),
+    )?;
+    let job_ids = statement
+        .query_map(params![unit_id as i64], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let job_ids = db::map_db("job items by unit", job_ids)?;
+    drop(statement);
+    for job_id in job_ids {
+        db::map_db(
+            "job item unit update",
+            conn.execute(
+                "UPDATE job_items
+                 SET status = ?1, result_json = ?2, updated_at = ?3
+                 WHERE unit_id = ?4 AND status = 'pending'",
+                params![item_status, result_json, now_text, unit_id as i64],
+            ),
+        )?;
+        refresh_job_progress(conn, &job_id, now_text)?;
+    }
+    Ok(())
+}
+
+pub fn pending_job_items(
+    conn: &Connection,
+    job_id: &str,
+) -> Result<Vec<(u32, Value, Option<u64>)>, ApiError> {
+    let mut statement = db::map_db(
+        "pending job items prepare",
+        conn.prepare(
+            "SELECT item_index, payload_json, unit_id FROM job_items
+             WHERE job_id = ?1 AND status = 'pending' ORDER BY item_index",
+        ),
+    )?;
+    let rows = statement
+        .query_map(params![job_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let rows = db::map_db("pending job items", rows)?;
+    let mut result = Vec::with_capacity(rows.len());
+    for (index, payload_json, unit_id) in rows {
+        let payload: Value = serde_json::from_str(&payload_json)
+            .map_err(|error| db::internal_error("job item payload decode", error))?;
+        result.push((
+            index.max(0) as u32,
+            payload,
+            unit_id.map(|v| v.max(0) as u64),
+        ));
+    }
+    Ok(result)
 }
 
 /// Convenience for callers creating a job with a fresh UUID and timestamp.

@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde_json::Value;
 use shiori_api::Channel;
 
+pub mod analysis;
 pub mod assets;
 pub mod auth;
 pub mod blob;
@@ -175,6 +176,16 @@ pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
             None
         }
     };
+    let analysis_handle = match analysis::spawn_scheduler(state.clone()) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            log::error(
+                "analysis_scheduler_spawn_failed",
+                &[("detail", Value::String(error.to_string()))],
+            );
+            None
+        }
+    };
     server::spawn_accept_loop(state.clone(), Channel::Admin, admin_listener);
     server::spawn_accept_loop(state.clone(), Channel::Data, data_listener);
 
@@ -187,6 +198,9 @@ pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
     }
 
     log::info("core_stopping", &[("pid", Value::from(std::process::id()))]);
+    if let Some(handle) = analysis_handle {
+        let _ = handle.join();
+    }
     if let Some(handle) = worker_handle {
         let _ = handle.join();
     }

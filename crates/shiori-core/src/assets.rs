@@ -1055,6 +1055,9 @@ fn process_update_metadata_item(
         }),
     )
     .map_err(|error| db::internal_error("event insert", error))?;
+    if let Some(version_id) = asset.current_version_id.as_deref() {
+        crate::analysis::on_metadata_updated_tx(conn, &item.asset_id, version_id, now_text)?;
+    }
 
     let mut updated_asset = asset.clone();
     updated_asset.metadata = applied.fields;
@@ -1349,6 +1352,7 @@ fn replace_content_inner(
         ),
     )
     .map_err(|error| db::internal_error("audit insert", error))?;
+    crate::analysis::on_version_created_tx(&tx, &parsed.asset_id, &version_id, &now_text)?;
     store::insert_outbox(
         &tx,
         "derived.version_stats",

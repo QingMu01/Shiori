@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 struct Migration {
     version: u32,
@@ -39,6 +39,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 5,
         sql: V5_SCHEMA,
+    },
+    Migration {
+        version: 6,
+        sql: V6_SCHEMA,
     },
 ];
 
@@ -323,6 +327,164 @@ CREATE INDEX IF NOT EXISTS idx_search_documents_version ON search_documents(vers
 
 const V5_SCHEMA: &str = r#"
 ALTER TABLE version_file_refs ADD COLUMN technical_facts_json TEXT;
+"#;
+
+const V6_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS analysis_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    daily_budget_cents INTEGER NOT NULL DEFAULT 0 CHECK (daily_budget_cents >= 0),
+    max_concurrency INTEGER NOT NULL DEFAULT 1 CHECK (max_concurrency >= 1),
+    updated_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO analysis_settings(id, timezone, daily_budget_cents, max_concurrency, updated_at)
+VALUES (1, 'UTC', 0, 1, '2026-12-17T00:00:00Z');
+
+CREATE TABLE IF NOT EXISTS analysis_providers (
+    provider_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('http_json')),
+    endpoint TEXT NOT NULL,
+    model TEXT NOT NULL,
+    version TEXT NOT NULL,
+    capabilities_json TEXT NOT NULL,
+    cost_cents_per_call INTEGER NOT NULL CHECK (cost_cents_per_call >= 0),
+    api_key_env TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS analysis_policies (
+    task_kind TEXT PRIMARY KEY
+        CHECK (task_kind IN ('semantic_analysis', 'text_embedding', 'visual_embedding')),
+    enabled INTEGER NOT NULL,
+    trigger TEXT NOT NULL CHECK (trigger IN ('auto', 'manual', 'scheduled')),
+    windows_json TEXT,
+    provider_id TEXT,
+    outbound_authorized INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO analysis_policies(
+    task_kind, enabled, trigger, windows_json, provider_id, outbound_authorized, updated_at
+) VALUES
+    ('semantic_analysis', 1, 'manual', NULL, NULL, 0, '2026-12-17T00:00:00Z'),
+    ('text_embedding', 0, 'auto', NULL, NULL, 0, '2026-12-17T00:00:00Z'),
+    ('visual_embedding', 0, 'auto', NULL, NULL, 0, '2026-12-17T00:00:00Z');
+
+CREATE TABLE IF NOT EXISTS analysis_units (
+    unit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_kind TEXT NOT NULL
+        CHECK (task_kind IN ('semantic_analysis', 'text_embedding', 'visual_embedding')),
+    asset_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    frame_key TEXT NOT NULL DEFAULT '',
+    input_digest TEXT NOT NULL,
+    trigger TEXT NOT NULL CHECK (trigger IN ('auto', 'manual', 'scheduled')),
+    status TEXT NOT NULL
+        CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'unknown', 'skipped')),
+    wait_reason TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error_json TEXT,
+    provider_id TEXT,
+    model TEXT,
+    model_version TEXT,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_units_status ON analysis_units(status, wait_reason);
+CREATE INDEX IF NOT EXISTS idx_analysis_units_asset ON analysis_units(asset_id, version_id);
+CREATE INDEX IF NOT EXISTS idx_analysis_units_job ON analysis_units(job_id);
+CREATE INDEX IF NOT EXISTS idx_analysis_units_target ON analysis_units(task_kind, asset_id, version_id, frame_key, unit_id);
+
+CREATE TABLE IF NOT EXISTS analysis_results (
+    task_kind TEXT NOT NULL CHECK (task_kind IN ('semantic_analysis')),
+    asset_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    frame_key TEXT NOT NULL DEFAULT '',
+    input_digest TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (
+        task_kind, asset_id, version_id, frame_key,
+        input_digest, provider_id, model, model_version
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_results_version ON analysis_results(asset_id, version_id);
+CREATE INDEX IF NOT EXISTS idx_analysis_results_digest ON analysis_results(asset_id, version_id, input_digest);
+
+CREATE TABLE IF NOT EXISTS analysis_vectors (
+    task_kind TEXT NOT NULL CHECK (task_kind IN ('text_embedding', 'visual_embedding')),
+    asset_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    frame_key TEXT NOT NULL DEFAULT '',
+    input_digest TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    dimensions INTEGER NOT NULL CHECK (dimensions > 0),
+    vector_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (
+        task_kind, asset_id, version_id, frame_key,
+        input_digest, provider_id, model, model_version
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_vectors_version ON analysis_vectors(asset_id, version_id);
+CREATE INDEX IF NOT EXISTS idx_analysis_vectors_digest ON analysis_vectors(asset_id, version_id, task_kind, input_digest);
+
+CREATE TABLE IF NOT EXISTS analysis_usage (
+    entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    day TEXT NOT NULL,
+    job_id TEXT,
+    unit_id INTEGER,
+    task_kind TEXT NOT NULL,
+    asset_id TEXT,
+    version_id TEXT,
+    frame_key TEXT,
+    provider_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    input_digest TEXT NOT NULL,
+    cost_cents INTEGER NOT NULL CHECK (cost_cents >= 0),
+    status TEXT NOT NULL CHECK (status IN ('reserved', 'succeeded', 'failed', 'unknown', 'cancelled')),
+    created_at TEXT NOT NULL,
+    settled_at TEXT,
+    failure_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_usage_day ON analysis_usage(day, status);
+CREATE INDEX IF NOT EXISTS idx_analysis_usage_unit ON analysis_usage(unit_id);
+
+CREATE TABLE IF NOT EXISTS analysis_outbound_log (
+    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    job_id TEXT,
+    unit_id INTEGER,
+    task_kind TEXT NOT NULL,
+    asset_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    frame_key TEXT NOT NULL DEFAULT '',
+    provider_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    input_digest TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    http_status INTEGER,
+    outcome TEXT NOT NULL,
+    error_reason TEXT,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    request_bytes INTEGER NOT NULL DEFAULT 0,
+    response_bytes INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_outbound_log_at ON analysis_outbound_log(at);
+
+ALTER TABLE job_items ADD COLUMN unit_id INTEGER;
+CREATE INDEX IF NOT EXISTS idx_job_items_unit ON job_items(unit_id);
 "#;
 
 pub struct Database {

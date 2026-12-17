@@ -383,7 +383,9 @@ pub fn commit_manifest(
         .expect("commit");
     let job = wait_job(admin, &commit.job_id);
     assert_eq!(job.status, JobStatus::Succeeded, "job failed: {job:?}");
-    let JobResult::ImportCommit(result) = job.result.expect("job result");
+    let JobResult::ImportCommit(result) = job.result.expect("job result") else {
+        panic!("expected import_commit job result");
+    };
     (commit.job_id, result.items)
 }
 

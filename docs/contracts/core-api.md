@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.7 |
+| 版本 | v0.8 |
 | 日期 | 2026-12-17 |
-| 状态 | MVP 接口真源（阶段 0.1–1.2 与 1.3a 帧模式，并冻结后续写命令接口） |
+| 状态 | 接口真源（阶段 0.1–1.2、1.3a 帧模式与 1.3b 模型分析调度） |
 | 协议版本 | `1` |
 | 设计依据 | [设计书 v0.8](../DESIGN.md) · [实现与交付计划 v0.8](../IMPLEMENTATION.md) |
 | 对应类型 | `crates/shiori-api` |
@@ -15,7 +15,7 @@
 
 - **协议版本**：所有信封带 `protocol_version: "1"`。服务端收到其他值时返回 `invalid_request`，`details.reason = "unsupported_protocol_version"`，并附 `supported_protocol_versions: ["1"]`。客户端不得重试，需升级后重连。
 - **API 版本**：`server.info` 返回 `api_version: "1"`；同一协议版本内只做向后兼容的字段扩展。客户端必须忽略响应中未知字段；服务端拒绝请求中未知字段（`invalid_request`，`details.reason = "unknown_field"`，`details.field` 指出字段）。
-- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前实现为 `5`）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。
+- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前实现为 `6`）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。
 - **公共格式**：
   - ID 为小写 UUID 字符串（`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）；`session_id` 用作 token 的一段。
   - 时间为 UTC RFC 3339 字符串，例如 `2026-12-17T10:00:00Z`。
@@ -104,6 +104,18 @@
 | `assets.replace_content` | data / admin | `full_content_write` 或 admin | 支持 |
 | `assets.trash` | data / admin | `full_content_write` 或 admin | 支持 |
 | `assets.restore` | data / admin | `full_content_write` 或 admin | 支持 |
+| `analysis.coverage` | data / admin | `read_only` | 忽略 |
+| `admin.analysis.provider.set` | 仅 admin | 管理员 | 支持 |
+| `admin.analysis.provider.list` | 仅 admin | 管理员 | 忽略 |
+| `admin.analysis.provider.remove` | 仅 admin | 管理员 | 支持 |
+| `admin.analysis.settings.get` | 仅 admin | 管理员 | 忽略 |
+| `admin.analysis.settings.set` | 仅 admin | 管理员 | 支持 |
+| `admin.analysis.policy.get` | 仅 admin | 管理员 | 忽略 |
+| `admin.analysis.policy.list` | 仅 admin | 管理员 | 忽略 |
+| `admin.analysis.policy.set` | 仅 admin | 管理员 | 支持 |
+| `admin.analysis.batch.preview` | 仅 admin | 管理员 | 忽略 |
+| `admin.analysis.batch.submit` | 仅 admin | 管理员 | 支持 |
+| `admin.analysis.usage` | 仅 admin | 管理员 | 忽略 |
 | `admin.*` | 仅 admin | 管理员 | 见各方法 |
 
 admin 通道可用管理员主体执行上表中的普通方法（无需档位字段）。档位不足时返回 `capability_required`，`details` 至少含 `required_tier`、`present_tier`（管理员通道不返回此错误）和 `method`，不可重试。
@@ -281,7 +293,28 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 `SHIORI_TEST_DERIVED_DELAY_MS`（派生处理人为延迟，用于验证慢任务在数据库事务外执行）与测试处理器覆盖（`SHIORI_TEST_PREVIEW_PROCESSORS`、`SHIORI_TEST_DISABLE_DEFAULT_PROCESSOR` 等）遵循同一门控：仅调试构建且 `SHIORI_ALLOW_TEST_FAULTS=1` 时生效。
 
-## 8. 方法规范
+**可控测试时钟（§7.5）**：`SHIORI_TEST_CLOCK_RFC3339` 为 RFC 3339 UTC 时间（例如 `2026-12-17T01:30:00Z`）。仅当调试构建（`cfg!(debug_assertions)`）且 `SHIORI_ALLOW_TEST_FAULTS=1` 时 Core 才把它作为所有业务时间（`now_rfc3339`、`now_epoch`、`now_millis`、保留期、引用过期、会话过期、预算日界和定时窗口）的唯一来源；`release` 构建从不读取或采用该变量。测试通过修改环境变量并重启 Core 跨越时间窗、日界与保留期。真实等待/轮询循环仍使用进程单调时钟，不受固定业务时钟影响。
+
+## 7.6 分析派生存储、调度与失效
+
+- **存储实体（schema v6）**：
+  - `analysis_settings`（单行）：`timezone`（`UTC`/`Z` 或固定偏移 `±HH:MM`，范围 `-12:00`..`+14:00`，默认 `UTC`）、`daily_budget_cents`（默认 `0`，只允许零费用调用；非零费用调用在 `daily_budget_cents = 0` 时不可派发）、`max_concurrency`（默认 `1`，必须 ≥ 1）。库级共享。
+  - `analysis_providers`：`provider_id`、`kind`（仅 `http_json`）、`endpoint`、`model`、`version`、`capabilities_json`、`cost_cents_per_call`、`api_key_env`（环境变量名，不保存值）、`enabled`、时间戳。
+  - `analysis_policies`：每个 `task_kind` 一行，`enabled`、`trigger`（`auto`/`manual`/`scheduled`）、`windows_json`、`provider_id`、`outbound_authorized`。默认：`semantic_analysis` `{enabled:true, trigger:"manual", provider_id:null, outbound_authorized:false}`；`text_embedding` 与 `visual_embedding` `{enabled:false, trigger:"auto", provider_id:null, outbound_authorized:false}`。
+  - `analysis_units`：工作单元身份 `(task_kind, asset_id, version_id, frame_key)`，`frame_key` 在资产级任务（`semantic_analysis`、`text_embedding`）为空字符串；记录 `input_digest`、`trigger`（`auto`/`manual`/`scheduled`）、`status`（`queued`/`running`/`succeeded`/`failed`/`unknown`/`skipped`）、`wait_reason`、`attempts`、`error_json`、`provider_id`/`model`/`model_version`（最近一次成功或派发目标）、`job_id?` 与时间戳。
+  - `analysis_results`（语义建议）与 `analysis_vectors`（文本/视觉向量）主键均为 `(task_kind, asset_id, version_id, frame_key, input_digest, provider_id, model, model_version)`；结果/向量只写入派生层并保留旧键记录，从不自动修改权威元数据。向量存 `dimensions` 与 `vector_json`（JSON 数组，f32 有限值）。
+  - `analysis_usage` 用量台账：`day`（库本地日期 `YYYY-MM-DD`）、`job_id?`、`task_kind`、`asset_id?`、`version_id?`、`frame_key?`、`provider_id`、`model`、`model_version`、`input_digest`、`cost_cents`、`status`（`reserved`/`succeeded`/`failed`/`unknown`/`cancelled`）、`created_at`、`settled_at?`、`failure_reason?`。`reserved` 占用预算与并发名额；`succeeded`/`failed`/`unknown` 计入当日 `spent_cents`；`cancelled`（未发起 HTTP 调用即释放）不计入花费。仅 Core 发起的 provider 调用进入台账；客户端自行完成标注不产生费用。
+  - `analysis_outbound_log`：出域调用日志（时间、任务、资产/版本/帧、provider/model/version、`input_digest`、endpoint、HTTP 状态、结果、错误原因、耗时、请求/响应字节数）；不含原始内容、请求体、响应体、API key 或 token。
+- **工作单元与输入摘要**：
+  - `semantic_analysis`：每个活跃资产的当前版本 1 个单元。`input_digest = sha256(规范 JSON)`，输入为版本内容与结构：`{asset_class, file_refs:[{role,blob_sha256,size_bytes,width,height}], frame_map, sequences, default_sequence}`（对象键按字母序、无多余空白、UTF-8）。
+  - `text_embedding`：每个当前版本 1 个单元。`input_digest` 基于实际文本而非仅修订号：规范 JSON `{title,summary,description,category,series,applicable_scenes,avoid_scenes,notes,tags,aliases,semantic_summary,semantic_tags}`（缺失标量为 `null`、列表为 `[]`；`aliases` 为与当前标签关联的受控词表别名；`semantic_*` 为当前版本/摘要/标签匹配的语义建议）。
+  - `visual_embedding`：当前版本每个适用的非空 FrameMap 槽位键 1 个单元（`single` 静态图为其唯一 `f00` 帧）；空槽不产生单元，也不计入适用帧数。`input_digest` 基于 `{renderer:{id:"shiori-frame-preview",version:"1"}, provider_id, model, model_version, source_blob_sha256, frame_key, rect, rotated, trim, source_size, pivot, empty}`。
+- **复用与失效**：仅当当前输入摘要以及当前生效配置的 provider/model/version 与已存结果/向量一致时，结果才视为有效并可复用、计入覆盖率和检索。元数据或语义建议变化只改变文本摘要，重算文本向量并复用视觉向量；内容或版本变化产生新 `version_id`，旧单元/结果只服务旧版本；切换 provider/model/version 或移除 provider 使旧结果保留但不再可复用（覆盖回到待处理）。`metadata_write` 不自动产生权威描述；语义建议单独统计。
+- **等待原因（`wait_reason`）**：`derived_paused`、`task_disabled`、`outbound_not_authorized`、`provider_missing`、`provider_disabled`、`outside_schedule`、`waiting_budget`。`enabled + outbound_authorized + 存在具备该任务能力且启用的 provider + 预算/并发/时间窗` 均满足才允许发出 provider 调用；默认新库不产生任何外部调用。
+- **触发器**：`auto` 单元仅在 import/version 创建或相关输入（元数据变更对文本向量；语义建议成功对文本向量）变化时，且策略 `enabled`、`trigger=auto`、`outbound_authorized`、存在可用 provider 时入队；启用 auto 不回填既有积压。`manual` 由 `admin.analysis.batch.submit` 提交并忽略时间窗。`scheduled` 策略在配置的本地时间窗内扫描符合条件的积压并入队；窗口结束停止派发新调用、允许在途完成，剩余项等待下一窗口。派发前重新校验生命周期（活跃）、当前版本、输入摘要、授权、provider、时间窗、`derived_paused`、预算与并发。
+- **预算与并发**：按库设置时区计算本地日 `YYYY-MM-DD`。每次 provider 调用前在短事务中预留：`spent_cents + reserved_cents + cost_cents <= daily_budget_cents` 且活跃预留数 `< max_concurrency`；事务外构造输入并调用 HTTP provider；完成后短事务结算（成功/失败/无效响应均消耗预算，重试重新预留）并释放名额。预算耗尽时标记 `waiting_budget`，待本地日切换或预算提高后重新派发。
+- **恢复与晚到结果**：Core 重启时，`running` 单元标记为 `failed` 且 `error.reason = "result_unknown"`，其 `reserved` 台账条目转为 `unknown`（计入已消耗预算），不自动重试；`queued` 单元保留并重新检查窗口/授权/预算。`retry_failed=true` 的批次重新入队 `failed`/`unknown` 单元。调用成功后在结算事务中先按输入摘要/provider/model 保存结果或向量，再复核资产仍活跃且为当前版本、当前输入摘要未变；否则单元标记 `skipped`（`error.reason = "input_changed"`/`"version_changed"`/`"asset_not_active"`），晚到结果只保留在旧键下，不计入当前覆盖率或复用。
+
 
 以下每节给参数、结果、前置条件、幂等与错误；示例中的 UUID 与哈希为示意值。`params {}` 的方法请求省略 `params` 时同样视为 `{}`。
 
@@ -297,7 +330,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `api_version` | string | `"1"` |
 | `server_version` | string | Core 构建版本 |
 | `library_id` | string | 当前库 UUID |
-| `library_schema_version` | u32 | 当前库 schema 版本（当前为 5） |
+| `library_schema_version` | u32 | 当前库 schema 版本（当前为 6） |
 | `started_at` | string | Core 启动时间 |
 | `pid` | u32? | Core 进程 PID（兼容扩展，可省略） |
 | `event_seq` | u64? | 当前已分配的最新事件序号（兼容扩展，可省略） |
@@ -311,7 +344,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 成功示例：
 
 ```json
-{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":5,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
+{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":6,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
 ```
 
 - 失败示例（缺少 token）：
@@ -338,7 +371,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - `admin.shutdown` 参数 `{}`，结果 `ShutdownResult { shutting_down: true }`。Core 停止接受新请求，等待在途写事务完成，关闭连接并退出；不影响已提交状态。调用后连接可能立即关闭。
 
 ```json
-{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":5,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
+{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":6,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
 ```
 
 ```json
@@ -852,8 +885,9 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 - 通道：data/admin；最低档位：`read_only`；只读。
 - 参数 `GetJobParams { job_id }`。结果 `JobView`：
-  - `job_id`、`kind`（MVP `"import_commit"`）、`status`（`queued`/`running`/`succeeded`/`partial`/`failed`/`cancelled`）、`created_at`、`started_at?`、`finished_at?`、`attempts`、`progress { completed, total }`、`result?`、`error?`、`owner { kind: "admin"|"session", session_id? }`、`library_visible`。
-  - `result` 为外部标记枚举：`{"import_commit": ImportCommitJobResult}`（字段见 8.9）；终态后固定不变。
+  - `job_id`、`kind`（`"import_commit"` 或 `"analysis_batch"`）、`status`（`queued`/`running`/`succeeded`/`partial`/`failed`/`cancelled`）、`created_at`、`started_at?`、`finished_at?`、`attempts`、`progress { completed, total }`、`result?`、`error?`、`owner { kind: "admin"|"session", session_id? }`、`library_visible`。
+  - `result` 为外部标记枚举：`{"import_commit": ImportCommitJobResult}`（字段见 8.9）或 `{"analysis_batch": AnalysisBatchJobResult}`（字段见 8.22）；终态后固定不变。
+  - `AnalysisBatchJobResult` 字段：`task_kind`、`counts { total, succeeded, failed, waiting, reused }`、`items: AnalysisBatchUnitOutcome[]`（最多 200 项，按 `(asset_id, version_id, frame_key)` 排序）、`items_truncated: bool`。`items` 每项 `{asset_id, version_id, frame_key?, unit_id?, status:"succeeded"|"failed"|"waiting"|"stale", wait_reason?, error?: AnalysisUnitError, provider_id?, model?}`。`counts.total = succeeded + failed + waiting`（本批次实际排队的工作单元数），`counts.reused` 为复用既有有效结果的单元数。终态 `succeeded` 当且仅当 `succeeded == total`（含复用）；`partial` 为有成功且有失败/等待；`failed` 为无成功。
 - 会话隔离：admin 通道可见全部任务；data 会话只能查看自己创建的任务（`owner.kind = "session"` 且 `session_id` 等于自己）或库级可见任务（管理员创建，`library_visible = true`）。其他任务与不存在的任务统一 `not_found`，不泄露存在性，`details = {}`。
 - 错误：`not_found`、`unauthenticated`。
 
@@ -868,6 +902,86 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 ```json
 {"protocol_version":"1","id":"r41","ok":false,"error":{"code":"not_found","message":"resource not found","retryable":false,"details":{}}}
 ```
+
+### 8.20 `admin.analysis.provider.set` / `list` / `remove` 与提供方协议
+
+- 通道：仅 admin；`provider.set` 与 `provider.remove` 为写命令并支持幂等键；`provider.list` 只读。所有 provider 配置变更写审计，且审计/日志/响应均不包含 secret 值或内容。
+- `admin.analysis.provider.set` 参数 `SetAnalysisProviderParams`：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `provider_id` | string | 必填，1–128 字符，非空白 |
+| `kind` | string | 仅 `"http_json"` |
+| `endpoint` | string | 必填，绝对 `http://` URL（主机与可选端口/路径）；拒绝 `https`、用户信息、查询串和 fragment |
+| `model` | string | 必填，非空，1–256 字符 |
+| `version` | string | 必填，非空，1–128 字符 |
+| `capabilities` | string[] | 必填，非空且不重复，取值 `semantic_analysis` / `text_embedding` / `visual_embedding` |
+| `cost_cents_per_call` | u64 | 必填，每次调用预留/结算费用（分） |
+| `api_key_env` | string? | 可选，环境变量名（`[A-Za-z_][A-Za-z0-9_]*`）；仅保存变量名，调用时读取该变量并作为 `Authorization: Bearer <value>`；不保存、不返回、不记录变量值 |
+| `enabled` | bool? | 默认 `true` |
+
+- 结果 `SetAnalysisProviderResult { provider: ProviderInfo }`。`ProviderInfo`：`provider_id`、`kind`、`endpoint`、`model`、`version`、`capabilities`、`cost_cents_per_call`、`api_key_env?`、`enabled`、`updated_at`。重复 `provider_id` 更新配置（保留已有结果与用量）；相同参数重复调用幂等。
+- `admin.analysis.provider.list` 参数 `{}`，结果 `{providers: ProviderInfo[]}`（按 `provider_id` 升序）。绝不返回 secret 值。
+- `admin.analysis.provider.remove` 参数 `{provider_id}`，结果 `{provider_id, removed: true}`；未知 provider `not_found`。保留已有派生结果；引用该 provider 的策略在派发时报告 `provider_missing`。支持幂等键。
+- 输入校验失败返回 `invalid_request`（`details.field`/`details.reason`）。
+
+**HTTP 提供方协议（`kind = "http_json"`）**：Core 对 `endpoint` 发送一次 `POST`，`Content-Type: application/json`，可选 `Authorization: Bearer <api_key_env 指向的环境变量值>`；连接/读/写超时约 10 秒，响应体上限 4 MiB。请求体：
+
+```json
+{
+  "task_kind": "semantic_analysis | text_embedding | visual_embedding",
+  "model": "<provider.model>",
+  "version": "<provider.version>",
+  "unit": {
+    "asset_id": "<uuid>", "version_id": "<uuid>",
+    "frame_key": "<frame_key, 仅 visual_embedding>",
+    "unit_kind": "asset | frame",
+    "input_digest": "<sha256>"
+  },
+  "input": { }
+}
+```
+
+`input` 按任务：
+
+- `semantic_analysis`：`{asset_id, version_id, asset_class, preview_kind:"contact_sheet"|"filmstrip", image_base64, mime:"image/png", width, height, frame_manifest:[{label,index,frame_key,empty,time_ms?}]}`。`image_base64` 为带 1 起始编号的联络表/帧条 PNG（帧序列按默认序列渲染 `filmstrip`；静态图渲染单格 `contact_sheet`）；`frame_manifest` 是编号到帧键的映射。2xx 响应 JSON：`{summary:string, description?:string, tags?:string[], applicable_scenes?:string[], avoid_scenes?:string[], stage_hints?:{start_frame?:string|u32, peak_frame?:string|u32, fade_frame?:string|u32}, stages?:array, confidence?:number(0..=1), frames_seen?:string[]}`。`summary` 必填且长度 ≤ 8192；列表 ≤ 64 项、每项非空 ≤ 128 字符；`confidence` 必须有限且在 `[0,1]`；未提供 `frames_seen` 时按 `frame_manifest` 的全部 `frame_key` 记录。结果作为派生建议保存，不写权威元数据。
+- `text_embedding`：`{asset_id, version_id, input_digest, text, fields:{title?,summary?,description?,category?,series?,applicable_scenes,avoid_scenes,notes?,tags}, aliases:[string], semantic_summary?, semantic_tags:[string]}`。`text` 由非空权威文本字段与当前语义建议按固定标签行拼接（契约文本仅作提供方输入，摘要以 `input_digest` 为准）。2xx 响应 JSON：`{embedding:[number...]}`，必须非空、长度 ≤ 8192、每个元素有限且可表示为 f32。
+- `visual_embedding`：`{asset_id, version_id, frame_key, input_digest, image_base64, mime:"image/png", width, height, source_digest, frame:{source_file, rect, rotated, trim, source_size, pivot, empty, fingerprint, pixel_sha256}}`。`image_base64` 为该帧未裁边显示画布（1:1、不缩放、不加编号/底色）的 RGBA PNG；`source_digest` 为源文件 Blob SHA-256。2xx 响应 JSON 同上 `{embedding:[number...]}`。
+
+**失败语义**：连接失败/超时/非 2xx/非 JSON/字段类型或范围非法均为单元失败并记录稳定 `AnalysisUnitError.reason`：`provider_unreachable`、`provider_timeout`、`provider_http_status`（附 `http_status`）、`provider_invalid_json`、`provider_invalid_schema`、`provider_response_too_large`、`api_key_missing`。错误 `message` 不含响应体、请求体、API key 或 token。
+
+### 8.21 `admin.analysis.settings.*` 与 `admin.analysis.policy.*`
+
+- 通道：仅 admin。`settings.set`、`policy.set` 为写命令并支持幂等键与审计；`get`/`list` 只读。
+- `admin.analysis.settings.get` 参数 `{}`，结果 `AnalysisSettings {timezone, daily_budget_cents, max_concurrency}`；默认 `{timezone:"UTC", daily_budget_cents:0, max_concurrency:1}`。`timezone` 仅允许 `UTC`、`Z` 或固定偏移 `±HH:MM`（`-12:00`..`+14:00`）；`max_concurrency` 必须 ≥ 1。
+- `admin.analysis.settings.set` 参数：`{timezone?, daily_budget_cents?, max_concurrency?}`（省略字段保持当前值；提供字段按上述规则校验）；结果 `AnalysisSettings`。写入库级共享设置，下一次派发/预算计算立即生效。
+- `admin.analysis.policy.list` 参数 `{}`，结果 `{policies: AnalysisPolicy[]}`（固定顺序 `semantic_analysis`、`text_embedding`、`visual_embedding`）。
+- `admin.analysis.policy.get` 参数 `{task_kind}`，结果 `AnalysisPolicy`；未知 `task_kind` 为 `invalid_request`。
+- `admin.analysis.policy.set` 参数 `AnalysisPolicy`：`{task_kind, enabled:bool, trigger:"auto"|"manual"|"scheduled", windows?:[{start_local:"HH:MM", end_local:"HH:MM"}], provider_id?:string|null, outbound_authorized:bool}`。`trigger = "scheduled"` 时 `windows` 必填非空，每项 `HH:MM` 合法且 `start_local < end_local`（同一本地日、左闭右开；不允许跨午夜）；其他 `trigger` 省略 `windows`（提供非空列表返回 `invalid_request`/`windows_not_allowed`）。`provider_id` 为 `null`/省略时按 `provider_id` 升序选择第一个具备该任务能力且启用的 provider；指定时使用该 provider（不存在/移除时等待 `provider_missing`，禁用或缺少能力时等待 `provider_disabled`）。结果 `AnalysisPolicy`。默认策略见 §7.6。启用 auto 只影响之后的变更，不回填既有积压。
+
+### 8.22 `admin.analysis.batch.preview` / `submit`
+
+- 通道：仅 admin。`preview` 只读（忽略幂等键，不写库、不发起 provider 调用）；`submit` 写命令，支持幂等键与审计。
+- 参数 `AnalysisBatchParams { task_kind, asset_ids?:[uuid], retry_failed?:bool }`。`asset_ids` 省略表示全库活跃资产；提供时按资产 ID 去重并保持稳定排序（按 `asset_id` 升序）。不存在、已清除、非活跃或格式非法的 `asset_ids` 列入 `excluded: [{asset_id, reason}]`（`reason`: `not_found` / `not_active` / `invalid_id`），不计入范围。`retry_failed = true` 时只把现有单元 `failed`/`unknown` 重新列入待处理，同时把有效成功结果计为可复用；其他未完成单元不重排。
+- 单元选择：按 §7.6 对范围内活跃资产当前版本生成适用单元；有效结果（`input_digest` 与当前策略有效 provider/model/version 匹配）计入 `reusable_units`；其余为候选。候选先检查外部调用前置条件（`derived_paused`、`task_disabled`、`outbound_not_authorized`、`provider_missing`、`provider_disabled`）：受限单元计入 `restricted_units`，不入队调用；可派发单元计入 `pending_units`。`estimated_calls = pending_units`（`retry_failed=true` 时为可派发失败单元数），`estimated_cost_cents = estimated_calls * cost_cents_per_call`（无可用 provider 时为 0）。`wait_reason`：若存在受限单元且没有可派发单元，取首个（按固定优先级 `derived_paused` > `task_disabled` > `outbound_not_authorized` > `provider_missing` > `provider_disabled`）原因；无受限时为省略。`eligible_assets` 为范围内至少有一个适用单元的活跃资产数。`preview` 结果字段：`{task_kind, eligible_assets, pending_units, reusable_units, restricted_units, estimated_calls, estimated_cost_cents, wait_reason?, excluded:[{asset_id, reason}]}`。
+- `submit` 返回 `{job_id, task_kind, status:"queued", unit_count, reused_count, estimated_cost_cents}`。`unit_count = pending_units + restricted_units`（本批次实际创建/合并的工作单元数，含受限等待单元），`reused_count = reusable_units`，`estimated_cost_cents = estimated_calls * cost_cents_per_call`。创建 `kind = "analysis_batch"` 任务（owner 为 admin，`library_visible = true`，data 会话可通过 `jobs.get` 查看），每个待处理/受限单元一个 job item；受限单元仍以 `queued` 状态和 `wait_reason` 留在分析队列，但 job 终态时其 item 计为 `waiting` 且不发起调用。
+- **去重与合并**：相同 `(task_kind, 归一化 asset_ids, retry_failed)` 的活跃批次请求（或活跃批次范围覆盖请求范围且 `task_kind`/`retry_failed` 相同）返回该活跃任务的同一 `job_id` 与提交结果，不重复入队。不同批次请求命中同一工作单元时复用/合并该单元（不重复创建单元），完成/失败结果同步到所有关联 job item。
+- 作业终态：`succeeded`（全部排队单元成功）、`partial`（有成功且有失败或等待）、`failed`（无成功）。等待受限/预算单元在终态结果中保留 `wait_reason`；对应单元留在 `analysis_units`，待条件满足后由调度器在后续周期处理（`retry_failed=true` 可显式重新入队失败/未知单元）。`AnalysisUnitError`：`{reason, message, http_status?}`。
+
+### 8.23 `analysis.coverage` 与 `admin.analysis.usage`
+
+- `analysis.coverage`：通道 data/admin；最低档位 `read_only`；只读。参数 `{asset_ids?:[uuid]}`（省略为全库；提供时仅统计其中活跃资产，忽略无效/非活跃 ID）。结果 `AnalysisCoverageResult`：
+
+| 字段 | 说明 |
+|---|---|
+| `total_active` | 范围内活跃资产数（分母） |
+| `authoritative_descriptions` | `{covered, total}`：权威 `description` 非空（去除空白后非空）的活跃资产数 / 分母；不把模型建议计入 |
+| `machine_suggestions` | `{assets_with_suggestions, total}`：当前版本存在与当前生效 provider/model/version 及当前语义输入摘要匹配的语义建议的活跃资产数 / 分母 |
+| `tasks` | `AnalysisTaskCoverage[]`（固定顺序 `semantic_analysis`、`text_embedding`、`visual_embedding`） |
+| `visual_partial_sequences` | `[{asset_id, version_id, processed_frames, applicable_frames}]`，列出 `0 < processed_frames < applicable_frames` 的活跃资产当前版本 |
+
+- `AnalysisTaskCoverage`：`task_kind`、`covered_assets`、`partial_assets`、`waiting_assets`、`failed_assets`、`pending_assets`、`waiting: {wait_reason: unit_count}`、可选平铺等待计数 `waiting_derived_paused`/`waiting_task_disabled`/`waiting_outbound_not_authorized`/`waiting_provider_missing`/`waiting_provider_disabled`/`waiting_outside_schedule`/`waiting_budget`（值为 0 时省略）、`pending_units`/`running_units`（分别等于 `units_queued`/`units_running`，值为 0 时省略）、`units_total`、`units_queued`、`units_running`、`units_succeeded`、`units_failed`、`units_unknown`、`units_skipped`。当前版本结果仅按当前生效 provider/model/version 与当前输入摘要判定覆盖率；0 个适用帧的资产不计入该项分母。资产分类互斥，优先级 `covered`（全部适用单元有效）> `partial`（部分有效：仅帧级任务可能出现）> `waiting`（存在带 `wait_reason` 的排队单元）> `failed`（存在 failed/unknown 单元）> `pending`。
+- `admin.analysis.usage`：通道 admin；只读。参数 `{day?:"YYYY-MM-DD"}`（默认当前库本地日）；非法日期 `invalid_request`。结果 `{day, timezone, daily_budget_cents, spent_cents, reserved_cents, remaining_cents, entries:[{job_id?, task_kind, asset_id?, version_id?, frame_key?, provider_id, model, model_version, cost_cents, status, created_at, settled_at?, failure_reason?}]}`。`spent_cents = sum(cost of succeeded|failed|unknown)`，`reserved_cents = sum(cost of reserved)`，`remaining_cents = max(daily_budget_cents - spent_cents - reserved_cents, 0)`（零费用调用成本为 0）。条目按 `entry_id` 升序。台账之和与库级预算及批次估算一致。
 
 ## 9. 帧结构、样本与预览指纹
 
@@ -1075,6 +1189,7 @@ A–D 导入 manifest 片段（完整可解析 JSON 见 `crates/shiori-api/tests
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.8 | 2026-12-17 | 完成阶段 1.3b 模型分析调度：可控测试时钟 `SHIORI_TEST_CLOCK_RFC3339` 门控；`admin.analysis.provider.*`/`settings.*`/`policy.*`、`admin.analysis.batch.preview`/`submit`、`analysis.coverage`、`admin.analysis.usage`；HTTP JSON 提供方协议与语义/文本/视觉输入输出 schema；schema v6 分析设置/策略/提供方/单元/结果/向量/用量/出域日志表与失效/复用/预算/并发/窗口/恢复语义；`analysis_batch` 任务结果与 `get_job` 变体。 |
 | v0.7 | 2026-12-17 | 完成阶段 1.3a 帧模式：`explicit`/`files` 与多文件 `files[]` FileRef（角色唯一、每文件技术事实）；`FrameStructureSpec.frames` 与 `rotated`/`trim`/`source_size`/`pivot`/`empty` 语义和校验错误；Sequence 支持 `fps` 或等长正 `frame_durations_ms`；`frame_structure_summary`/`SearchFacts` 增加 `frame_durations_ms?`/`total_duration_ms?`；预览按帧来源文件渲染并支持旋转/裁边，指纹使用帧来源文件 Blob 与时长/几何证据；`library_schema_version` 更新为 5（`version_file_refs.technical_facts_json`）。 |
 | v0.6 | 2026-12-17 | 澄清 `facets.list` 序列派生 facet（§8.15）：传入 `playback_frame_count`、`fps`、`loop` 任一过滤条件时，三个 facet 按候选匹配到的同一序列统计；未传序列相关条件时按默认序列/版本摘要统计，与 `assets.search` 卡片的 `facts` 一致。 |
 | v0.5 | 2026-12-17 | 明确迁移全部待执行步骤在单一事务中提交、任一步失败整体回滚并保留备份；明确 GC 删除 `blobs` 元数据行前重新确认无有效引用；明确会话请求配额为批量/内容配额拒绝与速率超限均不计数，并计入 MCP 适配器内部 `session.info` 与多步方法调用；明确 `committed` 草稿在关联任务终态后由维护周期清理；明确 `test_support` 在 release 构建下为禁用占位。 |

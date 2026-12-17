@@ -426,6 +426,86 @@ impl ApiClient {
     pub fn jobs_get(&mut self, params: &GetJobParams) -> Result<JobView, ClientError> {
         self.call("jobs.get", params)
     }
+
+    pub fn analysis_provider_set(
+        &mut self,
+        params: &SetAnalysisProviderParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<SetAnalysisProviderResult, ClientError> {
+        self.call_with_key("admin.analysis.provider.set", params, idempotency_key)
+    }
+
+    pub fn analysis_provider_list(&mut self) -> Result<ListAnalysisProvidersResult, ClientError> {
+        self.call("admin.analysis.provider.list", &EmptyParams {})
+    }
+
+    pub fn analysis_provider_remove(
+        &mut self,
+        params: &RemoveAnalysisProviderParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<RemoveAnalysisProviderResult, ClientError> {
+        self.call_with_key("admin.analysis.provider.remove", params, idempotency_key)
+    }
+
+    pub fn analysis_settings_get(&mut self) -> Result<AnalysisSettings, ClientError> {
+        self.call("admin.analysis.settings.get", &EmptyParams {})
+    }
+
+    pub fn analysis_settings_set(
+        &mut self,
+        params: &SetAnalysisSettingsParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<AnalysisSettings, ClientError> {
+        self.call_with_key("admin.analysis.settings.set", params, idempotency_key)
+    }
+
+    pub fn analysis_policy_get(
+        &mut self,
+        params: &GetAnalysisPolicyParams,
+    ) -> Result<AnalysisPolicy, ClientError> {
+        self.call("admin.analysis.policy.get", params)
+    }
+
+    pub fn analysis_policy_list(&mut self) -> Result<AnalysisPolicyListResult, ClientError> {
+        self.call("admin.analysis.policy.list", &EmptyParams {})
+    }
+
+    pub fn analysis_policy_set(
+        &mut self,
+        params: &AnalysisPolicy,
+        idempotency_key: Option<&str>,
+    ) -> Result<AnalysisPolicy, ClientError> {
+        self.call_with_key("admin.analysis.policy.set", params, idempotency_key)
+    }
+
+    pub fn analysis_batch_preview(
+        &mut self,
+        params: &AnalysisBatchParams,
+    ) -> Result<AnalysisBatchPreviewResult, ClientError> {
+        self.call("admin.analysis.batch.preview", params)
+    }
+
+    pub fn analysis_batch_submit(
+        &mut self,
+        params: &AnalysisBatchParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<AnalysisBatchSubmitResult, ClientError> {
+        self.call_with_key("admin.analysis.batch.submit", params, idempotency_key)
+    }
+
+    pub fn analysis_coverage(
+        &mut self,
+        params: &AnalysisCoverageParams,
+    ) -> Result<AnalysisCoverageResult, ClientError> {
+        self.call("analysis.coverage", params)
+    }
+
+    pub fn analysis_usage(
+        &mut self,
+        params: &AnalysisUsageParams,
+    ) -> Result<AnalysisUsageResult, ClientError> {
+        self.call("admin.analysis.usage", params)
+    }
 }
 
 fn read_admin_token(runtime_dir: &Path) -> Result<String, ClientError> {

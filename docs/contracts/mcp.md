@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.5 |
+| 版本 | v0.6 |
 | 日期 | 2026-12-17 |
-| 状态 | MVP 接口真源（阶段 1.2 与 1.3a 帧模式；工具表覆盖 MVP 6 个只读工具） |
+| 状态 | 接口真源（阶段 1.2、1.3a 帧模式与 1.3b 分析任务结果；工具表覆盖 MVP 6 个只读工具） |
 | 设计依据 | [设计书 v0.8](../DESIGN.md) · [Core API 契约](./core-api.md) |
 | 实现位置 | `crates/shiori-mcp`（只读 MCP 适配器，独立进程） |
 
@@ -365,7 +365,10 @@
 ```
 
 - 映射 Core `jobs.get`。`structuredContent` 为 `JobView` 原样对象（`job_id`、`kind`、`status`、进度、`attempts`、`owner`、`library_visible`、终态 `result`/`error`）。
-- `content`：一个文本块，摘要状态、进度、尝试次数与逐项结果（`import_commit` 的 `ok`、`asset_id`/`version_id` 或 `error`）。
+- `content`：一个文本块，摘要状态、进度、尝试次数与逐项结果：
+  - `import_commit`：逐项 `ok`、`asset_id`/`version_id` 或 `error`；
+  - `analysis_batch`：`task_kind`、`counts`（`total`/`succeeded`/`failed`/`waiting`/`reused`），以及最多 200 项单元结果（`asset_id`、`version_id`、`frame_key?`、`status`、`wait_reason?`、`error.reason?`、`provider_id?`/`model?`），超过时说明 `items_truncated: true`。等待受限/预算的单元以 `status = "waiting"` 与 `wait_reason` 展示。
+- `analysis_batch` 任务由管理员创建且 `library_visible = true`，任何有效 data 会话均可通过 `get_job` 查看其状态与已稳定的终态结果；未知或不可见任务仍统一 `not_found`。
 - **隔离**：会话只能看到自己创建的任务或库级可见任务（管理员创建、`library_visible = true`）；管理员通道不受此限，但 MCP 只使用 data 会话。不可见任务与不存在任务统一返回 `not_found`（`details = {}`），不泄露存在性。终态稳定：`succeeded`/`partial`/`failed`/`cancelled` 不再改变。
 
 ## 4. 内容块与结构化结果的通用约定
@@ -480,6 +483,7 @@ MVP 构建若尚未实现该工具的映射，则对未知工具名返回工具�
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.6 | 2026-12-17 | 同步 Core API v0.8：`get_job` 支持 `analysis_batch` 结果变体（counts/等待原因/逐单元结果，最多 200 项摘要），管理员创建的库级可见分析批次对 data 会话可见。 |
 | v0.5 | 2026-12-17 | 同步 Core API v0.7 帧模式：预览帧可携带 `source_file`/`rotated`/`trim`/`source_size`/`pivot`，搜索卡片事实可携带 `frame_durations_ms`/`total_duration_ms`；多文件版本的 `content.read` 可按角色读取。 |
 | v0.4 | 2026-12-17 | 统一 `read_content` 分块契约：只有完整文件读取（`offset == 0 && bytes_returned == total_size && !truncated`）且 MIME 为 `image/` 时才产生 image 块，完整合法 UTF-8 文本才内联文本；其他情况在 `structuredContent.data_base64` 返回本次范围字节，完整内联时不重复 `data_base64`；`resources/read` 的 `content_too_large` 提示改用 `read_content` 分块并从 `structuredContent.data_base64` 取得每块。 |
 | v0.3 | 2026-12-17 | 明确会话请求配额统计所有通过鉴权的 data 通道 Core 方法调用，包括适配器内部 `session.info` 复核（`initialize`、`tools/list`、已知工具 `tools/call`）与多步工具调用（`get_previews` 的 `previews.get` + `previews.read`），配置配额时需计入。 |

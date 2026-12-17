@@ -709,32 +709,69 @@ fn get_job(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreErr
             job.library_visible
         ),
     ];
-    if let Some(result) = &job.result
-        && let JobResult::ImportCommit(commit) = result
-    {
-        lines.push(format!(
-            "result: import_commit draft_id={} success={} failure={}",
-            commit.draft_id, commit.success_count, commit.failure_count
-        ));
-        for item in &commit.items {
-            if item.ok {
+    if let Some(result) = &job.result {
+        match result {
+            JobResult::ImportCommit(commit) => {
                 lines.push(format!(
-                    "  item[{}] {} ok asset_id={} version_id={}",
-                    item.index,
-                    item.source,
-                    item.asset_id.as_deref().unwrap_or("-"),
-                    item.version_id.as_deref().unwrap_or("-")
+                    "result: import_commit draft_id={} success={} failure={}",
+                    commit.draft_id, commit.success_count, commit.failure_count
                 ));
-            } else {
-                let error = item
-                    .error
-                    .as_ref()
-                    .map(|error| format!("{}: {}", error.code, error.message))
-                    .unwrap_or_else(|| "unknown error".to_string());
+                for item in &commit.items {
+                    if item.ok {
+                        lines.push(format!(
+                            "  item[{}] {} ok asset_id={} version_id={}",
+                            item.index,
+                            item.source,
+                            item.asset_id.as_deref().unwrap_or("-"),
+                            item.version_id.as_deref().unwrap_or("-")
+                        ));
+                    } else {
+                        let error = item
+                            .error
+                            .as_ref()
+                            .map(|error| format!("{}: {}", error.code, error.message))
+                            .unwrap_or_else(|| "unknown error".to_string());
+                        lines.push(format!(
+                            "  item[{}] {} failed: {error}",
+                            item.index, item.source
+                        ));
+                    }
+                }
+            }
+            JobResult::AnalysisBatch(batch) => {
                 lines.push(format!(
-                    "  item[{}] {} failed: {error}",
-                    item.index, item.source
+                    "result: analysis_batch task_kind={} total={} succeeded={} failed={} waiting={} reused={}",
+                    batch.task_kind.as_str(),
+                    batch.counts.total,
+                    batch.counts.succeeded,
+                    batch.counts.failed,
+                    batch.counts.waiting,
+                    batch.counts.reused
                 ));
+                for item in &batch.items {
+                    let mut parts = vec![format!("  unit {}@{}", item.asset_id, item.version_id)];
+                    if let Some(frame_key) = &item.frame_key {
+                        parts.push(format!("frame={frame_key}"));
+                    }
+                    parts.push(format!("status={}", item.status));
+                    if let Some(wait_reason) = &item.wait_reason {
+                        parts.push(format!("wait_reason={wait_reason}"));
+                    }
+                    if let Some(error) = &item.error {
+                        parts.push(format!("error={}", error.reason));
+                    }
+                    if let Some(provider_id) = &item.provider_id {
+                        parts.push(format!(
+                            "provider={}:{}",
+                            provider_id,
+                            item.model.as_deref().unwrap_or("-")
+                        ));
+                    }
+                    lines.push(parts.join(" "));
+                }
+                if batch.items_truncated {
+                    lines.push("  items truncated to 200".to_string());
+                }
             }
         }
     }

@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
 
 use rusqlite::{Connection, params};
 use serde_json::Value;
@@ -459,10 +458,15 @@ fn collect_files(dir: &Path, output: &mut Vec<PathBuf>) {
 
 fn file_age_seconds(path: &Path) -> Option<u64> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
-    match SystemTime::now().duration_since(modified) {
-        Ok(duration) => Some(duration.as_secs()),
-        Err(_) => Some(0),
-    }
+    let modified_epoch = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    Some(
+        crate::time::now_epoch()
+            .saturating_sub(modified_epoch)
+            .max(0) as u64,
+    )
 }
 
 #[cfg(test)]

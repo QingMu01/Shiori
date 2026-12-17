@@ -464,7 +464,9 @@ fn explicit_atlas_geometry_preview_and_validation() {
         .job_id;
     let job = wait_job(&mut admin, &commit);
     assert_eq!(job.status, JobStatus::Succeeded);
-    let JobResult::ImportCommit(result) = job.result.unwrap();
+    let JobResult::ImportCommit(result) = job.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
     let asset_id = result.items[0].asset_id.clone().unwrap();
     let version_id = result.items[0].version_id.clone().unwrap();
 
@@ -1105,7 +1107,9 @@ fn multiple_named_sequences_and_same_sequence_filters() {
         .expect("commit")
         .job_id;
     let job = wait_job(&mut admin, &job_id);
-    let JobResult::ImportCommit(result) = job.result.unwrap();
+    let JobResult::ImportCommit(result) = job.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
     let asset_id = result.items[0].asset_id.clone().unwrap();
 
     let asset = admin
@@ -1332,7 +1336,9 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
         .job_id;
     let job = wait_job(&mut admin, &job_id);
     assert_eq!(job.status, JobStatus::Succeeded);
-    let JobResult::ImportCommit(result) = job.result.unwrap();
+    let JobResult::ImportCommit(result) = job.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
     let seq_asset_id = result.items[0].asset_id.clone().unwrap();
     let atlas_asset_id = result.items[1].asset_id.clone().unwrap();
 
@@ -1682,7 +1688,9 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
         .expect("commit timed")
         .job_id;
     let job = wait_job(&mut admin, &job_id);
-    let JobResult::ImportCommit(result) = job.result.unwrap();
+    let JobResult::ImportCommit(result) = job.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
     let timed_asset_id = result.items[0].asset_id.clone().unwrap();
     let timed_version_id = result.items[0].version_id.clone().unwrap();
     let timed_asset = admin
@@ -1765,7 +1773,9 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
         .expect("base commit")
         .job_id;
     let base_job = wait_job(&mut admin, &base_job);
-    let JobResult::ImportCommit(base_result) = base_job.result.unwrap();
+    let JobResult::ImportCommit(base_result) = base_job.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
     let base_asset_id = base_result.items[0].asset_id.clone().unwrap();
     let base_version_id = base_result.items[0].version_id.clone().unwrap();
 

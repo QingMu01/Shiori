@@ -7,11 +7,16 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use shiori_api::{
-    AddImportRootParams, ApiClient, CapabilityTier, ClientError, GetJobParams, ImportCommitParams,
-    ImportCommitResult, ImportPlanResult, IssueSessionParams, JobView, PreviewBackground,
-    PreviewKind, PreviewManifest, PreviewReadParams, PreviewReadResult, PreviewsGetParams,
-    PrincipalKind, PrincipalRef, RefreshSessionParams, RemoveImportRootParams, RevokeSessionParams,
-    SessionListParams, SetTierParams,
+    AddImportRootParams, AnalysisBatchParams, AnalysisBatchPreviewResult,
+    AnalysisBatchSubmitResult, AnalysisCoverageParams, AnalysisCoverageResult, AnalysisPolicy,
+    AnalysisPolicyListResult, AnalysisProviderKind, AnalysisTrigger, AnalysisUsageParams,
+    AnalysisUsageResult, AnalysisWindow, ApiClient, CapabilityTier, ClientError,
+    GetAnalysisPolicyParams, GetJobParams, ImportCommitParams, ImportCommitResult,
+    ImportPlanResult, IssueSessionParams, JobView, PreviewBackground, PreviewKind, PreviewManifest,
+    PreviewReadParams, PreviewReadResult, PreviewsGetParams, PrincipalKind, PrincipalRef,
+    RefreshSessionParams, RemoveAnalysisProviderParams, RemoveImportRootParams,
+    RevokeSessionParams, SessionListParams, SetAnalysisProviderParams, SetAnalysisSettingsParams,
+    SetTierParams, TaskKind,
 };
 
 #[derive(Parser)]
@@ -56,6 +61,11 @@ enum Commands {
     Preview {
         #[command(subcommand)]
         command: PreviewCommands,
+    },
+    /// Manage model analysis providers, settings, policies, batches and coverage
+    Analysis {
+        #[command(subcommand)]
+        command: AnalysisCommands,
     },
 }
 
@@ -163,6 +173,130 @@ enum JobCommands {
     Get {
         #[arg(long)]
         job_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnalysisCommands {
+    /// Configure analysis model providers
+    Provider {
+        #[command(subcommand)]
+        command: AnalysisProviderCommands,
+    },
+    /// Read or update library-wide analysis settings
+    Settings {
+        #[command(subcommand)]
+        command: AnalysisSettingsCommands,
+    },
+    /// Read or update per-task analysis policies
+    Policy {
+        #[command(subcommand)]
+        command: AnalysisPolicyCommands,
+    },
+    /// Preview an analysis batch without writing or calling providers
+    Preview {
+        #[arg(long, value_name = "semantic_analysis|text_embedding|visual_embedding")]
+        task_kind: String,
+        #[arg(long = "asset-id", value_delimiter = ',')]
+        asset_ids: Vec<String>,
+        #[arg(long)]
+        retry_failed: bool,
+    },
+    /// Submit an analysis batch job
+    Submit {
+        #[arg(long, value_name = "semantic_analysis|text_embedding|visual_embedding")]
+        task_kind: String,
+        #[arg(long = "asset-id", value_delimiter = ',')]
+        asset_ids: Vec<String>,
+        #[arg(long)]
+        retry_failed: bool,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Show analysis coverage for active assets
+    Coverage {
+        #[arg(long = "asset-id", value_delimiter = ',')]
+        asset_ids: Vec<String>,
+    },
+    /// Show analysis usage ledger and daily budget
+    Usage {
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        day: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnalysisProviderCommands {
+    /// Add or update a provider (API key comes from an environment variable name)
+    Set {
+        #[arg(long)]
+        provider_id: String,
+        #[arg(long, default_value = "http_json")]
+        kind: String,
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long, value_delimiter = ',')]
+        capabilities: Vec<String>,
+        #[arg(long)]
+        cost_cents_per_call: u64,
+        #[arg(long)]
+        api_key_env: Option<String>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_name = "true|false")]
+        enabled: Option<bool>,
+    },
+    /// List configured providers (never returns secret values)
+    List,
+    /// Remove a provider while keeping existing derived results
+    Remove {
+        #[arg(long)]
+        provider_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnalysisSettingsCommands {
+    /// Show analysis settings
+    Get,
+    /// Update analysis settings
+    Set {
+        #[arg(long)]
+        timezone: Option<String>,
+        #[arg(long)]
+        daily_budget_cents: Option<u64>,
+        #[arg(long)]
+        max_concurrency: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnalysisPolicyCommands {
+    /// Show one task policy
+    Get {
+        #[arg(long, value_name = "semantic_analysis|text_embedding|visual_embedding")]
+        task_kind: String,
+    },
+    /// List all task policies
+    List,
+    /// Update one task policy
+    Set {
+        #[arg(long, value_name = "semantic_analysis|text_embedding|visual_embedding")]
+        task_kind: String,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_name = "true|false")]
+        enabled: Option<bool>,
+        #[arg(long, value_name = "auto|manual|scheduled")]
+        trigger: String,
+        #[arg(long = "window", alias = "windows", value_name = "HH:MM-HH:MM")]
+        windows: Vec<String>,
+        #[arg(long)]
+        provider_id: Option<String>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_name = "true|false")]
+        outbound_authorized: Option<bool>,
     },
 }
 
@@ -277,6 +411,7 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
         Commands::Job { command } => match command {
             JobCommands::Get { job_id } => cmd_job_get(&runtime_dir, cli.json, job_id),
         },
+        Commands::Analysis { command } => cmd_analysis(&runtime_dir, cli.json, command),
         Commands::Preview { command } => match command {
             PreviewCommands::Get {
                 asset_id,
@@ -1297,4 +1432,473 @@ fn cmd_preview_read(
         }
     }
     Ok(())
+}
+
+fn parse_task_kind_arg(value: &str) -> Result<TaskKind, CliError> {
+    match value {
+        "semantic_analysis" => Ok(TaskKind::SemanticAnalysis),
+        "text_embedding" => Ok(TaskKind::TextEmbedding),
+        "visual_embedding" => Ok(TaskKind::VisualEmbedding),
+        other => Err(CliError::new(format!(
+            "unknown task_kind `{other}`; expected semantic_analysis, text_embedding or visual_embedding"
+        ))),
+    }
+}
+
+fn parse_provider_kind(value: &str) -> Result<AnalysisProviderKind, CliError> {
+    match value {
+        "http_json" => Ok(AnalysisProviderKind::HttpJson),
+        other => Err(CliError::new(format!(
+            "unknown provider kind `{other}`; expected http_json"
+        ))),
+    }
+}
+
+fn parse_trigger(value: &str) -> Result<AnalysisTrigger, CliError> {
+    match value {
+        "auto" => Ok(AnalysisTrigger::Auto),
+        "manual" => Ok(AnalysisTrigger::Manual),
+        "scheduled" => Ok(AnalysisTrigger::Scheduled),
+        other => Err(CliError::new(format!(
+            "unknown trigger `{other}`; expected auto, manual or scheduled"
+        ))),
+    }
+}
+
+fn parse_windows(values: &[String]) -> Result<Vec<AnalysisWindow>, CliError> {
+    let mut windows = Vec::with_capacity(values.len());
+    for value in values {
+        let Some((start, end)) = value.split_once('-') else {
+            return Err(CliError::new(format!(
+                "window `{value}` must use HH:MM-HH:MM"
+            )));
+        };
+        windows.push(AnalysisWindow {
+            start_local: start.to_string(),
+            end_local: end.to_string(),
+        });
+    }
+    Ok(windows)
+}
+
+fn cmd_analysis(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: AnalysisCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        AnalysisCommands::Provider { command } => match command {
+            AnalysisProviderCommands::Set {
+                provider_id,
+                kind,
+                endpoint,
+                model,
+                version,
+                capabilities,
+                cost_cents_per_call,
+                api_key_env,
+                enabled,
+            } => {
+                let capabilities = capabilities
+                    .iter()
+                    .map(|value| parse_task_kind_arg(value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let params = SetAnalysisProviderParams {
+                    provider_id,
+                    kind: parse_provider_kind(&kind)?,
+                    endpoint,
+                    model,
+                    version,
+                    capabilities,
+                    cost_cents_per_call,
+                    api_key_env,
+                    enabled,
+                };
+                let result = client
+                    .analysis_provider_set(&params, None)
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&result)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    println!(
+                        "Provider {} configured: {} {}@{} enabled={} cost={}c",
+                        result.provider.provider_id,
+                        result.provider.kind.as_str(),
+                        result.provider.model,
+                        result.provider.version,
+                        result.provider.enabled,
+                        result.provider.cost_cents_per_call
+                    );
+                }
+                Ok(())
+            }
+            AnalysisProviderCommands::List => {
+                let result = client
+                    .analysis_provider_list()
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&result)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else if result.providers.is_empty() {
+                    println!("No analysis providers configured");
+                } else {
+                    for provider in &result.providers {
+                        println!(
+                            "{} kind={} {}@{} capabilities={:?} cost={}c enabled={} api_key_env={}",
+                            provider.provider_id,
+                            provider.kind.as_str(),
+                            provider.model,
+                            provider.version,
+                            provider.capabilities,
+                            provider.cost_cents_per_call,
+                            provider.enabled,
+                            provider.api_key_env.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+                Ok(())
+            }
+            AnalysisProviderCommands::Remove { provider_id } => {
+                let result = client
+                    .analysis_provider_remove(&RemoveAnalysisProviderParams { provider_id }, None)
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&result)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    println!("Provider {} removed={}", result.provider_id, result.removed);
+                }
+                Ok(())
+            }
+        },
+        AnalysisCommands::Settings { command } => match command {
+            AnalysisSettingsCommands::Get => {
+                let settings = client
+                    .analysis_settings_get()
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&settings)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    println!("Timezone: {}", settings.timezone);
+                    println!("Daily budget: {} cents", settings.daily_budget_cents);
+                    println!("Max concurrency: {}", settings.max_concurrency);
+                }
+                Ok(())
+            }
+            AnalysisSettingsCommands::Set {
+                timezone,
+                daily_budget_cents,
+                max_concurrency,
+            } => {
+                let params = SetAnalysisSettingsParams {
+                    timezone,
+                    daily_budget_cents,
+                    max_concurrency,
+                };
+                let settings = client
+                    .analysis_settings_set(&params, None)
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&settings)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    println!(
+                        "Timezone: {}  Daily budget: {} cents  Max concurrency: {}",
+                        settings.timezone, settings.daily_budget_cents, settings.max_concurrency
+                    );
+                }
+                Ok(())
+            }
+        },
+        AnalysisCommands::Policy { command } => match command {
+            AnalysisPolicyCommands::Get { task_kind } => {
+                let policy = client
+                    .analysis_policy_get(&GetAnalysisPolicyParams {
+                        task_kind: parse_task_kind_arg(&task_kind)?,
+                    })
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&policy)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    println!(
+                        "{} enabled={} trigger={:?} outbound_authorized={} provider_id={}",
+                        policy.task_kind.as_str(),
+                        policy.enabled,
+                        policy.trigger,
+                        policy.outbound_authorized,
+                        policy.provider_id.as_deref().unwrap_or("-")
+                    );
+                }
+                Ok(())
+            }
+            AnalysisPolicyCommands::List => {
+                let result: AnalysisPolicyListResult = client
+                    .analysis_policy_list()
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&result)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    for policy in &result.policies {
+                        println!(
+                            "{} enabled={} trigger={:?} outbound_authorized={} provider_id={}",
+                            policy.task_kind.as_str(),
+                            policy.enabled,
+                            policy.trigger,
+                            policy.outbound_authorized,
+                            policy.provider_id.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+                Ok(())
+            }
+            AnalysisPolicyCommands::Set {
+                task_kind,
+                enabled,
+                trigger,
+                windows,
+                provider_id,
+                outbound_authorized,
+            } => {
+                let task_kind = parse_task_kind_arg(&task_kind)?;
+                let trigger = parse_trigger(&trigger)?;
+                let windows = if windows.is_empty() {
+                    None
+                } else {
+                    Some(parse_windows(&windows)?)
+                };
+                let params = AnalysisPolicy {
+                    task_kind,
+                    enabled: enabled.unwrap_or(false),
+                    trigger,
+                    windows,
+                    provider_id,
+                    outbound_authorized: outbound_authorized.unwrap_or(false),
+                };
+                let policy = client
+                    .analysis_policy_set(&params, None)
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&policy)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    println!(
+                        "{} enabled={} trigger={:?} outbound_authorized={} provider_id={}",
+                        policy.task_kind.as_str(),
+                        policy.enabled,
+                        policy.trigger,
+                        policy.outbound_authorized,
+                        policy.provider_id.as_deref().unwrap_or("-")
+                    );
+                }
+                Ok(())
+            }
+        },
+        AnalysisCommands::Preview {
+            task_kind,
+            asset_ids,
+            retry_failed,
+        } => {
+            let params = AnalysisBatchParams {
+                task_kind: parse_task_kind_arg(&task_kind)?,
+                asset_ids: if asset_ids.is_empty() {
+                    None
+                } else {
+                    Some(asset_ids)
+                },
+                retry_failed: Some(retry_failed),
+            };
+            let result: AnalysisBatchPreviewResult = client
+                .analysis_batch_preview(&params)
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!("Task: {}", result.task_kind.as_str());
+                println!(
+                    "Eligible assets: {}  pending units: {}  reusable: {}  restricted: {}",
+                    result.eligible_assets,
+                    result.pending_units,
+                    result.reusable_units,
+                    result.restricted_units
+                );
+                println!(
+                    "Estimated calls: {}  estimated cost: {} cents",
+                    result.estimated_calls, result.estimated_cost_cents
+                );
+                if let Some(reason) = &result.wait_reason {
+                    println!("Wait reason: {reason}");
+                }
+                for excluded in &result.excluded {
+                    println!("Excluded {} ({})", excluded.asset_id, excluded.reason);
+                }
+            }
+            Ok(())
+        }
+        AnalysisCommands::Submit {
+            task_kind,
+            asset_ids,
+            retry_failed,
+            wait,
+            idempotency_key,
+        } => {
+            let params = AnalysisBatchParams {
+                task_kind: parse_task_kind_arg(&task_kind)?,
+                asset_ids: if asset_ids.is_empty() {
+                    None
+                } else {
+                    Some(asset_ids)
+                },
+                retry_failed: Some(retry_failed),
+            };
+            let result: AnalysisBatchSubmitResult = client
+                .analysis_batch_submit(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if wait {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    let job = client
+                        .jobs_get(&GetJobParams {
+                            job_id: result.job_id.clone(),
+                        })
+                        .map_err(|error| CliError::new(client_error_message(error)))?;
+                    if job.status.is_terminal() || Instant::now() >= deadline {
+                        if json_output {
+                            let value = serde_json::to_value(&job).map_err(|error| {
+                                CliError::new(format!("JSON encode failed: {error}"))
+                            })?;
+                            print_json(&value)?;
+                        } else {
+                            print_job_human(&job);
+                        }
+                        if !job.status.is_terminal() {
+                            return Err(CliError::with_code("timed out waiting for job", 1));
+                        }
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!(
+                    "Analysis batch queued: job {} task={} units={} reused={} estimated={}c",
+                    result.job_id,
+                    result.task_kind.as_str(),
+                    result.unit_count,
+                    result.reused_count,
+                    result.estimated_cost_cents
+                );
+            }
+            Ok(())
+        }
+        AnalysisCommands::Coverage { asset_ids } => {
+            let params = AnalysisCoverageParams {
+                asset_ids: if asset_ids.is_empty() {
+                    None
+                } else {
+                    Some(asset_ids)
+                },
+            };
+            let result: AnalysisCoverageResult = client
+                .analysis_coverage(&params)
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!(
+                    "Active assets: {}  authoritative descriptions: {}/{}  machine suggestions: {}/{}",
+                    result.total_active,
+                    result.authoritative_descriptions.covered,
+                    result.authoritative_descriptions.total,
+                    result.machine_suggestions.assets_with_suggestions,
+                    result.machine_suggestions.total
+                );
+                for task in &result.tasks {
+                    println!(
+                        "{} covered={} partial={} waiting={} failed={} pending={} units={} (queued={} running={} succeeded={} failed={} unknown={} skipped={})",
+                        task.task_kind.as_str(),
+                        task.covered_assets,
+                        task.partial_assets,
+                        task.waiting_assets,
+                        task.failed_assets,
+                        task.pending_assets,
+                        task.units_total,
+                        task.units_queued,
+                        task.units_running,
+                        task.units_succeeded,
+                        task.units_failed,
+                        task.units_unknown,
+                        task.units_skipped
+                    );
+                    for (reason, count) in &task.waiting {
+                        println!("  waiting {reason}: {count}");
+                    }
+                }
+                for partial in &result.visual_partial_sequences {
+                    println!(
+                        "partial {}@{} frames {}/{}",
+                        partial.asset_id,
+                        partial.version_id,
+                        partial.processed_frames,
+                        partial.applicable_frames
+                    );
+                }
+            }
+            Ok(())
+        }
+        AnalysisCommands::Usage { day } => {
+            let result: AnalysisUsageResult =
+                client
+                    .analysis_usage(&AnalysisUsageParams { day })
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!(
+                    "Day: {} ({})  budget={}c spent={}c reserved={}c remaining={}c",
+                    result.day,
+                    result.timezone,
+                    result.daily_budget_cents,
+                    result.spent_cents,
+                    result.reserved_cents,
+                    result.remaining_cents
+                );
+                for entry in &result.entries {
+                    println!(
+                        "  {} {} status={} cost={}c provider={} model={}@{}",
+                        entry.created_at,
+                        entry.task_kind.as_str(),
+                        entry.status,
+                        entry.cost_cents,
+                        entry.provider_id,
+                        entry.model,
+                        entry.model_version
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
 }

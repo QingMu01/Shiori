@@ -358,7 +358,9 @@ fn import_plan_commit_and_previews_end_to_end() {
     assert_eq!(job.progress.total, 4);
     assert!(job.owner.session_id.is_none());
     assert!(job.library_visible);
-    let JobResult::ImportCommit(job_result) = job.result.expect("job result");
+    let JobResult::ImportCommit(job_result) = job.result.expect("job result") else {
+        panic!("expected import_commit job result");
+    };
     assert_eq!(job_result.success_count, 4);
     assert_eq!(job_result.failure_count, 0);
     assert_eq!(job_result.items.len(), 4);
@@ -950,7 +952,9 @@ fn import_commit_source_changes_partial_jobs_and_root_removal() {
     let job_a = wait_job(&mut admin, &commit_a.job_id);
     assert_eq!(job_a.status, JobStatus::Partial);
     assert_eq!(job_a.progress.completed, 2);
-    let JobResult::ImportCommit(result) = job_a.result.clone().unwrap();
+    let JobResult::ImportCommit(result) = job_a.result.clone().unwrap() else {
+        panic!("expected import_commit job result");
+    };
     assert_eq!(result.success_count, 1);
     assert_eq!(result.failure_count, 1);
     assert!(!result.items[0].ok);
@@ -1008,7 +1012,9 @@ fn import_commit_source_changes_partial_jobs_and_root_removal() {
         .expect("commit after root removed");
     let job_removed = wait_job(&mut admin, &commit_removed.job_id);
     assert_eq!(job_removed.status, JobStatus::Failed);
-    let JobResult::ImportCommit(result) = job_removed.result.clone().unwrap();
+    let JobResult::ImportCommit(result) = job_removed.result.clone().unwrap() else {
+        panic!("expected import_commit job result");
+    };
     assert_eq!(result.success_count, 0);
     assert_eq!(result.failure_count, 2);
     for item in result.items {
@@ -1048,7 +1054,9 @@ fn import_commit_source_changes_partial_jobs_and_root_removal() {
         .expect("commit deleted source");
     let job_missing = wait_job(&mut admin, &commit_missing.job_id);
     assert_eq!(job_missing.status, JobStatus::Failed);
-    let JobResult::ImportCommit(result) = job_missing.result.unwrap();
+    let JobResult::ImportCommit(result) = job_missing.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
     assert_eq!(
         result.items[0].error.as_ref().unwrap().code,
         ErrorCode::NotFound
@@ -1093,7 +1101,9 @@ fn preview_draft_replay_and_derived_pause_resume() {
         .expect("commit while paused");
     let job = wait_job(&mut admin, &commit.job_id);
     assert_eq!(job.status, JobStatus::Succeeded);
-    let JobResult::ImportCommit(result) = job.result.unwrap();
+    let JobResult::ImportCommit(result) = job.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
     let asset_id = result.items[0].asset_id.clone().unwrap();
     let get = admin
         .previews_get(&PreviewsGetParams {
@@ -1200,6 +1210,7 @@ fn pluggable_processor_switch_and_unavailable() {
     let job = wait_job(&mut admin, &commit.job_id);
     let asset_id = match job.result.unwrap() {
         JobResult::ImportCommit(result) => result.items[0].asset_id.clone().unwrap(),
+        other => panic!("unexpected job result: {other:?}"),
     };
     let default_manifest = admin
         .previews_get(&PreviewsGetParams {
@@ -1778,7 +1789,9 @@ fn import_job_fault_blob_staged_then_restart_recovers() {
     let job = wait_job(&mut admin2, &commit.job_id);
     assert_eq!(job.status, JobStatus::Succeeded);
     assert_eq!(job.progress.completed, 1);
-    let JobResult::ImportCommit(result) = job.result.unwrap();
+    let JobResult::ImportCommit(result) = job.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
     assert_eq!(result.success_count, 1);
     let asset_id = result.items[0].asset_id.clone().unwrap();
     let assets = admin2
@@ -1846,7 +1859,9 @@ fn preview_outbox_fault_replay_produces_single_output() {
         )
         .expect("commit");
     let job = wait_job(&mut admin, &commit.job_id);
-    let JobResult::ImportCommit(result) = job.result.unwrap();
+    let JobResult::ImportCommit(result) = job.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
     let asset_id = result.items[0].asset_id.clone().unwrap();
     let version_id = result.items[0].version_id.clone().unwrap();
     wait_outbox_drained(&library);
@@ -2005,7 +2020,9 @@ fn preview_versions_trash_and_purge_semantics() {
         )
         .expect("commit");
     let job = wait_job(&mut admin, &commit.job_id);
-    let JobResult::ImportCommit(result) = job.result.unwrap();
+    let JobResult::ImportCommit(result) = job.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
     let asset_id = result.items[0].asset_id.clone().unwrap();
     let version1 = result.items[0].version_id.clone().unwrap();
 
@@ -2162,7 +2179,9 @@ fn poison_derived_outbox_does_not_block_later_entries_or_index_rebuild() {
         )
         .expect("commit A");
     let job_a = wait_job(&mut admin, &commit_a.job_id);
-    let JobResult::ImportCommit(result_a) = job_a.result.expect("job A result");
+    let JobResult::ImportCommit(result_a) = job_a.result.expect("job A result") else {
+        panic!("expected import_commit job result");
+    };
     let a_asset = result_a.items[0].asset_id.clone().unwrap();
     let a_version = result_a.items[0].version_id.clone().unwrap();
 
@@ -2212,7 +2231,9 @@ fn poison_derived_outbox_does_not_block_later_entries_or_index_rebuild() {
         )
         .expect("commit D");
     let job_d = wait_job(&mut admin, &commit_d.job_id);
-    let JobResult::ImportCommit(result_d) = job_d.result.expect("job D result");
+    let JobResult::ImportCommit(result_d) = job_d.result.expect("job D result") else {
+        panic!("expected import_commit job result");
+    };
     let d_asset = result_d.items[0].asset_id.clone().unwrap();
     let d_version = result_d.items[0].version_id.clone().unwrap();
 

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::db::{self, CURRENT_SCHEMA_VERSION, Database};
 use crate::error::{StartupError, StartupErrorKind};
 use crate::fsutil;
-use crate::time::now_rfc3339;
+use crate::time::{compact_utc_stamp, now_rfc3339};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LibraryMeta {
@@ -181,7 +181,7 @@ fn backup_before_migration(
 ) -> Result<PathBuf, StartupError> {
     let backups_root = root.join("backups");
     fsutil::ensure_private_dir(&backups_root)?;
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let stamp = compact_utc_stamp();
     let mut name = format!("migration-v{from_version}-to-v{to_version}-{stamp}");
     let mut backup_dir = backups_root.join(&name);
     let mut suffix = 1u32;

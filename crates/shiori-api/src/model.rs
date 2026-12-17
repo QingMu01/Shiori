@@ -638,6 +638,7 @@ impl JobStatus {
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
     ImportCommit,
+    AnalysisBatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

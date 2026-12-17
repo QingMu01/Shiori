@@ -272,7 +272,9 @@ fn import_manifest(
     let job_id = commit.job_id.clone();
     let job = wait_job(admin, &job_id);
     assert_eq!(job.status, JobStatus::Succeeded, "job failed: {job:?}");
-    let JobResult::ImportCommit(result) = job.result.expect("job result");
+    let JobResult::ImportCommit(result) = job.result.expect("job result") else {
+        panic!("expected import_commit job result");
+    };
     let assets = result
         .items
         .iter()

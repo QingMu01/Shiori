@@ -1168,3 +1168,216 @@ fn frame_modes_multifile_and_playback_dtos() {
     }));
     assert_eq!(facts_card.total_duration_ms, Some(200.0));
 }
+
+#[test]
+fn analysis_provider_settings_policy_and_batch_dtos_roundtrip() {
+    let params: SetAnalysisProviderParams = roundtrip(json!({
+        "provider_id": "stub",
+        "kind": "http_json",
+        "endpoint": "http://127.0.0.1:9000/v1",
+        "model": "vision-model",
+        "version": "2026-01",
+        "capabilities": ["semantic_analysis", "visual_embedding"],
+        "cost_cents_per_call": 2,
+        "api_key_env": "SHIORI_PROVIDER_KEY",
+        "enabled": true
+    }));
+    assert_eq!(params.capabilities.len(), 2);
+
+    let provider: SetAnalysisProviderResult = roundtrip(json!({
+        "provider": {
+            "provider_id": "stub",
+            "kind": "http_json",
+            "endpoint": "http://127.0.0.1:9000/v1",
+            "model": "vision-model",
+            "version": "2026-01",
+            "capabilities": ["semantic_analysis", "visual_embedding"],
+            "cost_cents_per_call": 2,
+            "api_key_env": "SHIORI_PROVIDER_KEY",
+            "enabled": true,
+            "updated_at": "2026-12-17T10:00:00Z"
+        }
+    }));
+    assert_eq!(provider.provider.model, "vision-model");
+
+    let _: ListAnalysisProvidersResult = roundtrip(json!({
+        "providers": [{
+            "provider_id": "stub",
+            "kind": "http_json",
+            "endpoint": "http://127.0.0.1:9000/v1",
+            "model": "vision-model",
+            "version": "2026-01",
+            "capabilities": ["semantic_analysis"],
+            "cost_cents_per_call": 2,
+            "enabled": false,
+            "updated_at": "2026-12-17T10:00:00Z"
+        }]
+    }));
+    let _: RemoveAnalysisProviderParams = roundtrip(json!({ "provider_id": "stub" }));
+    let _: RemoveAnalysisProviderResult =
+        roundtrip(json!({ "provider_id": "stub", "removed": true }));
+
+    let _: AnalysisSettings = roundtrip(json!({
+        "timezone": "+08:00",
+        "daily_budget_cents": 10,
+        "max_concurrency": 3
+    }));
+    let _: SetAnalysisSettingsParams = roundtrip(json!({
+        "timezone": "UTC",
+        "daily_budget_cents": 0,
+        "max_concurrency": 1
+    }));
+
+    let policy: AnalysisPolicy = roundtrip(json!({
+        "task_kind": "visual_embedding",
+        "enabled": true,
+        "trigger": "scheduled",
+        "windows": [{ "start_local": "01:00", "end_local": "03:00" }],
+        "provider_id": "stub",
+        "outbound_authorized": true
+    }));
+    assert_eq!(policy.trigger, AnalysisTrigger::Scheduled);
+    let _: AnalysisPolicy = roundtrip(json!({
+        "task_kind": "semantic_analysis",
+        "enabled": true,
+        "trigger": "manual",
+        "provider_id": null,
+        "outbound_authorized": false
+    }));
+    let _: AnalysisPolicyListResult = roundtrip(json!({ "policies": [] }));
+    let _: GetAnalysisPolicyParams = roundtrip(json!({ "task_kind": "text_embedding" }));
+
+    let _: AnalysisBatchParams = roundtrip(json!({
+        "task_kind": "semantic_analysis",
+        "asset_ids": ["018f4c2a-0000-7000-8000-000000000001"],
+        "retry_failed": false
+    }));
+    let preview: AnalysisBatchPreviewResult = roundtrip(json!({
+        "task_kind": "semantic_analysis",
+        "eligible_assets": 3,
+        "pending_units": 3,
+        "reusable_units": 0,
+        "restricted_units": 0,
+        "estimated_calls": 3,
+        "estimated_cost_cents": 6,
+        "excluded": []
+    }));
+    assert_eq!(preview.estimated_calls, 3);
+    let _: AnalysisBatchPreviewResult = roundtrip(json!({
+        "task_kind": "semantic_analysis",
+        "eligible_assets": 3,
+        "pending_units": 0,
+        "reusable_units": 0,
+        "restricted_units": 3,
+        "estimated_calls": 0,
+        "estimated_cost_cents": 0,
+        "wait_reason": "outbound_not_authorized",
+        "excluded": [{ "asset_id": "00000000-0000-0000-0000-000000000000", "reason": "not_found" }]
+    }));
+    let submit: AnalysisBatchSubmitResult = roundtrip(json!({
+        "job_id": "018f4c2a-0000-7000-8000-0000000000bb",
+        "task_kind": "semantic_analysis",
+        "status": "queued",
+        "unit_count": 3,
+        "reused_count": 0,
+        "estimated_cost_cents": 6
+    }));
+    assert_eq!(submit.status, JobStatus::Queued);
+
+    let job_result_encoded =
+        serde_json::to_value(JobResult::AnalysisBatch(AnalysisBatchJobResult {
+            task_kind: TaskKind::VisualEmbedding,
+            counts: AnalysisBatchCounts {
+                total: 2,
+                succeeded: 1,
+                failed: 1,
+                waiting: 0,
+                reused: 0,
+            },
+            items: vec![AnalysisBatchUnitOutcome {
+                asset_id: "018f4c2a-0000-7000-8000-000000000001".to_string(),
+                version_id: "018f4c2a-0000-7000-8000-000000000002".to_string(),
+                frame_key: Some("f00".to_string()),
+                unit_id: Some(5),
+                status: "succeeded".to_string(),
+                wait_reason: None,
+                error: None,
+                provider_id: Some("stub".to_string()),
+                model: Some("vision-model".to_string()),
+            }],
+            items_truncated: false,
+        }))
+        .unwrap();
+    let _: JobResult = roundtrip(job_result_encoded);
+    let job_result_error: JobResult = roundtrip(json!({
+        "analysis_batch": {
+            "task_kind": "visual_embedding",
+            "counts": { "total": 1, "succeeded": 0, "failed": 1, "waiting": 0, "reused": 0 },
+            "items": [{
+                "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+                "version_id": "018f4c2a-0000-7000-8000-000000000002",
+                "status": "failed",
+                "error": { "reason": "provider_http_status", "message": "provider returned a non-2xx status", "http_status": 500 }
+            }],
+            "items_truncated": false
+        }
+    }));
+    assert!(matches!(job_result_error, JobResult::AnalysisBatch(_)));
+
+    let _: AnalysisCoverageParams = roundtrip(json!({ "asset_ids": [] }));
+    let coverage: AnalysisCoverageResult = roundtrip(json!({
+        "total_active": 4,
+        "authoritative_descriptions": { "covered": 1, "total": 4 },
+        "machine_suggestions": { "assets_with_suggestions": 2, "total": 4 },
+        "tasks": [{
+            "task_kind": "visual_embedding",
+            "covered_assets": 1,
+            "partial_assets": 1,
+            "waiting_assets": 1,
+            "failed_assets": 0,
+            "pending_assets": 1,
+            "waiting": { "waiting_budget": 3 },
+            "pending_units": 3,
+            "waiting_budget": 3,
+            "units_total": 7,
+            "units_queued": 3,
+            "units_running": 0,
+            "units_succeeded": 4,
+            "units_failed": 0,
+            "units_unknown": 0,
+            "units_skipped": 0
+        }],
+        "visual_partial_sequences": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "version_id": "018f4c2a-0000-7000-8000-000000000002",
+            "processed_frames": 4,
+            "applicable_frames": 7
+        }]
+    }));
+    assert_eq!(coverage.total_active, 4);
+
+    let _: AnalysisUsageParams = roundtrip(json!({ "day": "2026-12-17" }));
+    let usage: AnalysisUsageResult = roundtrip(json!({
+        "day": "2026-12-17",
+        "timezone": "UTC",
+        "daily_budget_cents": 10,
+        "spent_cents": 4,
+        "reserved_cents": 2,
+        "remaining_cents": 4,
+        "entries": [{
+            "job_id": "018f4c2a-0000-7000-8000-0000000000bb",
+            "task_kind": "visual_embedding",
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "version_id": "018f4c2a-0000-7000-8000-000000000002",
+            "frame_key": "f00",
+            "provider_id": "stub",
+            "model": "vision-model",
+            "model_version": "2026-01",
+            "cost_cents": 2,
+            "status": "succeeded",
+            "created_at": "2026-12-17T10:00:00Z",
+            "settled_at": "2026-12-17T10:00:01Z"
+        }]
+    }));
+    assert_eq!(usage.entries.len(), 1);
+}
