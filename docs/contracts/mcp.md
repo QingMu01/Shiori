@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.9 |
-| 日期 | 2026-12-17 |
-| 状态 | 接口真源（阶段 1.2、1.3a 帧模式、1.3b 分析任务结果与 1.3c 混合检索修订；工具表覆盖 MVP 6 个只读工具） |
+| 版本 | v0.10 |
+| 日期 | 2026-12-18 |
+| 状态 | 接口真源（阶段 1.2、1.3a 帧模式、1.3b 分析任务结果与 1.3c 混合检索定稿；工具表覆盖 MVP 6 个只读工具） |
 | 设计依据 | [设计书 v0.8](../DESIGN.md) · [Core API 契约](./core-api.md) |
 | 实现位置 | `crates/shiori-mcp`（只读 MCP 适配器，独立进程） |
 
@@ -208,7 +208,7 @@
 
 - `structuredContent`：Core `SearchResult` 原样对象（`interpretation`、`items`、`index_generation`、`retrieval`、`has_more`、`next_cursor`、`truncated`、`truncation_reasons`、`suggestions`）。
 - `content` 块顺序：
-  1. 文本摘要块：回显解释后的条件与查询理解（`interpretation` JSON 含 `parsed_constraints`/`effective_filters`/`soft_intents`/`alias_matches`/`frame_stage`/`frame_direction`）、候选数、是否截断/分页、检索方式、覆盖计数（含 `semantic_indexed`/`derived_features_indexed`）与 `retrieval.notes`、`suggestions`；
+  1. 文本摘要块：回显解释后的条件与查询理解（`interpretation` JSON 含 `parsed_constraints`/`effective_filters`/`soft_intents`/`alias_matches`/`frame_stage`/`frame_direction`）、候选数、是否截断/分页、检索方式、覆盖计数（按 `total_active`、`lexical_indexed`、`semantic_indexed`、`derived_features_indexed`、`text_vector_indexed`、`visual_vector_indexed` 六项全部输出）与 `retrieval.notes`、`suggestions`；
   2. 每张 `items[i]` 依次一个文本卡块（紧凑，含 `asset_id`、`version_id`、资产类型、标题/摘要、关键事实、标签、命中理由（含 `semantic`/`derived`/`text_vector`/`visual_vector`/`frame`/`rerank` 新类型）、处理状态、预览引用；帧级卡片额外输出 `result_level: frame`、`frame_key`、`sequence`、`frame_index`、`frame_label`、`time_ms`；若带内联预览，列出 `preview_id`、`kind`、编号到帧键/时间的映射 `label=index+1 -> frame_key @ time_ms`）；
   3. 若该卡有 `inline_preview`，紧跟一个 `{"type":"image","data":"<base64>","mimeType":"image/png"}` 块；
   4. 若该卡有 `preview_ref`，紧跟一个 `resource_link` 块：`{"type":"resource_link","uri":"shiori://preview/<preview_id>","name":"preview <preview_id>","mimeType":"image/png"}`。
@@ -481,11 +481,13 @@ MVP 构建若尚未实现该工具的映射，则对未知工具名返回工具�
 - 适配器对外只暴露契约中定义的稳定 ID（`asset_id`、`version_id`、`preview_id`、`job_id`）与版本化帧引用（`asset_id` + `version_id` + `frame_key` + 可选 `sequence`）；不暴露数据库行、内部索引条目或库内路径。
 - 旧版本客户端可能缓存旧 `tools/list`；旧列表中的工具调用仍经 Core 校验。会话档位变化或会话撤销后，旧工具列表不能绕过检查。
 - 未来新增工具时，本文件、Core API 契约、设计书 §7.2 与 `shiori-api` DTO 必须一起更新；MVP 阶段只实现本文件的 6 个只读工具，不提前暴露其他工具。
+- 枚举值扩展遵循 Core API 契约 §1 的兼容策略：文本块中的命中理由、检索方式等已知值以 snake_case 输出（如 `text_vector`、`visual_vector`、`frame_index`、`query_embedding`），来自较新 Core 的未知枚举值映射并输出为 `unknown`，不得导致工具调用失败；`structuredContent` 保持 Core 原始 JSON。
 
 ## 8. 变更记录
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.10 | 2026-12-18 | 同步 Core API v0.12：`search_assets` 文本摘要块明确并完整输出六项覆盖计数（新增 `semantic_indexed` 与 `derived_features_indexed`）；命中理由/检索方式等枚举已知值统一 snake_case，未知枚举值按兼容策略安全输出 `unknown`；同步单字中文/软意图查询、游标预校验、帧级 Top-K/空帧策略契约。 |
 | v0.9 | 2026-12-17 | 同步 Core API v0.11：`search_assets` 增加可选 `result_level`（`asset`/`frame`，默认 `asset`）；文本卡块支持帧级卡片标识（`result_level`/`frame_key`/`sequence`/`frame_index`/`frame_label`/`time_ms`）、新增命中理由类型（`derived`/`text_vector`/`visual_vector`/`rerank`）、查询理解字段与 `retrieval` 覆盖/说明/建议；资源链接与编号预览映射保持兼容。 |
 | v0.8 | 2026-12-17 | 同步 Core API v0.10：`get_job` 的 `analysis_batch` 逐项 `wait_reason` 与 `error.reason` 仅暴露稳定契约值（等待原因 7 项；错误含 provider 失败、`input_changed`/`version_changed`/`asset_not_active`、`result_unknown`、`input_unavailable`、`unit_missing`/`result_missing`）；等待单元在作业非终态期间保持 pending 并在终态可输出 `waiting`，终态结果不变。 |
 | v0.7 | 2026-12-17 | 同步 Core API v0.9：`read_content` 增加可选 `ordinal`（默认 0）并在 `structuredContent` 返回；内容资源 URI 接受可选第 4 段 `{ordinal}`（三段默认 0），`resource_link`/`resource_uri` 仅在非 0 时附第 4 段；`_meta.shiori` 增加 `ordinal`；预览文本卡片在非 0 时显示 `source_file_ordinal`。 |

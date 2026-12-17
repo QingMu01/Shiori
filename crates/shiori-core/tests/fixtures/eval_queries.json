@@ -5,62 +5,180 @@
     {
       "key": "n_gray_up_bottom",
       "group": "neutral",
-      "summary": "gray-white upward burst anchored at bottom; 7 frames, 12fps, once, transparent"
+      "summary": "gray-white upward burst anchored at bottom; 7 frames, 12fps, once, transparent",
+      "metadata": {},
+      "structure": {
+        "mode": "grid",
+        "playback_frame_count": 7,
+        "fps": 12.0,
+        "loop": false
+      }
     },
     {
       "key": "n_red_up",
       "group": "neutral",
-      "summary": "red upward burst; color distractor"
+      "summary": "red upward burst; color distractor",
+      "metadata": {},
+      "structure": {
+        "mode": "grid",
+        "playback_frame_count": 7,
+        "fps": 12.0,
+        "loop": false
+      }
     },
     {
       "key": "n_blue_up",
       "group": "neutral",
-      "summary": "blue upward burst; color distractor"
+      "summary": "blue upward burst; color distractor",
+      "metadata": {},
+      "structure": {
+        "mode": "grid",
+        "playback_frame_count": 7,
+        "fps": 12.0,
+        "loop": false
+      }
     },
     {
       "key": "n_gray_down",
       "group": "neutral",
-      "summary": "gray-white downward burst; direction distractor"
+      "summary": "gray-white downward burst; direction distractor",
+      "metadata": {},
+      "structure": {
+        "mode": "grid",
+        "playback_frame_count": 7,
+        "fps": 12.0,
+        "loop": false
+      }
     },
     {
       "key": "n_gray_up_top",
       "group": "neutral",
-      "summary": "gray-white upward burst anchored at top; position distractor"
+      "summary": "gray-white upward burst anchored at top; position distractor",
+      "metadata": {},
+      "structure": {
+        "mode": "grid",
+        "playback_frame_count": 7,
+        "fps": 12.0,
+        "loop": false
+      }
     },
     {
       "key": "n_gray_up_8f_loop",
       "group": "neutral",
-      "summary": "gray-white upward burst 8 frames looping; timing distractor"
+      "summary": "gray-white upward burst 8 frames looping; timing distractor",
+      "metadata": {},
+      "structure": {
+        "mode": "grid",
+        "playback_frame_count": 8,
+        "fps": 12.0,
+        "loop": true
+      }
     },
     {
       "key": "n_gray_up_24fps",
       "group": "neutral",
-      "summary": "gray-white upward burst 24fps; timing distractor"
+      "summary": "gray-white upward burst 24fps; timing distractor",
+      "metadata": {},
+      "structure": {
+        "mode": "grid",
+        "playback_frame_count": 7,
+        "fps": 24.0,
+        "loop": false
+      }
     },
     {
       "key": "n_opaque_static",
       "group": "neutral",
-      "summary": "opaque gray-white static image; opacity/timing distractor"
+      "summary": "opaque gray-white static image; opacity/timing distractor",
+      "metadata": {},
+      "structure": {
+        "mode": "single",
+        "playback_frame_count": null,
+        "fps": null,
+        "loop": null
+      }
     },
     {
       "key": "named_upward",
       "group": "named",
-      "summary": "向上爆发 named gray-white upward burst"
+      "summary": "向上爆发 named gray-white upward burst",
+      "metadata": {
+        "title": "向上爆发",
+        "summary": "灰白能量向上爆发特效，适合角色脚下",
+        "description": "向上爆发系列，灰白能量向上展开。",
+        "tags": [
+          "向上爆发",
+          "灰白",
+          "爆发"
+        ]
+      },
+      "structure": {
+        "mode": "grid",
+        "playback_frame_count": 7,
+        "fps": 12.0,
+        "loop": false
+      }
     },
     {
       "key": "named_en",
       "group": "named",
-      "summary": "Upward Burst named gray-white upward burst"
+      "summary": "Upward Burst named gray-white upward burst",
+      "metadata": {
+        "title": "Upward Burst",
+        "summary": "Gray white upward burst effect",
+        "description": "Upward burst effect for under character feet",
+        "tags": [
+          "upward burst",
+          "gray white",
+          "burst"
+        ]
+      },
+      "structure": {
+        "mode": "grid",
+        "playback_frame_count": 4,
+        "fps": 12.0,
+        "loop": false
+      }
     },
     {
       "key": "named_red",
       "group": "named",
-      "summary": "赤红下坠 named red downward burst"
+      "summary": "赤红下坠 named red downward burst",
+      "metadata": {
+        "title": "赤红下坠",
+        "summary": "红色向下坠落爆发",
+        "description": "赤红下坠受击反馈。",
+        "tags": [
+          "赤红",
+          "下坠",
+          "受击"
+        ]
+      },
+      "structure": {
+        "mode": "grid",
+        "playback_frame_count": 4,
+        "fps": 12.0,
+        "loop": true
+      }
     },
     {
       "key": "named_series",
       "group": "named",
-      "summary": "星火系列 named blue asset"
+      "summary": "星火系列 named blue asset",
+      "metadata": {
+        "title": "星火",
+        "description": "星火系列蓝色特效",
+        "tags": [
+          "星火",
+          "蓝色"
+        ]
+      },
+      "structure": {
+        "mode": "grid",
+        "playback_frame_count": 4,
+        "fps": 12.0,
+        "loop": false
+      }
     }
   ],
   "queries": [

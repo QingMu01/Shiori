@@ -595,6 +595,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_analysis_units_queued_scope
 
 const V9_SCHEMA: &str = r#"
 ALTER TABLE search_documents ADD COLUMN semantic_json TEXT NOT NULL DEFAULT '{}';
+INSERT OR REPLACE INTO settings(key, value) VALUES ('search_documents_reconcile', 'true');
 INSERT OR REPLACE INTO controlled_terms(canonical, aliases_json) VALUES
     ('向上爆发', '["upward_burst","upward burst","upward-burst"]'),
     ('灰白', '["gray","grey","gray-white","grey-white","gray white","grey white","white"]'),

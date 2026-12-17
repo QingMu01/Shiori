@@ -950,11 +950,17 @@ fn parse_usage_task_kind(value: &str) -> Option<TaskKind> {
     if let Some(kind) = parse_task_kind(value) {
         return Some(kind);
     }
-    (value == "query_embedding").then_some(TaskKind::QueryEmbedding)
+    Some(match value {
+        "query_embedding" => TaskKind::QueryEmbedding,
+        _ => TaskKind::Unknown,
+    })
 }
 
 fn is_configurable_task(task: TaskKind) -> bool {
-    !matches!(task, TaskKind::QueryEmbedding)
+    matches!(
+        task,
+        TaskKind::SemanticAnalysis | TaskKind::TextEmbedding | TaskKind::VisualEmbedding
+    )
 }
 
 fn default_policy_rows() -> Vec<PolicyRow> {
@@ -1043,6 +1049,13 @@ pub(crate) fn policy_get(state: &CoreState, values: &Value) -> (Result<Value, Ap
     let result = (|| -> Result<Value, ApiError> {
         params::check_known_keys(values, &["task_kind"], "policy get params")?;
         let parsed: GetAnalysisPolicyParams = params::deserialize(values)?;
+        if !is_configurable_task(parsed.task_kind) {
+            return Err(invalid(
+                "task_kind",
+                "invalid_value",
+                "task_kind must be semantic_analysis, text_embedding or visual_embedding",
+            ));
+        }
         let conn = state.db.lock();
         let policy = load_policy(&conn, parsed.task_kind)?;
         serde_json::to_value(policy.to_api())
@@ -1733,7 +1746,7 @@ fn asset_unit_specs(
             }
             Ok(specs)
         }
-        TaskKind::QueryEmbedding => Ok(Vec::new()),
+        TaskKind::QueryEmbedding | TaskKind::Unknown => Ok(Vec::new()),
     }
 }
 
@@ -3200,7 +3213,7 @@ fn current_unit_digest(
             let identity = provider.identity();
             Ok(Some(visual_digest_for(version, &frame, &identity)?))
         }
-        TaskKind::QueryEmbedding => Ok(None),
+        TaskKind::QueryEmbedding | TaskKind::Unknown => Ok(None),
     }
 }
 
@@ -4322,7 +4335,7 @@ fn prepare_request(
             );
             build_visual_input(state, &version, &reservation.frame_key, &identity)
         }
-        TaskKind::QueryEmbedding => Err(PrepError::NoCall(unit_error(
+        TaskKind::QueryEmbedding | TaskKind::Unknown => Err(PrepError::NoCall(unit_error(
             "input_unavailable",
             "query embeddings are not background analysis units",
         ))),

@@ -184,6 +184,26 @@ struct Snapshot {
     visual_provider_state: &'static str,
 }
 
+struct IndexedSearchDoc {
+    version_id: String,
+    metadata_revision: u64,
+    doc: LexicalDoc,
+    aliases_json: String,
+    semantic_json: String,
+}
+
+fn canonical_json_opt(raw: &str) -> String {
+    serde_json::from_str::<Value>(raw)
+        .map(|value| store::canonical_json(&value))
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+fn canonical_list_json<T: serde::Serialize>(items: &[T]) -> String {
+    serde_json::to_value(items)
+        .map(|value| store::canonical_json(&value))
+        .unwrap_or_else(|_| "[]".to_string())
+}
+
 fn load_alias_groups(conn: &Connection) -> Result<Vec<AliasGroup>, ApiError> {
     let mut statement = db::map_db(
         "controlled terms prepare",
@@ -315,9 +335,14 @@ fn load_candidate_derived(
         conn.query_row(
             "SELECT manifest_json FROM derived_outputs
              WHERE version_id = ?1 AND output_kind = 'version_stats'
+               AND processor_id = ?2 AND processor_version = ?3
                AND manifest_json IS NOT NULL
              ORDER BY generated_at DESC, cache_key DESC LIMIT 1",
-            params![version_id],
+            params![
+                version_id,
+                derived::PROCESSOR_ID,
+                derived::PROCESSOR_VERSION
+            ],
             |row| row.get(0),
         )
         .optional(),
@@ -412,12 +437,13 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         String,
         String,
         String,
+        String,
     )> = {
         let mut statement = db::map_db(
             "search documents prepare",
             conn.prepare(
                 "SELECT asset_id, version_id, metadata_revision, filename, title, summary,
-                        description, tags_json, aliases_json
+                        description, tags_json, aliases_json, semantic_json
                  FROM search_documents ORDER BY asset_id ASC",
             ),
         )?;
@@ -433,12 +459,13 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
                     row.get(6)?,
                     row.get(7)?,
                     row.get(8)?,
+                    row.get(9)?,
                 ))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
         db::map_db("search documents query", rows)?
     };
-    let mut index_docs: HashMap<String, (String, u64, LexicalDoc)> =
+    let mut index_docs: HashMap<String, IndexedSearchDoc> =
         HashMap::with_capacity(index_rows.len());
     for (
         asset_id,
@@ -450,6 +477,7 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         description,
         tags_json,
         aliases_json,
+        semantic_json,
     ) in index_rows
     {
         let tags: Vec<String> = serde_json::from_str(&tags_json)
@@ -458,10 +486,10 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
             .map_err(|error| db::internal_error("search aliases decode", error))?;
         index_docs.insert(
             asset_id,
-            (
+            IndexedSearchDoc {
                 version_id,
-                metadata_revision.max(0) as u64,
-                LexicalDoc {
+                metadata_revision: metadata_revision.max(0) as u64,
+                doc: LexicalDoc {
                     filename,
                     title,
                     summary,
@@ -473,7 +501,9 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
                     semantic_tags: Vec::new(),
                     semantic_scenes: Vec::new(),
                 },
-            ),
+                aliases_json,
+                semantic_json,
+            },
         );
     }
 
@@ -517,16 +547,28 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         if semantic.is_some() {
             semantic_indexed += 1;
         }
+        let expected_aliases_json = serde_json::to_string(&authoritative_doc.aliases)
+            .map_err(|error| db::internal_error("search aliases encode", error))?;
+        let expected_semantic_json = semantic_doc_json(semantic.as_ref())?;
         let mut fresh_index = false;
         let base_doc = match index_docs.get(&asset_id) {
-            Some((indexed_version, indexed_revision, indexed_doc))
-                if *indexed_version == version.version_id
-                    && *indexed_revision == asset.metadata_revision =>
+            Some(indexed)
+                if indexed.version_id == version.version_id
+                    && indexed.metadata_revision == asset.metadata_revision
+                    && indexed.doc.filename == authoritative_doc.filename
+                    && indexed.doc.title == authoritative_doc.title
+                    && indexed.doc.summary == authoritative_doc.summary
+                    && indexed.doc.description == authoritative_doc.description
+                    && indexed.doc.tags == authoritative_doc.tags
+                    && canonical_json_opt(&indexed.aliases_json)
+                        == canonical_json_opt(&expected_aliases_json)
+                    && canonical_json_opt(&indexed.semantic_json)
+                        == canonical_json_opt(&expected_semantic_json) =>
             {
                 fresh_index = true;
-                indexed_doc.clone()
+                indexed.doc.clone()
             }
-            _ => authoritative_doc,
+            _ => authoritative_doc.clone(),
         };
         let doc = apply_semantic_to_doc(base_doc, semantic.as_ref());
         if fresh_index {
@@ -1986,6 +2028,7 @@ fn extract_terms(residual: &str, groups: &[AliasGroup]) -> (Vec<String>, Vec<Ali
         }
         if has_cjk(&token) {
             let chars: Vec<char> = token.chars().flat_map(|ch| ch.to_lowercase()).collect();
+            let token_is_single_char = chars.len() == 1;
             let mut i = 0;
             let mut unknown = String::new();
             let flush = |unknown: &mut String, terms: &mut Vec<String>| {
@@ -1994,7 +2037,11 @@ fn extract_terms(residual: &str, groups: &[AliasGroup]) -> (Vec<String>, Vec<Ali
                 if value.is_empty() || is_stopword(&value) {
                     return;
                 }
-                if has_cjk(&value) && value.chars().count() < 2 {
+                // A single CJK character is kept when the query token itself is
+                // a standalone character (e.g. color words "红"/"灰"); leftover
+                // single characters inside a longer segmented token (e.g. "色"
+                // after matching "灰白") remain noise.
+                if has_cjk(&value) && value.chars().count() < 2 && !token_is_single_char {
                     return;
                 }
                 push_term(terms, &value);
@@ -3304,6 +3351,9 @@ fn sequence_time_ms(sequence: &SequenceView, position: usize) -> Option<f64> {
     )
 }
 
+/// Frame-level search candidates: non-empty frames from the matched/default
+/// sequence (or all non-empty FrameMap slots). Empty slots remain part of
+/// FrameMap/Sequence/preview identity but are excluded from frame retrieval.
 fn candidate_frames(
     candidate: &Candidate,
     matched_sequence: Option<&str>,
@@ -3328,6 +3378,8 @@ fn candidate_frames(
             let Some(frame) = frame_lookup(version, frame_key) else {
                 continue;
             };
+            // Empty slots stay in FrameMap, Sequence and previews, but are
+            // not searchable frame candidates (no pixels/vectors/features).
             if frame.empty {
                 continue;
             }
@@ -3493,8 +3545,8 @@ fn color_intent_matches(intent: &str, colors: &[String]) -> Option<String> {
         let color_lower = color.to_lowercase();
         let matched = match intent {
             "gray-white" => matches!(color_lower.as_str(), "gray" | "white" | "gray-white"),
-            "gray" => color_lower == "gray",
-            "white" => color_lower == "white",
+            "gray" => matches!(color_lower.as_str(), "gray" | "white" | "gray-white"),
+            "white" => matches!(color_lower.as_str(), "white" | "gray-white"),
             _ => color_lower == intent,
         };
         if matched {
@@ -3677,6 +3729,119 @@ fn intent_evidence(
         }
     }
     (score, reasons)
+}
+
+/// Candidate generation for intents that do not produce lexical tokens (for
+/// example a single CJK color word): match soft intents against current
+/// derived features and semantic/authoritative text. Only used when the query
+/// is intent-only or consists solely of single CJK terms so normal multi-term
+/// queries keep their lexical/vector candidate set unchanged.
+fn soft_intent_route_reasons(
+    candidate: &Candidate,
+    understanding: &Understanding,
+) -> Vec<HitReason> {
+    let mut reasons = Vec::new();
+    let mut colors: Vec<String> = candidate
+        .derived
+        .as_ref()
+        .map(|derived| derived.dominant_colors.clone())
+        .unwrap_or_default();
+    if let Some(derived) = &candidate.derived {
+        for frame in &derived.frames {
+            for color in &frame.dominant_colors {
+                if !colors.contains(color) {
+                    colors.push(color.clone());
+                }
+            }
+        }
+    }
+    let motion = candidate
+        .derived
+        .as_ref()
+        .map(|derived| derived.motion_direction.as_str())
+        .unwrap_or("");
+    let auth_text = authoritative_text(&candidate.doc);
+    let sem_text = semantic_text(&candidate.doc);
+    let all_text = combined_text(&candidate.doc);
+    for intent in &understanding.soft_intents {
+        match intent.kind.as_str() {
+            "color" => {
+                if let Some(matched) = color_intent_matches(&intent.value, &colors) {
+                    reasons.push(hit_reason(
+                        HitReasonKind::Derived,
+                        "derived.dominant_colors",
+                        format!(
+                            "dominant colors include {matched} for color intent {}",
+                            intent.value
+                        ),
+                    ));
+                } else if !all_text.is_empty()
+                    && text_contains_intent(&all_text, &intent.value, &intent.term)
+                {
+                    reasons.push(hit_reason(
+                        HitReasonKind::Derived,
+                        "soft_intent",
+                        format!("text matches color intent {}", intent.value),
+                    ));
+                }
+            }
+            "direction" => {
+                if motion == intent.value {
+                    reasons.push(hit_reason(
+                        HitReasonKind::Derived,
+                        "derived.motion_direction",
+                        format!("derived motion direction {} matches intent", intent.value),
+                    ));
+                } else if !all_text.is_empty()
+                    && text_contains_intent(&all_text, &intent.value, &intent.term)
+                {
+                    reasons.push(hit_reason(
+                        HitReasonKind::Derived,
+                        "soft_intent",
+                        format!("direction intent {} matched text evidence", intent.value),
+                    ));
+                }
+            }
+            "scenario" | "effect" | "usage" | "style" => {
+                if !sem_text.is_empty()
+                    && text_contains_intent(&sem_text, &intent.value, &intent.term)
+                {
+                    reasons.push(hit_reason(
+                        HitReasonKind::Semantic,
+                        "semantic_summary",
+                        format!(
+                            "semantic evidence matches {} intent {}",
+                            intent.kind, intent.value
+                        ),
+                    ));
+                } else if !auth_text.is_empty()
+                    && text_contains_intent(&auth_text, &intent.value, &intent.term)
+                {
+                    reasons.push(hit_reason(
+                        HitReasonKind::Derived,
+                        "soft_intent",
+                        format!(
+                            "authoritative text matches {} intent {}",
+                            intent.kind, intent.value
+                        ),
+                    ));
+                }
+            }
+            "stage" => {
+                let has_stage = derived_stage_frame(candidate, &intent.value).is_some()
+                    || semantic_stage_frame(candidate, &intent.value).is_some();
+                if has_stage {
+                    reasons.push(hit_reason(
+                        HitReasonKind::Frame,
+                        "stage_intent",
+                        format!("query requests {} frame", intent.value),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    reasons
 }
 
 fn clamp_evidence(score: f64) -> f64 {
@@ -3868,6 +4033,20 @@ fn build_frame_card(
 
 fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
     let parsed = parse_search_params(values)?;
+    // Validate cursor framing and bindings before loading a snapshot or
+    // issuing any paid query embedding; only the offset bound needs the
+    // candidate count.
+    let cursor_offset = match &parsed.cursor {
+        None => 0u64,
+        Some(cursor) => decode_cursor(
+            state.library_id(),
+            cursor,
+            &parsed.query,
+            &parsed.filters,
+            parsed.limit,
+            parsed.result_level,
+        )?,
+    };
     let snapshot = {
         let conn = state.db.lock();
         load_snapshot(&conn)?
@@ -3964,7 +4143,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     }
                 }
             }
-            if hits.is_empty() && dimension_mismatch {
+            if dimension_mismatch {
                 push_unique(
                     &mut notes,
                     &format!(
@@ -4002,7 +4181,8 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
     }
 
     // Visual vector route. Asset-level uses each asset's best frame; frame-level
-    // ranks frame hits globally before pagination.
+    // ranks frame hits globally before pagination and only keeps the route's
+    // Top-K frames (no asset-level fallback).
     let mut visual_asset_ranks: HashMap<usize, usize> = HashMap::new();
     let mut visual_asset_best: HashMap<usize, (String, f64)> = HashMap::new();
     let mut visual_asset_reasons: HashMap<usize, HitReason> = HashMap::new();
@@ -4037,7 +4217,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     }
                 }
             }
-            if frame_hits.is_empty() && dimension_mismatch {
+            if dimension_mismatch {
                 push_unique(
                     &mut notes,
                     &format!(
@@ -4057,49 +4237,6 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     })
                     .then_with(|| left.1.cmp(&right.1))
             });
-            for (candidate_index, frame_key, similarity) in &frame_hits {
-                let replace = visual_asset_best
-                    .get(candidate_index)
-                    .map(|(current_key, current_sim)| {
-                        similarity > current_sim
-                            || (similarity == current_sim && frame_key < current_key)
-                    })
-                    .unwrap_or(true);
-                if replace {
-                    visual_asset_best.insert(*candidate_index, (frame_key.clone(), *similarity));
-                }
-            }
-            let mut asset_hits: Vec<(usize, String, f64)> = visual_asset_best
-                .iter()
-                .map(|(index, (key, similarity))| (*index, key.clone(), *similarity))
-                .collect();
-            asset_hits.sort_by(|left, right| {
-                right.2.total_cmp(&left.2).then_with(|| {
-                    snapshot.candidates[left.0]
-                        .asset_id
-                        .cmp(&snapshot.candidates[right.0].asset_id)
-                })
-            });
-            if asset_hits.len() > route_top_k {
-                route_truncated = true;
-            }
-            for (position, (candidate_index, frame_key, similarity)) in
-                asset_hits.into_iter().take(route_top_k).enumerate()
-            {
-                visual_used = true;
-                visual_asset_ranks.insert(candidate_index, position + 1);
-                visual_asset_reasons.insert(
-                    candidate_index,
-                    hit_reason(
-                        HitReasonKind::VisualVector,
-                        format!("frame:{frame_key}"),
-                        format!(
-                            "visual embedding similarity {:.4} on frame {frame_key}",
-                            similarity
-                        ),
-                    ),
-                );
-            }
             if result_level == SearchResultLevel::Frame {
                 if frame_hits.len() > route_top_k {
                     route_truncated = true;
@@ -4112,10 +4249,85 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     visual_frame_sims.insert((candidate_index, frame_key), similarity);
                 }
             } else {
+                for (candidate_index, frame_key, similarity) in &frame_hits {
+                    let replace = visual_asset_best
+                        .get(candidate_index)
+                        .map(|(current_key, current_sim)| {
+                            similarity > current_sim
+                                || (similarity == current_sim && frame_key < current_key)
+                        })
+                        .unwrap_or(true);
+                    if replace {
+                        visual_asset_best
+                            .insert(*candidate_index, (frame_key.clone(), *similarity));
+                    }
+                }
+                let mut asset_hits: Vec<(usize, String, f64)> = visual_asset_best
+                    .iter()
+                    .map(|(index, (key, similarity))| (*index, key.clone(), *similarity))
+                    .collect();
+                asset_hits.sort_by(|left, right| {
+                    right.2.total_cmp(&left.2).then_with(|| {
+                        snapshot.candidates[left.0]
+                            .asset_id
+                            .cmp(&snapshot.candidates[right.0].asset_id)
+                    })
+                });
+                if asset_hits.len() > route_top_k {
+                    route_truncated = true;
+                }
+                for (position, (candidate_index, frame_key, similarity)) in
+                    asset_hits.into_iter().take(route_top_k).enumerate()
+                {
+                    visual_used = true;
+                    visual_asset_ranks.insert(candidate_index, position + 1);
+                    visual_asset_reasons.insert(
+                        candidate_index,
+                        hit_reason(
+                            HitReasonKind::VisualVector,
+                            format!("frame:{frame_key}"),
+                            format!(
+                                "visual embedding similarity {:.4} on frame {frame_key}",
+                                similarity
+                            ),
+                        ),
+                    );
+                }
                 // Asset-level cards still record best-frame similarity evidence.
                 for (candidate_index, (frame_key, similarity)) in &visual_asset_best {
                     visual_frame_sims.insert((*candidate_index, frame_key.clone()), *similarity);
                 }
+            }
+        }
+    }
+
+    let query_supplied = parsed
+        .query
+        .as_deref()
+        .is_some_and(|query| !query.trim().is_empty());
+    let single_cjk_query = !understanding.terms.is_empty()
+        && understanding
+            .terms
+            .iter()
+            .all(|term| has_cjk(term) && term.chars().count() == 1);
+    let soft_route_enabled = !understanding.soft_intents.is_empty()
+        && (single_cjk_query || understanding.terms.is_empty());
+    let mut soft_routes: HashMap<usize, Vec<HitReason>> = HashMap::new();
+    if soft_route_enabled {
+        for filter in &filtered {
+            let index = filter.candidate_index;
+            let has_route = lex_ranks.contains_key(&index)
+                || text_ranks.contains_key(&index)
+                || visual_asset_ranks.contains_key(&index)
+                || visual_frame_ranks
+                    .keys()
+                    .any(|(candidate_index, _)| *candidate_index == index);
+            if has_route {
+                continue;
+            }
+            let reasons = soft_intent_route_reasons(&snapshot.candidates[index], &understanding);
+            if !reasons.is_empty() {
+                soft_routes.insert(index, reasons);
             }
         }
     }
@@ -4125,14 +4337,25 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             .semantic
             .is_some()
     });
-    let rerank_active = !understanding.terms.is_empty()
+    let rerank_active = (!understanding.terms.is_empty() || !understanding.soft_intents.is_empty())
         && (text_used
             || visual_used
             || result_level == SearchResultLevel::Frame
             || understanding.frame_stage.is_some()
-            || any_semantic);
+            || any_semantic
+            || !soft_routes.is_empty());
 
-    let structured_search = understanding.terms.is_empty() && understanding.soft_intents.is_empty();
+    // A non-empty query that yields neither searchable terms nor intents must
+    // not fall back to returning every active asset; only an omitted/blank
+    // query with structured filters is a structured search.
+    let structured_search =
+        !query_supplied && understanding.terms.is_empty() && understanding.soft_intents.is_empty();
+    if query_supplied && understanding.terms.is_empty() && understanding.soft_intents.is_empty() {
+        push_unique(
+            &mut notes,
+            "query produced no searchable terms or soft intents",
+        );
+    }
 
     let mut scored_assets: Vec<ScoredAsset> = Vec::new();
     if result_level == SearchResultLevel::Asset {
@@ -4141,7 +4364,8 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             let candidate = &snapshot.candidates[index];
             let has_route = lex_ranks.contains_key(&index)
                 || text_ranks.contains_key(&index)
-                || visual_asset_ranks.contains_key(&index);
+                || visual_asset_ranks.contains_key(&index)
+                || soft_routes.contains_key(&index);
             if !structured_search && !has_route {
                 continue;
             }
@@ -4170,6 +4394,9 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             }
             if let Some(reason) = visual_asset_reasons.get(&index) {
                 reasons.push(reason.clone());
+            }
+            if let Some(soft_reasons) = soft_routes.get(&index) {
+                reasons.extend(soft_reasons.clone());
             }
             let frames = candidate_frames(candidate, matched_sequence.as_deref());
             let stage_target = understanding
@@ -4353,9 +4580,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                 let has_route = lex_ranks.contains_key(&index)
                     || text_ranks.contains_key(&index)
                     || visual_frame_ranks.contains_key(&(index, frame.frame_key.clone()))
-                    || visual_asset_best
-                        .get(&index)
-                        .is_some_and(|(key, _)| key == &frame.frame_key);
+                    || soft_routes.contains_key(&index);
                 if !structured_search && !has_route {
                     continue;
                 }
@@ -4372,6 +4597,9 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                 let mut reasons = lex_reasons.get(&index).cloned().unwrap_or_default();
                 if let Some(reason) = text_reasons.get(&index) {
                     reasons.push(reason.clone());
+                }
+                if let Some(soft_reasons) = soft_routes.get(&index) {
+                    reasons.extend(soft_reasons.clone());
                 }
                 let visual_sim = visual_frame_sims
                     .get(&(index, frame.frame_key.clone()))
@@ -4531,17 +4759,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
     } else {
         scored_assets.len()
     };
-    let offset = match &parsed.cursor {
-        None => 0u64,
-        Some(cursor) => decode_cursor(
-            state.library_id(),
-            cursor,
-            &parsed.query,
-            &parsed.filters,
-            parsed.limit,
-            result_level,
-        )?,
-    };
+    let offset = cursor_offset;
     if offset > total_matches as u64 || (offset == total_matches as u64 && offset > 0) {
         return Err(invalid("invalid cursor", "cursor", "invalid_cursor"));
     }
@@ -5062,6 +5280,7 @@ pub fn refresh_search_document_tx(
     upsert_search_document_from_authority(conn, asset_id, &groups, now_text)
 }
 
+#[allow(clippy::type_complexity)]
 fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
     let active: i64 = db::map_db(
         "search index active count",
@@ -5091,7 +5310,92 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
             |row| row.get(0),
         ),
     )?;
-    Ok(active != fresh || documents != fresh)
+    if active != fresh || documents != fresh {
+        return Ok(true);
+    }
+    // Version and metadata revision alone miss alias and semantic drift: a
+    // controlled-term update or settled semantic suggestion changes the
+    // derived document without touching authority, and schema v9 documents
+    // can carry stale aliases and semantic_json='{}'.
+    let groups = load_alias_groups(conn)?;
+    let stored: Vec<(
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    )> = {
+        let mut statement = db::map_db(
+            "search index drift documents prepare",
+            conn.prepare(
+                "SELECT asset_id, version_id, metadata_revision, filename, title, summary,
+                        description, tags_json, aliases_json, semantic_json
+                 FROM search_documents ORDER BY asset_id ASC",
+            ),
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("search index drift documents", rows)?
+    };
+    for (
+        asset_id,
+        version_id,
+        metadata_revision,
+        filename,
+        title,
+        summary,
+        description,
+        tags_json,
+        aliases_json,
+        semantic_json,
+    ) in stored
+    {
+        let Some(asset) = assets::load_asset(conn, &asset_id)? else {
+            return Ok(true);
+        };
+        if asset.lifecycle != LifecycleState::Active
+            || asset.current_version_id.as_deref() != Some(version_id.as_str())
+        {
+            return Ok(true);
+        }
+        let Some(version) = assets::load_version(conn, &version_id)? else {
+            return Ok(true);
+        };
+        let expected_doc = build_lexical_doc(primary_filename(&version), &asset.metadata, &groups);
+        let semantic = analysis::current_semantic_evidence(conn, &asset_id, &version)?;
+        let expected_semantic_json = semantic_doc_json(semantic.as_ref())?;
+        let drift = metadata_revision.max(0) as u64 != asset.metadata_revision
+            || filename != expected_doc.filename
+            || title != expected_doc.title
+            || summary != expected_doc.summary
+            || description != expected_doc.description
+            || canonical_json_opt(&tags_json) != canonical_list_json(&expected_doc.tags)
+            || canonical_json_opt(&aliases_json) != canonical_list_json(&expected_doc.aliases)
+            || canonical_json_opt(&semantic_json) != canonical_json_opt(&expected_semantic_json);
+        if drift {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Rebuilds the derived lexical index from authoritative rows if it is

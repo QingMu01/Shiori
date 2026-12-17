@@ -694,7 +694,7 @@ pub struct SearchInterpretation {
     pub frame_direction: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetrievalMode {
     Lexical,
@@ -702,6 +702,38 @@ pub enum RetrievalMode {
     VisualVector,
     FrameIndex,
     Rerank,
+    /// Forward-compatible catch-all for newer protocol-compatible values.
+    Unknown,
+}
+
+impl RetrievalMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RetrievalMode::Lexical => "lexical",
+            RetrievalMode::TextVector => "text_vector",
+            RetrievalMode::VisualVector => "visual_vector",
+            RetrievalMode::FrameIndex => "frame_index",
+            RetrievalMode::Rerank => "rerank",
+            RetrievalMode::Unknown => "unknown",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RetrievalMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "lexical" => RetrievalMode::Lexical,
+            "text_vector" => RetrievalMode::TextVector,
+            "visual_vector" => RetrievalMode::VisualVector,
+            "frame_index" => RetrievalMode::FrameIndex,
+            "rerank" => RetrievalMode::Rerank,
+            _ => RetrievalMode::Unknown,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -724,7 +756,7 @@ pub struct RetrievalInfo {
     pub notes: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HitReasonKind {
     Lexical,
@@ -735,6 +767,44 @@ pub enum HitReasonKind {
     VisualVector,
     Frame,
     Rerank,
+    /// Forward-compatible catch-all for newer protocol-compatible values.
+    Unknown,
+}
+
+impl HitReasonKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HitReasonKind::Lexical => "lexical",
+            HitReasonKind::Filter => "filter",
+            HitReasonKind::Semantic => "semantic",
+            HitReasonKind::Derived => "derived",
+            HitReasonKind::TextVector => "text_vector",
+            HitReasonKind::VisualVector => "visual_vector",
+            HitReasonKind::Frame => "frame",
+            HitReasonKind::Rerank => "rerank",
+            HitReasonKind::Unknown => "unknown",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HitReasonKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "lexical" => HitReasonKind::Lexical,
+            "filter" => HitReasonKind::Filter,
+            "semantic" => HitReasonKind::Semantic,
+            "derived" => HitReasonKind::Derived,
+            "text_vector" => HitReasonKind::TextVector,
+            "visual_vector" => HitReasonKind::VisualVector,
+            "frame" => HitReasonKind::Frame,
+            "rerank" => HitReasonKind::Rerank,
+            _ => HitReasonKind::Unknown,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -980,7 +1050,7 @@ pub struct JobView {
 // Analysis: providers, settings, policies, batches, coverage and usage
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
     SemanticAnalysis,
@@ -989,6 +1059,8 @@ pub enum TaskKind {
     /// Usage-ledger-only variant for read-time query embeddings; not a
     /// configured provider capability or policy task.
     QueryEmbedding,
+    /// Forward-compatible catch-all for newer protocol-compatible values.
+    Unknown,
 }
 
 impl TaskKind {
@@ -998,7 +1070,24 @@ impl TaskKind {
             TaskKind::TextEmbedding => "text_embedding",
             TaskKind::VisualEmbedding => "visual_embedding",
             TaskKind::QueryEmbedding => "query_embedding",
+            TaskKind::Unknown => "unknown",
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for TaskKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "semantic_analysis" => TaskKind::SemanticAnalysis,
+            "text_embedding" => TaskKind::TextEmbedding,
+            "visual_embedding" => TaskKind::VisualEmbedding,
+            "query_embedding" => TaskKind::QueryEmbedding,
+            _ => TaskKind::Unknown,
+        })
     }
 }
 

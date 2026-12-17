@@ -123,17 +123,12 @@ fn format_facts(facts: &shiori_api::SearchFacts) -> String {
 }
 
 fn format_reason(reason: &HitReason) -> String {
-    let kind = match reason.kind {
-        shiori_api::HitReasonKind::Lexical => "lexical",
-        shiori_api::HitReasonKind::Filter => "filter",
-        shiori_api::HitReasonKind::Semantic => "semantic",
-        shiori_api::HitReasonKind::Derived => "derived",
-        shiori_api::HitReasonKind::TextVector => "text_vector",
-        shiori_api::HitReasonKind::VisualVector => "visual_vector",
-        shiori_api::HitReasonKind::Frame => "frame",
-        shiori_api::HitReasonKind::Rerank => "rerank",
-    };
-    format!("{}:{} - {}", kind, reason.field, reason.detail)
+    format!(
+        "{}:{} - {}",
+        reason.kind.as_str(),
+        reason.field,
+        reason.detail
+    )
 }
 
 fn format_inline_mapping(preview: &PreviewManifest) -> String {
@@ -260,17 +255,11 @@ fn search_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, C
         .retrieval
         .modes_used
         .iter()
-        .map(|mode| match mode {
-            shiori_api::RetrievalMode::Lexical => "lexical".to_string(),
-            shiori_api::RetrievalMode::TextVector => "text_vector".to_string(),
-            shiori_api::RetrievalMode::VisualVector => "visual_vector".to_string(),
-            shiori_api::RetrievalMode::FrameIndex => "frame_index".to_string(),
-            shiori_api::RetrievalMode::Rerank => "rerank".to_string(),
-        })
+        .map(|mode| mode.as_str().to_string())
         .collect::<Vec<_>>()
         .join(",");
     let mut summary = format!(
-        "Search: {interpretation}\ncards: {} (has_more={}, truncated={}, truncation_reasons={}, index_generation={})\nretrieval: modes=[{modes}] coverage=total_active:{}, lexical_indexed:{}, text_vector_indexed:{}, visual_vector_indexed:{} notes={}",
+        "Search: {interpretation}\ncards: {} (has_more={}, truncated={}, truncation_reasons={}, index_generation={})\nretrieval: modes=[{modes}] coverage=total_active:{}, lexical_indexed:{}, semantic_indexed:{}, derived_features_indexed:{}, text_vector_indexed:{}, visual_vector_indexed:{} notes={}",
         result.items.len(),
         result.has_more,
         result.truncated,
@@ -278,6 +267,8 @@ fn search_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, C
         result.index_generation,
         result.retrieval.coverage.total_active,
         result.retrieval.coverage.lexical_indexed,
+        result.retrieval.coverage.semantic_indexed,
+        result.retrieval.coverage.derived_features_indexed,
         result.retrieval.coverage.text_vector_indexed,
         result.retrieval.coverage.visual_vector_indexed,
         result.retrieval.notes.join("; "),

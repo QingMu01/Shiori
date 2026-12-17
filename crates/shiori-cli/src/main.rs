@@ -2031,7 +2031,7 @@ fn cmd_search(runtime_dir: &Path, json_output: bool, args: SearchArgs) -> Result
         .retrieval
         .modes_used
         .iter()
-        .map(|mode| format!("{mode:?}").to_lowercase())
+        .map(|mode| mode.as_str().to_string())
         .collect();
     println!(
         "Retrieval: modes=[{}] coverage=active:{}, lexical:{}, semantic:{}, features:{}, text_vectors:{}, visual_vectors:{}",
@@ -2088,7 +2088,14 @@ fn cmd_search(runtime_dir: &Path, json_output: bool, args: SearchArgs) -> Result
             let reasons = card
                 .reasons
                 .iter()
-                .map(|reason| format!("{:?}:{} - {}", reason.kind, reason.field, reason.detail))
+                .map(|reason| {
+                    format!(
+                        "{}:{} - {}",
+                        reason.kind.as_str(),
+                        reason.field,
+                        reason.detail
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("; ");
             println!("     reasons: {reasons}");

@@ -311,6 +311,9 @@ fn cli_search_json_filters_file_result_level_and_text_output() {
     assert!(stdout.contains("Results:"), "stdout: {stdout}");
     assert!(stdout.contains("向上爆发"), "stdout: {stdout}");
     assert!(stdout.contains("reasons:"), "stdout: {stdout}");
+    assert!(stdout.contains("modes=[lexical]"), "stdout: {stdout}");
+    assert!(stdout.contains("lexical:title"), "stdout: {stdout}");
+    assert!(!stdout.contains("Lexical"), "stdout: {stdout}");
 
     // Invalid result_level is rejected.
     let invalid = run_shiori(

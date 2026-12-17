@@ -68,6 +68,11 @@ fn run_loop(state: Arc<CoreState>) {
             Err(error) => log_worker_error("job", &error),
         }
 
+        match derived::reconcile_version_stats(&state) {
+            Ok(true) => did_work = true,
+            Ok(false) => {}
+            Err(error) => log_worker_error("derived_reconcile", &error),
+        }
         let derived_outcome = derived::process_next(&state, &state.shutdown);
         match &derived_outcome {
             Ok(true) => did_work = true,

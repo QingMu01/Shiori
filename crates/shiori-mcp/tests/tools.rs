@@ -380,6 +380,25 @@ fn search_assets_inline_preview_and_resource_reads() {
     assert_eq!(structured["has_more"], json!(false));
     assert_eq!(structured["truncated"], json!(false));
     assert_eq!(card["processing"]["derived_paused"], json!(false));
+    let summary_text = result["content"][0]["text"]
+        .as_str()
+        .expect("search summary text");
+    for key in [
+        "total_active",
+        "lexical_indexed",
+        "semantic_indexed",
+        "derived_features_indexed",
+        "text_vector_indexed",
+        "visual_vector_indexed",
+    ] {
+        let value = structured["retrieval"]["coverage"][key]
+            .as_u64()
+            .unwrap_or_else(|| panic!("coverage {key} missing: {structured}"));
+        assert!(
+            summary_text.contains(&format!("{key}:{value}")),
+            "summary missing {key}:{value}: {summary_text}"
+        );
+    }
 
     let inline = &card["inline_preview"];
     assert_eq!(inline["mime"], json!("image/png"));

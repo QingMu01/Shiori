@@ -2943,3 +2943,44 @@ fn swapped_source_and_cell_dimensions_with_unknown_cell_exclusion() {
 
     proc.stop();
 }
+
+#[test]
+fn frame_level_search_excludes_confirmed_empty_slots() {
+    let workspace = make_workspace();
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let assets = import_samples(&mut admin, &workspace);
+    wait_search_coverage(&mut admin, 4);
+    let result = admin
+        .assets_search(&SearchParams {
+            query: Some("fade frame 向上爆发".to_string()),
+            result_level: Some(shiori_api::SearchResultLevel::Frame),
+            limit: Some(50),
+            ..SearchParams::default()
+        })
+        .expect("frame-level search");
+    let b = &assets[&SampleCode::B];
+    assert!(
+        result
+            .items
+            .iter()
+            .all(|card| card.frame_key.as_deref() != Some("f07")),
+        "confirmed empty slot f07 must not be returned as a search frame: {:?}",
+        result
+            .items
+            .iter()
+            .map(|card| card.frame_key.clone())
+            .collect::<Vec<_>>()
+    );
+    let b_cards: Vec<&shiori_api::SearchCard> = result
+        .items
+        .iter()
+        .filter(|card| card.asset_id == b.asset_id)
+        .collect();
+    assert!(!b_cards.is_empty());
+    assert!(
+        b_cards
+            .iter()
+            .any(|card| card.frame_key.as_deref() == Some("f06"))
+    );
+    proc.stop();
+}

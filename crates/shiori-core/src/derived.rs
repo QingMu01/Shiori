@@ -4,6 +4,7 @@
 //! search indexes) under `<library>/derived/` and records them in
 //! `derived_outputs`, keyed by source version and processor identity.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -23,8 +24,8 @@ use crate::state::CoreState;
 use crate::store;
 use crate::time::now_rfc3339;
 
-const PROCESSOR_ID: &str = "shiori-derived-stats";
-const PROCESSOR_VERSION: &str = "2";
+pub(crate) const PROCESSOR_ID: &str = "shiori-derived-stats";
+pub(crate) const PROCESSOR_VERSION: &str = "2";
 
 struct DerivedOutputFile {
     relative_path: String,
@@ -236,6 +237,91 @@ pub fn derived_paused_conn(conn: &rusqlite::Connection) -> Result<bool, ApiError
     Ok(store::get_setting(conn, "derived_paused")?
         .map(|value| value == "true")
         .unwrap_or(false))
+}
+
+/// Enqueues `derived.version_stats` for active current versions whose stats
+/// output predates the current processor version or has no derived manifest
+/// (for example libraries upgraded from schema v8 with v1 stats rows). No
+/// authority rows are modified; the normal outbox consumer performs the work.
+pub fn reconcile_version_stats(state: &CoreState) -> Result<bool, ApiError> {
+    let mut conn = state.db.lock();
+    if derived_paused_conn(&conn)? {
+        return Ok(false);
+    }
+    let active: Vec<(String, String)> = {
+        let mut statement = db::map_db(
+            "derived reconcile active prepare",
+            conn.prepare(
+                "SELECT asset_id, current_version_id FROM assets
+                 WHERE lifecycle = 'active' AND current_version_id IS NOT NULL
+                 ORDER BY asset_id ASC",
+            ),
+        )?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("derived reconcile active query", rows)?
+    };
+    let pending: HashSet<String> = {
+        let mut statement = db::map_db(
+            "derived reconcile outbox prepare",
+            conn.prepare(
+                "SELECT payload_json FROM outbox
+                 WHERE acknowledged_at IS NULL AND kind = 'derived.version_stats'",
+            ),
+        )?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("derived reconcile outbox query", rows)?
+            .into_iter()
+            .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .filter_map(|payload| {
+                payload
+                    .get("version_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+    };
+    let mut missing: Vec<(String, String)> = Vec::new();
+    for (asset_id, version_id) in active {
+        if pending.contains(&version_id) {
+            continue;
+        }
+        let valid: Option<i64> = db::map_db(
+            "derived reconcile stats lookup",
+            conn.query_row(
+                "SELECT 1 FROM derived_outputs
+                 WHERE version_id = ?1 AND output_kind = 'version_stats'
+                   AND processor_id = ?2 AND processor_version = ?3
+                   AND manifest_json IS NOT NULL
+                 LIMIT 1",
+                params![version_id, PROCESSOR_ID, PROCESSOR_VERSION],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        if valid.is_none() {
+            missing.push((asset_id, version_id));
+        }
+    }
+    if missing.is_empty() {
+        return Ok(false);
+    }
+    let now_text = now_rfc3339();
+    let tx = db::map_db("derived reconcile begin", conn.transaction())?;
+    for (asset_id, version_id) in missing {
+        store::insert_outbox(
+            &tx,
+            "derived.version_stats",
+            &json!({ "asset_id": asset_id, "version_id": version_id }),
+            &now_text,
+        )
+        .map_err(|error| db::internal_error("derived reconcile outbox insert", error))?;
+    }
+    db::map_db("derived reconcile commit", tx.commit())?;
+    Ok(true)
 }
 
 fn create_derived_dir(path: &Path) -> Result<(), ApiError> {

@@ -1474,3 +1474,107 @@ fn analysis_provider_settings_policy_and_batch_dtos_roundtrip() {
     }));
     assert_eq!(usage.entries.len(), 1);
 }
+
+#[test]
+fn unknown_enum_values_decode_forward_compatibly() {
+    assert_eq!(
+        serde_json::to_value(HitReasonKind::TextVector).unwrap(),
+        json!("text_vector")
+    );
+    assert_eq!(HitReasonKind::TextVector.as_str(), "text_vector");
+    let reason: HitReason = serde_json::from_value(json!({
+        "kind": "future_reason",
+        "field": "future.field",
+        "detail": "from a newer server"
+    }))
+    .expect("unknown hit reason must decode");
+    assert_eq!(reason.kind, HitReasonKind::Unknown);
+    assert_eq!(reason.kind.as_str(), "unknown");
+    assert_eq!(serde_json::to_value(reason.kind).unwrap(), json!("unknown"));
+
+    let card: SearchCard = serde_json::from_value(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "version_id": "018f4c2a-0000-7000-8000-000000000002",
+        "asset_class": "frame_sequence",
+        "tags": [],
+        "facts": {
+            "source_width": 64,
+            "source_height": 64,
+            "frame_structure_mode": "single",
+            "slot_count": 1,
+            "empty_slot_count": 0,
+            "has_alpha_channel": true,
+            "transparent_pixel_count": 0,
+            "is_fully_opaque": true
+        },
+        "reasons": [{
+            "kind": "future_reason",
+            "field": "future.field",
+            "detail": "from a newer server"
+        }],
+        "processing": {
+            "previews": "ready",
+            "search_index": "ready",
+            "derived_paused": false
+        }
+    }))
+    .expect("search card with unknown reason kind must decode");
+    assert_eq!(card.reasons[0].kind, HitReasonKind::Unknown);
+
+    let mode: RetrievalMode =
+        serde_json::from_value(json!("future_mode")).expect("unknown retrieval mode");
+    assert_eq!(mode, RetrievalMode::Unknown);
+    assert_eq!(mode.as_str(), "unknown");
+
+    for (kind, text) in [
+        (TaskKind::SemanticAnalysis, "semantic_analysis"),
+        (TaskKind::TextEmbedding, "text_embedding"),
+        (TaskKind::VisualEmbedding, "visual_embedding"),
+        (TaskKind::QueryEmbedding, "query_embedding"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(text));
+        assert_eq!(kind.as_str(), text);
+    }
+    let unknown_task: TaskKind =
+        serde_json::from_value(json!("future_task")).expect("unknown usage task kind");
+    assert_eq!(unknown_task, TaskKind::Unknown);
+    assert_eq!(unknown_task.as_str(), "unknown");
+    assert_eq!(
+        serde_json::to_value(unknown_task).unwrap(),
+        json!("unknown")
+    );
+
+    let usage: AnalysisUsageResult = serde_json::from_value(json!({
+        "day": "2026-12-18",
+        "timezone": "UTC",
+        "daily_budget_cents": 10,
+        "spent_cents": 2,
+        "reserved_cents": 0,
+        "remaining_cents": 8,
+        "entries": [{
+            "task_kind": "future_task",
+            "provider_id": "stub",
+            "model": "model",
+            "model_version": "1",
+            "cost_cents": 2,
+            "status": "succeeded",
+            "created_at": "2026-12-18T00:00:00Z"
+        }]
+    }))
+    .expect("usage result with unknown task kind must decode");
+    assert_eq!(usage.entries.len(), 1);
+    assert_eq!(usage.entries[0].task_kind, TaskKind::Unknown);
+
+    // Known JSON contract shapes are unchanged.
+    let known: HitReason = serde_json::from_value(json!({
+        "kind": "rerank",
+        "field": "score",
+        "detail": "fused=0.01"
+    }))
+    .unwrap();
+    assert_eq!(known.kind, HitReasonKind::Rerank);
+    assert_eq!(
+        serde_json::to_value(known).unwrap(),
+        json!({ "kind": "rerank", "field": "score", "detail": "fused=0.01" })
+    );
+}

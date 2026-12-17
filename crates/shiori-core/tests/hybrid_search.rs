@@ -335,6 +335,147 @@ fn visual_vector_from_png(bytes: &[u8]) -> Vec<f32> {
     .collect()
 }
 
+fn validate_stub_request(task_kind: &str, request: &Value) -> Result<(), String> {
+    let model = request
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "missing model".to_string())?;
+    let version = request
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "missing version".to_string())?;
+    let _ = (model, version);
+    let unit = request
+        .get("unit")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing unit object".to_string())?;
+    let input = request
+        .get("input")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing input object".to_string())?;
+    let unit_digest = unit
+        .get("input_digest")
+        .and_then(Value::as_str)
+        .filter(|value| value.len() == 64)
+        .ok_or_else(|| "missing unit.input_digest".to_string())?;
+    let input_digest = input
+        .get("input_digest")
+        .and_then(Value::as_str)
+        .filter(|value| value.len() == 64)
+        .ok_or_else(|| "missing input.input_digest".to_string())?;
+    if unit_digest != input_digest {
+        return Err("unit/input digest mismatch".to_string());
+    }
+    match task_kind {
+        "text_embedding" => {
+            if unit.get("unit_kind").and_then(Value::as_str) != Some("asset") {
+                return Err("text_embedding unit_kind must be asset".to_string());
+            }
+            if unit
+                .get("asset_id")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+                || unit
+                    .get("version_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            {
+                return Err("text_embedding unit missing asset/version".to_string());
+            }
+            if !input.get("text").is_some_and(Value::is_string) {
+                return Err("text_embedding input.text required".to_string());
+            }
+            if !input.get("fields").is_some_and(Value::is_object)
+                || !input.get("aliases").is_some_and(Value::is_array)
+                || !input.get("semantic_tags").is_some_and(Value::is_array)
+            {
+                return Err(
+                    "text_embedding input fields/aliases/semantic_tags required".to_string()
+                );
+            }
+        }
+        "visual_embedding" => {
+            if unit.get("unit_kind").and_then(Value::as_str) != Some("frame") {
+                return Err("visual_embedding unit_kind must be frame".to_string());
+            }
+            let frame_key = unit
+                .get("frame_key")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "visual_embedding unit.frame_key required".to_string())?;
+            if input.get("frame_key").and_then(Value::as_str) != Some(frame_key) {
+                return Err("visual_embedding input.frame_key mismatch".to_string());
+            }
+            if input
+                .get("image_base64")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return Err("visual_embedding input.image_base64 required".to_string());
+            }
+            if input.get("mime").and_then(Value::as_str) != Some("image/png") {
+                return Err("visual_embedding input.mime must be image/png".to_string());
+            }
+            if input
+                .get("width")
+                .and_then(Value::as_u64)
+                .is_none_or(|value| value == 0)
+                || input
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|value| value == 0)
+            {
+                return Err("visual_embedding input dimensions required".to_string());
+            }
+            if !input.get("frame").is_some_and(Value::is_object) {
+                return Err("visual_embedding input.frame required".to_string());
+            }
+        }
+        "query_embedding" => {
+            if unit.get("unit_kind").and_then(Value::as_str) != Some("query") {
+                return Err("query_embedding unit_kind must be query".to_string());
+            }
+            if unit.contains_key("asset_id")
+                || unit.contains_key("version_id")
+                || unit.contains_key("frame_key")
+            {
+                return Err("query_embedding unit must omit asset/version/frame".to_string());
+            }
+            let unit_modality = unit
+                .get("modality")
+                .and_then(Value::as_str)
+                .filter(|value| matches!(*value, "text" | "visual"))
+                .ok_or_else(|| "query_embedding unit.modality required".to_string())?;
+            if input.get("modality").and_then(Value::as_str) != Some(unit_modality) {
+                return Err("query_embedding modality mismatch".to_string());
+            }
+            if input
+                .get("text")
+                .and_then(Value::as_str)
+                .is_none_or(|text| text.trim().is_empty())
+            {
+                return Err("query_embedding input.text required".to_string());
+            }
+        }
+        "semantic_analysis" => {
+            if input
+                .get("image_base64")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return Err("semantic_analysis input.image_base64 required".to_string());
+            }
+            if !input.get("frame_manifest").is_some_and(Value::is_array) {
+                return Err("semantic_analysis input.frame_manifest required".to_string());
+            }
+        }
+        _ => return Err("unknown task".to_string()),
+    }
+    Ok(())
+}
+
 fn handle_stub_connection(mut stream: TcpStream, config: &Arc<Mutex<StubConfig>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -401,8 +542,11 @@ fn handle_stub_connection(mut stream: TcpStream, config: &Arc<Mutex<StubConfig>>
         let mut state = config.lock().unwrap();
         state.active = state.active.saturating_sub(1);
     }
+    let validation = validate_stub_request(&task_kind, &request);
     let (status, response) = if fail_now {
         (500, json!({ "error": "stub failure" }))
+    } else if let Err(reason) = validation {
+        (400, json!({ "error": reason }))
     } else {
         match task_kind.as_str() {
             "semantic_analysis" => {
@@ -553,7 +697,18 @@ fn wait_until<T>(label: &str, mut predicate: impl FnMut() -> Option<T>) -> T {
 }
 
 fn db_conn(library: &Path) -> Connection {
-    Connection::open(library.join("catalog.db")).expect("open catalog db")
+    let conn = Connection::open(library.join("catalog.db")).expect("open catalog db");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    conn
+}
+
+fn db_count(library: &Path, table: &str) -> i64 {
+    let db = db_conn(library);
+    db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+    .unwrap_or_else(|error| panic!("count {table}: {error}"))
 }
 
 fn configure_provider(
@@ -2657,6 +2812,10 @@ fn card_matches_filters(
     true
 }
 
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
 fn evaluate_queries(
     client: &mut ApiClient,
     label: &'static str,
@@ -2856,11 +3015,103 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/eval_queries.json")).expect("eval fixture");
     let queries = fixture["queries"].as_array().expect("queries").clone();
+    assert_eq!(
+        queries.len(),
+        14,
+        "fixture has 13 ranking + 1 no-result query"
+    );
+    let ranking_query_count = queries
+        .iter()
+        .filter(|query| {
+            !query["expect_empty"].as_bool().unwrap_or(false)
+                && query["acceptable"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+        })
+        .count();
+    assert_eq!(ranking_query_count, 13);
+    let no_result_query_count = queries
+        .iter()
+        .filter(|query| query["expect_empty"].as_bool().unwrap_or(false))
+        .count();
+    assert_eq!(no_result_query_count, 1);
+    let fixture_assets = fixture["assets"].as_array().expect("fixture assets");
+    assert_eq!(fixture_assets.len(), 12);
     let workspace = make_workspace();
     let server = StubServer::start();
     let specs = corpus_specs(&workspace.root);
+    // The frozen fixture must describe exactly the corpus used by the test:
+    // key set, metadata and frame/structure properties are cross-checked so
+    // fixture drift cannot silently change evaluation meaning.
+    let spec_by_key: HashMap<&str, &CorpusAsset> =
+        specs.iter().map(|spec| (spec.key, spec)).collect();
+    let fixture_keys: std::collections::HashSet<&str> = fixture_assets
+        .iter()
+        .map(|asset| asset["key"].as_str().expect("fixture asset key"))
+        .collect();
+    let spec_keys: std::collections::HashSet<&str> = specs.iter().map(|spec| spec.key).collect();
+    assert_eq!(fixture_keys, spec_keys, "fixture asset key set drifted");
+    for asset in fixture_assets {
+        let key = asset["key"].as_str().expect("fixture asset key");
+        let spec = spec_by_key[key];
+        let expected_group = if key.starts_with("n_") {
+            "neutral"
+        } else {
+            "named"
+        };
+        assert_eq!(asset["group"], json!(expected_group), "group for {key}");
+        let fixture_metadata: MetadataFields =
+            serde_json::from_value(asset["metadata"].clone()).expect("fixture metadata");
+        assert_eq!(
+            fixture_metadata, spec.metadata,
+            "fixture metadata drifted for {key}"
+        );
+        let structure = &asset["structure"];
+        assert_eq!(
+            structure["mode"],
+            serde_json::to_value(spec.frame_structure.mode).unwrap(),
+            "structure mode for {key}"
+        );
+        let expected = spec
+            .frame_structure
+            .sequences
+            .as_ref()
+            .and_then(|sequences| sequences.first());
+        match expected {
+            Some(sequence) => {
+                assert_eq!(
+                    structure["playback_frame_count"],
+                    json!(sequence.frames.len()),
+                    "frame count for {key}"
+                );
+                assert_eq!(structure["fps"], json!(sequence.fps), "fps for {key}");
+                assert_eq!(
+                    structure["loop"],
+                    json!(sequence.loop_play),
+                    "loop for {key}"
+                );
+            }
+            None => {
+                assert_eq!(
+                    structure["playback_frame_count"],
+                    Value::Null,
+                    "single structure for {key}"
+                );
+                assert_eq!(structure["fps"], Value::Null, "single fps for {key}");
+                assert_eq!(structure["loop"], Value::Null, "single loop for {key}");
+            }
+        }
+    }
     let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
     let assets = import_asset_specs(&mut admin, &workspace.root, &specs);
+    wait_until("evaluation derived/index coverage", || {
+        let result = admin
+            .assets_search(&SearchParams::default())
+            .expect("evaluation coverage search");
+        (result.retrieval.coverage.derived_features_indexed >= specs.len() as u64
+            && result.retrieval.coverage.lexical_indexed >= specs.len() as u64)
+            .then_some(())
+    });
     let current_versions: HashMap<String, String> = assets
         .values()
         .map(|asset| (asset.asset_id.clone(), asset.version_id.clone()))
@@ -2921,6 +3172,11 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
         &assets,
         &current_versions,
     );
+    // Every ranking query invokes one text and one visual query embedding;
+    // the no-result query is filtered to an empty candidate set, so it makes
+    // no paid calls.
+    let evaluation_query_calls = server.calls_with_task("query_embedding");
+    assert_eq!(evaluation_query_calls, ranking_query_count * 2);
 
     // Freshness / leakage probe with derived paused.
     admin
@@ -3047,15 +3303,21 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
             );
         }
     }
-    println!(
-        "retrieval_eval query_embedding_calls={}",
-        server.calls_with_task("query_embedding")
+    let total_query_calls = server.calls_with_task("query_embedding");
+    assert_eq!(
+        total_query_calls,
+        evaluation_query_calls + 4,
+        "freshness probes add two text and two visual query embeddings"
     );
+    println!("retrieval_eval query_embedding_calls={total_query_calls}");
 
     assert_eq!(baseline.hard_constraint_violations, 0);
     assert_eq!(hybrid.hard_constraint_violations, 0);
     assert_eq!(baseline.leakage, 0);
     assert_eq!(leakage, 0);
+    assert_eq!(hybrid.leakage, 0);
+    assert_eq!(hybrid.no_result_total, 1);
+    assert_eq!(baseline.no_result_total, 1);
     assert_eq!(
         hybrid.no_result_correct, hybrid.no_result_total,
         "no-result queries must return no candidates"
@@ -3064,6 +3326,16 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
         baseline.no_result_correct, baseline.no_result_total,
         "baseline no-result queries must return no candidates"
     );
+    assert_eq!(baseline.excluded_top5_hits, 0);
+    assert_eq!(hybrid.excluded_top5_hits, 9);
+    assert_eq!(round3(baseline.recall_at_5), 0.487);
+    assert_eq!(round3(baseline.top5_hit_rate), 0.615);
+    assert_eq!(round3(baseline.mrr), 0.615);
+    assert_eq!(round3(baseline.ndcg_at_5), 0.515);
+    assert_eq!(round3(hybrid.recall_at_5), 1.000);
+    assert_eq!(round3(hybrid.top5_hit_rate), 1.000);
+    assert_eq!(round3(hybrid.mrr), 1.000);
+    assert_eq!(round3(hybrid.ndcg_at_5), 0.988);
     assert!(
         hybrid.recall_at_5 > baseline.recall_at_5,
         "hybrid recall must improve over lexical baseline"
@@ -3075,6 +3347,840 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
     );
     assert!(hybrid.mrr > baseline.mrr);
     assert!(hybrid.ndcg_at_5 > baseline.ndcg_at_5);
-    assert!(server.calls_with_task("query_embedding") > 0);
+    assert_eq!(evaluation_query_calls, 26);
+    assert_eq!(total_query_calls, 30);
+    proc.stop();
+}
+
+#[test]
+fn single_cjk_query_soft_intent_and_structured_guard() {
+    let workspace = make_workspace();
+    let specs = corpus_specs(&workspace.root);
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let assets = import_asset_specs(&mut admin, &workspace.root, &specs);
+    wait_until("derived features", || {
+        let result = admin
+            .assets_search(&SearchParams::default())
+            .expect("coverage search");
+        (result.retrieval.coverage.derived_features_indexed >= 12).then_some(())
+    });
+
+    let red = search_with(
+        &mut admin,
+        Some("红"),
+        SearchFilters::default(),
+        Some(50),
+        None,
+        None,
+    )
+    .expect("single-char red query");
+    let red_ids: Vec<&str> = red
+        .items
+        .iter()
+        .map(|card| card.asset_id.as_str())
+        .collect();
+    assert!(
+        red_ids.contains(&assets["n_red_up"].asset_id.as_str()),
+        "red query must match derived red asset: {:?}",
+        red.items
+    );
+    assert!(
+        red_ids.contains(&assets["named_red"].asset_id.as_str()),
+        "red query must match named red asset: {:?}",
+        red.items
+    );
+    for key in ["n_blue_up", "n_gray_up_bottom", "named_upward"] {
+        assert!(
+            !red_ids.contains(&assets[key].asset_id.as_str()),
+            "red query included {}: {:?}",
+            key,
+            red.items
+        );
+    }
+
+    let gray = search_with(
+        &mut admin,
+        Some("灰"),
+        SearchFilters::default(),
+        Some(50),
+        None,
+        None,
+    )
+    .expect("single-char gray query");
+    let gray_ids: Vec<&str> = gray
+        .items
+        .iter()
+        .map(|card| card.asset_id.as_str())
+        .collect();
+    assert!(
+        gray_ids.contains(&assets["n_gray_up_bottom"].asset_id.as_str()),
+        "gray query must match derived gray-white asset: {:?}",
+        gray.items
+    );
+    assert!(
+        gray_ids.contains(&assets["named_upward"].asset_id.as_str()),
+        "gray query must match named gray-white asset: {:?}",
+        gray.items
+    );
+    for key in ["n_red_up", "n_blue_up", "named_red"] {
+        assert!(
+            !gray_ids.contains(&assets[key].asset_id.as_str()),
+            "gray query included {}: {:?}",
+            key,
+            gray.items
+        );
+    }
+
+    let unknown = search_with(
+        &mut admin,
+        Some("龙"),
+        SearchFilters::default(),
+        Some(50),
+        None,
+        None,
+    )
+    .expect("unknown single-char query");
+    assert!(
+        unknown.items.is_empty(),
+        "unknown single-char query must not degrade to all active assets: {:?}",
+        unknown.items
+    );
+    assert!(!unknown.suggestions.is_empty());
+
+    // Omitted or blank query remains a structured filter search.
+    let all = search_with(
+        &mut admin,
+        None,
+        SearchFilters::default(),
+        Some(50),
+        None,
+        None,
+    )
+    .expect("structured all");
+    assert_eq!(all.items.len(), 12);
+    let mut sorted_ids: Vec<String> = all.items.iter().map(|card| card.asset_id.clone()).collect();
+    let mut expected_ids = sorted_ids.clone();
+    expected_ids.sort();
+    assert_eq!(sorted_ids, expected_ids);
+    sorted_ids.clear();
+
+    let blank = search_with(
+        &mut admin,
+        Some("   "),
+        SearchFilters {
+            transparent: Some(true),
+            ..SearchFilters::default()
+        },
+        Some(50),
+        None,
+        None,
+    )
+    .expect("blank query with explicit filters");
+    assert!(!blank.items.is_empty());
+    assert!(
+        blank
+            .items
+            .iter()
+            .all(|card| card.facts.transparent_pixel_count > 0)
+    );
+    proc.stop();
+}
+
+#[test]
+fn search_cursor_validation_precedes_paid_query_embeddings() {
+    let workspace = make_workspace();
+    let server = StubServer::start();
+    let all_specs = corpus_specs(&workspace.root);
+    let specs: Vec<CorpusAsset> = all_specs
+        .into_iter()
+        .filter(|spec| matches!(spec.key, "n_gray_up_bottom" | "named_upward"))
+        .collect();
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let assets = import_asset_specs(&mut admin, &workspace.root, &specs);
+    let ids: Vec<String> = specs
+        .iter()
+        .map(|spec| assets[spec.key].asset_id.clone())
+        .collect();
+    set_settings(&mut admin, 100_000, 2);
+    configure_provider(
+        &mut admin,
+        &server,
+        1,
+        vec![TaskKind::TextEmbedding, TaskKind::VisualEmbedding],
+    );
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        true,
+        true,
+        Some("stub"),
+    );
+    set_policy(
+        &mut admin,
+        TaskKind::VisualEmbedding,
+        true,
+        true,
+        Some("stub"),
+    );
+    assert_eq!(
+        run_analysis_batch(&mut admin, TaskKind::TextEmbedding, &ids).status,
+        JobStatus::Succeeded
+    );
+    assert_eq!(
+        run_analysis_batch(&mut admin, TaskKind::VisualEmbedding, &ids).status,
+        JobStatus::Succeeded
+    );
+    wait_vector_coverage(&mut admin, 2, 2);
+
+    let first = search_with(
+        &mut admin,
+        Some("灰白向上爆发"),
+        SearchFilters::default(),
+        Some(1),
+        None,
+        None,
+    )
+    .expect("first page");
+    let valid_cursor = first.next_cursor.clone().expect("has_more cursor");
+    assert!(first.has_more);
+
+    let total_calls_before = server.calls().len();
+    let usage_before = db_count(&workspace.library, "analysis_usage");
+    let outbound_before = db_count(&workspace.library, "analysis_outbound_log");
+
+    let malformed = expect_api_error(search_with(
+        &mut admin,
+        Some("灰白向上爆发"),
+        SearchFilters::default(),
+        Some(1),
+        Some("not-a-cursor".to_string()),
+        None,
+    ));
+    assert_eq!(malformed.code, ErrorCode::InvalidRequest);
+    assert_eq!(malformed.details["field"], "cursor");
+    assert_eq!(malformed.details["reason"], "invalid_cursor");
+
+    let query_mismatch = expect_api_error(search_with(
+        &mut admin,
+        Some("向上爆发"),
+        SearchFilters::default(),
+        Some(1),
+        Some(valid_cursor.clone()),
+        None,
+    ));
+    assert_eq!(query_mismatch.details["reason"], "invalid_cursor");
+    let limit_mismatch = expect_api_error(search_with(
+        &mut admin,
+        Some("灰白向上爆发"),
+        SearchFilters::default(),
+        Some(2),
+        Some(valid_cursor.clone()),
+        None,
+    ));
+    assert_eq!(limit_mismatch.details["reason"], "invalid_cursor");
+    let filter_mismatch = expect_api_error(search_with(
+        &mut admin,
+        Some("灰白向上爆发"),
+        missing_metadata_filter(),
+        Some(1),
+        Some(valid_cursor.clone()),
+        None,
+    ));
+    assert_eq!(filter_mismatch.details["reason"], "invalid_cursor");
+    let level_mismatch = expect_api_error(search_with(
+        &mut admin,
+        Some("灰白向上爆发"),
+        SearchFilters::default(),
+        Some(1),
+        Some(valid_cursor),
+        Some(SearchResultLevel::Frame),
+    ));
+    assert_eq!(level_mismatch.details["reason"], "invalid_cursor");
+
+    assert_eq!(
+        server.calls().len(),
+        total_calls_before,
+        "invalid cursors must not invoke the provider"
+    );
+    assert_eq!(db_count(&workspace.library, "analysis_usage"), usage_before);
+    assert_eq!(
+        db_count(&workspace.library, "analysis_outbound_log"),
+        outbound_before
+    );
+    proc.stop();
+}
+
+#[test]
+fn frame_level_visual_route_truncates_strictly_to_top_k() {
+    let workspace = make_workspace();
+    let server = StubServer::start();
+    let mut specs = Vec::new();
+    for index in 0..21 {
+        let relative = format!("topk/f{index:02}.png");
+        write_sequence_png(
+            &workspace.root,
+            &relative,
+            1,
+            [235, 235, 235],
+            1,
+            false,
+            false,
+        );
+        let key: &'static str = Box::leak(format!("k{index:02}").into_boxed_str());
+        specs.push(CorpusAsset {
+            key,
+            relative_path: relative,
+            metadata: empty_metadata(),
+            frame_structure: sequence_structure(1, 12.0, false, true),
+        });
+    }
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let assets = import_asset_specs(&mut admin, &workspace.root, &specs);
+    let ids: Vec<String> = specs
+        .iter()
+        .map(|spec| assets[spec.key].asset_id.clone())
+        .collect();
+    set_settings(&mut admin, 100_000, 4);
+    configure_provider(&mut admin, &server, 1, vec![TaskKind::VisualEmbedding]);
+    set_policy(
+        &mut admin,
+        TaskKind::VisualEmbedding,
+        true,
+        true,
+        Some("stub"),
+    );
+    let job = run_analysis_batch(&mut admin, TaskKind::VisualEmbedding, &ids);
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    wait_until("visual coverage", || {
+        let result = admin
+            .assets_search(&SearchParams::default())
+            .expect("coverage search");
+        (result.retrieval.coverage.visual_vector_indexed >= 21
+            && result.retrieval.coverage.derived_features_indexed >= 21)
+            .then_some(())
+    });
+
+    let mut cursor = None;
+    let mut collected: Vec<(String, String)> = Vec::new();
+    let mut saw_route_truncation = false;
+    for _ in 0..25 {
+        let result = search_with(
+            &mut admin,
+            Some("向上爆发特效"),
+            missing_metadata_filter(),
+            Some(1),
+            cursor,
+            Some(SearchResultLevel::Frame),
+        )
+        .expect("frame page");
+        if result
+            .truncation_reasons
+            .iter()
+            .any(|reason| reason == "route_top_k")
+        {
+            saw_route_truncation = true;
+        }
+        assert!(result.truncated);
+        for card in &result.items {
+            collected.push((
+                card.asset_id.clone(),
+                card.frame_key.clone().expect("frame key"),
+            ));
+        }
+        cursor = result.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(cursor.is_none(), "pagination should terminate");
+    assert!(
+        saw_route_truncation,
+        "frame-level visual route truncation must be reported"
+    );
+    assert_eq!(
+        collected.len(),
+        20,
+        "only route Top-K visual frames may enter frame-level results"
+    );
+    let distinct: std::collections::HashSet<&String> =
+        collected.iter().map(|(asset_id, _)| asset_id).collect();
+    assert_eq!(distinct.len(), 20);
+    proc.stop();
+}
+
+#[test]
+fn search_documents_semantic_and_alias_drift_use_fresh_data_and_rebuild() {
+    let workspace = make_workspace();
+    let server = StubServer::start();
+    let all_specs = corpus_specs(&workspace.root);
+    let specs: Vec<CorpusAsset> = all_specs
+        .into_iter()
+        .filter(|spec| matches!(spec.key, "n_gray_up_bottom" | "named_upward"))
+        .collect();
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let assets = import_asset_specs(&mut admin, &workspace.root, &specs);
+    let neutral = assets["n_gray_up_bottom"].clone();
+    let named = assets["named_upward"].clone();
+    wait_derived_features(&workspace.library, &neutral.version_id);
+    wait_derived_features(&workspace.library, &named.version_id);
+
+    set_settings(&mut admin, 100_000, 2);
+    configure_provider(&mut admin, &server, 1, vec![TaskKind::SemanticAnalysis]);
+    set_policy(
+        &mut admin,
+        TaskKind::SemanticAnalysis,
+        true,
+        true,
+        Some("stub"),
+    );
+    let job = run_analysis_batch(
+        &mut admin,
+        TaskKind::SemanticAnalysis,
+        std::slice::from_ref(&neutral.asset_id),
+    );
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    wait_until("initial semantic document", || {
+        let db = db_conn(&workspace.library);
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT semantic_json FROM search_documents WHERE asset_id = ?1",
+                rusqlite::params![neutral.asset_id],
+                |row| row.get(0),
+            )
+            .ok();
+        raw.filter(|text| text.contains("角色脚下"))
+    });
+
+    admin
+        .admin_maintenance_pause_derived(None)
+        .expect("pause derived");
+    {
+        let db = db_conn(&workspace.library);
+        let digest: String = db
+            .query_row(
+                "SELECT input_digest FROM analysis_results
+                 WHERE task_kind = 'semantic_analysis' AND asset_id = ?1
+                   AND version_id = ?2 AND frame_key = ''",
+                rusqlite::params![neutral.asset_id, neutral.version_id],
+                |row| row.get(0),
+            )
+            .expect("semantic digest");
+        db.execute(
+            "UPDATE analysis_results SET result_json = ?1
+             WHERE task_kind = 'semantic_analysis' AND asset_id = ?2
+               AND version_id = ?3 AND frame_key = '' AND input_digest = ?4",
+            rusqlite::params![
+                json!({
+                    "summary": "银色星光魔法",
+                    "description": "银色星光",
+                    "tags": ["星光"],
+                    "applicable_scenes": ["角色脚下"]
+                })
+                .to_string(),
+                neutral.asset_id,
+                neutral.version_id,
+                digest
+            ],
+        )
+        .expect("update semantic result");
+    }
+    let immediate_semantic = search_with(
+        &mut admin,
+        Some("银色星光"),
+        missing_metadata_filter(),
+        Some(10),
+        None,
+        None,
+    )
+    .expect("search fresh semantic while index stale");
+    let semantic_card = immediate_semantic
+        .items
+        .iter()
+        .find(|card| card.asset_id == neutral.asset_id)
+        .expect("fresh semantic evidence must be searchable before rebuild");
+    assert_eq!(
+        semantic_card.processing.search_index,
+        ProcessingState::Pending
+    );
+    assert!(immediate_semantic.retrieval.coverage.semantic_indexed >= 1);
+    {
+        let db = db_conn(&workspace.library);
+        let raw: String = db
+            .query_row(
+                "SELECT semantic_json FROM search_documents WHERE asset_id = ?1",
+                rusqlite::params![neutral.asset_id],
+                |row| row.get(0),
+            )
+            .expect("semantic json");
+        assert!(!raw.contains("银色星光"));
+    }
+    admin
+        .admin_maintenance_resume_derived(None)
+        .expect("resume derived");
+    wait_until("rebuilt semantic document", || {
+        let db = db_conn(&workspace.library);
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT semantic_json FROM search_documents WHERE asset_id = ?1",
+                rusqlite::params![neutral.asset_id],
+                |row| row.get(0),
+            )
+            .ok();
+        raw.filter(|text| text.contains("银色星光"))
+    });
+    wait_until("semantic search index ready", || {
+        let result = search_with(
+            &mut admin,
+            Some("银色星光"),
+            missing_metadata_filter(),
+            Some(10),
+            None,
+            None,
+        )
+        .expect("semantic search after rebuild");
+        result
+            .items
+            .iter()
+            .find(|card| card.asset_id == neutral.asset_id)
+            .filter(|card| card.processing.search_index == ProcessingState::Ready)
+            .cloned()
+    });
+
+    // Controlled-term alias change with the same version and metadata revision.
+    admin
+        .admin_maintenance_pause_derived(None)
+        .expect("pause derived for alias");
+    {
+        let db = db_conn(&workspace.library);
+        db.execute(
+            "UPDATE controlled_terms SET aliases_json = ?1 WHERE canonical = '灰白'",
+            rusqlite::params![
+                json!([
+                    "gray",
+                    "grey",
+                    "gray-white",
+                    "grey-white",
+                    "gray white",
+                    "grey white",
+                    "white",
+                    "silver"
+                ])
+                .to_string()
+            ],
+        )
+        .expect("update controlled terms");
+    }
+    let immediate_alias = search_with(
+        &mut admin,
+        Some("silver"),
+        SearchFilters::default(),
+        Some(10),
+        None,
+        None,
+    )
+    .expect("search fresh alias while index stale");
+    let alias_card = immediate_alias
+        .items
+        .iter()
+        .find(|card| card.asset_id == named.asset_id)
+        .expect("fresh controlled-term alias must be searchable before rebuild");
+    assert_eq!(alias_card.processing.search_index, ProcessingState::Pending);
+    assert!(
+        immediate_alias
+            .interpretation
+            .alias_matches
+            .iter()
+            .any(|alias| alias.canonical == "灰白" && alias.matched == "silver")
+    );
+    admin
+        .admin_maintenance_resume_derived(None)
+        .expect("resume derived for alias");
+    wait_until("rebuilt alias document", || {
+        let db = db_conn(&workspace.library);
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT aliases_json FROM search_documents WHERE asset_id = ?1",
+                rusqlite::params![named.asset_id],
+                |row| row.get(0),
+            )
+            .ok();
+        raw.filter(|text| text.contains("silver"))
+    });
+    wait_until("alias search index ready", || {
+        let result = search_with(
+            &mut admin,
+            Some("silver"),
+            SearchFilters::default(),
+            Some(10),
+            None,
+            None,
+        )
+        .expect("alias search after rebuild");
+        result
+            .items
+            .iter()
+            .find(|card| card.asset_id == named.asset_id)
+            .filter(|card| card.processing.search_index == ProcessingState::Ready)
+            .cloned()
+    });
+    proc.stop();
+}
+
+#[test]
+fn schema_v8_to_v9_upgrade_backfills_v2_derived_stats_and_rebuilds_documents() {
+    let workspace = make_workspace();
+    let all_specs = corpus_specs(&workspace.root);
+    let specs: Vec<CorpusAsset> = all_specs
+        .into_iter()
+        .filter(|spec| matches!(spec.key, "n_gray_up_bottom" | "named_upward"))
+        .collect();
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let assets = import_asset_specs(&mut admin, &workspace.root, &specs);
+    let neutral = assets["n_gray_up_bottom"].clone();
+    let named = assets["named_upward"].clone();
+    wait_derived_features(&workspace.library, &neutral.version_id);
+    wait_derived_features(&workspace.library, &named.version_id);
+    let version_ids = vec![neutral.version_id.clone(), named.version_id.clone()];
+    proc.stop();
+
+    {
+        let db = db_conn(&workspace.library);
+        for version_id in &version_ids {
+            db.execute(
+                "UPDATE derived_outputs
+                 SET cache_key = 'legacy-v1-' || cache_key,
+                     processor_version = '1',
+                     manifest_json = NULL
+                 WHERE output_kind = 'version_stats' AND version_id = ?1",
+                rusqlite::params![version_id],
+            )
+            .expect("downgrade derived stats");
+        }
+        let old_aliases = json!([
+            "upward_burst",
+            "upward burst",
+            "gray",
+            "grey",
+            "gray-white",
+            "grey-white",
+            "burst"
+        ])
+        .to_string();
+        db.execute(
+            "UPDATE search_documents SET aliases_json = ?1 WHERE asset_id = ?2",
+            rusqlite::params![old_aliases, named.asset_id],
+        )
+        .expect("write stale aliases");
+        db.execute(
+            "UPDATE controlled_terms SET aliases_json = ?1 WHERE canonical = '灰白'",
+            rusqlite::params![json!(["gray", "grey", "gray-white", "grey-white"]).to_string()],
+        )
+        .expect("write old controlled terms");
+        db.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES ('search_documents_reconcile', 'false')",
+            [],
+        )
+        .expect("reset reconcile flag");
+        db.execute("ALTER TABLE search_documents DROP COLUMN semantic_json", [])
+            .expect("drop v9 column");
+        db.execute("DELETE FROM schema_migrations WHERE version = 9", [])
+            .expect("downgrade schema marker");
+    }
+    let meta_path = workspace.library.join("library.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    meta["schema_version"] = json!(8);
+    fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    assert_eq!(
+        admin
+            .server_info()
+            .expect("server info")
+            .library_schema_version,
+        9
+    );
+    wait_until("v2 derived features backfill", || {
+        let result = admin
+            .assets_search(&SearchParams::default())
+            .expect("coverage search");
+        (result.retrieval.coverage.derived_features_indexed >= 2).then_some(())
+    });
+    {
+        let db = db_conn(&workspace.library);
+        for version_id in &version_ids {
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM derived_outputs
+                     WHERE version_id = ?1 AND output_kind = 'version_stats'
+                       AND processor_id = 'shiori-derived-stats'
+                       AND processor_version = '2'
+                       AND manifest_json IS NOT NULL",
+                    rusqlite::params![version_id],
+                    |row| row.get(0),
+                )
+                .expect("v2 stats count");
+            assert_eq!(count, 1, "v2 derived stats expected for {version_id}");
+        }
+    }
+    let graph = search_with(
+        &mut admin,
+        Some("灰"),
+        missing_metadata_filter(),
+        Some(10),
+        None,
+        None,
+    )
+    .expect("derived evidence search after upgrade");
+    let card = graph
+        .items
+        .iter()
+        .find(|card| card.asset_id == neutral.asset_id)
+        .expect("derived color evidence should route the neutral asset");
+    assert!(
+        card.reasons
+            .iter()
+            .any(|reason| reason.kind == HitReasonKind::Derived),
+        "reasons: {:?}",
+        card.reasons
+    );
+    wait_until("rebuilt v9 search documents", || {
+        let db = db_conn(&workspace.library);
+        let row: Option<(String, Option<String>)> = db
+            .query_row(
+                "SELECT aliases_json, semantic_json FROM search_documents WHERE asset_id = ?1",
+                rusqlite::params![named.asset_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        row.filter(|(aliases, semantic)| {
+            aliases.contains("white")
+                && aliases.contains("explosion")
+                && semantic.as_deref() == Some("{}")
+        })
+        .map(|_| ())
+    });
+    // Authority was not modified by derived backfill or migration.
+    let view = admin
+        .assets_get(&AssetsGetParams {
+            items: vec![AssetGetRequest {
+                asset_id: named.asset_id.clone(),
+                version_id: None,
+            }],
+        })
+        .expect("asset view")
+        .items[0]
+        .asset
+        .clone()
+        .expect("asset");
+    assert_eq!(view.metadata_revision, 1);
+    assert_eq!(view.current_version_id, named.version_id);
+    assert_eq!(view.metadata.fields.title.as_deref(), Some("向上爆发"));
+    assert_eq!(view.metadata.fields.tags, named.metadata.tags);
+    proc.stop();
+}
+
+#[test]
+fn dimension_mismatch_notes_are_emitted_even_with_vector_hits() {
+    let workspace = make_workspace();
+    let server = StubServer::start();
+    let all_specs = corpus_specs(&workspace.root);
+    let specs: Vec<CorpusAsset> = all_specs
+        .into_iter()
+        .filter(|spec| matches!(spec.key, "n_gray_up_bottom" | "named_upward"))
+        .collect();
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let assets = import_asset_specs(&mut admin, &workspace.root, &specs);
+    let neutral = assets["n_gray_up_bottom"].clone();
+    let named = assets["named_upward"].clone();
+    let ids = vec![neutral.asset_id.clone(), named.asset_id.clone()];
+    set_settings(&mut admin, 100_000, 2);
+    configure_provider(
+        &mut admin,
+        &server,
+        1,
+        vec![TaskKind::TextEmbedding, TaskKind::VisualEmbedding],
+    );
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        true,
+        true,
+        Some("stub"),
+    );
+    set_policy(
+        &mut admin,
+        TaskKind::VisualEmbedding,
+        true,
+        true,
+        Some("stub"),
+    );
+    assert_eq!(
+        run_analysis_batch(&mut admin, TaskKind::TextEmbedding, &ids).status,
+        JobStatus::Succeeded
+    );
+    assert_eq!(
+        run_analysis_batch(&mut admin, TaskKind::VisualEmbedding, &ids).status,
+        JobStatus::Succeeded
+    );
+    wait_vector_coverage(&mut admin, 2, 2);
+    {
+        let db = db_conn(&workspace.library);
+        db.execute(
+            "UPDATE analysis_vectors SET dimensions = 9, vector_json = ?1
+             WHERE task_kind = 'text_embedding' AND asset_id = ?2",
+            rusqlite::params![
+                json!([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]).to_string(),
+                neutral.asset_id
+            ],
+        )
+        .expect("mutate text vector dimensions");
+        db.execute(
+            "UPDATE analysis_vectors SET dimensions = 9, vector_json = ?1
+             WHERE task_kind = 'visual_embedding' AND asset_id = ?2 AND frame_key = 'f00'",
+            rusqlite::params![
+                json!([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]).to_string(),
+                neutral.asset_id
+            ],
+        )
+        .expect("mutate visual vector dimensions");
+    }
+    let result = search_with(
+        &mut admin,
+        Some("灰白向上爆发"),
+        missing_metadata_filter(),
+        Some(50),
+        None,
+        None,
+    )
+    .expect("search with mixed vector dimensions");
+    assert!(!result.items.is_empty());
+    assert!(
+        result
+            .retrieval
+            .modes_used
+            .contains(&RetrievalMode::TextVector)
+            || result
+                .retrieval
+                .modes_used
+                .contains(&RetrievalMode::VisualVector)
+    );
+    assert!(
+        result
+            .retrieval
+            .notes
+            .iter()
+            .any(|note| note.contains("text vector dimensions do not match")),
+        "notes: {:?}",
+        result.retrieval.notes
+    );
+    assert!(
+        result
+            .retrieval
+            .notes
+            .iter()
+            .any(|note| note.contains("visual vector dimensions do not match")),
+        "notes: {:?}",
+        result.retrieval.notes
+    );
     proc.stop();
 }
