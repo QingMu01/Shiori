@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.7 |
+| 版本 | v0.8 |
 | 日期 | 2026-12-17 |
-| 状态 | 接口真源（阶段 1.2、1.3a 帧模式与 1.3b 分析任务结果；工具表覆盖 MVP 6 个只读工具） |
+| 状态 | 接口真源（阶段 1.2、1.3a 帧模式与 1.3b 分析任务结果修订；工具表覆盖 MVP 6 个只读工具） |
 | 设计依据 | [设计书 v0.8](../DESIGN.md) · [Core API 契约](./core-api.md) |
 | 实现位置 | `crates/shiori-mcp`（只读 MCP 适配器，独立进程） |
 
@@ -485,6 +485,7 @@ MVP 构建若尚未实现该工具的映射，则对未知工具名返回工具�
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.8 | 2026-12-17 | 同步 Core API v0.10：`get_job` 的 `analysis_batch` 逐项 `wait_reason` 与 `error.reason` 仅暴露稳定契约值（等待原因 7 项；错误含 provider 失败、`input_changed`/`version_changed`/`asset_not_active`、`result_unknown`、`input_unavailable`、`unit_missing`/`result_missing`）；等待单元在作业非终态期间保持 pending 并在终态可输出 `waiting`，终态结果不变。 |
 | v0.7 | 2026-12-17 | 同步 Core API v0.9：`read_content` 增加可选 `ordinal`（默认 0）并在 `structuredContent` 返回；内容资源 URI 接受可选第 4 段 `{ordinal}`（三段默认 0），`resource_link`/`resource_uri` 仅在非 0 时附第 4 段；`_meta.shiori` 增加 `ordinal`；预览文本卡片在非 0 时显示 `source_file_ordinal`。 |
 | v0.6 | 2026-12-17 | 同步 Core API v0.8：`get_job` 支持 `analysis_batch` 结果变体（counts/等待原因/逐单元结果，最多 200 项摘要），管理员创建的库级可见分析批次对 data 会话可见。 |
 | v0.5 | 2026-12-17 | 同步 Core API v0.7 帧模式：预览帧可携带 `source_file`/`source_file_ordinal`/`rotated`/`trim`/`source_size`/`pivot`，搜索卡片事实可携带 `frame_durations_ms`/`total_duration_ms`；多文件版本的 `content.read` 可按角色与 ordinal 读取。 |

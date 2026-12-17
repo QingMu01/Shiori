@@ -107,6 +107,7 @@ fn pause_or_resume_inner(
     fault::trigger("tx.after_authority_writes_before_commit");
     db::map_db("transaction commit", tx.commit())?;
     drop(conn);
+    crate::analysis::mark_analysis_dirty();
     fault::trigger("response.after_commit_before_send");
     Ok(value)
 }

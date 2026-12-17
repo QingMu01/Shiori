@@ -41,8 +41,13 @@ pub fn trigger(point: &str) {
 /// fault-enabled test runs. Used to prove slow work runs outside database
 /// transactions.
 pub fn derived_delay() -> Duration {
+    env_ms("SHIORI_TEST_DERIVED_DELAY_MS")
+}
+
+fn env_ms(name: &str) -> Duration {
     #[cfg(not(debug_assertions))]
     {
+        let _ = name;
         Duration::ZERO
     }
     #[cfg(debug_assertions)]
@@ -50,11 +55,72 @@ pub fn derived_delay() -> Duration {
         if !test_faults_allowed() {
             return Duration::ZERO;
         }
-        std::env::var("SHIORI_TEST_DERIVED_DELAY_MS")
+        std::env::var(name)
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
             .map(Duration::from_millis)
             .unwrap_or(Duration::ZERO)
+    }
+}
+
+#[cfg(debug_assertions)]
+fn env_flag(name: &str) -> bool {
+    test_faults_allowed() && std::env::var(name).ok().as_deref() == Some("1")
+}
+
+/// Delay between reserving an analysis unit and rechecking authority before
+/// dispatch, used to exercise dispatch-time configuration changes.
+pub fn analysis_dispatch_delay() -> Duration {
+    env_ms("SHIORI_TEST_ANALYSIS_DISPATCH_DELAY_MS")
+}
+
+/// Delay between the pre-call recheck and input preparation, used to exercise
+/// the text digest race.
+pub fn analysis_prepare_delay() -> Duration {
+    env_ms("SHIORI_TEST_ANALYSIS_PREPARE_DELAY_MS")
+}
+
+/// Panics inside the provider call worker before any HTTP request; only
+/// honoured in debug fault-enabled test runs.
+pub fn analysis_worker_panic() -> bool {
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+    #[cfg(debug_assertions)]
+    {
+        env_flag("SHIORI_TEST_ANALYSIS_PANIC")
+    }
+}
+
+/// Simulates a thread spawn failure in the analysis scheduler.
+pub fn analysis_spawn_fail() -> bool {
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+    #[cfg(debug_assertions)]
+    {
+        env_flag("SHIORI_TEST_ANALYSIS_SPAWN_FAIL")
+    }
+}
+
+/// Optional override for the analysis provider HTTP request deadline.
+pub fn http_timeout_override() -> Option<Duration> {
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
+    #[cfg(debug_assertions)]
+    {
+        if !test_faults_allowed() {
+            return None;
+        }
+        std::env::var("SHIORI_TEST_HTTP_TIMEOUT_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
     }
 }
 

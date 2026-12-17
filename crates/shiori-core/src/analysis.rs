@@ -5,7 +5,9 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -46,6 +48,21 @@ const MAX_EMBEDDING_DIMENSIONS: usize = 8192;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const JOB_RESULT_MAX_ITEMS: usize = 200;
 const PROVIDER_CALL_COMMAND: &str = "analysis.provider.call";
+
+static ANALYSIS_DIRTY: AtomicBool = AtomicBool::new(true);
+
+/// Marks queued/scheduled analysis work as needing a refresh pass.
+pub(crate) fn mark_analysis_dirty() {
+    ANALYSIS_DIRTY.store(true, Ordering::SeqCst);
+}
+
+fn take_analysis_dirty() -> bool {
+    ANALYSIS_DIRTY.swap(false, Ordering::SeqCst)
+}
+
+fn http_timeout() -> Duration {
+    fault::http_timeout_override().unwrap_or(HTTP_TIMEOUT)
+}
 
 fn unit_error(reason: &str, message: impl Into<String>) -> AnalysisUnitError {
     AnalysisUnitError {
@@ -309,17 +326,12 @@ fn list_providers(conn: &Connection) -> Result<Vec<ProviderRow>, ApiError> {
 }
 
 fn validate_provider_id(value: &str) -> Result<(), ApiError> {
-    if value.is_empty()
-        || value.len() > 128
-        || value.trim() != value
-        || !value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | ':'))
-    {
+    let chars = value.chars().count();
+    if chars == 0 || chars > 128 || value.trim().is_empty() {
         return Err(invalid(
             "provider_id",
             "invalid_value",
-            "provider_id must be 1-128 characters of A-Za-z0-9._-:",
+            "provider_id must be 1-128 non-blank characters",
         ));
     }
     Ok(())
@@ -508,63 +520,79 @@ fn provider_set_inner(
         db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
-    let capabilities_json = serde_json::to_string(&parsed.capabilities)
-        .map_err(|error| db::internal_error("capabilities encode", error))?;
-    db::map_db(
-        "analysis provider upsert",
-        tx.execute(
-            "INSERT INTO analysis_providers(
-                provider_id, kind, endpoint, model, version, capabilities_json,
-                cost_cents_per_call, api_key_env, enabled, created_at, updated_at
-             ) VALUES (?1, 'http_json', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
-             ON CONFLICT(provider_id) DO UPDATE SET
-                kind = 'http_json',
-                endpoint = excluded.endpoint,
-                model = excluded.model,
-                version = excluded.version,
-                capabilities_json = excluded.capabilities_json,
-                cost_cents_per_call = excluded.cost_cents_per_call,
-                api_key_env = excluded.api_key_env,
-                enabled = excluded.enabled,
-                updated_at = excluded.updated_at",
-            params![
-                parsed.provider_id,
-                parsed.endpoint,
-                parsed.model,
-                parsed.version,
-                capabilities_json,
-                parsed.cost_cents_per_call.min(i64::MAX as u64) as i64,
-                parsed.api_key_env,
-                if enabled { 1i64 } else { 0i64 },
-                now_text,
-            ],
-        ),
-    )?;
-    let provider = load_provider(&tx, &parsed.provider_id)?
-        .ok_or_else(|| ApiError::new(ErrorCode::Internal, "provider disappeared"))?;
-    let resource = format!("provider:{}", provider.provider_id);
-    store::insert_audit(
-        &tx,
-        &auth.audit_record(
-            &now_text,
-            request_id,
-            METHOD,
-            Some(&resource),
-            "ok",
-            None,
-            json!({
-                "provider_id": provider.provider_id,
-                "kind": "http_json",
-                "model": provider.model,
-                "version": provider.version,
-                "capabilities": provider.capabilities,
-                "cost_cents_per_call": provider.cost_cents_per_call,
-                "api_key_env": provider.api_key_env,
-                "enabled": provider.enabled,
-            }),
-        ),
-    )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    let existing = load_provider(&tx, &parsed.provider_id)?;
+    let unchanged = existing.as_ref().is_some_and(|provider| {
+        provider.endpoint == parsed.endpoint
+            && provider.model == parsed.model
+            && provider.version == parsed.version
+            && provider.capabilities == parsed.capabilities
+            && provider.cost_cents_per_call == parsed.cost_cents_per_call
+            && provider.api_key_env == parsed.api_key_env
+            && provider.enabled == enabled
+    });
+    let provider = if unchanged {
+        existing.ok_or_else(|| ApiError::new(ErrorCode::Internal, "provider disappeared"))?
+    } else {
+        let capabilities_json = serde_json::to_string(&parsed.capabilities)
+            .map_err(|error| db::internal_error("capabilities encode", error))?;
+        db::map_db(
+            "analysis provider upsert",
+            tx.execute(
+                "INSERT INTO analysis_providers(
+                    provider_id, kind, endpoint, model, version, capabilities_json,
+                    cost_cents_per_call, api_key_env, enabled, created_at, updated_at
+                 ) VALUES (?1, 'http_json', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+                 ON CONFLICT(provider_id) DO UPDATE SET
+                    kind = 'http_json',
+                    endpoint = excluded.endpoint,
+                    model = excluded.model,
+                    version = excluded.version,
+                    capabilities_json = excluded.capabilities_json,
+                    cost_cents_per_call = excluded.cost_cents_per_call,
+                    api_key_env = excluded.api_key_env,
+                    enabled = excluded.enabled,
+                    updated_at = excluded.updated_at",
+                params![
+                    parsed.provider_id,
+                    parsed.endpoint,
+                    parsed.model,
+                    parsed.version,
+                    capabilities_json,
+                    parsed.cost_cents_per_call.min(i64::MAX as u64) as i64,
+                    parsed.api_key_env,
+                    if enabled { 1i64 } else { 0i64 },
+                    now_text,
+                ],
+            ),
+        )?;
+        let provider = load_provider(&tx, &parsed.provider_id)?
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal, "provider disappeared"))?;
+        let resource = format!("provider:{}", provider.provider_id);
+        store::insert_audit(
+            &tx,
+            &auth.audit_record(
+                &now_text,
+                request_id,
+                METHOD,
+                Some(&resource),
+                "ok",
+                None,
+                json!({
+                    "provider_id": provider.provider_id,
+                    "kind": "http_json",
+                    "endpoint": provider.endpoint,
+                    "model": provider.model,
+                    "version": provider.version,
+                    "capabilities": provider.capabilities,
+                    "cost_cents_per_call": provider.cost_cents_per_call,
+                    "api_key_env": provider.api_key_env,
+                    "enabled": provider.enabled,
+                }),
+            ),
+        )
+        .map_err(|error| db::internal_error("audit insert", error))?;
+        provider
+    };
     let result = SetAnalysisProviderResult {
         provider: provider.info(),
     };
@@ -582,10 +610,15 @@ fn provider_set_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
+    if !unchanged {
+        fault::trigger("tx.after_authority_writes_before_commit");
+    }
     db::map_db("transaction commit", tx.commit())?;
     drop(conn);
-    fault::trigger("response.after_commit_before_send");
+    if !unchanged {
+        mark_analysis_dirty();
+        fault::trigger("response.after_commit_before_send");
+    }
     Ok(value)
 }
 
@@ -685,6 +718,7 @@ fn provider_remove_inner(
     fault::trigger("tx.after_authority_writes_before_commit");
     db::map_db("transaction commit", tx.commit())?;
     drop(conn);
+    mark_analysis_dirty();
     fault::trigger("response.after_commit_before_send");
     Ok(value)
 }
@@ -837,6 +871,7 @@ fn settings_set_inner(
     fault::trigger("tx.after_authority_writes_before_commit");
     db::map_db("transaction commit", tx.commit())?;
     drop(conn);
+    mark_analysis_dirty();
     fault::trigger("response.after_commit_before_send");
     Ok(value)
 }
@@ -1149,6 +1184,7 @@ fn policy_set_inner(
     fault::trigger("tx.after_authority_writes_before_commit");
     db::map_db("transaction commit", tx.commit())?;
     drop(conn);
+    mark_analysis_dirty();
     fault::trigger("response.after_commit_before_send");
     Ok(value)
 }
@@ -1690,31 +1726,6 @@ fn unit_row_id(conn: &Connection, spec: &UnitSpec) -> Result<Option<UnitBrief>, 
     )
 }
 
-fn matching_queued_unit(conn: &Connection, spec: &UnitSpec) -> Result<Option<i64>, ApiError> {
-    db::map_db(
-        "analysis queued unit lookup",
-        conn.query_row(
-            "SELECT unit_id FROM analysis_units
-             WHERE task_kind = ?1 AND asset_id = ?2 AND version_id = ?3 AND frame_key = ?4
-               AND input_digest = ?5 AND status = 'queued'
-               AND provider_id IS ?6 AND model IS ?7 AND model_version IS ?8
-             ORDER BY unit_id DESC LIMIT 1",
-            params![
-                spec.task_kind.as_str(),
-                spec.asset_id,
-                spec.version_id,
-                spec.frame_key,
-                spec.input_digest,
-                spec.provider_id,
-                spec.model,
-                spec.model_version
-            ],
-            |row| row.get(0),
-        )
-        .optional(),
-    )
-}
-
 fn matching_inflight_unit(
     conn: &Connection,
     spec: &UnitSpec,
@@ -1740,6 +1751,267 @@ fn matching_inflight_unit(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional(),
+    )
+}
+
+fn matching_failed_unit(conn: &Connection, spec: &UnitSpec) -> Result<Option<i64>, ApiError> {
+    db::map_db(
+        "analysis failed unit lookup",
+        conn.query_row(
+            "SELECT unit_id FROM analysis_units
+             WHERE task_kind = ?1 AND asset_id = ?2 AND version_id = ?3 AND frame_key = ?4
+               AND input_digest = ?5 AND status IN ('failed', 'unknown')
+               AND provider_id IS ?6 AND model IS ?7 AND model_version IS ?8
+             ORDER BY unit_id DESC LIMIT 1",
+            params![
+                spec.task_kind.as_str(),
+                spec.asset_id,
+                spec.version_id,
+                spec.frame_key,
+                spec.input_digest,
+                spec.provider_id,
+                spec.model,
+                spec.model_version
+            ],
+            |row| row.get(0),
+        )
+        .optional(),
+    )
+}
+
+#[derive(Debug, Clone)]
+struct LatestUnitRow {
+    status: String,
+    input_digest: String,
+    provider_id: Option<String>,
+    model: Option<String>,
+    model_version: Option<String>,
+}
+
+fn latest_unit_for_scope(
+    conn: &Connection,
+    spec: &UnitSpec,
+) -> Result<Option<LatestUnitRow>, ApiError> {
+    db::map_db(
+        "analysis latest unit lookup",
+        conn.query_row(
+            "SELECT status, input_digest, provider_id, model, model_version
+             FROM analysis_units
+             WHERE task_kind = ?1 AND asset_id = ?2 AND version_id = ?3 AND frame_key = ?4
+             ORDER BY unit_id DESC LIMIT 1",
+            params![
+                spec.task_kind.as_str(),
+                spec.asset_id,
+                spec.version_id,
+                spec.frame_key
+            ],
+            |row| {
+                Ok(LatestUnitRow {
+                    status: row.get(0)?,
+                    input_digest: row.get(1)?,
+                    provider_id: row.get(2)?,
+                    model: row.get(3)?,
+                    model_version: row.get(4)?,
+                })
+            },
+        )
+        .optional(),
+    )
+}
+
+impl LatestUnitRow {
+    fn matches_spec(&self, spec: &UnitSpec) -> bool {
+        self.input_digest == spec.input_digest
+            && self.provider_id == spec.provider_id
+            && self.model == spec.model
+            && self.model_version == spec.model_version
+    }
+}
+
+fn matching_active_exact_excluding(
+    conn: &Connection,
+    spec: &UnitSpec,
+    exclude_unit_id: Option<i64>,
+) -> Result<Option<(i64, String)>, ApiError> {
+    db::map_db(
+        "analysis active exact lookup",
+        conn.query_row(
+            "SELECT unit_id, status FROM analysis_units
+             WHERE task_kind = ?1 AND asset_id = ?2 AND version_id = ?3 AND frame_key = ?4
+               AND input_digest = ?5 AND status IN ('queued', 'running')
+               AND provider_id IS ?6 AND model IS ?7 AND model_version IS ?8
+               AND (?9 IS NULL OR unit_id != ?9)
+             ORDER BY unit_id DESC LIMIT 1",
+            params![
+                spec.task_kind.as_str(),
+                spec.asset_id,
+                spec.version_id,
+                spec.frame_key,
+                spec.input_digest,
+                spec.provider_id,
+                spec.model,
+                spec.model_version,
+                exclude_unit_id
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional(),
+    )
+}
+
+fn queued_unit_for_scope(conn: &Connection, spec: &UnitSpec) -> Result<Option<i64>, ApiError> {
+    db::map_db(
+        "analysis queued scope lookup",
+        conn.query_row(
+            "SELECT unit_id FROM analysis_units
+             WHERE task_kind = ?1 AND asset_id = ?2 AND version_id = ?3 AND frame_key = ?4
+               AND status = 'queued'
+             ORDER BY unit_id DESC LIMIT 1",
+            params![
+                spec.task_kind.as_str(),
+                spec.asset_id,
+                spec.version_id,
+                spec.frame_key
+            ],
+            |row| row.get(0),
+        )
+        .optional(),
+    )
+}
+
+fn merge_unit_into(
+    conn: &Connection,
+    from_unit_id: i64,
+    to_unit_id: i64,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    if from_unit_id == to_unit_id {
+        return Ok(());
+    }
+    let mut statement = db::map_db(
+        "merged unit jobs prepare",
+        conn.prepare(
+            "SELECT DISTINCT job_id FROM job_items WHERE unit_id = ?1 ORDER BY job_id ASC",
+        ),
+    )?;
+    let job_ids = statement
+        .query_map(params![from_unit_id], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let job_ids = db::map_db("merged unit jobs", job_ids)?;
+    drop(statement);
+    db::map_db(
+        "job items retarget unit",
+        conn.execute(
+            "UPDATE job_items SET unit_id = ?1, updated_at = ?2 WHERE unit_id = ?3",
+            params![to_unit_id, now_text, from_unit_id],
+        ),
+    )?;
+    db::map_db(
+        "duplicate unit delete",
+        conn.execute(
+            "DELETE FROM analysis_units WHERE unit_id = ?1",
+            params![from_unit_id],
+        ),
+    )?;
+    for job_id in job_ids {
+        let active: Option<i64> = db::map_db(
+            "merged unit job status",
+            conn.query_row(
+                "SELECT 1 FROM jobs WHERE job_id = ?1 AND status IN ('queued', 'running')",
+                params![job_id],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        if active.is_some() {
+            jobs::refresh_job_progress(conn, &job_id, now_text)?;
+        }
+    }
+    Ok(())
+}
+
+fn upsert_queued_for_spec(
+    conn: &Connection,
+    spec: &UnitSpec,
+    trigger: &str,
+    wait_reason: Option<&str>,
+    job_id: Option<&str>,
+    now_text: &str,
+) -> Result<i64, ApiError> {
+    if let Some((existing_id, status)) = matching_inflight_unit(conn, spec)? {
+        if let Some(queued_id) = queued_unit_for_scope(conn, spec)?
+            && queued_id != existing_id
+        {
+            merge_unit_into(conn, queued_id, existing_id, now_text)?;
+        }
+        if status == "queued" && job_id.is_some() {
+            db::map_db(
+                "analysis unit reuse update",
+                conn.execute(
+                    "UPDATE analysis_units
+                     SET trigger = ?1, wait_reason = ?2, job_id = COALESCE(?3, job_id),
+                         updated_at = ?4
+                     WHERE unit_id = ?5 AND status = 'queued'",
+                    params![trigger, wait_reason, job_id, now_text, existing_id],
+                ),
+            )?;
+        }
+        return Ok(existing_id);
+    }
+    if let Some(queued_id) = queued_unit_for_scope(conn, spec)? {
+        db::map_db(
+            "analysis queued unit retarget",
+            conn.execute(
+                "UPDATE analysis_units
+                 SET input_digest = ?1, provider_id = ?2, model = ?3, model_version = ?4,
+                     trigger = CASE WHEN ?5 = 'manual' THEN 'manual' ELSE trigger END,
+                     wait_reason = ?6, error_json = NULL, finished_at = NULL,
+                     started_at = NULL, job_id = COALESCE(?7, job_id), updated_at = ?8
+                 WHERE unit_id = ?9 AND status = 'queued'",
+                params![
+                    spec.input_digest,
+                    spec.provider_id,
+                    spec.model,
+                    spec.model_version,
+                    trigger,
+                    wait_reason,
+                    job_id,
+                    now_text,
+                    queued_id
+                ],
+            ),
+        )?;
+        return Ok(queued_id);
+    }
+    db::map_db(
+        "analysis unit insert",
+        conn.execute(
+            "INSERT INTO analysis_units(
+                task_kind, asset_id, version_id, frame_key, input_digest,
+                trigger, status, wait_reason, attempts, error_json,
+                provider_id, model, model_version, job_id,
+                created_at, updated_at, started_at, finished_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, 0, NULL,
+                       ?8, ?9, ?10, ?11, ?12, ?12, NULL, NULL)",
+            params![
+                spec.task_kind.as_str(),
+                spec.asset_id,
+                spec.version_id,
+                spec.frame_key,
+                spec.input_digest,
+                trigger,
+                wait_reason,
+                spec.provider_id,
+                spec.model,
+                spec.model_version,
+                job_id,
+                now_text,
+            ],
+        ),
+    )?;
+    db::map_db(
+        "analysis unit id read",
+        conn.query_row("SELECT last_insert_rowid()", [], |row| row.get(0)),
     )
 }
 
@@ -1863,6 +2135,14 @@ fn reason_priority(reason: &str) -> u8 {
     }
 }
 
+struct BatchCandidate {
+    #[allow(dead_code)]
+    scope: ScopeAsset,
+    spec: UnitSpec,
+    wait_reason: Option<String>,
+    retry_unit: Option<i64>,
+}
+
 struct BatchSelection {
     eligible_assets: u64,
     reusable_units: u64,
@@ -1871,7 +2151,7 @@ struct BatchSelection {
     estimated_cost_cents: u64,
     wait_reason: Option<String>,
     excluded: Vec<AnalysisBatchExcluded>,
-    candidates: Vec<(ScopeAsset, UnitSpec, Option<String>)>,
+    candidates: Vec<BatchCandidate>,
 }
 
 fn select_batch(
@@ -1913,31 +2193,44 @@ fn select_batch(
                 reusable += 1;
                 continue;
             }
-            if retry_failed {
-                let existing = unit_row_id(conn, &spec)?;
-                let is_failed = existing
-                    .as_ref()
-                    .map(|(_, status, _, _)| status == "failed" || status == "unknown")
-                    .unwrap_or(false);
-                if !is_failed {
+            let retry_unit = if retry_failed {
+                if matching_inflight_unit(conn, &spec)?.is_some() {
                     continue;
                 }
-            }
-            if let Some(reason) = external_wait_reason(derived_paused, policy, provider) {
-                restricted += 1;
-                match &wait_reason {
-                    Some(current) if reason_priority(current) <= reason_priority(reason) => {}
-                    _ => wait_reason = Some(reason.to_string()),
+                if let Some(failed_id) = matching_failed_unit(conn, &spec)? {
+                    Some(failed_id)
+                } else {
+                    let Some(latest) = latest_unit_for_scope(conn, &spec)? else {
+                        continue;
+                    };
+                    if latest.status != "failed" && latest.status != "unknown" {
+                        continue;
+                    }
+                    // Changed digest or provider identity: keep the failed row
+                    // and create a new unit for the current target.
+                    None
                 }
-                candidates.push((
-                    scope_asset.clone_for_candidate(),
-                    spec,
-                    Some(reason.to_string()),
-                ));
             } else {
-                pending += 1;
-                candidates.push((scope_asset.clone_for_candidate(), spec, None));
-            }
+                None
+            };
+            let wait_reason_for_candidate =
+                if let Some(reason) = external_wait_reason(derived_paused, policy, provider) {
+                    restricted += 1;
+                    match &wait_reason {
+                        Some(current) if reason_priority(current) <= reason_priority(reason) => {}
+                        _ => wait_reason = Some(reason.to_string()),
+                    }
+                    Some(reason.to_string())
+                } else {
+                    pending += 1;
+                    None
+                };
+            candidates.push(BatchCandidate {
+                scope: scope_asset.clone_for_candidate(),
+                spec,
+                wait_reason: wait_reason_for_candidate,
+                retry_unit,
+            });
         }
     }
     let cost = provider
@@ -2089,7 +2382,7 @@ pub(crate) fn batch_submit(
     request_id: &str,
 ) -> (Result<Value, ApiError>, bool) {
     match batch_submit_inner(state, auth, values, idempotency_key, request_id) {
-        Ok((value, audit_written)) => (Ok(value), audit_written),
+        Ok((value, _audit_written)) => (Ok(value), true),
         Err(error) => (Err(error), false),
     }
 }
@@ -2117,6 +2410,18 @@ fn batch_submit_inner(
         return Ok((replayed, false));
     }
     if let Some(covered) = find_covering_active_job(&tx, &params_parsed, &requested_ids)? {
+        if let Some(key) = idempotency_key {
+            store::record_idempotency(
+                &tx,
+                &principal,
+                METHOD,
+                key,
+                &hash,
+                &covered,
+                &now_text,
+                now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+            )?;
+        }
         db::map_db("transaction commit", tx.commit())?;
         return Ok((covered, false));
     }
@@ -2138,7 +2443,9 @@ fn batch_submit_inner(
     let submit_value = serde_json::to_value(&submit_result)
         .map_err(|error| db::internal_error("result encode", error))?;
     let mut job_items = Vec::with_capacity(selection.candidates.len());
-    for (index, (_scope_asset, spec, wait_reason)) in selection.candidates.iter().enumerate() {
+    for (index, candidate) in selection.candidates.iter().enumerate() {
+        let spec = &candidate.spec;
+        let wait_reason = candidate.wait_reason.as_deref();
         let (provider_id, model, model_version) = if provider.state == ProviderState::Ready {
             (
                 spec.provider_id.clone(),
@@ -2152,51 +2459,45 @@ fn batch_submit_inner(
         effective_spec.provider_id = provider_id.clone();
         effective_spec.model = model.clone();
         effective_spec.model_version = model_version.clone();
-        let unit_id: i64 =
-            if let Some((existing_id, status)) = matching_inflight_unit(&tx, &effective_spec)? {
-                if status == "queued" {
-                    db::map_db(
-                        "analysis unit reuse update",
-                        tx.execute(
-                            "UPDATE analysis_units
-                         SET trigger = 'manual', wait_reason = ?1, job_id = ?2, updated_at = ?3
-                         WHERE unit_id = ?4",
-                            params![wait_reason, job_id, now_text, existing_id],
-                        ),
-                    )?;
-                }
-                existing_id
-            } else {
-                db::map_db(
-                    "analysis unit insert",
-                    tx.execute(
-                        "INSERT INTO analysis_units(
-                        task_kind, asset_id, version_id, frame_key, input_digest,
-                        trigger, status, wait_reason, attempts, error_json,
-                        provider_id, model, model_version, job_id,
-                        created_at, updated_at, started_at, finished_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, 'manual', 'queued', ?6, 0, NULL,
-                               ?7, ?8, ?9, ?10, ?11, ?11, NULL, NULL)",
-                        params![
-                            spec.task_kind.as_str(),
-                            spec.asset_id,
-                            spec.version_id,
-                            spec.frame_key,
-                            spec.input_digest,
-                            wait_reason,
-                            provider_id,
-                            model,
-                            model_version,
-                            job_id,
-                            now_text,
-                        ],
-                    ),
-                )?;
-                db::map_db(
-                    "analysis unit id read",
-                    tx.query_row("SELECT last_insert_rowid()", [], |row| row.get(0)),
-                )?
-            };
+        let unit_id: i64 = if let Some(retry_id) = candidate.retry_unit {
+            let queued_before = queued_unit_for_scope(&tx, &effective_spec)?;
+            if let Some(queued_id) = queued_before
+                && queued_id != retry_id
+            {
+                merge_unit_into(&tx, queued_id, retry_id, &now_text)?;
+            }
+            db::map_db(
+                "analysis unit retry requeue",
+                tx.execute(
+                    "UPDATE analysis_units
+                     SET status = 'queued', trigger = 'manual', wait_reason = ?1,
+                         error_json = NULL, job_id = ?2, input_digest = ?3,
+                         provider_id = ?4, model = ?5, model_version = ?6,
+                         started_at = NULL, finished_at = NULL, updated_at = ?7
+                     WHERE unit_id = ?8 AND status IN ('failed', 'unknown')",
+                    params![
+                        wait_reason,
+                        job_id,
+                        effective_spec.input_digest,
+                        provider_id,
+                        model,
+                        model_version,
+                        now_text,
+                        retry_id,
+                    ],
+                ),
+            )?;
+            retry_id
+        } else {
+            upsert_queued_for_spec(
+                &tx,
+                &effective_spec,
+                "manual",
+                wait_reason,
+                Some(&job_id),
+                &now_text,
+            )?
+        };
         let mut item_payload = Map::new();
         item_payload.insert("unit_id".to_string(), Value::from(unit_id as u64));
         item_payload.insert(
@@ -2277,6 +2578,7 @@ fn batch_submit_inner(
     fault::trigger("tx.after_authority_writes_before_commit");
     db::map_db("transaction commit", tx.commit())?;
     drop(conn);
+    mark_analysis_dirty();
     fault::trigger("response.after_commit_before_send");
     Ok((submit_value, true))
 }
@@ -2618,32 +2920,10 @@ fn enqueue_auto_spec_tx(
     spec: &UnitSpec,
     now_text: &str,
 ) -> Result<(), ApiError> {
-    if matching_queued_unit(conn, spec)?.is_some() {
+    if matching_inflight_unit(conn, spec)?.is_some() {
         return Ok(());
     }
-    db::map_db(
-        "analysis auto unit insert",
-        conn.execute(
-            "INSERT INTO analysis_units(
-                task_kind, asset_id, version_id, frame_key, input_digest,
-                trigger, status, wait_reason, attempts, error_json,
-                provider_id, model, model_version, job_id,
-                created_at, updated_at, started_at, finished_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'auto', 'queued', NULL, 0, NULL,
-                       ?6, ?7, ?8, NULL, ?9, ?9, NULL, NULL)",
-            params![
-                spec.task_kind.as_str(),
-                spec.asset_id,
-                spec.version_id,
-                spec.frame_key,
-                spec.input_digest,
-                spec.provider_id,
-                spec.model,
-                spec.model_version,
-                now_text,
-            ],
-        ),
-    )?;
+    upsert_queued_for_spec(conn, spec, "auto", None, None, now_text)?;
     Ok(())
 }
 
@@ -2671,6 +2951,7 @@ pub(crate) fn on_version_created_tx(
     version_id: &str,
     now_text: &str,
 ) -> Result<(), ApiError> {
+    mark_analysis_dirty();
     let Some(asset) = assets::load_asset(conn, asset_id)? else {
         return Ok(());
     };
@@ -2690,6 +2971,7 @@ pub(crate) fn on_metadata_updated_tx(
     version_id: &str,
     now_text: &str,
 ) -> Result<(), ApiError> {
+    mark_analysis_dirty();
     let Some(asset) = assets::load_asset(conn, asset_id)? else {
         return Ok(());
     };
@@ -2852,23 +3134,32 @@ fn budget_allows(settings: &AnalysisSettings, spent: u64, reserved: u64, cost: u
     spent.saturating_add(reserved).saturating_add(cost) <= settings.daily_budget_cents
 }
 
-fn usage_totals(conn: &Connection, day: &str) -> Result<(u64, u64, u64), ApiError> {
+fn usage_totals(conn: &Connection, day: &str) -> Result<(u64, u64), ApiError> {
     db::map_db(
         "analysis usage totals",
         conn.query_row(
             "SELECT
                 COALESCE(SUM(CASE WHEN status IN ('succeeded','failed','unknown') THEN cost_cents ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'reserved' THEN cost_cents ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'reserved' THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN status = 'reserved' THEN cost_cents ELSE 0 END), 0)
              FROM analysis_usage WHERE day = ?1",
             params![day],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?.max(0) as u64,
                     row.get::<_, i64>(1)?.max(0) as u64,
-                    row.get::<_, i64>(2)?.max(0) as u64,
                 ))
             },
+        ),
+    )
+}
+
+fn active_reservation_count(conn: &Connection) -> Result<u64, ApiError> {
+    db::map_db(
+        "analysis active reservations",
+        conn.query_row(
+            "SELECT COUNT(*) FROM analysis_usage WHERE status = 'reserved'",
+            [],
+            |row| Ok(row.get::<_, i64>(0)?.max(0) as u64),
         ),
     )
 }
@@ -2913,7 +3204,7 @@ fn prerequisite_wait_reason(
     let cost = provider_row.map(|p| p.cost_cents_per_call).unwrap_or(0);
     let offset = parse_timezone_offset(&settings.timezone)?;
     let (day, _) = local_date_and_minutes(now_epoch(), offset);
-    let (spent, reserved, _active) = usage_totals(conn, &day)?;
+    let (spent, reserved) = usage_totals(conn, &day)?;
     if !budget_allows(settings, spent, reserved, cost) {
         return Ok(Some((Some("waiting_budget".to_string()), provider.state)));
     }
@@ -3050,51 +3341,56 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
         updated_unit.provider_id = provider_id.clone();
         updated_unit.model = model.clone();
         updated_unit.model_version = model_version.clone();
+        let candidate_spec = UnitSpec {
+            task_kind: updated_unit.task_kind,
+            asset_id: updated_unit.asset_id.clone(),
+            version_id: updated_unit.version_id.clone(),
+            frame_key: updated_unit.frame_key.clone(),
+            input_digest: digest.clone(),
+            provider_id: provider_id.clone(),
+            model: model.clone(),
+            model_version: model_version.clone(),
+        };
+        if let Some((other_id, _status)) =
+            matching_active_exact_excluding(&tx, &candidate_spec, Some(unit_id))?
+        {
+            merge_unit_into(&tx, unit_id, other_id, &now_text)?;
+            continue;
+        }
         if provider.state == ProviderState::Ready
             && let Some(provider_row) = provider.provider()
+            && result_is_valid(&tx, &candidate_spec, provider_row)?
         {
-            let candidate_spec = UnitSpec {
-                task_kind: updated_unit.task_kind,
-                asset_id: updated_unit.asset_id.clone(),
-                version_id: updated_unit.version_id.clone(),
-                frame_key: updated_unit.frame_key.clone(),
-                input_digest: digest.clone(),
-                provider_id: provider_id.clone(),
-                model: model.clone(),
-                model_version: model_version.clone(),
-            };
-            if result_is_valid(&tx, &candidate_spec, provider_row)? {
-                db::map_db(
-                    "queued unit reuse result",
-                    tx.execute(
-                        "UPDATE analysis_units
-                         SET status = 'succeeded', input_digest = ?1, wait_reason = NULL,
-                             error_json = NULL, provider_id = ?2, model = ?3,
-                             model_version = ?4, finished_at = ?5, updated_at = ?5
-                         WHERE unit_id = ?6 AND status = 'queued'",
-                        params![digest, provider_id, model, model_version, now_text, unit_id],
-                    ),
-                )?;
-                let outcome_value = unit_outcome(
-                    &unit.asset_id,
-                    &unit.version_id,
-                    &unit.frame_key,
-                    Some(unit.unit_id),
-                    "succeeded",
-                    None,
-                    None,
-                    provider_id.as_deref(),
-                    model.as_deref(),
-                );
-                jobs::mark_items_for_unit(
-                    &tx,
-                    unit.unit_id.max(0) as u64,
-                    "succeeded",
-                    &outcome_value,
-                    &now_text,
-                )?;
-                continue;
-            }
+            db::map_db(
+                "queued unit reuse result",
+                tx.execute(
+                    "UPDATE analysis_units
+                     SET status = 'succeeded', input_digest = ?1, wait_reason = NULL,
+                         error_json = NULL, provider_id = ?2, model = ?3,
+                         model_version = ?4, finished_at = ?5, updated_at = ?5
+                     WHERE unit_id = ?6 AND status = 'queued'",
+                    params![digest, provider_id, model, model_version, now_text, unit_id],
+                ),
+            )?;
+            let outcome_value = unit_outcome(
+                &unit.asset_id,
+                &unit.version_id,
+                &unit.frame_key,
+                Some(unit.unit_id),
+                "succeeded",
+                None,
+                None,
+                provider_id.as_deref(),
+                model.as_deref(),
+            );
+            jobs::mark_items_for_unit(
+                &tx,
+                unit.unit_id.max(0) as u64,
+                "succeeded",
+                &outcome_value,
+                &now_text,
+            )?;
+            continue;
         }
         let mut wait_reason =
             match prerequisite_wait_reason(&tx, &updated_unit, &settings, paused, local_minutes)? {
@@ -3104,38 +3400,50 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
         if wait_reason.is_none() && provider.provider().is_none() {
             wait_reason = Some("provider_missing".to_string());
         }
-        db::map_db(
-            "queued unit refresh",
-            tx.execute(
-                "UPDATE analysis_units
-                 SET input_digest = ?1, provider_id = ?2, model = ?3, model_version = ?4,
-                     wait_reason = ?5, updated_at = ?6
-                 WHERE unit_id = ?7 AND status = 'queued'",
-                params![
-                    digest,
-                    provider_id,
-                    model,
-                    model_version,
-                    wait_reason,
-                    now_text,
-                    unit_id
-                ],
-            ),
-        )?;
+        if unit.input_digest != digest
+            || unit.provider_id != provider_id
+            || unit.model != model
+            || unit.model_version != model_version
+            || unit.wait_reason != wait_reason
+        {
+            db::map_db(
+                "queued unit refresh",
+                tx.execute(
+                    "UPDATE analysis_units
+                     SET input_digest = ?1, provider_id = ?2, model = ?3, model_version = ?4,
+                         wait_reason = ?5, updated_at = ?6
+                     WHERE unit_id = ?7 AND status = 'queued'",
+                    params![
+                        digest,
+                        provider_id,
+                        model,
+                        model_version,
+                        wait_reason,
+                        now_text,
+                        unit_id
+                    ],
+                ),
+            )?;
+        }
     }
     db::map_db("transaction commit", tx.commit())?;
     Ok(())
 }
 
 fn scheduled_scan(state: &CoreState) -> Result<(), ApiError> {
+    let now = now_epoch();
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
     let tx = db::map_db("transaction begin", conn.transaction())?;
+    let settings = load_settings(&tx)?;
+    let offset = parse_timezone_offset(&settings.timezone)?;
+    let (_, local_minutes) = local_date_and_minutes(now, offset);
     for task in task_kind_order() {
         let policy = load_policy(&tx, task)?;
         if policy.trigger != AnalysisTrigger::Scheduled
             || !policy.enabled
             || !policy.outbound_authorized
+            || !schedule_allows(&policy, AnalysisTrigger::Scheduled, local_minutes)
         {
             continue;
         }
@@ -3159,64 +3467,16 @@ fn scheduled_scan(state: &CoreState) -> Result<(), ApiError> {
                 if result_is_valid(&tx, &spec, provider_row)? {
                     continue;
                 }
-                let existing = unit_row_id(&tx, &spec)?;
-                if let Some((existing_id, status, _, existing_digest)) = existing {
-                    if status == "failed" || status == "unknown" {
-                        continue;
-                    }
-                    if status == "queued" {
-                        continue;
-                    }
-                    if status == "running" {
-                        let row_provider: Option<(Option<String>, Option<String>, Option<String>)> =
-                            db::map_db(
-                                "running unit identity",
-                                tx.query_row(
-                                    "SELECT provider_id, model, model_version
-                                     FROM analysis_units WHERE unit_id = ?1",
-                                    params![existing_id],
-                                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                                )
-                                .optional(),
-                            )?;
-                        let same = existing_digest == spec.input_digest
-                            && row_provider
-                                == Some((
-                                    spec.provider_id.clone(),
-                                    spec.model.clone(),
-                                    spec.model_version.clone(),
-                                ));
-                        if same {
-                            continue;
-                        }
-                    }
-                }
-                if matching_queued_unit(&tx, &spec)?.is_some() {
+                if matching_inflight_unit(&tx, &spec)?.is_some() {
                     continue;
                 }
-                db::map_db(
-                    "scheduled unit insert",
-                    tx.execute(
-                        "INSERT INTO analysis_units(
-                            task_kind, asset_id, version_id, frame_key, input_digest,
-                            trigger, status, wait_reason, attempts, error_json,
-                            provider_id, model, model_version, job_id,
-                            created_at, updated_at, started_at, finished_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, 'scheduled', 'queued', NULL, 0, NULL,
-                                   ?6, ?7, ?8, NULL, ?9, ?9, NULL, NULL)",
-                        params![
-                            spec.task_kind.as_str(),
-                            spec.asset_id,
-                            spec.version_id,
-                            spec.frame_key,
-                            spec.input_digest,
-                            spec.provider_id,
-                            spec.model,
-                            spec.model_version,
-                            now_text,
-                        ],
-                    ),
-                )?;
+                if let Some(latest) = latest_unit_for_scope(&tx, &spec)?
+                    && latest.matches_spec(&spec)
+                    && (latest.status == "failed" || latest.status == "unknown")
+                {
+                    continue;
+                }
+                upsert_queued_for_spec(&tx, &spec, "scheduled", None, None, &now_text)?;
             }
         }
     }
@@ -3224,6 +3484,7 @@ fn scheduled_scan(state: &CoreState) -> Result<(), ApiError> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct Reservation {
     unit_id: i64,
     entry_id: i64,
@@ -3246,11 +3507,9 @@ fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>, ApiError> 
     let offset = parse_timezone_offset(&settings.timezone)?;
     let (day, local_minutes) = local_date_and_minutes(now, offset);
     let paused = derived::derived_paused_conn(&tx)?;
-    let (spent, reserved, active_slots) = usage_totals(&tx, &day)?;
-    if active_slots >= settings.max_concurrency as u64 {
-        drop(tx);
-        return Ok(None);
-    }
+    let (spent, reserved) = usage_totals(&tx, &day)?;
+    let active_slots = active_reservation_count(&tx)?;
+    let slots_full = active_slots >= settings.max_concurrency as u64;
     let queued_ids: Vec<i64> = {
         let mut statement = db::map_db(
             "queued units for dispatch prepare",
@@ -3309,6 +3568,9 @@ fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>, ApiError> 
             )?;
             continue;
         }
+        if slots_full {
+            continue;
+        }
         // Final authority recheck before dispatch.
         let Some(asset) = assets::load_asset(&tx, &unit.asset_id)? else {
             continue;
@@ -3364,7 +3626,23 @@ fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>, ApiError> 
             continue;
         };
         let _ = &policy;
-        db::map_db(
+        let claim_spec = UnitSpec {
+            task_kind: unit.task_kind,
+            asset_id: unit.asset_id.clone(),
+            version_id: unit.version_id.clone(),
+            frame_key: unit.frame_key.clone(),
+            input_digest: digest.clone(),
+            provider_id: Some(provider.provider_id.clone()),
+            model: Some(provider.model.clone()),
+            model_version: Some(provider.version.clone()),
+        };
+        if let Some((other_id, _status)) =
+            matching_active_exact_excluding(&tx, &claim_spec, Some(unit_id))?
+        {
+            merge_unit_into(&tx, unit_id, other_id, &now_text)?;
+            continue;
+        }
+        let claimed = db::map_db(
             "dispatch unit claim",
             tx.execute(
                 "UPDATE analysis_units
@@ -3382,6 +3660,9 @@ fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>, ApiError> 
                 ],
             ),
         )?;
+        if claimed == 0 {
+            continue;
+        }
         db::map_db(
             "analysis usage reserve",
             tx.execute(
@@ -3436,11 +3717,18 @@ pub(crate) fn spawn_scheduler(state: Arc<CoreState>) -> std::io::Result<JoinHand
         .spawn(move || run_scheduler(state))
 }
 
+#[derive(Default)]
+struct SchedulerClock {
+    last_day: Option<String>,
+    scheduled_in_window: [bool; 3],
+}
+
 fn run_scheduler(state: Arc<CoreState>) {
     if let Err(error) = recover_analysis(&state) {
         log_analysis_error("recover", &error);
     }
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
+    let mut clock = SchedulerClock::default();
     loop {
         if state.shutdown.is_requested() {
             break;
@@ -3455,14 +3743,14 @@ fn run_scheduler(state: Arc<CoreState>) {
         }
         handles = remaining;
 
-        if let Err(error) = scheduler_tick(&state, &mut handles) {
+        if let Err(error) = scheduler_tick(&state, &mut handles, &mut clock) {
             log_analysis_error("tick", &error);
         }
         if !crate::worker::sleep_interruptible(Duration::from_millis(50), &state.shutdown) {
             break;
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + http_timeout() + Duration::from_secs(2);
     for handle in handles {
         while !handle.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
@@ -3471,14 +3759,72 @@ fn run_scheduler(state: Arc<CoreState>) {
             let _ = handle.join();
         }
     }
+    if let Err(error) = reconcile_jobs(&state) {
+        log_analysis_error("shutdown_reconcile", &error);
+    }
+}
+
+fn scheduler_transitions(state: &CoreState, clock: &mut SchedulerClock) -> Result<bool, ApiError> {
+    let conn = state.db.lock();
+    let settings = load_settings(&conn)?;
+    let offset = parse_timezone_offset(&settings.timezone)?;
+    let (day, local_minutes) = local_date_and_minutes(now_epoch(), offset);
+    let mut changed = clock.last_day.as_deref() != Some(day.as_str());
+    clock.last_day = Some(day);
+    for (index, task) in task_kind_order().into_iter().enumerate() {
+        let policy = load_policy(&conn, task)?;
+        let open = policy.trigger == AnalysisTrigger::Scheduled
+            && schedule_allows(&policy, AnalysisTrigger::Scheduled, local_minutes);
+        if clock.scheduled_in_window[index] != open {
+            clock.scheduled_in_window[index] = open;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+fn rollback_reservation(state: &CoreState, reservation: &Reservation) -> Result<(), ApiError> {
+    let now_text = now_rfc3339();
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    db::map_db(
+        "reservation rollback usage",
+        tx.execute(
+            "UPDATE analysis_usage
+             SET status = 'cancelled', settled_at = ?1, failure_reason = NULL
+             WHERE entry_id = ?2 AND status = 'reserved'",
+            params![now_text, reservation.entry_id],
+        ),
+    )?;
+    db::map_db(
+        "reservation rollback unit",
+        tx.execute(
+            "UPDATE analysis_units
+             SET status = 'queued', wait_reason = NULL, error_json = NULL,
+                 started_at = NULL, finished_at = NULL,
+                 attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                 updated_at = ?1
+             WHERE unit_id = ?2 AND status = 'running'",
+            params![now_text, reservation.unit_id],
+        ),
+    )?;
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    mark_analysis_dirty();
+    Ok(())
 }
 
 fn scheduler_tick(
     state: &Arc<CoreState>,
     handles: &mut Vec<JoinHandle<()>>,
+    clock: &mut SchedulerClock,
 ) -> Result<(), ApiError> {
-    scheduled_scan(state)?;
-    refresh_queued_units(state)?;
+    let transition_dirty = scheduler_transitions(state, clock)?;
+    let dirty = take_analysis_dirty() || transition_dirty;
+    if dirty {
+        scheduled_scan(state)?;
+        refresh_queued_units(state)?;
+    }
     loop {
         if state.shutdown.is_requested() {
             break;
@@ -3486,11 +3832,27 @@ fn scheduler_tick(
         let Some(reservation) = try_reserve_next(state)? else {
             break;
         };
+        if fault::analysis_spawn_fail() {
+            rollback_reservation(state, &reservation)?;
+            log_analysis_error(
+                "spawn",
+                &db::internal_error("analysis call spawn", "simulated spawn failure"),
+            );
+            break;
+        }
         let worker_state = Arc::clone(state);
-        let handle = thread::Builder::new()
+        let worker_reservation = reservation.clone();
+        let handle = match thread::Builder::new()
             .name("shiori-analysis-call".to_string())
-            .spawn(move || analysis_call_worker(worker_state, reservation))
-            .map_err(|error| db::internal_error("analysis call spawn", error))?;
+            .spawn(move || analysis_call_worker(worker_state, worker_reservation))
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                rollback_reservation(state, &reservation)?;
+                log_analysis_error("spawn", &db::internal_error("analysis call spawn", error));
+                break;
+            }
+        };
         handles.push(handle);
     }
     reconcile_jobs(state)?;
@@ -3521,6 +3883,7 @@ enum ValidatedOutput {
 struct PreparedRequest {
     body: Value,
     semantic_frame_keys: Option<Vec<String>>,
+    input_digest: String,
 }
 
 enum CallOutcome {
@@ -3574,6 +3937,8 @@ fn build_semantic_input(
     asset: &AssetRow,
     version: &VersionRow,
 ) -> Result<PreparedRequest, PrepError> {
+    let input_digest = semantic_digest(version)
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
     let files = preview::load_version_preview_files(state.library.root(), version)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
     let is_single = version.frame_map.mode == shiori_api::FrameStructureMode::Single;
@@ -3639,6 +4004,7 @@ fn build_semantic_input(
     let input = json!({
         "asset_id": version.asset_id,
         "version_id": version.version_id,
+        "input_digest": input_digest,
         "asset_class": crate::assets::asset_class_as_str(asset.asset_class),
         "preview_kind": preview_kind,
         "image_base64": image_base64,
@@ -3650,6 +4016,7 @@ fn build_semantic_input(
     Ok(PreparedRequest {
         body: input,
         semantic_frame_keys: Some(frame_keys),
+        input_digest: input_digest.to_string(),
     })
 }
 
@@ -3684,6 +4051,7 @@ fn build_text_input(
     Ok(PreparedRequest {
         body: input,
         semantic_frame_keys: None,
+        input_digest: digest,
     })
 }
 
@@ -3691,6 +4059,7 @@ fn build_visual_input(
     state: &CoreState,
     version: &VersionRow,
     frame_key: &str,
+    provider_identity: &(String, String, String),
 ) -> Result<PreparedRequest, PrepError> {
     let Some(frame) = version
         .frame_map
@@ -3752,10 +4121,13 @@ fn build_visual_input(
     let fingerprint =
         preview::frame_fingerprint(&file.info.blob_sha256, &version.version_id, &selected, None);
     let pixel_sha256 = sha256_hex(&canvas);
+    let input_digest = visual_digest_for(version, frame, provider_identity)
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
     let mut input = json!({
         "asset_id": version.asset_id,
         "version_id": version.version_id,
         "frame_key": frame.key,
+        "input_digest": input_digest,
         "image_base64": image_base64,
         "mime": "image/png",
         "width": display.width,
@@ -3784,6 +4156,7 @@ fn build_visual_input(
     Ok(PreparedRequest {
         body: input,
         semantic_frame_keys: None,
+        input_digest,
     })
 }
 
@@ -3842,7 +4215,12 @@ fn prepare_request(
                         PrepError::Stale(unit_error("version_changed", "asset version changed"))
                     })?
             };
-            build_visual_input(state, &version, &reservation.frame_key)
+            let identity = (
+                reservation.provider.provider_id.clone(),
+                reservation.provider.model.clone(),
+                reservation.provider.version.clone(),
+            );
+            build_visual_input(state, &version, &reservation.frame_key, &identity)
         }
     }
 }
@@ -3920,6 +4298,14 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, HttpError> {
     }
 }
 
+fn remaining_before(deadline: Instant) -> Result<Duration, HttpError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(HttpError::Timeout);
+    }
+    Ok((deadline - now).max(Duration::from_millis(1)))
+}
+
 fn http_post(
     endpoint: &str,
     body: &[u8],
@@ -3935,10 +4321,12 @@ fn http_post(
         .to_socket_addrs()
         .map_err(|_| HttpError::Unreachable)?
         .collect();
+    let deadline = Instant::now() + http_timeout();
     let mut stream = None;
     let mut last_error = HttpError::Unreachable;
     for address in addresses {
-        match TcpStream::connect_timeout(&address, HTTP_TIMEOUT) {
+        let remaining = remaining_before(deadline)?;
+        match TcpStream::connect_timeout(&address, remaining) {
             Ok(connected) => {
                 stream = Some(connected);
                 break;
@@ -3954,8 +4342,8 @@ fn http_post(
     let Some(mut stream) = stream else {
         return Err(last_error);
     };
-    let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(remaining_before(deadline)?));
+    let _ = stream.set_write_timeout(Some(remaining_before(deadline)?));
     let mut head = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         parsed.path,
@@ -3966,6 +4354,7 @@ fn http_post(
         head.push_str(&format!("Authorization: Bearer {token}\r\n"));
     }
     head.push_str("\r\n");
+    let _ = stream.set_write_timeout(Some(remaining_before(deadline)?));
     stream.write_all(head.as_bytes()).map_err(|error| {
         if matches!(
             error.kind(),
@@ -3976,6 +4365,7 @@ fn http_post(
             HttpError::Unreachable
         }
     })?;
+    let _ = stream.set_write_timeout(Some(remaining_before(deadline)?));
     stream.write_all(body).map_err(|error| {
         if matches!(
             error.kind(),
@@ -3986,7 +4376,16 @@ fn http_post(
             HttpError::Unreachable
         }
     })?;
-    stream.flush().map_err(|_| HttpError::Unreachable)?;
+    stream.flush().map_err(|error| {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            HttpError::Timeout
+        } else {
+            HttpError::Unreachable
+        }
+    })?;
 
     let max_raw = MAX_RESPONSE_BYTES + 64 * 1024;
     let mut raw = Vec::new();
@@ -3995,6 +4394,8 @@ fn http_post(
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     loop {
+        let remaining = remaining_before(deadline)?;
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => {
@@ -4038,6 +4439,9 @@ fn http_post(
             }
             Err(_) => return Err(HttpError::Unreachable),
         }
+    }
+    if Instant::now() >= deadline {
+        return Err(HttpError::Timeout);
     }
     let Some(end) = header_end else {
         return Err(HttpError::Protocol);
@@ -4151,12 +4555,7 @@ fn validate_semantic_response(
     }
     let description = match object.get("description") {
         None => None,
-        Some(Value::String(text)) => {
-            if text.chars().count() > 16384 {
-                return Err(schema_error("description is too long"));
-            }
-            Some(text.clone())
-        }
+        Some(Value::String(text)) => Some(text.clone()),
         Some(_) => return Err(schema_error("description must be a string")),
     };
     let tags = match object.get("tags") {
@@ -4201,6 +4600,14 @@ fn validate_semantic_response(
             if items.len() > 64 {
                 return Err(schema_error("stages has too many items"));
             }
+            for item in items {
+                let Some(stage) = item.as_object() else {
+                    return Err(schema_error("stages items must be objects"));
+                };
+                if stage.is_empty() {
+                    return Err(schema_error("stages items must not be empty"));
+                }
+            }
             Some(Value::Array(items.clone()))
         }
         Some(_) => return Err(schema_error("stages must be an array")),
@@ -4219,7 +4626,7 @@ fn validate_semantic_response(
     };
     let frames_seen = match object.get("frames_seen") {
         None => frame_keys.to_vec(),
-        Some(value) => validate_string_list(value, "frames_seen", 1024)?,
+        Some(value) => validate_string_list(value, "frames_seen", 64)?,
     };
     let mut result = Map::new();
     result.insert(
@@ -4257,103 +4664,94 @@ fn validate_semantic_response(
     Ok(ValidatedOutput::Semantic(Value::Object(result)))
 }
 
+enum RecheckOutcome {
+    Proceed,
+    Stale(AnalysisUnitError),
+    Requeue(Option<String>),
+}
+
 fn recheck_before_call(
     state: &CoreState,
     reservation: &Reservation,
-) -> Result<Result<(), (AnalysisUnitError, bool)>, ApiError> {
-    // Returns Ok(Ok(())) to proceed, Ok(Err((error, stale))) for stale/no-call,
-    // or Ok(Err) with reason retry via separate path handled by caller.
+) -> Result<RecheckOutcome, ApiError> {
     let conn = state.db.lock();
     let Some(asset) = assets::load_asset(&conn, &reservation.asset_id)? else {
-        return Ok(Err((
-            unit_error("asset_not_active", "asset is no longer active"),
-            true,
+        return Ok(RecheckOutcome::Stale(unit_error(
+            "asset_not_active",
+            "asset is no longer active",
         )));
     };
     if asset.lifecycle != shiori_api::LifecycleState::Active {
-        return Ok(Err((
-            unit_error("asset_not_active", "asset is no longer active"),
-            true,
+        return Ok(RecheckOutcome::Stale(unit_error(
+            "asset_not_active",
+            "asset is no longer active",
         )));
     }
     if asset.current_version_id.as_deref() != Some(reservation.version_id.as_str()) {
-        return Ok(Err((
-            unit_error("version_changed", "asset version changed"),
-            true,
+        return Ok(RecheckOutcome::Stale(unit_error(
+            "version_changed",
+            "asset version changed",
         )));
     }
     let Some(version) = assets::load_version(&conn, &reservation.version_id)? else {
-        return Ok(Err((
-            unit_error("version_changed", "asset version changed"),
-            true,
+        return Ok(RecheckOutcome::Stale(unit_error(
+            "version_changed",
+            "asset version changed",
         )));
     };
     let settings = load_settings(&conn)?;
     let policy = load_policy(&conn, reservation.task_kind)?;
     let paused = derived::derived_paused_conn(&conn)?;
     let offset = parse_timezone_offset(&settings.timezone)?;
-    let (_, local_minutes) = local_date_and_minutes(now_epoch(), offset);
+    let (day, local_minutes) = local_date_and_minutes(now_epoch(), offset);
     let provider_state = resolve_effective_provider(&conn, reservation.task_kind)?;
     if paused {
-        return Ok(Err((
-            unit_error("derived_paused", "derived processing is paused"),
-            false,
-        )));
+        return Ok(RecheckOutcome::Requeue(Some("derived_paused".to_string())));
     }
     if !policy.enabled {
-        return Ok(Err((
-            unit_error("task_disabled", "task is disabled"),
-            false,
-        )));
+        return Ok(RecheckOutcome::Requeue(Some("task_disabled".to_string())));
     }
     if !policy.outbound_authorized {
-        return Ok(Err((
-            unit_error(
-                "outbound_not_authorized",
-                "outbound calls are not authorized",
-            ),
-            false,
+        return Ok(RecheckOutcome::Requeue(Some(
+            "outbound_not_authorized".to_string(),
         )));
     }
     match provider_state.state {
         ProviderState::Missing => {
-            return Ok(Err((
-                unit_error("provider_missing", "provider is missing"),
-                false,
+            return Ok(RecheckOutcome::Requeue(Some(
+                "provider_missing".to_string(),
             )));
         }
         ProviderState::Disabled => {
-            return Ok(Err((
-                unit_error("provider_disabled", "provider is disabled"),
-                false,
+            return Ok(RecheckOutcome::Requeue(Some(
+                "provider_disabled".to_string(),
             )));
         }
         ProviderState::Ready => {}
     }
     let Some(current_provider) = provider_state.provider() else {
-        return Ok(Err((
-            unit_error("provider_missing", "provider is missing"),
-            false,
+        return Ok(RecheckOutcome::Requeue(Some(
+            "provider_missing".to_string(),
         )));
     };
     if !schedule_allows(&policy, reservation.trigger, local_minutes) {
-        return Ok(Err((
-            unit_error("outside_schedule", "outside scheduled window"),
-            false,
+        return Ok(RecheckOutcome::Requeue(Some(
+            "outside_schedule".to_string(),
         )));
     }
     if current_provider.provider_id != reservation.provider.provider_id
         || current_provider.model != reservation.provider.model
         || current_provider.version != reservation.provider.version
+        || current_provider.endpoint != reservation.provider.endpoint
+        || current_provider.cost_cents_per_call != reservation.provider.cost_cents_per_call
+        || current_provider.capabilities != reservation.provider.capabilities
+        || current_provider.enabled != reservation.provider.enabled
     {
-        return Ok(Err((
-            unit_error("provider_changed", "provider configuration changed"),
-            false,
-        )));
+        return Ok(RecheckOutcome::Requeue(None));
     }
     let provider_eff = EffectiveProvider {
         state: ProviderState::Ready,
-        provider: Some(reservation.provider.clone()),
+        provider: Some(current_provider.clone()),
     };
     let Some(digest) = current_unit_digest(
         &conn,
@@ -4364,38 +4762,70 @@ fn recheck_before_call(
         &provider_eff,
     )?
     else {
-        return Ok(Err((
-            unit_error("input_changed", "analysis input changed"),
-            true,
+        return Ok(RecheckOutcome::Stale(unit_error(
+            "input_changed",
+            "analysis input changed",
         )));
     };
     if digest != reservation.input_digest {
-        return Ok(Err((
-            unit_error("input_changed", "analysis input changed"),
-            true,
+        return Ok(RecheckOutcome::Stale(unit_error(
+            "input_changed",
+            "analysis input changed",
         )));
     }
-    Ok(Ok(()))
+    let cost = reservation.provider.cost_cents_per_call;
+    let (spent, reserved) = usage_totals(&conn, &day)?;
+    if cost > 0 && spent.saturating_add(reserved) > settings.daily_budget_cents {
+        return Ok(RecheckOutcome::Requeue(Some("waiting_budget".to_string())));
+    }
+    if active_reservation_count(&conn)? > settings.max_concurrency as u64 {
+        return Ok(RecheckOutcome::Requeue(None));
+    }
+    Ok(RecheckOutcome::Proceed)
+}
+
+fn handle_recheck(outcome: RecheckOutcome) -> Option<CallOutcome> {
+    match outcome {
+        RecheckOutcome::Proceed => None,
+        RecheckOutcome::Stale(error) => Some(CallOutcome::Stale { error }),
+        RecheckOutcome::Requeue(wait_reason) => Some(CallOutcome::RetryLater { wait_reason }),
+    }
 }
 
 fn analysis_call_worker(state: Arc<CoreState>, reservation: Reservation) {
-    let outcome = prepare_and_call(&state, &reservation);
+    let outcome = match catch_unwind(AssertUnwindSafe(|| prepare_and_call(&state, &reservation))) {
+        Ok(outcome) => outcome,
+        Err(_) => CallOutcome::ProviderFailure {
+            error: unit_error("result_unknown", "analysis worker terminated unexpectedly"),
+            consume_budget: true,
+            http_status: None,
+            duration_ms: 0,
+            request_bytes: 0,
+            response_bytes: 0,
+            attempted: false,
+        },
+    };
     if let Err(error) = settle_call(&state, &reservation, outcome) {
         log_analysis_error("settle", &error);
+        if let Err(fallback_error) = settle_call_fallback(&state, &reservation) {
+            log_analysis_error("settle_fallback", &fallback_error);
+        }
     }
 }
 
 fn prepare_and_call(state: &CoreState, reservation: &Reservation) -> CallOutcome {
+    let dispatch_delay = fault::analysis_dispatch_delay();
+    if !dispatch_delay.is_zero() {
+        thread::sleep(dispatch_delay);
+    }
+    if fault::analysis_worker_panic() {
+        panic!("analysis worker test panic");
+    }
     match recheck_before_call(state, reservation) {
-        Ok(Ok(())) => {}
-        Ok(Err((error, stale))) => {
-            return if stale {
-                CallOutcome::Stale { error }
-            } else {
-                CallOutcome::RetryLater {
-                    wait_reason: Some(error.reason),
-                }
-            };
+        Ok(outcome) => {
+            if let Some(call_outcome) = handle_recheck(outcome) {
+                return call_outcome;
+            }
         }
         Err(error) => {
             return CallOutcome::ProviderFailure {
@@ -4408,6 +4838,10 @@ fn prepare_and_call(state: &CoreState, reservation: &Reservation) -> CallOutcome
                 attempted: false,
             };
         }
+    }
+    let prepare_delay = fault::analysis_prepare_delay();
+    if !prepare_delay.is_zero() {
+        thread::sleep(prepare_delay);
     }
     let prepared = match prepare_request(state, reservation) {
         Ok(prepared) => prepared,
@@ -4424,6 +4858,29 @@ fn prepare_and_call(state: &CoreState, reservation: &Reservation) -> CallOutcome
             };
         }
     };
+    if prepared.input_digest != reservation.input_digest {
+        return CallOutcome::Stale {
+            error: unit_error("input_changed", "analysis input changed"),
+        };
+    }
+    match recheck_before_call(state, reservation) {
+        Ok(outcome) => {
+            if let Some(call_outcome) = handle_recheck(outcome) {
+                return call_outcome;
+            }
+        }
+        Err(error) => {
+            return CallOutcome::ProviderFailure {
+                error: unit_error("input_unavailable", error.message),
+                consume_budget: false,
+                http_status: None,
+                duration_ms: 0,
+                request_bytes: 0,
+                response_bytes: 0,
+                attempted: false,
+            };
+        }
+    }
     let authorization = match &reservation.provider.api_key_env {
         Some(env_name) => match std::env::var(env_name) {
             Ok(value) if !value.is_empty() => Some(value),
@@ -4821,10 +5278,19 @@ fn authority_current_error(
     let Some(version) = assets::load_version(conn, &reservation.version_id)? else {
         return Ok(Some(unit_error("version_changed", "asset version changed")));
     };
-    let provider_eff = EffectiveProvider {
-        state: ProviderState::Ready,
-        provider: Some(reservation.provider.clone()),
+    let provider_eff = resolve_effective_provider(conn, reservation.task_kind)?;
+    if provider_eff.state != ProviderState::Ready {
+        return Ok(Some(unit_error("input_changed", "analysis input changed")));
+    }
+    let Some(current_provider) = provider_eff.provider() else {
+        return Ok(Some(unit_error("input_changed", "analysis input changed")));
     };
+    if current_provider.provider_id != reservation.provider.provider_id
+        || current_provider.model != reservation.provider.model
+        || current_provider.version != reservation.provider.version
+    {
+        return Ok(Some(unit_error("input_changed", "analysis input changed")));
+    }
     let Some(digest) = current_unit_digest(
         conn,
         reservation.task_kind,
@@ -4851,6 +5317,7 @@ fn settle_call(
     let mut conn = state.db.lock();
     let tx = db::map_db("transaction begin", conn.transaction())?;
     let cost = reservation.provider.cost_cents_per_call;
+    let mut dirty_after = false;
     match outcome {
         CallOutcome::Success {
             output,
@@ -4859,6 +5326,9 @@ fn settle_call(
             request_bytes,
             response_bytes,
         } => {
+            if reservation.task_kind == TaskKind::SemanticAnalysis {
+                dirty_after = true;
+            }
             update_usage(&tx, reservation.entry_id, "succeeded", &now_text, None)?;
             insert_outbound_log(
                 &tx,
@@ -5182,6 +5652,7 @@ fn settle_call(
             )?;
         }
         CallOutcome::RetryLater { wait_reason } => {
+            dirty_after = true;
             update_usage(
                 &tx,
                 reservation.entry_id,
@@ -5214,6 +5685,64 @@ fn settle_call(
             )?;
         }
     }
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    if dirty_after {
+        mark_analysis_dirty();
+    }
+    Ok(())
+}
+
+fn settle_call_fallback(state: &CoreState, reservation: &Reservation) -> Result<(), ApiError> {
+    let now_text = now_rfc3339();
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let error = unit_error("result_unknown", "analysis settlement failed");
+    db::map_db(
+        "fallback usage settle",
+        tx.execute(
+            "UPDATE analysis_usage
+             SET status = 'unknown', settled_at = ?1, failure_reason = 'result_unknown'
+             WHERE entry_id = ?2 AND status = 'reserved'",
+            params![now_text, reservation.entry_id],
+        ),
+    )?;
+    db::map_db(
+        "fallback unit fail",
+        tx.execute(
+            "UPDATE analysis_units
+             SET status = 'failed', wait_reason = NULL, error_json = ?1,
+                 provider_id = ?2, model = ?3, model_version = ?4,
+                 finished_at = ?5, updated_at = ?5
+             WHERE unit_id = ?6 AND status = 'running'",
+            params![
+                unit_error_json(&error),
+                reservation.provider.provider_id,
+                reservation.provider.model,
+                reservation.provider.version,
+                now_text,
+                reservation.unit_id,
+            ],
+        ),
+    )?;
+    let outcome_value = unit_outcome(
+        &reservation.asset_id,
+        &reservation.version_id,
+        &reservation.frame_key,
+        Some(reservation.unit_id),
+        "failed",
+        None,
+        Some(&error),
+        Some(&reservation.provider.provider_id),
+        Some(&reservation.provider.model),
+    );
+    jobs::mark_items_for_unit(
+        &tx,
+        reservation.unit_id.max(0) as u64,
+        "failed",
+        &outcome_value,
+        &now_text,
+    )?;
     db::map_db("transaction commit", tx.commit())?;
     Ok(())
 }
@@ -5536,7 +6065,7 @@ fn reconcile_jobs(state: &CoreState) -> Result<(), ApiError> {
                 }
                 "failed" | "unknown" => {
                     let error = decode_unit_error(unit.error_json.as_deref())
-                        .unwrap_or_else(|| unit_error("provider_failed", "analysis unit failed"));
+                        .unwrap_or_else(|| unit_error("result_unknown", "analysis unit failed"));
                     let outcome = unit_outcome(
                         &unit.asset_id,
                         &unit.version_id,
@@ -5578,35 +6107,50 @@ fn reconcile_jobs(state: &CoreState) -> Result<(), ApiError> {
                         &now_text,
                     )?;
                 }
-                "queued" => {
-                    if let Some(reason) = unit.wait_reason.as_deref() {
-                        let outcome = unit_outcome(
-                            &unit.asset_id,
-                            &unit.version_id,
-                            &unit.frame_key,
-                            Some(unit.unit_id),
-                            "waiting",
-                            Some(reason),
-                            None,
-                            unit.provider_id.as_deref(),
-                            unit.model.as_deref(),
-                        );
-                        set_job_item_failed(&tx, &job_id, item_index, &outcome, &now_text)?;
-                    }
-                }
-                "running" => {}
+                "queued" | "running" => {}
                 _ => {}
             }
         }
-        let remaining: i64 = db::map_db(
-            "analysis job pending count",
-            tx.query_row(
-                "SELECT COUNT(*) FROM job_items WHERE job_id = ?1 AND status = 'pending'",
-                params![job_id],
-                |row| row.get(0),
-            ),
-        )?;
-        if remaining == 0 {
+        let remaining = jobs::pending_job_items(&tx, &job_id)?;
+        if remaining.is_empty() {
+            finalize_analysis_job(&tx, &job_id, &payload, &now_text)?;
+            continue;
+        }
+        let mut waiting_outcomes: Vec<(u32, Value)> = Vec::new();
+        let mut all_waiting = true;
+        for (item_index, _payload, unit_id) in &remaining {
+            let Some(unit_id) = unit_id else {
+                all_waiting = false;
+                break;
+            };
+            let Some(unit) = load_unit_by_id(&tx, *unit_id as i64)? else {
+                all_waiting = false;
+                break;
+            };
+            if unit.status == "queued"
+                && let Some(reason) = unit.wait_reason.as_deref()
+            {
+                let outcome = unit_outcome(
+                    &unit.asset_id,
+                    &unit.version_id,
+                    &unit.frame_key,
+                    Some(unit.unit_id),
+                    "waiting",
+                    Some(reason),
+                    None,
+                    unit.provider_id.as_deref(),
+                    unit.model.as_deref(),
+                );
+                waiting_outcomes.push((*item_index, outcome));
+            } else {
+                all_waiting = false;
+                break;
+            }
+        }
+        if all_waiting {
+            for (item_index, outcome) in waiting_outcomes {
+                set_job_item_failed(&tx, &job_id, item_index, &outcome, &now_text)?;
+            }
             finalize_analysis_job(&tx, &job_id, &payload, &now_text)?;
         }
     }

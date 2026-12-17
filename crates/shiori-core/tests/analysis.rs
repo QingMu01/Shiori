@@ -124,15 +124,31 @@ impl Drop for CoreProc {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+enum StubBehavior {
+    #[default]
+    Auto,
+    Json(Value),
+    Status(u16, Value),
+    Raw(Vec<u8>),
+    TooLarge,
+    SlowDrip {
+        interval_ms: u64,
+        chunks: usize,
+    },
+}
+
 #[derive(Default)]
 struct StubConfig {
     calls: Vec<Value>,
+    headers: Vec<HashMap<String, String>>,
     active: usize,
     max_active: usize,
     fail_tasks: Vec<String>,
     fail_frames: Vec<String>,
     fail_limit: usize,
     delay_ms: u64,
+    behavior: StubBehavior,
 }
 
 struct StubServer {
@@ -188,6 +204,10 @@ impl StubServer {
         self.config.lock().unwrap().calls.clone()
     }
 
+    fn headers(&self) -> Vec<HashMap<String, String>> {
+        self.config.lock().unwrap().headers.clone()
+    }
+
     fn max_active(&self) -> usize {
         self.config.lock().unwrap().max_active
     }
@@ -213,6 +233,7 @@ fn handle_stub_connection(
     let mut chunk = [0u8; 4096];
     let mut header_end = None;
     let mut content_length = 0usize;
+    let mut request_headers = HashMap::new();
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
@@ -224,11 +245,14 @@ fn handle_stub_connection(
                     let end = pos + 4;
                     header_end = Some(end);
                     let text = String::from_utf8_lossy(&raw[..pos]);
-                    for line in text.lines() {
-                        if let Some((name, value)) = line.split_once(':')
-                            && name.trim().eq_ignore_ascii_case("content-length")
-                        {
-                            content_length = value.trim().parse().unwrap_or(0);
+                    for line in text.lines().skip(1) {
+                        if let Some((name, value)) = line.split_once(':') {
+                            let name = name.trim().to_ascii_lowercase();
+                            let value = value.trim().to_string();
+                            if name == "content-length" {
+                                content_length = value.parse().unwrap_or(0);
+                            }
+                            request_headers.insert(name, value);
                         }
                     }
                 }
@@ -259,9 +283,10 @@ fn handle_stub_connection(
         .unwrap_or("")
         .to_string();
     calls.fetch_add(1, Ordering::SeqCst);
-    let (fail_now, sleep_ms, frame_keys) = {
+    let (fail_now, sleep_ms, frame_keys, behavior) = {
         let mut state = config.lock().unwrap();
         state.calls.push(request.clone());
+        state.headers.push(request_headers.clone());
         state.active += 1;
         state.max_active = state.max_active.max(state.active);
         let matches = state.fail_tasks.contains(&task_kind)
@@ -283,44 +308,122 @@ fn handle_stub_connection(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        (fail_now, state.delay_ms, frame_keys)
+        (fail_now, state.delay_ms, frame_keys, state.behavior.clone())
     };
     if sleep_ms > 0 {
         std::thread::sleep(Duration::from_millis(sleep_ms));
     }
-    let response = if fail_now {
-        (500, json!({ "error": "stub failure" }))
-    } else {
-        match task_kind.as_str() {
-            "semantic_analysis" => (
-                200,
-                json!({
-                    "summary": "stub semantic summary",
-                    "description": "stub semantic description",
-                    "tags": ["向上爆发", "灰白"],
-                    "applicable_scenes": ["角色脚下"],
-                    "confidence": 0.87,
-                    "frames_seen": frame_keys
-                }),
-            ),
-            "text_embedding" => (200, json!({ "embedding": [0.1, 0.2, 0.3, 0.4] })),
-            "visual_embedding" => (200, json!({ "embedding": [0.5, 0.6, 0.7] })),
-            _ => (400, json!({ "error": "unknown task" })),
+    if fail_now {
+        {
+            let mut state = config.lock().unwrap();
+            state.active = state.active.saturating_sub(1);
         }
+        let body_bytes =
+            serde_json::to_vec(&json!({ "error": "stub failure" })).unwrap_or_default();
+        let head = format!(
+            "HTTP/1.1 500 Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body_bytes.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&body_bytes);
+        let _ = stream.flush();
+        return;
+    }
+    match behavior {
+        StubBehavior::SlowDrip {
+            interval_ms,
+            chunks,
+        } => {
+            {
+                let mut state = config.lock().unwrap();
+                state.active = state.active.saturating_sub(1);
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {chunks}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.flush();
+            for _ in 0..chunks {
+                if stream.write_all(b" ").is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(interval_ms));
+            }
+            return;
+        }
+        StubBehavior::TooLarge => {
+            {
+                let mut state = config.lock().unwrap();
+                state.active = state.active.saturating_sub(1);
+            }
+            let body_bytes = vec![b' '; 4_400_000];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body_bytes);
+            let _ = stream.flush();
+            return;
+        }
+        _ => {}
+    }
+    let (status, response_body, raw_body) = match behavior {
+        StubBehavior::Auto => {
+            let response = match task_kind.as_str() {
+                "semantic_analysis" => (
+                    200,
+                    json!({
+                        "summary": "stub semantic summary",
+                        "description": "stub semantic description",
+                        "tags": ["向上爆发", "灰白"],
+                        "applicable_scenes": ["角色脚下"],
+                        "confidence": 0.87,
+                        "frames_seen": frame_keys
+                    }),
+                ),
+                "text_embedding" => (200, json!({ "embedding": [0.1, 0.2, 0.3, 0.4] })),
+                "visual_embedding" => (200, json!({ "embedding": [0.5, 0.6, 0.7] })),
+                _ => (400, json!({ "error": "unknown task" })),
+            };
+            (
+                response.0,
+                serde_json::to_vec(&response.1).unwrap_or_default(),
+                false,
+            )
+        }
+        StubBehavior::Json(value) => (200, serde_json::to_vec(&value).unwrap_or_default(), false),
+        StubBehavior::Status(status, value) => (
+            status,
+            serde_json::to_vec(&value).unwrap_or_default(),
+            false,
+        ),
+        StubBehavior::Raw(bytes) => (200, bytes, true),
+        StubBehavior::SlowDrip { .. } | StubBehavior::TooLarge => unreachable!(),
     };
     {
         let mut state = config.lock().unwrap();
         state.active = state.active.saturating_sub(1);
     }
-    let body_bytes = serde_json::to_vec(&response.1).unwrap_or_default();
+    let content_type = if raw_body {
+        "text/plain"
+    } else {
+        "application/json"
+    };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        response.0,
-        if response.0 == 200 { "OK" } else { "Error" },
-        body_bytes.len()
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status,
+        if (200..300).contains(&status) {
+            "OK"
+        } else {
+            "Error"
+        },
+        content_type,
+        response_body.len()
     );
     let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(&body_bytes);
+    let _ = stream.write_all(&response_body);
     let _ = stream.flush();
 }
 
@@ -338,6 +441,14 @@ fn import_samples(
     admin: &mut ApiClient,
     samples_root: &Path,
 ) -> HashMap<SampleCode, ImportedAsset> {
+    import_codes(admin, samples_root, &SampleCode::ALL)
+}
+
+fn import_codes(
+    admin: &mut ApiClient,
+    samples_root: &Path,
+    codes: &[SampleCode],
+) -> HashMap<SampleCode, ImportedAsset> {
     let root_id = admin
         .admin_import_root_add(
             &AddImportRootParams {
@@ -350,7 +461,7 @@ fn import_samples(
         .root
         .root_id;
     let manifest = ImportManifest {
-        items: SampleCode::ALL
+        items: codes
             .iter()
             .map(|code| ImportManifestItem {
                 source: code.relative_path().to_string(),
@@ -376,7 +487,7 @@ fn import_samples(
     let JobResult::ImportCommit(result) = job.result.expect("job result") else {
         panic!("expected import_commit");
     };
-    SampleCode::ALL
+    codes
         .iter()
         .zip(result.items)
         .map(|(code, item)| {
@@ -436,6 +547,382 @@ fn configure_provider(
             None,
         )
         .expect("set provider");
+}
+
+fn issue_writer(admin: &mut ApiClient, runtime: &Path) -> ApiClient {
+    let session = admin
+        .admin_session_issue(&IssueSessionParams {
+            principal: PrincipalRef {
+                kind: PrincipalKind::Ai,
+                id: "writer".to_string(),
+                display_name: Some("Writer".to_string()),
+            },
+            adapter: "mcp".to_string(),
+            client_name: Some("writer".to_string()),
+            tier: Some(CapabilityTier::MetadataWrite),
+            scope: None,
+            ttl_seconds: Some(3600),
+            quota: None,
+        })
+        .expect("issue writer session");
+    ApiClient::connect_data(runtime, session.token).expect("data client")
+}
+
+fn update_summary(writer: &mut ApiClient, asset_id: &str, rev: u64, summary: &str) {
+    let result = writer
+        .assets_update_metadata(
+            &UpdateMetadataParams {
+                dry_run: None,
+                items: vec![UpdateMetadataItem {
+                    asset_id: asset_id.to_string(),
+                    expected_metadata_revision: rev,
+                    expected_version: None,
+                    patch: MetadataPatch {
+                        summary: Some(summary.to_string()),
+                        ..MetadataPatch::default()
+                    },
+                }],
+            },
+            None,
+        )
+        .expect("update metadata");
+    assert_eq!(result.items[0].status, UpdateMetadataItemStatus::Updated);
+}
+
+fn assert_hex64(value: &Value, field: &str) {
+    let text = value
+        .as_str()
+        .unwrap_or_else(|| panic!("{field} must be a string"));
+    assert_eq!(text.len(), 64, "{field} must be a sha256 hex digest");
+    assert!(
+        text.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{field} must be hex"
+    );
+}
+
+fn assert_string_or_null(value: &Value, field: &str) {
+    assert!(
+        value.is_null() || value.is_string(),
+        "{field} must be a string or null, got {value}"
+    );
+}
+
+fn assert_object_or_null(value: &Value, field: &str) {
+    assert!(
+        value.is_null() || value.is_object(),
+        "{field} must be an object or null, got {value}"
+    );
+}
+
+fn validate_provider_request(request: &Value) {
+    let object = request.as_object().expect("request object");
+    let task_kind = object
+        .get("task_kind")
+        .and_then(Value::as_str)
+        .expect("task_kind");
+    assert!(
+        matches!(
+            task_kind,
+            "semantic_analysis" | "text_embedding" | "visual_embedding"
+        ),
+        "unexpected task_kind {task_kind}"
+    );
+    assert!(
+        object
+            .get("model")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.is_empty())
+    );
+    assert!(
+        object
+            .get("version")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.is_empty())
+    );
+    let unit = object.get("unit").and_then(Value::as_object).expect("unit");
+    assert!(
+        uuid::Uuid::parse_str(
+            unit.get("asset_id")
+                .and_then(Value::as_str)
+                .expect("unit asset_id")
+        )
+        .is_ok()
+    );
+    assert!(
+        uuid::Uuid::parse_str(
+            unit.get("version_id")
+                .and_then(Value::as_str)
+                .expect("unit version_id")
+        )
+        .is_ok()
+    );
+    assert_hex64(
+        unit.get("input_digest").expect("unit input_digest"),
+        "unit.input_digest",
+    );
+    let unit_kind = unit
+        .get("unit_kind")
+        .and_then(Value::as_str)
+        .expect("unit_kind");
+    let input = object
+        .get("input")
+        .and_then(Value::as_object)
+        .expect("input");
+    match task_kind {
+        "semantic_analysis" => {
+            assert_eq!(unit_kind, "asset");
+            assert!(unit.get("frame_key").is_none());
+            assert_eq!(
+                input.get("asset_id").and_then(Value::as_str),
+                unit.get("asset_id").and_then(Value::as_str)
+            );
+            assert_eq!(
+                input.get("version_id").and_then(Value::as_str),
+                unit.get("version_id").and_then(Value::as_str)
+            );
+            assert_hex64(
+                input.get("input_digest").expect("input digest"),
+                "semantic.input_digest",
+            );
+            assert_eq!(input.get("input_digest"), unit.get("input_digest"));
+            assert!(matches!(
+                input.get("asset_class").and_then(Value::as_str),
+                Some("static_image" | "frame_sequence")
+            ));
+            assert!(matches!(
+                input.get("preview_kind").and_then(Value::as_str),
+                Some("contact_sheet" | "filmstrip")
+            ));
+            assert!(
+                input
+                    .get("image_base64")
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.len() > 20)
+            );
+            assert_eq!(input.get("mime").and_then(Value::as_str), Some("image/png"));
+            assert!(
+                input
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|v| v > 0)
+            );
+            assert!(
+                input
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|v| v > 0)
+            );
+            let manifest = input
+                .get("frame_manifest")
+                .and_then(Value::as_array)
+                .expect("frame_manifest");
+            assert!(!manifest.is_empty());
+            for (index, entry) in manifest.iter().enumerate() {
+                let entry = entry.as_object().expect("frame manifest entry");
+                assert_eq!(
+                    entry.get("index").and_then(Value::as_u64),
+                    Some(index as u64)
+                );
+                assert_eq!(
+                    entry.get("label").and_then(Value::as_u64),
+                    Some(index as u64 + 1)
+                );
+                assert!(entry.get("frame_key").and_then(Value::as_str).is_some());
+                assert!(entry.get("empty").and_then(Value::as_bool).is_some());
+                if let Some(time_ms) = entry.get("time_ms") {
+                    assert!(time_ms.is_u64());
+                }
+            }
+        }
+        "text_embedding" => {
+            assert_eq!(unit_kind, "asset");
+            assert!(unit.get("frame_key").is_none());
+            assert_hex64(
+                input.get("input_digest").expect("text digest"),
+                "text.input_digest",
+            );
+            assert_eq!(input.get("input_digest"), unit.get("input_digest"));
+            assert!(input.get("text").and_then(Value::as_str).is_some());
+            let fields = input
+                .get("fields")
+                .and_then(Value::as_object)
+                .expect("fields");
+            for field in [
+                "title",
+                "summary",
+                "description",
+                "category",
+                "series",
+                "notes",
+            ] {
+                assert_string_or_null(fields.get(field).expect(field), field);
+            }
+            for field in ["applicable_scenes", "avoid_scenes", "tags"] {
+                assert!(
+                    fields
+                        .get(field)
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| items.iter().all(Value::is_string)),
+                    "fields.{field} must be string[]"
+                );
+            }
+            assert!(
+                input
+                    .get("aliases")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| items.iter().all(Value::is_string))
+            );
+            assert_string_or_null(
+                input.get("semantic_summary").expect("semantic_summary"),
+                "semantic_summary",
+            );
+            assert!(
+                input
+                    .get("semantic_tags")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| items.iter().all(Value::is_string))
+            );
+        }
+        "visual_embedding" => {
+            assert_eq!(unit_kind, "frame");
+            assert!(unit.get("frame_key").and_then(Value::as_str).is_some());
+            assert_eq!(
+                input.get("frame_key").and_then(Value::as_str),
+                unit.get("frame_key").and_then(Value::as_str)
+            );
+            assert_hex64(
+                input.get("input_digest").expect("visual digest"),
+                "visual.input_digest",
+            );
+            assert_eq!(input.get("input_digest"), unit.get("input_digest"));
+            assert!(
+                input
+                    .get("image_base64")
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.len() > 20)
+            );
+            assert_eq!(input.get("mime").and_then(Value::as_str), Some("image/png"));
+            assert!(
+                input
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|v| v > 0)
+            );
+            assert!(
+                input
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|v| v > 0)
+            );
+            assert_hex64(
+                input.get("source_digest").expect("source_digest"),
+                "source_digest",
+            );
+            let frame = input
+                .get("frame")
+                .and_then(Value::as_object)
+                .expect("frame");
+            assert!(frame.get("source_file").and_then(Value::as_str).is_some());
+            assert!(frame.get("rect").and_then(Value::as_object).is_some());
+            assert!(frame.get("rotated").and_then(Value::as_bool).is_some());
+            assert_object_or_null(frame.get("trim").expect("trim"), "frame.trim");
+            assert_object_or_null(
+                frame.get("source_size").expect("source_size"),
+                "frame.source_size",
+            );
+            assert_object_or_null(frame.get("pivot").expect("pivot"), "frame.pivot");
+            assert!(frame.get("empty").and_then(Value::as_bool).is_some());
+            assert!(frame.get("fingerprint").and_then(Value::as_str).is_some());
+            assert_hex64(
+                frame.get("pixel_sha256").expect("pixel_sha256"),
+                "frame.pixel_sha256",
+            );
+            if let Some(ordinal) = frame.get("source_file_ordinal") {
+                assert!(ordinal.is_u64());
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn wait_coverage(
+    admin: &mut ApiClient,
+    predicate: impl Fn(&AnalysisCoverageResult) -> bool,
+    label: &str,
+) -> AnalysisCoverageResult {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let coverage = admin
+            .analysis_coverage(&AnalysisCoverageParams::default())
+            .expect("coverage");
+        if predicate(&coverage) {
+            return coverage;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for {label}: {coverage:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_until<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(value) = f() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timeout waiting for {label}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn expect_api_error<T: std::fmt::Debug>(result: Result<T, ClientError>) -> ApiError {
+    match result {
+        Ok(value) => panic!("expected API error, got {value:?}"),
+        Err(ClientError::Api(error)) => error,
+        Err(other) => panic!("expected API error, got {other:?}"),
+    }
+}
+
+fn db_conn(library: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(library.join("catalog.db")).expect("open catalog db")
+}
+
+fn submit_batch(
+    admin: &mut ApiClient,
+    task_kind: TaskKind,
+    asset_id: &str,
+    retry_failed: bool,
+) -> JobView {
+    let params = AnalysisBatchParams {
+        task_kind,
+        asset_ids: Some(vec![asset_id.to_string()]),
+        retry_failed: Some(retry_failed),
+    };
+    let submit = admin
+        .analysis_batch_submit(&params, None)
+        .expect("batch submit");
+    wait_job(admin, &submit.job_id)
+}
+
+fn batch_result(job: &JobView) -> &AnalysisBatchJobResult {
+    match job.result.as_ref() {
+        Some(JobResult::AnalysisBatch(result)) => result,
+        other => panic!("expected analysis_batch result, got {other:?}"),
+    }
+}
+
+fn single_failure_reason(job: &JobView) -> &str {
+    let result = batch_result(job);
+    assert_eq!(result.counts.total, 1, "expected one unit: {job:?}");
+    assert_eq!(result.items.len(), 1);
+    result.items[0]
+        .error
+        .as_ref()
+        .unwrap_or_else(|| panic!("expected unit error: {job:?}"))
+        .reason
+        .as_str()
 }
 
 #[test]
@@ -1086,24 +1573,18 @@ fn scheduled_window_restart_and_window_close_partial() {
         Some("stub"),
         true,
     );
-    // 00:30 UTC is 08:30 local: outside the 09:00-10:00 window.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let coverage = admin
-            .analysis_coverage(&AnalysisCoverageParams::default())
-            .expect("coverage");
-        let visual = &coverage.tasks[2];
-        if visual.units_total == 22 && visual.waiting.get("outside_schedule") == Some(&22) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "outside-window units not waiting: {:?}",
-            visual
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    std::thread::sleep(Duration::from_millis(150));
+    // 00:30 UTC is 08:30 local: outside the 09:00-10:00 window. Scheduled
+    // policies scan and enqueue only inside configured windows.
+    std::thread::sleep(Duration::from_millis(250));
+    let coverage = admin
+        .analysis_coverage(&AnalysisCoverageParams::default())
+        .expect("coverage");
+    let visual = &coverage.tasks[2];
+    assert_eq!(
+        visual.units_total, 0,
+        "outside window must not scan backlog"
+    );
+    assert_eq!(visual.pending_assets, 4);
     assert_eq!(server.call_count(), 0, "no dispatch outside window");
     proc.stop();
 
@@ -1857,5 +2338,2043 @@ fn auto_policies_only_process_new_assets_not_existing_backlog() {
     assert_eq!(coverage.tasks[1].covered_assets, 1);
     assert_eq!(coverage.tasks[2].covered_assets, 1);
     assert_eq!(coverage.tasks[2].pending_assets, 4);
+    proc.stop();
+}
+
+#[test]
+fn provider_request_schema_auth_and_secret_and_content_leakage() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    let secret = "super-secret-value-123";
+    let content_marker = "CONTENT-MARKER-7f3a";
+    let response_marker = "stub semantic summary";
+    let (proc, mut admin) = CoreProc::start_env(
+        &library,
+        &runtime,
+        &log,
+        &[("SHIORI_TEST_PROVIDER_KEY", secret)],
+    );
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::D]);
+    let asset_id = assets[&SampleCode::D].asset_id.clone();
+    let mut writer = issue_writer(&mut admin, &runtime);
+    update_summary(&mut writer, &asset_id, 1, content_marker);
+    admin
+        .analysis_provider_set(
+            &SetAnalysisProviderParams {
+                provider_id: "stub".to_string(),
+                kind: AnalysisProviderKind::HttpJson,
+                endpoint: server.endpoint.clone(),
+                model: "stub-model".to_string(),
+                version: "1".to_string(),
+                capabilities: vec![
+                    TaskKind::SemanticAnalysis,
+                    TaskKind::TextEmbedding,
+                    TaskKind::VisualEmbedding,
+                ],
+                cost_cents_per_call: 1,
+                api_key_env: Some("SHIORI_TEST_PROVIDER_KEY".to_string()),
+                enabled: Some(true),
+            },
+            None,
+        )
+        .expect("provider");
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(100),
+                max_concurrency: Some(3),
+            },
+            None,
+        )
+        .expect("settings");
+    for task in [
+        TaskKind::SemanticAnalysis,
+        TaskKind::TextEmbedding,
+        TaskKind::VisualEmbedding,
+    ] {
+        set_policy(
+            &mut admin,
+            task,
+            AnalysisTrigger::Manual,
+            None,
+            Some("stub"),
+            true,
+        );
+    }
+    let semantic_job = submit_batch(&mut admin, TaskKind::SemanticAnalysis, &asset_id, false);
+    let text_job = submit_batch(&mut admin, TaskKind::TextEmbedding, &asset_id, false);
+    let visual_job = submit_batch(&mut admin, TaskKind::VisualEmbedding, &asset_id, false);
+    for job in [&semantic_job, &text_job, &visual_job] {
+        assert_eq!(job.status, JobStatus::Succeeded, "job: {job:?}");
+    }
+    let calls = server.calls();
+    assert_eq!(calls.len(), 3);
+    for call in &calls {
+        validate_provider_request(call);
+    }
+    let text_call = calls
+        .iter()
+        .find(|call| call["task_kind"] == "text_embedding")
+        .expect("text call");
+    assert!(
+        text_call["input"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(content_marker)
+    );
+    let headers = server.headers();
+    assert_eq!(headers.len(), 3);
+    for header in &headers {
+        assert_eq!(
+            header.get("authorization").map(String::as_str),
+            Some(format!("Bearer {secret}").as_str())
+        );
+        assert_eq!(
+            header.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+    }
+
+    let db = db_conn(&library);
+    let audit_all: String = db
+        .query_row(
+            "SELECT COALESCE(GROUP_CONCAT(
+                COALESCE(detail_json,'') || ' ' || COALESCE(resource,'') || ' ' ||
+                command || ' ' || COALESCE(error_code,'') || ' ' || result
+            ), '\n'), '') FROM audit_events",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_default();
+    assert!(!audit_all.contains(secret));
+    assert!(!audit_all.contains(content_marker));
+    assert!(!audit_all.contains(response_marker));
+    let provider_audit: String = db
+        .query_row(
+            "SELECT COALESCE(detail_json, '') FROM audit_events
+             WHERE command = 'admin.analysis.provider.set' ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(provider_audit.contains(&server.endpoint));
+    assert!(!provider_audit.contains(secret));
+
+    let outbound_all: String = db
+        .query_row(
+            "SELECT COALESCE(GROUP_CONCAT(
+                COALESCE(job_id,'') || ' ' || task_kind || ' ' || asset_id || ' ' ||
+                version_id || ' ' || COALESCE(frame_key,'') || ' ' || provider_id || ' ' ||
+                model || ' ' || model_version || ' ' || input_digest || ' ' || endpoint ||
+                ' ' || outcome || ' ' || COALESCE(error_reason,'')
+            ), '\n'), '') FROM analysis_outbound_log",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_default();
+    assert_eq!(
+        db.query_row::<i64, _, _>("SELECT COUNT(*) FROM analysis_outbound_log", [], |row| row
+            .get(0))
+            .unwrap(),
+        3
+    );
+    assert!(!outbound_all.contains(secret));
+    assert!(!outbound_all.contains(content_marker));
+    assert!(!outbound_all.contains(response_marker));
+
+    let log_text = fs::read_to_string(&log).unwrap_or_default();
+    assert!(!log_text.contains(secret));
+    assert!(!log_text.contains(content_marker));
+    assert!(!log_text.contains(response_marker));
+
+    let providers = admin.analysis_provider_list().expect("providers");
+    assert_eq!(
+        providers.providers[0].api_key_env.as_deref(),
+        Some("SHIORI_TEST_PROVIDER_KEY")
+    );
+    let coverage = admin
+        .analysis_coverage(&AnalysisCoverageParams::default())
+        .expect("coverage");
+    let usage = admin
+        .analysis_usage(&AnalysisUsageParams::default())
+        .expect("usage");
+    let preview = admin
+        .analysis_batch_preview(&AnalysisBatchParams {
+            task_kind: TaskKind::TextEmbedding,
+            asset_ids: Some(vec![asset_id.clone()]),
+            retry_failed: Some(false),
+        })
+        .expect("preview");
+    let mut response_texts = vec![
+        serde_json::to_string(&providers).unwrap(),
+        serde_json::to_string(&coverage).unwrap(),
+        serde_json::to_string(&usage).unwrap(),
+        serde_json::to_string(&preview).unwrap(),
+        serde_json::to_string(&admin.server_info().unwrap()).unwrap(),
+    ];
+    for job in [&semantic_job, &text_job, &visual_job] {
+        response_texts.push(
+            serde_json::to_string(
+                &admin
+                    .jobs_get(&GetJobParams {
+                        job_id: job.job_id.clone(),
+                    })
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+    for text in response_texts {
+        assert!(!text.contains(secret), "secret leaked in response: {text}");
+        assert!(
+            !text.contains(content_marker),
+            "content leaked in response: {text}"
+        );
+        assert!(
+            !text.contains(response_marker),
+            "response content leaked: {text}"
+        );
+    }
+    proc.stop();
+}
+
+#[test]
+fn provider_schema_failures_and_timeouts_are_stable_reasons() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    let (proc, mut admin) = CoreProc::start_env(
+        &library,
+        &runtime,
+        &log,
+        &[
+            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+            ("SHIORI_TEST_HTTP_TIMEOUT_MS", "250"),
+        ],
+    );
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::D]);
+    let asset_id = assets[&SampleCode::D].asset_id.clone();
+    configure_provider(
+        &mut admin,
+        &server,
+        1,
+        vec![TaskKind::SemanticAnalysis, TaskKind::TextEmbedding],
+    );
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(1000),
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("settings");
+    set_policy(
+        &mut admin,
+        TaskKind::SemanticAnalysis,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+
+    let invalid_cases = [
+        json!({"tags": "not-an-array", "summary": "ok"}),
+        json!({"summary": "ok", "frames_seen": vec!["f00"; 65]}),
+        json!({"summary": "ok", "stages": [1]}),
+        json!({"summary": "ok", "stages": [{}]}),
+        json!({"summary": "ok", "confidence": 1.5}),
+    ];
+    for response in invalid_cases {
+        server.config.lock().unwrap().behavior = StubBehavior::Json(response.clone());
+        let job = submit_batch(&mut admin, TaskKind::SemanticAnalysis, &asset_id, false);
+        assert_eq!(job.status, JobStatus::Failed, "job: {job:?}");
+        assert_eq!(single_failure_reason(&job), "provider_invalid_schema");
+        let error = batch_result(&job).items[0].error.clone().unwrap();
+        assert!(!error.message.contains("not-an-array"));
+    }
+
+    server.config.lock().unwrap().behavior = StubBehavior::Raw(b"not json".to_vec());
+    let job = submit_batch(&mut admin, TaskKind::SemanticAnalysis, &asset_id, false);
+    assert_eq!(single_failure_reason(&job), "provider_invalid_json");
+
+    server.config.lock().unwrap().behavior =
+        StubBehavior::Status(503, json!({"error": "unavailable"}));
+    let job = submit_batch(&mut admin, TaskKind::SemanticAnalysis, &asset_id, false);
+    assert_eq!(single_failure_reason(&job), "provider_http_status");
+    assert_eq!(
+        batch_result(&job).items[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .http_status,
+        Some(503)
+    );
+
+    server.config.lock().unwrap().behavior = StubBehavior::TooLarge;
+    let job = submit_batch(&mut admin, TaskKind::SemanticAnalysis, &asset_id, false);
+    assert_eq!(single_failure_reason(&job), "provider_response_too_large");
+
+    server.config.lock().unwrap().behavior = StubBehavior::SlowDrip {
+        interval_ms: 20,
+        chunks: 50,
+    };
+    let started = Instant::now();
+    let job = submit_batch(&mut admin, TaskKind::SemanticAnalysis, &asset_id, false);
+    let elapsed = started.elapsed();
+    assert_eq!(single_failure_reason(&job), "provider_timeout");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "total deadline not enforced: {elapsed:?}"
+    );
+
+    // Long description is accepted (no undocumented 16384 cap), and stages are
+    // validated as non-empty objects.
+    let long_description = "d".repeat(20_000);
+    server.config.lock().unwrap().behavior = StubBehavior::Json(json!({
+        "summary": "ok",
+        "description": long_description,
+        "tags": ["tag"],
+        "stages": [{"label": "intro"}],
+        "frames_seen": ["f00"]
+    }));
+    let job = submit_batch(&mut admin, TaskKind::SemanticAnalysis, &asset_id, false);
+    assert_eq!(job.status, JobStatus::Succeeded, "job: {job:?}");
+
+    // Missing API key fails without an HTTP call and without consuming budget.
+    server.config.lock().unwrap().behavior = StubBehavior::Auto;
+    let calls_before = server.call_count();
+    admin
+        .analysis_provider_set(
+            &SetAnalysisProviderParams {
+                provider_id: "stub".to_string(),
+                kind: AnalysisProviderKind::HttpJson,
+                endpoint: server.endpoint.clone(),
+                model: "stub-model".to_string(),
+                version: "1".to_string(),
+                capabilities: vec![TaskKind::SemanticAnalysis, TaskKind::TextEmbedding],
+                cost_cents_per_call: 1,
+                api_key_env: Some("SHIORI_TEST_MISSING_KEY_ENV".to_string()),
+                enabled: Some(true),
+            },
+            None,
+        )
+        .expect("provider with missing key");
+    let job = submit_batch(&mut admin, TaskKind::TextEmbedding, &asset_id, false);
+    assert_eq!(single_failure_reason(&job), "api_key_missing");
+    assert_eq!(server.call_count(), calls_before);
+    let usage = admin
+        .analysis_usage(&AnalysisUsageParams::default())
+        .expect("usage");
+    assert!(usage.entries.iter().all(|entry| entry.status != "reserved"));
+    proc.stop();
+}
+
+#[test]
+fn batch_submit_idempotency_records_covered_active_jobs() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    {
+        let mut config = server.config.lock().unwrap();
+        config.delay_ms = 250;
+    }
+    let (proc, mut admin) = CoreProc::start_env(
+        &library,
+        &runtime,
+        &log,
+        &[("SHIORI_ALLOW_TEST_FAULTS", "1")],
+    );
+    let assets = import_codes(
+        &mut admin,
+        &samples_root,
+        &[SampleCode::A, SampleCode::B, SampleCode::D],
+    );
+    configure_provider(&mut admin, &server, 1, vec![TaskKind::SemanticAnalysis]);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(100),
+                max_concurrency: Some(3),
+            },
+            None,
+        )
+        .expect("settings");
+    set_policy(
+        &mut admin,
+        TaskKind::SemanticAnalysis,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    let all_scope = AnalysisBatchParams {
+        task_kind: TaskKind::SemanticAnalysis,
+        asset_ids: None,
+        retry_failed: Some(false),
+    };
+    let first = admin
+        .analysis_batch_submit(&all_scope, None)
+        .expect("first submit");
+    assert_eq!(first.unit_count, 3);
+    // A subset request is covered by the active full-library job and must
+    // return the same job. This path must persist the supplied idempotency key.
+    let subset = AnalysisBatchParams {
+        task_kind: TaskKind::SemanticAnalysis,
+        asset_ids: Some(vec![assets[&SampleCode::D].asset_id.clone()]),
+        retry_failed: Some(false),
+    };
+    let covered = admin
+        .analysis_batch_submit(&subset, Some("covered-key"))
+        .expect("covered submit");
+    assert_eq!(covered.job_id, first.job_id);
+    assert_eq!(covered.unit_count, first.unit_count);
+    let job = wait_job(&mut admin, &first.job_id);
+    assert_eq!(job.status, JobStatus::Succeeded, "job: {job:?}");
+    assert_eq!(server.call_count(), 3);
+
+    // Retrying the same key after the job became terminal must replay the
+    // original result idempotently instead of creating another batch.
+    let replay = admin
+        .analysis_batch_submit(&subset, Some("covered-key"))
+        .expect("replay covered key");
+    assert_eq!(replay.job_id, first.job_id);
+    assert_eq!(server.call_count(), 3);
+    let db = db_conn(&library);
+    let job_count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE kind = 'analysis_batch'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(job_count, 1, "no duplicate batch job may be created");
+    let audit_count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM audit_events WHERE command = 'admin.analysis.batch.submit'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        audit_count, 1,
+        "covered submissions do not add authority audits"
+    );
+
+    // Same key with different params conflicts.
+    let different = AnalysisBatchParams {
+        task_kind: TaskKind::SemanticAnalysis,
+        asset_ids: Some(vec![assets[&SampleCode::A].asset_id.clone()]),
+        retry_failed: Some(false),
+    };
+    let conflict = expect_api_error(admin.analysis_batch_submit(&different, Some("covered-key")));
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+    assert_eq!(
+        conflict.details.get("reason").and_then(Value::as_str),
+        Some("idempotency_key_reused_with_different_params")
+    );
+    proc.stop();
+}
+
+#[test]
+fn queued_units_deduplicate_across_auto_and_batch_triggers() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::D]);
+    let asset_id = assets[&SampleCode::D].asset_id.clone();
+    configure_provider(&mut admin, &server, 1, vec![TaskKind::TextEmbedding]);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(100),
+                max_concurrency: Some(3),
+            },
+            None,
+        )
+        .expect("settings");
+    admin
+        .admin_maintenance_pause_derived(None)
+        .expect("pause derived");
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Auto,
+        None,
+        Some("stub"),
+        true,
+    );
+    let mut writer = issue_writer(&mut admin, &runtime);
+    update_summary(&mut writer, &asset_id, 1, "queued v2");
+
+    let (unit_id, first_digest) = wait_until("auto unit queued and waiting", || {
+        let db = db_conn(&library);
+        let row: Option<(i64, String, Option<String>, String)> = db
+            .query_row(
+                "SELECT unit_id, status, wait_reason, input_digest FROM analysis_units
+                 WHERE task_kind = 'text_embedding' AND asset_id = ?1
+                 ORDER BY unit_id DESC LIMIT 1",
+                [&asset_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .ok();
+        match row {
+            Some((id, status, Some(reason), digest))
+                if status == "queued" && reason == "derived_paused" =>
+            {
+                Some((id, digest))
+            }
+            _ => None,
+        }
+    });
+
+    update_summary(&mut writer, &asset_id, 2, "queued v3");
+    let second_digest = wait_until("queued unit retargeted in place", || {
+        let db = db_conn(&library);
+        let rows: Vec<(i64, String, String, String)> = db
+            .prepare(
+                "SELECT unit_id, status, input_digest, COALESCE(wait_reason, '')
+                 FROM analysis_units WHERE task_kind = 'text_embedding' AND asset_id = ?1
+                 ORDER BY unit_id ASC",
+            )
+            .unwrap()
+            .query_map([&asset_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        if rows.len() == 1
+            && rows[0].0 == unit_id
+            && rows[0].1 == "queued"
+            && rows[0].2 != first_digest
+        {
+            Some(rows[0].2.clone())
+        } else {
+            None
+        }
+    });
+    assert_ne!(first_digest, second_digest);
+
+    // Overlapping manual batch reuses the same queued unit.
+    let params = AnalysisBatchParams {
+        task_kind: TaskKind::TextEmbedding,
+        asset_ids: Some(vec![asset_id.clone()]),
+        retry_failed: Some(false),
+    };
+    let submit = admin
+        .analysis_batch_submit(&params, None)
+        .expect("submit overlapping batch");
+    assert_eq!(submit.unit_count, 1);
+    wait_until("batch attached to queued unit", || {
+        let db = db_conn(&library);
+        let rows: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM analysis_units
+                 WHERE task_kind = 'text_embedding' AND status = 'queued'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let job_item_unit: Option<i64> = db
+            .query_row(
+                "SELECT unit_id FROM job_items WHERE job_id = ?1 AND item_index = 0",
+                [&submit.job_id],
+                |row| row.get(0),
+            )
+            .ok();
+        if rows == 1 && job_item_unit == Some(unit_id) {
+            Some(())
+        } else {
+            None
+        }
+    });
+
+    admin
+        .admin_maintenance_resume_derived(None)
+        .expect("resume derived");
+    wait_coverage(
+        &mut admin,
+        |coverage| coverage.tasks[1].covered_assets == 1,
+        "deduped text embedding",
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        server.call_count(),
+        1,
+        "exactly one provider call per input identity"
+    );
+    let calls = server.calls();
+    validate_provider_request(&calls[0]);
+    assert!(
+        calls[0]["input"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("queued v3")
+    );
+    let db = db_conn(&library);
+    let total_units: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM analysis_units WHERE task_kind = 'text_embedding'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(total_units, 1, "no duplicate rows for the same queued work");
+    let usage = admin
+        .analysis_usage(&AnalysisUsageParams::default())
+        .expect("usage");
+    assert_eq!(usage.spent_cents, 1);
+    assert_eq!(usage.entries.len(), 1);
+    proc.stop();
+}
+
+#[test]
+fn scheduled_scan_recovers_changed_input_and_respects_failed_state() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    {
+        let mut config = server.config.lock().unwrap();
+        config.fail_tasks = vec!["text_embedding".to_string()];
+        config.fail_limit = usize::MAX;
+    }
+    let env = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_CLOCK_RFC3339", "2026-12-17T10:00:00Z"),
+    ];
+    let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &env);
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::D]);
+    let asset_id = assets[&SampleCode::D].asset_id.clone();
+    configure_provider(&mut admin, &server, 2, vec![TaskKind::TextEmbedding]);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(100),
+                max_concurrency: Some(2),
+            },
+            None,
+        )
+        .expect("settings");
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Scheduled,
+        Some(vec![AnalysisWindow {
+            start_local: "09:00".to_string(),
+            end_local: "11:00".to_string(),
+        }]),
+        Some("stub"),
+        true,
+    );
+    let mut writer = issue_writer(&mut admin, &runtime);
+
+    wait_until("first scheduled failure", || {
+        (server.call_count() == 1
+            && admin
+                .analysis_coverage(&AnalysisCoverageParams::default())
+                .unwrap()
+                .tasks[1]
+                .failed_assets
+                == 1)
+            .then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(server.call_count(), 1, "failed input must not auto-loop");
+
+    // Provider switch: the failed unit targets the old provider identity, so a
+    // new unit is queued for the current spec.
+    {
+        let mut config = server.config.lock().unwrap();
+        config.fail_tasks.clear();
+        config.fail_limit = 0;
+    }
+    admin
+        .analysis_provider_set(
+            &SetAnalysisProviderParams {
+                provider_id: "stub".to_string(),
+                kind: AnalysisProviderKind::HttpJson,
+                endpoint: server.endpoint.clone(),
+                model: "stub-model-v2".to_string(),
+                version: "2".to_string(),
+                capabilities: vec![TaskKind::TextEmbedding],
+                cost_cents_per_call: 2,
+                api_key_env: None,
+                enabled: Some(true),
+            },
+            None,
+        )
+        .expect("provider v2");
+    wait_coverage(
+        &mut admin,
+        |coverage| coverage.tasks[1].covered_assets == 1,
+        "provider switch recovery",
+    );
+    assert_eq!(server.call_count(), 2);
+
+    // Metadata change while latest unit is failed: new digest gets a new unit.
+    server.config.lock().unwrap().fail_tasks = vec!["text_embedding".to_string()];
+    server.config.lock().unwrap().fail_limit = usize::MAX;
+    update_summary(&mut writer, &asset_id, 1, "scheduled rev2");
+    wait_until("failed changed digest", || {
+        (server.call_count() == 3
+            && admin
+                .analysis_coverage(&AnalysisCoverageParams::default())
+                .unwrap()
+                .tasks[1]
+                .failed_assets
+                == 1)
+            .then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(server.call_count(), 3, "failed same input must stay failed");
+
+    {
+        let mut config = server.config.lock().unwrap();
+        config.fail_tasks.clear();
+        config.fail_limit = 0;
+    }
+    update_summary(&mut writer, &asset_id, 2, "scheduled rev3");
+    wait_coverage(
+        &mut admin,
+        |coverage| coverage.tasks[1].covered_assets == 1,
+        "changed digest recovery",
+    );
+    assert_eq!(server.call_count(), 4);
+
+    // Leave a failed unit for the current input, then verify retry_failed
+    // re-enqueues that unit deterministically.
+    server.config.lock().unwrap().fail_tasks = vec!["text_embedding".to_string()];
+    server.config.lock().unwrap().fail_limit = usize::MAX;
+    update_summary(&mut writer, &asset_id, 3, "scheduled rev4");
+    wait_until("failed current input", || {
+        (server.call_count() == 5
+            && admin
+                .analysis_coverage(&AnalysisCoverageParams::default())
+                .unwrap()
+                .tasks[1]
+                .failed_assets
+                == 1)
+            .then_some(())
+    });
+    {
+        let mut config = server.config.lock().unwrap();
+        config.fail_tasks.clear();
+        config.fail_limit = 0;
+    }
+    let db = db_conn(&library);
+    let units_before: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM analysis_units WHERE task_kind = 'text_embedding'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let retry_params = AnalysisBatchParams {
+        task_kind: TaskKind::TextEmbedding,
+        asset_ids: Some(vec![asset_id.clone()]),
+        retry_failed: Some(true),
+    };
+    let preview = admin
+        .analysis_batch_preview(&retry_params)
+        .expect("retry preview");
+    assert_eq!(preview.reusable_units, 0);
+    assert_eq!(preview.pending_units, 1);
+    let submit = admin
+        .analysis_batch_submit(&retry_params, None)
+        .expect("retry submit");
+    assert_eq!(submit.unit_count, 1);
+    let job = wait_job(&mut admin, &submit.job_id);
+    assert_eq!(job.status, JobStatus::Succeeded, "retry job: {job:?}");
+    assert_eq!(server.call_count(), 6);
+    let units_after: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM analysis_units WHERE task_kind = 'text_embedding'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        units_after, units_before,
+        "retry re-enqueues the failed row"
+    );
+    let skipped_latest: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM analysis_units
+             WHERE task_kind = 'text_embedding' AND status = 'succeeded'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(skipped_latest >= 1);
+    proc.stop();
+}
+
+#[test]
+fn delayed_visual_result_is_stale_after_provider_switch() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    {
+        let mut config = server.config.lock().unwrap();
+        config.delay_ms = 500;
+    }
+    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::D]);
+    let asset_id = assets[&SampleCode::D].asset_id.clone();
+    admin
+        .analysis_provider_set(
+            &SetAnalysisProviderParams {
+                provider_id: "stub".to_string(),
+                kind: AnalysisProviderKind::HttpJson,
+                endpoint: server.endpoint.clone(),
+                model: "m1".to_string(),
+                version: "1".to_string(),
+                capabilities: vec![TaskKind::VisualEmbedding],
+                cost_cents_per_call: 2,
+                api_key_env: None,
+                enabled: Some(true),
+            },
+            None,
+        )
+        .expect("provider m1");
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(100),
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("settings");
+    set_policy(
+        &mut admin,
+        TaskKind::VisualEmbedding,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    let params = AnalysisBatchParams {
+        task_kind: TaskKind::VisualEmbedding,
+        asset_ids: Some(vec![asset_id.clone()]),
+        retry_failed: Some(false),
+    };
+    let submit = admin
+        .analysis_batch_submit(&params, None)
+        .expect("submit visual");
+    wait_until("visual call in flight", || {
+        (server.call_count() == 1
+            && db_conn(&library)
+                .query_row(
+                    "SELECT COUNT(*) FROM analysis_units
+                     WHERE task_kind = 'visual_embedding' AND status = 'running'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1)
+            .then_some(())
+    });
+    admin
+        .analysis_provider_set(
+            &SetAnalysisProviderParams {
+                provider_id: "stub".to_string(),
+                kind: AnalysisProviderKind::HttpJson,
+                endpoint: server.endpoint.clone(),
+                model: "m2".to_string(),
+                version: "2".to_string(),
+                capabilities: vec![TaskKind::VisualEmbedding],
+                cost_cents_per_call: 2,
+                api_key_env: None,
+                enabled: Some(true),
+            },
+            None,
+        )
+        .expect("provider m2");
+    let job = wait_job(&mut admin, &submit.job_id);
+    assert_eq!(
+        job.status,
+        JobStatus::Failed,
+        "late result must not succeed: {job:?}"
+    );
+    let result = batch_result(&job);
+    assert_eq!(result.counts.succeeded, 0);
+    assert_eq!(result.items[0].status, "stale");
+    assert_eq!(
+        result.items[0].error.as_ref().unwrap().reason,
+        "input_changed"
+    );
+    let db = db_conn(&library);
+    let unit_status: String = db
+        .query_row(
+            "SELECT status FROM analysis_units WHERE task_kind = 'visual_embedding'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unit_status, "skipped");
+    let stored: Vec<(String, String, String)> = db
+        .prepare("SELECT provider_id, model, model_version FROM analysis_vectors")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        stored,
+        vec![("stub".to_string(), "m1".to_string(), "1".to_string())]
+    );
+    let usage = admin
+        .analysis_usage(&AnalysisUsageParams::default())
+        .expect("usage");
+    assert_eq!(usage.spent_cents, 2, "dispatched call cost stays consumed");
+    assert_eq!(usage.entries.len(), 1);
+    assert_eq!(usage.entries[0].status, "succeeded");
+    let coverage = admin
+        .analysis_coverage(&AnalysisCoverageParams::default())
+        .expect("coverage");
+    assert_eq!(coverage.tasks[2].covered_assets, 0);
+    assert_eq!(coverage.tasks[2].pending_assets, 1);
+
+    // A fresh call for the current provider produces the current result.
+    server.config.lock().unwrap().delay_ms = 0;
+    let retry_params = AnalysisBatchParams {
+        task_kind: TaskKind::VisualEmbedding,
+        asset_ids: Some(vec![asset_id.clone()]),
+        retry_failed: Some(false),
+    };
+    let again = admin
+        .analysis_batch_submit(&retry_params, None)
+        .expect("submit m2");
+    let job2 = wait_job(&mut admin, &again.job_id);
+    assert_eq!(job2.status, JobStatus::Succeeded, "m2 job: {job2:?}");
+    assert_eq!(server.call_count(), 2);
+    let coverage = admin
+        .analysis_coverage(&AnalysisCoverageParams::default())
+        .expect("coverage2");
+    assert_eq!(coverage.tasks[2].covered_assets, 1);
+    assert_eq!(
+        db_conn(&library)
+            .query_row::<i64, _, _>("SELECT COUNT(*) FROM analysis_vectors", [], |row| row
+                .get(0))
+            .unwrap(),
+        2,
+        "old result retained under old key"
+    );
+    proc.stop();
+}
+
+#[test]
+fn text_digest_race_never_calls_or_stores_under_stale_digest() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    let env = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_ANALYSIS_PREPARE_DELAY_MS", "500"),
+    ];
+    let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &env);
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::D]);
+    let asset_id = assets[&SampleCode::D].asset_id.clone();
+    configure_provider(&mut admin, &server, 1, vec![TaskKind::TextEmbedding]);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(100),
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("settings");
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Auto,
+        None,
+        Some("stub"),
+        true,
+    );
+    let mut writer = issue_writer(&mut admin, &runtime);
+    update_summary(&mut writer, &asset_id, 1, "race-v1");
+    let old_digest = wait_until("first running unit", || {
+        let db = db_conn(&library);
+        db.query_row(
+            "SELECT input_digest FROM analysis_units
+             WHERE task_kind = 'text_embedding' AND status = 'running' LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+    });
+    // Let the worker finish its pre-call recheck and enter the prepare window.
+    std::thread::sleep(Duration::from_millis(100));
+    update_summary(&mut writer, &asset_id, 2, "race-v2");
+    wait_coverage(
+        &mut admin,
+        |coverage| coverage.tasks[1].covered_assets == 1,
+        "current digest embedding",
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        server.call_count(),
+        1,
+        "stale reservation must not call provider"
+    );
+    let calls = server.calls();
+    validate_provider_request(&calls[0]);
+    assert_ne!(calls[0]["unit"]["input_digest"], json!(old_digest));
+    assert!(
+        calls[0]["input"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("race-v2")
+    );
+    let used_digest = calls[0]["unit"]["input_digest"].as_str().unwrap();
+    let db = db_conn(&library);
+    let vectors: Vec<(String, String)> = db
+        .prepare(
+            "SELECT input_digest, vector_json FROM analysis_vectors
+             WHERE task_kind = 'text_embedding'",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(vectors.len(), 1);
+    assert_eq!(
+        vectors[0].0, used_digest,
+        "vector key equals payload digest"
+    );
+    let units: Vec<(String, String, Option<String>)> = db
+        .prepare(
+            "SELECT input_digest, status, error_json FROM analysis_units
+             WHERE task_kind = 'text_embedding' ORDER BY unit_id ASC",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[0].0, old_digest);
+    assert_eq!(units[0].1, "skipped");
+    assert!(
+        units[0]
+            .2
+            .as_deref()
+            .is_some_and(|json| json.contains("input_changed"))
+    );
+    assert_eq!(units[1].0, used_digest);
+    assert_eq!(units[1].1, "succeeded");
+    let usage = admin
+        .analysis_usage(&AnalysisUsageParams::default())
+        .expect("usage");
+    assert_eq!(usage.spent_cents, 1);
+    assert_eq!(usage.reserved_cents, 0);
+    assert_eq!(usage.entries.len(), 2);
+    assert_eq!(usage.entries[0].status, "cancelled");
+    assert_eq!(usage.entries[0].cost_cents, 1);
+    assert_eq!(usage.entries[1].status, "succeeded");
+    proc.stop();
+}
+
+#[test]
+fn waiting_job_item_syncs_when_condition_restored_before_terminal() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    {
+        let mut config = server.config.lock().unwrap();
+        config.delay_ms = 1500;
+    }
+    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::A, SampleCode::D]);
+    configure_provider(&mut admin, &server, 2, vec![TaskKind::TextEmbedding]);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(2),
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("settings");
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    let params = AnalysisBatchParams {
+        task_kind: TaskKind::TextEmbedding,
+        asset_ids: Some(vec![
+            assets[&SampleCode::A].asset_id.clone(),
+            assets[&SampleCode::D].asset_id.clone(),
+        ]),
+        retry_failed: Some(false),
+    };
+    let submit = admin.analysis_batch_submit(&params, None).expect("submit");
+    wait_until("one running and one budget-waiting unit", || {
+        let db = db_conn(&library);
+        let running: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM analysis_units WHERE status = 'running'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let waiting: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM analysis_units
+                 WHERE status = 'queued' AND wait_reason = 'waiting_budget'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (running == 1 && waiting == 1).then_some(())
+    });
+    let job_now = admin
+        .jobs_get(&GetJobParams {
+            job_id: submit.job_id.clone(),
+        })
+        .expect("job now");
+    assert_eq!(job_now.status, JobStatus::Running, "job: {job_now:?}");
+    let db = db_conn(&library);
+    let failed_items: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM job_items WHERE job_id = ?1 AND status = 'failed'",
+            [&submit.job_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        failed_items, 0,
+        "waiting items stay pending while job is active"
+    );
+    let pending_items: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM job_items WHERE job_id = ?1 AND status = 'pending'",
+            [&submit.job_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_items, 2);
+
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: None,
+                daily_budget_cents: Some(4),
+                max_concurrency: None,
+            },
+            None,
+        )
+        .expect("raise budget");
+    wait_until("waiting reason cleared", || {
+        let db = db_conn(&library);
+        let waiting: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM analysis_units
+                 WHERE status = 'queued' AND wait_reason IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (waiting == 0).then_some(())
+    });
+    let job = wait_job(&mut admin, &submit.job_id);
+    assert_eq!(job.status, JobStatus::Succeeded, "job: {job:?}");
+    let result = batch_result(&job);
+    assert_eq!(result.counts.total, 2);
+    assert_eq!(result.counts.succeeded, 2);
+    assert_eq!(result.counts.failed, 0);
+    assert_eq!(result.counts.waiting, 0);
+    assert!(result.items.iter().all(|item| item.status == "succeeded"));
+    assert_eq!(server.call_count(), 2);
+    proc.stop();
+}
+
+#[test]
+fn job_with_remaining_waiting_item_finalizes_and_stays_immutable() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    {
+        let mut config = server.config.lock().unwrap();
+        config.delay_ms = 500;
+    }
+    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::A, SampleCode::D]);
+    configure_provider(&mut admin, &server, 2, vec![TaskKind::TextEmbedding]);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(2),
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("settings");
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    let params = AnalysisBatchParams {
+        task_kind: TaskKind::TextEmbedding,
+        asset_ids: Some(vec![
+            assets[&SampleCode::A].asset_id.clone(),
+            assets[&SampleCode::D].asset_id.clone(),
+        ]),
+        retry_failed: Some(false),
+    };
+    let submit = admin.analysis_batch_submit(&params, None).expect("submit");
+    let job = wait_job(&mut admin, &submit.job_id);
+    assert_eq!(job.status, JobStatus::Partial, "job: {job:?}");
+    let result = batch_result(&job);
+    assert_eq!(result.counts.total, 2);
+    assert_eq!(result.counts.succeeded, 1);
+    assert_eq!(result.counts.waiting, 1);
+    assert_eq!(result.counts.failed, 0);
+    let waiting_item = result
+        .items
+        .iter()
+        .find(|item| item.status == "waiting")
+        .expect("waiting item");
+    assert_eq!(waiting_item.wait_reason.as_deref(), Some("waiting_budget"));
+    let captured = serde_json::to_string(&job.result).unwrap();
+
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: None,
+                daily_budget_cents: Some(100),
+                max_concurrency: None,
+            },
+            None,
+        )
+        .expect("raise budget");
+    wait_coverage(
+        &mut admin,
+        |coverage| coverage.tasks[1].covered_assets == 2,
+        "waiting unit processed after budget raise",
+    );
+    assert_eq!(server.call_count(), 2);
+    let after = admin
+        .jobs_get(&GetJobParams {
+            job_id: submit.job_id.clone(),
+        })
+        .expect("job after");
+    assert_eq!(after.status, JobStatus::Partial);
+    assert_eq!(serde_json::to_string(&after.result).unwrap(), captured);
+    proc.stop();
+}
+
+#[test]
+fn concurrency_slots_are_global_across_local_day_change() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    {
+        let mut config = server.config.lock().unwrap();
+        config.delay_ms = 800;
+    }
+    let env = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_CLOCK_RFC3339", "2026-12-17T23:59:00Z"),
+    ];
+    let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &env);
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::A, SampleCode::D]);
+    configure_provider(&mut admin, &server, 1, vec![TaskKind::TextEmbedding]);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(100),
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("settings");
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    let params = AnalysisBatchParams {
+        task_kind: TaskKind::TextEmbedding,
+        asset_ids: Some(vec![
+            assets[&SampleCode::A].asset_id.clone(),
+            assets[&SampleCode::D].asset_id.clone(),
+        ]),
+        retry_failed: Some(false),
+    };
+    let submit = admin.analysis_batch_submit(&params, None).expect("submit");
+    wait_until("first call reserved in day one", || {
+        (server.call_count() == 1
+            && db_conn(&library)
+                .query_row(
+                    "SELECT COUNT(*) FROM analysis_usage WHERE status = 'reserved'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1)
+            .then_some(())
+    });
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("+02:00".to_string()),
+                daily_budget_cents: None,
+                max_concurrency: None,
+            },
+            None,
+        )
+        .expect("change timezone across local day");
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        server.call_count(),
+        1,
+        "second unit must not dispatch while the in-flight reservation occupies the only slot"
+    );
+    assert!(server.max_active() <= 1);
+    let job = wait_job(&mut admin, &submit.job_id);
+    assert_eq!(job.status, JobStatus::Succeeded, "job: {job:?}");
+    assert_eq!(server.call_count(), 2);
+    assert!(
+        server.max_active() <= 1,
+        "max_concurrency exceeded across day boundary"
+    );
+    let db = db_conn(&library);
+    let days: Vec<String> = db
+        .prepare("SELECT day FROM analysis_usage ORDER BY entry_id ASC")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        days,
+        vec!["2026-12-17".to_string(), "2026-12-18".to_string()]
+    );
+    proc.stop();
+}
+
+#[test]
+fn provider_id_validation_and_idempotent_update_audit() {
+    let (_tmp, library, runtime, log, _samples_root) = make_workspace();
+    let server = StubServer::start();
+    let env = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_CLOCK_RFC3339", "2026-12-17T10:00:00Z"),
+    ];
+    let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &env);
+    let base_params = |provider_id: &str, endpoint: &str| SetAnalysisProviderParams {
+        provider_id: provider_id.to_string(),
+        kind: AnalysisProviderKind::HttpJson,
+        endpoint: endpoint.to_string(),
+        model: "model".to_string(),
+        version: "1".to_string(),
+        capabilities: vec![TaskKind::TextEmbedding],
+        cost_cents_per_call: 1,
+        api_key_env: None,
+        enabled: Some(true),
+    };
+    let unicode = admin
+        .analysis_provider_set(&base_params("模型一", &server.endpoint), None)
+        .expect("unicode provider id");
+    assert_eq!(unicode.provider.provider_id, "模型一");
+    let wide = "a".repeat(128);
+    admin
+        .analysis_provider_set(&base_params(&wide, &server.endpoint), None)
+        .expect("128 char provider id");
+    let too_long = "a".repeat(129);
+    let error = expect_api_error(
+        admin.analysis_provider_set(&base_params(&too_long, &server.endpoint), None),
+    );
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.details.get("reason").and_then(Value::as_str),
+        Some("invalid_value")
+    );
+    let blank =
+        expect_api_error(admin.analysis_provider_set(&base_params("   ", &server.endpoint), None));
+    assert_eq!(blank.code, ErrorCode::InvalidRequest);
+
+    let params = base_params("p1", &server.endpoint);
+    let first = admin
+        .analysis_provider_set(&params, None)
+        .expect("provider p1");
+    let first_updated = first.provider.updated_at.clone();
+    let same = admin
+        .analysis_provider_set(&params, None)
+        .expect("same provider p1");
+    assert_eq!(same.provider.updated_at, first_updated);
+    let db = db_conn(&library);
+    let audit_count = |db: &rusqlite::Connection| -> i64 {
+        db.query_row(
+            "SELECT COUNT(*) FROM audit_events WHERE command = 'admin.analysis.provider.set'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let count_after_unmodified = audit_count(&db);
+    let stored_updated: String = db
+        .query_row(
+            "SELECT updated_at FROM analysis_providers WHERE provider_id = 'p1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_updated, first_updated);
+
+    let changed_endpoint = format!("{}/v2", server.endpoint);
+    let changed = admin
+        .analysis_provider_set(&base_params("p1", &changed_endpoint), None)
+        .expect("changed endpoint");
+    assert_eq!(changed.provider.endpoint, changed_endpoint);
+    assert_eq!(audit_count(&db), count_after_unmodified + 1);
+    let latest_audit: String = db
+        .query_row(
+            "SELECT detail_json FROM audit_events
+             WHERE command = 'admin.analysis.provider.set' ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(latest_audit.contains(&changed_endpoint));
+    assert!(!latest_audit.contains("super-secret"));
+    proc.stop();
+}
+
+#[test]
+fn dispatch_recheck_applies_provider_and_budget_changes_before_http() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    let env = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_ANALYSIS_DISPATCH_DELAY_MS", "400"),
+    ];
+    let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &env);
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::A, SampleCode::D]);
+    let d_id = assets[&SampleCode::D].asset_id.clone();
+    let a_id = assets[&SampleCode::A].asset_id.clone();
+    configure_provider(&mut admin, &server, 2, vec![TaskKind::TextEmbedding]);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(100),
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("settings");
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    let submit = admin
+        .analysis_batch_submit(
+            &AnalysisBatchParams {
+                task_kind: TaskKind::TextEmbedding,
+                asset_ids: Some(vec![d_id.clone()]),
+                retry_failed: Some(false),
+            },
+            None,
+        )
+        .expect("submit D");
+    wait_until("reserved before dispatch recheck", || {
+        let db = db_conn(&library);
+        let running: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM analysis_units WHERE status = 'running'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let reserved: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM analysis_usage WHERE status = 'reserved'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (running == 1 && reserved == 1).then_some(())
+    });
+    admin
+        .analysis_provider_set(
+            &SetAnalysisProviderParams {
+                provider_id: "stub".to_string(),
+                kind: AnalysisProviderKind::HttpJson,
+                endpoint: server.endpoint.clone(),
+                model: "stub-model".to_string(),
+                version: "1".to_string(),
+                capabilities: vec![TaskKind::TextEmbedding],
+                cost_cents_per_call: 2,
+                api_key_env: None,
+                enabled: Some(false),
+            },
+            None,
+        )
+        .expect("disable provider");
+    wait_coverage(
+        &mut admin,
+        |coverage| coverage.tasks[1].waiting.get("provider_disabled") == Some(&1),
+        "provider_disabled requeue",
+    );
+    assert_eq!(server.call_count(), 0);
+    let job = wait_job(&mut admin, &submit.job_id);
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(
+        batch_result(&job).items[0].wait_reason.as_deref(),
+        Some("provider_disabled")
+    );
+
+    admin
+        .analysis_provider_set(
+            &SetAnalysisProviderParams {
+                provider_id: "stub".to_string(),
+                kind: AnalysisProviderKind::HttpJson,
+                endpoint: server.endpoint.clone(),
+                model: "stub-model".to_string(),
+                version: "1".to_string(),
+                capabilities: vec![TaskKind::TextEmbedding],
+                cost_cents_per_call: 2,
+                api_key_env: None,
+                enabled: Some(true),
+            },
+            None,
+        )
+        .expect("re-enable provider");
+    wait_coverage(
+        &mut admin,
+        |coverage| coverage.tasks[1].covered_assets == 1,
+        "re-enabled dispatch",
+    );
+    assert_eq!(server.call_count(), 1);
+
+    let submit_a = admin
+        .analysis_batch_submit(
+            &AnalysisBatchParams {
+                task_kind: TaskKind::TextEmbedding,
+                asset_ids: Some(vec![a_id.clone()]),
+                retry_failed: Some(false),
+            },
+            None,
+        )
+        .expect("submit A");
+    wait_until("A reserved before budget drop", || {
+        let db = db_conn(&library);
+        let running: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM analysis_units
+                 WHERE asset_id = ?1 AND status = 'running'",
+                [&a_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let reserved: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM analysis_usage WHERE status = 'reserved'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (running == 1 && reserved == 1).then_some(())
+    });
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: None,
+                daily_budget_cents: Some(0),
+                max_concurrency: None,
+            },
+            None,
+        )
+        .expect("drop budget");
+    wait_coverage(
+        &mut admin,
+        |coverage| coverage.tasks[1].waiting.get("waiting_budget") == Some(&1),
+        "waiting_budget requeue",
+    );
+    assert_eq!(server.call_count(), 1, "budget drop must prevent HTTP");
+    let job_a_waiting = wait_job(&mut admin, &submit_a.job_id);
+    assert_eq!(job_a_waiting.status, JobStatus::Failed);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: None,
+                daily_budget_cents: Some(100),
+                max_concurrency: None,
+            },
+            None,
+        )
+        .expect("restore budget");
+    wait_coverage(
+        &mut admin,
+        |coverage| coverage.tasks[1].covered_assets == 2,
+        "restored budget dispatch",
+    );
+    assert_eq!(server.call_count(), 2);
+    let db = db_conn(&library);
+    let reserved: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM analysis_usage WHERE status = 'reserved'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reserved, 0);
+    let usage = admin
+        .analysis_usage(&AnalysisUsageParams::default())
+        .expect("usage");
+    assert_eq!(usage.spent_cents, 4);
+    proc.stop();
+}
+
+#[test]
+fn dispatch_recheck_enforces_lowered_max_concurrency() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    {
+        let mut config = server.config.lock().unwrap();
+        config.delay_ms = 100;
+    }
+    let env = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_ANALYSIS_DISPATCH_DELAY_MS", "350"),
+    ];
+    let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &env);
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::A, SampleCode::D]);
+    configure_provider(&mut admin, &server, 1, vec![TaskKind::TextEmbedding]);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(100),
+                max_concurrency: Some(2),
+            },
+            None,
+        )
+        .expect("settings");
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    let submit = admin
+        .analysis_batch_submit(
+            &AnalysisBatchParams {
+                task_kind: TaskKind::TextEmbedding,
+                asset_ids: Some(vec![
+                    assets[&SampleCode::A].asset_id.clone(),
+                    assets[&SampleCode::D].asset_id.clone(),
+                ]),
+                retry_failed: Some(false),
+            },
+            None,
+        )
+        .expect("submit two");
+    wait_until("two reservations active", || {
+        let db = db_conn(&library);
+        let reserved: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM analysis_usage WHERE status = 'reserved'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (reserved == 2).then_some(())
+    });
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: None,
+                daily_budget_cents: None,
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("lower concurrency");
+    let job = wait_job(&mut admin, &submit.job_id);
+    assert_eq!(job.status, JobStatus::Succeeded, "job: {job:?}");
+    assert_eq!(server.call_count(), 2);
+    assert!(
+        server.max_active() <= 1,
+        "lowered max_concurrency must be enforced at dispatch"
+    );
+    proc.stop();
+}
+
+#[test]
+fn http_total_deadline_and_graceful_shutdown_settlement() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    {
+        let mut config = server.config.lock().unwrap();
+        config.behavior = StubBehavior::SlowDrip {
+            interval_ms: 20,
+            chunks: 50,
+        };
+    }
+    let env = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_HTTP_TIMEOUT_MS", "250"),
+    ];
+    let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &env);
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::D]);
+    let asset_id = assets[&SampleCode::D].asset_id.clone();
+    configure_provider(&mut admin, &server, 1, vec![TaskKind::TextEmbedding]);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(10),
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("settings");
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    let started = Instant::now();
+    let job = submit_batch(&mut admin, TaskKind::TextEmbedding, &asset_id, false);
+    let elapsed = started.elapsed();
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(single_failure_reason(&job), "provider_timeout");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "slow drip exceeded total deadline: {elapsed:?}"
+    );
+    let usage = admin
+        .analysis_usage(&AnalysisUsageParams::default())
+        .expect("usage");
+    assert_eq!(usage.spent_cents, 1);
+    assert_eq!(usage.entries[0].status, "failed");
+    proc.stop();
+
+    // Graceful shutdown waits for an in-flight provider call to settle.
+    let server2 = StubServer::start();
+    {
+        let mut config = server2.config.lock().unwrap();
+        config.delay_ms = 500;
+    }
+    let tmp2 = tempfile::tempdir().expect("tempdir2");
+    let library2 = tmp2.path().join("library");
+    let runtime2 = tmp2.path().join("runtime");
+    let log2 = tmp2.path().join("core.log");
+    let samples2 = tmp2.path().join("samples");
+    samples::write_sample_tree(&samples2).expect("samples2");
+    let (proc2, mut admin2) = CoreProc::start(&library2, &runtime2, &log2);
+    let assets2 = import_codes(&mut admin2, &samples2, &[SampleCode::D]);
+    let asset2 = assets2[&SampleCode::D].asset_id.clone();
+    configure_provider(&mut admin2, &server2, 1, vec![TaskKind::TextEmbedding]);
+    admin2
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(10),
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("settings2");
+    set_policy(
+        &mut admin2,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    let params = AnalysisBatchParams {
+        task_kind: TaskKind::TextEmbedding,
+        asset_ids: Some(vec![asset2]),
+        retry_failed: Some(false),
+    };
+    let submit = admin2
+        .analysis_batch_submit(&params, None)
+        .expect("submit2");
+    wait_until("second server call started", || {
+        (server2.call_count() == 1).then_some(())
+    });
+    proc2.stop();
+    let db = db_conn(&library2);
+    let unit_status: String = db
+        .query_row(
+            "SELECT status FROM analysis_units WHERE task_kind = 'text_embedding'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        unit_status, "succeeded",
+        "shutdown must wait for provider call settlement"
+    );
+    let usage_status: String = db
+        .query_row("SELECT status FROM analysis_usage", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(usage_status, "succeeded");
+    let job_status: String = db
+        .query_row(
+            "SELECT status FROM jobs WHERE job_id = ?1",
+            [&submit.job_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(job_status, "succeeded");
+}
+
+#[test]
+fn scheduler_spawn_failure_rolls_back_and_worker_panic_settles() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    let fail_env = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_ANALYSIS_SPAWN_FAIL", "1"),
+    ];
+    let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &fail_env);
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::D]);
+    let asset_id = assets[&SampleCode::D].asset_id.clone();
+    configure_provider(&mut admin, &server, 1, vec![TaskKind::TextEmbedding]);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(10),
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("settings");
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    let params = AnalysisBatchParams {
+        task_kind: TaskKind::TextEmbedding,
+        asset_ids: Some(vec![asset_id.clone()]),
+        retry_failed: Some(false),
+    };
+    let submit = admin
+        .analysis_batch_submit(&params, None)
+        .expect("submit spawn fail");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(server.call_count(), 0);
+    let db = db_conn(&library);
+    let running: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM analysis_units WHERE status = 'running'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let reserved: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM analysis_usage WHERE status = 'reserved'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let unit_status: String = db
+        .query_row(
+            "SELECT status FROM analysis_units WHERE task_kind = 'text_embedding'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(running, 0, "spawn failure must revert unit");
+    assert_eq!(reserved, 0, "spawn failure must release reservation");
+    assert_eq!(unit_status, "queued");
+    proc.stop();
+
+    let (proc2, mut admin2) = CoreProc::start(&library, &runtime, &log);
+    let job = wait_job(&mut admin2, &submit.job_id);
+    assert_eq!(job.status, JobStatus::Succeeded, "restart job: {job:?}");
+    assert_eq!(server.call_count(), 1);
+    proc2.stop();
+
+    // Worker panic must settle the running unit and reserved usage.
+    let tmp2 = tempfile::tempdir().expect("tmp2");
+    let library2 = tmp2.path().join("library");
+    let runtime2 = tmp2.path().join("runtime");
+    let log2 = tmp2.path().join("core.log");
+    let samples2 = tmp2.path().join("samples");
+    samples::write_sample_tree(&samples2).expect("samples2");
+    let server2 = StubServer::start();
+    let panic_env = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_ANALYSIS_PANIC", "1"),
+    ];
+    let (proc3, mut admin3) = CoreProc::start_env(&library2, &runtime2, &log2, &panic_env);
+    let assets3 = import_codes(&mut admin3, &samples2, &[SampleCode::D]);
+    configure_provider(&mut admin3, &server2, 1, vec![TaskKind::TextEmbedding]);
+    admin3
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(10),
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("settings3");
+    set_policy(
+        &mut admin3,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    let job3 = submit_batch(
+        &mut admin3,
+        TaskKind::TextEmbedding,
+        &assets3[&SampleCode::D].asset_id,
+        false,
+    );
+    assert_eq!(job3.status, JobStatus::Failed, "panic job: {job3:?}");
+    assert_eq!(single_failure_reason(&job3), "result_unknown");
+    assert_eq!(server2.call_count(), 0);
+    let db3 = db_conn(&library2);
+    let status3: String = db3
+        .query_row(
+            "SELECT status FROM analysis_units WHERE task_kind = 'text_embedding'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status3, "failed");
+    let reserved3: i64 = db3
+        .query_row(
+            "SELECT COUNT(*) FROM analysis_usage WHERE status = 'reserved'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reserved3, 0);
+    proc3.stop();
+}
+
+#[test]
+fn retry_failed_with_changed_digest_creates_new_unit() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let server = StubServer::start();
+    {
+        let mut config = server.config.lock().unwrap();
+        config.fail_tasks = vec!["text_embedding".to_string()];
+        config.fail_limit = usize::MAX;
+    }
+    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::D]);
+    let asset_id = assets[&SampleCode::D].asset_id.clone();
+    configure_provider(&mut admin, &server, 1, vec![TaskKind::TextEmbedding]);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(100),
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("settings");
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    let failed = submit_batch(&mut admin, TaskKind::TextEmbedding, &asset_id, false);
+    assert_eq!(failed.status, JobStatus::Failed);
+    assert_eq!(single_failure_reason(&failed), "provider_http_status");
+    let db = db_conn(&library);
+    let old_digest: String = db
+        .query_row(
+            "SELECT input_digest FROM analysis_units WHERE task_kind = 'text_embedding'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    {
+        let mut config = server.config.lock().unwrap();
+        config.fail_tasks.clear();
+        config.fail_limit = 0;
+    }
+    let mut writer = issue_writer(&mut admin, &runtime);
+    update_summary(&mut writer, &asset_id, 1, "retry changed digest");
+    let retry_params = AnalysisBatchParams {
+        task_kind: TaskKind::TextEmbedding,
+        asset_ids: Some(vec![asset_id.clone()]),
+        retry_failed: Some(true),
+    };
+    let preview = admin
+        .analysis_batch_preview(&retry_params)
+        .expect("preview");
+    assert_eq!(preview.reusable_units, 0);
+    assert_eq!(preview.pending_units, 1);
+    let submit = admin
+        .analysis_batch_submit(&retry_params, None)
+        .expect("submit retry");
+    assert_eq!(submit.unit_count, 1);
+    let job = wait_job(&mut admin, &submit.job_id);
+    assert_eq!(job.status, JobStatus::Succeeded, "job: {job:?}");
+    assert_eq!(server.call_count(), 2);
+    let rows: Vec<(String, String)> = db
+        .prepare(
+            "SELECT input_digest, status FROM analysis_units
+             WHERE task_kind = 'text_embedding' ORDER BY unit_id ASC",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2, "changed digest creates a new unit");
+    assert_eq!(rows[0].0, old_digest);
+    assert_eq!(rows[0].1, "failed");
+    assert_ne!(rows[1].0, old_digest);
+    assert_eq!(rows[1].1, "succeeded");
     proc.stop();
 }

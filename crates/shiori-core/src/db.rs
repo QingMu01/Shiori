@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 struct Migration {
     version: u32,
@@ -47,6 +47,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 7,
         sql: V7_SCHEMA,
+    },
+    Migration {
+        version: 8,
+        sql: V8_SCHEMA,
     },
 ];
 
@@ -515,6 +519,74 @@ DROP TABLE version_file_refs;
 ALTER TABLE version_file_refs_v7 RENAME TO version_file_refs;
 CREATE INDEX IF NOT EXISTS idx_file_refs_blob ON version_file_refs(blob_sha256);
 CREATE INDEX IF NOT EXISTS idx_file_refs_version ON version_file_refs(version_id, position);
+"#;
+
+const V8_SCHEMA: &str = r#"
+UPDATE job_items
+SET unit_id = (
+    SELECT MIN(u2.unit_id)
+    FROM analysis_units u1
+    JOIN analysis_units u2
+      ON u2.task_kind = u1.task_kind
+     AND u2.asset_id = u1.asset_id
+     AND u2.version_id = u1.version_id
+     AND u2.frame_key = u1.frame_key
+     AND u2.input_digest = u1.input_digest
+     AND COALESCE(u2.provider_id, '') = COALESCE(u1.provider_id, '')
+     AND COALESCE(u2.model, '') = COALESCE(u1.model, '')
+     AND COALESCE(u2.model_version, '') = COALESCE(u1.model_version, '')
+     AND u2.status IN ('queued', 'running')
+    WHERE u1.unit_id = job_items.unit_id
+      AND u1.status IN ('queued', 'running')
+);
+DELETE FROM analysis_units
+WHERE status IN ('queued', 'running')
+  AND unit_id > (
+    SELECT MIN(u2.unit_id)
+    FROM analysis_units u2
+    WHERE u2.task_kind = analysis_units.task_kind
+      AND u2.asset_id = analysis_units.asset_id
+      AND u2.version_id = analysis_units.version_id
+      AND u2.frame_key = analysis_units.frame_key
+      AND u2.input_digest = analysis_units.input_digest
+      AND COALESCE(u2.provider_id, '') = COALESCE(analysis_units.provider_id, '')
+      AND COALESCE(u2.model, '') = COALESCE(analysis_units.model, '')
+      AND COALESCE(u2.model_version, '') = COALESCE(analysis_units.model_version, '')
+      AND u2.status IN ('queued', 'running')
+  );
+UPDATE job_items
+SET unit_id = (
+    SELECT MIN(u2.unit_id)
+    FROM analysis_units u1
+    JOIN analysis_units u2
+      ON u2.task_kind = u1.task_kind
+     AND u2.asset_id = u1.asset_id
+     AND u2.version_id = u1.version_id
+     AND u2.frame_key = u1.frame_key
+     AND u2.status = 'queued'
+    WHERE u1.unit_id = job_items.unit_id
+      AND u1.status = 'queued'
+);
+DELETE FROM analysis_units
+WHERE status = 'queued'
+  AND unit_id > (
+    SELECT MIN(u2.unit_id)
+    FROM analysis_units u2
+    WHERE u2.task_kind = analysis_units.task_kind
+      AND u2.asset_id = analysis_units.asset_id
+      AND u2.version_id = analysis_units.version_id
+      AND u2.frame_key = analysis_units.frame_key
+      AND u2.status = 'queued'
+  );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_analysis_units_active_target
+    ON analysis_units(
+        task_kind, asset_id, version_id, frame_key, input_digest,
+        COALESCE(provider_id, ''), COALESCE(model, ''), COALESCE(model_version, '')
+    )
+    WHERE status IN ('queued', 'running');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_analysis_units_queued_scope
+    ON analysis_units(task_kind, asset_id, version_id, frame_key)
+    WHERE status = 'queued';
 "#;
 
 pub struct Database {
