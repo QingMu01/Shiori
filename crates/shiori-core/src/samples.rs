@@ -151,6 +151,7 @@ pub fn sample_frame_structure(code: SampleCode) -> FrameStructureSpec {
             mode: FrameStructureMode::Grid,
             grid: Some(grid_spec()),
             empty_keys: Some(vec![ATLAS_EMPTY_KEY.to_string()]),
+            frames: None,
             sequences: Some(vec![SequenceSpec {
                 name: "default".to_string(),
                 frames: atlas_sequence_frames(code == SampleCode::B),
@@ -164,6 +165,7 @@ pub fn sample_frame_structure(code: SampleCode) -> FrameStructureSpec {
             mode: FrameStructureMode::Single,
             grid: None,
             empty_keys: None,
+            frames: None,
             sequences: None,
         },
     }
@@ -179,6 +181,7 @@ pub fn sample_asset_class(code: SampleCode) -> AssetClass {
 pub fn sample_manifest_item(code: SampleCode) -> ImportManifestItem {
     ImportManifestItem {
         source: code.relative_path().to_string(),
+        files: None,
         metadata: Some(sample_metadata(code)),
         frame_structure: Some(sample_frame_structure(code)),
     }

@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 struct Migration {
     version: u32,
@@ -35,6 +35,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 4,
         sql: V4_SCHEMA,
+    },
+    Migration {
+        version: 5,
+        sql: V5_SCHEMA,
     },
 ];
 
@@ -315,6 +319,10 @@ CREATE TABLE IF NOT EXISTS search_documents (
     indexed_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_search_documents_version ON search_documents(version_id);
+"#;
+
+const V5_SCHEMA: &str = r#"
+ALTER TABLE version_file_refs ADD COLUMN technical_facts_json TEXT;
 "#;
 
 pub struct Database {

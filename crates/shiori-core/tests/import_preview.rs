@@ -1391,6 +1391,7 @@ fn import_plan_frame_structure_and_metadata_validation() {
                 order: shiori_api::FrameOrder::RowMajor,
             }),
             empty_keys: None,
+            frames: None,
             sequences: Some(vec![shiori_api::SequenceSpec {
                 name: "default".to_string(),
                 frames: vec!["f00".to_string()],
@@ -1400,6 +1401,7 @@ fn import_plan_frame_structure_and_metadata_validation() {
                 pivot: None,
             }]),
         }),
+        files: None,
     };
     let result = plan_items(&mut admin, vec![margin_item]);
     assert!(result.items[0].ok, "{:?}", result.items[0].error);
@@ -1572,9 +1574,11 @@ fn import_plan_frame_structure_and_metadata_validation() {
         .unwrap()[0]
         .frame_durations_ms = Some(vec![100]);
     let result = plan_items(&mut admin, vec![bad]);
+    let error = result.items[0].error.as_ref().unwrap();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert_eq!(
-        result.items[0].error.as_ref().unwrap().code,
-        ErrorCode::UnsupportedType
+        error.details.get("reason").and_then(Value::as_str),
+        Some("timing_conflict")
     );
     let single_cases = [
         shiori_api::FrameStructureSpec {
@@ -1582,18 +1586,21 @@ fn import_plan_frame_structure_and_metadata_validation() {
             grid: Some(samples::grid_spec()),
             empty_keys: None,
             sequences: None,
+            frames: None,
         },
         shiori_api::FrameStructureSpec {
             mode: shiori_api::FrameStructureMode::Single,
             grid: None,
             empty_keys: Some(vec!["f00".to_string()]),
             sequences: None,
+            frames: None,
         },
         shiori_api::FrameStructureSpec {
             mode: shiori_api::FrameStructureMode::Single,
             grid: None,
             empty_keys: None,
             sequences: samples::sample_frame_structure(SampleCode::A).sequences,
+            frames: None,
         },
     ];
     for spec in single_cases {
@@ -1615,11 +1622,15 @@ fn import_plan_frame_structure_and_metadata_validation() {
             grid: None,
             empty_keys: None,
             sequences: None,
+            frames: None,
         });
         let result = plan_items(&mut admin, vec![bad]);
         let error = result.items[0].error.as_ref().unwrap();
-        assert_eq!(error.code, ErrorCode::UnsupportedType);
-        assert!(error.details.contains_key("mode"));
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            error.details.get("reason").and_then(Value::as_str),
+            Some("missing_field")
+        );
     }
 
     // Missing loop is rejected as invalid_request (schema-level manifest structure).
@@ -2019,6 +2030,7 @@ fn preview_versions_trash_and_purge_semantics() {
                 source: "d/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
+                files: None,
             },
             None,
         )

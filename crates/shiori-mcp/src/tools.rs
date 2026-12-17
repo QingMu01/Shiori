@@ -422,6 +422,24 @@ fn format_preview_frame(frame: &PreviewFrame) -> String {
         frame.fingerprint,
         frame.pixel_sha256
     ));
+    if let Some(source_file) = frame.source_file {
+        text.push_str(&format!(" source_file={}", file_role_str(source_file)));
+    }
+    if let Some(rotated) = frame.rotated {
+        text.push_str(&format!(" rotated={rotated}"));
+    }
+    if let Some(trim) = frame.trim {
+        text.push_str(&format!(" trim={}", rect_str(&trim)));
+    }
+    if let Some(source_size) = frame.source_size {
+        text.push_str(&format!(
+            " source_size={}x{}",
+            source_size.width, source_size.height
+        ));
+    }
+    if let Some(pivot) = frame.pivot {
+        text.push_str(&format!(" pivot=({},{})", pivot.x, pivot.y));
+    }
     text
 }
 

@@ -137,6 +137,7 @@ fn grid_structure(frames: usize, loop_play: bool) -> FrameStructureSpec {
             order: FrameOrder::RowMajor,
         }),
         empty_keys: Some(vec!["f07".to_string()]),
+        frames: None,
         sequences: Some(vec![SequenceSpec {
             name: "default".to_string(),
             frames: (0..frames).map(|index| format!("f{index:02}")).collect(),
@@ -168,27 +169,32 @@ pub fn write_samples(root: &Path) -> SampleSet {
         grid: None,
         empty_keys: None,
         sequences: None,
+        frames: None,
     };
     let items = vec![
         ImportManifestItem {
             source: "a/upward_burst.png".to_string(),
             metadata: Some(sample_metadata(false)),
             frame_structure: Some(grid_structure(7, false)),
+            files: None,
         },
         ImportManifestItem {
             source: "b/upward_burst.png".to_string(),
             metadata: Some(sample_metadata(false)),
             frame_structure: Some(grid_structure(8, false)),
+            files: None,
         },
         ImportManifestItem {
             source: "c/upward_burst.png".to_string(),
             metadata: Some(sample_metadata(false)),
             frame_structure: Some(grid_structure(7, true)),
+            files: None,
         },
         ImportManifestItem {
             source: "d/upward_burst.png".to_string(),
             metadata: Some(sample_metadata(true)),
             frame_structure: Some(single),
+            files: None,
         },
     ];
     let manifest = ImportManifest { items };

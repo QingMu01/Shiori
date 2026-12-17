@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use shiori_api::{
     ActorRef, ApiError, AssetClass, AssetGetItemResult, AssetGetRequest, AssetView,
     AssetsGetResult, BatchStatus, ContentReadParams, ContentReadResult, DEFAULT_CONTENT_READ_BYTES,
-    ErrorCode, FieldSource, FileRefView, FileRole, FrameMapView, FrameStructureMode,
+    ErrorCode, FieldSource, FileRefView, FileRole, FileSpec, FrameMapView, FrameStructureMode,
     FrameStructureSpec, FrameStructureSummary, IDEMPOTENCY_RETENTION_SECONDS, LifecycleBatchParams,
     LifecycleBatchResult, LifecycleInfo, LifecycleItemRequest, LifecycleItemResult,
     LifecycleItemStatus, LifecycleState, MAX_BATCH_ITEMS, MAX_CONTENT_READ_BYTES, MetadataChange,
@@ -358,7 +358,7 @@ pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<Versio
     let mut statement = db::map_db(
         "file refs prepare",
         conn.prepare(
-            "SELECT role, name, mime, blob_sha256, size_bytes
+            "SELECT role, name, mime, blob_sha256, size_bytes, technical_facts_json
              FROM version_file_refs WHERE version_id = ?1 ORDER BY ordinal ASC, role ASC",
         ),
     )?;
@@ -370,14 +370,22 @@ pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<Versio
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, i64>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
     let ref_rows = db::map_db("file refs query", ref_rows)?;
     let mut file_refs = Vec::with_capacity(ref_rows.len());
-    for (role_text, name, mime, blob_sha256, size_bytes) in ref_rows {
+    for (role_text, name, mime, blob_sha256, size_bytes, facts_json) in ref_rows {
         let Some(role) = parse_role(&role_text) else {
             return Err(ApiError::new(ErrorCode::Internal, "invalid file role"));
+        };
+        let technical_facts = match facts_json {
+            Some(json) => Some(
+                serde_json::from_str::<TechnicalFacts>(&json)
+                    .map_err(|error| db::internal_error("file facts decode", error))?,
+            ),
+            None => None,
         };
         file_refs.push(FileRefView {
             role,
@@ -385,6 +393,7 @@ pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<Versio
             mime,
             blob_sha256,
             size_bytes: size_bytes.max(0) as u64,
+            technical_facts,
         });
     }
     Ok(Some(VersionRow {
@@ -1146,29 +1155,53 @@ fn replace_content_inner(
         precheck
     };
 
-    let source_path = crate::import::resolve_import_source_for_import(
-        state,
-        std::path::Path::new(&precheck.root_path),
-        &parsed.source,
-    )?;
-    let source_name = parsed
-        .source
-        .rsplit('/')
-        .next()
-        .unwrap_or("image.png")
-        .to_string();
-    let file_name = source_name.clone();
-    let staged = blob::stage_source_file(state.library.root(), &source_path, source_name)?;
-    let normalized: NormalizedFrameStructure = frames::normalize_frame_structure(
-        &parsed.frame_structure,
-        staged.decoded.width,
-        staged.decoded.height,
-    )?;
+    let validated_files = crate::import::validate_file_specs(parsed.files.as_deref())?;
+    let root_path = std::path::Path::new(&precheck.root_path);
+    let source_name = crate::import::basename_or_default(&parsed.source);
+    let source_path =
+        crate::import::resolve_import_source_for_import(state, root_path, &parsed.source)?;
+    let primary_staged =
+        blob::stage_source_file(state.library.root(), &source_path, source_name.clone())?;
+    let mut staged_files: Vec<(FileRole, String, String, blob::StagedBlob)> = vec![(
+        FileRole::Primary,
+        source_name,
+        parsed.source.clone(),
+        primary_staged,
+    )];
+    for spec in validated_files {
+        let path = crate::import::resolve_import_source_for_import(state, root_path, &spec.source)
+            .map_err(|error| crate::import::with_file_context(error, &spec.source, spec.role))?;
+        let staged = blob::stage_source_file(state.library.root(), &path, spec.name.clone())
+            .map_err(|error| crate::import::with_file_context(error, &spec.source, spec.role))?;
+        staged_files.push((spec.role, spec.name, spec.source, staged));
+    }
+    let file_infos: Vec<frames::SourceFileInfo> = staged_files
+        .iter()
+        .map(|(role, _, _, staged)| frames::SourceFileInfo {
+            role: *role,
+            width: staged.decoded.width,
+            height: staged.decoded.height,
+        })
+        .collect();
+    let normalized: NormalizedFrameStructure =
+        frames::normalize_frame_structure_with_files(&parsed.frame_structure, &file_infos)?;
 
     if dry_run {
+        let file_refs: Vec<FileRefView> = staged_files
+            .iter()
+            .map(|(role, name, _, staged)| FileRefView {
+                role: *role,
+                name: name.clone(),
+                mime: "image/png".to_string(),
+                blob_sha256: staged.sha256.clone(),
+                size_bytes: staged.size_bytes,
+                technical_facts: Some(staged.technical_facts()),
+            })
+            .collect();
         let plan = PlannedVersion {
             asset_class: normalized.asset_class,
-            technical_facts: staged.technical_facts(),
+            technical_facts: staged_files[0].3.technical_facts(),
+            file_refs,
             frame_map: normalized.frame_map,
             sequences: normalized.sequences,
             frame_structure_summary: normalized.summary,
@@ -1186,11 +1219,15 @@ fn replace_content_inner(
         };
         let value = serde_json::to_value(&result)
             .map_err(|error| db::internal_error("result encode", error))?;
-        // `staged` drops at scope end and removes the temp file.
+        // Staged blobs drop at scope end and remove their temp files.
         return Ok(value);
     }
 
-    let placed: PlacedBlob = staged.finalize()?;
+    let mut placed_files: Vec<(FileRole, String, PlacedBlob)> =
+        Vec::with_capacity(staged_files.len());
+    for (role, name, _source, staged) in staged_files {
+        placed_files.push((role, name, staged.finalize()?));
+    }
 
     let now = now_epoch();
     let now_text = now_rfc3339();
@@ -1232,7 +1269,19 @@ fn replace_content_inner(
     let version_number = next_version_number.max(1) as u32;
     let version_id = uuid::Uuid::new_v4().to_string();
     let created_by = auth.actor_ref();
-    let technical_facts = placed.technical_facts.clone();
+    let technical_facts = placed_files[0].2.technical_facts.clone();
+    let file_refs: Vec<FileRefView> = placed_files
+        .iter()
+        .map(|(role, name, placed)| FileRefView {
+            role: *role,
+            name: name.clone(),
+            mime: "image/png".to_string(),
+            blob_sha256: placed.sha256.clone(),
+            size_bytes: placed.size_bytes,
+            technical_facts: Some(placed.technical_facts.clone()),
+        })
+        .collect();
+    let primary_blob_sha256 = placed_files[0].2.sha256.clone();
     insert_version_row(
         &tx,
         &version_id,
@@ -1241,13 +1290,7 @@ fn replace_content_inner(
         VersionOrigin::ReplaceContent,
         &now_text,
         &created_by,
-        &[FileRefView {
-            role: FileRole::Primary,
-            name: file_name.clone(),
-            mime: "image/png".to_string(),
-            blob_sha256: placed.sha256.clone(),
-            size_bytes: placed.size_bytes,
-        }],
+        &file_refs,
         &technical_facts,
         &normalized.frame_map,
         &normalized.sequences,
@@ -1268,7 +1311,9 @@ fn replace_content_inner(
             ],
         ),
     )?;
-    ensure_blob_row(&tx, &placed.sha256, placed.size_bytes, &now_text)?;
+    for (_, _, placed) in &placed_files {
+        ensure_blob_row(&tx, &placed.sha256, placed.size_bytes, &now_text)?;
+    }
     let version_view = VersionRow {
         version_id: version_id.clone(),
         asset_id: parsed.asset_id.clone(),
@@ -1276,13 +1321,7 @@ fn replace_content_inner(
         origin: VersionOrigin::ReplaceContent,
         created_at: now_text.clone(),
         created_by,
-        file_refs: vec![FileRefView {
-            role: FileRole::Primary,
-            name: file_name.clone(),
-            mime: "image/png".to_string(),
-            blob_sha256: placed.sha256.clone(),
-            size_bytes: placed.size_bytes,
-        }],
+        file_refs,
         technical_facts,
         frame_map: normalized.frame_map.clone(),
         sequences: normalized.sequences.clone(),
@@ -1304,7 +1343,7 @@ fn replace_content_inner(
                 "previous_version_id": current_version_id,
                 "version_id": version_id,
                 "version_number": version_number,
-                "blob_sha256": placed.sha256,
+                "blob_sha256": primary_blob_sha256,
                 "asset_class": asset_class_as_str(normalized.asset_class),
             }),
         ),
@@ -1366,7 +1405,7 @@ fn replace_content_inner(
     fault::trigger("tx.after_authority_writes_before_commit");
     db::map_db("transaction commit", tx.commit())?;
     drop(conn);
-    drop(placed);
+    drop(placed_files);
     fault::trigger("response.after_commit_before_send");
     Ok(value)
 }
@@ -1376,6 +1415,7 @@ struct ParsedReplace {
     expected_version: String,
     root_id: String,
     source: String,
+    files: Option<Vec<FileSpec>>,
     frame_structure: FrameStructureSpec,
     dry_run: bool,
 }
@@ -1387,7 +1427,13 @@ fn parse_replace_content(values: &Value) -> Result<ParsedReplace, ApiError> {
     for key in object.keys() {
         if !matches!(
             key.as_str(),
-            "asset_id" | "expected_version" | "root_id" | "source" | "frame_structure" | "dry_run"
+            "asset_id"
+                | "expected_version"
+                | "root_id"
+                | "source"
+                | "files"
+                | "frame_structure"
+                | "dry_run"
         ) {
             return Err(params::unknown_field(key, "assets.replace_content params"));
         }
@@ -1404,12 +1450,20 @@ fn parse_replace_content(values: &Value) -> Result<ParsedReplace, ApiError> {
     let expected_version = required_string("expected_version")?;
     let root_id = required_string("root_id")?;
     let source = required_string("source")?;
+    let files = match object.get("files") {
+        None => None,
+        Some(raw) => Some(
+            serde_json::from_value::<Vec<FileSpec>>(raw.clone())
+                .map_err(params::map_serde_error)?,
+        ),
+    };
     let dry_run = params::optional_bool(object, "dry_run")?.unwrap_or(false);
     let frame_structure = match object.get("frame_structure") {
         None => FrameStructureSpec {
             mode: FrameStructureMode::Single,
             grid: None,
             empty_keys: None,
+            frames: None,
             sequences: None,
         },
         Some(raw) => serde_json::from_value::<FrameStructureSpec>(raw.clone())
@@ -1422,6 +1476,7 @@ fn parse_replace_content(values: &Value) -> Result<ParsedReplace, ApiError> {
         expected_version,
         root_id,
         source,
+        files,
         frame_structure,
         dry_run,
     })
@@ -2006,12 +2061,20 @@ pub fn insert_version_row(
         ),
     )?;
     for (ordinal, file_ref) in file_refs.iter().enumerate() {
+        let facts_json = match &file_ref.technical_facts {
+            Some(facts) => Some(
+                serde_json::to_string(facts)
+                    .map_err(|error| db::internal_error("file facts encode", error))?,
+            ),
+            None => None,
+        };
         db::map_db(
             "file ref insert",
             conn.execute(
                 "INSERT INTO version_file_refs(
-                    version_id, role, ordinal, name, mime, blob_sha256, size_bytes
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    version_id, role, ordinal, name, mime, blob_sha256, size_bytes,
+                    technical_facts_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     version_id,
                     role_as_str(file_ref.role),
@@ -2020,6 +2083,7 @@ pub fn insert_version_row(
                     file_ref.mime,
                     file_ref.blob_sha256,
                     file_ref.size_bytes as i64,
+                    facts_json,
                 ],
             ),
         )?;

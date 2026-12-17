@@ -9,11 +9,12 @@ use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use shiori_api::{
-    ApiError, BatchStatus, ErrorCode, FrameMapView, FrameStructureMode, PreviewBackground,
-    PreviewFrame, PreviewKind, PreviewManifest, PreviewReadParams, PreviewReadResult,
-    PreviewsGetParams, Rect, SequenceView, TechnicalFacts,
+    ApiError, BatchStatus, ErrorCode, FileRefView, FileRole, FrameMapView, FrameStructureMode,
+    Point, PreviewBackground, PreviewFrame, PreviewKind, PreviewManifest, PreviewReadParams,
+    PreviewReadResult, PreviewsGetParams, Rect, SequenceView, Size, TechnicalFacts,
 };
 
+use crate::assets::{self, VersionRow};
 use crate::auth::sha256_hex;
 use crate::blob;
 use crate::db;
@@ -22,6 +23,7 @@ use crate::media::{self, DecodedPixels};
 use crate::params;
 use crate::processor::{
     self, FrameLayoutInput, FramePreviewProcessor, LayoutRequest, RenderFrame, RenderRequest,
+    RenderSource,
 };
 use crate::state::CoreState;
 use crate::store;
@@ -49,11 +51,63 @@ impl From<&SequenceView> for SequenceContext {
 }
 
 #[derive(Debug, Clone)]
+pub struct PreviewFileInfo {
+    pub role: FileRole,
+    pub blob_sha256: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewFilePixels {
+    pub info: PreviewFileInfo,
+    pub pixels: DecodedPixels,
+}
+
+#[derive(Debug, Clone)]
 pub struct SelectedFrame {
     pub frame_key: String,
     pub empty: bool,
+    pub source_file: FileRole,
     pub source_rect: Rect,
+    pub rotated: Option<bool>,
+    pub trim: Option<Rect>,
+    pub source_size: Option<Size>,
+    pub pivot: Option<Point>,
     pub time_ms: Option<f64>,
+}
+
+impl SelectedFrame {
+    pub fn display_size(&self) -> Size {
+        if let Some(size) = self.source_size {
+            return size;
+        }
+        if self.rotated.unwrap_or(false) {
+            Size {
+                width: self.source_rect.height,
+                height: self.source_rect.width,
+            }
+        } else {
+            Size {
+                width: self.source_rect.width,
+                height: self.source_rect.height,
+            }
+        }
+    }
+
+    fn from_frame(frame: &shiori_api::FrameView, time_ms: Option<f64>) -> Self {
+        Self {
+            frame_key: frame.key.clone(),
+            empty: frame.empty,
+            source_file: frame.source_file,
+            source_rect: frame.rect,
+            rotated: frame.rotated,
+            trim: frame.trim,
+            source_size: frame.source_size,
+            pivot: frame.pivot,
+            time_ms,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -73,9 +127,6 @@ pub struct DraftKey {
 pub struct PreviewInput<'a> {
     pub asset_id: String,
     pub version_id: String,
-    pub blob_sha256: String,
-    pub source_width: u32,
-    pub source_height: u32,
     pub kind: PreviewKind,
     pub background: PreviewBackground,
     pub sequence: Option<SequenceContext>,
@@ -84,15 +135,12 @@ pub struct PreviewInput<'a> {
     pub columns: u32,
     pub processor: Arc<dyn FramePreviewProcessor>,
     pub draft: Option<DraftKey>,
-    pub source_pixels: &'a DecodedPixels,
+    pub files: &'a [PreviewFilePixels],
 }
 
 pub struct PreviewIdentityInput<'a> {
     pub asset_id: &'a str,
     pub version_id: &'a str,
-    pub blob_sha256: &'a str,
-    pub source_width: u32,
-    pub source_height: u32,
     pub kind: PreviewKind,
     pub background: PreviewBackground,
     pub sequence: Option<&'a SequenceContext>,
@@ -100,6 +148,7 @@ pub struct PreviewIdentityInput<'a> {
     pub columns: u32,
     pub processor: &'a Arc<dyn FramePreviewProcessor>,
     pub draft: Option<&'a DraftKey>,
+    pub files: &'a [PreviewFileInfo],
 }
 
 pub struct PreviewIdentity {
@@ -171,10 +220,9 @@ pub fn crop_rgba_sha256(
 }
 
 pub fn frame_fingerprint(
-    blob_sha256: &str,
+    source_blob_sha256: &str,
     version_id: &str,
-    frame_key: &str,
-    rect: Rect,
+    frame: &SelectedFrame,
     sequence: Option<&SequenceContext>,
 ) -> String {
     let sequence_name = sequence.map(|seq| seq.name.as_str()).unwrap_or("-");
@@ -182,19 +230,56 @@ pub fn frame_fingerprint(
         .map(|seq| seq.frames.join(","))
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| "-".to_string());
-    let fps = sequence
-        .and_then(|seq| seq.fps)
-        .map(|fps| format!("{fps:.3}"))
-        .unwrap_or_else(|| "-".to_string());
+    let timing = match sequence {
+        Some(seq) => {
+            if let Some(fps) = seq.fps {
+                format!("{fps:.3}")
+            } else if let Some(durations) = &seq.frame_durations_ms {
+                format!(
+                    "ms={}",
+                    durations
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            } else {
+                "-".to_string()
+            }
+        }
+        None => "-".to_string(),
+    };
     let loop_text = match sequence {
         Some(seq) if seq.loop_play => "true".to_string(),
         Some(_) => "false".to_string(),
         None => "-".to_string(),
     };
-    let text = format!(
-        "shiori-frame-fingerprint-v1\n{blob_sha256}\n{version_id}\n{frame_key}\nx={};y={};width={};height={}\n{sequence_name}\n{sequence_frames}\n{fps}\n{loop_text}",
-        rect.x, rect.y, rect.width, rect.height
+    let mut text = format!(
+        "shiori-frame-fingerprint-v1\n{source_blob_sha256}\n{version_id}\n{}\nx={};y={};width={};height={}\n{sequence_name}\n{sequence_frames}\n{timing}\n{loop_text}",
+        frame.frame_key,
+        frame.source_rect.x,
+        frame.source_rect.y,
+        frame.source_rect.width,
+        frame.source_rect.height
     );
+    if let Some(rotated) = frame.rotated {
+        text.push_str(&format!("\nrotated={rotated}"));
+    }
+    if let Some(trim) = frame.trim {
+        text.push_str(&format!(
+            "\ntrim=x={};y={};width={};height={}",
+            trim.x, trim.y, trim.width, trim.height
+        ));
+    }
+    if let Some(size) = frame.source_size {
+        text.push_str(&format!(
+            "\nsource_size=width={};height={}",
+            size.width, size.height
+        ));
+    }
+    if let Some(pivot) = frame.pivot {
+        text.push_str(&format!("\npivot=x={};y={}", pivot.x, pivot.y));
+    }
     format!("fp1_{}", sha256_hex(text.as_bytes()))
 }
 
@@ -206,19 +291,26 @@ fn build_cache_key_parts(
     background: PreviewBackground,
     asset_id: &str,
     version_id: &str,
-    blob_sha256: &str,
-    source_width: u32,
-    source_height: u32,
+    files: &[PreviewFileInfo],
     frames: &[SelectedFrame],
     sequence: Option<&SequenceContext>,
     columns: u32,
     layout: &processor::LayoutParams,
     draft: Option<&DraftKey>,
 ) -> Value {
+    let primary = files
+        .iter()
+        .find(|file| file.role == FileRole::Primary)
+        .or_else(|| files.first());
+    let blob_sha256 = primary
+        .map(|file| file.blob_sha256.clone())
+        .unwrap_or_default();
+    let source_width = primary.map(|file| file.width).unwrap_or(0);
+    let source_height = primary.map(|file| file.height).unwrap_or(0);
     let frames: Vec<Value> = frames
         .iter()
         .map(|frame| {
-            json!({
+            let mut value = json!({
                 "empty": frame.empty,
                 "frame_key": frame.frame_key,
                 "rect": {
@@ -227,7 +319,34 @@ fn build_cache_key_parts(
                     "width": frame.source_rect.width,
                     "height": frame.source_rect.height,
                 },
-            })
+            });
+            if let Some(object) = value.as_object_mut() {
+                if frame.source_file != FileRole::Primary {
+                    object.insert(
+                        "source_file".to_string(),
+                        json!(assets::role_as_str(frame.source_file)),
+                    );
+                }
+                if let Some(rotated) = frame.rotated {
+                    object.insert("rotated".to_string(), json!(rotated));
+                }
+                if let Some(trim) = frame.trim {
+                    object.insert(
+                        "trim".to_string(),
+                        json!({"x": trim.x, "y": trim.y, "width": trim.width, "height": trim.height}),
+                    );
+                }
+                if let Some(size) = frame.source_size {
+                    object.insert(
+                        "source_size".to_string(),
+                        json!({"width": size.width, "height": size.height}),
+                    );
+                }
+                if let Some(pivot) = frame.pivot {
+                    object.insert("pivot".to_string(), json!({"x": pivot.x, "y": pivot.y}));
+                }
+            }
+            value
         })
         .collect();
     let sequence = match sequence {
@@ -259,16 +378,35 @@ fn build_cache_key_parts(
         "gap": layout.gap,
         "label_height": layout.label_height,
     });
-    if let Some(draft) = draft
-        && let Some(object) = key.as_object_mut()
-    {
-        object.insert("draft_id".to_string(), json!(draft.draft_id));
-        object.insert("item_index".to_string(), json!(draft.item_index));
+    if let Some(object) = key.as_object_mut() {
+        if files.len() > 1 {
+            let list: Vec<Value> = files
+                .iter()
+                .map(|file| {
+                    json!({
+                        "role": assets::role_as_str(file.role),
+                        "blob_sha256": file.blob_sha256,
+                        "width": file.width,
+                        "height": file.height,
+                    })
+                })
+                .collect();
+            object.insert("files".to_string(), json!(list));
+        }
+        if let Some(draft) = draft {
+            object.insert("draft_id".to_string(), json!(draft.draft_id));
+            object.insert("item_index".to_string(), json!(draft.item_index));
+        }
     }
     key
 }
 
+fn file_infos(files: &[PreviewFilePixels]) -> Vec<PreviewFileInfo> {
+    files.iter().map(|file| file.info.clone()).collect()
+}
+
 fn build_cache_key(input: &PreviewInput<'_>, layout: &processor::LayoutParams) -> Value {
+    let infos = file_infos(input.files);
     build_cache_key_parts(
         &input.processor.descriptor().id,
         &input.processor.descriptor().version,
@@ -276,9 +414,7 @@ fn build_cache_key(input: &PreviewInput<'_>, layout: &processor::LayoutParams) -
         input.background,
         &input.asset_id,
         &input.version_id,
-        &input.blob_sha256,
-        input.source_width,
-        input.source_height,
+        &infos,
         &input.frames,
         input.sequence.as_ref(),
         input.columns,
@@ -291,22 +427,19 @@ fn layout_request_for(
     kind: PreviewKind,
     background: PreviewBackground,
     columns: u32,
-    source_width: u32,
-    source_height: u32,
     frames: &[SelectedFrame],
 ) -> LayoutRequest {
     LayoutRequest {
         kind,
         background,
         columns,
-        source_width,
-        source_height,
         frames: frames
             .iter()
             .map(|frame| FrameLayoutInput {
                 frame_key: frame.frame_key.clone(),
                 empty: frame.empty,
                 source_rect: frame.source_rect,
+                display_size: frame.display_size(),
             })
             .collect(),
     }
@@ -324,14 +457,8 @@ pub fn preview_identity(input: &PreviewIdentityInput<'_>) -> Result<PreviewIdent
         .with_detail("reason", "unsupported_preview_kind")
         .with_detail("kind", preview_kind_as_str(input.kind)));
     }
-    let layout_request = layout_request_for(
-        input.kind,
-        input.background,
-        input.columns,
-        input.source_width,
-        input.source_height,
-        input.frames,
-    );
+    let layout_request =
+        layout_request_for(input.kind, input.background, input.columns, input.frames);
     let layout = input.processor.layout(&layout_request)?;
     if layout.frames.len() != input.frames.len() {
         return Err(ApiError::new(
@@ -346,9 +473,7 @@ pub fn preview_identity(input: &PreviewIdentityInput<'_>) -> Result<PreviewIdent
         input.background,
         input.asset_id,
         input.version_id,
-        input.blob_sha256,
-        input.source_width,
-        input.source_height,
+        input.files,
         input.frames,
         input.sequence,
         input.columns,
@@ -376,22 +501,8 @@ pub fn plan_preview(input: &PreviewInput<'_>) -> Result<PreviewPlan, ApiError> {
         .with_detail("reason", "unsupported_preview_kind")
         .with_detail("kind", preview_kind_as_str(input.kind)));
     }
-    let layout_request = LayoutRequest {
-        kind: input.kind,
-        background: input.background,
-        columns: input.columns,
-        source_width: input.source_width,
-        source_height: input.source_height,
-        frames: input
-            .frames
-            .iter()
-            .map(|frame| FrameLayoutInput {
-                frame_key: frame.frame_key.clone(),
-                empty: frame.empty,
-                source_rect: frame.source_rect,
-            })
-            .collect(),
-    };
+    let layout_request =
+        layout_request_for(input.kind, input.background, input.columns, &input.frames);
     let layout = input.processor.layout(&layout_request)?;
     if layout.frames.len() != input.frames.len() {
         return Err(ApiError::new(
@@ -409,17 +520,32 @@ pub fn plan_preview(input: &PreviewInput<'_>) -> Result<PreviewPlan, ApiError> {
     };
     let mut frames = Vec::with_capacity(input.frames.len());
     for (index, frame) in input.frames.iter().enumerate() {
-        let pixel_sha256 = crop_rgba_sha256(
-            &input.source_pixels.rgba,
-            input.source_width,
-            input.source_height,
+        let file = input
+            .files
+            .iter()
+            .find(|file| file.info.role == frame.source_file)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::Internal,
+                    "preview frame references a missing source file",
+                )
+            })?;
+        let display = frame.display_size();
+        let canvas = processor::compose_frame_pixels(
+            &file.pixels.rgba,
+            file.pixels.width,
+            file.pixels.height,
             frame.source_rect,
+            frame.rotated.unwrap_or(false),
+            frame.trim,
+            display.width,
+            display.height,
         )?;
+        let pixel_sha256 = sha256_hex(&canvas);
         let fingerprint = frame_fingerprint(
-            &input.blob_sha256,
+            &file.info.blob_sha256,
             &fingerprint_version,
-            &frame.frame_key,
-            frame.source_rect,
+            frame,
             input.sequence.as_ref(),
         );
         frames.push(PreviewFrame {
@@ -432,6 +558,11 @@ pub fn plan_preview(input: &PreviewInput<'_>) -> Result<PreviewPlan, ApiError> {
             preview_rect: layout.frames[index],
             fingerprint,
             pixel_sha256,
+            source_file: Some(frame.source_file),
+            rotated: frame.rotated,
+            trim: frame.trim,
+            source_size: frame.source_size,
+            pivot: frame.pivot,
         });
     }
     let manifest = PreviewManifest {
@@ -457,34 +588,50 @@ pub fn plan_preview(input: &PreviewInput<'_>) -> Result<PreviewPlan, ApiError> {
     })
 }
 
+fn render_frames_from_manifest(manifest: &PreviewManifest) -> Vec<RenderFrame> {
+    manifest
+        .frames
+        .iter()
+        .map(|frame| RenderFrame {
+            label: frame.label,
+            empty: frame.empty,
+            source_file: frame.source_file.unwrap_or(FileRole::Primary),
+            source_rect: frame.source_rect,
+            preview_rect: frame.preview_rect,
+            rotated: frame.rotated.unwrap_or(false),
+            trim: frame.trim,
+        })
+        .collect()
+}
+
+fn render_sources(files: &[PreviewFilePixels]) -> Vec<RenderSource<'_>> {
+    files
+        .iter()
+        .map(|file| RenderSource {
+            role: file.info.role,
+            width: file.pixels.width,
+            height: file.pixels.height,
+            rgba: &file.pixels.rgba,
+        })
+        .collect()
+}
+
 pub fn render_plan_png(
     plan: &PreviewPlan,
-    source_pixels: &DecodedPixels,
+    files: &[PreviewFilePixels],
 ) -> Result<Vec<u8>, ApiError> {
     let layout = processor::PreviewLayout {
         width: plan.layout_width,
         height: plan.layout_height,
         frames: plan.layout_frames.clone(),
     };
-    let frames: Vec<RenderFrame> = plan
-        .manifest
-        .frames
-        .iter()
-        .map(|frame| RenderFrame {
-            label: frame.label,
-            empty: frame.empty,
-            source_rect: frame.source_rect,
-            preview_rect: frame.preview_rect,
-        })
-        .collect();
+    let frames = render_frames_from_manifest(&plan.manifest);
     let request = RenderRequest {
         kind: plan.kind,
         background: plan.background,
         layout: &layout,
         frames,
-        source_width: source_pixels.width,
-        source_height: source_pixels.height,
-        source_rgba: &source_pixels.rgba,
+        sources: render_sources(files),
     };
     plan.processor.render_png(&request)
 }
@@ -493,7 +640,7 @@ pub fn render_plan_png(
 /// the manifest (used when derived PNG files are missing).
 pub fn render_manifest_png(
     manifest: &PreviewManifest,
-    source_pixels: &DecodedPixels,
+    files: &[PreviewFilePixels],
 ) -> Result<Vec<u8>, ApiError> {
     let processor = processor::find_processor(&manifest.processor.id, &manifest.processor.version)
         .ok_or_else(|| {
@@ -511,24 +658,12 @@ pub fn render_manifest_png(
             .map(|frame| frame.preview_rect)
             .collect(),
     };
-    let frames: Vec<RenderFrame> = manifest
-        .frames
-        .iter()
-        .map(|frame| RenderFrame {
-            label: frame.label,
-            empty: frame.empty,
-            source_rect: frame.source_rect,
-            preview_rect: frame.preview_rect,
-        })
-        .collect();
     let request = RenderRequest {
         kind: manifest.kind,
         background: manifest.background,
         layout: &layout,
-        frames,
-        source_width: source_pixels.width,
-        source_height: source_pixels.height,
-        source_rgba: &source_pixels.rgba,
+        frames: render_frames_from_manifest(manifest),
+        sources: render_sources(files),
     };
     processor.render_png(&request)
 }
@@ -620,9 +755,9 @@ fn playback_frames(
         };
         let time_ms = if sequence.frame_durations_ms.is_some() || sequence.fps.is_some() {
             let time = if let Some(durations) = &sequence.frame_durations_ms {
-                let mut sum = 0u32;
+                let mut sum = 0u64;
                 for duration in durations.iter().take(position) {
-                    sum = sum.saturating_add(*duration);
+                    sum = sum.saturating_add(*duration as u64);
                 }
                 sum as f64
             } else {
@@ -637,12 +772,7 @@ fn playback_frames(
         } else {
             None
         };
-        result.push(SelectedFrame {
-            frame_key: frame.key.clone(),
-            empty: frame.empty,
-            source_rect: frame.rect,
-            time_ms,
-        });
+        result.push(SelectedFrame::from_frame(frame, time_ms));
     }
     Ok(result)
 }
@@ -651,12 +781,7 @@ fn slots_frames(frame_map: &FrameMapView) -> Vec<SelectedFrame> {
     frame_map
         .frames
         .iter()
-        .map(|frame| SelectedFrame {
-            frame_key: frame.key.clone(),
-            empty: frame.empty,
-            source_rect: frame.rect,
-            time_ms: None,
-        })
+        .map(|frame| SelectedFrame::from_frame(frame, None))
         .collect()
 }
 
@@ -705,12 +830,7 @@ pub fn select_frames(
                 return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
             };
             Ok(PreviewSelection {
-                frames: vec![SelectedFrame {
-                    frame_key: frame.key.clone(),
-                    empty: frame.empty,
-                    source_rect: frame.rect,
-                    time_ms: None,
-                }],
+                frames: vec![SelectedFrame::from_frame(frame, None)],
                 sequence: None,
                 manifest_sequence: None,
                 columns: 1,
@@ -857,6 +977,55 @@ fn load_blob_pixels(
     Ok(pixels)
 }
 
+pub fn file_ref_facts<'a>(
+    version: &'a VersionRow,
+    file_ref: &'a FileRefView,
+) -> Option<&'a TechnicalFacts> {
+    file_ref
+        .technical_facts
+        .as_ref()
+        .or_else(|| (file_ref.role == FileRole::Primary).then_some(&version.technical_facts))
+}
+
+pub fn version_preview_file_infos(version: &VersionRow) -> Result<Vec<PreviewFileInfo>, ApiError> {
+    let mut infos = Vec::with_capacity(version.file_refs.len());
+    let mut has_primary = false;
+    for file_ref in &version.file_refs {
+        if file_ref.role == FileRole::Primary {
+            has_primary = true;
+        }
+        let Some(facts) = file_ref_facts(version, file_ref) else {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "file ref is missing technical facts",
+            ));
+        };
+        infos.push(PreviewFileInfo {
+            role: file_ref.role,
+            blob_sha256: file_ref.blob_sha256.clone(),
+            width: facts.source_width,
+            height: facts.source_height,
+        });
+    }
+    if !has_primary {
+        return Err(not_found());
+    }
+    Ok(infos)
+}
+
+pub fn load_version_preview_files(
+    library_root: &Path,
+    version: &VersionRow,
+) -> Result<Vec<PreviewFilePixels>, ApiError> {
+    let infos = version_preview_file_infos(version)?;
+    let mut files = Vec::with_capacity(infos.len());
+    for info in infos {
+        let pixels = load_blob_pixels(library_root, &info.blob_sha256, info.width, info.height)?;
+        files.push(PreviewFilePixels { info, pixels });
+    }
+    Ok(files)
+}
+
 fn preview_unsupported_kind(kind: PreviewKind) -> ApiError {
     ApiError::new(ErrorCode::UnsupportedType, "unsupported preview kind")
         .with_detail("kind", preview_kind_as_str(kind))
@@ -875,12 +1044,7 @@ pub fn get(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool)
 
 struct LoadedPreviewSource {
     asset_id: String,
-    version_id: String,
-    blob_sha256: String,
-    technical_facts: TechnicalFacts,
-    frame_map: FrameMapView,
-    sequences: Vec<SequenceView>,
-    default_sequence: Option<String>,
+    version: VersionRow,
 }
 
 fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
@@ -919,27 +1083,22 @@ fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
         if version.asset_id != asset.asset_id {
             return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
         }
-        let Some(primary) = version
+        if !version
             .file_refs
             .iter()
-            .find(|file_ref| file_ref.role == shiori_api::FileRole::Primary)
-        else {
+            .any(|file_ref| file_ref.role == shiori_api::FileRole::Primary)
+        {
             return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
-        };
+        }
         LoadedPreviewSource {
             asset_id: asset.asset_id.clone(),
-            version_id: version.version_id.clone(),
-            blob_sha256: primary.blob_sha256.clone(),
-            technical_facts: version.technical_facts.clone(),
-            frame_map: version.frame_map.clone(),
-            sequences: version.sequences.clone(),
-            default_sequence: version.default_sequence.clone(),
+            version,
         }
     };
     let selection = select_frames(
-        &source.frame_map,
-        &source.sequences,
-        source.default_sequence.as_deref(),
+        &source.version.frame_map,
+        &source.version.sequences,
+        source.version.default_sequence.as_deref(),
         parsed.kind,
         parsed.sequence.as_deref(),
         parsed.frame_key.as_deref(),
@@ -949,18 +1108,10 @@ fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
     if selection.frames.is_empty() {
         return Err(preview_unsupported_kind(parsed.kind));
     }
-    let pixels = load_blob_pixels(
-        state.library.root(),
-        &source.blob_sha256,
-        source.technical_facts.source_width,
-        source.technical_facts.source_height,
-    )?;
+    let files = load_version_preview_files(state.library.root(), &source.version)?;
     let input = PreviewInput {
         asset_id: source.asset_id.clone(),
-        version_id: source.version_id.clone(),
-        blob_sha256: source.blob_sha256.clone(),
-        source_width: source.technical_facts.source_width,
-        source_height: source.technical_facts.source_height,
+        version_id: source.version.version_id.clone(),
         kind: parsed.kind,
         background,
         sequence: selection.sequence,
@@ -969,7 +1120,7 @@ fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
         columns: selection.columns,
         processor,
         draft: None,
-        source_pixels: &pixels,
+        files: &files,
     };
     let plan = plan_preview(&input)?;
     let manifest = plan.manifest;
@@ -1076,7 +1227,7 @@ fn read_committed(
     state: &CoreState,
     preview_id: &str,
 ) -> Result<(PreviewManifest, Vec<u8>), ApiError> {
-    let (manifest, blob_sha256, technical_facts) = {
+    let (manifest, version) = {
         let conn = state.db.lock();
         let row: Option<(String, Option<String>)> = db::map_db(
             "preview index lookup",
@@ -1108,18 +1259,14 @@ fn read_committed(
         if version.asset_id != asset.asset_id {
             return Err(not_found());
         }
-        let Some(primary) = version
+        if !version
             .file_refs
             .iter()
-            .find(|file_ref| file_ref.role == shiori_api::FileRole::Primary)
-        else {
+            .any(|file_ref| file_ref.role == shiori_api::FileRole::Primary)
+        {
             return Err(not_found());
-        };
-        (
-            manifest,
-            primary.blob_sha256.clone(),
-            version.technical_facts.clone(),
-        )
+        }
+        (manifest, version)
     };
     let path = preview_file_path(state.library.root(), preview_id);
     match fs::read(&path) {
@@ -1134,13 +1281,8 @@ fn read_committed(
             return Err(derived_paused_error(preview_id));
         }
     }
-    let pixels = load_blob_pixels(
-        state.library.root(),
-        &blob_sha256,
-        technical_facts.source_width,
-        technical_facts.source_height,
-    )?;
-    let bytes = render_manifest_png(&manifest, &pixels)?;
+    let files = load_version_preview_files(state.library.root(), &version)?;
+    let bytes = render_manifest_png(&manifest, &files)?;
     write_preview_cache(state.library.root(), preview_id, &bytes)?;
     let now_text = now_rfc3339();
     let content_sha = sha256_hex(&bytes);
@@ -1276,20 +1418,40 @@ fn read_draft(
             return Err(derived_paused_error(preview_id));
         }
     }
-    let source = {
+    let (root_path, planned) = {
         let conn = state.db.lock();
         let root = crate::import_roots::find_root(&conn, &lookup.root_id)?.ok_or_else(not_found)?;
         let planned = crate::import::find_draft_item_in_plan(&lookup.plan_json, lookup.item_index)?;
-        (root.path, planned.source, planned.source_sha256)
+        (root.path, planned)
     };
-    let canonical =
-        crate::import::resolve_import_source_for_import(state, Path::new(&source.0), &source.1)?;
-    let decoded = media::read_and_decode_source(&canonical)?;
-    if decoded.sha256 != source.2 {
-        return Err(not_found());
+    let mut source_files: Vec<(FileRole, String, String)> = Vec::new();
+    source_files.push((
+        FileRole::Primary,
+        planned.source.clone(),
+        planned.source_sha256.clone(),
+    ));
+    for extra in &planned.extra_files {
+        source_files.push((extra.role, extra.source.clone(), extra.sha256.clone()));
     }
-    let pixels = decoded.pixels;
-    let bytes = render_manifest_png(&lookup.manifest, &pixels)?;
+    let mut files = Vec::with_capacity(source_files.len());
+    for (role, source, expected_sha) in source_files {
+        let canonical =
+            crate::import::resolve_import_source_for_import(state, Path::new(&root_path), &source)?;
+        let decoded = media::read_and_decode_source(&canonical)?;
+        if decoded.sha256 != expected_sha {
+            return Err(not_found());
+        }
+        files.push(PreviewFilePixels {
+            info: PreviewFileInfo {
+                role,
+                blob_sha256: decoded.sha256.clone(),
+                width: decoded.pixels.width,
+                height: decoded.pixels.height,
+            },
+            pixels: decoded.pixels,
+        });
+    }
+    let bytes = render_manifest_png(&lookup.manifest, &files)?;
     write_preview_cache(state.library.root(), preview_id, &bytes)?;
     let now_text = now_rfc3339();
     let content_sha = sha256_hex(&bytes);

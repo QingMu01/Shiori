@@ -106,6 +106,7 @@ pub fn seed_imported_asset(
             mime: "image/png".to_string(),
             blob_sha256: placed.sha256.clone(),
             size_bytes: placed.size_bytes,
+            technical_facts: Some(factual.clone()),
         }];
         {
             let mut conn = database.lock();

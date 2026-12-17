@@ -9,6 +9,13 @@ use shiori_api::{
     SequenceSpec, SequenceView,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceFileInfo {
+    pub role: FileRole,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct NormalizedFrameStructure {
     pub asset_class: AssetClass,
@@ -25,30 +32,73 @@ fn invalid(message: impl Into<String>, field: &str, reason: &str) -> ApiError {
         .with_detail("reason", reason)
 }
 
+fn role_str(role: FileRole) -> &'static str {
+    match role {
+        FileRole::Primary => "primary",
+        FileRole::Attachment => "attachment",
+        FileRole::AtlasMetadata => "atlas_metadata",
+        FileRole::Texture => "texture",
+        FileRole::Skeleton => "skeleton",
+        FileRole::Other => "other",
+    }
+}
+
+fn mode_str(mode: FrameStructureMode) -> &'static str {
+    match mode {
+        FrameStructureMode::Single => "single",
+        FrameStructureMode::Grid => "grid",
+        FrameStructureMode::Explicit => "explicit",
+        FrameStructureMode::Files => "files",
+    }
+}
+
 /// Builds an immutable FrameMap and Sequence list from a manifest frame
-/// structure specification and the decoded source dimensions.
+/// structure specification and the primary source dimensions.
 pub fn normalize_frame_structure(
     spec: &FrameStructureSpec,
     source_width: u32,
     source_height: u32,
 ) -> Result<NormalizedFrameStructure, ApiError> {
+    normalize_frame_structure_with_files(
+        spec,
+        &[SourceFileInfo {
+            role: FileRole::Primary,
+            width: source_width,
+            height: source_height,
+        }],
+    )
+}
+
+/// Builds an immutable FrameMap and Sequence list from a manifest frame
+/// structure specification and all version file dimensions.
+pub fn normalize_frame_structure_with_files(
+    spec: &FrameStructureSpec,
+    files: &[SourceFileInfo],
+) -> Result<NormalizedFrameStructure, ApiError> {
     match spec.mode {
-        FrameStructureMode::Single => normalize_single(spec, source_width, source_height),
-        FrameStructureMode::Grid => normalize_grid(spec, source_width, source_height),
-        FrameStructureMode::Explicit | FrameStructureMode::Files => {
-            let mode = match spec.mode {
-                FrameStructureMode::Explicit => "explicit",
-                FrameStructureMode::Files => "files",
-                FrameStructureMode::Single => "single",
-                FrameStructureMode::Grid => "grid",
-            };
-            Err(ApiError::new(
-                ErrorCode::UnsupportedType,
-                format!("frame structure mode `{mode}` is not supported"),
-            )
-            .with_detail("mode", mode))
+        FrameStructureMode::Single => {
+            let primary = primary_size(files)?;
+            normalize_single(spec, primary.0, primary.1)
         }
+        FrameStructureMode::Grid => {
+            let primary = primary_size(files)?;
+            normalize_grid(spec, primary.0, primary.1)
+        }
+        FrameStructureMode::Explicit => normalize_explicit_or_files(spec, files, false),
+        FrameStructureMode::Files => normalize_explicit_or_files(spec, files, true),
     }
+}
+
+fn primary_size(files: &[SourceFileInfo]) -> Result<(u32, u32), ApiError> {
+    files
+        .iter()
+        .find(|file| file.role == FileRole::Primary)
+        .map(|file| (file.width, file.height))
+        .ok_or_else(|| {
+            ApiError::new(ErrorCode::InvalidRequest, "primary source file is missing")
+                .with_detail("field", "source")
+                .with_detail("reason", "missing_primary_file")
+        })
 }
 
 fn normalize_single(
@@ -67,6 +117,13 @@ fn normalize_single(
         return Err(invalid(
             "single mode must not include empty_keys",
             "empty_keys",
+            "not_allowed_in_single",
+        ));
+    }
+    if spec.frames.is_some() {
+        return Err(invalid(
+            "single mode must not include frames",
+            "frames",
             "not_allowed_in_single",
         ));
     }
@@ -110,6 +167,8 @@ fn normalize_single(
             cell_height: Some(source_height),
             playback_frame_count: None,
             fps: None,
+            frame_durations_ms: None,
+            total_duration_ms: None,
             loop_play: None,
             default_sequence: None,
         },
@@ -122,6 +181,13 @@ fn normalize_grid(
     source_width: u32,
     source_height: u32,
 ) -> Result<NormalizedFrameStructure, ApiError> {
+    if spec.frames.is_some() {
+        return Err(invalid(
+            "grid mode must not include frames",
+            "frames",
+            "not_allowed_in_grid",
+        ));
+    }
     let Some(grid) = &spec.grid else {
         return Err(invalid(
             "grid mode requires a grid object",
@@ -271,145 +337,22 @@ fn normalize_grid(
         }
     }
 
-    let sequence_specs = spec.sequences.as_deref().ok_or_else(|| {
-        invalid(
-            "grid mode requires at least one sequence",
-            "sequences",
-            "missing_field",
-        )
-    })?;
-    if sequence_specs.is_empty() {
-        return Err(invalid(
-            "grid mode requires at least one sequence",
-            "sequences",
-            "empty_sequences",
-        ));
-    }
-
-    let mut sequences = Vec::with_capacity(sequence_specs.len());
-    let mut sequence_names = BTreeSet::new();
-    for (sequence_index, sequence_spec) in sequence_specs.iter().enumerate() {
-        let sequence = normalize_sequence(
-            sequence_spec,
-            sequence_index,
-            &key_to_index,
-            &mut sequence_names,
-        )?;
-        sequences.push(sequence);
-    }
-
-    // Warnings for sequences touching empty slots and empty slots that are
-    // never played.
-    for (sequence_index, sequence) in sequences.iter().enumerate() {
-        let empty_in_sequence: Vec<String> = {
-            let mut seen = BTreeSet::new();
-            sequence
-                .frames
-                .iter()
-                .filter(|key| {
-                    key_to_index
-                        .get(key.as_str())
-                        .is_some_and(|index| frames[*index].empty)
-                })
-                .filter(|key| seen.insert((*key).clone()))
-                .cloned()
-                .collect()
-        };
-        if !empty_in_sequence.is_empty() {
-            let mut warning = ImportWarning::new(
-                "sequence_includes_empty_frame",
-                format!(
-                    "sequence `{}` references confirmed empty frame slots",
-                    sequence.name
-                ),
-            );
-            warning
-                .details
-                .insert("sequence".to_string(), serde_json::json!(sequence.name));
-            warning.details.insert(
-                "frame_keys".to_string(),
-                serde_json::json!(empty_in_sequence),
-            );
-            warning.details.insert(
-                "sequence_index".to_string(),
-                serde_json::json!(sequence_index),
-            );
-            warnings.push(warning);
-        }
-    }
-    let referenced: BTreeSet<&str> = sequences
-        .iter()
-        .flat_map(|sequence| sequence.frames.iter().map(String::as_str))
-        .collect();
-    let default_sequence_name = sequences
-        .iter()
-        .find(|sequence| sequence.name == "default")
-        .or_else(|| sequences.first())
-        .map(|sequence| sequence.name.clone());
-    for frame in &frames {
-        if frame.empty && !referenced.contains(frame.key.as_str()) {
-            let mut warning = ImportWarning::new(
-                "empty_slot_not_in_sequence",
-                format!(
-                    "empty frame slot `{}` is not referenced by any sequence",
-                    frame.key
-                ),
-            );
-            warning
-                .details
-                .insert("frame_key".to_string(), serde_json::json!(frame.key));
-            if let Some(name) = &default_sequence_name {
-                warning
-                    .details
-                    .insert("sequence".to_string(), serde_json::json!(name));
-            }
-            warnings.push(warning);
-        }
-    }
-
-    let default_index = sequences
-        .iter()
-        .position(|sequence| sequence.name == "default")
-        .unwrap_or(0);
-    let default_sequence = sequences[default_index].clone();
-    let empty_slot_count = frames.iter().filter(|frame| frame.empty).count() as u32;
-    let cell_width = if frames
-        .iter()
-        .all(|frame| frame.rect.width == frames[0].rect.width)
-    {
-        Some(frames[0].rect.width)
-    } else {
-        None
-    };
-    let cell_height = if frames
-        .iter()
-        .all(|frame| frame.rect.height == frames[0].rect.height)
-    {
-        Some(frames[0].rect.height)
-    } else {
-        None
-    };
-    let summary = FrameStructureSummary {
+    let sequence_specs = require_sequences(spec)?;
+    let sequences = normalize_sequences(sequence_specs, &key_to_index)?;
+    collect_sequence_warnings(&frames, &sequences, &mut warnings);
+    let default_name = select_default_sequence(&sequences).name.clone();
+    let frame_map = FrameMapView {
         mode: FrameStructureMode::Grid,
-        slot_count: slot_count as u32,
-        empty_slot_count,
-        cell_width,
-        cell_height,
-        playback_frame_count: Some(default_sequence.frames.len() as u32),
-        fps: default_sequence.fps,
-        loop_play: Some(default_sequence.loop_play),
-        default_sequence: Some(default_sequence.name.clone()),
+        grid: Some(grid.clone()),
+        frames,
     };
+    let summary = summarize(&frame_map, &sequences, Some(default_name.as_str()));
 
     Ok(NormalizedFrameStructure {
         asset_class: AssetClass::FrameSequence,
-        frame_map: FrameMapView {
-            mode: FrameStructureMode::Grid,
-            grid: Some(grid.clone()),
-            frames,
-        },
+        frame_map,
         sequences,
-        default_sequence: Some(default_sequence.name),
+        default_sequence: Some(default_name),
         summary,
         warnings,
     })
@@ -458,6 +401,311 @@ fn frame_key_width(slot_count: u64) -> usize {
     digits.max(2)
 }
 
+fn normalize_explicit_or_files(
+    spec: &FrameStructureSpec,
+    files: &[SourceFileInfo],
+    is_files_mode: bool,
+) -> Result<NormalizedFrameStructure, ApiError> {
+    let mode = spec.mode;
+    let forbidden_reason = if is_files_mode {
+        "not_allowed_in_files"
+    } else {
+        "not_allowed_in_explicit"
+    };
+    if spec.grid.is_some() {
+        return Err(invalid(
+            format!("{} mode must not include grid", mode_str(mode)),
+            "grid",
+            forbidden_reason,
+        ));
+    }
+    if spec.empty_keys.is_some() {
+        return Err(invalid(
+            format!("{} mode must not include empty_keys", mode_str(mode)),
+            "empty_keys",
+            forbidden_reason,
+        ));
+    }
+    let frame_specs = spec.frames.as_deref().ok_or_else(|| {
+        invalid(
+            format!("{} mode requires frames", mode_str(mode)),
+            "frames",
+            "missing_field",
+        )
+    })?;
+    if frame_specs.is_empty() {
+        return Err(invalid(
+            format!("{} mode requires at least one frame", mode_str(mode)),
+            "frames",
+            "empty_frames",
+        ));
+    }
+    let mut role_sizes: HashMap<FileRole, (u32, u32)> = HashMap::new();
+    for file in files {
+        role_sizes.insert(file.role, (file.width, file.height));
+    }
+
+    let mut frames = Vec::with_capacity(frame_specs.len());
+    let mut keys = BTreeSet::new();
+    for (slot_index, frame_spec) in frame_specs.iter().enumerate() {
+        let slot_index_u64 = slot_index as u64;
+        if frame_spec.key.trim().is_empty() {
+            return Err(
+                invalid("frame key must not be empty", "key", "empty_frame_key")
+                    .with_detail("slot_index", slot_index_u64),
+            );
+        }
+        if !keys.insert(frame_spec.key.clone()) {
+            return Err(invalid(
+                format!("duplicate frame key `{}`", frame_spec.key),
+                "key",
+                "duplicate_frame_key",
+            )
+            .with_detail("slot_index", slot_index_u64)
+            .with_detail("frame_key", frame_spec.key.clone()));
+        }
+        let source_file = frame_spec.source_file.unwrap_or(FileRole::Primary);
+        let Some(&(file_width, file_height)) = role_sizes.get(&source_file) else {
+            return Err(invalid(
+                format!("unknown source file role `{}`", role_str(source_file)),
+                "source_file",
+                "unknown_source_file",
+            )
+            .with_detail("slot_index", slot_index_u64)
+            .with_detail("frame_key", frame_spec.key.clone())
+            .with_detail("source_file", role_str(source_file)));
+        };
+        let rect = match frame_spec.rect {
+            Some(rect) => {
+                if rect.width == 0 || rect.height == 0 {
+                    return Err(invalid(
+                        "frame rect width and height must be greater than zero",
+                        "rect",
+                        "invalid_frame_rect",
+                    )
+                    .with_detail("slot_index", slot_index_u64)
+                    .with_detail("frame_key", frame_spec.key.clone())
+                    .with_detail("rect", rect_json(rect)));
+                }
+                rect
+            }
+            None if is_files_mode => Rect {
+                x: 0,
+                y: 0,
+                width: file_width,
+                height: file_height,
+            },
+            None => {
+                return Err(
+                    invalid("explicit frame requires rect", "rect", "missing_frame_rect")
+                        .with_detail("slot_index", slot_index_u64)
+                        .with_detail("frame_key", frame_spec.key.clone()),
+                );
+            }
+        };
+        if rect.x as u64 + rect.width as u64 > file_width as u64
+            || rect.y as u64 + rect.height as u64 > file_height as u64
+        {
+            return Err(invalid(
+                format!(
+                    "frame {} rect is outside source file `{}` bounds",
+                    frame_spec.key,
+                    role_str(source_file)
+                ),
+                "rect",
+                "frame_out_of_bounds",
+            )
+            .with_detail("slot_index", slot_index_u64)
+            .with_detail("frame_key", frame_spec.key.clone())
+            .with_detail("source_file", role_str(source_file))
+            .with_detail("rect", rect_json(rect))
+            .with_detail("source_width", file_width)
+            .with_detail("source_height", file_height));
+        }
+        let rotated = frame_spec.rotated;
+        let (content_width, content_height) = if rotated.unwrap_or(false) {
+            (rect.height, rect.width)
+        } else {
+            (rect.width, rect.height)
+        };
+        if let Some(size) = frame_spec.source_size
+            && (size.width == 0 || size.height == 0)
+        {
+            return Err(invalid(
+                "source_size width and height must be greater than zero",
+                "source_size",
+                "invalid_source_size",
+            )
+            .with_detail("slot_index", slot_index_u64)
+            .with_detail("frame_key", frame_spec.key.clone())
+            .with_detail(
+                "source_size",
+                serde_json::json!({"width": size.width, "height": size.height}),
+            ));
+        }
+        let (untrimmed_width, untrimmed_height) = match frame_spec.source_size {
+            Some(size) => (size.width, size.height),
+            None => (content_width, content_height),
+        };
+        if let Some(trim) = frame_spec.trim {
+            if trim.width == 0 || trim.height == 0 {
+                return Err(invalid(
+                    "trim width and height must be greater than zero",
+                    "trim",
+                    "invalid_trim",
+                )
+                .with_detail("slot_index", slot_index_u64)
+                .with_detail("frame_key", frame_spec.key.clone())
+                .with_detail("trim", rect_json(trim)));
+            }
+            if trim.width != content_width || trim.height != content_height {
+                return Err(invalid(
+                    "trim size must match the frame content size",
+                    "trim",
+                    "trim_size_mismatch",
+                )
+                .with_detail("slot_index", slot_index_u64)
+                .with_detail("frame_key", frame_spec.key.clone())
+                .with_detail("trim", rect_json(trim))
+                .with_detail("content_width", content_width)
+                .with_detail("content_height", content_height));
+            }
+            if trim.x as u64 + trim.width as u64 > untrimmed_width as u64
+                || trim.y as u64 + trim.height as u64 > untrimmed_height as u64
+            {
+                return Err(invalid(
+                    "trim rectangle is outside the untrimmed frame",
+                    "trim",
+                    "trim_out_of_bounds",
+                )
+                .with_detail("slot_index", slot_index_u64)
+                .with_detail("frame_key", frame_spec.key.clone())
+                .with_detail("trim", rect_json(trim))
+                .with_detail("untrimmed_width", untrimmed_width)
+                .with_detail("untrimmed_height", untrimmed_height));
+            }
+        } else if content_width > untrimmed_width || content_height > untrimmed_height {
+            return Err(invalid(
+                "source_size is smaller than the frame content size",
+                "source_size",
+                "source_size_too_small",
+            )
+            .with_detail("slot_index", slot_index_u64)
+            .with_detail("frame_key", frame_spec.key.clone())
+            .with_detail(
+                "source_size",
+                serde_json::json!({"width": untrimmed_width, "height": untrimmed_height}),
+            )
+            .with_detail("content_width", content_width)
+            .with_detail("content_height", content_height));
+        }
+        if let Some(pivot) = frame_spec.pivot
+            && (pivot.x < 0
+                || pivot.y < 0
+                || pivot.x as i64 > untrimmed_width as i64
+                || pivot.y as i64 > untrimmed_height as i64)
+        {
+            return Err(invalid(
+                "pivot is outside the untrimmed frame",
+                "pivot",
+                "pivot_out_of_bounds",
+            )
+            .with_detail("slot_index", slot_index_u64)
+            .with_detail("frame_key", frame_spec.key.clone())
+            .with_detail("pivot", serde_json::json!({"x": pivot.x, "y": pivot.y}))
+            .with_detail("untrimmed_width", untrimmed_width)
+            .with_detail("untrimmed_height", untrimmed_height));
+        }
+        frames.push(FrameView {
+            key: frame_spec.key.clone(),
+            index: slot_index as u32,
+            source_file,
+            rect,
+            empty: frame_spec.empty.unwrap_or(false),
+            rotated,
+            trim: frame_spec.trim,
+            source_size: frame_spec.source_size,
+            pivot: frame_spec.pivot,
+        });
+    }
+
+    let key_to_index: HashMap<String, usize> = frames
+        .iter()
+        .enumerate()
+        .map(|(index, frame)| (frame.key.clone(), index))
+        .collect();
+    let sequence_specs = require_sequences(spec)?;
+    let sequences = normalize_sequences(sequence_specs, &key_to_index)?;
+    let mut warnings = Vec::new();
+    collect_sequence_warnings(&frames, &sequences, &mut warnings);
+    let default_name = select_default_sequence(&sequences).name.clone();
+    let frame_map = FrameMapView {
+        mode,
+        grid: None,
+        frames,
+    };
+    let summary = summarize(&frame_map, &sequences, Some(default_name.as_str()));
+    Ok(NormalizedFrameStructure {
+        asset_class: AssetClass::FrameSequence,
+        frame_map,
+        sequences,
+        default_sequence: Some(default_name),
+        summary,
+        warnings,
+    })
+}
+
+fn rect_json(rect: Rect) -> serde_json::Value {
+    serde_json::json!({
+        "x": rect.x,
+        "y": rect.y,
+        "width": rect.width,
+        "height": rect.height,
+    })
+}
+
+fn require_sequences(spec: &FrameStructureSpec) -> Result<&[SequenceSpec], ApiError> {
+    let sequence_specs = spec.sequences.as_deref().ok_or_else(|| {
+        invalid(
+            format!(
+                "{} mode requires at least one sequence",
+                mode_str(spec.mode)
+            ),
+            "sequences",
+            "missing_field",
+        )
+    })?;
+    if sequence_specs.is_empty() {
+        return Err(invalid(
+            format!(
+                "{} mode requires at least one sequence",
+                mode_str(spec.mode)
+            ),
+            "sequences",
+            "empty_sequences",
+        ));
+    }
+    Ok(sequence_specs)
+}
+
+fn normalize_sequences(
+    sequence_specs: &[SequenceSpec],
+    key_to_index: &HashMap<String, usize>,
+) -> Result<Vec<SequenceView>, ApiError> {
+    let mut sequences = Vec::with_capacity(sequence_specs.len());
+    let mut sequence_names = BTreeSet::new();
+    for (sequence_index, sequence_spec) in sequence_specs.iter().enumerate() {
+        let sequence = normalize_sequence(
+            sequence_spec,
+            sequence_index,
+            key_to_index,
+            &mut sequence_names,
+        )?;
+        sequences.push(sequence);
+    }
+    Ok(sequences)
+}
+
 fn normalize_sequence(
     spec: &SequenceSpec,
     sequence_index: usize,
@@ -501,44 +749,159 @@ fn normalize_sequence(
             .with_detail("sequence_index", sequence_index as u64));
         }
     }
-    if spec.frame_durations_ms.is_some() {
-        return Err(ApiError::new(
-            ErrorCode::UnsupportedType,
-            "frame_durations_ms is not supported in this version",
-        )
-        .with_detail("field", "frame_durations_ms")
-        .with_detail("reason", "frame_durations_ms_not_supported"));
-    }
-    let Some(fps) = spec.fps else {
-        return Err(invalid(
-            format!("sequence `{}` requires fps in this version", spec.name),
-            "fps",
-            "missing_field",
-        )
-        .with_detail("sequence_index", sequence_index as u64));
+    let (fps, frame_durations_ms) = match (spec.fps, &spec.frame_durations_ms) {
+        (Some(_), Some(_)) => {
+            return Err(invalid(
+                format!(
+                    "sequence `{}` must not specify both fps and frame_durations_ms",
+                    spec.name
+                ),
+                "frame_durations_ms",
+                "timing_conflict",
+            )
+            .with_detail("sequence_index", sequence_index as u64));
+        }
+        (None, None) => {
+            return Err(invalid(
+                format!(
+                    "sequence `{}` requires fps or frame_durations_ms",
+                    spec.name
+                ),
+                "fps",
+                "timing_required",
+            )
+            .with_detail("sequence_index", sequence_index as u64));
+        }
+        (Some(fps), None) => {
+            if !fps.is_finite() || fps <= 0.0 || fps > 1000.0 {
+                return Err(invalid(
+                    format!(
+                        "sequence `{}` fps must be a positive finite number <= 1000",
+                        spec.name
+                    ),
+                    "fps",
+                    "invalid_fps",
+                )
+                .with_detail("sequence_index", sequence_index as u64));
+            }
+            (Some(fps), None)
+        }
+        (None, Some(durations)) => {
+            if durations.is_empty() || durations.len() != spec.frames.len() {
+                return Err(invalid(
+                    format!(
+                        "sequence `{}` frame_durations_ms must have one entry per playback frame",
+                        spec.name
+                    ),
+                    "frame_durations_ms",
+                    "frame_durations_length_mismatch",
+                )
+                .with_detail("sequence_index", sequence_index as u64)
+                .with_detail("expected", spec.frames.len() as u64)
+                .with_detail("actual", durations.len() as u64));
+            }
+            if let Some((position, _)) = durations.iter().enumerate().find(|(_, d)| **d == 0) {
+                return Err(invalid(
+                    format!(
+                        "sequence `{}` frame_durations_ms entries must be greater than zero",
+                        spec.name
+                    ),
+                    "frame_durations_ms",
+                    "invalid_frame_duration",
+                )
+                .with_detail("sequence_index", sequence_index as u64)
+                .with_detail("position", position as u64));
+            }
+            (None, Some(durations.clone()))
+        }
     };
-    if !fps.is_finite() || fps <= 0.0 || fps > 1000.0 {
-        return Err(invalid(
-            format!(
-                "sequence `{}` fps must be a positive finite number <= 1000",
-                spec.name
-            ),
-            "fps",
-            "invalid_fps",
-        )
-        .with_detail("sequence_index", sequence_index as u64));
-    }
     Ok(SequenceView {
         name: spec.name.clone(),
         frames: spec.frames.clone(),
-        fps: Some(fps),
-        frame_durations_ms: None,
+        fps,
+        frame_durations_ms,
         loop_play: spec.loop_play,
         pivot: spec.pivot,
     })
 }
 
-/// Recomputes the summary of a stored version's frame map and sequences.
+fn collect_sequence_warnings(
+    frames: &[FrameView],
+    sequences: &[SequenceView],
+    warnings: &mut Vec<ImportWarning>,
+) {
+    for (sequence_index, sequence) in sequences.iter().enumerate() {
+        let empty_in_sequence: Vec<String> = {
+            let mut seen = BTreeSet::new();
+            sequence
+                .frames
+                .iter()
+                .filter(|key| {
+                    frames
+                        .iter()
+                        .find(|frame| &frame.key == *key)
+                        .is_some_and(|frame| frame.empty)
+                })
+                .filter(|key| seen.insert((*key).clone()))
+                .cloned()
+                .collect()
+        };
+        if !empty_in_sequence.is_empty() {
+            let mut warning = ImportWarning::new(
+                "sequence_includes_empty_frame",
+                format!(
+                    "sequence `{}` references confirmed empty frame slots",
+                    sequence.name
+                ),
+            );
+            warning
+                .details
+                .insert("sequence".to_string(), serde_json::json!(sequence.name));
+            warning.details.insert(
+                "frame_keys".to_string(),
+                serde_json::json!(empty_in_sequence),
+            );
+            warning.details.insert(
+                "sequence_index".to_string(),
+                serde_json::json!(sequence_index),
+            );
+            warnings.push(warning);
+        }
+    }
+    let referenced: BTreeSet<&str> = sequences
+        .iter()
+        .flat_map(|sequence| sequence.frames.iter().map(String::as_str))
+        .collect();
+    let default_sequence_name = select_default_sequence(sequences).name.clone();
+    for frame in frames {
+        if frame.empty && !referenced.contains(frame.key.as_str()) {
+            let mut warning = ImportWarning::new(
+                "empty_slot_not_in_sequence",
+                format!(
+                    "empty frame slot `{}` is not referenced by any sequence",
+                    frame.key
+                ),
+            );
+            warning
+                .details
+                .insert("frame_key".to_string(), serde_json::json!(frame.key));
+            warning.details.insert(
+                "sequence".to_string(),
+                serde_json::json!(default_sequence_name),
+            );
+            warnings.push(warning);
+        }
+    }
+}
+
+fn select_default_sequence(sequences: &[SequenceView]) -> &SequenceView {
+    sequences
+        .iter()
+        .find(|sequence| sequence.name == "default")
+        .unwrap_or(&sequences[0])
+}
+
+/// Computes the summary of a stored version's frame map and sequences.
 pub fn summarize(
     frame_map: &FrameMapView,
     sequences: &[SequenceView],
@@ -546,20 +909,28 @@ pub fn summarize(
 ) -> FrameStructureSummary {
     let slot_count = frame_map.frames.len() as u32;
     let empty_slot_count = frame_map.frames.iter().filter(|frame| frame.empty).count() as u32;
-    let cell_width = common_dimension(&frame_map.frames, |rect| rect.width).or_else(|| {
-        if frame_map.mode == FrameStructureMode::Single {
-            frame_map.frames.first().map(|frame| frame.rect.width)
-        } else {
-            None
-        }
-    });
-    let cell_height = common_dimension(&frame_map.frames, |rect| rect.height).or_else(|| {
-        if frame_map.mode == FrameStructureMode::Single {
-            frame_map.frames.first().map(|frame| frame.rect.height)
-        } else {
-            None
-        }
-    });
+    let cell_width =
+        common_dimension(&frame_map.frames, |frame| frame.frame_size().width).or_else(|| {
+            if frame_map.mode == FrameStructureMode::Single {
+                frame_map
+                    .frames
+                    .first()
+                    .map(|frame| frame.frame_size().width)
+            } else {
+                None
+            }
+        });
+    let cell_height = common_dimension(&frame_map.frames, |frame| frame.frame_size().height)
+        .or_else(|| {
+            if frame_map.mode == FrameStructureMode::Single {
+                frame_map
+                    .frames
+                    .first()
+                    .map(|frame| frame.frame_size().height)
+            } else {
+                None
+            }
+        });
     let selected = default_sequence
         .and_then(|name| sequences.iter().find(|sequence| sequence.name == name))
         .or_else(|| {
@@ -568,15 +939,18 @@ pub fn summarize(
                 .find(|sequence| sequence.name == "default")
                 .or_else(|| sequences.first())
         });
-    let (playback_frame_count, fps, loop_play, default_name) = match selected {
-        Some(sequence) => (
-            Some(sequence.frames.len() as u32),
-            sequence.fps,
-            Some(sequence.loop_play),
-            Some(sequence.name.clone()),
-        ),
-        None => (None, None, None, None),
-    };
+    let (playback_frame_count, fps, frame_durations_ms, total_duration_ms, loop_play, default_name) =
+        match selected {
+            Some(sequence) => (
+                Some(sequence.frames.len() as u32),
+                sequence.fps,
+                sequence.frame_durations_ms.clone(),
+                sequence_total_duration_ms(sequence),
+                Some(sequence.loop_play),
+                Some(sequence.name.clone()),
+            ),
+            None => (None, None, None, None, None, None),
+        };
     let _ = default_sequence;
     FrameStructureSummary {
         mode: frame_map.mode,
@@ -586,15 +960,32 @@ pub fn summarize(
         cell_height,
         playback_frame_count,
         fps,
+        frame_durations_ms,
+        total_duration_ms,
         loop_play,
         default_sequence: default_name,
     }
 }
 
-fn common_dimension(frames: &[FrameView], extract: impl Fn(&Rect) -> u32) -> Option<u32> {
+fn sequence_total_duration_ms(sequence: &SequenceView) -> Option<f64> {
+    if let Some(fps) = sequence.fps
+        && fps > 0.0
+        && fps.is_finite()
+    {
+        return Some(sequence.frames.len() as f64 * 1000.0 / fps);
+    }
+    sequence.frame_durations_ms.as_ref().map(|durations| {
+        durations
+            .iter()
+            .map(|duration| *duration as u64)
+            .sum::<u64>() as f64
+    })
+}
+
+fn common_dimension(frames: &[FrameView], extract: impl Fn(&FrameView) -> u32) -> Option<u32> {
     let first = frames.first()?;
-    let value = extract(&first.rect);
-    if frames.iter().all(|frame| extract(&frame.rect) == value) {
+    let value = extract(first);
+    if frames.iter().all(|frame| extract(frame) == value) {
         Some(value)
     } else {
         None

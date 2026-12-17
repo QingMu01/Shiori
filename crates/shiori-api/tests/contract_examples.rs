@@ -1005,3 +1005,166 @@ fn search_facets_previews_content_dtos() {
     }));
     assert_eq!(content_params.max_bytes, Some(1048576));
 }
+
+#[test]
+fn frame_modes_multifile_and_playback_dtos() {
+    let manifest: ImportManifest = roundtrip(json!({
+        "items": [{
+            "source": "page1.png",
+            "files": [
+                { "role": "attachment", "source": "page2.png", "name": "page2.png" },
+                { "role": "texture", "source": "page3.png" }
+            ],
+            "metadata": { "title": "显式帧" },
+            "frame_structure": {
+                "mode": "explicit",
+                "frames": [
+                    {
+                        "key": "f00",
+                        "source_file": "primary",
+                        "rect": { "x": 0, "y": 0, "width": 8, "height": 12 },
+                        "rotated": true,
+                        "trim": { "x": 1, "y": 2, "width": 12, "height": 8 },
+                        "source_size": { "width": 20, "height": 16 },
+                        "pivot": { "x": 10, "y": 8 },
+                        "empty": false
+                    },
+                    { "key": "f01", "rect": { "x": 0, "y": 0, "width": 4, "height": 4 }, "empty": true }
+                ],
+                "sequences": [{
+                    "name": "default",
+                    "frames": ["f00", "f01"],
+                    "frame_durations_ms": [100, 250],
+                    "loop": true,
+                    "pivot": { "x": 10, "y": 8 }
+                }]
+            }
+        }]
+    }));
+    let explicit = manifest.items[0]
+        .frame_structure
+        .as_ref()
+        .unwrap()
+        .frames
+        .as_ref()
+        .unwrap();
+    assert_eq!(explicit[0].rotated, Some(true));
+    assert_eq!(
+        explicit[0].source_size,
+        Some(Size {
+            width: 20,
+            height: 16
+        })
+    );
+    assert_eq!(explicit[0].pivot, Some(Point { x: 10, y: 8 }));
+    assert_eq!(
+        manifest.items[0].files.as_ref().unwrap()[1].role,
+        FileRole::Texture
+    );
+
+    let replace_params: ReplaceContentParams = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "expected_version": "018f4c2a-0000-7000-8000-000000000002",
+        "root_id": "018f4c2a-0000-7000-8000-0000000000aa",
+        "source": "page1.png",
+        "files": [{ "role": "attachment", "source": "page2.png" }],
+        "frame_structure": {
+            "mode": "files",
+            "frames": [
+                { "key": "p0", "source_file": "primary", "rect": { "x": 0, "y": 0, "width": 8, "height": 8 } },
+                { "key": "p1", "source_file": "attachment" }
+            ],
+            "sequences": [{
+                "name": "default",
+                "frames": ["p0", "p1"],
+                "frame_durations_ms": [80, 120],
+                "loop": false
+            }]
+        },
+        "dry_run": true
+    }));
+    assert_eq!(replace_params.files.as_ref().unwrap().len(), 1);
+
+    let facts = json!({
+        "mime": "image/png",
+        "size_bytes": 1234,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_width": 32,
+        "source_height": 16,
+        "has_alpha_channel": true,
+        "total_pixel_count": 512,
+        "transparent_pixel_count": 0,
+        "is_fully_opaque": true
+    });
+    let file_ref: FileRefView = roundtrip(json!({
+        "role": "attachment",
+        "name": "page2.png",
+        "mime": "image/png",
+        "blob_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "size_bytes": 1234,
+        "technical_facts": facts
+    }));
+    assert_eq!(file_ref.technical_facts.as_ref().unwrap().source_width, 32);
+
+    let summary: FrameStructureSummary = roundtrip(json!({
+        "mode": "explicit",
+        "slot_count": 2,
+        "empty_slot_count": 1,
+        "cell_width": 20,
+        "cell_height": 16,
+        "playback_frame_count": 2,
+        "frame_durations_ms": [100, 250],
+        "total_duration_ms": 350.0,
+        "loop": true,
+        "default_sequence": "default"
+    }));
+    assert_eq!(summary.total_duration_ms, Some(350.0));
+
+    let manifest_preview: PreviewManifest = roundtrip(json!({
+        "preview_id": "pv_0123456789abcdef0123456789abcdef",
+        "kind": "frame",
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "version_id": "018f4c2a-0000-7000-8000-000000000002",
+        "background": "light",
+        "width": 36,
+        "height": 48,
+        "processor": { "id": "shiori-frame-preview", "version": "1" },
+        "frames": [{
+            "index": 0,
+            "label": 1,
+            "frame_key": "f00",
+            "empty": false,
+            "source_rect": { "x": 0, "y": 0, "width": 8, "height": 12 },
+            "preview_rect": { "x": 8, "y": 24, "width": 20, "height": 16 },
+            "fingerprint": "fp1_example",
+            "pixel_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "source_file": "primary",
+            "rotated": true,
+            "trim": { "x": 1, "y": 2, "width": 12, "height": 8 },
+            "source_size": { "width": 20, "height": 16 },
+            "pivot": { "x": 10, "y": 8 }
+        }]
+    }));
+    assert_eq!(
+        manifest_preview.frames[0].source_file,
+        Some(FileRole::Primary)
+    );
+
+    let facts_card: SearchFacts = roundtrip(json!({
+        "source_width": 32,
+        "source_height": 16,
+        "cell_width": 20,
+        "cell_height": 16,
+        "frame_structure_mode": "files",
+        "slot_count": 2,
+        "empty_slot_count": 0,
+        "playback_frame_count": 2,
+        "frame_durations_ms": [80, 120],
+        "total_duration_ms": 200.0,
+        "loop": false,
+        "has_alpha_channel": true,
+        "transparent_pixel_count": 0,
+        "is_fully_opaque": true
+    }));
+    assert_eq!(facts_card.total_duration_ms, Some(200.0));
+}

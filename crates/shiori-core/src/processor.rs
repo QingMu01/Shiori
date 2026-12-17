@@ -8,7 +8,9 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use shiori_api::{ApiError, ErrorCode, PreviewBackground, PreviewKind, ProcessorRef, Rect};
+use shiori_api::{
+    ApiError, ErrorCode, FileRole, PreviewBackground, PreviewKind, ProcessorRef, Rect, Size,
+};
 
 use crate::media::{MAX_SOURCE_DIMENSION, MAX_SOURCE_PIXELS};
 
@@ -58,6 +60,7 @@ pub struct FrameLayoutInput {
     pub frame_key: String,
     pub empty: bool,
     pub source_rect: Rect,
+    pub display_size: Size,
 }
 
 #[derive(Debug, Clone)]
@@ -65,8 +68,6 @@ pub struct LayoutRequest {
     pub kind: PreviewKind,
     pub background: PreviewBackground,
     pub columns: u32,
-    pub source_width: u32,
-    pub source_height: u32,
     pub frames: Vec<FrameLayoutInput>,
 }
 
@@ -81,8 +82,18 @@ pub struct PreviewLayout {
 pub struct RenderFrame {
     pub label: u32,
     pub empty: bool,
+    pub source_file: FileRole,
     pub source_rect: Rect,
     pub preview_rect: Rect,
+    pub rotated: bool,
+    pub trim: Option<Rect>,
+}
+
+pub struct RenderSource<'a> {
+    pub role: FileRole,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
 }
 
 pub struct RenderRequest<'a> {
@@ -90,9 +101,7 @@ pub struct RenderRequest<'a> {
     pub background: PreviewBackground,
     pub layout: &'a PreviewLayout,
     pub frames: Vec<RenderFrame>,
-    pub source_width: u32,
-    pub source_height: u32,
-    pub source_rgba: &'a [u8],
+    pub sources: Vec<RenderSource<'a>>,
 }
 
 pub trait FramePreviewProcessor: Send + Sync {
@@ -134,13 +143,13 @@ pub fn compute_layout(
     let cell_width = request
         .frames
         .iter()
-        .map(|frame| frame.source_rect.width)
+        .map(|frame| frame.display_size.width)
         .max()
         .unwrap_or(0);
     let cell_height = request
         .frames
         .iter()
-        .map(|frame| frame.source_rect.height)
+        .map(|frame| frame.display_size.height)
         .max()
         .unwrap_or(0);
     if cell_width == 0 || cell_height == 0 {
@@ -178,12 +187,12 @@ pub fn compute_layout(
         let row = (index as u64) / columns;
         let x = margin + col * (cell_w + gap);
         let y = margin + row * (label_height + cell_h + gap) + label_height;
-        let source_rect = request.frames[index].source_rect;
+        let display = request.frames[index].display_size;
         frames.push(Rect {
             x: x as u32,
             y: y as u32,
-            width: source_rect.width,
-            height: source_rect.height,
+            width: display.width,
+            height: display.height,
         });
     }
     Ok(PreviewLayout {
@@ -293,6 +302,76 @@ fn draw_label(
     }
 }
 
+/// Composes one frame's straight-alpha RGBA8 pixel canvas of size
+/// `display_width x display_height`: extracts `source_rect`, rotates it 90
+/// degrees clockwise when requested, and places it at `trim` or `(0,0)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compose_frame_pixels(
+    source_rgba: &[u8],
+    source_width: u32,
+    source_height: u32,
+    source_rect: Rect,
+    rotated: bool,
+    trim: Option<Rect>,
+    display_width: u32,
+    display_height: u32,
+) -> Result<Vec<u8>, ApiError> {
+    if source_rgba.len() < (source_width as usize) * (source_height as usize) * 4 {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "source pixel buffer is truncated",
+        ));
+    }
+    if source_rect.x as u64 + source_rect.width as u64 > source_width as u64
+        || source_rect.y as u64 + source_rect.height as u64 > source_height as u64
+    {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "preview frame rect is outside source bounds",
+        ));
+    }
+    let content_width = if rotated {
+        source_rect.height
+    } else {
+        source_rect.width
+    };
+    let content_height = if rotated {
+        source_rect.width
+    } else {
+        source_rect.height
+    };
+    let offset_x = trim.map(|rect| rect.x).unwrap_or(0);
+    let offset_y = trim.map(|rect| rect.y).unwrap_or(0);
+    if offset_x as u64 + content_width as u64 > display_width as u64
+        || offset_y as u64 + content_height as u64 > display_height as u64
+    {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "frame content does not fit the display canvas",
+        ));
+    }
+    let mut canvas = vec![0u8; (display_width as usize) * (display_height as usize) * 4];
+    for y in 0..source_rect.height {
+        for x in 0..source_rect.width {
+            let sx = source_rect.x + x;
+            let sy = source_rect.y + y;
+            let src_index = ((sy as usize) * (source_width as usize) + sx as usize) * 4;
+            let pixel = &source_rgba[src_index..src_index + 4];
+            let (dx, dy) = if rotated {
+                (source_rect.height - 1 - y, x)
+            } else {
+                (x, y)
+            };
+            let canvas_x = offset_x + dx;
+            let canvas_y = offset_y + dy;
+            let dst_index =
+                ((canvas_y as usize) * (display_width as usize) + canvas_x as usize) * 4;
+            canvas[dst_index..dst_index + 4].copy_from_slice(pixel);
+        }
+    }
+    Ok(canvas)
+}
+
 fn render_layout_png(
     params: LayoutParams,
     request: &RenderRequest<'_>,
@@ -311,24 +390,24 @@ fn render_layout_png(
             "pixel_limit_exceeded",
         ));
     }
-    if request.source_rgba.len()
-        < (request.source_width as usize) * (request.source_height as usize) * 4
-    {
-        return Err(ApiError::new(
-            ErrorCode::Internal,
-            "source pixel buffer is truncated",
-        ));
+    for source in &request.sources {
+        if source.rgba.len() < (source.width as usize) * (source.height as usize) * 4 {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "source pixel buffer is truncated",
+            ));
+        }
     }
     let cell_width = request
         .frames
         .iter()
-        .map(|frame| frame.source_rect.width)
+        .map(|frame| frame.preview_rect.width)
         .max()
         .unwrap_or(0);
     let cell_height = request
         .frames
         .iter()
-        .map(|frame| frame.source_rect.height)
+        .map(|frame| frame.preview_rect.height)
         .max()
         .unwrap_or(0);
     let columns = if request.kind == PreviewKind::Filmstrip {
@@ -378,18 +457,32 @@ fn render_layout_png(
         if frame.empty {
             continue;
         }
-        let src = frame.source_rect;
+        let Some(source) = request
+            .sources
+            .iter()
+            .find(|source| source.role == frame.source_file)
+        else {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "preview frame references a missing source file",
+            ));
+        };
         let dst = frame.preview_rect;
-        for y in 0..src.height {
-            for x in 0..src.width {
-                let sx = src.x + x;
-                let sy = src.y + y;
-                if sx >= request.source_width || sy >= request.source_height {
-                    continue;
-                }
-                let src_index = ((sy as usize) * (request.source_width as usize) + sx as usize) * 4;
-                let source = &request.source_rgba[src_index..src_index + 4];
-                let a = source[3] as u32;
+        let canvas = compose_frame_pixels(
+            source.rgba,
+            source.width,
+            source.height,
+            frame.source_rect,
+            frame.rotated,
+            frame.trim,
+            dst.width,
+            dst.height,
+        )?;
+        for y in 0..dst.height {
+            for x in 0..dst.width {
+                let canvas_index = ((y as usize) * (dst.width as usize) + x as usize) * 4;
+                let pixel = &canvas[canvas_index..canvas_index + 4];
+                let a = pixel[3] as u32;
                 if a == 0 {
                     continue;
                 }
@@ -401,7 +494,7 @@ fn render_layout_png(
                 let dst_index = ((dy as usize) * (width as usize) + dx as usize) * 4;
                 let inv = 255 - a;
                 for channel in 0..3 {
-                    let src_c = source[channel] as u32;
+                    let src_c = pixel[channel] as u32;
                     let dst_c = image[dst_index + channel] as u32;
                     let blended = (src_c * a + dst_c * inv + 127) / 255;
                     image[dst_index + channel] = blended.min(255) as u8;

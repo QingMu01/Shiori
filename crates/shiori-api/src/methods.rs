@@ -191,18 +191,54 @@ pub struct ImportManifest {
     pub items: Vec<ImportManifestItem>,
 }
 
+/// Additional FileRef input for multi-file versions. The primary file always
+/// comes from `source`; `role` must not be `primary` and roles must be unique.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileSpec {
+    pub role: FileRole,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportManifestItem {
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<FileSpec>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<MetadataFields>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_structure: Option<FrameStructureSpec>,
 }
 
+/// One input frame for `explicit` / `files` modes. Normalization fills
+/// `source_file` (default `primary`), `empty` (default `false`) and, for
+/// `files`, a missing `rect` (full referenced file).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameSpec {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<FileRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_size: Option<Size>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty: Option<bool>,
+}
+
 /// Input frame structure for `assets.import.plan`, `assets.import.commit` and
-/// `assets.replace_content`. Normalization accepts `single` and `grid`.
+/// `assets.replace_content`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrameStructureSpec {
@@ -211,6 +247,8 @@ pub struct FrameStructureSpec {
     pub grid: Option<GridSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_keys: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<Vec<FrameSpec>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequences: Option<Vec<SequenceSpec>>,
 }
@@ -261,6 +299,8 @@ pub struct ImportDraftItem {
     pub source_sha256: String,
     pub size_bytes: u64,
     pub technical_facts: TechnicalFacts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_refs: Vec<FileRefView>,
     pub frame_map: FrameMapView,
     pub sequences: Vec<SequenceView>,
     pub frame_structure_summary: FrameStructureSummary,
@@ -430,6 +470,8 @@ pub struct ReplaceContentParams {
     pub root_id: String,
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<FileSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_structure: Option<FrameStructureSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
@@ -441,6 +483,8 @@ pub struct ReplaceContentParams {
 pub struct PlannedVersion {
     pub asset_class: AssetClass,
     pub technical_facts: TechnicalFacts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_refs: Vec<FileRefView>,
     pub frame_map: FrameMapView,
     pub sequences: Vec<SequenceView>,
     pub frame_structure_summary: FrameStructureSummary,
@@ -665,6 +709,10 @@ pub struct SearchFacts {
     pub playback_frame_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_durations_ms: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_duration_ms: Option<f64>,
     #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
     pub loop_play: Option<bool>,
     pub has_alpha_channel: bool,

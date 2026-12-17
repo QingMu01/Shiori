@@ -9,9 +9,7 @@ use std::path::Path;
 
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
-use shiori_api::{
-    ApiError, ErrorCode, FrameStructureMode, PreviewBackground, PreviewKind, ProcessingState,
-};
+use shiori_api::{ApiError, FrameStructureMode, PreviewBackground, PreviewKind, ProcessingState};
 
 use crate::auth::sha256_hex;
 use crate::db;
@@ -306,32 +304,22 @@ fn compute_outputs(
     }
 }
 
-struct PreviewSourceData {
-    asset_id: String,
-    version_id: String,
-    blob_sha256: String,
-    technical_facts: shiori_api::TechnicalFacts,
-    frame_map: shiori_api::FrameMapView,
-    sequences: Vec<shiori_api::SequenceView>,
-    default_sequence: Option<String>,
-}
-
 fn load_version_for_preview(
     state: &CoreState,
     version_id: &str,
-) -> Result<Option<PreviewSourceData>, ApiError> {
+) -> Result<Option<crate::assets::VersionRow>, ApiError> {
     let conn = state.db.lock();
-    let row: Option<(String, String, String)> = db::map_db(
-        "derived preview version read",
+    let lifecycle: Option<String> = db::map_db(
+        "derived preview lifecycle read",
         conn.query_row(
-            "SELECT a.asset_class, a.asset_id, a.lifecycle FROM asset_versions v
+            "SELECT a.lifecycle FROM asset_versions v
              JOIN assets a ON a.asset_id = v.asset_id WHERE v.version_id = ?1",
             params![version_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| row.get(0),
         )
         .optional(),
     )?;
-    let Some((_asset_class, asset_id, lifecycle)) = row else {
+    let Some(lifecycle) = lifecycle else {
         return Ok(None);
     };
     if lifecycle == "purged" {
@@ -340,22 +328,14 @@ fn load_version_for_preview(
     let Some(version) = crate::assets::load_version(&conn, version_id)? else {
         return Ok(None);
     };
-    let Some(primary) = version
+    if !version
         .file_refs
         .iter()
-        .find(|file_ref| file_ref.role == shiori_api::FileRole::Primary)
-    else {
+        .any(|file_ref| file_ref.role == shiori_api::FileRole::Primary)
+    {
         return Ok(None);
-    };
-    Ok(Some(PreviewSourceData {
-        asset_id,
-        version_id: version.version_id,
-        blob_sha256: primary.blob_sha256.clone(),
-        technical_facts: version.technical_facts,
-        frame_map: version.frame_map,
-        sequences: version.sequences,
-        default_sequence: version.default_sequence,
-    }))
+    }
+    Ok(Some(version))
 }
 
 fn compute_preview_outputs(
@@ -367,28 +347,17 @@ fn compute_preview_outputs(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let Some(source) = load_version_for_preview(state, &version_id)? else {
+    let Some(version) = load_version_for_preview(state, &version_id)? else {
         return Ok(Vec::new());
     };
-    let pixels = crate::media::decode_blob_png(&crate::blob::blob_path(
-        state.library.root(),
-        &source.blob_sha256,
-    ))?;
-    if pixels.width != source.technical_facts.source_width
-        || pixels.height != source.technical_facts.source_height
-    {
-        return Err(ApiError::new(
-            ErrorCode::Internal,
-            "blob dimensions do not match version technical facts",
-        ));
-    }
+    let files = preview::load_version_preview_files(state.library.root(), &version)?;
     let mut selections: Vec<(PreviewKind, PreviewSelection)> = Vec::new();
-    match source.frame_map.mode {
+    match version.frame_map.mode {
         FrameStructureMode::Single => {
             let selection = preview::select_frames(
-                &source.frame_map,
-                &source.sequences,
-                source.default_sequence.as_deref(),
+                &version.frame_map,
+                &version.sequences,
+                version.default_sequence.as_deref(),
                 PreviewKind::Frame,
                 None,
                 None,
@@ -398,20 +367,20 @@ fn compute_preview_outputs(
         }
         _ => {
             let overlay = preview::select_frames(
-                &source.frame_map,
-                &source.sequences,
-                source.default_sequence.as_deref(),
+                &version.frame_map,
+                &version.sequences,
+                version.default_sequence.as_deref(),
                 PreviewKind::SlotOverlay,
                 None,
                 None,
                 None,
             )?;
             selections.push((PreviewKind::SlotOverlay, overlay));
-            if !source.sequences.is_empty() {
+            if !version.sequences.is_empty() {
                 let filmstrip = preview::select_frames(
-                    &source.frame_map,
-                    &source.sequences,
-                    source.default_sequence.as_deref(),
+                    &version.frame_map,
+                    &version.sequences,
+                    version.default_sequence.as_deref(),
                     PreviewKind::Filmstrip,
                     None,
                     None,
@@ -425,11 +394,8 @@ fn compute_preview_outputs(
     for (kind, selection) in selections {
         let processor = processor::selected_processor(kind)?;
         let input = PreviewInput {
-            asset_id: source.asset_id.clone(),
-            version_id: source.version_id.clone(),
-            blob_sha256: source.blob_sha256.clone(),
-            source_width: source.technical_facts.source_width,
-            source_height: source.technical_facts.source_height,
+            asset_id: version.asset_id.clone(),
+            version_id: version.version_id.clone(),
             kind,
             background: PreviewBackground::Checkerboard,
             sequence: selection.sequence,
@@ -438,18 +404,18 @@ fn compute_preview_outputs(
             columns: selection.columns,
             processor: processor.clone(),
             draft: None,
-            source_pixels: &pixels,
+            files: &files,
         };
         let plan = preview::plan_preview(&input)?;
-        let bytes = preview::render_plan_png(&plan, &pixels)?;
+        let bytes = preview::render_plan_png(&plan, &files)?;
         let manifest_json = serde_json::to_string(&plan.manifest)
             .map_err(|error| db::internal_error("preview manifest encode", error))?;
         outputs.push(DerivedOutputFile {
             relative_path: preview::preview_relative_path(&plan.manifest.preview_id),
             bytes,
             cache_key: plan.manifest.preview_id.clone(),
-            asset_id: Some(source.asset_id.clone()),
-            version_id: Some(source.version_id.clone()),
+            asset_id: Some(version.asset_id.clone()),
+            version_id: Some(version.version_id.clone()),
             processor_id: plan.manifest.processor.id.clone(),
             processor_version: plan.manifest.processor.version.clone(),
             output_kind: "preview".to_string(),

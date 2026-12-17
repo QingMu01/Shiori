@@ -1119,7 +1119,9 @@ fn list_facets_get_job_isolation_unknown_tools_and_validation() {
                 grid: None,
                 empty_keys: None,
                 sequences: None,
+                frames: None,
             }),
+            files: None,
         }],
     };
     let plan = worker_client
@@ -1341,7 +1343,9 @@ fn resource_read_rejects_content_larger_than_limit() {
                 grid: None,
                 empty_keys: None,
                 sequences: None,
+                frames: None,
             }),
+            files: None,
         }],
     };
     let (_job_id, items) = commit_manifest(&mut admin, &root_id, manifest);

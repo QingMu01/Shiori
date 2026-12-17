@@ -151,6 +151,7 @@ fn single_spec() -> FrameStructureSpec {
         grid: None,
         empty_keys: None,
         sequences: None,
+        frames: None,
     }
 }
 
@@ -338,6 +339,7 @@ fn frame_structure_normalizes_grids_keys_warnings_and_errors() {
         grid: Some(samples::grid_spec()),
         empty_keys: None,
         sequences: None,
+        frames: None,
     };
     let err = frames::normalize_frame_structure(&single_with_grid, 64, 64).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidRequest);
@@ -402,6 +404,7 @@ fn frame_structure_normalizes_grids_keys_warnings_and_errors() {
             order: shiori_api::FrameOrder::RowMajor,
         }),
         empty_keys: None,
+        frames: None,
         sequences: Some(vec![shiori_api::SequenceSpec {
             name: "default".to_string(),
             frames: vec!["f00".to_string()],
@@ -432,6 +435,7 @@ fn frame_structure_normalizes_grids_keys_warnings_and_errors() {
             order: shiori_api::FrameOrder::RowMajor,
         }),
         empty_keys: None,
+        frames: None,
         sequences: Some(vec![shiori_api::SequenceSpec {
             name: "default".to_string(),
             frames: vec!["f000".to_string(), "f100".to_string()],
@@ -468,17 +472,25 @@ fn frame_structure_normalizes_grids_keys_warnings_and_errors() {
     let mut durations = spec_a.clone();
     durations.sequences.as_mut().unwrap()[0].frame_durations_ms = Some(vec![100]);
     let err = frames::normalize_frame_structure(&durations, 256, 128).unwrap_err();
-    assert_eq!(err.code, ErrorCode::UnsupportedType);
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        err.details.get("reason").and_then(Value::as_str),
+        Some("timing_conflict")
+    );
     for mode in [FrameStructureMode::Explicit, FrameStructureMode::Files] {
         let spec = FrameStructureSpec {
             mode,
             grid: None,
             empty_keys: None,
             sequences: None,
+            frames: None,
         };
         let err = frames::normalize_frame_structure(&spec, 64, 64).unwrap_err();
-        assert_eq!(err.code, ErrorCode::UnsupportedType);
-        assert!(err.details.contains_key("mode"));
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            err.details.get("reason").and_then(Value::as_str),
+            Some("missing_field")
+        );
     }
 }
 
@@ -629,6 +641,7 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
+                files: None,
             },
             None,
         )
@@ -1626,6 +1639,7 @@ fn derived_pause_and_resume_gate_outbox_consumer() {
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
+                files: None,
             },
             None,
         )
@@ -1736,6 +1750,7 @@ fn replace_content_dry_run_warnings_and_permissions() {
         source: "a/upward_burst.png".to_string(),
         frame_structure: None,
         dry_run: None,
+        files: None,
     };
     let denied_ro = expect_api_error(ro_client.assets_replace_content(&base_params, None));
     assert_eq!(denied_ro.code, ErrorCode::CapabilityRequired);
@@ -1907,10 +1922,10 @@ fn replace_content_dry_run_warnings_and_permissions() {
         None,
     );
     let err = expect_api_error(generic_bad);
-    assert_eq!(err.code, ErrorCode::UnsupportedType);
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
     assert_eq!(
-        err.details.get("mode").and_then(Value::as_str),
-        Some("explicit")
+        err.details.get("reason").and_then(Value::as_str),
+        Some("missing_field")
     );
 
     let out_of_bounds = fw_client.call_value(
@@ -2051,6 +2066,7 @@ fn concurrent_replace_conflicts_and_versions_preserve_history() {
         source: "a/upward_burst.png".to_string(),
         frame_structure: None,
         dry_run: None,
+        files: None,
     };
     let results = std::thread::scope(|scope| {
         let handles: Vec<_> = [s1.token.clone(), s2.token.clone()]
@@ -2253,6 +2269,7 @@ fn idempotency_scopes_expiry_and_dry_run_consumption() {
         source: "a/upward_burst.png".to_string(),
         frame_structure: None,
         dry_run: None,
+        files: None,
     };
     let replaced = fw_client
         .assets_replace_content(&replace_params, Some("expire-key"))
@@ -2360,6 +2377,7 @@ fn fault_import_after_blob_staged_before_tx_leaves_orphan_for_gc() {
             source: "a/upward_burst.png".to_string(),
             frame_structure: None,
             dry_run: None,
+            files: None,
         },
         Some("blob-fault"),
     );
@@ -2442,6 +2460,7 @@ fn running_staging_tmp_file_survives_admin_gc() {
         source: "a/upward_burst.png".to_string(),
         frame_structure: None,
         dry_run: None,
+        files: None,
     };
     let handle = std::thread::spawn(move || {
         let mut client = ApiClient::connect_admin(&runtime_for_thread).expect("admin connection");
@@ -2518,6 +2537,7 @@ fn placed_uncommitted_blob_survives_admin_and_automatic_gc() {
         source: "a/upward_burst.png".to_string(),
         frame_structure: None,
         dry_run: None,
+        files: None,
     };
     let handle = std::thread::spawn(move || {
         let mut client = ApiClient::connect_admin(&runtime_for_thread).expect("admin connection");
@@ -2596,6 +2616,7 @@ fn fault_tx_after_authority_writes_before_commit_rolls_back_everything() {
             source: "a/upward_burst.png".to_string(),
             frame_structure: None,
             dry_run: None,
+            files: None,
         },
         Some("tx-fault"),
     );
@@ -2674,6 +2695,7 @@ fn fault_tx_after_authority_writes_before_commit_rolls_back_everything() {
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
+                files: None,
             },
             Some("tx-fault"),
         )
@@ -2712,6 +2734,7 @@ fn fault_response_after_commit_before_send_replays_same_version() {
         source: "a/upward_burst.png".to_string(),
         frame_structure: None,
         dry_run: None,
+        files: None,
     };
     let _ = admin.assets_replace_content(&params, Some("resp-key"));
     let status = proc
@@ -2859,6 +2882,7 @@ fn fault_derived_after_output_write_before_ack_replays_single_output() {
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
+                files: None,
             },
             None,
         )
@@ -2984,6 +3008,7 @@ fn slow_derived_task_does_not_block_queries_or_short_commands() {
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
+                files: None,
             },
             None,
         )
@@ -3532,6 +3557,7 @@ fn gc_keeps_blobs_referenced_by_active_assets_and_collects_after_purge() {
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
+                files: None,
             },
             None,
         )
@@ -3705,7 +3731,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
 
     let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
     let info = admin.server_info().expect("server info after migration");
-    assert_eq!(info.library_schema_version, 4);
+    assert_eq!(info.library_schema_version, 5);
     assert_eq!(info.library_id, library_id);
     assert_eq!(info.index_generation, 7);
     assert!(info.derived_paused);
@@ -3726,7 +3752,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v1-to-v4-")
+            .starts_with("migration-v1-to-v5-")
     );
     let backup_meta: Value = serde_json::from_slice(
         &fs::read(backup_dir.join("library.json")).expect("backup library.json"),
@@ -3748,7 +3774,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
 
     let meta: Value =
         serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
-    assert_eq!(meta["schema_version"], json!(4));
+    assert_eq!(meta["schema_version"], json!(5));
 
     let mut data_client = ApiClient::connect_data(&runtime, &token).expect("connect legacy token");
     let who = data_client.session_info().expect("legacy session info");
@@ -3777,7 +3803,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(schema_version, 4);
+        assert_eq!(schema_version, 5);
     }
     proc.stop();
 
@@ -3788,7 +3814,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        4
+        5
     );
     let backup_count = fs::read_dir(&backups_root)
         .unwrap()
@@ -3918,7 +3944,7 @@ fn failed_migration_rolls_back_all_pending_steps_and_keeps_v1_library() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v1-to-v4-")
+            .starts_with("migration-v1-to-v5-")
     );
     let backup_db =
         Connection::open(backup_dirs[0].join("catalog.db")).expect("open backup catalog.db");
@@ -3939,7 +3965,7 @@ fn fresh_library_does_not_create_migration_backup() {
             .server_info()
             .expect("fresh library info")
             .library_schema_version,
-        4
+        5
     );
     proc.stop();
     assert!(
@@ -4700,6 +4726,7 @@ fn replace_content_generates_default_preview_while_old_version_stays_readable() 
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
+                files: None,
             },
             None,
         )

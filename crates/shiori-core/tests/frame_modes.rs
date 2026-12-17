@@ -1,0 +1,1912 @@
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde_json::json;
+use shiori_api::{
+    AddImportRootParams, ApiClient, AssetGetRequest, AssetsGetParams, ClientError,
+    ContentReadParams, ErrorCode, FileRole, FileSpec, FrameSpec, FrameStructureMode,
+    FrameStructureSpec, ImportCommitParams, ImportManifest, ImportManifestItem, ImportPlanParams,
+    JobResult, JobStatus, MetadataFields, Point, PreviewBackground, PreviewKind, PreviewReadParams,
+    PreviewsGetParams, Rect, ReplaceContentParams, SearchFilters, SearchParams, SequenceSpec, Size,
+};
+use shiori_core::samples;
+use tempfile::TempDir;
+
+fn core_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_shiori-core"))
+}
+
+struct CoreProc {
+    child: Child,
+    runtime: PathBuf,
+    log: PathBuf,
+    finished: bool,
+}
+
+impl CoreProc {
+    fn start(library: &Path, runtime: &Path, log: &Path) -> (Self, ApiClient) {
+        let file = File::create(log).expect("create core log");
+        let err_file = file.try_clone().expect("clone log file");
+        let child = Command::new(core_bin())
+            .arg("--library")
+            .arg(library)
+            .arg("--runtime-dir")
+            .arg(runtime)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::from(err_file))
+            .spawn()
+            .expect("spawn shiori-core");
+        let mut proc = Self {
+            child,
+            runtime: runtime.to_path_buf(),
+            log: log.to_path_buf(),
+            finished: false,
+        };
+        let client = proc.wait_ready();
+        (proc, client)
+    }
+
+    fn wait_ready(&mut self) -> ApiClient {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait") {
+                self.finished = true;
+                panic!(
+                    "core exited early ({status}); log: {}",
+                    fs::read_to_string(&self.log).unwrap_or_default()
+                );
+            }
+            if let Ok(mut client) = ApiClient::connect_admin(&self.runtime)
+                && client.admin_server_info().is_ok()
+            {
+                return client;
+            }
+            if Instant::now() >= deadline {
+                panic!("core did not become ready in time");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn stop(mut self) {
+        if let Ok(mut client) = ApiClient::connect_admin(&self.runtime) {
+            let _ = client.admin_shutdown();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.child.try_wait().expect("try_wait").is_some() {
+                self.finished = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                self.finished = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for CoreProc {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn expect_api_error<T: std::fmt::Debug>(result: Result<T, ClientError>) -> shiori_api::ApiError {
+    match result {
+        Ok(value) => panic!("expected API error, got {value:?}"),
+        Err(ClientError::Api(error)) => error,
+        Err(other) => panic!("expected API error, got {other:?}"),
+    }
+}
+
+struct Workspace {
+    _tmp: TempDir,
+    library: PathBuf,
+    runtime: PathBuf,
+    log: PathBuf,
+    root: PathBuf,
+}
+
+fn make_workspace() -> Workspace {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let library = tmp.path().join("library");
+    let runtime = tmp.path().join("runtime");
+    let log = tmp.path().join("core.log");
+    let root = tmp.path().join("samples");
+    fs::create_dir_all(&root).expect("samples root");
+    Workspace {
+        _tmp: tmp,
+        library,
+        runtime,
+        log,
+        root,
+    }
+}
+
+fn add_root(admin: &mut ApiClient, root: &Path) -> String {
+    admin
+        .admin_import_root_add(
+            &AddImportRootParams {
+                path: root.to_string_lossy().into_owned(),
+                label: Some("samples".to_string()),
+            },
+            None,
+        )
+        .expect("add import root")
+        .root
+        .root_id
+}
+
+fn get_asset(admin: &mut ApiClient, asset_id: &str) -> shiori_api::AssetView {
+    admin
+        .assets_get(&AssetsGetParams {
+            items: vec![AssetGetRequest {
+                asset_id: asset_id.to_string(),
+                version_id: None,
+            }],
+        })
+        .expect("assets.get")
+        .items[0]
+        .asset
+        .clone()
+        .unwrap()
+}
+
+fn wait_job(admin: &mut ApiClient, job_id: &str) -> shiori_api::JobView {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let job = admin
+            .jobs_get(&shiori_api::GetJobParams {
+                job_id: job_id.to_string(),
+            })
+            .expect("jobs.get");
+        if job.status.is_terminal() {
+            return job;
+        }
+        assert!(Instant::now() < deadline, "job did not finish: {job:?}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn pattern_rgba(width: u32, height: u32, seed: u32) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let r = ((x * 7 + y * 3 + seed * 11) % 241) as u8;
+            let g = ((x * 5 + y * 11 + seed * 13) % 241) as u8;
+            let b = ((x * 13 + y * 17 + seed * 19) % 241) as u8;
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    rgba
+}
+
+fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut output = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut output, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(rgba).expect("png data");
+    }
+    output
+}
+
+fn write_png(root: &Path, relative: &str, width: u32, height: u32, rgba: &[u8]) {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent");
+    }
+    fs::write(path, encode_png(width, height, rgba)).expect("write png");
+}
+
+fn decode_png_rgba(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let decoder = png::Decoder::new(bytes);
+    let mut reader = decoder.read_info().expect("png header");
+    let mut buffer = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buffer).expect("png frame");
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    (
+        info.width,
+        info.height,
+        buffer[..info.buffer_size()].to_vec(),
+    )
+}
+
+fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let index = ((y as usize) * (width as usize) + x as usize) * 4;
+    [
+        rgba[index],
+        rgba[index + 1],
+        rgba[index + 2],
+        rgba[index + 3],
+    ]
+}
+
+fn raw_crop_rgba(rgba: &[u8], width: u32, rect: Rect) -> Vec<u8> {
+    let mut out = Vec::with_capacity((rect.width * rect.height * 4) as usize);
+    for row in 0..rect.height {
+        let start = (((rect.y + row) as usize) * (width as usize) + rect.x as usize) * 4;
+        out.extend_from_slice(&rgba[start..start + rect.width as usize * 4]);
+    }
+    out
+}
+
+fn raw_crop_sha256(rgba: &[u8], width: u32, rect: Rect) -> String {
+    shiori_core::auth::sha256_hex(raw_crop_rgba(rgba, width, rect))
+}
+
+fn compose_expected_canvas(
+    rgba: &[u8],
+    width: u32,
+    rect: Rect,
+    rotated: bool,
+    trim: Option<Rect>,
+    display_width: u32,
+    display_height: u32,
+) -> Vec<u8> {
+    let mut canvas = vec![0u8; (display_width * display_height * 4) as usize];
+    let offset_x = trim.map(|t| t.x).unwrap_or(0);
+    let offset_y = trim.map(|t| t.y).unwrap_or(0);
+    for y in 0..rect.height {
+        for x in 0..rect.width {
+            let src = pixel_at(rgba, width, rect.x + x, rect.y + y);
+            let (dx, dy) = if rotated {
+                (rect.height - 1 - y, x)
+            } else {
+                (x, y)
+            };
+            let index = (((offset_y + dy) as usize) * (display_width as usize)
+                + (offset_x + dx) as usize)
+                * 4;
+            canvas[index..index + 4].copy_from_slice(&src);
+        }
+    }
+    canvas
+}
+
+fn frame_spec(key: &str, rect: Option<Rect>) -> FrameSpec {
+    FrameSpec {
+        key: key.to_string(),
+        source_file: None,
+        rect,
+        rotated: None,
+        trim: None,
+        source_size: None,
+        pivot: None,
+        empty: None,
+    }
+}
+
+fn sequence_spec(
+    name: &str,
+    frames: &[&str],
+    fps: Option<f64>,
+    durations: Option<Vec<u32>>,
+    loop_play: bool,
+) -> SequenceSpec {
+    SequenceSpec {
+        name: name.to_string(),
+        frames: frames.iter().map(|key| key.to_string()).collect(),
+        fps,
+        frame_durations_ms: durations,
+        loop_play,
+        pivot: None,
+    }
+}
+
+fn frame_structure(
+    mode: FrameStructureMode,
+    frames: Option<Vec<FrameSpec>>,
+    sequences: Option<Vec<SequenceSpec>>,
+) -> FrameStructureSpec {
+    FrameStructureSpec {
+        mode,
+        grid: None,
+        empty_keys: None,
+        frames,
+        sequences,
+    }
+}
+
+fn manifest_item(
+    source: &str,
+    files: Option<Vec<FileSpec>>,
+    frame_structure: FrameStructureSpec,
+) -> ImportManifestItem {
+    ImportManifestItem {
+        source: source.to_string(),
+        files,
+        metadata: Some(MetadataFields {
+            title: Some("帧模式测试".to_string()),
+            ..MetadataFields::default()
+        }),
+        frame_structure: Some(frame_structure),
+    }
+}
+
+#[test]
+fn explicit_atlas_geometry_preview_and_validation() {
+    let workspace = make_workspace();
+    let atlas_width = 64u32;
+    let atlas_height = 48u32;
+    let atlas_rgba = pattern_rgba(atlas_width, atlas_height, 17);
+    write_png(
+        &workspace.root,
+        "atlas.png",
+        atlas_width,
+        atlas_height,
+        &atlas_rgba,
+    );
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let root_id = add_root(&mut admin, &workspace.root);
+
+    let mut f00 = frame_spec(
+        "f00",
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 8,
+        }),
+    );
+    f00.source_file = Some(FileRole::Primary);
+    let f01 = FrameSpec {
+        key: "f01".to_string(),
+        source_file: Some(FileRole::Primary),
+        rect: Some(Rect {
+            x: 16,
+            y: 0,
+            width: 8,
+            height: 12,
+        }),
+        rotated: Some(true),
+        trim: Some(Rect {
+            x: 4,
+            y: 3,
+            width: 12,
+            height: 8,
+        }),
+        source_size: Some(Size {
+            width: 20,
+            height: 16,
+        }),
+        pivot: Some(Point { x: 10, y: 8 }),
+        empty: None,
+    };
+    let mut f02 = frame_spec(
+        "f02",
+        Some(Rect {
+            x: 32,
+            y: 0,
+            width: 4,
+            height: 4,
+        }),
+    );
+    f02.empty = Some(true);
+    let spec = frame_structure(
+        FrameStructureMode::Explicit,
+        Some(vec![f00, f01, f02]),
+        Some(vec![sequence_spec(
+            "default",
+            &["f00", "f01"],
+            Some(5.0),
+            None,
+            false,
+        )]),
+    );
+    let plan = admin
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id: root_id.clone(),
+                manifest: ImportManifest {
+                    items: vec![manifest_item("atlas.png", None, spec)],
+                },
+            },
+            None,
+        )
+        .expect("explicit plan");
+    assert_eq!(plan.success_count, 1, "{:?}", plan.items[0].error);
+    assert!(
+        plan.items[0]
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "empty_slot_not_in_sequence")
+    );
+    let draft = plan.items[0].draft.as_ref().unwrap();
+    assert_eq!(draft.frame_map.mode, FrameStructureMode::Explicit);
+    assert_eq!(draft.frame_map.frames.len(), 3);
+    assert_eq!(draft.frame_map.frames[1].rotated, Some(true));
+    assert_eq!(
+        draft.frame_map.frames[1].trim,
+        Some(Rect {
+            x: 4,
+            y: 3,
+            width: 12,
+            height: 8
+        })
+    );
+    assert_eq!(
+        draft.frame_map.frames[1].source_size,
+        Some(Size {
+            width: 20,
+            height: 16
+        })
+    );
+    assert_eq!(draft.frame_map.frames[1].pivot, Some(Point { x: 10, y: 8 }));
+    assert!(draft.frame_map.frames[2].empty);
+    assert_eq!(draft.frame_structure_summary.cell_width, None);
+    assert_eq!(draft.frame_structure_summary.cell_height, None);
+    assert_eq!(draft.file_refs.len(), 1);
+    assert!(draft.file_refs[0].technical_facts.is_some());
+
+    let commit = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: plan.draft_id,
+            },
+            None,
+        )
+        .expect("commit")
+        .job_id;
+    let job = wait_job(&mut admin, &commit);
+    assert_eq!(job.status, JobStatus::Succeeded);
+    let JobResult::ImportCommit(result) = job.result.unwrap();
+    let asset_id = result.items[0].asset_id.clone().unwrap();
+    let version_id = result.items[0].version_id.clone().unwrap();
+
+    let asset = admin
+        .assets_get(&AssetsGetParams {
+            items: vec![AssetGetRequest {
+                asset_id: asset_id.clone(),
+                version_id: None,
+            }],
+        })
+        .expect("assets.get")
+        .items[0]
+        .asset
+        .clone()
+        .unwrap();
+    assert_eq!(asset.version.version_id, version_id);
+    assert_eq!(asset.version.frame_map.mode, FrameStructureMode::Explicit);
+    assert_eq!(asset.version.frame_map.frames.len(), 3);
+    assert_eq!(
+        asset.version.frame_map.frames[0].rect,
+        Rect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 8
+        }
+    );
+    let frame = &asset.version.frame_map.frames[1];
+    assert_eq!(frame.key, "f01");
+    assert_eq!(frame.source_file, FileRole::Primary);
+    assert_eq!(
+        frame.rect,
+        Rect {
+            x: 16,
+            y: 0,
+            width: 8,
+            height: 12
+        }
+    );
+    assert_eq!(frame.rotated, Some(true));
+    assert_eq!(
+        frame.trim,
+        Some(Rect {
+            x: 4,
+            y: 3,
+            width: 12,
+            height: 8
+        })
+    );
+    assert_eq!(
+        frame.source_size,
+        Some(Size {
+            width: 20,
+            height: 16
+        })
+    );
+    assert_eq!(frame.pivot, Some(Point { x: 10, y: 8 }));
+    assert!(!frame.empty);
+    assert!(asset.version.frame_map.frames[2].empty);
+    assert_eq!(asset.version.frame_structure_summary.slot_count, 3);
+    assert_eq!(asset.version.frame_structure_summary.empty_slot_count, 1);
+    assert_eq!(asset.version.frame_structure_summary.cell_width, None);
+    assert_eq!(asset.version.frame_structure_summary.cell_height, None);
+    assert_eq!(
+        asset.version.file_refs[0]
+            .technical_facts
+            .as_ref()
+            .unwrap()
+            .source_width,
+        64
+    );
+
+    let manifest = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::Frame,
+            sequence: None,
+            frame_key: Some("f01".to_string()),
+            background: Some(PreviewBackground::Light),
+            columns: None,
+        })
+        .expect("explicit frame preview");
+    assert_eq!(manifest.frames.len(), 1);
+    let preview = &manifest.frames[0];
+    assert_eq!(preview.frame_key, "f01");
+    assert_eq!(
+        preview.source_rect,
+        Rect {
+            x: 16,
+            y: 0,
+            width: 8,
+            height: 12
+        }
+    );
+    assert_eq!(preview.preview_rect.width, 20);
+    assert_eq!(preview.preview_rect.height, 16);
+    assert_eq!(preview.source_file, Some(FileRole::Primary));
+    assert_eq!(preview.rotated, Some(true));
+    assert_eq!(
+        preview.trim,
+        Some(Rect {
+            x: 4,
+            y: 3,
+            width: 12,
+            height: 8
+        })
+    );
+    assert_eq!(
+        preview.source_size,
+        Some(Size {
+            width: 20,
+            height: 16
+        })
+    );
+    assert_eq!(preview.pivot, Some(Point { x: 10, y: 8 }));
+    let expected_canvas = compose_expected_canvas(
+        &atlas_rgba,
+        atlas_width,
+        Rect {
+            x: 16,
+            y: 0,
+            width: 8,
+            height: 12,
+        },
+        true,
+        Some(Rect {
+            x: 4,
+            y: 3,
+            width: 12,
+            height: 8,
+        }),
+        20,
+        16,
+    );
+    assert_eq!(
+        preview.pixel_sha256,
+        shiori_core::auth::sha256_hex(&expected_canvas)
+    );
+
+    let read = admin
+        .previews_read(&PreviewReadParams {
+            preview_id: manifest.preview_id.clone(),
+        })
+        .expect("read explicit preview");
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&read.data_base64)
+        .unwrap();
+    let (png_width, png_height, png_rgba) = decode_png_rgba(&png_bytes);
+    assert_eq!((png_width, png_height), (manifest.width, manifest.height));
+    let rect = preview.preview_rect;
+    // Untrimmed area stays the light background.
+    assert_eq!(
+        pixel_at(&png_rgba, png_width, rect.x, rect.y),
+        [0xF5, 0xF5, 0xF5, 255]
+    );
+    assert_eq!(
+        pixel_at(&png_rgba, png_width, rect.x + 19, rect.y + 15),
+        [0xF5, 0xF5, 0xF5, 255]
+    );
+    // Content starts at the trim origin and was rotated 90 degrees clockwise.
+    for (dx, dy) in [(0u32, 0u32), (11, 7), (5, 4)] {
+        let source_x = 16 + dy;
+        let source_y = 11 - dx;
+        let expected = pixel_at(&atlas_rgba, atlas_width, source_x, source_y);
+        let actual = pixel_at(&png_rgba, png_width, rect.x + 4 + dx, rect.y + 3 + dy);
+        assert_eq!(actual, expected, "rotated content ({dx},{dy})");
+    }
+    // Empty slot is retained in slot_overlay.
+    let overlay = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::SlotOverlay,
+            sequence: None,
+            frame_key: None,
+            background: None,
+            columns: None,
+        })
+        .expect("slot overlay");
+    assert_eq!(overlay.frames.len(), 3);
+    assert!(overlay.frames[2].empty);
+
+    // Validation errors for explicit mode and sequence timing.
+    let mut items = Vec::new();
+    // 0: out-of-bounds rect
+    items.push(manifest_item(
+        "atlas.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![frame_spec(
+                "f00",
+                Some(Rect {
+                    x: 60,
+                    y: 40,
+                    width: 8,
+                    height: 12,
+                }),
+            )]),
+            Some(vec![sequence_spec(
+                "default",
+                &["f00"],
+                Some(5.0),
+                None,
+                false,
+            )]),
+        ),
+    ));
+    // 1: missing file role
+    let mut missing_role = frame_spec(
+        "f00",
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        }),
+    );
+    missing_role.source_file = Some(FileRole::Attachment);
+    items.push(manifest_item(
+        "atlas.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![missing_role]),
+            Some(vec![sequence_spec(
+                "default",
+                &["f00"],
+                Some(5.0),
+                None,
+                false,
+            )]),
+        ),
+    ));
+    // 2: duplicate key
+    items.push(manifest_item(
+        "atlas.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![
+                frame_spec(
+                    "dup",
+                    Some(Rect {
+                        x: 0,
+                        y: 0,
+                        width: 4,
+                        height: 4,
+                    }),
+                ),
+                frame_spec(
+                    "dup",
+                    Some(Rect {
+                        x: 4,
+                        y: 0,
+                        width: 4,
+                        height: 4,
+                    }),
+                ),
+            ]),
+            Some(vec![sequence_spec(
+                "default",
+                &["dup"],
+                Some(5.0),
+                None,
+                false,
+            )]),
+        ),
+    ));
+    // 3: duration length mismatch
+    items.push(manifest_item(
+        "atlas.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![frame_spec(
+                "f00",
+                Some(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                }),
+            )]),
+            Some(vec![sequence_spec(
+                "default",
+                &["f00"],
+                None,
+                Some(vec![100, 200]),
+                false,
+            )]),
+        ),
+    ));
+    // 4: zero duration
+    items.push(manifest_item(
+        "atlas.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![
+                frame_spec(
+                    "f00",
+                    Some(Rect {
+                        x: 0,
+                        y: 0,
+                        width: 4,
+                        height: 4,
+                    }),
+                ),
+                frame_spec(
+                    "f01",
+                    Some(Rect {
+                        x: 4,
+                        y: 0,
+                        width: 4,
+                        height: 4,
+                    }),
+                ),
+            ]),
+            Some(vec![sequence_spec(
+                "default",
+                &["f00", "f01"],
+                None,
+                Some(vec![100, 0]),
+                false,
+            )]),
+        ),
+    ));
+    // 5: both timings
+    items.push(manifest_item(
+        "atlas.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![frame_spec(
+                "f00",
+                Some(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                }),
+            )]),
+            Some(vec![sequence_spec(
+                "default",
+                &["f00"],
+                Some(10.0),
+                Some(vec![100]),
+                false,
+            )]),
+        ),
+    ));
+    // 6: neither timing
+    items.push(manifest_item(
+        "atlas.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![frame_spec(
+                "f00",
+                Some(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                }),
+            )]),
+            Some(vec![sequence_spec("default", &["f00"], None, None, false)]),
+        ),
+    ));
+    // 7: trim size mismatch
+    let mut trim_mismatch = frame_spec(
+        "f00",
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        }),
+    );
+    trim_mismatch.trim = Some(Rect {
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 4,
+    });
+    items.push(manifest_item(
+        "atlas.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![trim_mismatch]),
+            Some(vec![sequence_spec(
+                "default",
+                &["f00"],
+                Some(5.0),
+                None,
+                false,
+            )]),
+        ),
+    ));
+    // 8: trim out of bounds
+    let mut trim_bounds = frame_spec(
+        "f00",
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        }),
+    );
+    trim_bounds.trim = Some(Rect {
+        x: 4,
+        y: 4,
+        width: 8,
+        height: 8,
+    });
+    items.push(manifest_item(
+        "atlas.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![trim_bounds]),
+            Some(vec![sequence_spec(
+                "default",
+                &["f00"],
+                Some(5.0),
+                None,
+                false,
+            )]),
+        ),
+    ));
+    // 9: pivot out of bounds
+    let mut pivot_bounds = frame_spec(
+        "f00",
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        }),
+    );
+    pivot_bounds.source_size = Some(Size {
+        width: 10,
+        height: 10,
+    });
+    pivot_bounds.pivot = Some(Point { x: 11, y: 0 });
+    items.push(manifest_item(
+        "atlas.png",
+        None,
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![pivot_bounds]),
+            Some(vec![sequence_spec(
+                "default",
+                &["f00"],
+                Some(5.0),
+                None,
+                false,
+            )]),
+        ),
+    ));
+    // 10: invalid primary role in files
+    items.push(manifest_item(
+        "atlas.png",
+        Some(vec![FileSpec {
+            role: FileRole::Primary,
+            source: "atlas.png".to_string(),
+            name: None,
+        }]),
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![frame_spec(
+                "f00",
+                Some(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                }),
+            )]),
+            Some(vec![sequence_spec(
+                "default",
+                &["f00"],
+                Some(5.0),
+                None,
+                false,
+            )]),
+        ),
+    ));
+    // 11: duplicate file role
+    items.push(manifest_item(
+        "atlas.png",
+        Some(vec![
+            FileSpec {
+                role: FileRole::Attachment,
+                source: "atlas.png".to_string(),
+                name: None,
+            },
+            FileSpec {
+                role: FileRole::Attachment,
+                source: "atlas.png".to_string(),
+                name: None,
+            },
+        ]),
+        frame_structure(
+            FrameStructureMode::Explicit,
+            Some(vec![frame_spec(
+                "f00",
+                Some(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                }),
+            )]),
+            Some(vec![sequence_spec(
+                "default",
+                &["f00"],
+                Some(5.0),
+                None,
+                false,
+            )]),
+        ),
+    ));
+    let errors = admin
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id,
+                manifest: ImportManifest { items },
+            },
+            None,
+        )
+        .expect("invalid plan");
+    assert_eq!(errors.failure_count, 12);
+    let error = |index: usize| errors.items[index].error.as_ref().unwrap();
+
+    let bounds = error(0);
+    assert_eq!(bounds.code, ErrorCode::InvalidRequest);
+    assert_eq!(bounds.details["reason"], json!("frame_out_of_bounds"));
+    assert_eq!(bounds.details["slot_index"], json!(0));
+    assert_eq!(bounds.details["frame_key"], json!("f00"));
+    assert_eq!(bounds.details["source_file"], json!("primary"));
+    assert_eq!(bounds.details["source_width"], json!(64));
+    assert_eq!(bounds.details["source_height"], json!(48));
+
+    let missing = error(1);
+    assert_eq!(missing.details["reason"], json!("unknown_source_file"));
+    assert_eq!(missing.details["source_file"], json!("attachment"));
+    assert_eq!(missing.details["frame_key"], json!("f00"));
+
+    let duplicate = error(2);
+    assert_eq!(duplicate.details["reason"], json!("duplicate_frame_key"));
+    assert_eq!(duplicate.details["frame_key"], json!("dup"));
+    assert_eq!(duplicate.details["slot_index"], json!(1));
+
+    let length = error(3);
+    assert_eq!(
+        length.details["reason"],
+        json!("frame_durations_length_mismatch")
+    );
+    assert_eq!(length.details["expected"], json!(1));
+    assert_eq!(length.details["actual"], json!(2));
+    assert_eq!(length.details["sequence_index"], json!(0));
+
+    let zero = error(4);
+    assert_eq!(zero.details["reason"], json!("invalid_frame_duration"));
+    assert_eq!(zero.details["position"], json!(1));
+
+    assert_eq!(error(5).details["reason"], json!("timing_conflict"));
+    assert_eq!(error(6).details["reason"], json!("timing_required"));
+    assert_eq!(error(7).details["reason"], json!("trim_size_mismatch"));
+    assert_eq!(error(8).details["reason"], json!("trim_out_of_bounds"));
+    assert_eq!(error(9).details["reason"], json!("pivot_out_of_bounds"));
+    assert_eq!(error(10).details["reason"], json!("invalid_file_role"));
+    assert_eq!(error(11).details["reason"], json!("duplicate_file_role"));
+
+    proc.stop();
+}
+
+#[test]
+fn multiple_named_sequences_and_same_sequence_filters() {
+    let workspace = make_workspace();
+    samples::write_sample_tree(&workspace.root).expect("write samples");
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let root_id = add_root(&mut admin, &workspace.root);
+    let spec = FrameStructureSpec {
+        mode: FrameStructureMode::Grid,
+        grid: Some(samples::grid_spec()),
+        empty_keys: Some(vec![samples::ATLAS_EMPTY_KEY.to_string()]),
+        frames: None,
+        sequences: Some(vec![
+            SequenceSpec {
+                name: "default".to_string(),
+                frames: (0..=6).map(|index| format!("f{index:02}")).collect(),
+                fps: Some(24.0),
+                frame_durations_ms: None,
+                loop_play: false,
+                pivot: None,
+            },
+            SequenceSpec {
+                name: "dense".to_string(),
+                frames: (0..=7).map(|index| format!("f{index:02}")).collect(),
+                fps: Some(12.0),
+                frame_durations_ms: None,
+                loop_play: false,
+                pivot: None,
+            },
+        ]),
+    };
+    let item = ImportManifestItem {
+        source: "a/upward_burst.png".to_string(),
+        files: None,
+        metadata: Some(MetadataFields {
+            title: Some("多序列测试".to_string()),
+            ..MetadataFields::default()
+        }),
+        frame_structure: Some(spec),
+    };
+    let plan = admin
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id: root_id.clone(),
+                manifest: ImportManifest { items: vec![item] },
+            },
+            None,
+        )
+        .expect("multi sequence plan");
+    assert_eq!(plan.success_count, 1, "{:?}", plan.items[0].error);
+    let job_id = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: plan.draft_id,
+            },
+            None,
+        )
+        .expect("commit")
+        .job_id;
+    let job = wait_job(&mut admin, &job_id);
+    let JobResult::ImportCommit(result) = job.result.unwrap();
+    let asset_id = result.items[0].asset_id.clone().unwrap();
+
+    let asset = admin
+        .assets_get(&AssetsGetParams {
+            items: vec![AssetGetRequest {
+                asset_id: asset_id.clone(),
+                version_id: None,
+            }],
+        })
+        .expect("assets.get")
+        .items[0]
+        .asset
+        .clone()
+        .unwrap();
+    assert_eq!(asset.version.sequences.len(), 2);
+    assert_eq!(asset.version.default_sequence.as_deref(), Some("default"));
+    assert_eq!(asset.version.sequences[0].name, "default");
+    assert_eq!(asset.version.sequences[0].fps, Some(24.0));
+    assert_eq!(asset.version.sequences[1].name, "dense");
+    assert_eq!(asset.version.sequences[1].fps, Some(12.0));
+    let summary = &asset.version.frame_structure_summary;
+    assert_eq!(summary.playback_frame_count, Some(7));
+    assert_eq!(summary.fps, Some(24.0));
+    assert_eq!(summary.loop_play, Some(false));
+    assert_eq!(summary.total_duration_ms, Some(7.0 * 1000.0 / 24.0));
+    assert_eq!(summary.default_sequence.as_deref(), Some("default"));
+
+    let search = |admin: &mut ApiClient, filters: SearchFilters| {
+        admin
+            .assets_search(&SearchParams {
+                query: None,
+                filters,
+                limit: None,
+                cursor: None,
+                preview: None,
+            })
+            .expect("search")
+    };
+    // No single sequence has 7 frames at 12 FPS.
+    let excluded = search(
+        &mut admin,
+        SearchFilters {
+            playback_frame_count: Some(7),
+            fps: Some(12.0),
+            loop_play: Some(false),
+            ..SearchFilters::default()
+        },
+    );
+    assert!(excluded.items.iter().all(|card| card.asset_id != asset_id));
+    let combined = search(
+        &mut admin,
+        SearchFilters {
+            playback_frame_count: Some(7),
+            fps: Some(24.0),
+            loop_play: Some(false),
+            ..SearchFilters::default()
+        },
+    );
+    assert_eq!(combined.items.len(), 1);
+    assert_eq!(combined.items[0].asset_id, asset_id);
+    assert_eq!(
+        combined.items[0].matched_sequence.as_deref(),
+        Some("default")
+    );
+    assert_eq!(combined.items[0].facts.frame_durations_ms, None);
+    assert_eq!(
+        combined.items[0].facts.total_duration_ms,
+        Some(7.0 * 1000.0 / 24.0)
+    );
+    let matched_dense = search(
+        &mut admin,
+        SearchFilters {
+            playback_frame_count: Some(8),
+            fps: Some(12.0),
+            loop_play: Some(false),
+            ..SearchFilters::default()
+        },
+    );
+    assert_eq!(matched_dense.items.len(), 1);
+    assert_eq!(
+        matched_dense.items[0].matched_sequence.as_deref(),
+        Some("dense")
+    );
+
+    proc.stop();
+}
+
+#[test]
+fn files_mode_multifile_sequence_atlas_and_bounds() {
+    let workspace = make_workspace();
+    let seq0 = pattern_rgba(8, 8, 1);
+    let seq1 = pattern_rgba(8, 8, 2);
+    let mut seq2 = pattern_rgba(8, 8, 3);
+    // Make one transparent pixel so per-file facts and preview blending differ.
+    seq2[3] = 0;
+    let page1 = pattern_rgba(32, 16, 4);
+    let page2 = pattern_rgba(16, 16, 5);
+    write_png(&workspace.root, "seq/0.png", 8, 8, &seq0);
+    write_png(&workspace.root, "seq/1.png", 8, 8, &seq1);
+    write_png(&workspace.root, "seq/2.png", 8, 8, &seq2);
+    write_png(&workspace.root, "atlas/page1.png", 32, 16, &page1);
+    write_png(&workspace.root, "atlas/page2.png", 16, 16, &page2);
+
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let root_id = add_root(&mut admin, &workspace.root);
+
+    let mut k0 = frame_spec("k0", None);
+    k0.source_file = Some(FileRole::Primary);
+    let mut k1 = frame_spec("k1", None);
+    k1.source_file = Some(FileRole::Attachment);
+    let mut k2 = frame_spec("k2", None);
+    k2.source_file = Some(FileRole::Texture);
+    let sequence_item = manifest_item(
+        "seq/0.png",
+        Some(vec![
+            FileSpec {
+                role: FileRole::Attachment,
+                source: "seq/1.png".to_string(),
+                name: Some("frame1.png".to_string()),
+            },
+            FileSpec {
+                role: FileRole::Texture,
+                source: "seq/2.png".to_string(),
+                name: None,
+            },
+        ]),
+        frame_structure(
+            FrameStructureMode::Files,
+            Some(vec![k0, k1, k2]),
+            Some(vec![sequence_spec(
+                "default",
+                &["k0", "k1", "k2"],
+                None,
+                Some(vec![50, 75, 125]),
+                true,
+            )]),
+        ),
+    );
+    let mut p0 = frame_spec(
+        "p0",
+        Some(Rect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+        }),
+    );
+    p0.source_file = Some(FileRole::Primary);
+    let mut p1 = frame_spec(
+        "p1",
+        Some(Rect {
+            x: 16,
+            y: 0,
+            width: 16,
+            height: 16,
+        }),
+    );
+    p1.source_file = Some(FileRole::Primary);
+    let mut p2 = frame_spec("p2", None);
+    p2.source_file = Some(FileRole::Attachment);
+    let atlas_item = manifest_item(
+        "atlas/page1.png",
+        Some(vec![FileSpec {
+            role: FileRole::Attachment,
+            source: "atlas/page2.png".to_string(),
+            name: None,
+        }]),
+        frame_structure(
+            FrameStructureMode::Files,
+            Some(vec![p0, p1, p2]),
+            Some(vec![sequence_spec(
+                "default",
+                &["p0", "p1", "p2"],
+                Some(8.0),
+                None,
+                true,
+            )]),
+        ),
+    );
+    let plan = admin
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id: root_id.clone(),
+                manifest: ImportManifest {
+                    items: vec![sequence_item, atlas_item],
+                },
+            },
+            None,
+        )
+        .expect("files plan");
+    assert_eq!(plan.success_count, 2, "{:?}", plan.items);
+    let seq_draft = plan.items[0].draft.as_ref().unwrap();
+    assert_eq!(seq_draft.file_refs.len(), 3);
+    assert_eq!(seq_draft.file_refs[1].name, "frame1.png");
+    assert_eq!(seq_draft.file_refs[2].name, "2.png");
+    assert_eq!(
+        seq_draft.file_refs[2]
+            .technical_facts
+            .as_ref()
+            .unwrap()
+            .transparent_pixel_count,
+        1
+    );
+    let atlas_draft = plan.items[1].draft.as_ref().unwrap();
+    assert_eq!(atlas_draft.frame_map.mode, FrameStructureMode::Files);
+    assert_eq!(
+        atlas_draft.frame_map.frames[2].rect,
+        Rect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16
+        }
+    );
+
+    let job_id = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: plan.draft_id,
+            },
+            None,
+        )
+        .expect("commit")
+        .job_id;
+    let job = wait_job(&mut admin, &job_id);
+    assert_eq!(job.status, JobStatus::Succeeded);
+    let JobResult::ImportCommit(result) = job.result.unwrap();
+    let seq_asset_id = result.items[0].asset_id.clone().unwrap();
+    let atlas_asset_id = result.items[1].asset_id.clone().unwrap();
+
+    let seq_asset = get_asset(&mut admin, &seq_asset_id);
+    let seq_version = &seq_asset.version;
+    assert_eq!(seq_version.file_refs.len(), 3);
+    assert_eq!(seq_version.file_refs[0].role, FileRole::Primary);
+    assert_eq!(seq_version.file_refs[0].name, "0.png");
+    assert_eq!(seq_version.file_refs[1].role, FileRole::Attachment);
+    assert_eq!(seq_version.file_refs[1].name, "frame1.png");
+    assert_eq!(seq_version.file_refs[2].role, FileRole::Texture);
+    assert_eq!(seq_version.file_refs[2].name, "2.png");
+    let seq0_facts = seq_version.file_refs[0].technical_facts.as_ref().unwrap();
+    assert_eq!(seq0_facts.source_width, 8);
+    assert_eq!(seq0_facts.source_height, 8);
+    assert_eq!(seq0_facts.transparent_pixel_count, 0);
+    let seq2_facts = seq_version.file_refs[2].technical_facts.as_ref().unwrap();
+    assert_eq!(seq2_facts.transparent_pixel_count, 1);
+    assert!(!seq2_facts.is_fully_opaque);
+    assert_eq!(seq_version.technical_facts, *seq0_facts);
+    assert_eq!(seq_version.frame_map.mode, FrameStructureMode::Files);
+    assert_eq!(seq_version.frame_map.frames.len(), 3);
+    assert_eq!(
+        seq_version.frame_map.frames[1].source_file,
+        FileRole::Attachment
+    );
+    assert_eq!(
+        seq_version.frame_map.frames[1].rect,
+        Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8
+        }
+    );
+    assert_eq!(seq_version.frame_structure_summary.cell_width, Some(8));
+    assert_eq!(seq_version.frame_structure_summary.cell_height, Some(8));
+    assert_eq!(
+        seq_version.sequences[0].frame_durations_ms,
+        Some(vec![50, 75, 125])
+    );
+    assert_eq!(seq_version.sequences[0].fps, None);
+    assert_eq!(
+        seq_version.frame_structure_summary.total_duration_ms,
+        Some(250.0)
+    );
+
+    let seq_bytes = [
+        fs::read(workspace.root.join("seq/0.png")).unwrap(),
+        fs::read(workspace.root.join("seq/1.png")).unwrap(),
+        fs::read(workspace.root.join("seq/2.png")).unwrap(),
+    ];
+    let roles = [FileRole::Primary, FileRole::Attachment, FileRole::Texture];
+    let names = ["0.png", "frame1.png", "2.png"];
+    for (index, role) in roles.iter().enumerate() {
+        let content = admin
+            .content_read(&ContentReadParams {
+                asset_id: seq_asset_id.clone(),
+                version_id: None,
+                file_role: Some(*role),
+                offset: None,
+                max_bytes: None,
+            })
+            .expect("content.read role");
+        assert_eq!(content.file_role, *role);
+        assert_eq!(content.name, names[index]);
+        assert_eq!(
+            content.sha256,
+            shiori_core::auth::sha256_hex(&seq_bytes[index])
+        );
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&content.data_base64)
+            .unwrap();
+        assert_eq!(decoded, seq_bytes[index]);
+    }
+    let missing_role = expect_api_error(admin.content_read(&ContentReadParams {
+        asset_id: seq_asset_id.clone(),
+        version_id: None,
+        file_role: Some(FileRole::Other),
+        offset: None,
+        max_bytes: None,
+    }));
+    assert_eq!(missing_role.code, ErrorCode::NotFound);
+
+    let seq_manifest = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: seq_asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::Filmstrip,
+            sequence: None,
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("sequence filmstrip");
+    assert_eq!(seq_manifest.frames.len(), 3);
+    assert_eq!(seq_manifest.frames[0].time_ms, Some(0.0));
+    assert_eq!(seq_manifest.frames[1].time_ms, Some(50.0));
+    assert_eq!(seq_manifest.frames[2].time_ms, Some(125.0));
+    assert_eq!(seq_manifest.frames[0].source_file, Some(FileRole::Primary));
+    assert_eq!(
+        seq_manifest.frames[1].source_file,
+        Some(FileRole::Attachment)
+    );
+    assert_eq!(seq_manifest.frames[2].source_file, Some(FileRole::Texture));
+    assert_eq!(
+        seq_manifest.frames[0].pixel_sha256,
+        shiori_core::auth::sha256_hex(&seq0)
+    );
+    assert_eq!(
+        seq_manifest.frames[1].pixel_sha256,
+        shiori_core::auth::sha256_hex(&seq1)
+    );
+    assert_eq!(
+        seq_manifest.frames[2].pixel_sha256,
+        shiori_core::auth::sha256_hex(&seq2)
+    );
+    let seq_read = admin
+        .previews_read(&PreviewReadParams {
+            preview_id: seq_manifest.preview_id.clone(),
+        })
+        .expect("read sequence filmstrip");
+    let seq_png = base64::engine::general_purpose::STANDARD
+        .decode(&seq_read.data_base64)
+        .unwrap();
+    let (sw, _sh, seq_png_rgba) = decode_png_rgba(&seq_png);
+    assert_eq!(
+        pixel_at(
+            &seq_png_rgba,
+            sw,
+            seq_manifest.frames[0].preview_rect.x,
+            seq_manifest.frames[0].preview_rect.y
+        ),
+        pixel_at(&seq0, 8, 0, 0)
+    );
+    assert_eq!(
+        pixel_at(
+            &seq_png_rgba,
+            sw,
+            seq_manifest.frames[2].preview_rect.x,
+            seq_manifest.frames[2].preview_rect.y
+        ),
+        [0x20, 0x20, 0x20, 255]
+    );
+
+    let atlas_asset = get_asset(&mut admin, &atlas_asset_id);
+    let atlas_version = &atlas_asset.version;
+    assert_eq!(atlas_version.file_refs.len(), 2);
+    assert_eq!(atlas_version.file_refs[1].role, FileRole::Attachment);
+    assert_eq!(atlas_version.frame_map.frames.len(), 3);
+    assert_eq!(
+        atlas_version.frame_map.frames[2].source_file,
+        FileRole::Attachment
+    );
+    assert_eq!(
+        atlas_version.frame_map.frames[2].rect,
+        Rect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16
+        }
+    );
+    let atlas_manifest = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: atlas_asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::Filmstrip,
+            sequence: None,
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("atlas filmstrip");
+    assert_eq!(atlas_manifest.frames.len(), 3);
+    assert_eq!(
+        atlas_manifest.frames[0].pixel_sha256,
+        raw_crop_sha256(
+            &page1,
+            32,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16
+            }
+        )
+    );
+    assert_eq!(
+        atlas_manifest.frames[1].pixel_sha256,
+        raw_crop_sha256(
+            &page1,
+            32,
+            Rect {
+                x: 16,
+                y: 0,
+                width: 16,
+                height: 16
+            }
+        )
+    );
+    assert_eq!(
+        atlas_manifest.frames[2].pixel_sha256,
+        shiori_core::auth::sha256_hex(&page2)
+    );
+    assert_eq!(
+        atlas_manifest.frames[2].source_file,
+        Some(FileRole::Attachment)
+    );
+    let atlas_frame_preview = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: atlas_asset_id,
+            version_id: None,
+            kind: PreviewKind::Frame,
+            sequence: None,
+            frame_key: Some("p2".to_string()),
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("atlas attachment frame preview");
+    assert_eq!(
+        atlas_frame_preview.frames[0].pixel_sha256,
+        shiori_core::auth::sha256_hex(&page2)
+    );
+    let atlas_read = admin
+        .previews_read(&PreviewReadParams {
+            preview_id: atlas_frame_preview.preview_id.clone(),
+        })
+        .expect("read attachment frame");
+    let atlas_png = base64::engine::general_purpose::STANDARD
+        .decode(&atlas_read.data_base64)
+        .unwrap();
+    let (aw, _ah, atlas_png_rgba) = decode_png_rgba(&atlas_png);
+    let rect = atlas_frame_preview.frames[0].preview_rect;
+    assert_eq!(
+        pixel_at(&atlas_png_rgba, aw, rect.x, rect.y),
+        pixel_at(&page2, 16, 0, 0)
+    );
+
+    // Per-file bounds validation for files mode.
+    let mut bad = frame_spec(
+        "bad",
+        Some(Rect {
+            x: 8,
+            y: 8,
+            width: 16,
+            height: 16,
+        }),
+    );
+    bad.source_file = Some(FileRole::Attachment);
+    let invalid_plan = admin
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id,
+                manifest: ImportManifest {
+                    items: vec![manifest_item(
+                        "atlas/page1.png",
+                        Some(vec![FileSpec {
+                            role: FileRole::Attachment,
+                            source: "atlas/page2.png".to_string(),
+                            name: None,
+                        }]),
+                        frame_structure(
+                            FrameStructureMode::Files,
+                            Some(vec![bad]),
+                            Some(vec![sequence_spec(
+                                "default",
+                                &["bad"],
+                                Some(5.0),
+                                None,
+                                false,
+                            )]),
+                        ),
+                    )],
+                },
+            },
+            None,
+        )
+        .expect("bounds plan");
+    let error = invalid_plan.items[0].error.as_ref().unwrap();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.details["reason"], json!("frame_out_of_bounds"));
+    assert_eq!(error.details["source_file"], json!("attachment"));
+    assert_eq!(error.details["source_width"], json!(16));
+    assert_eq!(error.details["source_height"], json!(16));
+    assert_eq!(error.details["frame_key"], json!("bad"));
+
+    proc.stop();
+}
+
+#[test]
+fn frame_durations_timing_fingerprint_and_replace_content() {
+    let workspace = make_workspace();
+    samples::write_sample_tree(&workspace.root).expect("write samples");
+    let seq0_rgba = pattern_rgba(8, 8, 21);
+    let seq1_rgba = pattern_rgba(8, 8, 22);
+    write_png(&workspace.root, "seq/0.png", 8, 8, &seq0_rgba);
+    write_png(&workspace.root, "seq/1.png", 8, 8, &seq1_rgba);
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let root_id = add_root(&mut admin, &workspace.root);
+
+    // Durations-only sequence: time_ms, summary and fingerprint.
+    let spec = frame_structure(
+        FrameStructureMode::Grid,
+        None,
+        Some(vec![sequence_spec(
+            "timed",
+            &["f00", "f01", "f02"],
+            None,
+            Some(vec![100, 250, 400]),
+            true,
+        )]),
+    );
+    let mut grid_spec = spec;
+    grid_spec.grid = Some(samples::grid_spec());
+    let plan = admin
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id: root_id.clone(),
+                manifest: ImportManifest {
+                    items: vec![manifest_item("a/upward_burst.png", None, grid_spec)],
+                },
+            },
+            None,
+        )
+        .expect("timed plan");
+    assert_eq!(plan.success_count, 1, "{:?}", plan.items[0].error);
+    let draft = plan.items[0].draft.as_ref().unwrap();
+    assert_eq!(draft.sequences[0].fps, None);
+    assert_eq!(
+        draft.sequences[0].frame_durations_ms,
+        Some(vec![100, 250, 400])
+    );
+    assert_eq!(draft.frame_structure_summary.fps, None);
+    assert_eq!(
+        draft.frame_structure_summary.frame_durations_ms,
+        Some(vec![100, 250, 400])
+    );
+    assert_eq!(draft.frame_structure_summary.total_duration_ms, Some(750.0));
+    let job_id = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: plan.draft_id,
+            },
+            None,
+        )
+        .expect("commit timed")
+        .job_id;
+    let job = wait_job(&mut admin, &job_id);
+    let JobResult::ImportCommit(result) = job.result.unwrap();
+    let timed_asset_id = result.items[0].asset_id.clone().unwrap();
+    let timed_version_id = result.items[0].version_id.clone().unwrap();
+    let timed_asset = admin
+        .assets_get(&AssetsGetParams {
+            items: vec![AssetGetRequest {
+                asset_id: timed_asset_id.clone(),
+                version_id: None,
+            }],
+        })
+        .expect("get timed")
+        .items[0]
+        .asset
+        .clone()
+        .unwrap();
+    assert_eq!(
+        timed_asset
+            .version
+            .frame_structure_summary
+            .total_duration_ms,
+        Some(750.0)
+    );
+    assert_eq!(
+        timed_asset
+            .version
+            .frame_structure_summary
+            .frame_durations_ms,
+        Some(vec![100, 250, 400])
+    );
+
+    let filmstrip = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: timed_asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::Filmstrip,
+            sequence: None,
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("timed filmstrip");
+    assert_eq!(filmstrip.sequence.as_deref(), Some("timed"));
+    assert_eq!(filmstrip.frames.len(), 3);
+    assert_eq!(filmstrip.frames[0].time_ms, Some(0.0));
+    assert_eq!(filmstrip.frames[1].time_ms, Some(100.0));
+    assert_eq!(filmstrip.frames[2].time_ms, Some(350.0));
+    let blob_sha = &timed_asset.version.technical_facts.sha256;
+    let fingerprint_text = format!(
+        "shiori-frame-fingerprint-v1\n{blob_sha}\n{timed_version_id}\nf01\nx=64;y=0;width=64;height=64\ntimed\nf00,f01,f02\nms=100,250,400\ntrue"
+    );
+    let expected_fingerprint = format!(
+        "fp1_{}",
+        shiori_core::auth::sha256_hex(fingerprint_text.as_bytes())
+    );
+    assert_eq!(filmstrip.frames[1].fingerprint, expected_fingerprint);
+
+    // Replace content with files mode, explicit duration sequence and dry_run.
+    let base_item = manifest_item(
+        "seq/0.png",
+        None,
+        frame_structure(FrameStructureMode::Single, None, None),
+    );
+    let base_plan = admin
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id: root_id.clone(),
+                manifest: ImportManifest {
+                    items: vec![base_item],
+                },
+            },
+            None,
+        )
+        .expect("base plan");
+    let base_job = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: base_plan.draft_id,
+            },
+            None,
+        )
+        .expect("base commit")
+        .job_id;
+    let base_job = wait_job(&mut admin, &base_job);
+    let JobResult::ImportCommit(base_result) = base_job.result.unwrap();
+    let base_asset_id = base_result.items[0].asset_id.clone().unwrap();
+    let base_version_id = base_result.items[0].version_id.clone().unwrap();
+
+    let mut k0 = frame_spec("k0", None);
+    k0.source_file = Some(FileRole::Primary);
+    let mut k1 = frame_spec("k1", None);
+    k1.source_file = Some(FileRole::Attachment);
+    let replace_structure = frame_structure(
+        FrameStructureMode::Files,
+        Some(vec![k0, k1]),
+        Some(vec![sequence_spec(
+            "default",
+            &["k0", "k1"],
+            None,
+            Some(vec![100, 200]),
+            false,
+        )]),
+    );
+    let replace_params = ReplaceContentParams {
+        asset_id: base_asset_id.clone(),
+        expected_version: base_version_id.clone(),
+        root_id: root_id.clone(),
+        source: "seq/0.png".to_string(),
+        files: Some(vec![FileSpec {
+            role: FileRole::Attachment,
+            source: "seq/1.png".to_string(),
+            name: Some("second.png".to_string()),
+        }]),
+        frame_structure: Some(replace_structure.clone()),
+        dry_run: Some(true),
+    };
+    let dry = admin
+        .assets_replace_content(&replace_params, None)
+        .expect("replace dry run");
+    assert!(dry.dry_run);
+    assert!(!dry.applied);
+    assert_eq!(dry.current_version_id, base_version_id);
+    let plan_version = dry.plan.as_ref().expect("dry run plan");
+    assert_eq!(plan_version.file_refs.len(), 2);
+    assert_eq!(plan_version.file_refs[1].role, FileRole::Attachment);
+    assert_eq!(plan_version.file_refs[1].name, "second.png");
+    assert_eq!(plan_version.frame_map.mode, FrameStructureMode::Files);
+    assert_eq!(
+        plan_version.frame_structure_summary.total_duration_ms,
+        Some(300.0)
+    );
+
+    let mut apply_params = replace_params;
+    apply_params.dry_run = Some(false);
+    let applied = admin
+        .assets_replace_content(&apply_params, Some("replace-files-mode"))
+        .expect("replace apply");
+    assert!(applied.applied);
+    assert_eq!(applied.previous_version_id, base_version_id);
+    let new_version_id = applied.new_version_id.clone().unwrap();
+    let version = applied.version.as_ref().expect("version");
+    assert_eq!(version.version_number, 2);
+    assert_eq!(version.file_refs.len(), 2);
+    assert_eq!(version.file_refs[1].role, FileRole::Attachment);
+    assert_eq!(version.frame_map.mode, FrameStructureMode::Files);
+    assert_eq!(
+        version.sequences[0].frame_durations_ms,
+        Some(vec![100, 200])
+    );
+    assert!(
+        version
+            .file_refs
+            .iter()
+            .all(|file_ref| file_ref.technical_facts.is_some())
+    );
+
+    let attachment_bytes = fs::read(workspace.root.join("seq/1.png")).unwrap();
+    let content = admin
+        .content_read(&ContentReadParams {
+            asset_id: base_asset_id.clone(),
+            version_id: Some(new_version_id.clone()),
+            file_role: Some(FileRole::Attachment),
+            offset: None,
+            max_bytes: None,
+        })
+        .expect("content new attachment");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&content.data_base64)
+            .unwrap(),
+        attachment_bytes
+    );
+    let preview = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: base_asset_id.clone(),
+            version_id: Some(new_version_id.clone()),
+            kind: PreviewKind::Filmstrip,
+            sequence: None,
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("new version filmstrip");
+    assert_eq!(preview.frames.len(), 2);
+    assert_eq!(
+        preview.frames[0].pixel_sha256,
+        shiori_core::auth::sha256_hex(&seq0_rgba)
+    );
+    assert_eq!(
+        preview.frames[1].pixel_sha256,
+        shiori_core::auth::sha256_hex(&seq1_rgba)
+    );
+    // Old version remains readable.
+    let old_asset = admin
+        .assets_get(&AssetsGetParams {
+            items: vec![AssetGetRequest {
+                asset_id: base_asset_id.clone(),
+                version_id: Some(base_version_id),
+            }],
+        })
+        .expect("old version get")
+        .items[0]
+        .asset
+        .clone()
+        .unwrap();
+    assert_eq!(old_asset.version.version_number, 1);
+    assert_eq!(old_asset.version.frame_map.mode, FrameStructureMode::Single);
+
+    let invalid_files = expect_api_error(admin.assets_replace_content(
+        &ReplaceContentParams {
+            asset_id: base_asset_id,
+            expected_version: new_version_id,
+            root_id,
+            source: "seq/0.png".to_string(),
+            files: Some(vec![FileSpec {
+                role: FileRole::Primary,
+                source: "seq/1.png".to_string(),
+                name: None,
+            }]),
+            frame_structure: Some(replace_structure),
+            dry_run: Some(true),
+        },
+        None,
+    ));
+    assert_eq!(invalid_files.code, ErrorCode::InvalidRequest);
+    assert_eq!(invalid_files.details["reason"], json!("invalid_file_role"));
+
+    proc.stop();
+}

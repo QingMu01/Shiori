@@ -23,10 +23,8 @@ use shiori_api::{
 
 use crate::assets::{self, VersionRow};
 use crate::auth::sha256_hex;
-use crate::blob;
 use crate::db;
 use crate::derived;
-use crate::media;
 use crate::params;
 use crate::preview::{self, PreviewIdentityInput, PreviewInput};
 use crate::processor;
@@ -1368,14 +1366,33 @@ fn facts_for(candidate: &Candidate, matched_sequence: Option<&str>) -> SearchFac
             .iter()
             .find(|sequence| sequence.name == name)
     });
-    let (playback_frame_count, fps, loop_play) = match sequence {
-        Some(sequence) => (
-            Some(sequence.frames.len() as u32),
-            sequence.fps,
-            Some(sequence.loop_play),
-        ),
-        None => (summary.playback_frame_count, summary.fps, summary.loop_play),
-    };
+    let (playback_frame_count, fps, frame_durations_ms, total_duration_ms, loop_play) =
+        match sequence {
+            Some(sequence) => {
+                let total = if let Some(fps) = sequence.fps {
+                    (fps > 0.0).then(|| sequence.frames.len() as f64 * 1000.0 / fps)
+                } else {
+                    sequence
+                        .frame_durations_ms
+                        .as_ref()
+                        .map(|durations| durations.iter().map(|d| *d as u64).sum::<u64>() as f64)
+                };
+                (
+                    Some(sequence.frames.len() as u32),
+                    sequence.fps,
+                    sequence.frame_durations_ms.clone(),
+                    total,
+                    Some(sequence.loop_play),
+                )
+            }
+            None => (
+                summary.playback_frame_count,
+                summary.fps,
+                summary.frame_durations_ms.clone(),
+                summary.total_duration_ms,
+                summary.loop_play,
+            ),
+        };
     SearchFacts {
         source_width: facts.source_width,
         source_height: facts.source_height,
@@ -1386,6 +1403,8 @@ fn facts_for(candidate: &Candidate, matched_sequence: Option<&str>) -> SearchFac
         empty_slot_count: summary.empty_slot_count,
         playback_frame_count,
         fps,
+        frame_durations_ms,
+        total_duration_ms,
         loop_play,
         has_alpha_channel: facts.has_alpha_channel,
         transparent_pixel_count: facts.transparent_pixel_count,
@@ -1517,25 +1536,19 @@ fn apply_search_previews(
                 continue;
             }
         };
-        let Some(primary) = candidate
-            .version
-            .file_refs
-            .iter()
-            .find(|file_ref| file_ref.role == FileRole::Primary)
-        else {
-            if request.inline {
-                inline_omitted = true;
-                push_unique(truncation_reasons, "inline_preview_unavailable");
+        let file_infos = match preview::version_preview_file_infos(&candidate.version) {
+            Ok(infos) => infos,
+            Err(_) => {
+                if request.inline {
+                    inline_omitted = true;
+                    push_unique(truncation_reasons, "inline_preview_unavailable");
+                }
+                continue;
             }
-            continue;
         };
-        let facts = &candidate.version.technical_facts;
         let identity_input = PreviewIdentityInput {
             asset_id: &candidate.asset_id,
             version_id: &candidate.version.version_id,
-            blob_sha256: &primary.blob_sha256,
-            source_width: facts.source_width,
-            source_height: facts.source_height,
             kind: request.kind,
             background: request.background,
             sequence: selection.sequence.as_ref(),
@@ -1543,6 +1556,7 @@ fn apply_search_previews(
             columns: selection.columns,
             processor: &processor,
             draft: None,
+            files: &file_infos,
         };
         let identity = match preview::preview_identity(&identity_input) {
             Ok(identity) => identity,
@@ -1568,8 +1582,8 @@ fn apply_search_previews(
             }
             continue;
         }
-        let pixels = match media::decode_blob_png(&blob::blob_path(root, &primary.blob_sha256)) {
-            Ok(pixels) => pixels,
+        let files = match preview::load_version_preview_files(root, &candidate.version) {
+            Ok(files) => files,
             Err(_) => {
                 if request.inline {
                     inline_omitted = true;
@@ -1578,19 +1592,9 @@ fn apply_search_previews(
                 continue;
             }
         };
-        if pixels.width != facts.source_width || pixels.height != facts.source_height {
-            if request.inline {
-                inline_omitted = true;
-                push_unique(truncation_reasons, "inline_preview_unavailable");
-            }
-            continue;
-        }
         let input = PreviewInput {
             asset_id: candidate.asset_id.clone(),
             version_id: candidate.version.version_id.clone(),
-            blob_sha256: primary.blob_sha256.clone(),
-            source_width: facts.source_width,
-            source_height: facts.source_height,
             kind: request.kind,
             background: request.background,
             sequence: selection.sequence,
@@ -1599,7 +1603,7 @@ fn apply_search_previews(
             columns: selection.columns,
             processor: processor.clone(),
             draft: None,
-            source_pixels: &pixels,
+            files: &files,
         };
         let plan = match preview::plan_preview(&input) {
             Ok(plan) => plan,
@@ -1620,7 +1624,7 @@ fn apply_search_previews(
             version_id: manifest.version_id.clone(),
         });
         if request.inline {
-            let bytes = match preview::render_plan_png(&plan, &pixels) {
+            let bytes = match preview::render_plan_png(&plan, &files) {
                 Ok(bytes) => bytes,
                 Err(_) => {
                     inline_omitted = true;

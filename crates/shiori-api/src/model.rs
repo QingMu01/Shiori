@@ -16,8 +16,7 @@ pub enum AssetClass {
     FrameSequence,
 }
 
-/// FrameMap modes. The runtime implements `single` and `grid`; `explicit` and
-/// `files` are reserved and rejected by normalization.
+/// FrameMap modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FrameStructureMode {
@@ -136,6 +135,27 @@ pub struct FrameView {
     pub pivot: Option<Point>,
 }
 
+impl FrameView {
+    /// Untrimmed displayed frame size: `source_size` when present, otherwise
+    /// the source rect with a 90-degree clockwise rotation applied.
+    pub fn frame_size(&self) -> Size {
+        if let Some(size) = self.source_size {
+            return size;
+        }
+        if self.rotated.unwrap_or(false) {
+            Size {
+                width: self.rect.height,
+                height: self.rect.width,
+            }
+        } else {
+            Size {
+                width: self.rect.width,
+                height: self.rect.height,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameMapView {
     pub mode: FrameStructureMode,
@@ -176,6 +196,10 @@ pub struct FrameStructureSummary {
     pub playback_frame_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_durations_ms: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_duration_ms: Option<f64>,
     #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
     pub loop_play: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,6 +213,10 @@ pub struct FileRefView {
     pub mime: String,
     pub blob_sha256: String,
     pub size_bytes: u64,
+    /// Per-file technical facts. New versions populate this for every file
+    /// ref; old versions omit it and fall back to the version-level facts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub technical_facts: Option<TechnicalFacts>,
 }
 
 /// Facts computed from source bytes. They are authoritative and cannot be
@@ -505,6 +533,18 @@ pub struct PreviewFrame {
     pub preview_rect: Rect,
     pub fingerprint: String,
     pub pixel_sha256: String,
+    /// Source FileRef role for this frame. New manifests populate it; old
+    /// manifests omit it and default to `primary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<FileRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_size: Option<Size>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot: Option<Point>,
 }
 
 /// Manifest of a rendered preview. `preview_id` is deterministic from the

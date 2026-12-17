@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.4 |
+| 版本 | v0.5 |
 | 日期 | 2026-12-17 |
-| 状态 | MVP 接口真源（阶段 1.2；工具表覆盖 MVP 6 个只读工具） |
+| 状态 | MVP 接口真源（阶段 1.2 与 1.3a 帧模式；工具表覆盖 MVP 6 个只读工具） |
 | 设计依据 | [设计书 v0.8](../DESIGN.md) · [Core API 契约](./core-api.md) |
 | 实现位置 | `crates/shiori-mcp`（只读 MCP 适配器，独立进程） |
 
@@ -210,7 +210,7 @@
   2. 每张 `items[i]` 依次一个文本卡块（紧凑，含 `asset_id`、`version_id`、资产类型、标题/摘要、关键事实、标签、命中理由、处理状态、预览引用；若带内联预览，列出 `preview_id`、`kind`、编号到帧键/时间的映射 `label=index+1 -> frame_key @ time_ms`）；
   3. 若该卡有 `inline_preview`，紧跟一个 `{"type":"image","data":"<base64>","mimeType":"image/png"}` 块；
   4. 若该卡有 `preview_ref`，紧跟一个 `resource_link` 块：`{"type":"resource_link","uri":"shiori://preview/<preview_id>","name":"preview <preview_id>","mimeType":"image/png"}`。
-- 编号与依据：联络表/帧条的每个格子带 1 起始编号；`structuredContent.items[i].inline_preview.preview.frames` 给出 `label`、`index`、`frame_key`、`time_ms`、`source_rect`、`fingerprint`、`pixel_sha256`。只请求 `preview` 不内联时，卡片给出 `preview_ref`，客户端用 `get_previews`（或资源读取）取得带编号的图像与清单。
+- 编号与依据：联络表/帧条的每个格子带 1 起始编号；`structuredContent.items[i].inline_preview.preview.frames` 给出 `label`、`index`、`frame_key`、`time_ms`、`source_rect`、`preview_rect`、`fingerprint`、`pixel_sha256`，以及新版本可选的 `source_file`、`rotated`、`trim`、`source_size`、`pivot`（见 Core API 契约 §9.3）；`facts` 可能含可选的 `frame_durations_ms` 与 `total_duration_ms`。只请求 `preview` 不内联时，卡片给出 `preview_ref`，客户端用 `get_previews`（或资源读取）取得带编号的图像与清单。
 - 错误：Core `ApiError` 映射为第 2.3 节工具错误；`filters` 未知字段由 schema 拦截（`invalid_request`）。
 
 ### 3.2 `get_assets`
@@ -264,7 +264,7 @@
 - 映射 Core `previews.get`（得到 `PreviewManifest`）后调用 `previews.read`（得到 PNG base64）。
 - `structuredContent`：`{"preview": PreviewManifest, "mime": "image/png", "byte_length": <u64>, "image_sha256": "<sha256>"}`（不重复放入 base64）。
 - `content`：
-  1. 文本块：`preview_id`、`kind`、来源 `asset_id`/`version_id`、`sequence`（若有）、底色、尺寸、处理器 `id`/`version`；随后逐帧列出 `label`（1 起始）、`index`（0 起始）、`frame_key`、`empty`、`time_ms`（若有）、`source_rect`、`preview_rect`、`fingerprint`、`pixel_sha256`。这份清单是编号与像素/版本依据；
+  1. 文本块：`preview_id`、`kind`、来源 `asset_id`/`version_id`、`sequence`（若有）、底色、尺寸、处理器 `id`/`version`；随后逐帧列出 `label`（1 起始）、`index`（0 起始）、`frame_key`、`empty`、`time_ms`（若有）、`source_rect`、`preview_rect`、`fingerprint`、`pixel_sha256`，以及若存在则列出 `source_file`、`rotated`、`trim`、`source_size`、`pivot`。这份清单是编号与像素/版本依据；
   2. `{"type":"image","data":"<base64 PNG>","mimeType":"image/png"}` 块；
   3. `resource_link` 块：`{"type":"resource_link","uri":"shiori://preview/<preview_id>","name":"preview <preview_id>","mimeType":"image/png"}`。
 - A/B/C 的差异：A 的 `filmstrip` 7 帧（`f00`..`f06`）；B 的 `filmstrip` 8 帧且最后一帧为 `empty: true` 的 `f07`；`slot_overlay` 均显示 8 个槽位（含 `f07` 空槽）。`pixel_sha256` 与 Core API 契约 9.2 的预期清单一致。
@@ -480,6 +480,7 @@ MVP 构建若尚未实现该工具的映射，则对未知工具名返回工具�
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.5 | 2026-12-17 | 同步 Core API v0.7 帧模式：预览帧可携带 `source_file`/`rotated`/`trim`/`source_size`/`pivot`，搜索卡片事实可携带 `frame_durations_ms`/`total_duration_ms`；多文件版本的 `content.read` 可按角色读取。 |
 | v0.4 | 2026-12-17 | 统一 `read_content` 分块契约：只有完整文件读取（`offset == 0 && bytes_returned == total_size && !truncated`）且 MIME 为 `image/` 时才产生 image 块，完整合法 UTF-8 文本才内联文本；其他情况在 `structuredContent.data_base64` 返回本次范围字节，完整内联时不重复 `data_base64`；`resources/read` 的 `content_too_large` 提示改用 `read_content` 分块并从 `structuredContent.data_base64` 取得每块。 |
 | v0.3 | 2026-12-17 | 明确会话请求配额统计所有通过鉴权的 data 通道 Core 方法调用，包括适配器内部 `session.info` 复核（`initialize`、`tools/list`、已知工具 `tools/call`）与多步工具调用（`get_previews` 的 `previews.get` + `previews.read`），配置配额时需计入。 |
 | v0.2 | 2026-12-17 | 澄清 `tools/call` 检查优先级：已知工具先复核会话再校验参数，撤销会话下已知工具（含非法参数）返回会话错误，未知工具名仍直接返回 `unknown_tool` 且不调用 Core；明确 `resources/list` 为不访问 Core 的静态空列表，资源访问只在 `resources/read` 经 Core 校验。 |

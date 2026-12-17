@@ -963,6 +963,7 @@ fn hard_filters_matrix_unknown_facts_and_missing_fields() {
                 order: FrameOrder::RowMajor,
             }),
             empty_keys: Some(vec!["f07".to_string()]),
+            frames: None,
             sequences: Some(vec![
                 SequenceSpec {
                     name: "loop7".to_string(),
@@ -982,6 +983,7 @@ fn hard_filters_matrix_unknown_facts_and_missing_fields() {
                 },
             ]),
         }),
+        files: None,
     };
     let missing = ImportManifestItem {
         source: "d/upward_burst.png".to_string(),
@@ -994,7 +996,9 @@ fn hard_filters_matrix_unknown_facts_and_missing_fields() {
             grid: None,
             empty_keys: None,
             sequences: None,
+            frames: None,
         }),
+        files: None,
     };
     let (_, extra_assets) = import_manifest(
         &mut admin,
@@ -1792,6 +1796,7 @@ fn facets_sequence_fields_follow_matched_sequence() {
             mode: FrameStructureMode::Grid,
             grid: Some(samples::grid_spec()),
             empty_keys: Some(vec![samples::ATLAS_EMPTY_KEY.to_string()]),
+            frames: None,
             sequences: Some(vec![
                 SequenceSpec {
                     name: "default".to_string(),
@@ -1811,6 +1816,7 @@ fn facets_sequence_fields_follow_matched_sequence() {
                 },
             ]),
         }),
+        files: None,
     };
     let (_, assets) = import_manifest(&mut admin, &root_id, ImportManifest { items: vec![item] });
     wait_index_ready(&workspace.library, 1);
@@ -2036,6 +2042,7 @@ fn lifecycle_version_index_lag_rebuild_and_read_only_side_effects() {
                 source: "d/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
+                files: None,
             },
             None,
         )
