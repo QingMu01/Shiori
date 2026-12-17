@@ -1,3 +1,1300 @@
-fn main() {
-    println!("Shiori CLI skeleton");
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
+
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+use shiori_api::{
+    AddImportRootParams, ApiClient, CapabilityTier, ClientError, GetJobParams, ImportCommitParams,
+    ImportCommitResult, ImportPlanResult, IssueSessionParams, JobView, PreviewBackground,
+    PreviewKind, PreviewManifest, PreviewReadParams, PreviewReadResult, PreviewsGetParams,
+    PrincipalKind, PrincipalRef, RefreshSessionParams, RemoveImportRootParams, RevokeSessionParams,
+    SessionListParams, SetTierParams,
+};
+
+#[derive(Parser)]
+#[command(name = "shiori", version, about = "Shiori local asset library CLI")]
+struct Cli {
+    #[arg(long, global = true, value_name = "DIR")]
+    runtime_dir: Option<PathBuf>,
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Manage the Core daemon process
+    Core {
+        #[command(subcommand)]
+        command: CoreCommands,
+    },
+    /// Manage data-channel sessions through the admin channel
+    Session {
+        #[command(subcommand)]
+        command: SessionCommands,
+    },
+    /// Manage authorized import root directories
+    ImportRoot {
+        #[command(subcommand)]
+        command: ImportRootCommands,
+    },
+    /// Plan and commit imports from an authorized root
+    Import {
+        #[command(subcommand)]
+        command: ImportCommands,
+    },
+    /// Inspect background jobs
+    Job {
+        #[command(subcommand)]
+        command: JobCommands,
+    },
+    /// Generate and read previews
+    Preview {
+        #[command(subcommand)]
+        command: PreviewCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum CoreCommands {
+    /// Start a Core daemon for a library
+    Start {
+        #[arg(long, value_name = "DIR")]
+        library: PathBuf,
+        /// Run in the foreground instead of detaching
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Show Core server status
+    Status,
+    /// Ask the running Core daemon to shut down
+    Stop,
+}
+
+#[derive(Subcommand)]
+enum SessionCommands {
+    /// Issue a new session token (shown once)
+    Issue {
+        #[arg(long)]
+        subject: String,
+        #[arg(long)]
+        adapter: String,
+        #[arg(long)]
+        client: Option<String>,
+        #[arg(long, default_value = "read_only")]
+        tier: String,
+        #[arg(long)]
+        ttl_seconds: Option<u64>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, default_value = "ai")]
+        principal_kind: String,
+    },
+    /// List sessions
+    List {
+        #[arg(long)]
+        exclude_revoked: bool,
+    },
+    /// Refresh a session expiry
+    Refresh {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        ttl_seconds: Option<u64>,
+    },
+    /// Change a session's capability tier
+    SetTier {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        tier: String,
+    },
+    /// Revoke a session
+    Revoke {
+        #[arg(long)]
+        session_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImportRootCommands {
+    /// Authorize an import root directory
+    Add {
+        #[arg(value_name = "PATH")]
+        path: String,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List authorized import roots
+    List,
+    /// Remove an authorized import root
+    Remove {
+        #[arg(value_name = "ROOT_ID")]
+        root_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImportCommands {
+    /// Validate a manifest, render draft previews and create an import draft
+    Plan {
+        #[arg(long)]
+        root_id: String,
+        #[arg(long, value_name = "FILE")]
+        manifest: PathBuf,
+    },
+    /// Commit a planned import draft as an asynchronous job
+    Commit {
+        #[arg(long)]
+        draft_id: String,
+        /// Wait for the import job to reach a terminal state
+        #[arg(long)]
+        wait: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum JobCommands {
+    /// Show a background job's status, progress and result
+    Get {
+        #[arg(long)]
+        job_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PreviewCommands {
+    /// Compute a preview manifest and optionally write its PNG to a local file
+    Get {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        version_id: Option<String>,
+        #[arg(long, value_name = "frame|contact_sheet|filmstrip|slot_overlay")]
+        kind: String,
+        #[arg(long)]
+        sequence: Option<String>,
+        #[arg(long)]
+        frame_key: Option<String>,
+        #[arg(long, value_name = "checkerboard|light|dark")]
+        background: Option<String>,
+        #[arg(long)]
+        columns: Option<u32>,
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Read a preview (draft or committed) and optionally write its PNG locally
+    Read {
+        #[arg(long)]
+        preview_id: String,
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+}
+
+struct CliError {
+    message: String,
+    exit_code: u8,
+}
+
+impl CliError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            exit_code: 1,
+        }
+    }
+
+    fn with_code(message: impl Into<String>, exit_code: u8) -> Self {
+        Self {
+            message: message.into(),
+            exit_code,
+        }
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<std::io::Error> for CliError {
+    fn from(error: std::io::Error) -> Self {
+        CliError::new(format!("I/O error: {error}"))
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let _ = error.print();
+            return ExitCode::from(if error.use_stderr() { 2 } else { 0 });
+        }
+    };
+    let runtime_dir = resolve_runtime_dir(&cli.runtime_dir);
+    match run(cli, runtime_dir) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("shiori: {}", error.message);
+            ExitCode::from(error.exit_code)
+        }
+    }
+}
+
+fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
+    match cli.command {
+        Commands::Core { command } => match command {
+            CoreCommands::Start {
+                library,
+                foreground,
+            } => cmd_core_start(&runtime_dir, cli.json, &library, foreground),
+            CoreCommands::Status => cmd_core_status(&runtime_dir, cli.json),
+            CoreCommands::Stop => cmd_core_stop(&runtime_dir, cli.json),
+        },
+        Commands::ImportRoot { command } => match command {
+            ImportRootCommands::Add { path, label } => {
+                cmd_import_root_add(&runtime_dir, cli.json, path, label)
+            }
+            ImportRootCommands::List => cmd_import_root_list(&runtime_dir, cli.json),
+            ImportRootCommands::Remove { root_id } => {
+                cmd_import_root_remove(&runtime_dir, cli.json, root_id)
+            }
+        },
+        Commands::Import { command } => match command {
+            ImportCommands::Plan { root_id, manifest } => {
+                cmd_import_plan(&runtime_dir, cli.json, root_id, manifest)
+            }
+            ImportCommands::Commit { draft_id, wait } => {
+                cmd_import_commit(&runtime_dir, cli.json, draft_id, wait)
+            }
+        },
+        Commands::Job { command } => match command {
+            JobCommands::Get { job_id } => cmd_job_get(&runtime_dir, cli.json, job_id),
+        },
+        Commands::Preview { command } => match command {
+            PreviewCommands::Get {
+                asset_id,
+                version_id,
+                kind,
+                sequence,
+                frame_key,
+                background,
+                columns,
+                output,
+            } => cmd_preview_get(
+                &runtime_dir,
+                cli.json,
+                PreviewGetArgs {
+                    asset_id,
+                    version_id,
+                    kind,
+                    sequence,
+                    frame_key,
+                    background,
+                    columns,
+                    output,
+                },
+            ),
+            PreviewCommands::Read { preview_id, output } => {
+                cmd_preview_read(&runtime_dir, cli.json, preview_id, output)
+            }
+        },
+        Commands::Session { command } => match command {
+            SessionCommands::Issue {
+                subject,
+                adapter,
+                client,
+                tier,
+                ttl_seconds,
+                label,
+                principal_kind,
+            } => cmd_session_issue(
+                &runtime_dir,
+                cli.json,
+                IssueArgs {
+                    subject,
+                    adapter,
+                    client,
+                    tier,
+                    ttl_seconds,
+                    label,
+                    principal_kind,
+                },
+            ),
+            SessionCommands::List { exclude_revoked } => {
+                cmd_session_list(&runtime_dir, cli.json, exclude_revoked)
+            }
+            SessionCommands::Refresh {
+                session_id,
+                ttl_seconds,
+            } => cmd_session_refresh(&runtime_dir, cli.json, session_id, ttl_seconds),
+            SessionCommands::SetTier { session_id, tier } => {
+                cmd_session_set_tier(&runtime_dir, cli.json, session_id, tier)
+            }
+            SessionCommands::Revoke { session_id } => {
+                cmd_session_revoke(&runtime_dir, cli.json, session_id)
+            }
+        },
+    }
+}
+
+fn resolve_runtime_dir(explicit: &Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = explicit {
+        return std::path::absolute(dir).unwrap_or_else(|_| dir.clone());
+    }
+    if let Some(dir) = std::env::var_os("SHIORI_RUNTIME_DIR")
+        && !dir.is_empty()
+    {
+        let path = PathBuf::from(dir);
+        return std::path::absolute(&path).unwrap_or(path);
+    }
+    default_runtime_dir()
+}
+
+fn default_runtime_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("shiori");
+        }
+        let uid = unsafe { libc::getuid() };
+        PathBuf::from("/tmp").join(format!("shiori-{uid}"))
+    }
+    #[cfg(windows)]
+    {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("Shiori").join("runtime");
+        }
+        std::env::temp_dir().join("shiori-runtime")
+    }
+}
+
+fn ensure_runtime_dir(runtime_dir: &Path) -> Result<(), CliError> {
+    fs::create_dir_all(runtime_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = fs::metadata(runtime_dir)?;
+        if metadata.permissions().mode() & 0o777 != 0o700 {
+            fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+fn core_binary() -> Result<PathBuf, CliError> {
+    if let Some(binary) = std::env::var_os("SHIORI_CORE_BIN") {
+        let path = PathBuf::from(binary);
+        if !path.is_file() {
+            return Err(CliError::new(format!(
+                "SHIORI_CORE_BIN does not point to a file: {}",
+                path.display()
+            )));
+        }
+        return Ok(path);
+    }
+    let exe = std::env::current_exe()?;
+    let file_name = if cfg!(windows) {
+        "shiori-core.exe"
+    } else {
+        "shiori-core"
+    };
+    let parent = exe.parent().unwrap_or_else(|| Path::new("."));
+    let sibling = parent.join(file_name);
+    if sibling.is_file() {
+        Ok(sibling)
+    } else {
+        Err(CliError::new(format!(
+            "could not find shiori-core next to {}; set SHIORI_CORE_BIN",
+            exe.display()
+        )))
+    }
+}
+
+fn print_json(value: &Value) -> Result<(), CliError> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+    println!("{text}");
+    Ok(())
+}
+
+fn client_error_message(error: ClientError) -> String {
+    match error {
+        ClientError::Api(api) => {
+            if let Some(reason) = api.details.get("reason").and_then(Value::as_str) {
+                format!("{}: {} ({reason})", api.code, api.message)
+            } else {
+                format!("{}: {}", api.code, api.message)
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+fn read_log_tail(path: &Path, max_bytes: u64) -> String {
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let start = len.saturating_sub(max_bytes);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buffer = Vec::new();
+    if file.read_to_end(&mut buffer).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buffer);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let start_line = lines.len().saturating_sub(5);
+    lines[start_line..].join(" | ")
+}
+
+fn cmd_core_start(
+    runtime_dir: &Path,
+    json_output: bool,
+    library: &Path,
+    foreground: bool,
+) -> Result<(), CliError> {
+    let library = std::path::absolute(library).unwrap_or_else(|_| library.to_path_buf());
+    let runtime = std::path::absolute(runtime_dir).unwrap_or_else(|_| runtime_dir.to_path_buf());
+    let binary = core_binary()?;
+
+    if foreground {
+        let status = Command::new(&binary)
+            .arg("--library")
+            .arg(&library)
+            .arg("--runtime-dir")
+            .arg(&runtime)
+            .status()
+            .map_err(|error| {
+                CliError::new(format!("failed to start Core foreground process: {error}"))
+            })?;
+        if status.success() {
+            return Ok(());
+        }
+        return Err(CliError::with_code(
+            format!("Core exited with {status}"),
+            status.code().unwrap_or(1).clamp(1, 255) as u8,
+        ));
+    }
+
+    ensure_runtime_dir(&runtime)?;
+    let log_path = runtime.join("core.log");
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let log_file = options.open(&log_path)?;
+    let log_stdout = log_file.try_clone()?;
+
+    let mut command = Command::new(&binary);
+    command
+        .arg("--library")
+        .arg(&library)
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_stdout))
+        .stderr(Stdio::from(log_file));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| CliError::new(format!("failed to start {}: {error}", binary.display())))?;
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let tail = read_log_tail(&log_path, 4096);
+            let detail = if tail.is_empty() {
+                String::new()
+            } else {
+                format!(": {tail}")
+            };
+            return Err(CliError::with_code(
+                format!("Core exited before becoming ready ({status}){detail}"),
+                status.code().unwrap_or(1).clamp(1, 255) as u8,
+            ));
+        }
+        let connected =
+            ApiClient::connect_admin(&runtime).and_then(|mut client| client.admin_server_info());
+        if let Ok(info) = connected {
+            if json_output {
+                let mut value = serde_json::to_value(&info)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("started".to_string(), Value::Bool(true));
+                    object.insert("pid".to_string(), Value::from(pid));
+                }
+                print_json(&value)?;
+            } else {
+                println!("Core started (pid {pid})");
+                println!("Library ID: {}", info.server.library_id);
+                println!("Library: {}", info.library_path);
+                println!("Runtime: {}", info.runtime_dir);
+            }
+            drop(child);
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let tail = read_log_tail(&log_path, 4096);
+            let detail = if tail.is_empty() {
+                String::new()
+            } else {
+                format!(": {tail}")
+            };
+            return Err(CliError::new(format!(
+                "timed out waiting for Core to become ready{detail}"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn cmd_core_status(runtime_dir: &Path, json_output: bool) -> Result<(), CliError> {
+    let connection =
+        ApiClient::connect_admin(runtime_dir).and_then(|mut client| client.admin_server_info());
+    match connection {
+        Ok(info) => {
+            if json_output {
+                let value = serde_json::to_value(&info)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!("Core is running");
+                println!("Library ID: {}", info.server.library_id);
+                println!("Library: {}", info.library_path);
+                println!("Runtime: {}", info.runtime_dir);
+                println!(
+                    "Version: {} (schema {})",
+                    info.server.server_version, info.server.library_schema_version
+                );
+                println!("Started: {}", info.server.started_at);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if json_output {
+                print_json(&json!({ "running": false }))?;
+            }
+            Err(CliError::with_code(
+                format!("Core is not running ({})", client_error_message(error)),
+                1,
+            ))
+        }
+    }
+}
+
+fn endpoint_present(runtime_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        runtime_dir.join("admin.sock").exists()
+    }
+    #[cfg(windows)]
+    {
+        runtime_dir.join("admin.pipe").exists()
+    }
+}
+
+fn cmd_core_stop(runtime_dir: &Path, json_output: bool) -> Result<(), CliError> {
+    let mut client = ApiClient::connect_admin(runtime_dir).map_err(|error| {
+        CliError::new(format!(
+            "Core is not running ({})",
+            client_error_message(error)
+        ))
+    })?;
+    let result = client
+        .admin_shutdown()
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while endpoint_present(runtime_dir) {
+        if Instant::now() >= deadline {
+            return Err(CliError::new(
+                "timed out waiting for Core endpoints to disappear",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if json_output {
+        print_json(&json!({
+            "stopped": true,
+            "shutting_down": result.shutting_down,
+        }))?;
+    } else {
+        println!("Core stopped");
+    }
+    Ok(())
+}
+
+struct IssueArgs {
+    subject: String,
+    adapter: String,
+    client: Option<String>,
+    tier: String,
+    ttl_seconds: Option<u64>,
+    label: Option<String>,
+    principal_kind: String,
+}
+
+fn parse_tier(text: &str) -> Result<CapabilityTier, CliError> {
+    match text {
+        "read_only" => Ok(CapabilityTier::ReadOnly),
+        "metadata_write" => Ok(CapabilityTier::MetadataWrite),
+        "full_content_write" => Ok(CapabilityTier::FullContentWrite),
+        other => Err(CliError::with_code(
+            format!(
+                "invalid tier `{other}` (expected read_only, metadata_write or full_content_write)"
+            ),
+            2,
+        )),
+    }
+}
+
+fn parse_principal_kind(text: &str) -> Result<PrincipalKind, CliError> {
+    match text {
+        "ai" => Ok(PrincipalKind::Ai),
+        "human" => Ok(PrincipalKind::Human),
+        other => Err(CliError::with_code(
+            format!("invalid principal kind `{other}` (expected ai or human)"),
+            2,
+        )),
+    }
+}
+
+fn admin_client(runtime_dir: &Path) -> Result<ApiClient, CliError> {
+    ApiClient::connect_admin(runtime_dir)
+        .map_err(|error| CliError::new(client_error_message(error)))
+}
+
+fn cmd_session_issue(
+    runtime_dir: &Path,
+    json_output: bool,
+    args: IssueArgs,
+) -> Result<(), CliError> {
+    let tier = parse_tier(&args.tier)?;
+    let kind = parse_principal_kind(&args.principal_kind)?;
+    let params = IssueSessionParams {
+        principal: PrincipalRef {
+            kind,
+            id: args.subject,
+            display_name: args.label,
+        },
+        adapter: args.adapter,
+        client_name: args.client,
+        tier: Some(tier),
+        scope: None,
+        ttl_seconds: args.ttl_seconds,
+        quota: None,
+    };
+    let mut client = admin_client(runtime_dir)?;
+    let result = client
+        .admin_session_issue(&params)
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        println!("Session issued: {}", result.session.session_id);
+        println!("Principal: {}", result.session.principal.id);
+        println!("Tier: {:?}", result.session.tier);
+        println!("Expires: {}", result.session.expires_at);
+        println!();
+        println!("Token (shown once, copy it now):");
+        println!("{}", result.token);
+    }
+    Ok(())
+}
+
+fn cmd_session_list(
+    runtime_dir: &Path,
+    json_output: bool,
+    exclude_revoked: bool,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    let params = SessionListParams {
+        include_revoked: if exclude_revoked { Some(false) } else { None },
+    };
+    let result = client
+        .admin_session_list(&params)
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else if result.sessions.is_empty() {
+        println!("No sessions");
+    } else {
+        for session in result.sessions {
+            println!(
+                "{}  {:?}  {:?}  {}  {}  expires {}",
+                session.session_id,
+                session.status,
+                session.tier,
+                session.adapter,
+                session.principal.id,
+                session.expires_at
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_session_refresh(
+    runtime_dir: &Path,
+    json_output: bool,
+    session_id: String,
+    ttl_seconds: Option<u64>,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    let params = RefreshSessionParams {
+        session_id,
+        ttl_seconds,
+    };
+    let result = client
+        .admin_session_refresh(&params, None)
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        println!(
+            "Session {} expires {}",
+            result.session.session_id, result.session.expires_at
+        );
+    }
+    Ok(())
+}
+
+fn cmd_session_set_tier(
+    runtime_dir: &Path,
+    json_output: bool,
+    session_id: String,
+    tier: String,
+) -> Result<(), CliError> {
+    let tier = parse_tier(&tier)?;
+    let mut client = admin_client(runtime_dir)?;
+    let params = SetTierParams { session_id, tier };
+    let result = client
+        .admin_session_set_tier(&params, None)
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        println!(
+            "Session {} tier changed to {:?}",
+            result.session.session_id, result.session.tier
+        );
+    }
+    Ok(())
+}
+
+fn cmd_session_revoke(
+    runtime_dir: &Path,
+    json_output: bool,
+    session_id: String,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    let params = RevokeSessionParams { session_id };
+    let result = client
+        .admin_session_revoke(&params, None)
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        println!(
+            "Session {} revoked at {}",
+            result.session_id, result.revoked_at
+        );
+    }
+    Ok(())
+}
+
+fn parse_preview_kind(text: &str) -> Result<PreviewKind, CliError> {
+    match text {
+        "frame" => Ok(PreviewKind::Frame),
+        "contact_sheet" => Ok(PreviewKind::ContactSheet),
+        "filmstrip" => Ok(PreviewKind::Filmstrip),
+        "slot_overlay" => Ok(PreviewKind::SlotOverlay),
+        other => Err(CliError::with_code(
+            format!(
+                "invalid preview kind `{other}` (expected frame, contact_sheet, filmstrip or slot_overlay)"
+            ),
+            2,
+        )),
+    }
+}
+
+fn parse_preview_background(text: &str) -> Result<PreviewBackground, CliError> {
+    match text {
+        "checkerboard" => Ok(PreviewBackground::Checkerboard),
+        "light" => Ok(PreviewBackground::Light),
+        "dark" => Ok(PreviewBackground::Dark),
+        other => Err(CliError::with_code(
+            format!("invalid preview background `{other}` (expected checkerboard, light or dark)"),
+            2,
+        )),
+    }
+}
+
+fn decode_base64_std(input: &str) -> Result<Vec<u8>, CliError> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut output = Vec::new();
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for &byte in input.as_bytes() {
+        if matches!(byte, b' ' | b'\n' | b'\r' | b'\t') {
+            continue;
+        }
+        if byte == b'=' {
+            break;
+        }
+        let Some(part) = value(byte) else {
+            return Err(CliError::new("response contains invalid base64 data"));
+        };
+        buffer = (buffer << 6) | part;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push((buffer >> bits) as u8);
+            buffer &= (1u32 << bits).wrapping_sub(1);
+        }
+    }
+    Ok(output)
+}
+
+fn write_local_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+fn cmd_import_root_add(
+    runtime_dir: &Path,
+    json_output: bool,
+    path: String,
+    label: Option<String>,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    let result = client
+        .admin_import_root_add(&AddImportRootParams { path, label }, None)
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        println!("Root {} added: {}", result.root.root_id, result.root.path);
+        if let Some(label) = &result.root.label {
+            println!("Label: {label}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_import_root_list(runtime_dir: &Path, json_output: bool) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    let result = client
+        .admin_import_root_list()
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else if result.roots.is_empty() {
+        println!("No import roots");
+    } else {
+        for root in result.roots {
+            let label = root.label.unwrap_or_default();
+            println!(
+                "{}  {}  label={}  added={}",
+                root.root_id, root.path, label, root.added_at
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_import_root_remove(
+    runtime_dir: &Path,
+    json_output: bool,
+    root_id: String,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    let result = client
+        .admin_import_root_remove(&RemoveImportRootParams { root_id }, None)
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        println!("Root {} removed", result.root_id);
+    }
+    Ok(())
+}
+
+fn cmd_import_plan(
+    runtime_dir: &Path,
+    json_output: bool,
+    root_id: String,
+    manifest_path: PathBuf,
+) -> Result<(), CliError> {
+    let manifest_bytes = fs::read(&manifest_path).map_err(|error| {
+        CliError::new(format!(
+            "failed to read manifest {}: {error}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest: Value = serde_json::from_slice(&manifest_bytes)
+        .map_err(|error| CliError::new(format!("manifest is not valid JSON: {error}")))?;
+    let mut client = admin_client(runtime_dir)?;
+    let value = client
+        .call_value(
+            "assets.import.plan",
+            json!({ "root_id": root_id, "manifest": manifest }),
+            None,
+        )
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    let result: ImportPlanResult = serde_json::from_value(value.clone())
+        .map_err(|error| CliError::new(format!("failed to decode plan result: {error}")))?;
+    if json_output {
+        print_json(&value)?;
+    } else {
+        println!("Draft: {} (expires {})", result.draft_id, result.expires_at);
+        println!(
+            "Status: {:?} (success {}, failure {})",
+            result.status, result.success_count, result.failure_count
+        );
+        for item in &result.items {
+            if item.ok {
+                println!("[{:>3}] ok   {}", item.index, item.source);
+                if let Some(error) = &item.error {
+                    println!(
+                        "        error: {}",
+                        client_error_message(ClientError::Api(error.clone()))
+                    );
+                }
+                for warning in &item.warnings {
+                    println!("        warning {}: {}", warning.code, warning.message);
+                }
+                if let Some(draft) = &item.draft {
+                    println!(
+                        "        {} sha={} bytes={} slots={} sequences={}",
+                        format!("{:?}", draft.asset_class).to_lowercase(),
+                        draft.source_sha256,
+                        draft.size_bytes,
+                        draft.frame_structure_summary.slot_count,
+                        draft.sequences.len()
+                    );
+                    for preview in &draft.draft_previews {
+                        println!(
+                            "        preview {} kind={} {}x{} frames={}",
+                            preview.preview_id,
+                            format!("{:?}", preview.kind).to_lowercase(),
+                            preview.width,
+                            preview.height,
+                            preview.frames.len()
+                        );
+                    }
+                }
+            } else {
+                println!("[{:>3}] FAIL {}", item.index, item.source);
+                if let Some(error) = &item.error {
+                    println!(
+                        "        error: {}",
+                        client_error_message(ClientError::Api(error.clone()))
+                    );
+                }
+                for warning in &item.warnings {
+                    println!("        warning {}: {}", warning.code, warning.message);
+                }
+            }
+        }
+    }
+    if result.status == shiori_api::BatchStatus::Failed {
+        return Err(CliError::new("import plan failed: all items failed"));
+    }
+    Ok(())
+}
+
+fn print_job_human(job: &JobView) {
+    println!("Job: {}", job.job_id);
+    println!("Kind: {:?}", job.kind);
+    println!("Status: {:?}", job.status);
+    println!(
+        "Progress: {}/{}",
+        job.progress.completed, job.progress.total
+    );
+    println!("Attempts: {}", job.attempts);
+    println!(
+        "Owner: {:?} library_visible={}",
+        job.owner.kind, job.library_visible
+    );
+    if let Some(started) = &job.started_at {
+        println!("Started: {started}");
+    }
+    if let Some(finished) = &job.finished_at {
+        println!("Finished: {finished}");
+    }
+    if let Some(result) = &job.result {
+        let text = serde_json::to_string_pretty(result).unwrap_or_default();
+        println!("Result:\n{text}");
+    }
+    if let Some(error) = &job.error {
+        println!(
+            "Error: {}",
+            client_error_message(ClientError::Api(error.clone()))
+        );
+    }
+}
+
+fn cmd_import_commit(
+    runtime_dir: &Path,
+    json_output: bool,
+    draft_id: String,
+    wait: bool,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    let result: ImportCommitResult = client
+        .assets_import_commit(&ImportCommitParams { draft_id }, None)
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if wait {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let job = client
+                .jobs_get(&GetJobParams {
+                    job_id: result.job_id.clone(),
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if job.status.is_terminal() || Instant::now() >= deadline {
+                if json_output {
+                    let value = serde_json::to_value(&job)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    print_job_human(&job);
+                }
+                if !job.status.is_terminal() {
+                    return Err(CliError::with_code("timed out waiting for job", 1));
+                }
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        println!("Job queued: {}", result.job_id);
+        println!("Draft: {}", result.draft_id);
+        println!("Status: {:?}", result.status);
+    }
+    Ok(())
+}
+
+fn cmd_job_get(runtime_dir: &Path, json_output: bool, job_id: String) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    let job = client
+        .jobs_get(&GetJobParams { job_id })
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&job)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        print_job_human(&job);
+    }
+    Ok(())
+}
+
+struct PreviewGetArgs {
+    asset_id: String,
+    version_id: Option<String>,
+    kind: String,
+    sequence: Option<String>,
+    frame_key: Option<String>,
+    background: Option<String>,
+    columns: Option<u32>,
+    output: Option<PathBuf>,
+}
+
+fn preview_manifest_human(manifest: &PreviewManifest) {
+    let kind = match manifest.kind {
+        PreviewKind::Frame => "frame",
+        PreviewKind::ContactSheet => "contact_sheet",
+        PreviewKind::Filmstrip => "filmstrip",
+        PreviewKind::SlotOverlay => "slot_overlay",
+    };
+    println!("Preview: {}", manifest.preview_id);
+    println!("Kind: {kind}");
+    println!("Asset: {}", manifest.asset_id);
+    println!("Version: {}", manifest.version_id);
+    if let Some(sequence) = &manifest.sequence {
+        println!("Sequence: {sequence}");
+    }
+    println!(
+        "Background: {:?}  Size: {}x{}  Frames: {}",
+        manifest.background,
+        manifest.width,
+        manifest.height,
+        manifest.frames.len()
+    );
+    println!(
+        "Processor: {}@{}",
+        manifest.processor.id, manifest.processor.version
+    );
+    for frame in &manifest.frames {
+        println!(
+            "  #{} {} empty={} source=({},{},{},{}) preview=({},{},{},{})",
+            frame.label,
+            frame.frame_key,
+            frame.empty,
+            frame.source_rect.x,
+            frame.source_rect.y,
+            frame.source_rect.width,
+            frame.source_rect.height,
+            frame.preview_rect.x,
+            frame.preview_rect.y,
+            frame.preview_rect.width,
+            frame.preview_rect.height
+        );
+    }
+}
+
+fn cmd_preview_get(
+    runtime_dir: &Path,
+    json_output: bool,
+    args: PreviewGetArgs,
+) -> Result<(), CliError> {
+    let kind = parse_preview_kind(&args.kind)?;
+    let background = match args.background.as_deref() {
+        Some(text) => Some(parse_preview_background(text)?),
+        None => None,
+    };
+    let mut client = admin_client(runtime_dir)?;
+    let params = PreviewsGetParams {
+        asset_id: args.asset_id,
+        version_id: args.version_id,
+        kind,
+        sequence: args.sequence,
+        frame_key: args.frame_key,
+        background,
+        columns: args.columns,
+    };
+    let manifest = client
+        .previews_get(&params)
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if let Some(output) = &args.output {
+        let read = client
+            .previews_read(&PreviewReadParams {
+                preview_id: manifest.preview_id.clone(),
+            })
+            .map_err(|error| CliError::new(client_error_message(error)))?;
+        let bytes = decode_base64_std(&read.data_base64)?;
+        write_local_file(output, &bytes)?;
+    }
+    if json_output {
+        let value = serde_json::to_value(&manifest)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        preview_manifest_human(&manifest);
+        if let Some(output) = &args.output {
+            println!("Wrote PNG to {}", output.display());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_preview_read(
+    runtime_dir: &Path,
+    json_output: bool,
+    preview_id: String,
+    output: Option<PathBuf>,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    let result: PreviewReadResult = client
+        .previews_read(&PreviewReadParams { preview_id })
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if let Some(output) = &output {
+        let bytes = decode_base64_std(&result.data_base64)?;
+        write_local_file(output, &bytes)?;
+    }
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        preview_manifest_human(&result.preview);
+        println!(
+            "PNG: {} bytes, sha256 {}",
+            result.byte_length, result.image_sha256
+        );
+        if let Some(output) = &output {
+            println!("Wrote PNG to {}", output.display());
+        } else {
+            println!("Use --output <path> to save the PNG, or --json for base64 data");
+        }
+    }
+    Ok(())
 }

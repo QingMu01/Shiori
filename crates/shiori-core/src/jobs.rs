@@ -1,0 +1,722 @@
+//! Persistent job records, job views and the long-running task handler hooks.
+//!
+//! Job runners register their kind-specific handler here; the worker claims
+//! queued rows and dispatches them to the matching runner.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+use shiori_api::{
+    ApiError, ErrorCode, GetJobParams, JobKind, JobOwner, JobOwnerKind, JobProgress, JobResult,
+    JobStatus, JobView,
+};
+
+use crate::db;
+use crate::dispatch::AuthContext;
+use crate::params;
+use crate::state::CoreState;
+use crate::store;
+use crate::time::now_rfc3339;
+
+#[derive(Debug, Clone)]
+pub struct NewJob {
+    pub job_id: String,
+    pub kind: JobKind,
+    pub owner_kind: JobOwnerKind,
+    pub owner_session_id: Option<String>,
+    pub library_visible: bool,
+    pub total: u32,
+    pub payload: Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobItemInput {
+    pub index: u32,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimedJob {
+    pub job_id: String,
+    pub kind: JobKind,
+    pub payload: Value,
+    pub total: u32,
+    pub attempts: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobItemRow {
+    pub index: u32,
+    pub status: String,
+    pub result: Option<Value>,
+    pub asset_id: Option<String>,
+}
+
+pub trait JobRunner: Send + Sync {
+    fn kind(&self) -> &'static str;
+    fn run(&self, state: &CoreState, job: &ClaimedJob) -> Result<Value, ApiError>;
+}
+
+fn runner_registry() -> &'static Mutex<Vec<Arc<dyn JobRunner>>> {
+    static REGISTRY: OnceLock<Mutex<Vec<Arc<dyn JobRunner>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Registers a job runner before the worker starts. Re-registering the same
+/// kind replaces the previous handler.
+pub fn register_runner(runner: Arc<dyn JobRunner>) {
+    let mut registry = runner_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.retain(|existing| existing.kind() != runner.kind());
+    registry.push(runner);
+}
+
+pub fn find_runner(kind: &str) -> Option<Arc<dyn JobRunner>> {
+    let registry = runner_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry
+        .iter()
+        .find(|runner| runner.kind() == kind)
+        .cloned()
+}
+
+pub fn kind_as_str(kind: JobKind) -> &'static str {
+    match kind {
+        JobKind::ImportCommit => "import_commit",
+    }
+}
+
+pub fn parse_kind(kind: &str) -> Option<JobKind> {
+    match kind {
+        "import_commit" => Some(JobKind::ImportCommit),
+        _ => None,
+    }
+}
+
+pub fn status_as_str(status: JobStatus) -> &'static str {
+    match status {
+        JobStatus::Queued => "queued",
+        JobStatus::Running => "running",
+        JobStatus::Succeeded => "succeeded",
+        JobStatus::Partial => "partial",
+        JobStatus::Failed => "failed",
+        JobStatus::Cancelled => "cancelled",
+    }
+}
+
+pub fn parse_status(status: &str) -> Option<JobStatus> {
+    match status {
+        "queued" => Some(JobStatus::Queued),
+        "running" => Some(JobStatus::Running),
+        "succeeded" => Some(JobStatus::Succeeded),
+        "partial" => Some(JobStatus::Partial),
+        "failed" => Some(JobStatus::Failed),
+        "cancelled" => Some(JobStatus::Cancelled),
+        _ => None,
+    }
+}
+
+/// Persists a queued job and its pending items. Authority-mutating callers
+/// such as import commit invoke this inside their short transaction.
+pub fn insert_job(conn: &Connection, job: &NewJob, items: &[JobItemInput]) -> Result<(), ApiError> {
+    let payload_json = serde_json::to_string(&job.payload)
+        .map_err(|error| db::internal_error("job payload encode", error))?;
+    let owner_kind = match job.owner_kind {
+        JobOwnerKind::Admin => "admin",
+        JobOwnerKind::Session => "session",
+    };
+    let total = if job.total > 0 {
+        job.total
+    } else {
+        items.len() as u32
+    };
+    db::map_db(
+        "job insert",
+        conn.execute(
+            "INSERT INTO jobs(
+                job_id, kind, status, owner_kind, owner_session_id, library_visible,
+                progress_completed, progress_total, result_json, error_json, attempts,
+                payload_json, created_at, started_at, finished_at, updated_at
+             ) VALUES (?1, ?2, 'queued', ?3, ?4, ?5, 0, ?6, NULL, NULL, 0, ?7, ?8, NULL, NULL, ?8)",
+            params![
+                job.job_id,
+                kind_as_str(job.kind),
+                owner_kind,
+                job.owner_session_id,
+                if job.library_visible { 1i64 } else { 0i64 },
+                total,
+                payload_json,
+                job.created_at,
+            ],
+        ),
+    )?;
+    for item in items {
+        let item_payload = serde_json::to_string(&item.payload)
+            .map_err(|error| db::internal_error("job item payload encode", error))?;
+        db::map_db(
+            "job item insert",
+            conn.execute(
+                "INSERT INTO job_items(job_id, item_index, payload_json, status, updated_at)
+                 VALUES (?1, ?2, ?3, 'pending', ?4)",
+                params![job.job_id, item.index, item_payload, job.created_at],
+            ),
+        )?;
+    }
+    internal_event(conn, &job.job_id, "queued", 0, total, &job.created_at)
+}
+
+fn internal_event(
+    conn: &Connection,
+    job_id: &str,
+    status: &str,
+    completed: u32,
+    total: u32,
+    at: &str,
+) -> Result<(), ApiError> {
+    store::insert_event(
+        conn,
+        "job.updated",
+        at,
+        &serde_json::json!({
+            "job_id": job_id,
+            "status": status,
+            "progress": { "completed": completed, "total": total },
+        }),
+    )
+    .map_err(|error| db::internal_error("event insert", error))?;
+    Ok(())
+}
+
+fn refresh_job_progress(conn: &Connection, job_id: &str, now_text: &str) -> Result<(), ApiError> {
+    let (completed, total, status): (i64, i64, String) = db::map_db(
+        "job progress read",
+        conn.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM job_items WHERE job_id = ?1 AND status != 'pending'),
+                progress_total,
+                status
+             FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ),
+    )?;
+    db::map_db(
+        "job progress update",
+        conn.execute(
+            "UPDATE jobs SET progress_completed = ?1, updated_at = ?2 WHERE job_id = ?3",
+            params![completed, now_text, job_id],
+        ),
+    )?;
+    internal_event(
+        conn,
+        job_id,
+        &status,
+        completed.max(0) as u32,
+        total.max(0) as u32,
+        now_text,
+    )?;
+    Ok(())
+}
+
+/// Marks one item and its persisted result inside the caller's transaction.
+/// Repeating the same call is idempotent for already-completed items.
+pub fn mark_item_succeeded(
+    conn: &Connection,
+    job_id: &str,
+    item_index: u32,
+    asset_id: Option<&str>,
+    result: &Value,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    let result_json = serde_json::to_string(result)
+        .map_err(|error| db::internal_error("job item result encode", error))?;
+    let changed = db::map_db(
+        "job item succeed",
+        conn.execute(
+            "UPDATE job_items
+             SET status = 'succeeded', result_json = ?1, asset_id = ?2, updated_at = ?3
+             WHERE job_id = ?4 AND item_index = ?5 AND status = 'pending'",
+            params![result_json, asset_id, now_text, job_id, item_index],
+        ),
+    )?;
+    if changed == 0 {
+        return Ok(());
+    }
+    refresh_job_progress(conn, job_id, now_text)
+}
+
+pub fn mark_item_failed(
+    conn: &Connection,
+    job_id: &str,
+    item_index: u32,
+    result: &Value,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    let result_json = serde_json::to_string(result)
+        .map_err(|error| db::internal_error("job item result encode", error))?;
+    let changed = db::map_db(
+        "job item fail",
+        conn.execute(
+            "UPDATE job_items
+             SET status = 'failed', result_json = ?1, updated_at = ?2
+             WHERE job_id = ?3 AND item_index = ?4 AND status = 'pending'",
+            params![result_json, now_text, job_id, item_index],
+        ),
+    )?;
+    if changed == 0 {
+        return Ok(());
+    }
+    refresh_job_progress(conn, job_id, now_text)
+}
+
+pub fn completed_items(
+    conn: &Connection,
+    job_id: &str,
+) -> Result<HashMap<u32, JobItemRow>, ApiError> {
+    let mut statement = db::map_db(
+        "job items prepare",
+        conn.prepare(
+            "SELECT item_index, status, result_json, asset_id FROM job_items
+             WHERE job_id = ?1 AND status != 'pending' ORDER BY item_index",
+        ),
+    )?;
+    let rows = statement
+        .query_map(params![job_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let rows = db::map_db("job items query", rows)?;
+    let mut result = HashMap::new();
+    for (index, status, result_json, asset_id) in rows {
+        let parsed = match result_json {
+            Some(text) => Some(
+                serde_json::from_str::<Value>(&text)
+                    .map_err(|error| db::internal_error("job item result decode", error))?,
+            ),
+            None => None,
+        };
+        result.insert(
+            index.max(0) as u32,
+            JobItemRow {
+                index: index.max(0) as u32,
+                status,
+                result: parsed,
+                asset_id,
+            },
+        );
+    }
+    Ok(result)
+}
+
+pub fn job_failed_error(job_id: &str, reason: &str) -> ApiError {
+    ApiError::new(ErrorCode::JobFailed, "job failed")
+        .with_detail("job_id", job_id)
+        .with_detail("reason", reason)
+}
+
+/// Finalizes a job to its terminal state. Terminal jobs never change again.
+pub fn finish_job(
+    conn: &Connection,
+    job_id: &str,
+    result: Option<&Value>,
+    error: Option<&ApiError>,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    let current: Option<(String, i64)> = db::map_db(
+        "job final state read",
+        conn.query_row(
+            "SELECT status, progress_total FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional(),
+    )?;
+    let Some((status_text, total)) = current else {
+        return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+    };
+    let Some(current_status) = parse_status(&status_text) else {
+        return Err(ApiError::new(ErrorCode::Internal, "invalid job status"));
+    };
+    if current_status.is_terminal() {
+        return Ok(());
+    }
+    let (succeeded, failed): (i64, i64) = db::map_db(
+        "job item counts",
+        conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
+             FROM job_items WHERE job_id = ?1",
+            params![job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ),
+    )?;
+    let final_status = if error.is_some() {
+        JobStatus::Failed
+    } else if total <= 0 || succeeded == total {
+        JobStatus::Succeeded
+    } else if succeeded > 0 {
+        JobStatus::Partial
+    } else {
+        JobStatus::Failed
+    };
+    let result_json = match result {
+        Some(value) => Some(
+            serde_json::to_string(value)
+                .map_err(|error| db::internal_error("job result encode", error))?,
+        ),
+        None => None,
+    };
+    let error_json = match error {
+        Some(value) => Some(
+            serde_json::to_string(value)
+                .map_err(|error| db::internal_error("job error encode", error))?,
+        ),
+        None => None,
+    };
+    let completed = (succeeded + failed).max(0);
+    db::map_db(
+        "job final state update",
+        conn.execute(
+            "UPDATE jobs
+             SET status = ?1, result_json = ?2, error_json = ?3, finished_at = ?4,
+                 progress_completed = ?5, updated_at = ?4
+             WHERE job_id = ?6 AND status NOT IN ('succeeded', 'partial', 'failed', 'cancelled')",
+            params![
+                status_as_str(final_status),
+                result_json,
+                error_json,
+                now_text,
+                completed,
+                job_id
+            ],
+        ),
+    )?;
+    internal_event(
+        conn,
+        job_id,
+        status_as_str(final_status),
+        completed as u32,
+        total.max(0) as u32,
+        now_text,
+    )?;
+    Ok(())
+}
+
+pub fn recover_interrupted(conn: &Connection, now_text: &str) -> Result<usize, ApiError> {
+    db::map_db(
+        "job recovery",
+        conn.execute(
+            "UPDATE jobs SET status = 'queued', updated_at = ?1 WHERE status = 'running'",
+            params![now_text],
+        ),
+    )
+}
+
+pub fn queued_jobs(conn: &Connection) -> Result<Vec<(String, String)>, ApiError> {
+    let mut statement = db::map_db(
+        "job queue prepare",
+        conn.prepare(
+            "SELECT job_id, kind FROM jobs WHERE status = 'queued'
+             ORDER BY created_at ASC, rowid ASC",
+        ),
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    db::map_db("job queue query", rows)
+}
+
+/// Claims a queued job and marks it running inside the caller's transaction.
+pub fn claim_job_in_tx(
+    conn: &Connection,
+    job_id: &str,
+    now_text: &str,
+) -> Result<Option<ClaimedJob>, ApiError> {
+    let changed = db::map_db(
+        "job claim",
+        conn.execute(
+            "UPDATE jobs
+             SET status = 'running',
+                 started_at = COALESCE(started_at, ?1),
+                 attempts = attempts + 1,
+                 updated_at = ?1
+             WHERE job_id = ?2 AND status = 'queued'",
+            params![now_text, job_id],
+        ),
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    let row: Option<(String, String, String, i64, i64)> = db::map_db(
+        "claimed job read",
+        conn.query_row(
+            "SELECT kind, payload_json, status, progress_completed, progress_total
+             FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional(),
+    )?;
+    let Some((kind_text, payload_json, status_text, completed, total)) = row else {
+        return Ok(None);
+    };
+    let Some(kind) = parse_kind(&kind_text) else {
+        return Err(ApiError::new(ErrorCode::Internal, "unsupported job kind"));
+    };
+    let payload: Value = serde_json::from_str(&payload_json)
+        .map_err(|error| db::internal_error("job payload decode", error))?;
+    let attempts: i64 = db::map_db(
+        "job attempts read",
+        conn.query_row(
+            "SELECT attempts FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |row| row.get(0),
+        ),
+    )?;
+    internal_event(
+        conn,
+        job_id,
+        &status_text,
+        completed.max(0) as u32,
+        total.max(0) as u32,
+        now_text,
+    )?;
+    Ok(Some(ClaimedJob {
+        job_id: job_id.to_string(),
+        kind,
+        payload,
+        total: total.max(0) as u32,
+        attempts: attempts.max(0) as u32,
+    }))
+}
+
+/// Records an interrupted attempt for retry, respecting the 3-attempt cap.
+pub fn requeue_or_fail(
+    conn: &Connection,
+    job_id: &str,
+    attempts: u32,
+    error: &ApiError,
+    now_text: &str,
+) -> Result<JobStatus, ApiError> {
+    if attempts < 3 {
+        let (completed, total): (i64, i64) = db::map_db(
+            "job progress read",
+            conn.query_row(
+                "SELECT progress_completed, progress_total FROM jobs WHERE job_id = ?1",
+                params![job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ),
+        )?;
+        db::map_db(
+            "job requeue",
+            conn.execute(
+                "UPDATE jobs SET status = 'queued', updated_at = ?1
+                 WHERE job_id = ?2 AND status = 'running'",
+                params![now_text, job_id],
+            ),
+        )?;
+        internal_event(
+            conn,
+            job_id,
+            "queued",
+            completed.max(0) as u32,
+            total.max(0) as u32,
+            now_text,
+        )?;
+        Ok(JobStatus::Queued)
+    } else {
+        let reason = error.code.as_str();
+        let job_error = job_failed_error(job_id, reason);
+        finish_job(conn, job_id, None, Some(&job_error), now_text)?;
+        Ok(JobStatus::Failed)
+    }
+}
+
+pub(crate) fn get(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+) -> (Result<Value, ApiError>, bool) {
+    match get_inner(state, auth, values) {
+        Ok(value) => (Ok(value), false),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Value, ApiError> {
+    params::check_known_keys(values, &["job_id"], "get job params")?;
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    let job_id_value = object.get("job_id").ok_or_else(|| {
+        params::invalid_params("missing field `job_id`")
+            .with_detail("field", "job_id")
+            .with_detail("reason", "missing_field")
+    })?;
+    let job_id = params::require_string(job_id_value, "job_id", false)?;
+    let _: GetJobParams = params::deserialize(values)?;
+
+    let view = {
+        let conn = state.db.lock();
+        load_job_view(&conn, job_id)?
+    };
+    let Some(view) = view else {
+        return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+    };
+    if !auth.is_admin() {
+        let visible = match auth.session() {
+            Some(session) => {
+                let own = matches!(view.owner.kind, JobOwnerKind::Session)
+                    && view.owner.session_id.as_deref() == Some(session.session_id.as_str());
+                own || view.library_visible
+            }
+            None => false,
+        };
+        if !visible {
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+        }
+    }
+    serde_json::to_value(&view).map_err(|error| db::internal_error("result encode", error))
+}
+
+#[allow(clippy::type_complexity)]
+pub fn load_job_view(conn: &Connection, job_id: &str) -> Result<Option<JobView>, ApiError> {
+    let row: Option<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+    )> = db::map_db(
+        "job view read",
+        conn.query_row(
+            "SELECT job_id, kind, status, owner_kind, owner_session_id, library_visible,
+                    progress_completed, progress_total, result_json, error_json,
+                    attempts, created_at, started_at, finished_at
+             FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                    row.get(12)?,
+                    row.get(13)?,
+                ))
+            },
+        )
+        .optional(),
+    )?;
+    let Some((
+        job_id,
+        kind_text,
+        status_text,
+        owner_kind_text,
+        owner_session_id,
+        library_visible,
+        progress_completed,
+        progress_total,
+        result_json,
+        error_json,
+        attempts,
+        created_at,
+        started_at,
+        finished_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let Some(kind) = parse_kind(&kind_text) else {
+        return Err(ApiError::new(ErrorCode::Internal, "unsupported job kind"));
+    };
+    let Some(status) = parse_status(&status_text) else {
+        return Err(ApiError::new(ErrorCode::Internal, "invalid job status"));
+    };
+    let owner_kind = match owner_kind_text.as_str() {
+        "session" => JobOwnerKind::Session,
+        "admin" => JobOwnerKind::Admin,
+        _ => return Err(ApiError::new(ErrorCode::Internal, "invalid job owner kind")),
+    };
+    let result = match result_json {
+        Some(text) => Some(
+            serde_json::from_str::<JobResult>(&text)
+                .map_err(|error| db::internal_error("job result decode", error))?,
+        ),
+        None => None,
+    };
+    let error = match error_json {
+        Some(text) => Some(
+            serde_json::from_str::<ApiError>(&text)
+                .map_err(|error| db::internal_error("job error decode", error))?,
+        ),
+        None => None,
+    };
+    Ok(Some(JobView {
+        job_id,
+        kind,
+        status,
+        created_at,
+        started_at,
+        finished_at,
+        attempts: attempts.max(0) as u32,
+        progress: JobProgress {
+            completed: progress_completed.max(0) as u32,
+            total: progress_total.max(0) as u32,
+        },
+        result,
+        error,
+        owner: JobOwner {
+            kind: owner_kind,
+            session_id: owner_session_id,
+        },
+        library_visible: library_visible != 0,
+    }))
+}
+
+/// Convenience for callers creating a job with a fresh UUID and timestamp.
+pub fn new_job_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub fn now_text() -> String {
+    now_rfc3339()
+}

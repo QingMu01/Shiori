@@ -1,0 +1,291 @@
+{
+  "samples": [
+    {
+      "code": "A",
+      "relative_path": "a/upward_burst.png",
+      "filename": "upward_burst.png",
+      "asset_class": "frame_sequence",
+      "source_sha256": "04ca6e555d6d28bd91d495009749d285cbee2feec8c493b37243e36abdf3907d",
+      "source_size_bytes": 5347,
+      "source_width": 256,
+      "source_height": 128,
+      "has_alpha_channel": true,
+      "total_pixel_count": 32768,
+      "transparent_pixel_count": 30402,
+      "is_fully_opaque": false,
+      "frame_structure_mode": "grid",
+      "slot_count": 8,
+      "frame_size": { "width": 64, "height": 64 },
+      "empty_keys": ["f07"],
+      "frames": [
+        {
+          "key": "f00",
+          "rect": { "x": 0, "y": 0, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "3751c7e441920b2493577accf18663e50a994901f3e788f43b99644008bb6c52"
+        },
+        {
+          "key": "f01",
+          "rect": { "x": 64, "y": 0, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "2b4bd25b83fef3767f27a3ea2496b5a94eb1fdbe42bfe1d3b9713a4ddf665104"
+        },
+        {
+          "key": "f02",
+          "rect": { "x": 128, "y": 0, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "6b81b27b943fc5d8eb2f7263388c128ea7b5b0fe425b0c8553925468564772eb"
+        },
+        {
+          "key": "f03",
+          "rect": { "x": 192, "y": 0, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "2d511a289c7378aafd4ce5aaf288aea6ae0a0b0522064cd10127fa95525c08e9"
+        },
+        {
+          "key": "f04",
+          "rect": { "x": 0, "y": 64, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "43e5e70944294fa15078c266290be095d22b8a38ce38d730f341f35ceebf660c"
+        },
+        {
+          "key": "f05",
+          "rect": { "x": 64, "y": 64, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "4f392fdb4787806faebd80787c4933fafceaf1af951cd953652105b415ef1594"
+        },
+        {
+          "key": "f06",
+          "rect": { "x": 128, "y": 64, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "8cb1064e2eb3576148dd2350986a8d24b802e86f1c442e7986f178452db511a5"
+        },
+        {
+          "key": "f07",
+          "rect": { "x": 192, "y": 64, "width": 64, "height": 64 },
+          "empty": true,
+          "pixel_sha256": "4fe7b59af6de3b665b67788cc2f99892ab827efae3a467342b3bb4e3bc8e5bfe"
+        }
+      ],
+      "sequences": [
+        {
+          "name": "default",
+          "frames": ["f00", "f01", "f02", "f03", "f04", "f05", "f06"],
+          "fps": 12.0,
+          "loop": false
+        }
+      ],
+      "judgment": "target",
+      "exclusion_reason": null
+    },
+    {
+      "code": "B",
+      "relative_path": "b/upward_burst.png",
+      "filename": "upward_burst.png",
+      "asset_class": "frame_sequence",
+      "source_sha256": "04ca6e555d6d28bd91d495009749d285cbee2feec8c493b37243e36abdf3907d",
+      "source_size_bytes": 5347,
+      "source_width": 256,
+      "source_height": 128,
+      "has_alpha_channel": true,
+      "total_pixel_count": 32768,
+      "transparent_pixel_count": 30402,
+      "is_fully_opaque": false,
+      "frame_structure_mode": "grid",
+      "slot_count": 8,
+      "frame_size": { "width": 64, "height": 64 },
+      "empty_keys": ["f07"],
+      "frames": [
+        {
+          "key": "f00",
+          "rect": { "x": 0, "y": 0, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "3751c7e441920b2493577accf18663e50a994901f3e788f43b99644008bb6c52"
+        },
+        {
+          "key": "f01",
+          "rect": { "x": 64, "y": 0, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "2b4bd25b83fef3767f27a3ea2496b5a94eb1fdbe42bfe1d3b9713a4ddf665104"
+        },
+        {
+          "key": "f02",
+          "rect": { "x": 128, "y": 0, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "6b81b27b943fc5d8eb2f7263388c128ea7b5b0fe425b0c8553925468564772eb"
+        },
+        {
+          "key": "f03",
+          "rect": { "x": 192, "y": 0, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "2d511a289c7378aafd4ce5aaf288aea6ae0a0b0522064cd10127fa95525c08e9"
+        },
+        {
+          "key": "f04",
+          "rect": { "x": 0, "y": 64, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "43e5e70944294fa15078c266290be095d22b8a38ce38d730f341f35ceebf660c"
+        },
+        {
+          "key": "f05",
+          "rect": { "x": 64, "y": 64, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "4f392fdb4787806faebd80787c4933fafceaf1af951cd953652105b415ef1594"
+        },
+        {
+          "key": "f06",
+          "rect": { "x": 128, "y": 64, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "8cb1064e2eb3576148dd2350986a8d24b802e86f1c442e7986f178452db511a5"
+        },
+        {
+          "key": "f07",
+          "rect": { "x": 192, "y": 64, "width": 64, "height": 64 },
+          "empty": true,
+          "pixel_sha256": "4fe7b59af6de3b665b67788cc2f99892ab827efae3a467342b3bb4e3bc8e5bfe"
+        }
+      ],
+      "sequences": [
+        {
+          "name": "default",
+          "frames": ["f00", "f01", "f02", "f03", "f04", "f05", "f06", "f07"],
+          "fps": 12.0,
+          "loop": false
+        }
+      ],
+      "judgment": "excluded",
+      "exclusion_reason": "playback_frame_count is 8 because sequence default includes f07"
+    },
+    {
+      "code": "C",
+      "relative_path": "c/upward_burst.png",
+      "filename": "upward_burst.png",
+      "asset_class": "frame_sequence",
+      "source_sha256": "04ca6e555d6d28bd91d495009749d285cbee2feec8c493b37243e36abdf3907d",
+      "source_size_bytes": 5347,
+      "source_width": 256,
+      "source_height": 128,
+      "has_alpha_channel": true,
+      "total_pixel_count": 32768,
+      "transparent_pixel_count": 30402,
+      "is_fully_opaque": false,
+      "frame_structure_mode": "grid",
+      "slot_count": 8,
+      "frame_size": { "width": 64, "height": 64 },
+      "empty_keys": ["f07"],
+      "frames": [
+        {
+          "key": "f00",
+          "rect": { "x": 0, "y": 0, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "3751c7e441920b2493577accf18663e50a994901f3e788f43b99644008bb6c52"
+        },
+        {
+          "key": "f01",
+          "rect": { "x": 64, "y": 0, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "2b4bd25b83fef3767f27a3ea2496b5a94eb1fdbe42bfe1d3b9713a4ddf665104"
+        },
+        {
+          "key": "f02",
+          "rect": { "x": 128, "y": 0, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "6b81b27b943fc5d8eb2f7263388c128ea7b5b0fe425b0c8553925468564772eb"
+        },
+        {
+          "key": "f03",
+          "rect": { "x": 192, "y": 0, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "2d511a289c7378aafd4ce5aaf288aea6ae0a0b0522064cd10127fa95525c08e9"
+        },
+        {
+          "key": "f04",
+          "rect": { "x": 0, "y": 64, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "43e5e70944294fa15078c266290be095d22b8a38ce38d730f341f35ceebf660c"
+        },
+        {
+          "key": "f05",
+          "rect": { "x": 64, "y": 64, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "4f392fdb4787806faebd80787c4933fafceaf1af951cd953652105b415ef1594"
+        },
+        {
+          "key": "f06",
+          "rect": { "x": 128, "y": 64, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "8cb1064e2eb3576148dd2350986a8d24b802e86f1c442e7986f178452db511a5"
+        },
+        {
+          "key": "f07",
+          "rect": { "x": 192, "y": 64, "width": 64, "height": 64 },
+          "empty": true,
+          "pixel_sha256": "4fe7b59af6de3b665b67788cc2f99892ab827efae3a467342b3bb4e3bc8e5bfe"
+        }
+      ],
+      "sequences": [
+        {
+          "name": "default",
+          "frames": ["f00", "f01", "f02", "f03", "f04", "f05", "f06"],
+          "fps": 12.0,
+          "loop": true
+        }
+      ],
+      "judgment": "excluded",
+      "exclusion_reason": "loop is true while the request requires single play (loop=false)"
+    },
+    {
+      "code": "D",
+      "relative_path": "d/upward_burst.png",
+      "filename": "upward_burst.png",
+      "asset_class": "static_image",
+      "source_sha256": "319b53160e0bd5ce163eb8c4497b70d952ff9aca619687a7e0c950b696d7bc8d",
+      "source_size_bytes": 8249,
+      "source_width": 64,
+      "source_height": 64,
+      "has_alpha_channel": true,
+      "total_pixel_count": 4096,
+      "transparent_pixel_count": 0,
+      "is_fully_opaque": true,
+      "frame_structure_mode": "single",
+      "slot_count": 1,
+      "frame_size": { "width": 64, "height": 64 },
+      "empty_keys": [],
+      "frames": [
+        {
+          "key": "f00",
+          "rect": { "x": 0, "y": 0, "width": 64, "height": 64 },
+          "empty": false,
+          "pixel_sha256": "4f9a7f218c8cf9979b1f53add76f85ab58fd7ac6cdd0a6037db706c75f74eadf"
+        }
+      ],
+      "sequences": [],
+      "judgment": "excluded",
+      "exclusion_reason": "static single image has no transparent pixels and no sequence facts (playback_frame_count, fps, loop are unknown)"
+    }
+  ],
+  "source_hash_equality": ["A", "B", "C"],
+  "checked_frames": {
+    "f04": { "x": 0, "y": 64, "width": 64, "height": 64 },
+    "f07": { "x": 192, "y": 64, "width": 64, "height": 64 }
+  },
+  "search_scenario": {
+    "query": "向上爆发",
+    "filters": {
+      "transparent": true,
+      "cell_size": { "width": 64, "height": 64 },
+      "playback_frame_count": 7,
+      "fps": 12.0,
+      "loop": false
+    },
+    "expected": {
+      "A": { "matches": true, "failed_conditions": [] },
+      "B": { "matches": false, "failed_conditions": ["playback_frame_count"] },
+      "C": { "matches": false, "failed_conditions": ["loop"] },
+      "D": {
+        "matches": false,
+        "failed_conditions": ["transparent", "playback_frame_count", "fps", "loop"]
+      }
+    }
+  }
+}

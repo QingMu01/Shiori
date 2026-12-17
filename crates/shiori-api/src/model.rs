@@ -1,0 +1,621 @@
+//! Shared model DTOs used by Core API methods.
+//!
+//! Field names and JSON shapes are the contract in
+//! `docs/contracts/core-api.md`; keep both in sync.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Registered asset classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetClass {
+    StaticImage,
+    FrameSequence,
+}
+
+/// FrameMap modes. The runtime implements `single` and `grid`; `explicit` and
+/// `files` are reserved and rejected by normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameStructureMode {
+    Single,
+    Grid,
+    Explicit,
+    Files,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameOrder {
+    RowMajor,
+    ColumnMajor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileRole {
+    Primary,
+    Attachment,
+    AtlasMetadata,
+    Texture,
+    Skeleton,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleState {
+    Active,
+    Trashed,
+    Purged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleInfo {
+    pub status: LifecycleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge_after: Option<String>,
+}
+
+impl LifecycleInfo {
+    pub fn active() -> Self {
+        Self {
+            status: LifecycleState::Active,
+            trashed_at: None,
+            purge_after: None,
+        }
+    }
+}
+
+/// Logical placement path inside the library. Root is `/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placement {
+    pub path: String,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self {
+            path: "/".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Size {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Compact description of the rule grid that generated normalized frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GridSpec {
+    pub columns: u32,
+    pub rows: u32,
+    pub origin: [i32; 2],
+    pub cell: [u32; 2],
+    pub gap: [u32; 2],
+    pub order: FrameOrder,
+}
+
+/// One normalized FrameMap slot, including confirmed empty slots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameView {
+    pub key: String,
+    pub index: u32,
+    pub source_file: FileRole,
+    pub rect: Rect,
+    pub empty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_size: Option<Size>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot: Option<Point>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameMapView {
+    pub mode: FrameStructureMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<GridSpec>,
+    pub frames: Vec<FrameView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SequenceView {
+    pub name: String,
+    pub frames: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_durations_ms: Option<Vec<u32>>,
+    #[serde(rename = "loop")]
+    pub loop_play: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot: Option<Point>,
+}
+
+/// Facts derivable from the FrameMap and the default Sequence.
+///
+/// `playback_frame_count`, `fps` and `loop` are absent when the version has no
+/// sequences (for example `single` static images); explicit search filters
+/// exclude assets whose required fact is absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameStructureSummary {
+    pub mode: FrameStructureMode,
+    pub slot_count: u32,
+    pub empty_slot_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_frame_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    pub loop_play: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_sequence: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRefView {
+    pub role: FileRole,
+    pub name: String,
+    pub mime: String,
+    pub blob_sha256: String,
+    pub size_bytes: u64,
+}
+
+/// Facts computed from source bytes. They are authoritative and cannot be
+/// modified by `metadata_write`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TechnicalFacts {
+    pub mime: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub has_alpha_channel: bool,
+    pub total_pixel_count: u64,
+    pub transparent_pixel_count: u64,
+    pub is_fully_opaque: bool,
+}
+
+/// Authoritative descriptive metadata fields. Absent scalar fields and empty
+/// lists are both treated as "missing" for `missing_fields` filters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applicable_scenes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub avoid_scenes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldSourceKind {
+    Import,
+    Ai,
+    Human,
+    Admin,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldSource {
+    pub kind: FieldSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    pub written_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub based_on_version_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataChange {
+    pub field: String,
+    pub before: Value,
+    pub after: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataRevisionEntry {
+    pub revision: u64,
+    pub at: String,
+    pub source: FieldSource,
+    pub changes: Vec<MetadataChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataView {
+    pub revision: u64,
+    pub fields: MetadataFields,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub field_sources: BTreeMap<String, FieldSource>,
+    #[serde(default)]
+    pub history: Vec<MetadataRevisionEntry>,
+}
+
+/// Writable metadata patch. `tags_add` and `tags_remove` are merged against
+/// the current tag set. Any other key is captured in `unknown` so Core can
+/// report it as a per-item `invalid_request` (unknown or read-only field).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MetadataPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applicable_scenes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avoid_scenes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags_add: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags_remove: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorKind {
+    Ai,
+    Human,
+    Admin,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorRef {
+    pub kind: ActorKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionOrigin {
+    Import,
+    ReplaceContent,
+    Restore,
+    StructureUpdate,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VersionView {
+    pub version_id: String,
+    pub asset_id: String,
+    pub version_number: u32,
+    pub origin: VersionOrigin,
+    pub created_at: String,
+    pub created_by: ActorRef,
+    pub file_refs: Vec<FileRefView>,
+    pub technical_facts: TechnicalFacts,
+    pub frame_map: FrameMapView,
+    pub sequences: Vec<SequenceView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_sequence: Option<String>,
+    pub frame_structure_summary: FrameStructureSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssetView {
+    pub asset_id: String,
+    pub asset_class: AssetClass,
+    pub lifecycle: LifecycleInfo,
+    pub placement: Placement,
+    pub current_version_id: String,
+    pub selected_version_id: String,
+    pub metadata_revision: u64,
+    pub metadata: MetadataView,
+    pub version: VersionView,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityTier {
+    ReadOnly,
+    MetadataWrite,
+    FullContentWrite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Active,
+    Expired,
+    Revoked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionScope {
+    pub library_id: String,
+}
+
+/// Reserved quota fields; all limits are optional and enforced by Core when
+/// configured.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionQuota {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests_per_day: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_batch_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_content_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub session_id: String,
+    pub principal: PrincipalRef,
+    pub adapter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    pub tier: CapabilityTier,
+    pub scope: SessionScope,
+    pub status: SessionStatus,
+    pub created_at: String,
+    pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+    pub quota: SessionQuota,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalKind {
+    Ai,
+    Human,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalRef {
+    pub kind: PrincipalKind,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub protocol_version: String,
+    pub api_version: String,
+    pub server_version: String,
+    pub library_id: String,
+    pub library_schema_version: u32,
+    pub started_at: String,
+    /// Core process identifier (optional compatibility extension).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Latest issued event sequence (optional compatibility extension).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_seq: Option<u64>,
+    pub index_generation: u64,
+    pub derived_paused: bool,
+    pub supported_asset_classes: Vec<AssetClass>,
+    pub supported_preview_kinds: Vec<PreviewKind>,
+    pub max_request_bytes: u64,
+    pub max_response_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminServerInfo {
+    pub server: ServerInfo,
+    pub runtime_dir: String,
+    pub library_path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewKind {
+    Frame,
+    ContactSheet,
+    Filmstrip,
+    SlotOverlay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewBackground {
+    Checkerboard,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessorRef {
+    pub id: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewFrame {
+    /// Zero-based position in this preview's frame list.
+    pub index: u32,
+    /// One-based number drawn on the preview cell (`index + 1`).
+    pub label: u32,
+    pub frame_key: String,
+    pub empty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_ms: Option<f64>,
+    pub source_rect: Rect,
+    pub preview_rect: Rect,
+    pub fingerprint: String,
+    pub pixel_sha256: String,
+}
+
+/// Manifest of a rendered preview. `preview_id` is deterministic from the
+/// cache key and is not a security token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewManifest {
+    pub preview_id: String,
+    pub kind: PreviewKind,
+    pub asset_id: String,
+    pub version_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<String>,
+    pub background: PreviewBackground,
+    pub width: u32,
+    pub height: u32,
+    pub processor: ProcessorRef,
+    pub frames: Vec<PreviewFrame>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewRef {
+    pub preview_id: String,
+    pub kind: PreviewKind,
+    pub background: PreviewBackground,
+    pub asset_id: String,
+    pub version_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InlinePreview {
+    pub preview: PreviewManifest,
+    pub mime: String,
+    pub byte_length: u64,
+    pub image_sha256: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessingState {
+    Ready,
+    Pending,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessingStatus {
+    pub previews: ProcessingState,
+    pub search_index: ProcessingState,
+    pub derived_paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub seq: u64,
+    pub event_type: String,
+    pub at: String,
+    #[serde(default)]
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchStatus {
+    Succeeded,
+    Partial,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Partial,
+    Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            JobStatus::Succeeded | JobStatus::Partial | JobStatus::Failed | JobStatus::Cancelled
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    ImportCommit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobProgress {
+    pub completed: u32,
+    pub total: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOwner {
+    pub kind: JobOwnerKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobOwnerKind {
+    Admin,
+    Session,
+}

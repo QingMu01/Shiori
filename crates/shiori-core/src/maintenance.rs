@@ -1,0 +1,544 @@
+//! Maintenance commands: garbage collection, retention purges and the
+//! derived-processing pause switch.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+use rusqlite::{Connection, params};
+use serde_json::Value;
+use shiori_api::{
+    ApiError, DerivedMaintenanceResult, GcParams, GcResult, IDEMPOTENCY_RETENTION_SECONDS,
+};
+
+use crate::blob;
+use crate::db;
+use crate::dispatch::AuthContext;
+use crate::fault;
+use crate::params;
+use crate::state::CoreState;
+use crate::store;
+use crate::time::{now_epoch, now_rfc3339};
+
+fn gc_command_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub(crate) struct GcOutcome {
+    pub removed_hashes: Vec<String>,
+    pub removed_bytes: u64,
+    pub removed_tmp_files: u64,
+}
+
+pub(crate) fn pause_or_resume(
+    state: &CoreState,
+    auth: &AuthContext,
+    paused: bool,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match pause_or_resume_inner(state, auth, paused, values, idempotency_key, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn pause_or_resume_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    paused: bool,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Value, ApiError> {
+    let method = if paused {
+        "admin.maintenance.pause_derived"
+    } else {
+        "admin.maintenance.resume_derived"
+    };
+    params::check_known_keys(values, &[], "maintenance params")?;
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let principal = auth.idempotency_principal();
+    let hash = store::params_hash(values);
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    if let Some(key) = idempotency_key
+        && let Some(replayed) = store::check_idempotency(&tx, &principal, method, key, &hash, now)?
+    {
+        db::map_db("transaction commit", tx.commit())?;
+        return Ok(replayed);
+    }
+    store::set_setting(&tx, "derived_paused", if paused { "true" } else { "false" })?;
+    let resource = "maintenance:derived";
+    store::insert_audit(
+        &tx,
+        &auth.audit_record(
+            &now_text,
+            request_id,
+            method,
+            Some(resource),
+            "ok",
+            None,
+            serde_json::json!({ "derived_paused": paused }),
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    let result = DerivedMaintenanceResult {
+        derived_paused: paused,
+    };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("result encode", error))?;
+    if let Some(key) = idempotency_key {
+        store::record_idempotency(
+            &tx,
+            &principal,
+            method,
+            key,
+            &hash,
+            &value,
+            &now_text,
+            now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+        )?;
+    }
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    fault::trigger("response.after_commit_before_send");
+    Ok(value)
+}
+
+pub(crate) fn gc(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match gc_inner(state, auth, values, idempotency_key, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn gc_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "admin.maintenance.gc";
+    params::check_known_keys(values, &["min_age_seconds"], "gc params")?;
+    let _: GcParams = params::deserialize(values)?;
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    if object.contains_key("min_age_seconds") && object["min_age_seconds"].as_u64().is_none() {
+        return Err(
+            params::invalid_params("min_age_seconds must be a non-negative integer")
+                .with_detail("field", "min_age_seconds")
+                .with_detail("reason", "invalid_type"),
+        );
+    }
+    let min_age_seconds = params::optional_u64(object, "min_age_seconds")?.unwrap_or(0);
+
+    let _command_guard = gc_command_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let principal = auth.idempotency_principal();
+    let hash = store::params_hash(values);
+
+    // A replayed key returns the original result without rescanning storage.
+    {
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        if let Some(key) = idempotency_key
+            && let Some(replayed) =
+                store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        {
+            db::map_db("transaction commit", tx.commit())?;
+            return Ok(replayed);
+        }
+        drop(tx);
+    }
+
+    // Expired trashed assets release their content references before the
+    // orphan scan so GC can collect unreferenced blobs in the same command.
+    purge_expired_with(state, now, &now_text, Some(auth))?;
+
+    let outcome = gc_physical(state, min_age_seconds)?;
+    let removed_hashes = outcome.removed_hashes;
+    let removed_bytes = outcome.removed_bytes;
+    let removed_tmp_files = outcome.removed_tmp_files;
+
+    {
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        for hash in &removed_hashes {
+            delete_blob_row_if_unreferenced(&tx, hash)?;
+        }
+        let result = GcResult {
+            removed_blobs: removed_hashes.len() as u64,
+            removed_bytes,
+            removed_tmp_files,
+            removed_blob_hashes: removed_hashes,
+        };
+        let value = serde_json::to_value(&result)
+            .map_err(|error| db::internal_error("result encode", error))?;
+        store::insert_audit(
+            &tx,
+            &auth.audit_record(
+                &now_text,
+                request_id,
+                METHOD,
+                Some("maintenance:gc"),
+                "ok",
+                None,
+                serde_json::json!({
+                    "removed_blobs": result.removed_blobs,
+                    "removed_bytes": result.removed_bytes,
+                    "removed_tmp_files": result.removed_tmp_files,
+                    "min_age_seconds": min_age_seconds,
+                }),
+            ),
+        )
+        .map_err(|error| db::internal_error("audit insert", error))?;
+        if let Some(key) = idempotency_key {
+            let hash = store::params_hash(values);
+            store::record_idempotency(
+                &tx,
+                &principal,
+                METHOD,
+                key,
+                &hash,
+                &value,
+                &now_text,
+                now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+            )?;
+        }
+        db::map_db("transaction commit", tx.commit())?;
+        drop(conn);
+        fault::trigger("response.after_commit_before_send");
+        Ok(value)
+    }
+}
+
+/// Runs the physical GC and records automatic maintenance results. Caller
+/// must hold `gc_command_lock` when called from `admin.maintenance.gc`.
+fn gc_physical(state: &CoreState, min_age_seconds: u64) -> Result<GcOutcome, ApiError> {
+    let library_root = state.library.root().to_path_buf();
+    blob::with_gc_lock(|registry| {
+        let referenced: HashSet<String> = {
+            let conn = state.db.lock();
+            let mut statement = db::map_db(
+                "gc reference prepare",
+                conn.prepare(
+                    "SELECT DISTINCT f.blob_sha256
+                     FROM version_file_refs f
+                     JOIN asset_versions v ON v.version_id = f.version_id
+                     JOIN assets a ON a.asset_id = v.asset_id
+                     WHERE a.lifecycle != 'purged'",
+                ),
+            )?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+            db::map_db("gc reference query", rows)?
+                .into_iter()
+                .collect()
+        };
+
+        let mut removed = Vec::new();
+        let mut bytes = 0u64;
+        let blobs_dir = library_root.join("blobs");
+        let mut blob_files = Vec::new();
+        collect_files(&blobs_dir, &mut blob_files);
+        for path in blob_files {
+            let Some(hash) = blob::hash_from_blob_file(&path) else {
+                continue;
+            };
+            if referenced.contains(&hash) || blob::is_blob_protected(registry, &hash) {
+                continue;
+            }
+            if file_age_seconds(&path).is_some_and(|age| age >= min_age_seconds) {
+                let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                if fs::remove_file(&path).is_ok() {
+                    removed.push(hash);
+                    bytes = bytes.saturating_add(size);
+                }
+            }
+        }
+
+        let tmp_dir = library_root.join("tmp");
+        let mut tmp_files = Vec::new();
+        if let Ok(entries) = fs::read_dir(&tmp_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    tmp_files.push(path);
+                }
+            }
+        }
+        let mut removed_tmp = 0u64;
+        for path in tmp_files {
+            if blob::is_tmp_protected(registry, &path) {
+                continue;
+            }
+            if file_age_seconds(&path).is_some_and(|age| age >= min_age_seconds)
+                && fs::remove_file(&path).is_ok()
+            {
+                removed_tmp += 1;
+            }
+        }
+        removed.sort();
+        removed.dedup();
+        Ok::<_, ApiError>(GcOutcome {
+            removed_hashes: removed,
+            removed_bytes: bytes,
+            removed_tmp_files: removed_tmp,
+        })
+    })
+}
+
+/// Automatic retention GC used by the background worker. Serializes with
+/// explicit GC commands and cleans blob metadata rows after file removal.
+pub(crate) fn automatic_gc(state: &CoreState, min_age_seconds: u64) -> Result<GcOutcome, ApiError> {
+    let _command_guard = gc_command_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let outcome = gc_physical(state, min_age_seconds)?;
+    if !outcome.removed_hashes.is_empty() {
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        for hash in &outcome.removed_hashes {
+            delete_blob_row_if_unreferenced(&tx, hash)?;
+        }
+        db::map_db("transaction commit", tx.commit())?;
+    }
+    Ok(outcome)
+}
+
+/// Purges trashed assets whose 7-day retention window has elapsed. Only the
+/// authority records change here; blob files are removed later by GC.
+pub fn purge_expired(state: &CoreState) -> Result<usize, ApiError> {
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    purge_expired_with(state, now, &now_text, None)
+}
+
+pub(crate) fn purge_expired_with(
+    state: &CoreState,
+    now: i64,
+    now_text: &str,
+    auth: Option<&AuthContext>,
+) -> Result<usize, ApiError> {
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let expired: Vec<String> = {
+        let mut statement = db::map_db(
+            "purge select prepare",
+            tx.prepare(
+                "SELECT asset_id FROM assets
+                 WHERE lifecycle = 'trashed'
+                   AND ((purge_after_epoch IS NOT NULL AND purge_after_epoch <= ?1)
+                        OR (purge_after IS NOT NULL AND purge_after <= ?2))
+                 ORDER BY asset_id",
+            ),
+        )?;
+        let rows = statement
+            .query_map(params![now, now_text], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("purge select", rows)?
+    };
+    for asset_id in &expired {
+        db::map_db(
+            "asset purge update",
+            tx.execute(
+                "UPDATE assets SET lifecycle = 'purged', updated_at = ?1
+                 WHERE asset_id = ?2 AND lifecycle = 'trashed'",
+                params![now_text, asset_id],
+            ),
+        )?;
+        let resource = format!("asset:{asset_id}");
+        let detail = serde_json::json!({ "lifecycle": "purged", "asset_id": asset_id });
+        let audit = match auth {
+            Some(auth) => auth.audit_record(
+                now_text,
+                "",
+                "maintenance.purge",
+                Some(&resource),
+                "ok",
+                None,
+                detail,
+            ),
+            None => store::AuditRecord {
+                at: now_text,
+                principal_kind: Some("system"),
+                principal_id: Some("retention-policy"),
+                session_id: None,
+                adapter: None,
+                request_id: None,
+                command: "maintenance.purge",
+                resource: Some(&resource),
+                result: "ok",
+                error_code: None,
+                detail,
+            },
+        };
+        store::insert_audit(&tx, &audit)
+            .map_err(|error| db::internal_error("audit insert", error))?;
+        store::insert_outbox(
+            &tx,
+            "derived.lifecycle_stats",
+            &serde_json::json!({ "asset_id": asset_id, "lifecycle": "purged" }),
+            now_text,
+        )
+        .map_err(|error| db::internal_error("outbox insert", error))?;
+        store::insert_event(
+            &tx,
+            "asset.purged",
+            now_text,
+            &serde_json::json!({ "asset_id": asset_id }),
+        )
+        .map_err(|error| db::internal_error("event insert", error))?;
+    }
+    if !expired.is_empty() {
+        store::bump_index_generation(&tx)?;
+    }
+    let draft_preview_paths = crate::import::purge_expired_drafts_tx(&tx, now, now_text)?;
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    if !draft_preview_paths.is_empty() {
+        crate::import::remove_draft_preview_files(state.library.root(), &draft_preview_paths);
+    }
+    Ok(expired.len())
+}
+
+/// Deletes a blob metadata row only if no live file reference appeared after
+/// the physical GC scan. A concurrent import may have re-placed and committed
+/// the same content, in which case its `blobs` row must be kept.
+fn delete_blob_row_if_unreferenced(conn: &Connection, sha256: &str) -> Result<usize, ApiError> {
+    db::map_db(
+        "gc blob metadata delete",
+        conn.execute(
+            "DELETE FROM blobs
+             WHERE sha256 = ?1
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM version_file_refs f
+                   JOIN asset_versions v ON v.version_id = f.version_id
+                   JOIN assets a ON a.asset_id = v.asset_id
+                   WHERE f.blob_sha256 = ?1
+                     AND a.lifecycle != 'purged'
+               )",
+            params![sha256],
+        ),
+    )
+}
+
+fn collect_files(dir: &Path, output: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() => collect_files(&path, output),
+            Ok(file_type) if file_type.is_file() => output.push(path),
+            _ => {}
+        }
+    }
+}
+
+fn file_age_seconds(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    match SystemTime::now().duration_since(modified) {
+        Ok(duration) => Some(duration.as_secs()),
+        Err(_) => Some(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::delete_blob_row_if_unreferenced;
+    use crate::db;
+    use rusqlite::{Connection, params};
+
+    #[test]
+    fn blob_metadata_delete_preserves_rows_with_live_references() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut conn = Connection::open(tmp.path().join("catalog.db")).expect("open db");
+        db::migrate(&mut conn).expect("migrate");
+        let sha = "aa".repeat(32);
+
+        conn.execute(
+            "INSERT INTO blobs(sha256, size_bytes, created_at) VALUES (?1, 1, 't')",
+            params![sha],
+        )
+        .expect("insert blob");
+        assert_eq!(
+            delete_blob_row_if_unreferenced(&conn, &sha).expect("delete orphan row"),
+            1
+        );
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM blobs WHERE sha256 = ?1",
+                params![sha],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+
+        conn.execute(
+            "INSERT INTO blobs(sha256, size_bytes, created_at) VALUES (?1, 1, 't')",
+            params![sha],
+        )
+        .expect("reinsert blob");
+        conn.execute_batch(
+            "INSERT INTO assets(asset_id, asset_class, lifecycle, created_at, updated_at)
+             VALUES ('asset-1', 'static_image', 'active', 't', 't');
+             INSERT INTO asset_versions(
+                version_id, asset_id, version_number, origin, created_at,
+                created_by_json, technical_facts_json, frame_map_json,
+                sequences_json, frame_structure_summary_json
+             ) VALUES ('version-1', 'asset-1', 1, 'import', 't', '{}', '{}', '{}', '[]', '{}');",
+        )
+        .expect("insert asset");
+        conn.execute(
+            "INSERT INTO version_file_refs(
+                version_id, role, ordinal, name, mime, blob_sha256, size_bytes
+             ) VALUES ('version-1', 'primary', 0, 'a.png', 'image/png', ?1, 1)",
+            params![sha],
+        )
+        .expect("insert file ref");
+        assert_eq!(
+            delete_blob_row_if_unreferenced(&conn, &sha).expect("keep referenced row"),
+            0
+        );
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM blobs WHERE sha256 = ?1",
+                params![sha],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1, "live reference must keep blobs metadata row");
+
+        conn.execute(
+            "UPDATE assets SET lifecycle = 'purged' WHERE asset_id = 'asset-1'",
+            [],
+        )
+        .expect("purge asset");
+        assert_eq!(
+            delete_blob_row_if_unreferenced(&conn, &sha).expect("delete purged reference"),
+            1
+        );
+    }
+}

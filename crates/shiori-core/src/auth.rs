@@ -1,0 +1,288 @@
+//! Session tokens, admin token helpers and the per-method capability matrix.
+
+use sha2::{Digest, Sha256};
+use shiori_api::{CapabilityTier, ErrorCode};
+
+pub const ADMIN_TOKEN_BYTES: usize = 32;
+
+pub fn generate_random_hex(bytes: usize) -> Result<String, getrandom::Error> {
+    let mut buffer = vec![0u8; bytes];
+    getrandom::fill(&mut buffer)?;
+    Ok(hex::encode(buffer))
+}
+
+pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {
+    let digest = Sha256::digest(data.as_ref());
+    hex::encode(digest)
+}
+
+pub fn session_token_for(session_id: &str, secret_hex: &str) -> String {
+    format!("shiori_{session_id}_{secret_hex}")
+}
+
+/// Validates `shiori_<lowercase-uuid>_<64 lowercase hex>` and returns the session id.
+pub fn parse_session_token(token: &str) -> Option<&str> {
+    let rest = token.strip_prefix("shiori_")?;
+    let (session_id, secret) = rest.split_once('_')?;
+    let parsed = uuid::Uuid::parse_str(session_id).ok()?;
+    if parsed.to_string() != session_id {
+        return None;
+    }
+    if secret.len() != 64
+        || !secret
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    Some(session_id)
+}
+
+pub fn tier_as_str(tier: CapabilityTier) -> &'static str {
+    match tier {
+        CapabilityTier::ReadOnly => "read_only",
+        CapabilityTier::MetadataWrite => "metadata_write",
+        CapabilityTier::FullContentWrite => "full_content_write",
+    }
+}
+
+pub fn parse_tier(value: &str) -> Option<CapabilityTier> {
+    match value {
+        "read_only" => Some(CapabilityTier::ReadOnly),
+        "metadata_write" => Some(CapabilityTier::MetadataWrite),
+        "full_content_write" => Some(CapabilityTier::FullContentWrite),
+        _ => None,
+    }
+}
+
+pub fn tier_rank(tier: CapabilityTier) -> u8 {
+    match tier {
+        CapabilityTier::ReadOnly => 0,
+        CapabilityTier::MetadataWrite => 1,
+        CapabilityTier::FullContentWrite => 2,
+    }
+}
+
+pub fn tier_allows(present: CapabilityTier, required: CapabilityTier) -> bool {
+    tier_rank(present) >= tier_rank(required)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MethodSpec {
+    pub admin_only: bool,
+    pub required_tier: CapabilityTier,
+    pub idempotent: bool,
+}
+
+impl MethodSpec {
+    const fn admin(idempotent: bool) -> Self {
+        Self {
+            admin_only: true,
+            required_tier: CapabilityTier::FullContentWrite,
+            idempotent,
+        }
+    }
+
+    const fn regular(required_tier: CapabilityTier, idempotent: bool) -> Self {
+        Self {
+            admin_only: false,
+            required_tier,
+            idempotent,
+        }
+    }
+}
+
+/// Capability matrix from `docs/contracts/core-api.md` §4. Methods that are
+/// not implemented yet still appear here so tier and channel checks stay in
+/// one place.
+pub fn method_spec(method: &str) -> Option<MethodSpec> {
+    let spec = match method {
+        "server.info" | "session.info" | "events.read" | "assets.get" | "assets.search"
+        | "facets.list" | "previews.get" | "previews.read" | "content.read" | "jobs.get" => {
+            MethodSpec::regular(CapabilityTier::ReadOnly, false)
+        }
+        "assets.update_metadata" => MethodSpec::regular(CapabilityTier::MetadataWrite, true),
+        "assets.import.plan"
+        | "assets.import.commit"
+        | "assets.replace_content"
+        | "assets.trash"
+        | "assets.restore" => MethodSpec::regular(CapabilityTier::FullContentWrite, true),
+        "admin.server.info"
+        | "admin.shutdown"
+        | "admin.session.list"
+        | "admin.import_root.list" => MethodSpec::admin(false),
+        "admin.session.issue" => MethodSpec::admin(false),
+        "admin.session.refresh"
+        | "admin.session.set_tier"
+        | "admin.session.revoke"
+        | "admin.import_root.add"
+        | "admin.import_root.remove"
+        | "admin.maintenance.gc"
+        | "admin.maintenance.pause_derived"
+        | "admin.maintenance.resume_derived" => MethodSpec::admin(true),
+        _ => return None,
+    };
+    Some(spec)
+}
+
+pub fn capability_error(
+    required: CapabilityTier,
+    present: CapabilityTier,
+    method: &str,
+) -> shiori_api::ApiError {
+    shiori_api::ApiError::new(
+        ErrorCode::CapabilityRequired,
+        format!("{} capability required", tier_as_str(required)),
+    )
+    .with_detail("required_tier", tier_as_str(required))
+    .with_detail("present_tier", tier_as_str(present))
+    .with_detail("method", method)
+}
+
+pub fn admin_channel_error(method: &str) -> shiori_api::ApiError {
+    shiori_api::ApiError::new(
+        ErrorCode::CapabilityRequired,
+        "admin methods require the admin channel",
+    )
+    .with_detail("required_channel", "admin")
+    .with_detail("method", method)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier_containment_is_linear() {
+        assert!(tier_allows(
+            CapabilityTier::ReadOnly,
+            CapabilityTier::ReadOnly
+        ));
+        assert!(!tier_allows(
+            CapabilityTier::ReadOnly,
+            CapabilityTier::MetadataWrite
+        ));
+        assert!(tier_allows(
+            CapabilityTier::MetadataWrite,
+            CapabilityTier::ReadOnly
+        ));
+        assert!(tier_allows(
+            CapabilityTier::MetadataWrite,
+            CapabilityTier::MetadataWrite
+        ));
+        assert!(!tier_allows(
+            CapabilityTier::MetadataWrite,
+            CapabilityTier::FullContentWrite
+        ));
+        assert!(tier_allows(
+            CapabilityTier::FullContentWrite,
+            CapabilityTier::ReadOnly
+        ));
+        assert!(tier_allows(
+            CapabilityTier::FullContentWrite,
+            CapabilityTier::MetadataWrite
+        ));
+        assert!(tier_allows(
+            CapabilityTier::FullContentWrite,
+            CapabilityTier::FullContentWrite
+        ));
+    }
+
+    #[test]
+    fn matrix_covers_contract_methods() {
+        for method in [
+            "server.info",
+            "session.info",
+            "events.read",
+            "assets.get",
+            "assets.search",
+            "facets.list",
+            "previews.get",
+            "previews.read",
+            "content.read",
+            "jobs.get",
+        ] {
+            let spec = method_spec(method).expect("read method must exist");
+            assert!(!spec.admin_only);
+            assert_eq!(spec.required_tier, CapabilityTier::ReadOnly);
+        }
+        assert_eq!(
+            method_spec("assets.update_metadata").unwrap().required_tier,
+            CapabilityTier::MetadataWrite
+        );
+        for method in [
+            "assets.import.plan",
+            "assets.import.commit",
+            "assets.replace_content",
+            "assets.trash",
+            "assets.restore",
+        ] {
+            assert_eq!(
+                method_spec(method).unwrap().required_tier,
+                CapabilityTier::FullContentWrite
+            );
+        }
+        for method in [
+            "admin.server.info",
+            "admin.shutdown",
+            "admin.session.issue",
+            "admin.session.list",
+            "admin.session.refresh",
+            "admin.session.set_tier",
+            "admin.session.revoke",
+            "admin.import_root.add",
+            "admin.import_root.list",
+            "admin.import_root.remove",
+            "admin.maintenance.gc",
+            "admin.maintenance.pause_derived",
+            "admin.maintenance.resume_derived",
+        ] {
+            let spec = method_spec(method).expect("admin method must exist");
+            assert!(spec.admin_only, "{method} must be admin-only");
+        }
+        assert!(method_spec("admin.unknown").is_none());
+        assert!(method_spec("assets.unknown").is_none());
+    }
+
+    #[test]
+    fn channel_and_capability_error_details() {
+        let denied = admin_channel_error("admin.session.list");
+        assert_eq!(denied.code, ErrorCode::CapabilityRequired);
+        assert_eq!(
+            denied
+                .details
+                .get("required_channel")
+                .and_then(|v| v.as_str()),
+            Some("admin")
+        );
+        assert_eq!(
+            denied.details.get("method").and_then(|v| v.as_str()),
+            Some("admin.session.list")
+        );
+        let tier = capability_error(
+            CapabilityTier::FullContentWrite,
+            CapabilityTier::ReadOnly,
+            "assets.trash",
+        );
+        assert_eq!(tier.code, ErrorCode::CapabilityRequired);
+        assert_eq!(
+            tier.details.get("required_tier").and_then(|v| v.as_str()),
+            Some("full_content_write")
+        );
+        assert_eq!(
+            tier.details.get("present_tier").and_then(|v| v.as_str()),
+            Some("read_only")
+        );
+    }
+
+    #[test]
+    fn session_token_format() {
+        let id = "018f4c2a-0000-7000-8000-0000000000aa";
+        let secret = "0123456789abcdef".repeat(4);
+        let token = session_token_for(id, &secret);
+        assert_eq!(parse_session_token(&token), Some(id));
+        assert!(parse_session_token(&format!("shiori_{id}_zzzz")).is_none());
+        assert!(parse_session_token("shiori_not-a-uuid_00").is_none());
+        assert!(parse_session_token(&format!("shiori_{}_", id.to_uppercase())).is_none());
+    }
+}

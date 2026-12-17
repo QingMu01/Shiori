@@ -6,7 +6,7 @@ Shiori 是一个面向 AI 的资产存储、理解、检索与交付系统。
 
 Shiori 把资产的事实、内容、版本与权限集中在单一 Core 进程。AI 通过 MCP 操作资产库，人类通过桌面 UI 观察、授权、校验和处理例外。大部分时间由 AI 操作，Core、MCP 和后台任务在 UI 关闭时照常工作。
 
-> 当前已建立 hello-world 空白骨架，尚未实现业务功能。系统设计见[设计书](docs/DESIGN.md)，技术选型与交付计划见[实现与交付计划](docs/IMPLEMENTATION.md)。
+> 当前已完成阶段 0.1–1.2（MVP 试用版）：`docs/contracts/` 冻结 Core API 与 MCP 契约，`crates/shiori-api` 提供契约类型与客户端，`shiori-core` 提供常驻 daemon、权威存储/版本/权限/审计/outbox、导入与预览、只读检索 `assets.search` / `facets.list`，`shiori` CLI 提供 Core/会话/导入根/导入/预览命令，`crates/shiori-mcp` 提供独立 stdio MCP 适配器（6 个只读工具与预览/内容资源）。语义向量检索、写工具与桌面业务界面尚未实现；系统设计见[设计书](docs/DESIGN.md)，技术选型与交付计划见[实现与交付计划](docs/IMPLEMENTATION.md)。
 
 ## 设计重点
 
@@ -39,14 +39,15 @@ AI 客户端 ──MCP──> MCP 适配器 ─┐
 
 ```text
 crates/
-  shiori-core/   Core 库与 shiori-core 可执行文件占位
-  shiori-cli/    CLI 可执行文件 shiori
+  shiori-api/    Core API 契约类型、协议信封与同步客户端
+  shiori-core/   Core 库与 shiori-core 常驻进程（库/运行目录、会话、权限、事件与样本模块）
+  shiori-cli/    CLI 可执行文件 shiori（Core 生命周期、会话、导入根、导入与预览）
   shiori-mcp/    MCP 适配器可执行文件 shiori-mcp
 apps/desktop/    Tauri 2 + Vue 3 + TypeScript + Vite + Tailwind CSS + daisyUI 桌面壳（pnpm）
 brand/           Shiori 书签图标、手写字标与组合预览
 packaging/arch/  Arch Linux / CachyOS 的 PKGBUILD 与桌面文件
 scripts/         仓库辅助脚本（Arch 打包入口等）
-docs/            系统设计与实现计划
+docs/            系统设计、实现计划与接口契约（docs/contracts/）
 .github/         CI 工作流
 ```
 
@@ -59,6 +60,8 @@ docs/            系统设计与实现计划
 | 文档 | 内容 |
 |---|---|
 | [docs/DESIGN.md](docs/DESIGN.md) | 系统设计基准：定位、架构、数据模型、帧与序列、三档能力、MCP 接口、检索与 AI 体验 |
+| [Core API 契约](docs/contracts/core-api.md) | Core 本地传输、鉴权、方法、错误码、存储/幂等语义、合成样本与预览指纹 |
+| [MCP 契约](docs/contracts/mcp.md) | MCP 适配器 stdio 行为、6 个只读工具 schema、资源 URI 与错误映射 |
 | [实现与交付计划](docs/IMPLEMENTATION.md) | 技术基线、各阶段依赖、试用版至完整版的交付范围 |
 | 实施手册 | [MVP 试用版](docs/handbook/01-mvp.md) · [v1 单机版](docs/handbook/02-v1.md) · [扩展与协作](docs/handbook/03-full.md) · [验收与设计覆盖表](docs/handbook/04-acceptance.md) |
 | [AGENTS.md](AGENTS.md) | 仓库开发约定：工程设计边界、实现与测试、注释、临时文件、Git 约定 |
@@ -71,12 +74,32 @@ docs/            系统设计与实现计划
 sudo apt-get install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf
 ```
 
-当前骨架只打印进程占位信息或显示 Hello world 页面，不包含数据库、Core API、MCP 协议或业务 UI。
+已完成契约文档、`shiori-api` 类型/客户端、阶段 0.1 合成样本、阶段 1.1 入库与预览、阶段 1.2 只读 MCP；Tauri 窗口仍为 hello-world 占位，阶段 1.3 语义检索与模型接入、内容写 MCP 工具和桌面业务界面尚未实现。
 
 ```bash
-# 三个 Rust 可执行文件
-cargo run -p shiori-core
-cargo run -p shiori-cli
+# 启动库（默认后台运行，日志写入 <runtime>/core.log）
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime core start --library /tmp/shiori-library
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime core status
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime session issue \
+  --subject agent --adapter cli --client demo --tier read_only --json
+
+# 添加导入根、预演并提交导入，再生成与读取预览
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime import-root add /path/to/samples --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime import plan \
+  --root-id <root-id> --manifest /path/to/manifest.json --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime import commit \
+  --draft-id <draft-id> --wait --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime preview get \
+  --asset-id <asset-id> --kind filmstrip --output /tmp/filmstrip.png
+
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime core stop
+
+# 前台直接运行 Core daemon
+cargo run -p shiori-core -- --library /tmp/shiori-library --runtime-dir /tmp/shiori-runtime
+
+# 用只读会话启动独立 stdio MCP 适配器：两项环境变量必需，暴露 6 个只读工具与 content/preview 资源
+SHIORI_RUNTIME_DIR=/tmp/shiori-runtime \
+SHIORI_SESSION_TOKEN=<session-token> \
 cargo run -p shiori-mcp
 
 # 安装前端依赖并启动 Tauri 窗口

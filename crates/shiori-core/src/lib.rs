@@ -1,5 +1,236 @@
-//! Shiori core library.
+//! Shiori core library and daemon entry points.
 //!
-//! This crate is currently a skeleton. The system design lives in
-//! `docs/DESIGN.md`; no authority state, storage, or protocol is implemented
-//! yet.
+//! The system design lives in `docs/DESIGN.md`, the API contract in
+//! `docs/contracts/core-api.md`. This crate owns authoritative library state,
+//! the local NDJSON server, session management and the capability matrix.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::Value;
+use shiori_api::Channel;
+
+pub mod assets;
+pub mod auth;
+pub mod blob;
+pub mod db;
+pub mod derived;
+pub mod dispatch;
+pub mod endpoint;
+pub mod error;
+pub mod fault;
+pub mod frames;
+pub mod fsutil;
+pub mod import;
+pub mod import_roots;
+pub mod jobs;
+pub mod library;
+pub mod lock;
+pub mod log;
+pub mod maintenance;
+pub mod media;
+pub mod metadata;
+pub mod params;
+pub mod preview;
+pub mod processor;
+pub mod quota;
+pub mod runtime;
+pub mod samples;
+pub mod search;
+pub mod server;
+pub mod sessions;
+pub mod shutdown;
+pub mod state;
+pub mod store;
+#[doc(hidden)]
+pub mod test_support;
+pub mod time;
+pub mod worker;
+
+use crate::error::{StartupError, StartupErrorKind};
+use crate::library::Library;
+use crate::lock::LibraryLock;
+use crate::runtime::Runtime;
+use crate::shutdown::Shutdown;
+use crate::state::CoreState;
+
+pub struct CoreOptions {
+    pub library_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+}
+
+pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
+    let library_dir = std::path::absolute(&options.library_dir).map_err(|error| {
+        StartupError::with_source(
+            StartupErrorKind::Runtime,
+            format!(
+                "failed to resolve library path {}",
+                options.library_dir.display()
+            ),
+            error,
+        )
+    })?;
+    let runtime_dir = std::path::absolute(&options.runtime_dir).map_err(|error| {
+        StartupError::with_source(
+            StartupErrorKind::Runtime,
+            format!(
+                "failed to resolve runtime path {}",
+                options.runtime_dir.display()
+            ),
+            error,
+        )
+    })?;
+    if fsutil::paths_overlap(&library_dir, &runtime_dir).map_err(|error| {
+        StartupError::with_source(
+            StartupErrorKind::Runtime,
+            "failed to compare library and runtime paths",
+            error,
+        )
+    })? {
+        return Err(StartupError::new(
+            StartupErrorKind::InvalidArguments,
+            format!(
+                "runtime directory {} must not overlap library directory {}",
+                runtime_dir.display(),
+                library_dir.display()
+            ),
+        ));
+    }
+    fsutil::ensure_private_dir(&library_dir)?;
+
+    // The single-instance lock must be held before opening the library,
+    // migrating the schema or touching any endpoint.
+    let _lock = LibraryLock::acquire(&library_dir)?;
+
+    let (library, database) = Library::open_or_init(&library_dir)?;
+    let runtime = Runtime::prepare(&runtime_dir)?;
+
+    if let Err(error) = endpoint::cleanup_stale(runtime.dir()) {
+        return Err(io_startup_error(
+            StartupErrorKind::Runtime,
+            "failed to clean stale runtime endpoints",
+            error,
+        ));
+    }
+
+    let library_id = library.library_id().to_string();
+    let library_root_string = library.root().to_string_lossy().into_owned();
+    let admin_listener = endpoint::bind_listener(runtime.dir(), Channel::Admin, &library_id)
+        .map_err(|error| {
+            io_startup_error(
+                StartupErrorKind::Runtime,
+                "failed to bind admin endpoint",
+                error,
+            )
+        })?;
+    let data_listener = match endpoint::bind_listener(runtime.dir(), Channel::Data, &library_id) {
+        Ok(listener) => listener,
+        Err(error) => {
+            endpoint::cleanup_endpoints(runtime.dir());
+            return Err(io_startup_error(
+                StartupErrorKind::Runtime,
+                "failed to bind data endpoint",
+                error,
+            ));
+        }
+    };
+
+    install_signal_handlers();
+    let shutdown = Arc::new(Shutdown::default());
+    let state = Arc::new(CoreState {
+        library,
+        db: database,
+        runtime_dir: runtime.dir().to_path_buf(),
+        admin_token: runtime.admin_token().to_string(),
+        started_at: time::now_rfc3339(),
+        shutdown: shutdown.clone(),
+        quota: crate::quota::QuotaTracker::default(),
+    });
+
+    log::info(
+        "core_started",
+        &[
+            ("pid", Value::from(std::process::id())),
+            ("library_id", Value::String(library_id)),
+            ("library_path", Value::String(library_root_string)),
+            (
+                "runtime_dir",
+                Value::String(runtime.dir().to_string_lossy().into_owned()),
+            ),
+        ],
+    );
+
+    import::register_default_runner();
+    let worker_handle = match worker::spawn(state.clone()) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            log::error(
+                "worker_spawn_failed",
+                &[("detail", Value::String(error.to_string()))],
+            );
+            None
+        }
+    };
+    server::spawn_accept_loop(state.clone(), Channel::Admin, admin_listener);
+    server::spawn_accept_loop(state.clone(), Channel::Data, data_listener);
+
+    while !state.shutdown.is_requested() {
+        if signal_requested() {
+            state.shutdown.request();
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    log::info("core_stopping", &[("pid", Value::from(std::process::id()))]);
+    if let Some(handle) = worker_handle {
+        let _ = handle.join();
+    }
+    state.shutdown.wait_for_in_flight(Duration::from_secs(5));
+    endpoint::cleanup_endpoints(runtime.dir());
+    log::info("core_stopped", &[("pid", Value::from(std::process::id()))]);
+    Ok(())
+}
+
+fn io_startup_error(
+    kind: StartupErrorKind,
+    context: &'static str,
+    error: std::io::Error,
+) -> StartupError {
+    StartupError::with_source(kind, context, error)
+}
+
+#[cfg(unix)]
+static SIGNAL_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_termination_signal(_signal: libc::c_int) {
+    SIGNAL_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    SIGNAL_REQUESTED.store(false, Ordering::SeqCst);
+    let handler = handle_termination_signal as *const () as libc::sighandler_t;
+    unsafe {
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_signal_handlers() {}
+
+#[cfg(unix)]
+fn signal_requested() -> bool {
+    SIGNAL_REQUESTED.load(Ordering::SeqCst)
+}
+
+#[cfg(not(unix))]
+fn signal_requested() -> bool {
+    false
+}

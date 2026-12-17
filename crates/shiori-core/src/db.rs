@@ -1,0 +1,466 @@
+//! SQLite catalog access, forward-only migrations and short transaction helpers.
+
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::Value;
+use shiori_api::{ApiError, ErrorCode};
+
+use crate::error::{StartupError, StartupErrorKind};
+use crate::time::now_rfc3339;
+
+/// Current library schema version supported by this build.
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+
+struct Migration {
+    version: u32,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: V1_SCHEMA,
+    },
+    Migration {
+        version: 2,
+        sql: V2_SCHEMA,
+    },
+    Migration {
+        version: 3,
+        sql: V3_SCHEMA,
+    },
+    Migration {
+        version: 4,
+        sql: V4_SCHEMA,
+    },
+];
+
+const V1_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO settings(key, value) VALUES ('derived_paused', 'false');
+INSERT OR IGNORE INTO settings(key, value) VALUES ('index_generation', '0');
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    token_sha256 TEXT NOT NULL UNIQUE,
+    principal_kind TEXT NOT NULL CHECK (principal_kind IN ('ai', 'human')),
+    principal_id TEXT NOT NULL,
+    principal_display_name TEXT,
+    adapter TEXT NOT NULL,
+    client_name TEXT,
+    tier TEXT NOT NULL CHECK (tier IN ('read_only', 'metadata_write', 'full_content_write')),
+    scope_library_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    expires_epoch INTEGER NOT NULL,
+    last_used_at TEXT,
+    revoked_at TEXT,
+    quota_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    principal_kind TEXT,
+    principal_id TEXT,
+    session_id TEXT,
+    adapter TEXT,
+    request_id TEXT,
+    command TEXT NOT NULL,
+    resource TEXT,
+    result TEXT NOT NULL,
+    error_code TEXT,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TRIGGER IF NOT EXISTS audit_events_no_update
+BEFORE UPDATE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit_events is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS audit_events_no_delete
+BEFORE DELETE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit_events is append-only');
+END;
+
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    at TEXT NOT NULL,
+    data_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS idempotency (
+    principal TEXT NOT NULL,
+    method TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    params_hash TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_epoch INTEGER NOT NULL,
+    PRIMARY KEY (principal, method, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_idempotency_expires ON idempotency(expires_epoch);
+
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    acknowledged_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(acknowledged_at, id);
+"#;
+
+const V2_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS assets (
+    asset_id TEXT PRIMARY KEY,
+    asset_class TEXT NOT NULL CHECK (asset_class IN ('static_image', 'frame_sequence')),
+    lifecycle TEXT NOT NULL DEFAULT 'active'
+        CHECK (lifecycle IN ('active', 'trashed', 'purged')),
+    placement_path TEXT NOT NULL DEFAULT '/',
+    current_version_id TEXT,
+    metadata_revision INTEGER NOT NULL DEFAULT 1 CHECK (metadata_revision >= 1),
+    title TEXT,
+    summary TEXT,
+    description TEXT,
+    category TEXT,
+    series TEXT,
+    applicable_scenes_json TEXT NOT NULL DEFAULT '[]',
+    avoid_scenes_json TEXT NOT NULL DEFAULT '[]',
+    notes TEXT,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    trashed_at TEXT,
+    purge_after TEXT,
+    purge_after_epoch INTEGER,
+    created_by_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_assets_lifecycle ON assets(lifecycle, purge_after_epoch);
+CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
+
+CREATE TABLE IF NOT EXISTS asset_versions (
+    version_id TEXT PRIMARY KEY,
+    asset_id TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE CASCADE,
+    version_number INTEGER NOT NULL CHECK (version_number >= 1),
+    origin TEXT NOT NULL
+        CHECK (origin IN ('import', 'replace_content', 'restore', 'structure_update')),
+    created_at TEXT NOT NULL,
+    created_by_json TEXT NOT NULL,
+    technical_facts_json TEXT NOT NULL,
+    frame_map_json TEXT NOT NULL,
+    sequences_json TEXT NOT NULL,
+    default_sequence TEXT,
+    frame_structure_summary_json TEXT NOT NULL,
+    UNIQUE (asset_id, version_number)
+);
+CREATE INDEX IF NOT EXISTS idx_versions_asset ON asset_versions(asset_id, version_number);
+
+CREATE TABLE IF NOT EXISTS version_file_refs (
+    version_id TEXT NOT NULL REFERENCES asset_versions(version_id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    ordinal INTEGER NOT NULL DEFAULT 0,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    blob_sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    PRIMARY KEY (version_id, role)
+);
+CREATE INDEX IF NOT EXISTS idx_file_refs_blob ON version_file_refs(blob_sha256);
+
+CREATE TABLE IF NOT EXISTS blobs (
+    sha256 TEXT PRIMARY KEY,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    created_at TEXT NOT NULL,
+    verified_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS metadata_field_sources (
+    asset_id TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE CASCADE,
+    field TEXT NOT NULL,
+    source_json TEXT NOT NULL,
+    PRIMARY KEY (asset_id, field)
+);
+
+CREATE TABLE IF NOT EXISTS metadata_history (
+    asset_id TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    at TEXT NOT NULL,
+    source_json TEXT NOT NULL,
+    changes_json TEXT NOT NULL,
+    PRIMARY KEY (asset_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL
+        CHECK (status IN ('queued', 'running', 'succeeded', 'partial', 'failed', 'cancelled')),
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('admin', 'session')),
+    owner_session_id TEXT,
+    library_visible INTEGER NOT NULL DEFAULT 0,
+    progress_completed INTEGER NOT NULL DEFAULT 0,
+    progress_total INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT,
+    error_json TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
+
+CREATE TABLE IF NOT EXISTS job_items (
+    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    item_index INTEGER NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'succeeded', 'failed')),
+    result_json TEXT,
+    asset_id TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (job_id, item_index)
+);
+
+CREATE TABLE IF NOT EXISTS import_roots (
+    root_id TEXT PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    label TEXT,
+    added_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_import_roots_added ON import_roots(added_at, root_id);
+
+CREATE TABLE IF NOT EXISTS derived_outputs (
+    cache_key TEXT PRIMARY KEY,
+    output_kind TEXT NOT NULL,
+    asset_id TEXT,
+    version_id TEXT,
+    processor_id TEXT NOT NULL,
+    processor_version TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    generated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_derived_version ON derived_outputs(version_id);
+CREATE INDEX IF NOT EXISTS idx_derived_asset ON derived_outputs(asset_id);
+
+INSERT OR IGNORE INTO settings(key, value) VALUES ('derived_paused', 'false');
+INSERT OR IGNORE INTO settings(key, value) VALUES ('index_generation', '0');
+"#;
+
+const V3_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS import_drafts (
+    draft_id TEXT PRIMARY KEY,
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('admin', 'session')),
+    owner_session_id TEXT,
+    principal_kind TEXT NOT NULL CHECK (principal_kind IN ('ai', 'human')),
+    principal_id TEXT NOT NULL,
+    adapter TEXT,
+    root_id TEXT NOT NULL,
+    plan_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    expires_epoch INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'committed')),
+    committed_job_id TEXT,
+    committed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_import_drafts_expires ON import_drafts(expires_epoch);
+
+CREATE TABLE IF NOT EXISTS draft_previews (
+    preview_id TEXT PRIMARY KEY,
+    draft_id TEXT NOT NULL REFERENCES import_drafts(draft_id) ON DELETE CASCADE,
+    item_index INTEGER NOT NULL,
+    manifest_json TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    generated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_draft_previews_draft ON draft_previews(draft_id);
+
+ALTER TABLE derived_outputs ADD COLUMN manifest_json TEXT;
+"#;
+
+const V4_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS controlled_terms (
+    canonical TEXT PRIMARY KEY,
+    aliases_json TEXT NOT NULL
+);
+INSERT OR IGNORE INTO controlled_terms(canonical, aliases_json) VALUES
+    ('向上爆发', '["upward_burst","upward burst"]'),
+    ('灰白', '["gray","grey","gray-white","grey-white"]'),
+    ('爆发', '["burst"]');
+
+CREATE TABLE IF NOT EXISTS search_documents (
+    asset_id TEXT PRIMARY KEY REFERENCES assets(asset_id) ON DELETE CASCADE,
+    version_id TEXT NOT NULL,
+    metadata_revision INTEGER NOT NULL,
+    filename TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    description TEXT NOT NULL,
+    tags_json TEXT NOT NULL,
+    aliases_json TEXT NOT NULL,
+    indexed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_search_documents_version ON search_documents(version_id);
+"#;
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self, StartupError> {
+        let conn = Connection::open(path).map_err(|error| {
+            StartupError::with_source(
+                StartupErrorKind::Runtime,
+                format!("failed to open catalog database {}", path.display()),
+                std::io::Error::other(error.to_string()),
+            )
+        })?;
+        configure(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn configure(conn: &Connection) -> Result<(), StartupError> {
+    let map = |error: rusqlite::Error| {
+        StartupError::with_source(
+            StartupErrorKind::Runtime,
+            "failed to configure catalog database",
+            std::io::Error::other(error.to_string()),
+        )
+    };
+    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+        .map_err(map)?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(map)?;
+    conn.busy_timeout(Duration::from_secs(5)).map_err(map)?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(map)?;
+    Ok(())
+}
+
+/// Applies pending forward migrations and returns the schema version in the database.
+pub fn migrate(conn: &mut Connection) -> Result<u32, StartupError> {
+    let map_err = |context: &'static str, error: rusqlite::Error| {
+        StartupError::with_source(
+            StartupErrorKind::Runtime,
+            context,
+            std::io::Error::other(error.to_string()),
+        )
+    };
+    // All pending migrations share one transaction so a failure in a later
+    // step cannot leave the catalog half-migrated relative to library.json.
+    let tx = conn
+        .transaction()
+        .map_err(|error| map_err("failed to begin migration transaction", error))?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );",
+    )
+    .map_err(|error| map_err("failed to create schema_migrations", error))?;
+
+    let applied: Option<i64> = tx
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .map_err(|error| map_err("failed to read schema version", error))?;
+    let mut current = applied.unwrap_or(0).max(0) as u32;
+    if current > CURRENT_SCHEMA_VERSION {
+        return Err(StartupError::new(
+            StartupErrorKind::IncompatibleLibrary,
+            format!(
+                "library schema version {current} is newer than supported version {CURRENT_SCHEMA_VERSION}; upgrade Shiori Core"
+            ),
+        ));
+    }
+
+    let mut pending = false;
+    for migration in MIGRATIONS {
+        if migration.version <= current {
+            continue;
+        }
+        if migration.version != current + 1 {
+            return Err(StartupError::new(
+                StartupErrorKind::IncompatibleLibrary,
+                format!(
+                    "cannot migrate library schema from version {current} to {}",
+                    migration.version
+                ),
+            ));
+        }
+        tx.execute_batch(migration.sql)
+            .map_err(|error| map_err("failed to apply library migration", error))?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
+            (migration.version, now_rfc3339()),
+        )
+        .map_err(|error| map_err("failed to record library migration", error))?;
+        current = migration.version;
+        pending = true;
+    }
+    if pending {
+        tx.commit()
+            .map_err(|error| map_err("failed to commit library migration", error))?;
+    } else {
+        // Drop the transaction without committing; nothing changed.
+        drop(tx);
+    }
+    Ok(current)
+}
+
+pub fn applied_schema_version(conn: &Connection) -> Result<u32, StartupError> {
+    let version: Option<i64> = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(|error| {
+            StartupError::with_source(
+                StartupErrorKind::Runtime,
+                "failed to inspect schema_migrations",
+                std::io::Error::other(error.to_string()),
+            )
+        })?;
+    Ok(version.unwrap_or(0).max(0) as u32)
+}
+
+/// Converts an unexpected storage error into a stable API `internal` error
+/// without leaking database details to the caller.
+pub fn internal_error(context: &str, error: impl std::fmt::Display) -> ApiError {
+    crate::log::error(
+        "storage_error",
+        &[
+            ("context", Value::String(context.to_string())),
+            ("detail", Value::String(error.to_string())),
+        ],
+    );
+    ApiError::new(ErrorCode::Internal, "internal error")
+}
+
+pub fn map_db<T>(context: &str, result: rusqlite::Result<T>) -> Result<T, ApiError> {
+    result.map_err(|error| internal_error(context, error))
+}

@@ -1,0 +1,578 @@
+//! Synchronous NDJSON client for the Core API.
+//!
+//! This crate never opens the library directory or database; it only talks to
+//! the runtime endpoints over a local socket or named pipe.
+
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::error::{ApiError, ErrorCode};
+use crate::methods::*;
+use crate::model::*;
+use crate::protocol::{
+    ApiRequest, ApiResponse, EmptyParams, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION,
+};
+
+#[derive(Debug)]
+pub enum ClientError {
+    Io(io::Error),
+    Protocol(String),
+    FrameTooLarge { size: usize, max: usize },
+    Api(ApiError),
+}
+
+impl ClientError {
+    pub fn error_code(&self) -> Option<ErrorCode> {
+        match self {
+            ClientError::Api(error) => Some(error.code),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ClientError::Io(error) => write!(f, "transport error: {error}"),
+            ClientError::Protocol(message) => write!(f, "protocol error: {message}"),
+            ClientError::FrameTooLarge { size, max } => {
+                write!(f, "frame of {size} bytes exceeds limit of {max} bytes")
+            }
+            ClientError::Api(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ClientError::Io(error) => Some(error),
+            ClientError::Api(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for ClientError {
+    fn from(error: io::Error) -> Self {
+        ClientError::Io(error)
+    }
+}
+
+impl From<ApiError> for ClientError {
+    fn from(error: ApiError) -> Self {
+        ClientError::Api(error)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    Data,
+    Admin,
+}
+
+#[cfg(unix)]
+type Transport = std::os::unix::net::UnixStream;
+
+#[cfg(windows)]
+type Transport = win::PipeStream;
+
+impl ApiClient {
+    pub fn connect_data(runtime_dir: &Path, token: impl Into<String>) -> Result<Self, ClientError> {
+        let transport = connect_transport(runtime_dir, Channel::Data)?;
+        Ok(Self::from_parts(transport, token.into(), Channel::Data))
+    }
+
+    pub fn connect_admin(runtime_dir: &Path) -> Result<Self, ClientError> {
+        let token = read_admin_token(runtime_dir)?;
+        let transport = connect_transport(runtime_dir, Channel::Admin)?;
+        Ok(Self::from_parts(transport, token, Channel::Admin))
+    }
+
+    fn from_parts(transport: Transport, token: String, channel: Channel) -> Self {
+        Self {
+            transport,
+            token,
+            channel,
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    pub fn channel(&self) -> Channel {
+        self.channel
+    }
+
+    /// Call a method with serializable params and deserialize its typed result.
+    pub fn call<P: Serialize, R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, ClientError> {
+        self.call_with_key(method, params, None)
+    }
+
+    /// Call a state-changing method with an optional idempotency key.
+    pub fn call_with_key<P: Serialize, R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: &P,
+        idempotency_key: Option<&str>,
+    ) -> Result<R, ClientError> {
+        let value = serde_json::to_value(params)
+            .map_err(|error| ClientError::Protocol(format!("failed to encode params: {error}")))?;
+        let result = self.call_value(method, value, idempotency_key)?;
+        serde_json::from_value(result)
+            .map_err(|error| ClientError::Protocol(format!("failed to decode result: {error}")))
+    }
+
+    /// Call a method with raw JSON params.
+    pub fn call_value(
+        &mut self,
+        method: &str,
+        params: Value,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, ClientError> {
+        let id = format!(
+            "req-{}-{}",
+            std::process::id(),
+            self.next_id.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut request = ApiRequest::new(id.clone(), method, params, Some(self.token.clone()));
+        if let Some(key) = idempotency_key {
+            request = request.with_idempotency_key(key);
+        }
+        let mut frame = serde_json::to_vec(&request)
+            .map_err(|error| ClientError::Protocol(format!("failed to encode request: {error}")))?;
+        frame.push(b'\n');
+        if frame.len() > MAX_REQUEST_BYTES {
+            return Err(ClientError::FrameTooLarge {
+                size: frame.len(),
+                max: MAX_REQUEST_BYTES,
+            });
+        }
+        self.transport.write_all(&frame)?;
+        self.transport.flush()?;
+
+        let response_frame = self.read_frame(MAX_RESPONSE_BYTES)?;
+        let response: ApiResponse = serde_json::from_slice(&response_frame).map_err(|error| {
+            ClientError::Protocol(format!("invalid response envelope: {error}"))
+        })?;
+        if response.protocol_version != PROTOCOL_VERSION {
+            return Err(ClientError::Protocol(format!(
+                "unsupported protocol version: {}",
+                response.protocol_version
+            )));
+        }
+        if response.id.as_deref() != Some(id.as_str()) {
+            return Err(ClientError::Protocol(format!(
+                "response id {:?} does not match request id {id}",
+                response.id
+            )));
+        }
+        match response.into_result() {
+            Ok(value) => Ok(value),
+            Err(error) => Err(ClientError::Api(error)),
+        }
+    }
+
+    fn read_frame(&mut self, max: usize) -> Result<Vec<u8>, ClientError> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let read = self.transport.read(&mut chunk)?;
+            if read == 0 {
+                if buffer.is_empty() {
+                    return Err(ClientError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed before response frame",
+                    )));
+                }
+                return Err(ClientError::Protocol(
+                    "response frame ended without newline".to_string(),
+                ));
+            }
+            let start = buffer.len();
+            buffer.extend_from_slice(&chunk[..read]);
+            if buffer.len() > max {
+                return Err(ClientError::FrameTooLarge {
+                    size: buffer.len(),
+                    max,
+                });
+            }
+            if let Some(offset) = buffer[start..].iter().position(|byte| *byte == b'\n') {
+                let end = start + offset;
+                if end + 1 != buffer.len() {
+                    return Err(ClientError::Protocol(
+                        "unexpected data after response frame".to_string(),
+                    ));
+                }
+                buffer.truncate(end);
+                return Ok(buffer);
+            }
+        }
+    }
+}
+
+pub struct ApiClient {
+    transport: Transport,
+    token: String,
+    channel: Channel,
+    next_id: AtomicU64,
+}
+
+/// Typed convenience wrappers around the contract methods.
+impl ApiClient {
+    pub fn server_info(&mut self) -> Result<ServerInfo, ClientError> {
+        self.call("server.info", &EmptyParams {})
+    }
+
+    pub fn session_info(&mut self) -> Result<SessionWhoAmIResult, ClientError> {
+        self.call("session.info", &EmptyParams {})
+    }
+
+    pub fn admin_server_info(&mut self) -> Result<AdminServerInfo, ClientError> {
+        self.call("admin.server.info", &EmptyParams {})
+    }
+
+    pub fn admin_shutdown(&mut self) -> Result<ShutdownResult, ClientError> {
+        self.call("admin.shutdown", &EmptyParams {})
+    }
+
+    pub fn admin_session_issue(
+        &mut self,
+        params: &IssueSessionParams,
+    ) -> Result<IssueSessionResult, ClientError> {
+        self.call("admin.session.issue", params)
+    }
+
+    pub fn admin_session_list(
+        &mut self,
+        params: &SessionListParams,
+    ) -> Result<SessionListResult, ClientError> {
+        self.call("admin.session.list", params)
+    }
+
+    pub fn admin_session_refresh(
+        &mut self,
+        params: &RefreshSessionParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<SessionResult, ClientError> {
+        self.call_with_key("admin.session.refresh", params, idempotency_key)
+    }
+
+    pub fn admin_session_set_tier(
+        &mut self,
+        params: &SetTierParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<SessionResult, ClientError> {
+        self.call_with_key("admin.session.set_tier", params, idempotency_key)
+    }
+
+    pub fn admin_session_revoke(
+        &mut self,
+        params: &RevokeSessionParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<RevokeSessionResult, ClientError> {
+        self.call_with_key("admin.session.revoke", params, idempotency_key)
+    }
+
+    pub fn admin_import_root_add(
+        &mut self,
+        params: &AddImportRootParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<AddImportRootResult, ClientError> {
+        self.call_with_key("admin.import_root.add", params, idempotency_key)
+    }
+
+    pub fn admin_import_root_list(&mut self) -> Result<ListImportRootsResult, ClientError> {
+        self.call("admin.import_root.list", &EmptyParams {})
+    }
+
+    pub fn admin_import_root_remove(
+        &mut self,
+        params: &RemoveImportRootParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<RemoveImportRootResult, ClientError> {
+        self.call_with_key("admin.import_root.remove", params, idempotency_key)
+    }
+
+    pub fn admin_maintenance_gc(
+        &mut self,
+        params: &GcParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<GcResult, ClientError> {
+        self.call_with_key("admin.maintenance.gc", params, idempotency_key)
+    }
+
+    pub fn admin_maintenance_pause_derived(
+        &mut self,
+        idempotency_key: Option<&str>,
+    ) -> Result<DerivedMaintenanceResult, ClientError> {
+        self.call_with_key(
+            "admin.maintenance.pause_derived",
+            &EmptyParams {},
+            idempotency_key,
+        )
+    }
+
+    pub fn admin_maintenance_resume_derived(
+        &mut self,
+        idempotency_key: Option<&str>,
+    ) -> Result<DerivedMaintenanceResult, ClientError> {
+        self.call_with_key(
+            "admin.maintenance.resume_derived",
+            &EmptyParams {},
+            idempotency_key,
+        )
+    }
+
+    pub fn events_read(
+        &mut self,
+        params: &EventsReadParams,
+    ) -> Result<EventsReadResult, ClientError> {
+        self.call("events.read", params)
+    }
+
+    pub fn assets_import_plan(
+        &mut self,
+        params: &ImportPlanParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<ImportPlanResult, ClientError> {
+        self.call_with_key("assets.import.plan", params, idempotency_key)
+    }
+
+    pub fn assets_import_commit(
+        &mut self,
+        params: &ImportCommitParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<ImportCommitResult, ClientError> {
+        self.call_with_key("assets.import.commit", params, idempotency_key)
+    }
+
+    pub fn assets_get(&mut self, params: &AssetsGetParams) -> Result<AssetsGetResult, ClientError> {
+        self.call("assets.get", params)
+    }
+
+    pub fn assets_update_metadata(
+        &mut self,
+        params: &UpdateMetadataParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<UpdateMetadataResult, ClientError> {
+        self.call_with_key("assets.update_metadata", params, idempotency_key)
+    }
+
+    pub fn assets_replace_content(
+        &mut self,
+        params: &ReplaceContentParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<ReplaceContentResult, ClientError> {
+        self.call_with_key("assets.replace_content", params, idempotency_key)
+    }
+
+    pub fn assets_trash(
+        &mut self,
+        params: &TrashParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<LifecycleBatchResult, ClientError> {
+        self.call_with_key("assets.trash", params, idempotency_key)
+    }
+
+    pub fn assets_restore(
+        &mut self,
+        params: &RestoreParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<LifecycleBatchResult, ClientError> {
+        self.call_with_key("assets.restore", params, idempotency_key)
+    }
+
+    pub fn assets_search(&mut self, params: &SearchParams) -> Result<SearchResult, ClientError> {
+        self.call("assets.search", params)
+    }
+
+    pub fn facets_list(
+        &mut self,
+        params: &FacetsListParams,
+    ) -> Result<FacetsListResult, ClientError> {
+        self.call("facets.list", params)
+    }
+
+    pub fn previews_get(
+        &mut self,
+        params: &PreviewsGetParams,
+    ) -> Result<PreviewManifest, ClientError> {
+        self.call("previews.get", params)
+    }
+
+    pub fn previews_read(
+        &mut self,
+        params: &PreviewReadParams,
+    ) -> Result<PreviewReadResult, ClientError> {
+        self.call("previews.read", params)
+    }
+
+    pub fn content_read(
+        &mut self,
+        params: &ContentReadParams,
+    ) -> Result<ContentReadResult, ClientError> {
+        self.call("content.read", params)
+    }
+
+    pub fn jobs_get(&mut self, params: &GetJobParams) -> Result<JobView, ClientError> {
+        self.call("jobs.get", params)
+    }
+}
+
+fn read_admin_token(runtime_dir: &Path) -> Result<String, ClientError> {
+    let path = runtime_dir.join("admin.token");
+    let token = std::fs::read_to_string(&path)?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err(ClientError::Protocol(format!(
+            "admin token file {} is empty",
+            path.display()
+        )));
+    }
+    Ok(token)
+}
+
+#[cfg(unix)]
+fn connect_transport(runtime_dir: &Path, channel: Channel) -> Result<Transport, ClientError> {
+    let endpoint = match channel {
+        Channel::Data => runtime_dir.join("data.sock"),
+        Channel::Admin => runtime_dir.join("admin.sock"),
+    };
+    Ok(std::os::unix::net::UnixStream::connect(endpoint)?)
+}
+
+#[cfg(windows)]
+fn connect_transport(runtime_dir: &Path, channel: Channel) -> Result<Transport, ClientError> {
+    let descriptor = match channel {
+        Channel::Data => runtime_dir.join("data.pipe"),
+        Channel::Admin => runtime_dir.join("admin.pipe"),
+    };
+    let pipe_name = std::fs::read_to_string(&descriptor)?.trim().to_string();
+    if pipe_name.is_empty() {
+        return Err(ClientError::Protocol(format!(
+            "pipe descriptor {} is empty",
+            descriptor.display()
+        )));
+    }
+    Ok(win::connect(&pipe_name)?)
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::OsStr;
+    use std::io::{self, Read, Write};
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        ReadFile, WriteFile,
+    };
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+    pub struct PipeStream {
+        handle: HANDLE,
+    }
+
+    // Named pipe handles are owned exclusively by this stream; reading and
+    // writing happen on one thread at a time like UnixStream.
+    unsafe impl Send for PipeStream {}
+
+    fn wide(value: &str) -> Vec<u16> {
+        OsStr::new(value)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub fn connect(pipe_name: &str) -> io::Result<PipeStream> {
+        let name = wide(pipe_name);
+        let open = || unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        let handle = open();
+        if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+            return Ok(PipeStream { handle });
+        }
+        let first_error = io::Error::last_os_error();
+        let waited = unsafe { WaitNamedPipeW(name.as_ptr(), 2000) };
+        if waited != 0 {
+            let handle = open();
+            if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+                return Ok(PipeStream { handle });
+            }
+        }
+        Err(first_error)
+    }
+
+    impl Read for PipeStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut read: u32 = 0;
+            let len = buf.len().min(u32::MAX as usize) as u32;
+            let ok = unsafe {
+                ReadFile(
+                    self.handle,
+                    buf.as_mut_ptr(),
+                    len,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(read as usize)
+        }
+    }
+
+    impl Write for PipeStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut written: u32 = 0;
+            let len = buf.len().min(u32::MAX as usize) as u32;
+            let ok = unsafe {
+                WriteFile(
+                    self.handle,
+                    buf.as_ptr(),
+                    len,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(written as usize)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for PipeStream {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}

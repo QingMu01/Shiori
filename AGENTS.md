@@ -2,7 +2,7 @@
 
 Shiori 是面向 AI 的本地资产库：Core 持有唯一权威，AI 通过 MCP 操作资产库，人类通过 UI 观察、授权和例外处理。实现使用 Rust 与 Tauri 2，目标平台为 Linux 和 Windows。
 
-当前仓库已建立 hello-world 空白骨架，尚无业务实现。开始工作前先阅读：
+当前已交付阶段 0.1–1.2（MVP 试用版）：阶段 0.1–0.3 的契约文档、`shiori-api`、合成样本与 Core 权威存储/版本/权限/会话/任务/审计/事件/幂等/outbox，阶段 1.1 的入库与预览，阶段 1.2 的只读检索与独立 `shiori-mcp` 适配器（6 个只读工具与 content/preview 资源）均已实现；`shiori` CLI 提供 Core 生命周期、会话、导入根、导入与预览命令。阶段 1.3 混合检索/模型/向量索引、v1 写工具与桌面业务界面尚未实现，与文末“当前实现状态”一致。开始工作前先阅读：
 
 - [docs/DESIGN.md](docs/DESIGN.md)：系统设计基准。
 - [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)：技术基线、第一版交付范围、暂缓能力、实施顺序与验收条件。
@@ -15,9 +15,10 @@ Shiori 是面向 AI 的本地资产库：Core 持有唯一权威，AI 通过 MCP
 Cargo.toml
 Cargo.lock
 crates/
-  shiori-core/      Core 库（shiori_core）与 shiori-core 可执行文件占位
-  shiori-cli/       CLI 可执行文件 shiori
-  shiori-mcp/       MCP 适配器可执行文件 shiori-mcp
+  shiori-api/       Core API 契约类型、协议信封与同步客户端（不依赖 Core）
+  shiori-core/      Core 库（shiori_core）与 shiori-core 常驻进程；含库/运行目录、会话、权限、事件与样本模块
+  shiori-cli/       CLI 可执行文件 shiori（Core 生命周期、会话、导入根、导入与预览）
+  shiori-mcp/       MCP 适配器可执行文件 shiori-mcp（stdio，6 个只读工具与资源读取）
 apps/desktop/
   src/              Vue 3 + TypeScript + Vite + Tailwind CSS 4 + daisyUI 5 前端
   src-tauri/        Tauri 2 应用（根 Cargo workspace 成员）
@@ -29,12 +30,20 @@ scripts/            仓库辅助脚本（Arch 打包入口等）
 docs/
   DESIGN.md
   IMPLEMENTATION.md
+  contracts/
+    core-api.md
+    mcp.md
+  handbook/
+    01-mvp.md
+    02-v1.md
+    03-full.md
+    04-acceptance.md
 ```
 
 结构边界：
 
-- 根 Cargo workspace 包含三个 `crates/shiori-*` crate 和 `apps/desktop/src-tauri`；Tauri crate 不依赖任何 Core crate。
-- Core 业务逻辑（权威状态、存储、检索、权限策略、任务）位于 `shiori-core` 库；`shiori-core` 可执行文件当前只是占位。CLI 和 MCP 适配器后续通过 Core API 工作，不直接打开权威数据库或内容仓库。
+- 根 Cargo workspace 包含四个 `crates/shiori-*` crate 和 `apps/desktop/src-tauri`；Tauri crate 不依赖任何 Core crate。`shiori-api` 只放协议、DTO 和客户端传输，不依赖 `shiori-core`、不打开数据库或 Blob；CLI、MCP 和 Tauri 通过它调用 Core。
+- Core 业务逻辑（权威状态、存储、检索、权限策略、任务）位于 `shiori-core` 库；`shiori-core` 可执行文件组装运行环境并运行 daemon。CLI 和 MCP 适配器只通过 Core API 工作，不直接打开权威数据库或内容仓库。
 - MCP 适配器是独立进程，可被 AI 客户端以 stdio 或回环 HTTP 启动或连接，不依赖 UI 运行。
 - Tauri 2 应用是独立的桌面渲染层，可以启动独立的 Core 进程，但不内嵌 Core，不直接访问数据库、Blob 或派生索引。
 - Worker 只写派生数据，不占用 Core 的写事务。
@@ -49,7 +58,7 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 - 改系统行为、数据模型、权限或 MCP 行为前，先改设计书；改技术选型、交付范围或验收条件前，先改实现计划。
 - 文档使用中文；接口名称、文件名和代码标识符保留英文。
 - 文档头部的版本号随实质修改递增。
-- 接口字段、错误码和 MCP 工具 schema 的最终契约另行建档；契约出现后，它是接口真源，改动必须同步实现、测试和设计书摘要。
+- 接口字段、错误码和 MCP 工具 schema 的最终契约位于 `docs/contracts/`（`core-api.md`、`mcp.md`）；契约是接口真源，改动必须同步实现、测试和设计书摘要。
 - README 面向仓库访客，不承担规范权威。
 
 ## 设计硬约束
@@ -145,7 +154,13 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 
 ## 当前实现状态
 
-当前只有 hello-world 骨架：`shiori-core`、`shiori-cli`、`shiori-mcp` 只打印占位信息；Tauri 窗口只显示 Hello world；没有权威存储、Core API、MCP 协议、检索或业务 UI。后续实现按 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) 的实施顺序推进，先完成权威存储、版本、权限、审计和 Core API。
+阶段 0.1–1.2 已交付（MVP 试用版）：
+
+- 阶段 0.1–0.3：契约文档、`shiori-api` 协议/DTO/客户端、合成样本与预期清单、Core 权威存储（Asset/Version/Blob/元数据/位置/生命周期/任务）、双通道鉴权、会话、审计、事件、幂等与 outbox；`shiori` CLI 提供 Core、会话、导入根、导入与预览命令。
+- 阶段 1.1：入库计划/提交、帧结构规范化、预览处理器与缓存、预览/内容读取、任务恢复与派生故障重放。
+- 阶段 1.2：schema v4 派生词法索引（`search_documents` 与 `controlled_terms`，可清空重建、权威回退）、`assets.search`（硬过滤、词法/别名/中文短词、确定性排序、分页、预览引用/内联预览、处理状态与检索覆盖）、`facets.list`，以及独立 `shiori-mcp` stdio 适配器（`initialize`/`tools/list`/`tools/call`/`resources/list`/`resources/read`、6 个只读工具与 content/preview 资源 URI）。
+
+尚未实现：阶段 1.3 混合检索/模型/向量索引、v1 写工具与桌面业务 UI；`shiori-mcp` 目前只暴露 MVP 6 个只读工具，Tauri 窗口仍显示 Hello world。后续按 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) 推进。
 
 ## Git 约定
 

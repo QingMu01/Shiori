@@ -1,0 +1,1334 @@
+//! Deterministic preview manifests, cache keys, rendering and the
+//! `previews.get` / `previews.read` methods (contract §8.16, §8.17, §9.3).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use base64::Engine as _;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use shiori_api::{
+    ApiError, BatchStatus, ErrorCode, FrameMapView, FrameStructureMode, PreviewBackground,
+    PreviewFrame, PreviewKind, PreviewManifest, PreviewReadParams, PreviewReadResult,
+    PreviewsGetParams, Rect, SequenceView, TechnicalFacts,
+};
+
+use crate::auth::sha256_hex;
+use crate::blob;
+use crate::db;
+use crate::dispatch::AuthContext;
+use crate::media::{self, DecodedPixels};
+use crate::params;
+use crate::processor::{
+    self, FrameLayoutInput, FramePreviewProcessor, LayoutRequest, RenderFrame, RenderRequest,
+};
+use crate::state::CoreState;
+use crate::store;
+use crate::time::{now_epoch, now_rfc3339};
+
+#[derive(Debug, Clone)]
+pub struct SequenceContext {
+    pub name: String,
+    pub frames: Vec<String>,
+    pub fps: Option<f64>,
+    pub frame_durations_ms: Option<Vec<u32>>,
+    pub loop_play: bool,
+}
+
+impl From<&SequenceView> for SequenceContext {
+    fn from(sequence: &SequenceView) -> Self {
+        Self {
+            name: sequence.name.clone(),
+            frames: sequence.frames.clone(),
+            fps: sequence.fps,
+            frame_durations_ms: sequence.frame_durations_ms.clone(),
+            loop_play: sequence.loop_play,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectedFrame {
+    pub frame_key: String,
+    pub empty: bool,
+    pub source_rect: Rect,
+    pub time_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewSelection {
+    pub frames: Vec<SelectedFrame>,
+    pub sequence: Option<SequenceContext>,
+    pub manifest_sequence: Option<String>,
+    pub columns: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DraftKey {
+    pub draft_id: String,
+    pub item_index: u32,
+}
+
+pub struct PreviewInput<'a> {
+    pub asset_id: String,
+    pub version_id: String,
+    pub blob_sha256: String,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub kind: PreviewKind,
+    pub background: PreviewBackground,
+    pub sequence: Option<SequenceContext>,
+    pub manifest_sequence: Option<String>,
+    pub frames: Vec<SelectedFrame>,
+    pub columns: u32,
+    pub processor: Arc<dyn FramePreviewProcessor>,
+    pub draft: Option<DraftKey>,
+    pub source_pixels: &'a DecodedPixels,
+}
+
+pub struct PreviewIdentityInput<'a> {
+    pub asset_id: &'a str,
+    pub version_id: &'a str,
+    pub blob_sha256: &'a str,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub kind: PreviewKind,
+    pub background: PreviewBackground,
+    pub sequence: Option<&'a SequenceContext>,
+    pub frames: &'a [SelectedFrame],
+    pub columns: u32,
+    pub processor: &'a Arc<dyn FramePreviewProcessor>,
+    pub draft: Option<&'a DraftKey>,
+}
+
+pub struct PreviewIdentity {
+    pub preview_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub layout: processor::PreviewLayout,
+}
+
+pub struct PreviewPlan {
+    pub manifest: PreviewManifest,
+    pub processor: Arc<dyn FramePreviewProcessor>,
+    pub background: PreviewBackground,
+    pub kind: PreviewKind,
+    layout_width: u32,
+    layout_height: u32,
+    layout_frames: Vec<Rect>,
+}
+
+pub fn background_as_str(background: PreviewBackground) -> &'static str {
+    match background {
+        PreviewBackground::Checkerboard => "checkerboard",
+        PreviewBackground::Light => "light",
+        PreviewBackground::Dark => "dark",
+    }
+}
+
+fn preview_kind_as_str(kind: PreviewKind) -> &'static str {
+    processor::kind_as_str(kind)
+}
+
+/// Computes the deterministic preview id from a canonical cache-key JSON.
+pub fn preview_id_from_key(prefix: &str, cache_key: &Value) -> String {
+    let canonical = store::canonical_json(cache_key);
+    let hash = sha256_hex(canonical.as_bytes());
+    format!("{prefix}{}", &hash[..32])
+}
+
+/// SHA-256 of raw straight-alpha RGBA8 pixels in `rect` (row-major).
+pub fn crop_rgba_sha256(
+    rgba: &[u8],
+    source_width: u32,
+    source_height: u32,
+    rect: Rect,
+) -> Result<String, ApiError> {
+    let end_x = rect.x.saturating_add(rect.width);
+    let end_y = rect.y.saturating_add(rect.height);
+    if end_x > source_width || end_y > source_height {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "preview frame rect is outside source bounds",
+        ));
+    }
+    let needed = (source_width as usize) * (source_height as usize) * 4;
+    if rgba.len() < needed {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "source pixel buffer is truncated",
+        ));
+    }
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    for row in 0..rect.height {
+        let start = (((rect.y + row) as usize) * (source_width as usize) + rect.x as usize) * 4;
+        let len = rect.width as usize * 4;
+        hasher.update(&rgba[start..start + len]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn frame_fingerprint(
+    blob_sha256: &str,
+    version_id: &str,
+    frame_key: &str,
+    rect: Rect,
+    sequence: Option<&SequenceContext>,
+) -> String {
+    let sequence_name = sequence.map(|seq| seq.name.as_str()).unwrap_or("-");
+    let sequence_frames = sequence
+        .map(|seq| seq.frames.join(","))
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    let fps = sequence
+        .and_then(|seq| seq.fps)
+        .map(|fps| format!("{fps:.3}"))
+        .unwrap_or_else(|| "-".to_string());
+    let loop_text = match sequence {
+        Some(seq) if seq.loop_play => "true".to_string(),
+        Some(_) => "false".to_string(),
+        None => "-".to_string(),
+    };
+    let text = format!(
+        "shiori-frame-fingerprint-v1\n{blob_sha256}\n{version_id}\n{frame_key}\nx={};y={};width={};height={}\n{sequence_name}\n{sequence_frames}\n{fps}\n{loop_text}",
+        rect.x, rect.y, rect.width, rect.height
+    );
+    format!("fp1_{}", sha256_hex(text.as_bytes()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cache_key_parts(
+    processor_id: &str,
+    processor_version: &str,
+    kind: PreviewKind,
+    background: PreviewBackground,
+    asset_id: &str,
+    version_id: &str,
+    blob_sha256: &str,
+    source_width: u32,
+    source_height: u32,
+    frames: &[SelectedFrame],
+    sequence: Option<&SequenceContext>,
+    columns: u32,
+    layout: &processor::LayoutParams,
+    draft: Option<&DraftKey>,
+) -> Value {
+    let frames: Vec<Value> = frames
+        .iter()
+        .map(|frame| {
+            json!({
+                "empty": frame.empty,
+                "frame_key": frame.frame_key,
+                "rect": {
+                    "x": frame.source_rect.x,
+                    "y": frame.source_rect.y,
+                    "width": frame.source_rect.width,
+                    "height": frame.source_rect.height,
+                },
+            })
+        })
+        .collect();
+    let sequence = match sequence {
+        Some(seq) => json!({
+            "name": seq.name,
+            "frames": seq.frames,
+            "fps": seq.fps,
+            "frame_durations_ms": seq.frame_durations_ms,
+            "loop": seq.loop_play,
+        }),
+        None => Value::Null,
+    };
+    let mut key = json!({
+        "processor": {
+            "id": processor_id,
+            "version": processor_version,
+        },
+        "preview_kind": preview_kind_as_str(kind),
+        "background": background_as_str(background),
+        "asset_id": asset_id,
+        "version_id": version_id,
+        "blob_sha256": blob_sha256,
+        "source_width": source_width,
+        "source_height": source_height,
+        "frames": frames,
+        "sequence": sequence,
+        "columns": columns,
+        "margin": layout.margin,
+        "gap": layout.gap,
+        "label_height": layout.label_height,
+    });
+    if let Some(draft) = draft
+        && let Some(object) = key.as_object_mut()
+    {
+        object.insert("draft_id".to_string(), json!(draft.draft_id));
+        object.insert("item_index".to_string(), json!(draft.item_index));
+    }
+    key
+}
+
+fn build_cache_key(input: &PreviewInput<'_>, layout: &processor::LayoutParams) -> Value {
+    build_cache_key_parts(
+        &input.processor.descriptor().id,
+        &input.processor.descriptor().version,
+        input.kind,
+        input.background,
+        &input.asset_id,
+        &input.version_id,
+        &input.blob_sha256,
+        input.source_width,
+        input.source_height,
+        &input.frames,
+        input.sequence.as_ref(),
+        input.columns,
+        layout,
+        input.draft.as_ref(),
+    )
+}
+
+fn layout_request_for(
+    kind: PreviewKind,
+    background: PreviewBackground,
+    columns: u32,
+    source_width: u32,
+    source_height: u32,
+    frames: &[SelectedFrame],
+) -> LayoutRequest {
+    LayoutRequest {
+        kind,
+        background,
+        columns,
+        source_width,
+        source_height,
+        frames: frames
+            .iter()
+            .map(|frame| FrameLayoutInput {
+                frame_key: frame.frame_key.clone(),
+                empty: frame.empty,
+                source_rect: frame.source_rect,
+            })
+            .collect(),
+    }
+}
+
+/// Computes the deterministic preview id, layout and geometry without decoding
+/// source pixels. Used by search cards when preview caching is paused.
+pub fn preview_identity(input: &PreviewIdentityInput<'_>) -> Result<PreviewIdentity, ApiError> {
+    let descriptor = input.processor.descriptor();
+    if !descriptor.supports(input.kind) {
+        return Err(ApiError::new(
+            ErrorCode::UnsupportedType,
+            "preview processor does not support this preview kind",
+        )
+        .with_detail("reason", "unsupported_preview_kind")
+        .with_detail("kind", preview_kind_as_str(input.kind)));
+    }
+    let layout_request = layout_request_for(
+        input.kind,
+        input.background,
+        input.columns,
+        input.source_width,
+        input.source_height,
+        input.frames,
+    );
+    let layout = input.processor.layout(&layout_request)?;
+    if layout.frames.len() != input.frames.len() {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "preview processor returned an invalid frame layout",
+        ));
+    }
+    let cache_key = build_cache_key_parts(
+        &descriptor.id,
+        &descriptor.version,
+        input.kind,
+        input.background,
+        input.asset_id,
+        input.version_id,
+        input.blob_sha256,
+        input.source_width,
+        input.source_height,
+        input.frames,
+        input.sequence,
+        input.columns,
+        &descriptor.layout,
+        input.draft,
+    );
+    let prefix = if input.draft.is_some() { "dpv_" } else { "pv_" };
+    Ok(PreviewIdentity {
+        preview_id: preview_id_from_key(prefix, &cache_key),
+        width: layout.width,
+        height: layout.height,
+        layout,
+    })
+}
+
+/// Builds the deterministic manifest (including pixel digests and
+/// fingerprints) without encoding a PNG.
+pub fn plan_preview(input: &PreviewInput<'_>) -> Result<PreviewPlan, ApiError> {
+    let descriptor = input.processor.descriptor();
+    if !descriptor.supports(input.kind) {
+        return Err(ApiError::new(
+            ErrorCode::UnsupportedType,
+            "preview processor does not support this preview kind",
+        )
+        .with_detail("reason", "unsupported_preview_kind")
+        .with_detail("kind", preview_kind_as_str(input.kind)));
+    }
+    let layout_request = LayoutRequest {
+        kind: input.kind,
+        background: input.background,
+        columns: input.columns,
+        source_width: input.source_width,
+        source_height: input.source_height,
+        frames: input
+            .frames
+            .iter()
+            .map(|frame| FrameLayoutInput {
+                frame_key: frame.frame_key.clone(),
+                empty: frame.empty,
+                source_rect: frame.source_rect,
+            })
+            .collect(),
+    };
+    let layout = input.processor.layout(&layout_request)?;
+    if layout.frames.len() != input.frames.len() {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "preview processor returned an invalid frame layout",
+        ));
+    }
+    let cache_key = build_cache_key(input, &descriptor.layout);
+    let prefix = if input.draft.is_some() { "dpv_" } else { "pv_" };
+    let preview_id = preview_id_from_key(prefix, &cache_key);
+    let fingerprint_version = if input.draft.is_some() {
+        "draft".to_string()
+    } else {
+        input.version_id.clone()
+    };
+    let mut frames = Vec::with_capacity(input.frames.len());
+    for (index, frame) in input.frames.iter().enumerate() {
+        let pixel_sha256 = crop_rgba_sha256(
+            &input.source_pixels.rgba,
+            input.source_width,
+            input.source_height,
+            frame.source_rect,
+        )?;
+        let fingerprint = frame_fingerprint(
+            &input.blob_sha256,
+            &fingerprint_version,
+            &frame.frame_key,
+            frame.source_rect,
+            input.sequence.as_ref(),
+        );
+        frames.push(PreviewFrame {
+            index: index as u32,
+            label: index as u32 + 1,
+            frame_key: frame.frame_key.clone(),
+            empty: frame.empty,
+            time_ms: frame.time_ms,
+            source_rect: frame.source_rect,
+            preview_rect: layout.frames[index],
+            fingerprint,
+            pixel_sha256,
+        });
+    }
+    let manifest = PreviewManifest {
+        preview_id,
+        kind: input.kind,
+        asset_id: input.asset_id.clone(),
+        version_id: input.version_id.clone(),
+        sequence: input.manifest_sequence.clone(),
+        background: input.background,
+        width: layout.width,
+        height: layout.height,
+        processor: descriptor.reference(),
+        frames,
+    };
+    Ok(PreviewPlan {
+        manifest,
+        processor: input.processor.clone(),
+        background: input.background,
+        kind: input.kind,
+        layout_width: layout.width,
+        layout_height: layout.height,
+        layout_frames: layout.frames,
+    })
+}
+
+pub fn render_plan_png(
+    plan: &PreviewPlan,
+    source_pixels: &DecodedPixels,
+) -> Result<Vec<u8>, ApiError> {
+    let layout = processor::PreviewLayout {
+        width: plan.layout_width,
+        height: plan.layout_height,
+        frames: plan.layout_frames.clone(),
+    };
+    let frames: Vec<RenderFrame> = plan
+        .manifest
+        .frames
+        .iter()
+        .map(|frame| RenderFrame {
+            label: frame.label,
+            empty: frame.empty,
+            source_rect: frame.source_rect,
+            preview_rect: frame.preview_rect,
+        })
+        .collect();
+    let request = RenderRequest {
+        kind: plan.kind,
+        background: plan.background,
+        layout: &layout,
+        frames,
+        source_width: source_pixels.width,
+        source_height: source_pixels.height,
+        source_rgba: &source_pixels.rgba,
+    };
+    plan.processor.render_png(&request)
+}
+
+/// Re-renders a stored manifest with the exact processor identity recorded in
+/// the manifest (used when derived PNG files are missing).
+pub fn render_manifest_png(
+    manifest: &PreviewManifest,
+    source_pixels: &DecodedPixels,
+) -> Result<Vec<u8>, ApiError> {
+    let processor = processor::find_processor(&manifest.processor.id, &manifest.processor.version)
+        .ok_or_else(|| {
+            processor::processor_unavailable_error(
+                &manifest.processor.id,
+                &manifest.processor.version,
+            )
+        })?;
+    let layout = processor::PreviewLayout {
+        width: manifest.width,
+        height: manifest.height,
+        frames: manifest
+            .frames
+            .iter()
+            .map(|frame| frame.preview_rect)
+            .collect(),
+    };
+    let frames: Vec<RenderFrame> = manifest
+        .frames
+        .iter()
+        .map(|frame| RenderFrame {
+            label: frame.label,
+            empty: frame.empty,
+            source_rect: frame.source_rect,
+            preview_rect: frame.preview_rect,
+        })
+        .collect();
+    let request = RenderRequest {
+        kind: manifest.kind,
+        background: manifest.background,
+        layout: &layout,
+        frames,
+        source_width: source_pixels.width,
+        source_height: source_pixels.height,
+        source_rgba: &source_pixels.rgba,
+    };
+    processor.render_png(&request)
+}
+
+pub fn preview_relative_path(preview_id: &str) -> String {
+    format!("derived/previews/{preview_id}.png")
+}
+
+pub fn preview_file_path(library_root: &Path, preview_id: &str) -> PathBuf {
+    library_root
+        .join("derived")
+        .join("previews")
+        .join(format!("{preview_id}.png"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewIdKind {
+    Committed,
+    Draft,
+}
+
+/// Validates the preview_id prefix and hex payload to keep derived cache paths
+/// safe from traversal.
+pub fn validate_preview_id(preview_id: &str) -> Option<PreviewIdKind> {
+    let (kind, rest) = if let Some(rest) = preview_id.strip_prefix("pv_") {
+        (PreviewIdKind::Committed, rest)
+    } else {
+        let rest = preview_id.strip_prefix("dpv_")?;
+        (PreviewIdKind::Draft, rest)
+    };
+    if rest.len() == 32
+        && rest
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Some(kind)
+    } else {
+        None
+    }
+}
+
+pub fn write_preview_cache(
+    library_root: &Path,
+    preview_id: &str,
+    bytes: &[u8],
+) -> Result<(), ApiError> {
+    if validate_preview_id(preview_id).is_none() {
+        return Err(ApiError::new(ErrorCode::Internal, "invalid preview id"));
+    }
+    let target = preview_file_path(library_root, preview_id);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| db::internal_error("preview directory create", error))?;
+    }
+    crate::fsutil::write_atomic_private(&target, bytes)
+        .map_err(|error| db::internal_error("preview cache write", error))
+}
+
+fn resolve_default_sequence<'a>(
+    sequences: &'a [SequenceView],
+    default_sequence: Option<&str>,
+) -> Option<&'a SequenceView> {
+    if let Some(name) = default_sequence
+        && let Some(found) = sequences.iter().find(|seq| seq.name == name)
+    {
+        return Some(found);
+    }
+    sequences
+        .iter()
+        .find(|seq| seq.name == "default")
+        .or_else(|| sequences.first())
+}
+
+fn find_sequence<'a>(sequences: &'a [SequenceView], name: &str) -> Option<&'a SequenceView> {
+    sequences.iter().find(|seq| seq.name == name)
+}
+
+fn playback_frames(
+    sequence: &SequenceView,
+    frame_map: &FrameMapView,
+) -> Result<Vec<SelectedFrame>, ApiError> {
+    let mut result = Vec::with_capacity(sequence.frames.len());
+    for (position, key) in sequence.frames.iter().enumerate() {
+        let Some(frame) = frame_map.frames.iter().find(|frame| &frame.key == key) else {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "sequence references an unknown frame key",
+            ));
+        };
+        let time_ms = if sequence.frame_durations_ms.is_some() || sequence.fps.is_some() {
+            let time = if let Some(durations) = &sequence.frame_durations_ms {
+                let mut sum = 0u32;
+                for duration in durations.iter().take(position) {
+                    sum = sum.saturating_add(*duration);
+                }
+                sum as f64
+            } else {
+                let fps = sequence.fps.unwrap_or(0.0);
+                if fps > 0.0 {
+                    position as f64 * 1000.0 / fps
+                } else {
+                    0.0
+                }
+            };
+            Some(time)
+        } else {
+            None
+        };
+        result.push(SelectedFrame {
+            frame_key: frame.key.clone(),
+            empty: frame.empty,
+            source_rect: frame.rect,
+            time_ms,
+        });
+    }
+    Ok(result)
+}
+
+fn slots_frames(frame_map: &FrameMapView) -> Vec<SelectedFrame> {
+    frame_map
+        .frames
+        .iter()
+        .map(|frame| SelectedFrame {
+            frame_key: frame.key.clone(),
+            empty: frame.empty,
+            source_rect: frame.rect,
+            time_ms: None,
+        })
+        .collect()
+}
+
+/// Resolves preview frame selection and validates parameter combinations per
+/// contract §8.16.
+pub fn select_frames(
+    frame_map: &FrameMapView,
+    sequences: &[SequenceView],
+    default_sequence: Option<&str>,
+    kind: PreviewKind,
+    sequence_param: Option<&str>,
+    frame_key: Option<&str>,
+    columns_param: Option<u32>,
+) -> Result<PreviewSelection, ApiError> {
+    match kind {
+        PreviewKind::Frame => {
+            if sequence_param.is_some() {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "sequence is not allowed for frame previews",
+                )
+                .with_detail("field", "sequence")
+                .with_detail("reason", "sequence_not_allowed"));
+            }
+            if columns_param.is_some() {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "columns is not allowed for frame previews",
+                )
+                .with_detail("field", "columns")
+                .with_detail("reason", "columns_not_allowed"));
+            }
+            let key = match frame_key {
+                Some(key) => key.to_string(),
+                None if frame_map.mode == FrameStructureMode::Single => "f00".to_string(),
+                None => {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        "frame_key is required for non-single frame previews",
+                    )
+                    .with_detail("field", "frame_key")
+                    .with_detail("reason", "frame_key_required"));
+                }
+            };
+            let Some(frame) = frame_map.frames.iter().find(|frame| frame.key == key) else {
+                return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+            };
+            Ok(PreviewSelection {
+                frames: vec![SelectedFrame {
+                    frame_key: frame.key.clone(),
+                    empty: frame.empty,
+                    source_rect: frame.rect,
+                    time_ms: None,
+                }],
+                sequence: None,
+                manifest_sequence: None,
+                columns: 1,
+            })
+        }
+        PreviewKind::SlotOverlay => {
+            if sequence_param.is_some() {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "sequence is not allowed for slot_overlay previews",
+                )
+                .with_detail("field", "sequence")
+                .with_detail("reason", "sequence_not_allowed"));
+            }
+            if frame_key.is_some() {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "frame_key is not allowed for slot_overlay previews",
+                )
+                .with_detail("field", "frame_key")
+                .with_detail("reason", "frame_key_not_allowed"));
+            }
+            let columns = match columns_param {
+                Some(columns) => validate_columns(columns)?,
+                None => match &frame_map.grid {
+                    Some(grid) => grid.columns.max(1),
+                    None => (frame_map.frames.len() as u32).clamp(1, 4),
+                },
+            };
+            Ok(PreviewSelection {
+                frames: slots_frames(frame_map),
+                sequence: None,
+                manifest_sequence: None,
+                columns,
+            })
+        }
+        PreviewKind::Filmstrip => {
+            if frame_key.is_some() {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "frame_key is not allowed for filmstrip previews",
+                )
+                .with_detail("field", "frame_key")
+                .with_detail("reason", "frame_key_not_allowed"));
+            }
+            if columns_param.is_some() {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "columns is not allowed for filmstrip previews",
+                )
+                .with_detail("field", "columns")
+                .with_detail("reason", "columns_not_allowed"));
+            }
+            let sequence = match sequence_param {
+                Some(name) => find_sequence(sequences, name)
+                    .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?,
+                None => resolve_default_sequence(sequences, default_sequence).ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        "filmstrip requires a resolvable sequence",
+                    )
+                    .with_detail("field", "sequence")
+                    .with_detail("reason", "sequence_required")
+                })?,
+            };
+            let frames = playback_frames(sequence, frame_map)?;
+            let columns = frames.len().max(1) as u32;
+            Ok(PreviewSelection {
+                frames,
+                sequence: Some(SequenceContext::from(sequence)),
+                manifest_sequence: Some(sequence.name.clone()),
+                columns,
+            })
+        }
+        PreviewKind::ContactSheet => {
+            if frame_key.is_some() {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "frame_key is not allowed for contact_sheet previews",
+                )
+                .with_detail("field", "frame_key")
+                .with_detail("reason", "frame_key_not_allowed"));
+            }
+            let columns = match columns_param {
+                Some(columns) => validate_columns(columns)?,
+                None => 4,
+            };
+            let selected = match sequence_param {
+                Some(name) => Some(
+                    find_sequence(sequences, name)
+                        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?,
+                ),
+                None => resolve_default_sequence(sequences, default_sequence),
+            };
+            match selected {
+                Some(sequence) => {
+                    let frames = playback_frames(sequence, frame_map)?;
+                    Ok(PreviewSelection {
+                        frames,
+                        sequence: Some(SequenceContext::from(sequence)),
+                        manifest_sequence: Some(sequence.name.clone()),
+                        columns,
+                    })
+                }
+                None => Ok(PreviewSelection {
+                    frames: slots_frames(frame_map),
+                    sequence: None,
+                    manifest_sequence: None,
+                    columns,
+                }),
+            }
+        }
+    }
+}
+
+fn validate_columns(columns: u32) -> Result<u32, ApiError> {
+    if !(1..=16).contains(&columns) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "columns must be between 1 and 16",
+        )
+        .with_detail("field", "columns")
+        .with_detail("reason", "out_of_range")
+        .with_detail("min", 1)
+        .with_detail("max", 16));
+    }
+    Ok(columns)
+}
+
+fn load_blob_pixels(
+    library_root: &Path,
+    blob_sha256: &str,
+    expected_width: u32,
+    expected_height: u32,
+) -> Result<DecodedPixels, ApiError> {
+    let path = blob::blob_path(library_root, blob_sha256);
+    let pixels = media::decode_blob_png(&path)?;
+    if pixels.width != expected_width || pixels.height != expected_height {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "blob dimensions do not match version technical facts",
+        ));
+    }
+    Ok(pixels)
+}
+
+fn preview_unsupported_kind(kind: PreviewKind) -> ApiError {
+    ApiError::new(ErrorCode::UnsupportedType, "unsupported preview kind")
+        .with_detail("kind", preview_kind_as_str(kind))
+}
+
+// ---------------------------------------------------------------------------
+// previews.get
+// ---------------------------------------------------------------------------
+
+pub fn get(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
+    match get_inner(state, values) {
+        Ok(value) => (Ok(value), false),
+        Err(error) => (Err(error), false),
+    }
+}
+
+struct LoadedPreviewSource {
+    asset_id: String,
+    version_id: String,
+    blob_sha256: String,
+    technical_facts: TechnicalFacts,
+    frame_map: FrameMapView,
+    sequences: Vec<SequenceView>,
+    default_sequence: Option<String>,
+}
+
+fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
+    let parsed: PreviewsGetParams = params::deserialize(values)?;
+    if parsed.asset_id.is_empty() {
+        return Err(params::invalid_params("asset_id must not be empty")
+            .with_detail("field", "asset_id")
+            .with_detail("reason", "invalid_value"));
+    }
+    if let Some(version_id) = &parsed.version_id
+        && version_id.is_empty()
+    {
+        return Err(params::invalid_params("version_id must not be empty")
+            .with_detail("field", "version_id")
+            .with_detail("reason", "invalid_value"));
+    }
+    let background = parsed.background.unwrap_or(PreviewBackground::Checkerboard);
+    let source: LoadedPreviewSource = {
+        let conn = state.db.lock();
+        let Some(asset) = crate::assets::load_asset(&conn, &parsed.asset_id)? else {
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+        };
+        if asset.lifecycle == shiori_api::LifecycleState::Purged {
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+        }
+        let version_id = match &parsed.version_id {
+            Some(id) => id.clone(),
+            None => asset
+                .current_version_id
+                .clone()
+                .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?,
+        };
+        let Some(version) = crate::assets::load_version(&conn, &version_id)? else {
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+        };
+        if version.asset_id != asset.asset_id {
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+        }
+        let Some(primary) = version
+            .file_refs
+            .iter()
+            .find(|file_ref| file_ref.role == shiori_api::FileRole::Primary)
+        else {
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+        };
+        LoadedPreviewSource {
+            asset_id: asset.asset_id.clone(),
+            version_id: version.version_id.clone(),
+            blob_sha256: primary.blob_sha256.clone(),
+            technical_facts: version.technical_facts.clone(),
+            frame_map: version.frame_map.clone(),
+            sequences: version.sequences.clone(),
+            default_sequence: version.default_sequence.clone(),
+        }
+    };
+    let selection = select_frames(
+        &source.frame_map,
+        &source.sequences,
+        source.default_sequence.as_deref(),
+        parsed.kind,
+        parsed.sequence.as_deref(),
+        parsed.frame_key.as_deref(),
+        parsed.columns,
+    )?;
+    let processor = processor::selected_processor(parsed.kind)?;
+    if selection.frames.is_empty() {
+        return Err(preview_unsupported_kind(parsed.kind));
+    }
+    let pixels = load_blob_pixels(
+        state.library.root(),
+        &source.blob_sha256,
+        source.technical_facts.source_width,
+        source.technical_facts.source_height,
+    )?;
+    let input = PreviewInput {
+        asset_id: source.asset_id.clone(),
+        version_id: source.version_id.clone(),
+        blob_sha256: source.blob_sha256.clone(),
+        source_width: source.technical_facts.source_width,
+        source_height: source.technical_facts.source_height,
+        kind: parsed.kind,
+        background,
+        sequence: selection.sequence,
+        manifest_sequence: selection.manifest_sequence,
+        frames: selection.frames,
+        columns: selection.columns,
+        processor,
+        draft: None,
+        source_pixels: &pixels,
+    };
+    let plan = plan_preview(&input)?;
+    let manifest = plan.manifest;
+    // Record the manifest index in the derived layer so previews.read can
+    // resolve the id without regenerating the manifest first.
+    {
+        let now_text = now_rfc3339();
+        let conn = state.db.lock();
+        let relative_path = preview_relative_path(&manifest.preview_id);
+        let manifest_json = serde_json::to_string(&manifest)
+            .map_err(|error| db::internal_error("manifest encode", error))?;
+        db::map_db(
+            "preview manifest index upsert",
+            conn.execute(
+                "INSERT INTO derived_outputs(
+                    cache_key, output_kind, asset_id, version_id, processor_id,
+                    processor_version, relative_path, content_sha256, generated_at,
+                    manifest_json
+                 ) VALUES (?1, 'preview', ?2, ?3, ?4, ?5, ?6, '', ?7, ?8)
+                 ON CONFLICT(cache_key) DO UPDATE SET
+                    output_kind = 'preview',
+                    asset_id = excluded.asset_id,
+                    version_id = excluded.version_id,
+                    processor_id = excluded.processor_id,
+                    processor_version = excluded.processor_version,
+                    relative_path = excluded.relative_path,
+                    manifest_json = excluded.manifest_json",
+                params![
+                    manifest.preview_id,
+                    manifest.asset_id,
+                    manifest.version_id,
+                    manifest.processor.id,
+                    manifest.processor.version,
+                    relative_path,
+                    now_text,
+                    manifest_json,
+                ],
+            ),
+        )?;
+    }
+    serde_json::to_value(&manifest).map_err(|error| db::internal_error("manifest encode", error))
+}
+
+// ---------------------------------------------------------------------------
+// previews.read
+// ---------------------------------------------------------------------------
+
+pub(crate) fn read(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+) -> (Result<Value, ApiError>, bool) {
+    match read_inner(state, auth, values) {
+        Ok(value) => (Ok(value), false),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn not_found() -> ApiError {
+    ApiError::new(ErrorCode::NotFound, "resource not found")
+}
+
+fn draft_expired_error() -> ApiError {
+    ApiError::new(ErrorCode::NotFound, "resource not found").with_detail("reason", "draft_expired")
+}
+
+fn derived_paused_error(preview_id: &str) -> ApiError {
+    ApiError::new(ErrorCode::Conflict, "derived processing is paused")
+        .with_detail("reason", "derived_paused")
+        .with_detail("preview_id", preview_id)
+}
+
+fn read_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Value, ApiError> {
+    let parsed: PreviewReadParams = params::deserialize(values)?;
+    let Some(kind) = validate_preview_id(&parsed.preview_id) else {
+        return Err(
+            params::invalid_params("preview_id is not a valid preview id")
+                .with_detail("field", "preview_id")
+                .with_detail("reason", "invalid_preview_id"),
+        );
+    };
+    let (manifest, bytes) = match kind {
+        PreviewIdKind::Committed => read_committed(state, &parsed.preview_id)?,
+        PreviewIdKind::Draft => read_draft(state, auth, &parsed.preview_id)?,
+    };
+    let result = preview_read_result(manifest, bytes);
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+}
+
+fn preview_read_result(manifest: PreviewManifest, bytes: Vec<u8>) -> PreviewReadResult {
+    let byte_length = bytes.len() as u64;
+    let image_sha256 = sha256_hex(&bytes);
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    PreviewReadResult {
+        preview: manifest,
+        mime: "image/png".to_string(),
+        byte_length,
+        image_sha256,
+        data_base64,
+    }
+}
+
+fn read_committed(
+    state: &CoreState,
+    preview_id: &str,
+) -> Result<(PreviewManifest, Vec<u8>), ApiError> {
+    let (manifest, blob_sha256, technical_facts) = {
+        let conn = state.db.lock();
+        let row: Option<(String, Option<String>)> = db::map_db(
+            "preview index lookup",
+            conn.query_row(
+                "SELECT asset_id, manifest_json FROM derived_outputs
+                 WHERE cache_key = ?1 AND output_kind = 'preview'",
+                params![preview_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional(),
+        )?;
+        let Some((_asset_id, Some(manifest_json))) = row else {
+            return Err(not_found());
+        };
+        let manifest: PreviewManifest = serde_json::from_str(&manifest_json)
+            .map_err(|error| db::internal_error("preview manifest decode", error))?;
+        if manifest.preview_id != preview_id {
+            return Err(not_found());
+        }
+        let Some(asset) = crate::assets::load_asset(&conn, &manifest.asset_id)? else {
+            return Err(not_found());
+        };
+        if asset.lifecycle == shiori_api::LifecycleState::Purged {
+            return Err(not_found());
+        }
+        let Some(version) = crate::assets::load_version(&conn, &manifest.version_id)? else {
+            return Err(not_found());
+        };
+        if version.asset_id != asset.asset_id {
+            return Err(not_found());
+        }
+        let Some(primary) = version
+            .file_refs
+            .iter()
+            .find(|file_ref| file_ref.role == shiori_api::FileRole::Primary)
+        else {
+            return Err(not_found());
+        };
+        (
+            manifest,
+            primary.blob_sha256.clone(),
+            version.technical_facts.clone(),
+        )
+    };
+    let path = preview_file_path(state.library.root(), preview_id);
+    match fs::read(&path) {
+        Ok(bytes) => return Ok((manifest, bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(db::internal_error("preview cache read", error)),
+    }
+    // Cache file missing: rebuild on demand unless derived processing is paused.
+    {
+        let conn = state.db.lock();
+        if crate::derived::derived_paused_conn(&conn)? {
+            return Err(derived_paused_error(preview_id));
+        }
+    }
+    let pixels = load_blob_pixels(
+        state.library.root(),
+        &blob_sha256,
+        technical_facts.source_width,
+        technical_facts.source_height,
+    )?;
+    let bytes = render_manifest_png(&manifest, &pixels)?;
+    write_preview_cache(state.library.root(), preview_id, &bytes)?;
+    let now_text = now_rfc3339();
+    let content_sha = sha256_hex(&bytes);
+    {
+        let conn = state.db.lock();
+        db::map_db(
+            "preview cache index update",
+            conn.execute(
+                "UPDATE derived_outputs
+                 SET content_sha256 = ?1, generated_at = ?2
+                 WHERE cache_key = ?3 AND output_kind = 'preview'",
+                params![content_sha, now_text, preview_id],
+            ),
+        )?;
+    }
+    Ok((manifest, bytes))
+}
+
+struct DraftPreviewLookup {
+    manifest: PreviewManifest,
+    draft_id: String,
+    item_index: u32,
+    root_id: String,
+    plan_json: String,
+}
+
+#[allow(clippy::type_complexity)]
+fn read_draft(
+    state: &CoreState,
+    auth: &AuthContext,
+    preview_id: &str,
+) -> Result<(PreviewManifest, Vec<u8>), ApiError> {
+    let lookup = {
+        let conn = state.db.lock();
+        let row: Option<(
+            String,
+            i64,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+        )> = db::map_db(
+            "draft preview lookup",
+            conn.query_row(
+                "SELECT dp.draft_id, dp.item_index, dp.manifest_json, dp.relative_path,
+                        d.owner_kind, d.owner_session_id, d.expires_epoch, d.status,
+                        d.plan_json, d.root_id, d.draft_id, d.expires_at
+                 FROM draft_previews dp JOIN import_drafts d ON d.draft_id = dp.draft_id
+                 WHERE dp.preview_id = ?1",
+                params![preview_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                        row.get(11)?,
+                    ))
+                },
+            )
+            .optional(),
+        )?;
+        let Some((
+            draft_id,
+            item_index,
+            manifest_json,
+            _relative_path,
+            owner_kind,
+            owner_session_id,
+            expires_epoch,
+            status,
+            plan_json,
+            root_id,
+            _,
+            expires_at,
+        )) = row
+        else {
+            return Err(not_found());
+        };
+        let visible = if auth.is_admin() {
+            owner_kind == "admin"
+        } else if let Some(session) = auth.session() {
+            owner_kind == "session"
+                && owner_session_id.as_deref() == Some(session.session_id.as_str())
+        } else {
+            false
+        };
+        if !visible {
+            return Err(not_found());
+        }
+        if status != "open" {
+            return Err(not_found());
+        }
+        let now_text = now_rfc3339();
+        if expires_epoch <= now_epoch() || expires_at <= now_text {
+            return Err(draft_expired_error());
+        }
+        let manifest: PreviewManifest = serde_json::from_str(&manifest_json)
+            .map_err(|error| db::internal_error("draft preview manifest decode", error))?;
+        if manifest.preview_id != preview_id {
+            return Err(not_found());
+        }
+        DraftPreviewLookup {
+            manifest,
+            draft_id,
+            item_index: item_index.max(0) as u32,
+            root_id,
+            plan_json,
+        }
+    };
+    let path = preview_file_path(state.library.root(), preview_id);
+    match fs::read(&path) {
+        Ok(bytes) => return Ok((lookup.manifest, bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(db::internal_error("draft preview cache read", error)),
+    }
+    {
+        let conn = state.db.lock();
+        if crate::derived::derived_paused_conn(&conn)? {
+            return Err(derived_paused_error(preview_id));
+        }
+    }
+    let source = {
+        let conn = state.db.lock();
+        let root = crate::import_roots::find_root(&conn, &lookup.root_id)?.ok_or_else(not_found)?;
+        let planned = crate::import::find_draft_item_in_plan(&lookup.plan_json, lookup.item_index)?;
+        (root.path, planned.source, planned.source_sha256)
+    };
+    let canonical =
+        crate::import::resolve_import_source_for_import(state, Path::new(&source.0), &source.1)?;
+    let decoded = media::read_and_decode_source(&canonical)?;
+    if decoded.sha256 != source.2 {
+        return Err(not_found());
+    }
+    let pixels = decoded.pixels;
+    let bytes = render_manifest_png(&lookup.manifest, &pixels)?;
+    write_preview_cache(state.library.root(), preview_id, &bytes)?;
+    let now_text = now_rfc3339();
+    let content_sha = sha256_hex(&bytes);
+    {
+        let conn = state.db.lock();
+        db::map_db(
+            "draft preview cache update",
+            conn.execute(
+                "UPDATE draft_previews SET content_sha256 = ?1, generated_at = ?2
+                 WHERE preview_id = ?3",
+                params![content_sha, now_text, preview_id],
+            ),
+        )?;
+    }
+    let _ = (lookup.draft_id, lookup.item_index);
+    Ok((lookup.manifest, bytes))
+}
+
+/// Helper used by previews.get callers/tests to check whether the default
+/// preview cache for a version exists in the derived index.
+pub fn preview_index_exists(conn: &Connection, preview_id: &str) -> Result<bool, ApiError> {
+    let count: i64 = db::map_db(
+        "preview index exists",
+        conn.query_row(
+            "SELECT COUNT(*) FROM derived_outputs WHERE cache_key = ?1 AND output_kind = 'preview'",
+            params![preview_id],
+            |row| row.get(0),
+        ),
+    )?;
+    Ok(count > 0)
+}
+
+/// Convenience helper for tests/CLI: returns the status of batch result.
+pub fn selection_status(success_count: u32, failure_count: u32) -> BatchStatus {
+    if failure_count == 0 {
+        BatchStatus::Succeeded
+    } else if success_count == 0 {
+        BatchStatus::Failed
+    } else {
+        BatchStatus::Partial
+    }
+}

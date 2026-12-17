@@ -1,0 +1,523 @@
+//! PNG validation and technical fact extraction.
+//!
+//! Decoding runs outside database transactions and locks. Images are always
+//! expanded to straight-alpha RGBA8 for counting transparent pixels; source
+//! pixels are never resampled.
+
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use png::{ColorType, Transformations};
+use shiori_api::{ApiError, ErrorCode, TechnicalFacts};
+
+use crate::auth::sha256_hex;
+
+/// Source file size limit from contract §2.1.
+pub const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+/// Single image dimension limit from contract §2.1.
+pub const MAX_SOURCE_DIMENSION: u32 = 8192;
+/// Total decoded pixel limit from contract §2.1.
+pub const MAX_SOURCE_PIXELS: u64 = 16_777_216;
+
+#[derive(Debug, Clone)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub has_alpha_channel: bool,
+    pub total_pixel_count: u64,
+    pub transparent_pixel_count: u64,
+}
+
+impl DecodedImage {
+    pub fn technical_facts(&self, sha256: String, size_bytes: u64) -> TechnicalFacts {
+        TechnicalFacts {
+            mime: "image/png".to_string(),
+            size_bytes,
+            sha256,
+            source_width: self.width,
+            source_height: self.height,
+            has_alpha_channel: self.has_alpha_channel,
+            total_pixel_count: self.total_pixel_count,
+            transparent_pixel_count: self.transparent_pixel_count,
+            is_fully_opaque: self.transparent_pixel_count == 0,
+        }
+    }
+}
+
+/// Full straight-alpha RGBA8 decode used by preview rendering and pixel
+/// digests. `rgba` is row-major, 4 bytes per pixel.
+#[derive(Debug, Clone)]
+pub struct DecodedPixels {
+    pub width: u32,
+    pub height: u32,
+    pub has_alpha_channel: bool,
+    pub total_pixel_count: u64,
+    pub transparent_pixel_count: u64,
+    pub rgba: Vec<u8>,
+}
+
+impl DecodedPixels {
+    pub fn image(&self) -> DecodedImage {
+        DecodedImage {
+            width: self.width,
+            height: self.height,
+            has_alpha_channel: self.has_alpha_channel,
+            total_pixel_count: self.total_pixel_count,
+            transparent_pixel_count: self.transparent_pixel_count,
+        }
+    }
+}
+
+/// A source file read into memory, hashed and decoded as PNG.
+#[derive(Debug, Clone)]
+pub struct DecodedSource {
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub pixels: DecodedPixels,
+}
+
+impl DecodedSource {
+    pub fn technical_facts(&self) -> TechnicalFacts {
+        self.pixels
+            .image()
+            .technical_facts(self.sha256.clone(), self.size_bytes)
+    }
+}
+
+/// Reads a source file once (bounded by the 64 MiB limit), hashes its bytes
+/// and decodes it to RGBA8. Runs outside database locks.
+pub fn read_and_decode_source(path: &Path) -> Result<DecodedSource, ApiError> {
+    let mut file =
+        File::open(path).map_err(|_| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|_| ApiError::new(ErrorCode::Internal, "failed to read source file"))?;
+        if read == 0 {
+            break;
+        }
+        if bytes.len() as u64 + read as u64 > MAX_SOURCE_BYTES {
+            return Err(file_too_large_error());
+        }
+        hasher.update(&buffer[..read]);
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    let size_bytes = bytes.len() as u64;
+    let sha256 = hex::encode(hasher.finalize());
+    let pixels = decode_png_bytes(&bytes)?;
+    Ok(DecodedSource {
+        sha256,
+        size_bytes,
+        pixels,
+    })
+}
+
+fn file_too_large_error() -> ApiError {
+    ApiError::new(
+        ErrorCode::InvalidRequest,
+        "source file exceeds 64 MiB limit",
+    )
+    .with_detail("reason", "file_too_large")
+    .with_detail("field", "source")
+    .with_detail("max_bytes", MAX_SOURCE_BYTES)
+}
+
+/// Decodes an already-validated PNG blob from disk to RGBA8 pixels. The blob
+/// hash/format were verified when the blob was staged, so failures are
+/// internal errors rather than per-item request errors.
+pub fn decode_blob_png(path: &Path) -> Result<DecodedPixels, ApiError> {
+    let file = File::open(path).map_err(|_| ApiError::new(ErrorCode::Internal, "blob missing"))?;
+    let mut reader = BufReader::new(file);
+    let size_bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    decode_png_reader(&mut reader, size_bytes)
+}
+
+pub fn decode_png_bytes(bytes: &[u8]) -> Result<DecodedPixels, ApiError> {
+    let mut reader = Cursor::new(bytes);
+    decode_png_reader(&mut reader, bytes.len() as u64)
+}
+
+fn decode_png_reader<R: Read + Seek>(
+    reader: &mut R,
+    size_bytes: u64,
+) -> Result<DecodedPixels, ApiError> {
+    if size_bytes > MAX_SOURCE_BYTES {
+        return Err(file_too_large_error());
+    }
+    let mut signature = [0u8; 8];
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| ApiError::new(ErrorCode::Internal, "failed to read source file"))?;
+    let header_read = read_exact_or_short(reader, &mut signature)?;
+    if header_read < signature.len()
+        || signature != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    {
+        return Err(
+            ApiError::new(ErrorCode::UnsupportedType, "only PNG images are supported")
+                .with_detail("reason", "unsupported_mime")
+                .with_detail("mime", "unknown"),
+        );
+    }
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| ApiError::new(ErrorCode::Internal, "failed to read source file"))?;
+    let mut decoder = png::Decoder::new(reader);
+    decoder.set_transformations(Transformations::normalize_to_color8());
+    let mut png_reader = decoder.read_info().map_err(|error| {
+        ApiError::new(ErrorCode::InvalidRequest, "source is not a valid PNG image")
+            .with_detail("reason", "invalid_png")
+            .with_detail("field", "source")
+            .with_detail("detail", error.to_string())
+    })?;
+    let (width, height, color_type, has_trns) = {
+        let info = png_reader.info();
+        (
+            info.width,
+            info.height,
+            info.color_type,
+            info.trns.is_some(),
+        )
+    };
+    if width == 0 || height == 0 {
+        return Err(
+            ApiError::new(ErrorCode::InvalidRequest, "source image has zero dimension")
+                .with_detail("reason", "invalid_png")
+                .with_detail("field", "source"),
+        );
+    }
+    if width > MAX_SOURCE_DIMENSION || height > MAX_SOURCE_DIMENSION {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "source image exceeds maximum dimension of 8192 pixels",
+        )
+        .with_detail("reason", "dimension_limit_exceeded")
+        .with_detail("field", "source")
+        .with_detail("max_dimension", MAX_SOURCE_DIMENSION));
+    }
+    let total_pixels = width as u64 * height as u64;
+    if total_pixels > MAX_SOURCE_PIXELS {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "source image exceeds maximum pixel count of 16777216",
+        )
+        .with_detail("reason", "pixel_limit_exceeded")
+        .with_detail("field", "source")
+        .with_detail("max_pixels", MAX_SOURCE_PIXELS));
+    }
+    let has_alpha_channel =
+        has_trns || matches!(color_type, ColorType::GrayscaleAlpha | ColorType::Rgba);
+    let output_size = png_reader.output_buffer_size();
+    let mut buffer = vec![0u8; output_size];
+    let frame = png_reader.next_frame(&mut buffer).map_err(|error| {
+        ApiError::new(ErrorCode::InvalidRequest, "source is not a valid PNG image")
+            .with_detail("reason", "invalid_png")
+            .with_detail("field", "source")
+            .with_detail("detail", error.to_string())
+    })?;
+    if frame.width != width || frame.height != height {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "decoded PNG dimensions do not match header",
+        )
+        .with_detail("reason", "invalid_png")
+        .with_detail("field", "source"));
+    }
+    let raw = &buffer[..frame.buffer_size()];
+    let rgba = to_rgba8(raw, frame.color_type, width, height)?;
+    let mut transparent_pixel_count = 0u64;
+    for pixel in rgba.as_chunks::<4>().0 {
+        if pixel[3] < 255 {
+            transparent_pixel_count += 1;
+        }
+    }
+    Ok(DecodedPixels {
+        width,
+        height,
+        has_alpha_channel,
+        total_pixel_count: total_pixels,
+        transparent_pixel_count,
+        rgba,
+    })
+}
+
+fn to_rgba8(
+    raw: &[u8],
+    color_type: ColorType,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ApiError> {
+    let pixels = width as usize * height as usize;
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    match color_type {
+        ColorType::Rgba => {
+            if raw.len() < pixels * 4 {
+                return invalid_decoded();
+            }
+            rgba.extend_from_slice(&raw[..pixels * 4]);
+        }
+        ColorType::Rgb => {
+            if raw.len() < pixels * 3 {
+                return invalid_decoded();
+            }
+            for pixel in raw[..pixels * 3].as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+        }
+        ColorType::GrayscaleAlpha => {
+            if raw.len() < pixels * 2 {
+                return invalid_decoded();
+            }
+            for pixel in raw[..pixels * 2].as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+            }
+        }
+        ColorType::Grayscale => {
+            if raw.len() < pixels {
+                return invalid_decoded();
+            }
+            for value in raw[..pixels].iter().copied() {
+                rgba.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        ColorType::Indexed => return invalid_decoded(),
+    }
+    Ok(rgba)
+}
+
+/// Validates and decodes a PNG file from disk, enforcing all source limits
+/// before allocating the pixel buffer.
+pub fn inspect_png_file(path: &Path, size_bytes: u64) -> Result<DecodedImage, ApiError> {
+    if size_bytes > MAX_SOURCE_BYTES {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "source file exceeds 64 MiB limit",
+        )
+        .with_detail("reason", "file_too_large")
+        .with_detail("field", "source")
+        .with_detail("max_bytes", MAX_SOURCE_BYTES));
+    }
+    let file = File::open(path).map_err(|error| {
+        crate::log::error(
+            "source_open_failed",
+            &[("detail", serde_json::Value::String(error.to_string()))],
+        );
+        ApiError::new(ErrorCode::Internal, "failed to read source file")
+    })?;
+    let mut reader = BufReader::new(file);
+    inspect_png_reader(&mut reader, size_bytes)
+}
+
+fn inspect_png_reader<R: Read + Seek>(
+    reader: &mut R,
+    _size_bytes: u64,
+) -> Result<DecodedImage, ApiError> {
+    // Check the 8-byte PNG signature before handing bytes to the decoder so
+    // other formats report `unsupported_type` instead of a decode error.
+    let mut signature = [0u8; 8];
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| ApiError::new(ErrorCode::Internal, "failed to read source file"))?;
+    let header_read = read_exact_or_short(reader, &mut signature)?;
+    if header_read < signature.len()
+        || signature != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    {
+        return Err(
+            ApiError::new(ErrorCode::UnsupportedType, "only PNG images are supported")
+                .with_detail("reason", "unsupported_mime")
+                .with_detail("mime", "unknown"),
+        );
+    }
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| ApiError::new(ErrorCode::Internal, "failed to read source file"))?;
+
+    let mut decoder = png::Decoder::new(reader);
+    decoder.set_transformations(Transformations::normalize_to_color8());
+    let mut png_reader = decoder.read_info().map_err(|error| {
+        ApiError::new(ErrorCode::InvalidRequest, "source is not a valid PNG image")
+            .with_detail("reason", "invalid_png")
+            .with_detail("field", "source")
+            .with_detail("detail", error.to_string())
+    })?;
+    let (width, height, color_type, bit_depth, has_trns) = {
+        let info = png_reader.info();
+        (
+            info.width,
+            info.height,
+            info.color_type,
+            info.bit_depth,
+            info.trns.is_some(),
+        )
+    };
+    let _ = bit_depth;
+    if width == 0 || height == 0 {
+        return Err(
+            ApiError::new(ErrorCode::InvalidRequest, "source image has zero dimension")
+                .with_detail("reason", "invalid_png")
+                .with_detail("field", "source"),
+        );
+    }
+    if width > MAX_SOURCE_DIMENSION || height > MAX_SOURCE_DIMENSION {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "source image exceeds maximum dimension of 8192 pixels",
+        )
+        .with_detail("reason", "dimension_limit_exceeded")
+        .with_detail("field", "source")
+        .with_detail("max_dimension", MAX_SOURCE_DIMENSION));
+    }
+    let total_pixels = width as u64 * height as u64;
+    if total_pixels > MAX_SOURCE_PIXELS {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "source image exceeds maximum pixel count of 16777216",
+        )
+        .with_detail("reason", "pixel_limit_exceeded")
+        .with_detail("field", "source")
+        .with_detail("max_pixels", MAX_SOURCE_PIXELS));
+    }
+    let has_alpha_channel =
+        has_trns || matches!(color_type, ColorType::GrayscaleAlpha | ColorType::Rgba);
+    let output_size = png_reader.output_buffer_size();
+    let mut buffer = vec![0u8; output_size];
+    let frame = png_reader.next_frame(&mut buffer).map_err(|error| {
+        ApiError::new(ErrorCode::InvalidRequest, "source is not a valid PNG image")
+            .with_detail("reason", "invalid_png")
+            .with_detail("field", "source")
+            .with_detail("detail", error.to_string())
+    })?;
+    if frame.width != width || frame.height != height {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "decoded PNG dimensions do not match header",
+        )
+        .with_detail("reason", "invalid_png")
+        .with_detail("field", "source"));
+    }
+    let transparent_pixel_count = count_transparent_pixels(
+        &buffer[..frame.buffer_size()],
+        frame.color_type,
+        total_pixels,
+    )?;
+    Ok(DecodedImage {
+        width,
+        height,
+        has_alpha_channel,
+        total_pixel_count: total_pixels,
+        transparent_pixel_count,
+    })
+}
+
+fn read_exact_or_short<R: Read>(reader: &mut R, buffer: &mut [u8]) -> Result<usize, ApiError> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "source is not a valid PNG image",
+                )
+                .with_detail("reason", "invalid_png")
+                .with_detail("field", "source"));
+            }
+        }
+    }
+    Ok(filled)
+}
+
+fn count_transparent_pixels(
+    data: &[u8],
+    color_type: ColorType,
+    total_pixels: u64,
+) -> Result<u64, ApiError> {
+    let mut transparent = 0u64;
+    match color_type {
+        ColorType::Rgba => {
+            if data.len() < total_pixels as usize * 4 {
+                return invalid_decoded();
+            }
+            let mut index = 3usize;
+            for _ in 0..total_pixels {
+                if data[index] < 255 {
+                    transparent += 1;
+                }
+                index += 4;
+            }
+        }
+        ColorType::GrayscaleAlpha => {
+            if data.len() < total_pixels as usize * 2 {
+                return invalid_decoded();
+            }
+            let mut index = 1usize;
+            for _ in 0..total_pixels {
+                if data[index] < 255 {
+                    transparent += 1;
+                }
+                index += 2;
+            }
+        }
+        ColorType::Rgb | ColorType::Grayscale => {}
+        ColorType::Indexed => {
+            // `normalize_to_color8` expands indexed images; seeing it here
+            // means the decoder did not honour the transformation.
+            return invalid_decoded();
+        }
+    }
+    Ok(transparent)
+}
+
+fn invalid_decoded<T>() -> Result<T, ApiError> {
+    Err(
+        ApiError::new(ErrorCode::InvalidRequest, "source is not a valid PNG image")
+            .with_detail("reason", "invalid_png")
+            .with_detail("field", "source"),
+    )
+}
+
+/// Computes SHA-256 of a file streaming in bounded chunks.
+pub fn file_sha256(path: &Path) -> std::io::Result<(String, u64)> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+    let digest = hasher.finalize();
+    Ok((hex::encode(digest), size))
+}
+
+pub fn sha256_of_reader(mut reader: impl Read) -> std::io::Result<(String, u64)> {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), size))
+}
+
+pub fn sha256_hex_of(data: &[u8]) -> String {
+    sha256_hex(data)
+}

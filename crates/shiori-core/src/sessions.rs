@@ -1,0 +1,817 @@
+//! Session persistence and the `admin.session.*` management methods.
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde_json::{Map, Value};
+use shiori_api::{
+    ApiError, CapabilityTier, DEFAULT_SESSION_TTL_SECONDS, ErrorCode,
+    IDEMPOTENCY_RETENTION_SECONDS, IssueSessionParams, IssueSessionResult, MAX_SESSION_TTL_SECONDS,
+    MIN_SESSION_TTL_SECONDS, PrincipalKind, PrincipalRef, RefreshSessionParams,
+    RevokeSessionParams, RevokeSessionResult, SessionInfo, SessionListParams, SessionListResult,
+    SessionQuota, SessionResult, SessionScope, SessionStatus, SetTierParams,
+};
+
+use crate::auth::{self, generate_random_hex, parse_tier, sha256_hex, tier_as_str};
+use crate::db;
+use crate::fault;
+use crate::params;
+use crate::state::CoreState;
+use crate::store::{self, AuditRecord};
+use crate::time::{format_epoch, now_epoch, now_rfc3339};
+
+pub const ADMIN_PRINCIPAL_ID: &str = "local-admin";
+const ADMIN_IDEMPOTENCY_PRINCIPAL: &str = "admin:local-admin";
+
+pub struct SessionRow {
+    pub session_id: String,
+    pub token_sha256: String,
+    pub principal: PrincipalRef,
+    pub adapter: String,
+    pub client_name: Option<String>,
+    pub tier: CapabilityTier,
+    pub scope_library_id: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub expires_epoch: i64,
+    pub last_used_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub quota: SessionQuota,
+}
+
+impl SessionRow {
+    pub fn status_at(&self, now: i64) -> SessionStatus {
+        if self.revoked_at.is_some() {
+            SessionStatus::Revoked
+        } else if self.expires_epoch <= now {
+            SessionStatus::Expired
+        } else {
+            SessionStatus::Active
+        }
+    }
+
+    pub fn info_at(&self, now: i64) -> SessionInfo {
+        SessionInfo {
+            session_id: self.session_id.clone(),
+            principal: self.principal.clone(),
+            adapter: self.adapter.clone(),
+            client_name: self.client_name.clone(),
+            tier: self.tier,
+            scope: SessionScope {
+                library_id: self.scope_library_id.clone(),
+            },
+            status: self.status_at(now),
+            created_at: self.created_at.clone(),
+            expires_at: self.expires_at.clone(),
+            last_used_at: self.last_used_at.clone(),
+            revoked_at: self.revoked_at.clone(),
+            quota: self.quota.clone(),
+        }
+    }
+}
+
+const SESSION_COLUMNS: &str = "session_id, token_sha256, principal_kind, principal_id, \
+principal_display_name, adapter, client_name, tier, scope_library_id, created_at, \
+expires_at, expires_epoch, last_used_at, revoked_at, quota_json";
+
+pub fn session_from_row(row: &Row<'_>) -> rusqlite::Result<SessionRow> {
+    let kind_text: String = row.get(2)?;
+    let principal_kind = match kind_text.as_str() {
+        "ai" => PrincipalKind::Ai,
+        "human" => PrincipalKind::Human,
+        other => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::other(format!(
+                    "invalid principal_kind {other}"
+                ))),
+            ));
+        }
+    };
+    let tier_text: String = row.get(7)?;
+    let tier = parse_tier(&tier_text).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            7,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::other(format!("invalid tier {tier_text}"))),
+        )
+    })?;
+    let quota_json: String = row.get(14)?;
+    let quota: SessionQuota = serde_json::from_str(&quota_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(14, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    Ok(SessionRow {
+        session_id: row.get(0)?,
+        token_sha256: row.get(1)?,
+        principal: PrincipalRef {
+            kind: principal_kind,
+            id: row.get(3)?,
+            display_name: row.get(4)?,
+        },
+        adapter: row.get(5)?,
+        client_name: row.get(6)?,
+        tier,
+        scope_library_id: row.get(8)?,
+        created_at: row.get(9)?,
+        expires_at: row.get(10)?,
+        expires_epoch: row.get(11)?,
+        last_used_at: row.get(12)?,
+        revoked_at: row.get(13)?,
+        quota,
+    })
+}
+
+pub fn find_session_by_id(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<SessionRow>, ApiError> {
+    let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE session_id = ?1");
+    db::map_db(
+        "session lookup",
+        conn.query_row(&sql, params![session_id], session_from_row)
+            .optional(),
+    )
+}
+
+pub fn find_session_by_token_hash(
+    conn: &Connection,
+    token_sha256: &str,
+) -> Result<Option<SessionRow>, ApiError> {
+    let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE token_sha256 = ?1");
+    db::map_db(
+        "session token lookup",
+        conn.query_row(&sql, params![token_sha256], session_from_row)
+            .optional(),
+    )
+}
+
+pub fn admin_principal_ref() -> PrincipalRef {
+    PrincipalRef {
+        kind: PrincipalKind::Human,
+        id: ADMIN_PRINCIPAL_ID.to_string(),
+        display_name: None,
+    }
+}
+
+fn validate_ttl(ttl: Option<u64>) -> Result<u64, ApiError> {
+    let value = ttl.unwrap_or(DEFAULT_SESSION_TTL_SECONDS);
+    if !(MIN_SESSION_TTL_SECONDS..=MAX_SESSION_TTL_SECONDS).contains(&value) {
+        return Err(
+            params::invalid_params("ttl_seconds must be between 60 and 2592000")
+                .with_detail("field", "ttl_seconds")
+                .with_detail("reason", "out_of_range")
+                .with_detail("min", MIN_SESSION_TTL_SECONDS)
+                .with_detail("max", MAX_SESSION_TTL_SECONDS),
+        );
+    }
+    Ok(value)
+}
+
+fn validate_session_id_value(params: &Map<String, Value>) -> Result<String, ApiError> {
+    let Some(value) = params.get("session_id") else {
+        return Err(params::invalid_params("missing field `session_id`")
+            .with_detail("field", "session_id")
+            .with_detail("reason", "missing_field"));
+    };
+    let text = params::require_string(value, "session_id", false)?;
+    let parsed = uuid::Uuid::parse_str(text).map_err(|_| {
+        params::invalid_params("session_id must be a lowercase UUID")
+            .with_detail("field", "session_id")
+            .with_detail("reason", "invalid_value")
+    })?;
+    if parsed.to_string() != text {
+        return Err(
+            params::invalid_params("session_id must be a lowercase UUID")
+                .with_detail("field", "session_id")
+                .with_detail("reason", "invalid_value"),
+        );
+    }
+    Ok(text.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_record<'a>(
+    at: &'a str,
+    request_id: &'a str,
+    session_id: Option<&'a str>,
+    command: &'a str,
+    resource: Option<&'a str>,
+    result: &'a str,
+    error_code: Option<&'a str>,
+    detail: Value,
+) -> AuditRecord<'a> {
+    AuditRecord {
+        at,
+        principal_kind: Some("human"),
+        principal_id: Some(ADMIN_PRINCIPAL_ID),
+        session_id,
+        adapter: None,
+        request_id: Some(request_id),
+        command,
+        resource,
+        result,
+        error_code,
+        detail,
+    }
+}
+
+fn fetch_required_session(conn: &Connection, session_id: &str) -> Result<SessionRow, ApiError> {
+    find_session_by_id(conn, session_id)?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))
+}
+
+fn check_replay_or_continue(
+    conn: &Connection,
+    idempotency_key: Option<&str>,
+    method: &str,
+    params: &Value,
+    now: i64,
+) -> Result<Option<Value>, ApiError> {
+    let Some(key) = idempotency_key else {
+        return Ok(None);
+    };
+    let hash = store::params_hash(params);
+    store::check_idempotency(conn, ADMIN_IDEMPOTENCY_PRINCIPAL, method, key, &hash, now)
+}
+
+fn maybe_record_idempotency(
+    conn: &Connection,
+    idempotency_key: Option<&str>,
+    method: &str,
+    params: &Value,
+    result: &Value,
+    now: i64,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    let Some(key) = idempotency_key else {
+        return Ok(());
+    };
+    let hash = store::params_hash(params);
+    store::record_idempotency(
+        conn,
+        ADMIN_IDEMPOTENCY_PRINCIPAL,
+        method,
+        key,
+        &hash,
+        result,
+        now_text,
+        now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+    )
+}
+
+pub fn issue(
+    state: &CoreState,
+    params: &Value,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match issue_inner(state, params, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn issue_inner(state: &CoreState, params: &Value, request_id: &str) -> Result<Value, ApiError> {
+    params::check_known_keys(
+        params,
+        &[
+            "principal",
+            "adapter",
+            "client_name",
+            "tier",
+            "scope",
+            "ttl_seconds",
+            "quota",
+        ],
+        "session issue params",
+    )?;
+    let object = params
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+
+    if let Some(principal_value) = object.get("principal")
+        && let Some(principal_object) = principal_value.as_object()
+    {
+        params::check_known_keys(
+            principal_value,
+            &["kind", "id", "display_name"],
+            "principal",
+        )?;
+        let kind = principal_object.get("kind").ok_or_else(|| {
+            params::invalid_params("missing field `kind`")
+                .with_detail("field", "kind")
+                .with_detail("reason", "missing_field")
+        })?;
+        match kind.as_str() {
+            Some("ai") | Some("human") => {}
+            Some(_) => {
+                return Err(params::invalid_params("principal.kind must be ai or human")
+                    .with_detail("field", "kind")
+                    .with_detail("reason", "invalid_value"));
+            }
+            None => {
+                return Err(params::invalid_params("principal.kind must be a string")
+                    .with_detail("field", "kind")
+                    .with_detail("reason", "invalid_type"));
+            }
+        }
+        let id = principal_object.get("id").ok_or_else(|| {
+            params::invalid_params("missing field `id`")
+                .with_detail("field", "id")
+                .with_detail("reason", "missing_field")
+        })?;
+        params::require_string(id, "id", false)?;
+        if let Some(display_name) = principal_object.get("display_name") {
+            params::require_string(display_name, "display_name", true)?;
+        }
+    }
+    if let Some(adapter) = object.get("adapter") {
+        params::require_string(adapter, "adapter", false)?;
+    }
+    if let Some(client_name) = object.get("client_name") {
+        params::require_string(client_name, "client_name", true)?;
+    }
+    if let Some(tier_value) = object.get("tier") {
+        let tier_text = params::require_string(tier_value, "tier", false)?;
+        if parse_tier(tier_text).is_none() {
+            return Err(params::invalid_params(
+                "tier must be read_only, metadata_write or full_content_write",
+            )
+            .with_detail("field", "tier")
+            .with_detail("reason", "invalid_value"));
+        }
+    }
+    if let Some(ttl_value) = object.get("ttl_seconds")
+        && ttl_value.as_u64().is_none()
+    {
+        return Err(
+            params::invalid_params("ttl_seconds must be a non-negative integer")
+                .with_detail("field", "ttl_seconds")
+                .with_detail("reason", "invalid_type"),
+        );
+    }
+    if let Some(scope_value) = object.get("scope")
+        && let Some(scope_object) = scope_value.as_object()
+    {
+        params::check_known_keys(scope_value, &["library_id"], "scope")?;
+        if let Some(library_id) = scope_object.get("library_id") {
+            params::require_string(library_id, "library_id", false)?;
+        }
+    }
+
+    let parsed: IssueSessionParams = params::deserialize(params)?;
+    if parsed.principal.id.is_empty() || parsed.adapter.is_empty() {
+        return Err(
+            params::invalid_params("principal.id and adapter must not be empty")
+                .with_detail("reason", "invalid_value"),
+        );
+    }
+    if let Some(scope) = &parsed.scope
+        && scope.library_id != state.library_id()
+    {
+        return Err(ApiError::new(
+            ErrorCode::OutOfScope,
+            "session scope must target the current library",
+        )
+        .with_detail("reason", "scope_mismatch")
+        .with_detail("scope", Value::String(scope.library_id.clone())));
+    }
+    let ttl_seconds = validate_ttl(parsed.ttl_seconds)?;
+    let tier = parsed.tier.unwrap_or(CapabilityTier::ReadOnly);
+    let quota = parsed.quota.unwrap_or_default();
+    let quota_json =
+        serde_json::to_string(&quota).map_err(|error| db::internal_error("quota encode", error))?;
+
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let secret = generate_random_hex(32).map_err(|error| {
+        ApiError::new(
+            ErrorCode::Internal,
+            format!("failed to generate session secret: {error}"),
+        )
+    })?;
+    let token = auth::session_token_for(&session_id, &secret);
+    let token_hash = sha256_hex(&token);
+
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let expires_epoch = now + ttl_seconds as i64;
+    let expires_at = format_epoch(expires_epoch);
+
+    let session = SessionInfo {
+        session_id: session_id.clone(),
+        principal: parsed.principal.clone(),
+        adapter: parsed.adapter.clone(),
+        client_name: parsed.client_name.clone(),
+        tier,
+        scope: SessionScope {
+            library_id: state.library_id().to_string(),
+        },
+        status: SessionStatus::Active,
+        created_at: now_text.clone(),
+        expires_at: expires_at.clone(),
+        last_used_at: None,
+        revoked_at: None,
+        quota: quota.clone(),
+    };
+
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    db::map_db(
+        "session insert",
+        tx.execute(
+            "INSERT INTO sessions(
+                session_id, token_sha256, principal_kind, principal_id, principal_display_name,
+                adapter, client_name, tier, scope_library_id, created_at, expires_at,
+                expires_epoch, last_used_at, revoked_at, quota_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13)",
+            params![
+                session_id,
+                token_hash,
+                principal_kind_str(parsed.principal.kind),
+                parsed.principal.id,
+                parsed.principal.display_name,
+                parsed.adapter,
+                parsed.client_name,
+                tier_as_str(tier),
+                state.library_id(),
+                now_text,
+                expires_at,
+                expires_epoch,
+                quota_json,
+            ],
+        ),
+    )?;
+    let resource = format!("session:{session_id}");
+    store::insert_audit(
+        &tx,
+        &audit_record(
+            &now_text,
+            request_id,
+            Some(&session_id),
+            "admin.session.issue",
+            Some(&resource),
+            "ok",
+            None,
+            serde_json::json!({ "tier": tier_as_str(tier), "expires_at": expires_at }),
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    store::insert_event(
+        &tx,
+        "session.changed",
+        &now_text,
+        &serde_json::json!({
+            "session_id": session_id,
+            "status": "active",
+            "tier": tier_as_str(tier),
+        }),
+    )
+    .map_err(|error| db::internal_error("event insert", error))?;
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    fault::trigger("response.after_commit_before_send");
+
+    let result = IssueSessionResult { session, token };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+}
+
+fn principal_kind_str(kind: PrincipalKind) -> &'static str {
+    match kind {
+        PrincipalKind::Ai => "ai",
+        PrincipalKind::Human => "human",
+    }
+}
+
+pub fn list(state: &CoreState, params: &Value) -> (Result<Value, ApiError>, bool) {
+    match list_inner(state, params) {
+        Ok(value) => (Ok(value), false),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn list_inner(state: &CoreState, params: &Value) -> Result<Value, ApiError> {
+    params::check_known_keys(params, &["include_revoked"], "session list params")?;
+    let parsed: SessionListParams = params::deserialize(params)?;
+    let include_revoked = parsed.include_revoked.unwrap_or(true);
+    let now = now_epoch();
+    let rows = {
+        let conn = state.db.lock();
+        let sql = format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions {} ORDER BY created_at DESC, rowid DESC",
+            if include_revoked {
+                ""
+            } else {
+                "WHERE revoked_at IS NULL"
+            }
+        );
+        let mut statement = db::map_db("session list prepare", conn.prepare(&sql))?;
+        let mapped = statement
+            .query_map([], session_from_row)
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("session list query", mapped)?
+    };
+    let sessions: Vec<SessionInfo> = rows.iter().map(|row| row.info_at(now)).collect();
+    let result = SessionListResult { sessions };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+}
+
+pub fn refresh(
+    state: &CoreState,
+    params: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match refresh_inner(state, params, idempotency_key, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn refresh_inner(
+    state: &CoreState,
+    params: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "admin.session.refresh";
+    params::check_known_keys(
+        params,
+        &["session_id", "ttl_seconds"],
+        "session refresh params",
+    )?;
+    let object = params
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    let session_id = validate_session_id_value(object)?;
+    if let Some(ttl_value) = object.get("ttl_seconds")
+        && ttl_value.as_u64().is_none()
+    {
+        return Err(
+            params::invalid_params("ttl_seconds must be a non-negative integer")
+                .with_detail("field", "ttl_seconds")
+                .with_detail("reason", "invalid_type"),
+        );
+    }
+    let parsed: RefreshSessionParams = params::deserialize(params)?;
+    let ttl_seconds = validate_ttl(parsed.ttl_seconds)?;
+
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    if let Some(replayed) = check_replay_or_continue(&tx, idempotency_key, METHOD, params, now)? {
+        db::map_db("transaction commit", tx.commit())?;
+        return Ok(replayed);
+    }
+    let row = fetch_required_session(&tx, &session_id)?;
+    if row.revoked_at.is_some() {
+        return Err(ApiError::new(ErrorCode::Conflict, "session is revoked")
+            .with_detail("reason", "session_revoked"));
+    }
+    let requested_epoch = now.saturating_add(ttl_seconds as i64);
+    // Refresh uses max(now + ttl, current expiry): shorter TTLs never shorten
+    // an existing session, while expired sessions become active again.
+    let expires_epoch = requested_epoch.max(row.expires_epoch);
+    let expires_at = format_epoch(expires_epoch);
+    db::map_db(
+        "session refresh update",
+        tx.execute(
+            "UPDATE sessions SET expires_at = ?1, expires_epoch = ?2 WHERE session_id = ?3",
+            params![expires_at, expires_epoch, session_id],
+        ),
+    )?;
+    let mut updated = row;
+    updated.expires_at = expires_at;
+    updated.expires_epoch = expires_epoch;
+    let info = updated.info_at(now);
+    let resource = format!("session:{session_id}");
+    store::insert_audit(
+        &tx,
+        &audit_record(
+            &now_text,
+            request_id,
+            Some(&session_id),
+            METHOD,
+            Some(&resource),
+            "ok",
+            None,
+            serde_json::json!({ "expires_at": updated.expires_at }),
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    store::insert_event(
+        &tx,
+        "session.changed",
+        &now_text,
+        &serde_json::json!({
+            "session_id": session_id,
+            "status": "active",
+            "tier": tier_as_str(updated.tier),
+        }),
+    )
+    .map_err(|error| db::internal_error("event insert", error))?;
+    let result = SessionResult { session: info };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("result encode", error))?;
+    maybe_record_idempotency(&tx, idempotency_key, METHOD, params, &value, now, &now_text)?;
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    fault::trigger("response.after_commit_before_send");
+    Ok(value)
+}
+
+pub fn set_tier(
+    state: &CoreState,
+    params: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match set_tier_inner(state, params, idempotency_key, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn set_tier_inner(
+    state: &CoreState,
+    params: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "admin.session.set_tier";
+    params::check_known_keys(params, &["session_id", "tier"], "session set_tier params")?;
+    let object = params
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    let session_id = validate_session_id_value(object)?;
+    let Some(tier_value) = object.get("tier") else {
+        return Err(params::invalid_params("missing field `tier`")
+            .with_detail("field", "tier")
+            .with_detail("reason", "missing_field"));
+    };
+    let tier_text = params::require_string(tier_value, "tier", false)?;
+    let Some(new_tier) = parse_tier(tier_text) else {
+        return Err(params::invalid_params(
+            "tier must be read_only, metadata_write or full_content_write",
+        )
+        .with_detail("field", "tier")
+        .with_detail("reason", "invalid_value"));
+    };
+    let _parsed: SetTierParams = params::deserialize(params)?;
+
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    if let Some(replayed) = check_replay_or_continue(&tx, idempotency_key, METHOD, params, now)? {
+        db::map_db("transaction commit", tx.commit())?;
+        return Ok(replayed);
+    }
+    let row = fetch_required_session(&tx, &session_id)?;
+    if row.revoked_at.is_some() {
+        return Err(ApiError::new(ErrorCode::Conflict, "session is revoked")
+            .with_detail("reason", "session_revoked"));
+    }
+    db::map_db(
+        "session tier update",
+        tx.execute(
+            "UPDATE sessions SET tier = ?1 WHERE session_id = ?2",
+            params![tier_as_str(new_tier), session_id],
+        ),
+    )?;
+    let mut updated = row;
+    updated.tier = new_tier;
+    let info = updated.info_at(now);
+    let status_text = status_as_str(info.status);
+    let resource = format!("session:{session_id}");
+    store::insert_audit(
+        &tx,
+        &audit_record(
+            &now_text,
+            request_id,
+            Some(&session_id),
+            METHOD,
+            Some(&resource),
+            "ok",
+            None,
+            serde_json::json!({ "tier": tier_as_str(new_tier) }),
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    store::insert_event(
+        &tx,
+        "session.changed",
+        &now_text,
+        &serde_json::json!({
+            "session_id": session_id,
+            "status": status_text,
+            "tier": tier_as_str(new_tier),
+        }),
+    )
+    .map_err(|error| db::internal_error("event insert", error))?;
+    let result = SessionResult { session: info };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("result encode", error))?;
+    maybe_record_idempotency(&tx, idempotency_key, METHOD, params, &value, now, &now_text)?;
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    fault::trigger("response.after_commit_before_send");
+    Ok(value)
+}
+
+pub fn revoke(
+    state: &CoreState,
+    params: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match revoke_inner(state, params, idempotency_key, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn revoke_inner(
+    state: &CoreState,
+    params: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "admin.session.revoke";
+    params::check_known_keys(params, &["session_id"], "session revoke params")?;
+    let object = params
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    let session_id = validate_session_id_value(object)?;
+    let _parsed: RevokeSessionParams = params::deserialize(params)?;
+
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    if let Some(replayed) = check_replay_or_continue(&tx, idempotency_key, METHOD, params, now)? {
+        db::map_db("transaction commit", tx.commit())?;
+        return Ok(replayed);
+    }
+    let row = fetch_required_session(&tx, &session_id)?;
+    let revoked_at = match &row.revoked_at {
+        Some(existing) => existing.clone(),
+        None => {
+            db::map_db(
+                "session revoke update",
+                tx.execute(
+                    "UPDATE sessions SET revoked_at = ?1 WHERE session_id = ?2",
+                    params![now_text, session_id],
+                ),
+            )?;
+            store::insert_event(
+                &tx,
+                "session.changed",
+                &now_text,
+                &serde_json::json!({
+                    "session_id": session_id,
+                    "status": "revoked",
+                    "tier": tier_as_str(row.tier),
+                }),
+            )
+            .map_err(|error| db::internal_error("event insert", error))?;
+            now_text.clone()
+        }
+    };
+    let resource = format!("session:{session_id}");
+    store::insert_audit(
+        &tx,
+        &audit_record(
+            &now_text,
+            request_id,
+            Some(&session_id),
+            METHOD,
+            Some(&resource),
+            "ok",
+            None,
+            serde_json::json!({ "revoked_at": revoked_at }),
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    let result = RevokeSessionResult {
+        session_id,
+        revoked_at,
+    };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("result encode", error))?;
+    maybe_record_idempotency(&tx, idempotency_key, METHOD, params, &value, now, &now_text)?;
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    fault::trigger("response.after_commit_before_send");
+    Ok(value)
+}
+
+pub fn status_as_str(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Active => "active",
+        SessionStatus::Expired => "expired",
+        SessionStatus::Revoked => "revoked",
+    }
+}

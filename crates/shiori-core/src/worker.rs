@@ -1,0 +1,185 @@
+//! Background worker: job runner loop and outbox-derived consumer loop.
+//!
+//! All slow work (I/O, decoding, derived computation, delays) happens outside
+//! database locks. Database access is limited to short claim/commit
+//! transactions.
+
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use shiori_api::{ApiError, JobStatus};
+
+use crate::db;
+use crate::derived;
+use crate::fault;
+use crate::jobs;
+use crate::maintenance;
+use crate::shutdown::Shutdown;
+use crate::state::CoreState;
+use crate::time::now_rfc3339;
+
+pub fn spawn(state: Arc<CoreState>) -> std::io::Result<JoinHandle<()>> {
+    if jobs::find_runner("import_commit").is_none() {
+        crate::import::register_default_runner();
+    }
+    thread::Builder::new()
+        .name("shiori-worker".to_string())
+        .spawn(move || run_loop(state))
+}
+
+fn run_loop(state: Arc<CoreState>) {
+    recover_interrupted(&state);
+    let mut last_purge = Instant::now() - Duration::from_secs(10);
+    let mut last_gc = Instant::now() - Duration::from_secs(10);
+    loop {
+        if state.shutdown.is_requested() {
+            break;
+        }
+        let mut did_work = false;
+
+        if last_purge.elapsed() >= Duration::from_secs(1) {
+            last_purge = Instant::now();
+            let mut purged = 0usize;
+            match maintenance::purge_expired(&state) {
+                Ok(count) => purged = count,
+                Err(error) => log_worker_error("purge", &error),
+            }
+            if purged > 0 {
+                did_work = true;
+            }
+            if purged > 0 || last_gc.elapsed() >= Duration::from_secs(5) {
+                last_gc = Instant::now();
+                match maintenance::automatic_gc(&state, 0) {
+                    Ok(outcome)
+                        if !outcome.removed_hashes.is_empty() || outcome.removed_tmp_files > 0 =>
+                    {
+                        did_work = true;
+                    }
+                    Ok(_) => {}
+                    Err(error) => log_worker_error("gc", &error),
+                }
+            }
+        }
+
+        match process_one_job(&state) {
+            Ok(true) => did_work = true,
+            Ok(false) => {}
+            Err(error) => log_worker_error("job", &error),
+        }
+
+        let derived_outcome = derived::process_next(&state, &state.shutdown);
+        match &derived_outcome {
+            Ok(true) => did_work = true,
+            Ok(false) => {}
+            Err(error) => log_worker_error("derived", error),
+        }
+        match crate::search::reconcile_search_index(&state) {
+            Ok(true) => did_work = true,
+            Ok(false) => {}
+            Err(error) => log_worker_error("search_index", &error),
+        }
+
+        if !did_work && !sleep_interruptible(Duration::from_millis(20), &state.shutdown) {
+            break;
+        }
+    }
+}
+
+fn recover_interrupted(state: &CoreState) {
+    let now_text = now_rfc3339();
+    let mut conn = state.db.lock();
+    let Ok(tx) = conn.transaction() else {
+        return;
+    };
+    if let Err(error) = jobs::recover_interrupted(&tx, &now_text) {
+        log_worker_error("job_recovery", &error);
+        return;
+    }
+    let _ = tx.commit();
+}
+
+fn process_one_job(state: &CoreState) -> Result<bool, ApiError> {
+    let now_text = now_rfc3339();
+    let claimed = {
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let queued = jobs::queued_jobs(&tx)?;
+        let mut selected = None;
+        for (job_id, kind) in queued {
+            if jobs::find_runner(&kind).is_some() {
+                selected = Some((job_id, kind));
+                break;
+            }
+        }
+        let Some((job_id, _kind)) = selected else {
+            drop(tx);
+            return Ok(false);
+        };
+        let Some(claimed) = jobs::claim_job_in_tx(&tx, &job_id, &now_text)? else {
+            drop(tx);
+            return Ok(false);
+        };
+        db::map_db("transaction commit", tx.commit())?;
+        claimed
+    };
+    let Some(runner) = jobs::find_runner(jobs::kind_as_str(claimed.kind)) else {
+        // A queued job whose runner disappeared stays queued; claim_job_in_tx
+        // only selects registered kinds, so this is defensive.
+        return Ok(false);
+    };
+    let outcome = runner.run(state, &claimed);
+    let finish_now = now_rfc3339();
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    match outcome {
+        Ok(result) => {
+            jobs::finish_job(&tx, &claimed.job_id, Some(&result), None, &finish_now)?;
+        }
+        Err(error) => {
+            let status =
+                jobs::requeue_or_fail(&tx, &claimed.job_id, claimed.attempts, &error, &finish_now)?;
+            if matches!(status, JobStatus::Queued) {
+                let _ = tx.commit();
+                drop(conn);
+                let backoff = fault::derived_delay().max(Duration::from_millis(50));
+                let _ = sleep_interruptible(backoff, &state.shutdown);
+                return Ok(true);
+            }
+        }
+    }
+    db::map_db("transaction commit", tx.commit())?;
+    Ok(true)
+}
+
+/// Sleeps in small slices so shutdown is prompt. Returns `false` when
+/// shutdown interrupted the delay.
+pub fn sleep_interruptible(duration: Duration, shutdown: &Shutdown) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if shutdown.is_requested() {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        if remaining.is_zero() {
+            return true;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+}
+
+fn log_worker_error(context: &str, error: &ApiError) {
+    crate::log::error(
+        "worker_error",
+        &[
+            ("context", serde_json::Value::String(context.to_string())),
+            (
+                "error_code",
+                serde_json::Value::String(error.code.as_str().to_string()),
+            ),
+            ("detail", serde_json::Value::String(error.to_string())),
+        ],
+    );
+}

@@ -1,0 +1,1507 @@
+//! `assets.import.plan` / `assets.import.commit`, import drafts and the
+//! asynchronous `import_commit` job runner.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use shiori_api::{
+    ActorKind, ActorRef, ApiError, AssetClass, BatchStatus, ErrorCode, FieldSource,
+    FieldSourceKind, FileRefView, FileRole, FrameMapView, FrameStructureMode, FrameStructureSpec,
+    FrameStructureSummary, IDEMPOTENCY_RETENTION_SECONDS, ImportCommitItemResult,
+    ImportCommitJobResult, ImportCommitParams, ImportCommitResult, ImportDraftItem,
+    ImportPlanItemResult, ImportPlanResult, JobKind, JobOwnerKind, JobStatus, MAX_BATCH_ITEMS,
+    MetadataFields, SequenceView, TechnicalFacts,
+};
+
+use crate::assets;
+use crate::blob;
+use crate::db;
+use crate::dispatch::AuthContext;
+use crate::fault;
+use crate::frames;
+use crate::import_roots;
+use crate::jobs::{self, ClaimedJob, JobItemInput, JobRunner, NewJob};
+use crate::media;
+use crate::params;
+use crate::preview::{self, DraftKey, PreviewInput};
+use crate::processor;
+use crate::state::CoreState;
+use crate::store;
+use crate::time::{format_epoch, now_epoch, now_rfc3339};
+
+pub const DRAFT_RETENTION_SECONDS: i64 = 3600;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct DraftItemRecord {
+    pub index: u32,
+    pub source: String,
+    pub file_name: String,
+    pub asset_class: AssetClass,
+    pub source_sha256: String,
+    pub size_bytes: u64,
+    pub technical_facts: TechnicalFacts,
+    pub frame_map: FrameMapView,
+    pub sequences: Vec<SequenceView>,
+    pub default_sequence: Option<String>,
+    pub frame_structure_summary: FrameStructureSummary,
+    pub metadata: MetadataFields,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct DraftPlan {
+    pub items: Vec<DraftItemRecord>,
+}
+
+pub(crate) fn find_draft_item_in_plan(
+    plan_json: &str,
+    item_index: u32,
+) -> Result<DraftItemRecord, ApiError> {
+    let plan: DraftPlan = serde_json::from_str(plan_json)
+        .map_err(|error| db::internal_error("draft plan decode", error))?;
+    plan.items
+        .into_iter()
+        .find(|item| item.index == item_index)
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawImportPlanParams {
+    root_id: String,
+    manifest: RawManifest,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawManifest {
+    items: Vec<RawManifestItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawManifestItem {
+    source: String,
+    #[serde(default)]
+    metadata: Option<Value>,
+    #[serde(default)]
+    frame_structure: Option<FrameStructureSpec>,
+}
+
+fn not_found() -> ApiError {
+    ApiError::new(ErrorCode::NotFound, "resource not found")
+}
+
+fn draft_expired_error() -> ApiError {
+    not_found().with_detail("reason", "draft_expired")
+}
+
+fn invalid_metadata(message: impl Into<String>, field: &str, reason: &str) -> ApiError {
+    ApiError::new(ErrorCode::InvalidRequest, message)
+        .with_detail("field", field)
+        .with_detail("reason", reason)
+}
+
+/// Maps traversal/absolute-path rejection to `out_of_scope` for import
+/// sources as required by contract §8.8, while keeping missing files as
+/// `not_found`.
+pub(crate) fn resolve_import_source_for_import(
+    state: &CoreState,
+    root_path: &Path,
+    source: &str,
+) -> Result<PathBuf, ApiError> {
+    let invalid_source = || {
+        ApiError::new(ErrorCode::InvalidRequest, "source path is invalid")
+            .with_detail("field", "source")
+            .with_detail("reason", "invalid_source")
+    };
+    let outside_root = || {
+        ApiError::new(
+            ErrorCode::OutOfScope,
+            "source is outside the authorized import root",
+        )
+        .with_detail("reason", "source_outside_root")
+    };
+    if source.is_empty() || source.contains('\0') {
+        return Err(invalid_source());
+    }
+    if source.starts_with('/') || source.contains('\\') {
+        return Err(outside_root());
+    }
+    for segment in source.split('/') {
+        if segment == ".." || segment.contains(':') {
+            return Err(outside_root());
+        }
+    }
+    match blob::resolve_import_source(root_path, source, state.library.root(), &state.runtime_dir) {
+        Ok(path) => Ok(path),
+        Err(error)
+            if error.code == ErrorCode::InvalidRequest
+                && error.details.get("reason").and_then(Value::as_str)
+                    == Some("invalid_source") =>
+        {
+            Err(invalid_source())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn check_scalar_limit(field: &str, value: &str) -> Result<(), ApiError> {
+    let limit = match field {
+        "title" => 256,
+        "summary" => 1024,
+        "description" => 8192,
+        _ => 1024,
+    };
+    if value.chars().count() > limit {
+        return Err(invalid_metadata(
+            format!("{field} exceeds {limit} characters"),
+            field,
+            "too_long",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_import_metadata(raw: Option<&Value>) -> Result<MetadataFields, ApiError> {
+    let Some(value) = raw else {
+        return Ok(MetadataFields::default());
+    };
+    if value.is_null() {
+        return Ok(MetadataFields::default());
+    }
+    let Some(object) = value.as_object() else {
+        return Err(invalid_metadata(
+            "metadata must be an object",
+            "metadata",
+            "invalid_type",
+        ));
+    };
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "title"
+                | "summary"
+                | "description"
+                | "category"
+                | "series"
+                | "applicable_scenes"
+                | "avoid_scenes"
+                | "notes"
+                | "tags"
+        ) {
+            return Err(invalid_metadata(
+                format!("unknown metadata field `{key}`"),
+                key,
+                "unknown_field",
+            ));
+        }
+    }
+    let scalar = |field: &str| -> Result<Option<String>, ApiError> {
+        match object.get(field) {
+            None => Ok(None),
+            Some(Value::String(text)) => {
+                check_scalar_limit(field, text)?;
+                Ok(Some(text.clone()))
+            }
+            Some(_) => Err(invalid_metadata(
+                format!("{field} must be a string"),
+                field,
+                "invalid_type",
+            )),
+        }
+    };
+    let list = |field: &str, item_limit: usize| -> Result<Vec<String>, ApiError> {
+        let Some(value) = object.get(field) else {
+            return Ok(Vec::new());
+        };
+        let Some(items) = value.as_array() else {
+            return Err(invalid_metadata(
+                format!("{field} must be an array of strings"),
+                field,
+                "invalid_type",
+            ));
+        };
+        if items.len() > 64 {
+            return Err(invalid_metadata(
+                format!("{field} may contain at most 64 entries"),
+                field,
+                "too_long",
+            ));
+        }
+        let mut result = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(text) = item.as_str() else {
+                return Err(invalid_metadata(
+                    format!("{field} must be an array of strings"),
+                    field,
+                    "invalid_type",
+                ));
+            };
+            if text.chars().count() > item_limit {
+                return Err(invalid_metadata(
+                    format!("{field} entries exceed {item_limit} characters"),
+                    field,
+                    "too_long",
+                ));
+            }
+            result.push(text.to_string());
+        }
+        Ok(result)
+    };
+    let tags_raw = list("tags", 1024)?;
+    let mut tags = Vec::with_capacity(tags_raw.len());
+    for tag in tags_raw {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() {
+            return Err(invalid_metadata(
+                "tags must not be empty after trimming",
+                "tags",
+                "invalid_value",
+            ));
+        }
+        if trimmed.chars().count() > 64 {
+            return Err(invalid_metadata(
+                "tag exceeds 64 characters",
+                "tags",
+                "too_long",
+            ));
+        }
+        tags.push(trimmed.to_string());
+    }
+    Ok(MetadataFields {
+        title: scalar("title")?,
+        summary: scalar("summary")?,
+        description: scalar("description")?,
+        category: scalar("category")?,
+        series: scalar("series")?,
+        applicable_scenes: list("applicable_scenes", 1024)?,
+        avoid_scenes: list("avoid_scenes", 1024)?,
+        notes: scalar("notes")?,
+        tags,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct DraftOwnerInfo {
+    owner_kind: String,
+    owner_session_id: Option<String>,
+    principal_kind: String,
+    principal_id: String,
+    adapter: Option<String>,
+}
+
+impl DraftOwnerInfo {
+    fn from_auth(auth: &AuthContext) -> Self {
+        let actor = auth.actor_ref();
+        let actor_kind = match actor.kind {
+            ActorKind::Ai => "ai",
+            ActorKind::Human => "human",
+            ActorKind::Admin | ActorKind::System => "human",
+        };
+        let adapter = auth.session().map(|row| row.adapter.clone());
+        match auth {
+            AuthContext::Admin => Self {
+                owner_kind: "admin".to_string(),
+                owner_session_id: None,
+                principal_kind: "human".to_string(),
+                principal_id: actor
+                    .principal_id
+                    .unwrap_or_else(|| "local-admin".to_string()),
+                adapter: None,
+            },
+            AuthContext::Session(row) => Self {
+                owner_kind: "session".to_string(),
+                owner_session_id: Some(row.session_id.clone()),
+                principal_kind: actor_kind.to_string(),
+                principal_id: actor
+                    .principal_id
+                    .unwrap_or_else(|| row.principal.id.clone()),
+                adapter,
+            },
+        }
+    }
+
+    fn actor_ref(&self) -> ActorRef {
+        ActorRef {
+            kind: match self.principal_kind.as_str() {
+                "ai" => ActorKind::Ai,
+                _ => ActorKind::Human,
+            },
+            principal_id: Some(self.principal_id.clone()),
+            session_id: self.owner_session_id.clone(),
+        }
+    }
+
+    fn field_source(&self, written_at: &str) -> FieldSource {
+        FieldSource {
+            kind: FieldSourceKind::Import,
+            principal_id: Some(self.principal_id.clone()),
+            session_id: self.owner_session_id.clone(),
+            adapter: self.adapter.clone(),
+            written_at: written_at.to_string(),
+            based_on_version_id: None,
+        }
+    }
+}
+
+fn draft_visible_to(auth: &AuthContext, owner_kind: &str, owner_session_id: Option<&str>) -> bool {
+    if auth.is_admin() {
+        owner_kind == "admin"
+    } else if let Some(session) = auth.session() {
+        owner_kind == "session" && owner_session_id == Some(session.session_id.as_str())
+    } else {
+        false
+    }
+}
+
+struct PendingDraftPreview {
+    preview_id: String,
+    item_index: u32,
+    manifest_json: String,
+    relative_path: String,
+    content_sha256: String,
+}
+
+struct PlanItemOutcome {
+    result: ImportPlanItemResult,
+    record: Option<DraftItemRecord>,
+    previews: Vec<PendingDraftPreview>,
+}
+
+fn build_draft_previews(
+    state: &CoreState,
+    draft_id: &str,
+    item_index: u32,
+    record: &DraftItemRecord,
+    decoded: &media::DecodedSource,
+) -> Result<Vec<(shiori_api::PreviewManifest, PendingDraftPreview)>, ApiError> {
+    let mut written = Vec::new();
+    let outcome =
+        (|| -> Result<Vec<(shiori_api::PreviewManifest, PendingDraftPreview)>, ApiError> {
+            let asset_id = format!("draft:{draft_id}:{item_index}");
+            let mut selections = Vec::new();
+            match record.frame_map.mode {
+                FrameStructureMode::Single => {
+                    let selection = preview::select_frames(
+                        &record.frame_map,
+                        &record.sequences,
+                        record.default_sequence.as_deref(),
+                        shiori_api::PreviewKind::Frame,
+                        None,
+                        None,
+                        None,
+                    )?;
+                    selections.push((shiori_api::PreviewKind::Frame, selection));
+                }
+                _ => {
+                    let overlay = preview::select_frames(
+                        &record.frame_map,
+                        &record.sequences,
+                        record.default_sequence.as_deref(),
+                        shiori_api::PreviewKind::SlotOverlay,
+                        None,
+                        None,
+                        None,
+                    )?;
+                    selections.push((shiori_api::PreviewKind::SlotOverlay, overlay));
+                    if !record.sequences.is_empty() {
+                        let filmstrip = preview::select_frames(
+                            &record.frame_map,
+                            &record.sequences,
+                            record.default_sequence.as_deref(),
+                            shiori_api::PreviewKind::Filmstrip,
+                            None,
+                            None,
+                            None,
+                        )?;
+                        selections.push((shiori_api::PreviewKind::Filmstrip, filmstrip));
+                    }
+                }
+            }
+            let mut previews = Vec::with_capacity(selections.len());
+            for (kind, selection) in selections {
+                let processor = processor::selected_processor(kind)?;
+                let input = PreviewInput {
+                    asset_id: asset_id.clone(),
+                    version_id: "draft".to_string(),
+                    blob_sha256: record.source_sha256.clone(),
+                    source_width: record.technical_facts.source_width,
+                    source_height: record.technical_facts.source_height,
+                    kind,
+                    background: shiori_api::PreviewBackground::Checkerboard,
+                    sequence: selection.sequence,
+                    manifest_sequence: selection.manifest_sequence,
+                    frames: selection.frames,
+                    columns: selection.columns,
+                    processor,
+                    draft: Some(DraftKey {
+                        draft_id: draft_id.to_string(),
+                        item_index,
+                    }),
+                    source_pixels: &decoded.pixels,
+                };
+                let plan = preview::plan_preview(&input)?;
+                let png_bytes = preview::render_plan_png(&plan, &decoded.pixels)?;
+                preview::write_preview_cache(
+                    state.library.root(),
+                    &plan.manifest.preview_id,
+                    &png_bytes,
+                )?;
+                written.push(plan.manifest.preview_id.clone());
+                let manifest_json = serde_json::to_string(&plan.manifest)
+                    .map_err(|error| db::internal_error("draft manifest encode", error))?;
+                let content_sha256 = crate::auth::sha256_hex(&png_bytes);
+                let pending = PendingDraftPreview {
+                    preview_id: plan.manifest.preview_id.clone(),
+                    item_index,
+                    manifest_json,
+                    relative_path: preview::preview_relative_path(&plan.manifest.preview_id),
+                    content_sha256,
+                };
+                previews.push((plan.manifest, pending));
+            }
+            Ok(previews)
+        })();
+    if outcome.is_err() {
+        remove_preview_files(state.library.root(), &written);
+    }
+    outcome
+}
+
+fn process_plan_item(
+    state: &CoreState,
+    draft_id: &str,
+    index: u32,
+    root_path: &Path,
+    item: &RawManifestItem,
+) -> Result<PlanItemOutcome, ApiError> {
+    let fail = |error: ApiError| PlanItemOutcome {
+        result: ImportPlanItemResult {
+            index,
+            source: item.source.clone(),
+            ok: false,
+            error: Some(error),
+            warnings: Vec::new(),
+            draft: None,
+        },
+        record: None,
+        previews: Vec::new(),
+    };
+    let source_path = match resolve_import_source_for_import(state, root_path, &item.source) {
+        Ok(path) => path,
+        Err(error) => return Ok(fail(error)),
+    };
+    let file_name = item
+        .source
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("image.png")
+        .to_string();
+    let decoded = match media::read_and_decode_source(&source_path) {
+        Ok(decoded) => decoded,
+        Err(error) => return Ok(fail(error)),
+    };
+    let frame_spec = item.frame_structure.clone().unwrap_or(FrameStructureSpec {
+        mode: FrameStructureMode::Single,
+        grid: None,
+        empty_keys: None,
+        sequences: None,
+    });
+    let normalized = match frames::normalize_frame_structure(
+        &frame_spec,
+        decoded.pixels.width,
+        decoded.pixels.height,
+    ) {
+        Ok(normalized) => normalized,
+        Err(error) => return Ok(fail(error)),
+    };
+    let metadata = match parse_import_metadata(item.metadata.as_ref()) {
+        Ok(metadata) => metadata,
+        Err(error) => return Ok(fail(error)),
+    };
+    let technical_facts = decoded.technical_facts();
+    let record = DraftItemRecord {
+        index,
+        source: item.source.clone(),
+        file_name,
+        asset_class: normalized.asset_class,
+        source_sha256: decoded.sha256.clone(),
+        size_bytes: decoded.size_bytes,
+        technical_facts: technical_facts.clone(),
+        frame_map: normalized.frame_map.clone(),
+        sequences: normalized.sequences.clone(),
+        default_sequence: normalized.default_sequence.clone(),
+        frame_structure_summary: normalized.summary.clone(),
+        metadata: metadata.clone(),
+    };
+    let built_previews = match build_draft_previews(state, draft_id, index, &record, &decoded) {
+        Ok(previews) => previews,
+        Err(error) => return Ok(fail(error)),
+    };
+    let mut manifests = Vec::with_capacity(built_previews.len());
+    let mut pending = Vec::with_capacity(built_previews.len());
+    for (manifest, record) in built_previews {
+        manifests.push(manifest);
+        pending.push(record);
+    }
+    let draft = ImportDraftItem {
+        asset_class: normalized.asset_class,
+        source_sha256: record.source_sha256.clone(),
+        size_bytes: record.size_bytes,
+        technical_facts,
+        frame_map: normalized.frame_map,
+        sequences: normalized.sequences,
+        frame_structure_summary: normalized.summary,
+        metadata,
+        draft_previews: manifests,
+    };
+    Ok(PlanItemOutcome {
+        result: ImportPlanItemResult {
+            index,
+            source: item.source.clone(),
+            ok: true,
+            error: None,
+            warnings: normalized.warnings,
+            draft: Some(draft),
+        },
+        record: Some(record),
+        previews: pending,
+    })
+}
+
+fn remove_preview_files(library_root: &Path, preview_ids: &[String]) {
+    for preview_id in preview_ids {
+        let path = preview::preview_file_path(library_root, preview_id);
+        let _ = fs::remove_file(path);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// assets.import.plan
+// ---------------------------------------------------------------------------
+
+pub(crate) fn plan(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match plan_inner(state, auth, values, idempotency_key, request_id) {
+        Ok((value, audit_written)) => (Ok(value), audit_written),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn plan_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<(Value, bool), ApiError> {
+    const METHOD: &str = "assets.import.plan";
+    let raw: RawImportPlanParams = params::deserialize(values)?;
+    if raw.manifest.items.is_empty() {
+        return Err(params::invalid_params("manifest items must not be empty")
+            .with_detail("field", "items")
+            .with_detail("reason", "empty_batch"));
+    }
+    if raw.manifest.items.len() > MAX_BATCH_ITEMS {
+        return Err(
+            params::invalid_params("manifest exceeds maximum item count")
+                .with_detail("field", "items")
+                .with_detail("reason", "batch_too_large")
+                .with_detail("max_items", MAX_BATCH_ITEMS),
+        );
+    }
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let principal = auth.idempotency_principal();
+    let hash = store::params_hash(values);
+
+    let root_path = {
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        if let Some(key) = idempotency_key
+            && let Some(replayed) =
+                store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        {
+            db::map_db("transaction commit", tx.commit())?;
+            return Ok((replayed, false));
+        }
+        let root = import_roots::find_root(&tx, &raw.root_id)?.ok_or_else(not_found)?;
+        db::map_db("transaction commit", tx.commit())?;
+        root.path
+    };
+
+    let draft_id = uuid::Uuid::new_v4().to_string();
+    let expires_epoch = now + DRAFT_RETENTION_SECONDS;
+    let expires_at = format_epoch(expires_epoch);
+    let owner = DraftOwnerInfo::from_auth(auth);
+
+    let mut results = Vec::with_capacity(raw.manifest.items.len());
+    let mut records = Vec::new();
+    let mut previews = Vec::new();
+    for (index, item) in raw.manifest.items.iter().enumerate() {
+        let outcome =
+            process_plan_item(state, &draft_id, index as u32, Path::new(&root_path), item)?;
+        if let Some(record) = outcome.record {
+            records.push(record);
+        }
+        results.extend([outcome.result]);
+        previews.extend(outcome.previews);
+    }
+    let pending_preview_ids: Vec<String> = previews
+        .iter()
+        .map(|preview| preview.preview_id.clone())
+        .collect();
+    let success_count = results.iter().filter(|item| item.ok).count() as u32;
+    let failure_count = results.iter().filter(|item| !item.ok).count() as u32;
+    let status = if failure_count == 0 {
+        BatchStatus::Succeeded
+    } else if success_count == 0 {
+        BatchStatus::Failed
+    } else {
+        BatchStatus::Partial
+    };
+    let plan_json = serde_json::to_string(&DraftPlan { items: records })
+        .map_err(|error| db::internal_error("draft plan encode", error))?;
+    let result = ImportPlanResult {
+        draft_id: draft_id.clone(),
+        expires_at: expires_at.clone(),
+        items: results,
+        success_count,
+        failure_count,
+        status,
+    };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("result encode", error))?;
+
+    let mut cleanup_on_replay = false;
+    let transaction_result: Result<(), ApiError> = (|| {
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        if let Some(key) = idempotency_key
+            && let Some(replayed) =
+                store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        {
+            db::map_db("transaction commit", tx.commit())?;
+            // The concurrently created draft must not persist; files are
+            // cleaned after releasing the lock.
+            cleanup_on_replay = true;
+            let _ = replayed;
+            return Err(ApiError::new(ErrorCode::Internal, "__replayed__"));
+        }
+        db::map_db(
+            "import draft insert",
+            tx.execute(
+                "INSERT INTO import_drafts(
+                    draft_id, owner_kind, owner_session_id, principal_kind, principal_id,
+                    adapter, root_id, plan_json, created_at, expires_at, expires_epoch,
+                    status, committed_job_id, committed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', NULL, NULL)",
+                params![
+                    draft_id,
+                    owner.owner_kind,
+                    owner.owner_session_id,
+                    owner.principal_kind,
+                    owner.principal_id,
+                    owner.adapter,
+                    raw.root_id,
+                    plan_json,
+                    now_text,
+                    expires_at,
+                    expires_epoch,
+                ],
+            ),
+        )?;
+        for preview in &previews {
+            db::map_db(
+                "draft preview insert",
+                tx.execute(
+                    "INSERT INTO draft_previews(
+                        preview_id, draft_id, item_index, manifest_json, relative_path,
+                        content_sha256, generated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        preview.preview_id,
+                        draft_id,
+                        preview.item_index as i64,
+                        preview.manifest_json,
+                        preview.relative_path,
+                        preview.content_sha256,
+                        now_text,
+                    ],
+                ),
+            )?;
+        }
+        let resource = format!("draft:{draft_id}");
+        store::insert_audit(
+            &tx,
+            &auth.audit_record(
+                &now_text,
+                request_id,
+                METHOD,
+                Some(&resource),
+                "ok",
+                None,
+                json!({
+                    "draft_id": draft_id,
+                    "root_id": raw.root_id,
+                    "success_count": success_count,
+                    "failure_count": failure_count,
+                }),
+            ),
+        )
+        .map_err(|error| db::internal_error("audit insert", error))?;
+        if let Some(key) = idempotency_key {
+            store::record_idempotency(
+                &tx,
+                &principal,
+                METHOD,
+                key,
+                &hash,
+                &value,
+                &now_text,
+                now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+            )?;
+        }
+        fault::trigger("tx.after_authority_writes_before_commit");
+        db::map_db("transaction commit", tx.commit())?;
+        Ok(())
+    })();
+    if cleanup_on_replay {
+        remove_preview_files(state.library.root(), &pending_preview_ids);
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        if let Some(key) = idempotency_key {
+            let replayed = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?;
+            db::map_db("transaction commit", tx.commit())?;
+            if let Some(replayed) = replayed {
+                return Ok((replayed, false));
+            }
+        }
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "idempotency replay lost",
+        ));
+    }
+    if let Err(error) = transaction_result {
+        remove_preview_files(state.library.root(), &pending_preview_ids);
+        return Err(error);
+    }
+    fault::trigger("response.after_commit_before_send");
+    Ok((value, true))
+}
+
+// ---------------------------------------------------------------------------
+// assets.import.commit
+// ---------------------------------------------------------------------------
+
+pub(crate) fn commit(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match commit_inner(state, auth, values, idempotency_key, request_id) {
+        Ok((value, audit_written)) => (Ok(value), audit_written),
+        Err(error) => (Err(error), false),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn commit_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<(Value, bool), ApiError> {
+    const METHOD: &str = "assets.import.commit";
+    let parsed: ImportCommitParams = params::deserialize(values)?;
+    if parsed.draft_id.is_empty() {
+        return Err(params::invalid_params("draft_id must not be empty")
+            .with_detail("field", "draft_id")
+            .with_detail("reason", "invalid_value"));
+    }
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let principal = auth.idempotency_principal();
+    let hash = store::params_hash(values);
+
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    if let Some(key) = idempotency_key
+        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+    {
+        db::map_db("transaction commit", tx.commit())?;
+        return Ok((replayed, false));
+    }
+    let row: Option<(
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        Option<String>,
+        String,
+    )> = db::map_db(
+        "import draft lookup",
+        tx.query_row(
+            "SELECT owner_kind, owner_session_id, principal_kind, principal_id, adapter,
+                    root_id, plan_json, expires_epoch, expires_at, status, committed_job_id,
+                    created_at
+             FROM import_drafts WHERE draft_id = ?1",
+            params![parsed.draft_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                ))
+            },
+        )
+        .optional(),
+    )?;
+    let Some((
+        owner_kind,
+        owner_session_id,
+        _principal_kind,
+        _principal_id,
+        _adapter,
+        _root_id,
+        plan_json,
+        expires_epoch,
+        expires_at,
+        status,
+        committed_job_id,
+        _created_at,
+    )) = row
+    else {
+        return Err(not_found());
+    };
+    if !draft_visible_to(auth, &owner_kind, owner_session_id.as_deref()) {
+        return Err(not_found());
+    }
+    if status == "committed" || committed_job_id.is_some() {
+        return Err(
+            ApiError::new(ErrorCode::Conflict, "draft was already committed")
+                .with_detail("reason", "draft_already_committed")
+                .with_detail("job_id", committed_job_id.unwrap_or_default()),
+        );
+    }
+    if expires_epoch <= now || expires_at <= now_text {
+        return Err(draft_expired_error());
+    }
+    let plan: DraftPlan = serde_json::from_str(&plan_json)
+        .map_err(|error| db::internal_error("draft plan decode", error))?;
+    if plan.items.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "draft has no successful items to commit",
+        )
+        .with_detail("reason", "draft_empty"));
+    }
+    let job_id = jobs::new_job_id();
+    let owner_kind_enum = if owner_kind == "admin" {
+        JobOwnerKind::Admin
+    } else {
+        JobOwnerKind::Session
+    };
+    let library_visible = owner_kind_enum == JobOwnerKind::Admin;
+    let item_inputs: Vec<JobItemInput> = plan
+        .items
+        .iter()
+        .map(|record| JobItemInput {
+            index: record.index,
+            payload: json!({ "source": record.source }),
+        })
+        .collect();
+    jobs::insert_job(
+        &tx,
+        &NewJob {
+            job_id: job_id.clone(),
+            kind: JobKind::ImportCommit,
+            owner_kind: owner_kind_enum,
+            owner_session_id: if owner_kind_enum == JobOwnerKind::Session {
+                owner_session_id.clone()
+            } else {
+                None
+            },
+            library_visible,
+            total: plan.items.len() as u32,
+            payload: json!({ "draft_id": parsed.draft_id }),
+            created_at: now_text.clone(),
+        },
+        &item_inputs,
+    )?;
+    let preview_paths: Vec<String> = {
+        let mut statement = db::map_db(
+            "draft preview list prepare",
+            tx.prepare("SELECT relative_path FROM draft_previews WHERE draft_id = ?1"),
+        )?;
+        let rows = statement
+            .query_map(params![parsed.draft_id], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("draft preview list", rows)?
+    };
+    db::map_db(
+        "draft preview delete",
+        tx.execute(
+            "DELETE FROM draft_previews WHERE draft_id = ?1",
+            params![parsed.draft_id],
+        ),
+    )?;
+    db::map_db(
+        "draft commit update",
+        tx.execute(
+            "UPDATE import_drafts
+             SET status = 'committed', committed_job_id = ?1, committed_at = ?2
+             WHERE draft_id = ?3 AND status = 'open'",
+            params![job_id, now_text, parsed.draft_id],
+        ),
+    )?;
+    let resource = format!("draft:{}", parsed.draft_id);
+    store::insert_audit(
+        &tx,
+        &auth.audit_record(
+            &now_text,
+            request_id,
+            METHOD,
+            Some(&resource),
+            "ok",
+            None,
+            json!({
+                "draft_id": parsed.draft_id,
+                "job_id": job_id,
+                "total_items": plan.items.len(),
+            }),
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    let result = ImportCommitResult {
+        job_id: job_id.clone(),
+        draft_id: parsed.draft_id.clone(),
+        status: JobStatus::Queued,
+    };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("result encode", error))?;
+    if let Some(key) = idempotency_key {
+        store::record_idempotency(
+            &tx,
+            &principal,
+            METHOD,
+            key,
+            &hash,
+            &value,
+            &now_text,
+            now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+        )?;
+    }
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    let library_root = state.library.root().to_path_buf();
+    for relative_path in preview_paths {
+        let _ = fs::remove_file(library_root.join(relative_path));
+    }
+    fault::trigger("response.after_commit_before_send");
+    Ok((value, true))
+}
+
+// ---------------------------------------------------------------------------
+// import_commit job runner
+// ---------------------------------------------------------------------------
+
+pub struct ImportCommitRunner;
+
+pub fn register_default_runner() {
+    jobs::register_runner(Arc::new(ImportCommitRunner));
+}
+
+struct RunnerDraft {
+    draft_id: String,
+    root_id: String,
+    owner: DraftOwnerInfo,
+    items: Vec<DraftItemRecord>,
+}
+
+#[allow(clippy::type_complexity)]
+fn load_runner_draft(state: &CoreState, job: &ClaimedJob) -> Result<RunnerDraft, ApiError> {
+    let draft_id = job
+        .payload
+        .get("draft_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::new(ErrorCode::Internal, "job payload missing draft_id"))?
+        .to_string();
+    let conn = state.db.lock();
+    let row: Option<(
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+    )> = db::map_db(
+        "runner draft lookup",
+        conn.query_row(
+            "SELECT root_id, owner_kind, owner_session_id, principal_kind, principal_id,
+                    adapter, plan_json, status
+             FROM import_drafts WHERE draft_id = ?1",
+            params![draft_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )
+        .optional(),
+    )?;
+    let Some((
+        root_id,
+        owner_kind,
+        owner_session_id,
+        principal_kind,
+        principal_id,
+        adapter,
+        plan_json,
+        _status,
+    )) = row
+    else {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "import draft disappeared",
+        ));
+    };
+    let plan: DraftPlan = serde_json::from_str(&plan_json)
+        .map_err(|error| db::internal_error("draft plan decode", error))?;
+    Ok(RunnerDraft {
+        draft_id,
+        root_id,
+        owner: DraftOwnerInfo {
+            owner_kind,
+            owner_session_id,
+            principal_kind,
+            principal_id,
+            adapter,
+        },
+        items: plan.items,
+    })
+}
+
+fn conflict_source_changed(
+    source: &str,
+    actual_sha256: Option<&str>,
+    actual_size: Option<u64>,
+) -> ApiError {
+    let mut error = ApiError::new(ErrorCode::Conflict, "source file changed since plan")
+        .with_detail("reason", "source_changed")
+        .with_detail("source", source);
+    if let Some(hash) = actual_sha256 {
+        error = error
+            .with_detail("actual_sha256", hash)
+            .with_detail("sha256", hash);
+    }
+    if let Some(size) = actual_size {
+        error = error.with_detail("actual_size_bytes", size);
+    }
+    error
+}
+
+fn root_not_authorized_error() -> ApiError {
+    ApiError::new(ErrorCode::OutOfScope, "import root is no longer authorized")
+        .with_detail("reason", "root_not_authorized")
+}
+
+fn record_item_failure(
+    state: &CoreState,
+    job_id: &str,
+    draft: &RunnerDraft,
+    record: &DraftItemRecord,
+    error: ApiError,
+) -> Result<(), ApiError> {
+    let now_text = now_rfc3339();
+    let item_result = ImportCommitItemResult {
+        index: record.index,
+        source: record.source.clone(),
+        ok: false,
+        asset_id: None,
+        version_id: None,
+        error: Some(error.clone()),
+    };
+    let value = serde_json::to_value(&item_result)
+        .map_err(|err| db::internal_error("job item encode", err))?;
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    jobs::mark_item_failed(&tx, job_id, record.index, &value, &now_text)?;
+    let resource = format!("asset_import:{}", draft.draft_id);
+    store::insert_audit(
+        &tx,
+        &store::AuditRecord {
+            at: &now_text,
+            principal_kind: Some(&draft.owner.principal_kind),
+            principal_id: Some(&draft.owner.principal_id),
+            session_id: draft.owner.owner_session_id.as_deref(),
+            adapter: draft.owner.adapter.as_deref(),
+            request_id: Some(job_id),
+            command: "assets.import.commit",
+            resource: Some(&resource),
+            result: error.code.as_str(),
+            error_code: Some(error.code.as_str()),
+            detail: json!({
+                "job_id": job_id,
+                "draft_id": draft.draft_id,
+                "index": record.index,
+                "source": record.source,
+                "error_code": error.code.as_str(),
+            }),
+        },
+    )
+    .map_err(|err| db::internal_error("audit insert", err))?;
+    db::map_db("transaction commit", tx.commit())?;
+    Ok(())
+}
+
+#[derive(Debug)]
+enum ItemFailure {
+    Deterministic(ApiError),
+    Transient(ApiError),
+}
+
+fn commit_item(
+    state: &CoreState,
+    job: &ClaimedJob,
+    draft: &RunnerDraft,
+    record: &DraftItemRecord,
+) -> Result<(), ItemFailure> {
+    let root_path: Option<String> = {
+        let conn = state.db.lock();
+        import_roots::find_root(&conn, &draft.root_id)
+            .map_err(ItemFailure::Transient)?
+            .map(|root| root.path)
+    };
+    let Some(root_path) = root_path else {
+        return Err(ItemFailure::Deterministic(root_not_authorized_error()));
+    };
+    if !Path::new(&root_path).is_dir() {
+        return Err(ItemFailure::Deterministic(root_not_authorized_error()));
+    }
+    let source_path =
+        match resolve_import_source_for_import(state, Path::new(&root_path), &record.source) {
+            Ok(path) => path,
+            Err(error) => return Err(ItemFailure::Deterministic(error)),
+        };
+    match media::file_sha256(&source_path) {
+        Ok((actual_sha, actual_size)) => {
+            if actual_sha != record.source_sha256 || actual_size != record.size_bytes {
+                return Err(ItemFailure::Deterministic(conflict_source_changed(
+                    &record.source,
+                    Some(&actual_sha),
+                    Some(actual_size),
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ItemFailure::Deterministic(not_found()));
+        }
+        Err(_) => {
+            return Err(ItemFailure::Transient(ApiError::new(
+                ErrorCode::Internal,
+                "failed to read source file",
+            )));
+        }
+    }
+    let staged =
+        match blob::stage_source_file(state.library.root(), &source_path, record.file_name.clone())
+        {
+            Ok(staged) => staged,
+            Err(error) if error.code == ErrorCode::NotFound => {
+                return Err(ItemFailure::Deterministic(not_found()));
+            }
+            Err(error) if error.code == ErrorCode::Internal => {
+                return Err(ItemFailure::Transient(error));
+            }
+            Err(_error) => {
+                return Err(ItemFailure::Deterministic(conflict_source_changed(
+                    &record.source,
+                    None,
+                    None,
+                )));
+            }
+        };
+    if staged.sha256 != record.source_sha256 || staged.size_bytes != record.size_bytes {
+        return Err(ItemFailure::Deterministic(conflict_source_changed(
+            &record.source,
+            Some(&staged.sha256),
+            Some(staged.size_bytes),
+        )));
+    }
+    let finalized = match staged.finalize() {
+        Ok(placed) => placed,
+        Err(error) if error.code == ErrorCode::Internal || error.code == ErrorCode::RateLimited => {
+            return Err(ItemFailure::Transient(error));
+        }
+        Err(error) => return Err(ItemFailure::Deterministic(error)),
+    };
+    let now_text = now_rfc3339();
+    let asset_id = uuid::Uuid::new_v4().to_string();
+    let version_id = uuid::Uuid::new_v4().to_string();
+    let file_refs = vec![FileRefView {
+        role: FileRole::Primary,
+        name: record.file_name.clone(),
+        mime: "image/png".to_string(),
+        blob_sha256: finalized.sha256.clone(),
+        size_bytes: finalized.size_bytes,
+    }];
+    let field_source = draft.owner.field_source(&now_text);
+    let created_by = draft.owner.actor_ref();
+    let result = (|| -> Result<Value, ApiError> {
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let item_status: Option<String> = db::map_db(
+            "job item status read",
+            tx.query_row(
+                "SELECT status FROM job_items WHERE job_id = ?1 AND item_index = ?2",
+                params![job.job_id, record.index],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        if item_status.as_deref() != Some("pending") {
+            db::map_db("transaction commit", tx.commit())?;
+            return Ok(Value::Null);
+        }
+        assets::insert_initial_asset(
+            &tx,
+            &asset_id,
+            &version_id,
+            record.asset_class,
+            &record.metadata,
+            &now_text,
+            &created_by,
+            &file_refs,
+            &record.technical_facts,
+            &record.frame_map,
+            &record.sequences,
+            record.default_sequence.as_deref(),
+            &record.frame_structure_summary,
+            &field_source,
+        )?;
+        let resource = format!("asset:{asset_id}");
+        store::insert_audit(
+            &tx,
+            &store::AuditRecord {
+                at: &now_text,
+                principal_kind: Some(&draft.owner.principal_kind),
+                principal_id: Some(&draft.owner.principal_id),
+                session_id: draft.owner.owner_session_id.as_deref(),
+                adapter: draft.owner.adapter.as_deref(),
+                request_id: Some(&job.job_id),
+                command: "assets.import.commit",
+                resource: Some(&resource),
+                result: "ok",
+                error_code: None,
+                detail: json!({
+                    "job_id": job.job_id,
+                    "draft_id": draft.draft_id,
+                    "asset_id": asset_id,
+                    "version_id": version_id,
+                    "index": record.index,
+                    "source": record.source,
+                }),
+            },
+        )
+        .map_err(|error| db::internal_error("audit insert", error))?;
+        let item_result = ImportCommitItemResult {
+            index: record.index,
+            source: record.source.clone(),
+            ok: true,
+            asset_id: Some(asset_id.clone()),
+            version_id: Some(version_id.clone()),
+            error: None,
+        };
+        let item_value = serde_json::to_value(&item_result)
+            .map_err(|error| db::internal_error("job item encode", error))?;
+        jobs::mark_item_succeeded(
+            &tx,
+            &job.job_id,
+            record.index,
+            Some(&asset_id),
+            &item_value,
+            &now_text,
+        )?;
+        fault::trigger("tx.after_authority_writes_before_commit");
+        db::map_db("transaction commit", tx.commit())?;
+        Ok(item_value)
+    })();
+    match result {
+        Ok(_) => {
+            drop(finalized);
+            Ok(())
+        }
+        Err(error) => {
+            let transient = error.code == ErrorCode::Internal;
+            drop(finalized);
+            if transient {
+                Err(ItemFailure::Transient(error))
+            } else {
+                Err(ItemFailure::Deterministic(error))
+            }
+        }
+    }
+}
+
+impl JobRunner for ImportCommitRunner {
+    fn kind(&self) -> &'static str {
+        "import_commit"
+    }
+
+    fn run(&self, state: &CoreState, job: &ClaimedJob) -> Result<Value, ApiError> {
+        let draft = load_runner_draft(state, job)?;
+        let completed = {
+            let conn = state.db.lock();
+            jobs::completed_items(&conn, &job.job_id)?
+        };
+        for record in &draft.items {
+            if completed.contains_key(&record.index) {
+                continue;
+            }
+            match commit_item(state, job, &draft, record) {
+                Ok(()) => {}
+                Err(ItemFailure::Deterministic(error)) => {
+                    record_item_failure(state, &job.job_id, &draft, record, error)?;
+                }
+                Err(ItemFailure::Transient(error)) => return Err(error),
+            }
+        }
+        let completed = {
+            let conn = state.db.lock();
+            jobs::completed_items(&conn, &job.job_id)?
+        };
+        let mut items = Vec::with_capacity(draft.items.len());
+        let mut success_count = 0u32;
+        let mut failure_count = 0u32;
+        for record in &draft.items {
+            let result_value = completed
+                .get(&record.index)
+                .and_then(|row| row.result.clone())
+                .ok_or_else(|| ApiError::new(ErrorCode::Internal, "job item result is missing"))?;
+            let item: ImportCommitItemResult = serde_json::from_value(result_value)
+                .map_err(|error| db::internal_error("job item result decode", error))?;
+            if item.ok {
+                success_count += 1;
+            } else {
+                failure_count += 1;
+            }
+            items.push(item);
+        }
+        let job_result = ImportCommitJobResult {
+            draft_id: draft.draft_id,
+            items,
+            success_count,
+            failure_count,
+        };
+        serde_json::to_value(shiori_api::JobResult::ImportCommit(job_result))
+            .map_err(|error| db::internal_error("job result encode", error))
+    }
+}
+
+/// Purges expired open drafts and committed drafts whose job reached a
+/// terminal state, together with their draft preview rows, inside the
+/// caller's transaction; returns relative preview paths to delete after
+/// commit. Committed drafts stay available while their job is queued,
+/// running or being recovered.
+pub(crate) fn purge_expired_drafts_tx(
+    conn: &Connection,
+    now: i64,
+    now_text: &str,
+) -> Result<Vec<String>, ApiError> {
+    let expired_ids: Vec<String> = {
+        let mut statement = db::map_db(
+            "expired draft select prepare",
+            conn.prepare(
+                "SELECT draft_id FROM import_drafts
+                 WHERE (status = 'open'
+                        AND (expires_epoch <= ?1 OR expires_at <= ?2))
+                    OR (status = 'committed'
+                        AND committed_job_id IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1 FROM jobs j
+                            WHERE j.job_id = import_drafts.committed_job_id
+                              AND j.status IN ('succeeded', 'partial', 'failed', 'cancelled')
+                        ))
+                 ORDER BY draft_id",
+            ),
+        )?;
+        let rows = statement
+            .query_map(params![now, now_text], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("expired draft select", rows)?
+    };
+    let mut paths = Vec::new();
+    for draft_id in expired_ids {
+        let mut statement = db::map_db(
+            "expired draft preview select prepare",
+            conn.prepare("SELECT relative_path FROM draft_previews WHERE draft_id = ?1"),
+        )?;
+        let rows = statement
+            .query_map(params![draft_id], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        paths.extend(db::map_db("expired draft preview select", rows)?);
+        db::map_db(
+            "expired draft preview delete",
+            conn.execute(
+                "DELETE FROM draft_previews WHERE draft_id = ?1",
+                params![draft_id],
+            ),
+        )?;
+        db::map_db(
+            "expired draft delete",
+            conn.execute(
+                "DELETE FROM import_drafts WHERE draft_id = ?1",
+                params![draft_id],
+            ),
+        )?;
+    }
+    Ok(paths)
+}
+
+/// Removes files belonging to expired/committed draft previews from disk.
+pub fn remove_draft_preview_files(library_root: &Path, relative_paths: &[String]) {
+    for relative_path in relative_paths {
+        if relative_path.starts_with("derived/previews/") && !relative_path.contains("..") {
+            let _ = fs::remove_file(library_root.join(relative_path));
+        }
+    }
+}

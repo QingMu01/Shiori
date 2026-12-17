@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "apps/desktop/src-tauri",
+    "crates/shiori-api",
     "crates/shiori-core",
     "crates/shiori-cli",
     "crates/shiori-mcp",

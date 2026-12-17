@@ -1,0 +1,968 @@
+//! Envelope validation, authentication, capability checks and method dispatch.
+
+use rusqlite::params;
+use serde_json::{Map, Value};
+use shiori_api::{
+    ApiError, ApiResponse, Channel, ErrorCode, Event, EventsReadParams, EventsReadResult,
+    SessionWhoAmIResult, ShutdownResult,
+};
+
+use crate::auth::{admin_channel_error, capability_error, method_spec, sha256_hex, tier_allows};
+use crate::db;
+use crate::params;
+use crate::quota;
+use crate::sessions::{self, SessionRow};
+use crate::state::CoreState;
+use crate::store::{self, AuditRecord};
+use crate::time::{now_epoch, now_millis, now_rfc3339};
+
+pub struct DispatchResponse {
+    pub response: ApiResponse,
+    pub close_connection: bool,
+}
+
+pub(crate) enum AuthContext {
+    Admin,
+    Session(Box<SessionRow>),
+}
+
+impl AuthContext {
+    pub(crate) fn is_admin(&self) -> bool {
+        matches!(self, AuthContext::Admin)
+    }
+
+    pub(crate) fn principal(&self) -> shiori_api::PrincipalRef {
+        match self {
+            AuthContext::Admin => sessions::admin_principal_ref(),
+            AuthContext::Session(row) => row.principal.clone(),
+        }
+    }
+
+    pub(crate) fn session(&self) -> Option<&SessionRow> {
+        match self {
+            AuthContext::Admin => None,
+            AuthContext::Session(row) => Some(row.as_ref()),
+        }
+    }
+
+    pub(crate) fn idempotency_principal(&self) -> String {
+        match self {
+            AuthContext::Admin => "admin:local-admin".to_string(),
+            AuthContext::Session(row) => row.session_id.clone(),
+        }
+    }
+
+    pub(crate) fn actor_ref(&self) -> shiori_api::ActorRef {
+        match self {
+            AuthContext::Admin => shiori_api::ActorRef {
+                kind: shiori_api::ActorKind::Human,
+                principal_id: Some(sessions::ADMIN_PRINCIPAL_ID.to_string()),
+                session_id: None,
+            },
+            AuthContext::Session(row) => shiori_api::ActorRef {
+                kind: match row.principal.kind {
+                    shiori_api::PrincipalKind::Ai => shiori_api::ActorKind::Ai,
+                    shiori_api::PrincipalKind::Human => shiori_api::ActorKind::Human,
+                },
+                principal_id: Some(row.principal.id.clone()),
+                session_id: Some(row.session_id.clone()),
+            },
+        }
+    }
+
+    pub(crate) fn field_source(
+        &self,
+        written_at: &str,
+        based_on_version_id: Option<&str>,
+    ) -> shiori_api::FieldSource {
+        let based_on_version_id = based_on_version_id.map(str::to_string);
+        match self {
+            AuthContext::Admin => shiori_api::FieldSource {
+                kind: shiori_api::FieldSourceKind::Admin,
+                principal_id: Some(sessions::ADMIN_PRINCIPAL_ID.to_string()),
+                session_id: None,
+                adapter: None,
+                written_at: written_at.to_string(),
+                based_on_version_id,
+            },
+            AuthContext::Session(row) => shiori_api::FieldSource {
+                kind: match row.principal.kind {
+                    shiori_api::PrincipalKind::Ai => shiori_api::FieldSourceKind::Ai,
+                    shiori_api::PrincipalKind::Human => shiori_api::FieldSourceKind::Human,
+                },
+                principal_id: Some(row.principal.id.clone()),
+                session_id: Some(row.session_id.clone()),
+                adapter: Some(row.adapter.clone()),
+                written_at: written_at.to_string(),
+                based_on_version_id,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn audit_record<'a>(
+        &'a self,
+        at: &'a str,
+        request_id: &'a str,
+        command: &'a str,
+        resource: Option<&'a str>,
+        result: &'a str,
+        error_code: Option<&'a str>,
+        detail: Value,
+    ) -> AuditRecord<'a> {
+        match self {
+            AuthContext::Admin => AuditRecord {
+                at,
+                principal_kind: Some("human"),
+                principal_id: Some(sessions::ADMIN_PRINCIPAL_ID),
+                session_id: None,
+                adapter: None,
+                request_id: Some(request_id),
+                command,
+                resource,
+                result,
+                error_code,
+                detail,
+            },
+            AuthContext::Session(row) => AuditRecord {
+                at,
+                principal_kind: Some(principal_kind_name(row)),
+                principal_id: Some(row.principal.id.as_str()),
+                session_id: Some(row.session_id.as_str()),
+                adapter: Some(row.adapter.as_str()),
+                request_id: Some(request_id),
+                command,
+                resource,
+                result,
+                error_code,
+                detail,
+            },
+        }
+    }
+}
+
+pub fn handle_line(state: &CoreState, channel: Channel, line: &[u8]) -> DispatchResponse {
+    let parsed: Value = match serde_json::from_slice(line) {
+        Ok(value) => value,
+        Err(_) => {
+            return DispatchResponse {
+                response: ApiResponse::failure(
+                    None,
+                    ApiError::new(ErrorCode::InvalidRequest, "request is not valid JSON"),
+                ),
+                close_connection: true,
+            };
+        }
+    };
+    let Some(object) = parsed.as_object() else {
+        return DispatchResponse {
+            response: ApiResponse::failure(
+                None,
+                ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "request envelope must be a JSON object",
+                ),
+            ),
+            close_connection: false,
+        };
+    };
+
+    let id_value = object.get("id");
+    let echo_id = id_value
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && id.chars().count() <= 128)
+        .map(str::to_string);
+
+    let fail = |error: ApiError| DispatchResponse {
+        response: ApiResponse::failure(echo_id.clone(), error),
+        close_connection: false,
+    };
+
+    // Protocol version is checked before anything else so incompatible
+    // clients get a stable upgrade hint.
+    match object.get("protocol_version") {
+        None => {
+            return fail(
+                params::invalid_params("missing field `protocol_version`")
+                    .with_detail("field", "protocol_version")
+                    .with_detail("reason", "missing_field"),
+            );
+        }
+        Some(Value::String(version)) if version == shiori_api::PROTOCOL_VERSION => {}
+        Some(Value::String(_)) => {
+            return fail(
+                params::invalid_params("unsupported protocol version")
+                    .with_detail("reason", "unsupported_protocol_version")
+                    .with_detail(
+                        "supported_protocol_versions",
+                        serde_json::json!([shiori_api::PROTOCOL_VERSION]),
+                    ),
+            );
+        }
+        Some(_) => {
+            return fail(
+                params::invalid_params("protocol_version must be a string")
+                    .with_detail("field", "protocol_version")
+                    .with_detail("reason", "invalid_type"),
+            );
+        }
+    }
+
+    match id_value {
+        None => {
+            return DispatchResponse {
+                response: ApiResponse::failure(
+                    None,
+                    params::invalid_params("missing field `id`")
+                        .with_detail("field", "id")
+                        .with_detail("reason", "missing_field"),
+                ),
+                close_connection: false,
+            };
+        }
+        Some(Value::String(id)) if !id.is_empty() && id.chars().count() <= 128 => {}
+        Some(Value::String(_)) => {
+            return DispatchResponse {
+                response: ApiResponse::failure(
+                    None,
+                    params::invalid_params("id must be 1 to 128 characters")
+                        .with_detail("field", "id")
+                        .with_detail("reason", "out_of_range"),
+                ),
+                close_connection: false,
+            };
+        }
+        Some(_) => {
+            return DispatchResponse {
+                response: ApiResponse::failure(
+                    None,
+                    params::invalid_params("id must be a string")
+                        .with_detail("field", "id")
+                        .with_detail("reason", "invalid_type"),
+                ),
+                close_connection: false,
+            };
+        }
+    }
+
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "protocol_version" | "id" | "method" | "params" | "token" | "idempotency_key"
+        ) {
+            return fail(params::unknown_field(key, "request envelope"));
+        }
+    }
+
+    let Some(Value::String(method)) = object.get("method") else {
+        let error = match object.get("method") {
+            None => params::invalid_params("missing field `method`")
+                .with_detail("field", "method")
+                .with_detail("reason", "missing_field"),
+            Some(Value::String(_)) => params::invalid_params("method must not be empty")
+                .with_detail("field", "method")
+                .with_detail("reason", "invalid_value"),
+            Some(_) => params::invalid_params("method must be a string")
+                .with_detail("field", "method")
+                .with_detail("reason", "invalid_type"),
+        };
+        return fail(error);
+    };
+    if method.is_empty() {
+        return fail(
+            params::invalid_params("method must not be empty")
+                .with_detail("field", "method")
+                .with_detail("reason", "invalid_value"),
+        );
+    }
+    let Some(spec) = method_spec(method) else {
+        return fail(
+            params::invalid_params(format!("unknown method `{method}`"))
+                .with_detail("field", "method")
+                .with_detail("reason", "unknown_method"),
+        );
+    };
+
+    let params_value = match object.get("params") {
+        None => Value::Object(Map::new()),
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(_) => {
+            return fail(
+                params::invalid_params("params must be an object")
+                    .with_detail("field", "params")
+                    .with_detail("reason", "invalid_type"),
+            );
+        }
+    };
+
+    let token = match object.get("token") {
+        None => None,
+        Some(Value::String(token)) => Some(token.clone()),
+        Some(_) => {
+            return fail(
+                params::invalid_params("token must be a string")
+                    .with_detail("field", "token")
+                    .with_detail("reason", "invalid_type"),
+            );
+        }
+    };
+
+    let idempotency_key = match object.get("idempotency_key") {
+        None => None,
+        Some(Value::String(key)) => {
+            let valid = !key.is_empty()
+                && key.chars().count() <= 128
+                && key
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '-'));
+            if !valid {
+                return fail(
+                    params::invalid_params(
+                        "idempotency_key must be 1-128 characters of A-Za-z0-9._:-",
+                    )
+                    .with_detail("field", "idempotency_key")
+                    .with_detail("reason", "invalid_idempotency_key"),
+                );
+            }
+            Some(key.clone())
+        }
+        Some(_) => {
+            return fail(
+                params::invalid_params("idempotency_key must be a string")
+                    .with_detail("field", "idempotency_key")
+                    .with_detail("reason", "invalid_type"),
+            );
+        }
+    };
+
+    let request_id = echo_id.clone().unwrap_or_default();
+    let auth = match authenticate(state, channel, token, method, &request_id) {
+        Ok(auth) => auth,
+        Err(error) => {
+            return DispatchResponse {
+                response: ApiResponse::failure(echo_id, error),
+                close_connection: false,
+            };
+        }
+    };
+
+    if let Some(row) = auth.session()
+        && row.scope_library_id != state.library_id()
+    {
+        return DispatchResponse {
+            response: ApiResponse::failure(
+                echo_id,
+                ApiError::new(
+                    ErrorCode::OutOfScope,
+                    "session scope does not include this library",
+                )
+                .with_detail("reason", "scope_mismatch"),
+            ),
+            close_connection: false,
+        };
+    }
+
+    let capability_check: Result<(), ApiError> = if spec.admin_only && channel == Channel::Data {
+        Err(admin_channel_error(method))
+    } else if !spec.admin_only && channel == Channel::Data {
+        match auth.session() {
+            Some(row) if tier_allows(row.tier, spec.required_tier) => Ok(()),
+            Some(row) => Err(capability_error(spec.required_tier, row.tier, method)),
+            None => Err(capability_error(
+                spec.required_tier,
+                shiori_api::CapabilityTier::ReadOnly,
+                method,
+            )),
+        }
+    } else {
+        Ok(())
+    };
+
+    let (result, audit_written) = match capability_check {
+        Err(error) => (Err(error), false),
+        Ok(()) => {
+            if let Err(error) = enforce_data_quota(state, channel, &auth, method, &params_value) {
+                (Err(error), false)
+            } else if method == "admin.session.issue" && idempotency_key.is_some() {
+                (
+                    Err(params::invalid_params(
+                        "admin.session.issue does not support idempotency_key",
+                    )
+                    .with_detail("field", "idempotency_key")
+                    .with_detail("reason", "idempotency_key_not_supported")),
+                    false,
+                )
+            } else {
+                dispatch_authenticated(
+                    state,
+                    channel,
+                    &auth,
+                    method,
+                    &params_value,
+                    idempotency_key.as_deref(),
+                    &request_id,
+                )
+            }
+        }
+    };
+
+    if channel == Channel::Admin && !audit_written && !is_read_only_ordinary_method(method) {
+        record_admin_audit(state, &auth, method, &params_value, &request_id, &result);
+    }
+
+    let response = match result {
+        Ok(value) => ApiResponse::success(echo_id, value),
+        Err(error) => ApiResponse::failure(echo_id, error),
+    };
+    DispatchResponse {
+        response,
+        close_connection: false,
+    }
+}
+
+fn enforce_data_quota(
+    state: &CoreState,
+    channel: Channel,
+    auth: &AuthContext,
+    method: &str,
+    params_value: &Value,
+) -> Result<(), ApiError> {
+    if channel != Channel::Data {
+        return Ok(());
+    }
+    let Some(session) = auth.session() else {
+        return Ok(());
+    };
+    let quota = &session.quota;
+    // Non-counting checks run first so a request rejected by batch or content
+    // quotas never consumes request-rate counters.
+    quota::enforce_batch_quota(method, params_value, quota)?;
+    if method == "content.read" {
+        quota::enforce_content_quota(params_value, quota)?;
+    }
+    state
+        .quota
+        .check_request(&session.session_id, quota, now_millis())?;
+    Ok(())
+}
+
+fn is_read_only_ordinary_method(method: &str) -> bool {
+    matches!(
+        method,
+        "server.info"
+            | "session.info"
+            | "events.read"
+            | "assets.get"
+            | "assets.search"
+            | "facets.list"
+            | "previews.get"
+            | "previews.read"
+            | "content.read"
+            | "jobs.get"
+    )
+}
+
+fn dispatch_authenticated(
+    state: &CoreState,
+    channel: Channel,
+    auth: &AuthContext,
+    method: &str,
+    params_value: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match method {
+        "server.info" => {
+            let result = state.server_info().and_then(|info| {
+                serde_json::to_value(info).map_err(|error| db::internal_error("encode", error))
+            });
+            (result, false)
+        }
+        "session.info" => (session_info(auth), false),
+        "events.read" => (events_read(state, params_value), false),
+        "admin.server.info" => {
+            let result = state.admin_server_info().and_then(|info| {
+                serde_json::to_value(info).map_err(|error| db::internal_error("encode", error))
+            });
+            (result, false)
+        }
+        "admin.shutdown" => {
+            let result = dispatch_admin_shutdown(state, params_value);
+            (result, false)
+        }
+        "admin.session.issue" => sessions::issue(state, params_value, request_id),
+        "admin.session.list" => sessions::list(state, params_value),
+        "admin.session.refresh" => {
+            sessions::refresh(state, params_value, idempotency_key, request_id)
+        }
+        "admin.session.set_tier" => {
+            sessions::set_tier(state, params_value, idempotency_key, request_id)
+        }
+        "admin.session.revoke" => {
+            sessions::revoke(state, params_value, idempotency_key, request_id)
+        }
+        "admin.import_root.add" => {
+            crate::import_roots::add(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.import_root.list" => crate::import_roots::list(state, params_value),
+        "admin.import_root.remove" => {
+            crate::import_roots::remove(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.maintenance.gc" => {
+            crate::maintenance::gc(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.maintenance.pause_derived" => crate::maintenance::pause_or_resume(
+            state,
+            auth,
+            true,
+            params_value,
+            idempotency_key,
+            request_id,
+        ),
+        "admin.maintenance.resume_derived" => crate::maintenance::pause_or_resume(
+            state,
+            auth,
+            false,
+            params_value,
+            idempotency_key,
+            request_id,
+        ),
+        "assets.import.plan" => {
+            crate::import::plan(state, auth, params_value, idempotency_key, request_id)
+        }
+        "assets.import.commit" => {
+            crate::import::commit(state, auth, params_value, idempotency_key, request_id)
+        }
+        "previews.get" => crate::preview::get(state, params_value),
+        "previews.read" => crate::preview::read(state, auth, params_value),
+        "assets.get" => crate::assets::get(state, params_value),
+        "assets.search" => crate::search::search(state, params_value),
+        "facets.list" => crate::search::facets(state, params_value),
+        "assets.update_metadata" => {
+            crate::assets::update_metadata(state, auth, params_value, idempotency_key, request_id)
+        }
+        "assets.replace_content" => {
+            crate::assets::replace_content(state, auth, params_value, idempotency_key, request_id)
+        }
+        "assets.trash" => crate::assets::lifecycle_batch(
+            state,
+            auth,
+            params_value,
+            idempotency_key,
+            request_id,
+            crate::assets::LifecycleOp::Trash,
+        ),
+        "assets.restore" => crate::assets::lifecycle_batch(
+            state,
+            auth,
+            params_value,
+            idempotency_key,
+            request_id,
+            crate::assets::LifecycleOp::Restore,
+        ),
+        "content.read" => crate::assets::content_read(state, params_value),
+        "jobs.get" => crate::jobs::get(state, auth, params_value),
+        _ => {
+            let _ = channel;
+            (
+                Err(
+                    ApiError::new(ErrorCode::Internal, "method is not implemented")
+                        .with_detail("reason", "not_implemented")
+                        .with_detail("method", method),
+                ),
+                false,
+            )
+        }
+    }
+}
+
+fn dispatch_admin_shutdown(state: &CoreState, params_value: &Value) -> Result<Value, ApiError> {
+    params::check_known_keys(params_value, &[], "shutdown params")?;
+    let _: shiori_api::EmptyParams = params::deserialize(params_value)?;
+    state.shutdown.request();
+    serde_json::to_value(ShutdownResult {
+        shutting_down: true,
+    })
+    .map_err(|error| db::internal_error("encode", error))
+}
+
+fn session_info(auth: &AuthContext) -> Result<Value, ApiError> {
+    let result = match auth {
+        AuthContext::Admin => SessionWhoAmIResult {
+            is_admin: true,
+            principal: auth.principal(),
+            effective_tier: None,
+            session: None,
+        },
+        AuthContext::Session(row) => SessionWhoAmIResult {
+            is_admin: false,
+            principal: row.principal.clone(),
+            effective_tier: Some(row.tier),
+            session: Some(row.info_at(now_epoch())),
+        },
+    };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("encode", error))
+}
+
+fn events_read(state: &CoreState, params_value: &Value) -> Result<Value, ApiError> {
+    params::check_known_keys(params_value, &["after_seq", "limit"], "events.read params")?;
+    let object = params_value
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    let after_seq = params::optional_u64(object, "after_seq")?.unwrap_or(0);
+    let limit = match object.get("limit") {
+        None => shiori_api::DEFAULT_EVENTS_LIMIT,
+        Some(value) => {
+            let Some(raw) = value.as_u64() else {
+                return Err(params::invalid_params("limit must be an integer")
+                    .with_detail("field", "limit")
+                    .with_detail("reason", "invalid_type"));
+            };
+            if raw == 0 || raw > shiori_api::MAX_EVENTS_LIMIT as u64 {
+                return Err(params::invalid_params("limit must be between 1 and 500")
+                    .with_detail("field", "limit")
+                    .with_detail("reason", "out_of_range")
+                    .with_detail("min", 1)
+                    .with_detail("max", shiori_api::MAX_EVENTS_LIMIT));
+            }
+            raw as u32
+        }
+    };
+    let _parsed: EventsReadParams = params::deserialize(params_value)?;
+
+    let (latest_db, oldest, latest_setting) = {
+        let conn = state.db.lock();
+        let (latest_db, oldest) = db::map_db(
+            "events bounds",
+            conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0), COALESCE(MIN(seq), 0) FROM events",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            ),
+        )?;
+        let latest_setting = store::get_setting(&conn, "event_latest_seq")?
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        (
+            latest_db.max(0) as u64,
+            oldest.max(0) as u64,
+            latest_setting,
+        )
+    };
+    let latest = latest_db.max(latest_setting);
+    if latest == 0 {
+        let result = EventsReadResult {
+            events: Vec::new(),
+            next_seq: after_seq,
+            latest_seq: 0,
+            oldest_available_seq: 0,
+            has_more: false,
+            gap: false,
+        };
+        return serde_json::to_value(&result).map_err(|error| db::internal_error("encode", error));
+    }
+    let gap = after_seq < latest && (oldest == 0 || after_seq.saturating_add(1) < oldest);
+    let start = if gap && oldest > 0 {
+        oldest
+    } else {
+        after_seq.saturating_add(1)
+    };
+    let events = if oldest > 0 && start <= latest {
+        let rows = {
+            let conn = state.db.lock();
+            let mut statement = db::map_db(
+                "events query prepare",
+                conn.prepare(
+                    "SELECT seq, event_type, at, data_json FROM events
+                     WHERE seq >= ?1 ORDER BY seq ASC LIMIT ?2",
+                ),
+            )?;
+            let mapped = statement
+                .query_map(params![start as i64, limit], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+            db::map_db("events query", mapped)?
+        };
+        rows.into_iter()
+            .filter_map(|(seq, event_type, at, data_json)| {
+                if seq < 0 {
+                    return None;
+                }
+                let data = serde_json::from_str::<Value>(&data_json).unwrap_or_else(|error| {
+                    crate::log::error(
+                        "event_data_decode_failed",
+                        &[
+                            ("seq", Value::from(seq)),
+                            ("detail", Value::String(error.to_string())),
+                        ],
+                    );
+                    Value::Object(Map::new())
+                });
+                Some(Event {
+                    seq: seq as u64,
+                    event_type,
+                    at,
+                    data,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let next_seq = events.last().map(|event| event.seq).unwrap_or(after_seq);
+    let has_more = !events.is_empty() && next_seq < latest;
+    let result = EventsReadResult {
+        events,
+        next_seq,
+        latest_seq: latest,
+        oldest_available_seq: oldest,
+        has_more,
+        gap,
+    };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("encode", error))
+}
+
+fn authenticate(
+    state: &CoreState,
+    channel: Channel,
+    token: Option<String>,
+    method: &str,
+    request_id: &str,
+) -> Result<AuthContext, ApiError> {
+    match channel {
+        Channel::Admin => {
+            let Some(token) = token else {
+                let error = ApiError::new(ErrorCode::Unauthenticated, "missing token")
+                    .with_detail("reason", "missing_token");
+                audit_auth_failure(state, channel, method, request_id, &error, None);
+                return Err(error);
+            };
+            if constant_time_eq(token.as_bytes(), state.admin_token.as_bytes()) {
+                Ok(AuthContext::Admin)
+            } else {
+                let error = ApiError::new(ErrorCode::Unauthenticated, "invalid token")
+                    .with_detail("reason", "invalid_token");
+                audit_auth_failure(state, channel, method, request_id, &error, None);
+                Err(error)
+            }
+        }
+        Channel::Data => {
+            let Some(token) = token else {
+                let error = ApiError::new(ErrorCode::Unauthenticated, "missing token")
+                    .with_detail("reason", "missing_token");
+                audit_auth_failure(state, channel, method, request_id, &error, None);
+                return Err(error);
+            };
+            let token_hash = sha256_hex(&token);
+            let row = {
+                let conn = state.db.lock();
+                sessions::find_session_by_token_hash(&conn, &token_hash)?
+            };
+            let Some(row) = row else {
+                let error = ApiError::new(ErrorCode::Unauthenticated, "invalid token")
+                    .with_detail("reason", "invalid_token");
+                audit_auth_failure(state, channel, method, request_id, &error, None);
+                return Err(error);
+            };
+            if row.revoked_at.is_some() {
+                let error = ApiError::new(ErrorCode::Unauthenticated, "session revoked")
+                    .with_detail("reason", "session_revoked");
+                audit_auth_failure(state, channel, method, request_id, &error, Some(&row));
+                return Err(error);
+            }
+            if row.expires_epoch <= now_epoch() {
+                let error = ApiError::new(ErrorCode::Unauthenticated, "session expired")
+                    .with_detail("reason", "session_expired");
+                audit_auth_failure(state, channel, method, request_id, &error, Some(&row));
+                return Err(error);
+            }
+            Ok(AuthContext::Session(Box::new(row)))
+        }
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+fn channel_name(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Admin => "admin",
+        Channel::Data => "data",
+    }
+}
+
+fn audit_auth_failure(
+    state: &CoreState,
+    channel: Channel,
+    method: &str,
+    request_id: &str,
+    error: &ApiError,
+    session: Option<&SessionRow>,
+) {
+    let at = now_rfc3339();
+    let reason = error.details.get("reason").cloned().unwrap_or(Value::Null);
+    let record = AuditRecord {
+        at: &at,
+        principal_kind: session.map(principal_kind_name),
+        principal_id: session.map(|row| row.principal.id.as_str()),
+        session_id: session.map(|row| row.session_id.as_str()),
+        adapter: session.map(|row| row.adapter.as_str()),
+        request_id: Some(request_id),
+        command: method,
+        resource: Some("auth"),
+        result: error.code.as_str(),
+        error_code: Some(error.code.as_str()),
+        detail: serde_json::json!({
+            "channel": channel_name(channel),
+            "reason": reason,
+        }),
+    };
+    let conn = state.db.lock();
+    if let Err(db_error) = store::insert_audit(&conn, &record) {
+        crate::log::error(
+            "audit_write_failed",
+            &[
+                ("context", Value::String("auth_failure".to_string())),
+                ("detail", Value::String(db_error.to_string())),
+            ],
+        );
+    }
+}
+
+fn principal_kind_name(row: &SessionRow) -> &'static str {
+    match row.principal.kind {
+        shiori_api::PrincipalKind::Ai => "ai",
+        shiori_api::PrincipalKind::Human => "human",
+    }
+}
+
+fn record_admin_audit(
+    state: &CoreState,
+    auth: &AuthContext,
+    method: &str,
+    params_value: &Value,
+    request_id: &str,
+    result: &Result<Value, ApiError>,
+) {
+    let at = now_rfc3339();
+    let (result_text, error_code, detail) = match result {
+        Ok(value) => {
+            let mut detail = Map::new();
+            detail.insert(
+                "channel".to_string(),
+                Value::String(channel_name(Channel::Admin).to_string()),
+            );
+            if let Some(tier) = value
+                .get("session")
+                .and_then(|session| session.get("tier"))
+                .and_then(Value::as_str)
+            {
+                detail.insert("tier".to_string(), Value::String(tier.to_string()));
+            }
+            (("ok".to_string()), None, Value::Object(detail))
+        }
+        Err(error) => {
+            let mut detail = Map::new();
+            detail.insert(
+                "channel".to_string(),
+                Value::String(channel_name(Channel::Admin).to_string()),
+            );
+            if let Some(reason) = error.details.get("reason") {
+                detail.insert("reason".to_string(), reason.clone());
+            }
+            (
+                error.code.as_str().to_string(),
+                Some(error.code.as_str()),
+                Value::Object(detail),
+            )
+        }
+    };
+    let resource = audit_resource(method, params_value, result);
+    let target_session_id = target_session_id(params_value, result);
+    let record = AuditRecord {
+        at: &at,
+        principal_kind: Some("human"),
+        principal_id: Some(sessions::ADMIN_PRINCIPAL_ID),
+        session_id: target_session_id
+            .as_deref()
+            .or_else(|| auth.session().map(|row| row.session_id.as_str())),
+        adapter: auth.session().map(|row| row.adapter.as_str()),
+        request_id: Some(request_id),
+        command: method,
+        resource: resource.as_deref(),
+        result: &result_text,
+        error_code,
+        detail,
+    };
+    let conn = state.db.lock();
+    if let Err(db_error) = store::insert_audit(&conn, &record) {
+        crate::log::error(
+            "audit_write_failed",
+            &[
+                ("context", Value::String("admin_request".to_string())),
+                ("command", Value::String(method.to_string())),
+                ("detail", Value::String(db_error.to_string())),
+            ],
+        );
+    }
+}
+
+fn target_session_id(params_value: &Value, result: &Result<Value, ApiError>) -> Option<String> {
+    if let Some(session_id) = params_value
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(session_id.to_string());
+    }
+    if let Ok(value) = result
+        && let Some(session_id) = value
+            .get("session")
+            .and_then(|session| session.get("session_id"))
+            .and_then(Value::as_str)
+    {
+        return Some(session_id.to_string());
+    }
+    None
+}
+
+fn audit_resource(
+    method: &str,
+    params_value: &Value,
+    result: &Result<Value, ApiError>,
+) -> Option<String> {
+    if let Some(session_id) = params_value
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(format!("session:{session_id}"));
+    }
+    if let Ok(value) = result
+        && let Some(session_id) = value
+            .get("session")
+            .and_then(|session| session.get("session_id"))
+            .and_then(Value::as_str)
+    {
+        return Some(format!("session:{session_id}"));
+    }
+    match method {
+        "admin.session.list" => Some("sessions".to_string()),
+        "admin.server.info" | "admin.shutdown" => Some("server".to_string()),
+        _ => None,
+    }
+}

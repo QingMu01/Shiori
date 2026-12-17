@@ -1,0 +1,2172 @@
+//! Authoritative asset commands and queries: `assets.get`,
+//! `assets.update_metadata`, `assets.replace_content`, `assets.trash`,
+//! `assets.restore` and `content.read`.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+
+use base64::Engine as _;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use shiori_api::{
+    ActorRef, ApiError, AssetClass, AssetGetItemResult, AssetGetRequest, AssetView,
+    AssetsGetResult, BatchStatus, ContentReadParams, ContentReadResult, DEFAULT_CONTENT_READ_BYTES,
+    ErrorCode, FieldSource, FileRefView, FileRole, FrameMapView, FrameStructureMode,
+    FrameStructureSpec, FrameStructureSummary, IDEMPOTENCY_RETENTION_SECONDS, LifecycleBatchParams,
+    LifecycleBatchResult, LifecycleInfo, LifecycleItemRequest, LifecycleItemResult,
+    LifecycleItemStatus, LifecycleState, MAX_BATCH_ITEMS, MAX_CONTENT_READ_BYTES, MetadataChange,
+    MetadataFields, MetadataRevisionEntry, MetadataView, PlannedVersion, ReplaceContentParams,
+    ReplaceContentResult, SequenceView, TRASH_RETENTION_SECONDS, TechnicalFacts,
+    UpdateMetadataItemResult, UpdateMetadataItemStatus, UpdateMetadataResult, VersionOrigin,
+    VersionView,
+};
+
+use crate::blob::{self, PlacedBlob};
+use crate::db;
+use crate::dispatch::AuthContext;
+use crate::fault;
+use crate::frames::{self, NormalizedFrameStructure};
+use crate::metadata::{self, ParsedPatch};
+use crate::params;
+use crate::state::CoreState;
+use crate::store;
+use crate::time::{format_epoch, now_epoch, now_rfc3339};
+
+pub fn not_found_error() -> ApiError {
+    ApiError::new(ErrorCode::NotFound, "resource not found")
+}
+
+fn asset_not_active_error() -> ApiError {
+    ApiError::new(ErrorCode::Conflict, "asset is not active")
+        .with_detail("reason", "asset_not_active")
+}
+
+pub fn role_as_str(role: FileRole) -> &'static str {
+    match role {
+        FileRole::Primary => "primary",
+        FileRole::Attachment => "attachment",
+        FileRole::AtlasMetadata => "atlas_metadata",
+        FileRole::Texture => "texture",
+        FileRole::Skeleton => "skeleton",
+        FileRole::Other => "other",
+    }
+}
+
+pub fn parse_role(value: &str) -> Option<FileRole> {
+    match value {
+        "primary" => Some(FileRole::Primary),
+        "attachment" => Some(FileRole::Attachment),
+        "atlas_metadata" => Some(FileRole::AtlasMetadata),
+        "texture" => Some(FileRole::Texture),
+        "skeleton" => Some(FileRole::Skeleton),
+        "other" => Some(FileRole::Other),
+        _ => None,
+    }
+}
+
+pub fn asset_class_as_str(class: AssetClass) -> &'static str {
+    match class {
+        AssetClass::StaticImage => "static_image",
+        AssetClass::FrameSequence => "frame_sequence",
+    }
+}
+
+pub fn parse_asset_class(value: &str) -> Option<AssetClass> {
+    match value {
+        "static_image" => Some(AssetClass::StaticImage),
+        "frame_sequence" => Some(AssetClass::FrameSequence),
+        _ => None,
+    }
+}
+
+pub fn origin_as_str(origin: VersionOrigin) -> &'static str {
+    match origin {
+        VersionOrigin::Import => "import",
+        VersionOrigin::ReplaceContent => "replace_content",
+        VersionOrigin::Restore => "restore",
+        VersionOrigin::StructureUpdate => "structure_update",
+    }
+}
+
+pub fn parse_origin(value: &str) -> Option<VersionOrigin> {
+    match value {
+        "import" => Some(VersionOrigin::Import),
+        "replace_content" => Some(VersionOrigin::ReplaceContent),
+        "restore" => Some(VersionOrigin::Restore),
+        "structure_update" => Some(VersionOrigin::StructureUpdate),
+        _ => None,
+    }
+}
+
+pub fn lifecycle_as_str(state: LifecycleState) -> &'static str {
+    match state {
+        LifecycleState::Active => "active",
+        LifecycleState::Trashed => "trashed",
+        LifecycleState::Purged => "purged",
+    }
+}
+
+pub fn parse_lifecycle(value: &str) -> Option<LifecycleState> {
+    match value {
+        "active" => Some(LifecycleState::Active),
+        "trashed" => Some(LifecycleState::Trashed),
+        "purged" => Some(LifecycleState::Purged),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AssetRow {
+    pub asset_id: String,
+    pub asset_class: AssetClass,
+    pub lifecycle: LifecycleState,
+    pub placement_path: String,
+    pub current_version_id: Option<String>,
+    pub metadata_revision: u64,
+    pub metadata: MetadataFields,
+    pub created_at: String,
+    pub updated_at: String,
+    pub trashed_at: Option<String>,
+    pub purge_after: Option<String>,
+    pub purge_after_epoch: Option<i64>,
+}
+
+impl AssetRow {
+    pub fn lifecycle_info(&self) -> LifecycleInfo {
+        LifecycleInfo {
+            status: self.lifecycle,
+            trashed_at: self.trashed_at.clone(),
+            purge_after: self.purge_after.clone(),
+        }
+    }
+
+    pub fn active_or_trashed(&self) -> Result<(), ApiError> {
+        match self.lifecycle {
+            LifecycleState::Purged => Err(not_found_error()),
+            LifecycleState::Active => Ok(()),
+            LifecycleState::Trashed => Ok(()),
+        }
+    }
+}
+
+const ASSET_COLUMNS: &str = "asset_id, asset_class, lifecycle, placement_path, current_version_id, \
+metadata_revision, title, summary, description, category, series, applicable_scenes_json, \
+avoid_scenes_json, notes, tags_json, created_at, updated_at, trashed_at, purge_after, \
+purge_after_epoch";
+
+pub fn load_asset(conn: &Connection, asset_id: &str) -> Result<Option<AssetRow>, ApiError> {
+    let sql = format!("SELECT {ASSET_COLUMNS} FROM assets WHERE asset_id = ?1");
+    let row = db::map_db(
+        "asset lookup",
+        conn.query_row(&sql, params![asset_id], |row| {
+            let asset_class_text: String = row.get(1)?;
+            let lifecycle_text: String = row.get(2)?;
+            let scenes_a: String = row.get(11)?;
+            let scenes_b: String = row.get(12)?;
+            let tags_json: String = row.get(14)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                asset_class_text,
+                lifecycle_text,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                scenes_a,
+                scenes_b,
+                row.get::<_, Option<String>>(13)?,
+                tags_json,
+                row.get::<_, String>(15)?,
+                row.get::<_, String>(16)?,
+                row.get::<_, Option<String>>(17)?,
+                row.get::<_, Option<String>>(18)?,
+                row.get::<_, Option<i64>>(19)?,
+            ))
+        })
+        .optional(),
+    )?;
+    let Some((
+        asset_id,
+        asset_class_text,
+        lifecycle_text,
+        placement_path,
+        current_version_id,
+        metadata_revision,
+        title,
+        summary,
+        description,
+        category,
+        series,
+        applicable_scenes_json,
+        avoid_scenes_json,
+        notes,
+        tags_json,
+        created_at,
+        updated_at,
+        trashed_at,
+        purge_after,
+        purge_after_epoch,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let Some(asset_class) = parse_asset_class(&asset_class_text) else {
+        return Err(ApiError::new(ErrorCode::Internal, "invalid asset class"));
+    };
+    let Some(lifecycle) = parse_lifecycle(&lifecycle_text) else {
+        return Err(ApiError::new(ErrorCode::Internal, "invalid lifecycle"));
+    };
+    let parse_list = |text: String| -> Result<Vec<String>, ApiError> {
+        serde_json::from_str::<Vec<String>>(&text)
+            .map_err(|error| db::internal_error("metadata list decode", error))
+    };
+    Ok(Some(AssetRow {
+        asset_id,
+        asset_class,
+        lifecycle,
+        placement_path,
+        current_version_id,
+        metadata_revision: metadata_revision.max(0) as u64,
+        metadata: MetadataFields {
+            title,
+            summary,
+            description,
+            category,
+            series,
+            applicable_scenes: parse_list(applicable_scenes_json)?,
+            avoid_scenes: parse_list(avoid_scenes_json)?,
+            notes,
+            tags: parse_list(tags_json)?,
+        },
+        created_at,
+        updated_at,
+        trashed_at,
+        purge_after,
+        purge_after_epoch,
+    }))
+}
+
+#[derive(Debug, Clone)]
+pub struct VersionRow {
+    pub version_id: String,
+    pub asset_id: String,
+    pub version_number: u32,
+    pub origin: VersionOrigin,
+    pub created_at: String,
+    pub created_by: ActorRef,
+    pub file_refs: Vec<FileRefView>,
+    pub technical_facts: TechnicalFacts,
+    pub frame_map: FrameMapView,
+    pub sequences: Vec<SequenceView>,
+    pub default_sequence: Option<String>,
+    pub summary: FrameStructureSummary,
+}
+
+impl VersionRow {
+    pub fn view(&self) -> VersionView {
+        VersionView {
+            version_id: self.version_id.clone(),
+            asset_id: self.asset_id.clone(),
+            version_number: self.version_number,
+            origin: self.origin,
+            created_at: self.created_at.clone(),
+            created_by: self.created_by.clone(),
+            file_refs: self.file_refs.clone(),
+            technical_facts: self.technical_facts.clone(),
+            frame_map: self.frame_map.clone(),
+            sequences: self.sequences.clone(),
+            default_sequence: self.default_sequence.clone(),
+            frame_structure_summary: self.summary.clone(),
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<VersionRow>, ApiError> {
+    let row: Option<(
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+    )> = db::map_db(
+        "version lookup",
+        conn.query_row(
+            "SELECT version_id, asset_id, version_number, origin, created_at,
+                    created_by_json, technical_facts_json, frame_map_json, sequences_json,
+                    default_sequence, frame_structure_summary_json
+             FROM asset_versions WHERE version_id = ?1",
+            params![version_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                ))
+            },
+        )
+        .optional(),
+    )?;
+    let Some((
+        version_id,
+        asset_id,
+        version_number,
+        origin_text,
+        created_at,
+        created_by_json,
+        technical_facts_json,
+        frame_map_json,
+        sequences_json,
+        default_sequence,
+        summary_json,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let Some(origin) = parse_origin(&origin_text) else {
+        return Err(ApiError::new(ErrorCode::Internal, "invalid version origin"));
+    };
+    let created_by: ActorRef = serde_json::from_str(&created_by_json)
+        .map_err(|error| db::internal_error("version created_by decode", error))?;
+    let technical_facts: TechnicalFacts = serde_json::from_str(&technical_facts_json)
+        .map_err(|error| db::internal_error("version facts decode", error))?;
+    let frame_map: FrameMapView = serde_json::from_str(&frame_map_json)
+        .map_err(|error| db::internal_error("version frame_map decode", error))?;
+    let sequences: Vec<SequenceView> = serde_json::from_str(&sequences_json)
+        .map_err(|error| db::internal_error("version sequences decode", error))?;
+    let summary: FrameStructureSummary = serde_json::from_str(&summary_json)
+        .map_err(|error| db::internal_error("version summary decode", error))?;
+    let mut statement = db::map_db(
+        "file refs prepare",
+        conn.prepare(
+            "SELECT role, name, mime, blob_sha256, size_bytes
+             FROM version_file_refs WHERE version_id = ?1 ORDER BY ordinal ASC, role ASC",
+        ),
+    )?;
+    let ref_rows = statement
+        .query_map(params![version_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let ref_rows = db::map_db("file refs query", ref_rows)?;
+    let mut file_refs = Vec::with_capacity(ref_rows.len());
+    for (role_text, name, mime, blob_sha256, size_bytes) in ref_rows {
+        let Some(role) = parse_role(&role_text) else {
+            return Err(ApiError::new(ErrorCode::Internal, "invalid file role"));
+        };
+        file_refs.push(FileRefView {
+            role,
+            name,
+            mime,
+            blob_sha256,
+            size_bytes: size_bytes.max(0) as u64,
+        });
+    }
+    Ok(Some(VersionRow {
+        version_id,
+        asset_id,
+        version_number: version_number.max(0) as u32,
+        origin,
+        created_at,
+        created_by,
+        file_refs,
+        technical_facts,
+        frame_map,
+        sequences,
+        default_sequence,
+        summary,
+    }))
+}
+
+fn load_metadata_view(conn: &Connection, asset: &AssetRow) -> Result<MetadataView, ApiError> {
+    let mut field_sources = BTreeMap::new();
+    {
+        let mut statement = db::map_db(
+            "field sources prepare",
+            conn.prepare(
+                "SELECT field, source_json FROM metadata_field_sources
+                 WHERE asset_id = ?1 ORDER BY field ASC",
+            ),
+        )?;
+        let rows = statement
+            .query_map(params![asset.asset_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        for (field, source_json) in db::map_db("field sources query", rows)? {
+            let source: FieldSource = serde_json::from_str(&source_json)
+                .map_err(|error| db::internal_error("field source decode", error))?;
+            field_sources.insert(field, source);
+        }
+    }
+    let mut history = Vec::new();
+    {
+        let mut statement = db::map_db(
+            "history prepare",
+            conn.prepare(
+                "SELECT revision, at, source_json, changes_json FROM metadata_history
+                 WHERE asset_id = ?1 ORDER BY revision ASC",
+            ),
+        )?;
+        let rows = statement
+            .query_map(params![asset.asset_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        for (revision, at, source_json, changes_json) in db::map_db("history query", rows)? {
+            let source: FieldSource = serde_json::from_str(&source_json)
+                .map_err(|error| db::internal_error("history source decode", error))?;
+            let changes: Vec<MetadataChange> = serde_json::from_str(&changes_json)
+                .map_err(|error| db::internal_error("history changes decode", error))?;
+            history.push(MetadataRevisionEntry {
+                revision: revision.max(0) as u64,
+                at,
+                source,
+                changes,
+            });
+        }
+    }
+    Ok(MetadataView {
+        revision: asset.metadata_revision,
+        fields: asset.metadata.clone(),
+        field_sources,
+        history,
+    })
+}
+
+fn load_asset_view(
+    conn: &Connection,
+    asset: &AssetRow,
+    selected_version_id: &str,
+) -> Result<AssetView, ApiError> {
+    let Some(current_version_id) = &asset.current_version_id else {
+        return Err(not_found_error());
+    };
+    let Some(version) = load_version(conn, selected_version_id)? else {
+        return Err(not_found_error());
+    };
+    if version.asset_id != asset.asset_id {
+        return Err(not_found_error());
+    }
+    let metadata = load_metadata_view(conn, asset)?;
+    Ok(AssetView {
+        asset_id: asset.asset_id.clone(),
+        asset_class: asset.asset_class,
+        lifecycle: asset.lifecycle_info(),
+        placement: shiori_api::Placement {
+            path: asset.placement_path.clone(),
+        },
+        current_version_id: current_version_id.clone(),
+        selected_version_id: selected_version_id.to_string(),
+        metadata_revision: asset.metadata_revision,
+        metadata,
+        version: version.view(),
+        created_at: asset.created_at.clone(),
+        updated_at: asset.updated_at.clone(),
+    })
+}
+
+fn stale_version_error(conn: &Connection, asset_id: &str, current_version_id: &str) -> ApiError {
+    let version_number: i64 = conn
+        .query_row(
+            "SELECT version_number FROM asset_versions WHERE version_id = ?1",
+            params![current_version_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    ApiError::new(ErrorCode::StaleVersion, "asset version changed").with_detail(
+        "current",
+        json!({
+            "asset_id": asset_id,
+            "current_version_id": current_version_id,
+            "version_number": version_number.max(0),
+        }),
+    )
+}
+
+fn stale_revision_error(conn: &Connection, asset: &AssetRow) -> Result<ApiError, ApiError> {
+    let metadata = load_metadata_view(conn, asset)?;
+    let metadata_value = serde_json::to_value(&metadata)
+        .map_err(|error| db::internal_error("metadata encode", error))?;
+    Ok(
+        ApiError::new(ErrorCode::StaleRevision, "metadata revision changed").with_detail(
+            "current",
+            json!({
+                "metadata_revision": asset.metadata_revision,
+                "metadata": metadata_value,
+            }),
+        ),
+    )
+}
+
+fn validate_batch_items(
+    values: &Value,
+    allowed_keys: &[&str],
+    context: &str,
+) -> Result<Vec<Value>, ApiError> {
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    for key in object.keys() {
+        if !allowed_keys.contains(&key.as_str()) {
+            return Err(params::unknown_field(key, context));
+        }
+    }
+    let Some(items_value) = object.get("items") else {
+        return Err(params::invalid_params("missing field `items`")
+            .with_detail("field", "items")
+            .with_detail("reason", "missing_field"));
+    };
+    let Value::Array(items) = items_value else {
+        return Err(params::invalid_params("items must be an array")
+            .with_detail("field", "items")
+            .with_detail("reason", "invalid_type"));
+    };
+    if items.is_empty() {
+        return Err(params::invalid_params("items must not be empty")
+            .with_detail("field", "items")
+            .with_detail("reason", "empty_batch"));
+    }
+    if items.len() > MAX_BATCH_ITEMS {
+        return Err(params::invalid_params("batch exceeds maximum item count")
+            .with_detail("field", "items")
+            .with_detail("reason", "batch_too_large")
+            .with_detail("max_items", MAX_BATCH_ITEMS));
+    }
+    Ok(items.clone())
+}
+
+fn batch_status(success_count: u32, failure_count: u32) -> BatchStatus {
+    if failure_count == 0 {
+        BatchStatus::Succeeded
+    } else if success_count == 0 {
+        BatchStatus::Failed
+    } else {
+        BatchStatus::Partial
+    }
+}
+
+// ---------------------------------------------------------------------------
+// assets.get
+// ---------------------------------------------------------------------------
+
+pub fn get(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
+    match get_inner(state, values) {
+        Ok(value) => (Ok(value), false),
+        Err(error) => (Err(error), false),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
+    let items_raw = validate_batch_items(values, &["items"], "assets.get params")?;
+    let mut requests: Vec<(String, Result<(String, Option<String>), ApiError>)> =
+        Vec::with_capacity(items_raw.len());
+    for raw in &items_raw {
+        let Some(object) = raw.as_object() else {
+            let error = params::invalid_params("item must be an object")
+                .with_detail("field", "items")
+                .with_detail("reason", "invalid_type");
+            requests.push((String::new(), Err(error)));
+            continue;
+        };
+        for key in object.keys() {
+            if !matches!(key.as_str(), "asset_id" | "version_id") {
+                return Err(params::unknown_field(key, "assets.get item"));
+            }
+        }
+        let display_id = object
+            .get("asset_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let parsed_item = (|| -> Result<(String, Option<String>), ApiError> {
+            let asset_id_value = object.get("asset_id").ok_or_else(|| {
+                params::invalid_params("missing field `asset_id`")
+                    .with_detail("field", "asset_id")
+                    .with_detail("reason", "missing_field")
+            })?;
+            let asset_id = params::require_string(asset_id_value, "asset_id", false)?.to_string();
+            let version_id = match object.get("version_id") {
+                None => None,
+                Some(value) => {
+                    Some(params::require_string(value, "version_id", false)?.to_string())
+                }
+            };
+            let _: AssetGetRequest = params::deserialize(raw)?;
+            Ok((asset_id, version_id))
+        })();
+        requests.push((display_id, parsed_item));
+    }
+
+    let mut results = Vec::with_capacity(requests.len());
+    let mut success_count = 0u32;
+    let mut failure_count = 0u32;
+    {
+        let conn = state.db.lock();
+        for (display_id, parsed_item) in requests {
+            let outcome = match parsed_item {
+                Err(error) => Err(error),
+                Ok((asset_id, version_id)) => (|| -> Result<AssetView, ApiError> {
+                    let asset = load_asset(&conn, &asset_id)?.ok_or_else(not_found_error)?;
+                    if asset.lifecycle == LifecycleState::Purged {
+                        return Err(not_found_error());
+                    }
+                    let selected = match version_id {
+                        Some(id) => id,
+                        None => asset
+                            .current_version_id
+                            .clone()
+                            .ok_or_else(not_found_error)?,
+                    };
+                    load_asset_view(&conn, &asset, &selected)
+                })(),
+            };
+            match outcome {
+                Ok(asset) => {
+                    success_count += 1;
+                    results.push(AssetGetItemResult {
+                        asset_id: display_id,
+                        ok: true,
+                        error: None,
+                        asset: Some(asset),
+                    });
+                }
+                Err(error) => {
+                    failure_count += 1;
+                    results.push(AssetGetItemResult {
+                        asset_id: display_id,
+                        ok: false,
+                        error: Some(error),
+                        asset: None,
+                    });
+                }
+            }
+        }
+    }
+    let result = AssetsGetResult {
+        items: results,
+        success_count,
+        failure_count,
+        status: batch_status(success_count, failure_count),
+    };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+}
+
+// ---------------------------------------------------------------------------
+// assets.update_metadata
+// ---------------------------------------------------------------------------
+
+struct UpdateMetadataPrep {
+    asset_id: String,
+    expected_revision: u64,
+    expected_version: Option<String>,
+    patch: Result<ParsedPatch, ApiError>,
+}
+
+pub(crate) fn update_metadata(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match update_metadata_inner(state, auth, values, idempotency_key, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn update_metadata_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "assets.update_metadata";
+    let prep = parse_update_metadata(values)?;
+    let dry_run = prep.0;
+    let items = prep.1;
+
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let principal = auth.idempotency_principal();
+    let hash = store::params_hash(values);
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    if !dry_run
+        && let Some(key) = idempotency_key
+        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+    {
+        db::map_db("transaction commit", tx.commit())?;
+        drop(conn);
+        return Ok(replayed);
+    }
+
+    let mut results = Vec::with_capacity(items.len());
+    let mut success_count = 0u32;
+    let mut failure_count = 0u32;
+    let mut any_changed = false;
+
+    for item in items {
+        let result = process_update_metadata_item(
+            &tx,
+            auth,
+            &item,
+            dry_run,
+            &now_text,
+            request_id,
+            &mut any_changed,
+        )?;
+        if result.ok {
+            success_count += 1;
+        } else {
+            failure_count += 1;
+        }
+        results.push(result);
+    }
+
+    let result = UpdateMetadataResult {
+        dry_run,
+        items: results,
+        success_count,
+        failure_count,
+        status: batch_status(success_count, failure_count),
+    };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("result encode", error))?;
+
+    if !dry_run {
+        if any_changed {
+            store::bump_index_generation(&tx)?;
+        }
+        if any_changed || idempotency_key.is_some() {
+            if let Some(key) = idempotency_key {
+                store::record_idempotency(
+                    &tx,
+                    &principal,
+                    METHOD,
+                    key,
+                    &hash,
+                    &value,
+                    &now_text,
+                    now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+                )?;
+            }
+            if any_changed {
+                fault::trigger("tx.after_authority_writes_before_commit");
+            }
+            db::map_db("transaction commit", tx.commit())?;
+            drop(conn);
+            fault::trigger("response.after_commit_before_send");
+        } else {
+            // Unchanged metadata writes neither audit nor history.
+            drop(tx);
+        }
+    } else {
+        drop(tx);
+    }
+    Ok(value)
+}
+
+fn parse_update_metadata(values: &Value) -> Result<(bool, Vec<UpdateMetadataPrep>), ApiError> {
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "dry_run" | "items") {
+            return Err(params::unknown_field(key, "assets.update_metadata params"));
+        }
+    }
+    let dry_run = params::optional_bool(object, "dry_run")?.unwrap_or(false);
+    let raw_items = validate_batch_items(
+        values,
+        &["dry_run", "items"],
+        "assets.update_metadata params",
+    )?;
+    let mut items = Vec::with_capacity(raw_items.len());
+    for raw in raw_items {
+        let Some(item) = raw.as_object() else {
+            return Err(params::invalid_params("item must be an object")
+                .with_detail("field", "items")
+                .with_detail("reason", "invalid_type"));
+        };
+        for key in item.keys() {
+            if !matches!(
+                key.as_str(),
+                "asset_id" | "expected_metadata_revision" | "expected_version" | "patch"
+            ) {
+                return Err(params::unknown_field(key, "assets.update_metadata item"));
+            }
+        }
+        let asset_id_value = item.get("asset_id").ok_or_else(|| {
+            params::invalid_params("missing field `asset_id`")
+                .with_detail("field", "asset_id")
+                .with_detail("reason", "missing_field")
+        })?;
+        let asset_id = params::require_string(asset_id_value, "asset_id", false)?.to_string();
+        let revision_value = item.get("expected_metadata_revision").ok_or_else(|| {
+            params::invalid_params("missing field `expected_metadata_revision`")
+                .with_detail("field", "expected_metadata_revision")
+                .with_detail("reason", "missing_field")
+        })?;
+        let Some(expected_revision) = revision_value.as_u64() else {
+            return Err(params::invalid_params(
+                "expected_metadata_revision must be a non-negative integer",
+            )
+            .with_detail("field", "expected_metadata_revision")
+            .with_detail("reason", "invalid_type"));
+        };
+        let expected_version = match item.get("expected_version") {
+            None => None,
+            Some(value) => {
+                Some(params::require_string(value, "expected_version", false)?.to_string())
+            }
+        };
+        let patch = match item.get("patch") {
+            None => Err(params::invalid_params("missing field `patch`")
+                .with_detail("field", "patch")
+                .with_detail("reason", "missing_field")),
+            Some(raw_patch) => metadata::parse_patch(raw_patch),
+        };
+        items.push(UpdateMetadataPrep {
+            asset_id,
+            expected_revision,
+            expected_version,
+            patch,
+        });
+    }
+    Ok((dry_run, items))
+}
+
+fn process_update_metadata_item(
+    conn: &Connection,
+    auth: &AuthContext,
+    item: &UpdateMetadataPrep,
+    dry_run: bool,
+    now_text: &str,
+    request_id: &str,
+    any_changed: &mut bool,
+) -> Result<UpdateMetadataItemResult, ApiError> {
+    let failed = |error: ApiError| UpdateMetadataItemResult {
+        asset_id: item.asset_id.clone(),
+        ok: false,
+        error: Some(error),
+        applied: false,
+        status: UpdateMetadataItemStatus::Failed,
+        changed_fields: Vec::new(),
+        metadata_revision: None,
+        metadata: None,
+    };
+    let parsed_patch = match &item.patch {
+        Ok(patch) => patch,
+        Err(error) => return Ok(failed(error.clone())),
+    };
+    let Some(asset) = load_asset(conn, &item.asset_id)? else {
+        return Ok(failed(not_found_error()));
+    };
+    match asset.lifecycle {
+        LifecycleState::Purged => return Ok(failed(not_found_error())),
+        LifecycleState::Trashed => return Ok(failed(asset_not_active_error())),
+        LifecycleState::Active => {}
+    }
+    if asset.metadata_revision != item.expected_revision {
+        return Ok(failed(stale_revision_error(conn, &asset)?));
+    }
+    if let Some(expected_version) = &item.expected_version {
+        let current = asset.current_version_id.as_deref().unwrap_or("");
+        if expected_version != current {
+            return Ok(failed(stale_version_error(conn, &asset.asset_id, current)));
+        }
+    }
+    let applied = match metadata::apply_patch(&asset.metadata, parsed_patch) {
+        Ok(applied) => applied,
+        Err(error) => return Ok(failed(error)),
+    };
+    if applied.changes.is_empty() {
+        let metadata = load_metadata_view(conn, &asset)?;
+        let status = if dry_run {
+            UpdateMetadataItemStatus::WouldUnchanged
+        } else {
+            UpdateMetadataItemStatus::Unchanged
+        };
+        return Ok(UpdateMetadataItemResult {
+            asset_id: item.asset_id.clone(),
+            ok: true,
+            error: None,
+            applied: false,
+            status,
+            changed_fields: Vec::new(),
+            metadata_revision: Some(asset.metadata_revision),
+            metadata: Some(metadata),
+        });
+    }
+    if dry_run {
+        let metadata = load_metadata_view(conn, &asset)?;
+        return Ok(UpdateMetadataItemResult {
+            asset_id: item.asset_id.clone(),
+            ok: true,
+            error: None,
+            applied: false,
+            status: UpdateMetadataItemStatus::WouldUpdate,
+            changed_fields: applied.changed_fields,
+            metadata_revision: Some(asset.metadata_revision),
+            metadata: Some(metadata),
+        });
+    }
+
+    let new_revision = asset.metadata_revision + 1;
+    let source = auth.field_source(now_text, item.expected_version.as_deref());
+    let source_json = serde_json::to_string(&source)
+        .map_err(|error| db::internal_error("field source encode", error))?;
+    let changes_json = serde_json::to_string(&applied.changes)
+        .map_err(|error| db::internal_error("metadata changes encode", error))?;
+    let new_fields = &applied.fields;
+    db::map_db(
+        "asset metadata update",
+        conn.execute(
+            "UPDATE assets SET
+                title = ?1, summary = ?2, description = ?3, category = ?4, series = ?5,
+                applicable_scenes_json = ?6, avoid_scenes_json = ?7, notes = ?8, tags_json = ?9,
+                metadata_revision = ?10, updated_at = ?11
+             WHERE asset_id = ?12",
+            params![
+                new_fields.title,
+                new_fields.summary,
+                new_fields.description,
+                new_fields.category,
+                new_fields.series,
+                serde_json::to_string(&new_fields.applicable_scenes)
+                    .map_err(|error| db::internal_error("scene encode", error))?,
+                serde_json::to_string(&new_fields.avoid_scenes)
+                    .map_err(|error| db::internal_error("scene encode", error))?,
+                new_fields.notes,
+                serde_json::to_string(&new_fields.tags)
+                    .map_err(|error| db::internal_error("tags encode", error))?,
+                new_revision as i64,
+                now_text,
+                item.asset_id,
+            ],
+        ),
+    )?;
+    for field in &applied.changed_fields {
+        db::map_db(
+            "field source upsert",
+            conn.execute(
+                "INSERT INTO metadata_field_sources(asset_id, field, source_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(asset_id, field) DO UPDATE SET source_json = excluded.source_json",
+                params![item.asset_id, field, source_json],
+            ),
+        )?;
+    }
+    db::map_db(
+        "metadata history insert",
+        conn.execute(
+            "INSERT INTO metadata_history(asset_id, revision, at, source_json, changes_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                item.asset_id,
+                new_revision as i64,
+                now_text,
+                source_json,
+                changes_json
+            ],
+        ),
+    )?;
+
+    let resource = format!("asset:{}", item.asset_id);
+    store::insert_audit(
+        conn,
+        &auth.audit_record(
+            now_text,
+            request_id,
+            "assets.update_metadata",
+            Some(&resource),
+            "ok",
+            None,
+            json!({
+                "previous_metadata_revision": asset.metadata_revision,
+                "metadata_revision": new_revision,
+                "changed_fields": applied.changed_fields,
+            }),
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    store::insert_outbox(
+        conn,
+        "derived.metadata_stats",
+        &json!({ "asset_id": item.asset_id, "metadata_revision": new_revision }),
+        now_text,
+    )
+    .map_err(|error| db::internal_error("outbox insert", error))?;
+    store::insert_event(
+        conn,
+        "asset.metadata_updated",
+        now_text,
+        &json!({
+            "asset_id": item.asset_id,
+            "metadata_revision": new_revision,
+            "previous_revision": asset.metadata_revision,
+            "changed_fields": applied.changed_fields,
+        }),
+    )
+    .map_err(|error| db::internal_error("event insert", error))?;
+
+    let mut updated_asset = asset.clone();
+    updated_asset.metadata = applied.fields;
+    updated_asset.metadata_revision = new_revision;
+    updated_asset.updated_at = now_text.to_string();
+    let metadata = load_metadata_view(conn, &updated_asset)?;
+    *any_changed = true;
+    Ok(UpdateMetadataItemResult {
+        asset_id: item.asset_id.clone(),
+        ok: true,
+        error: None,
+        applied: true,
+        status: UpdateMetadataItemStatus::Updated,
+        changed_fields: applied.changed_fields,
+        metadata_revision: Some(new_revision),
+        metadata: Some(metadata),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// assets.replace_content
+// ---------------------------------------------------------------------------
+
+pub(crate) fn replace_content(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match replace_content_inner(state, auth, values, idempotency_key, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+struct ReplacePrecheck {
+    current_version_id: String,
+    root_path: String,
+}
+
+fn replace_content_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "assets.replace_content";
+    let parsed = parse_replace_content(values)?;
+    let dry_run = parsed.dry_run;
+
+    // Short pre-check: idempotency replay and fast conflict reporting before
+    // expensive file copies and decoding.
+    let precheck: ReplacePrecheck = {
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let now = now_epoch();
+        if !dry_run
+            && let Some(key) = idempotency_key
+            && let Some(replayed) = store::check_idempotency(
+                &tx,
+                &auth.idempotency_principal(),
+                METHOD,
+                key,
+                &store::params_hash(values),
+                now,
+            )?
+        {
+            db::map_db("transaction commit", tx.commit())?;
+            return Ok(replayed);
+        }
+        let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
+        match asset.lifecycle {
+            LifecycleState::Purged => return Err(not_found_error()),
+            LifecycleState::Trashed => return Err(asset_not_active_error()),
+            LifecycleState::Active => {}
+        }
+        let current_version_id = asset
+            .current_version_id
+            .clone()
+            .ok_or_else(not_found_error)?;
+        if current_version_id != parsed.expected_version {
+            return Err(stale_version_error(
+                &tx,
+                &asset.asset_id,
+                &current_version_id,
+            ));
+        }
+        let Some(root) = crate::import_roots::find_root(&tx, &parsed.root_id)? else {
+            return Err(not_found_error());
+        };
+        let precheck = ReplacePrecheck {
+            current_version_id,
+            root_path: root.path,
+        };
+        drop(tx);
+        precheck
+    };
+
+    let source_path = crate::import::resolve_import_source_for_import(
+        state,
+        std::path::Path::new(&precheck.root_path),
+        &parsed.source,
+    )?;
+    let source_name = parsed
+        .source
+        .rsplit('/')
+        .next()
+        .unwrap_or("image.png")
+        .to_string();
+    let file_name = source_name.clone();
+    let staged = blob::stage_source_file(state.library.root(), &source_path, source_name)?;
+    let normalized: NormalizedFrameStructure = frames::normalize_frame_structure(
+        &parsed.frame_structure,
+        staged.decoded.width,
+        staged.decoded.height,
+    )?;
+
+    if dry_run {
+        let plan = PlannedVersion {
+            asset_class: normalized.asset_class,
+            technical_facts: staged.technical_facts(),
+            frame_map: normalized.frame_map,
+            sequences: normalized.sequences,
+            frame_structure_summary: normalized.summary,
+        };
+        let result = ReplaceContentResult {
+            asset_id: parsed.asset_id,
+            dry_run: true,
+            applied: false,
+            previous_version_id: precheck.current_version_id.clone(),
+            current_version_id: precheck.current_version_id,
+            new_version_id: None,
+            version: None,
+            plan: Some(plan),
+            warnings: normalized.warnings,
+        };
+        let value = serde_json::to_value(&result)
+            .map_err(|error| db::internal_error("result encode", error))?;
+        // `staged` drops at scope end and removes the temp file.
+        return Ok(value);
+    }
+
+    let placed: PlacedBlob = staged.finalize()?;
+
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let principal = auth.idempotency_principal();
+    let hash = store::params_hash(values);
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    if let Some(key) = idempotency_key
+        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+    {
+        db::map_db("transaction commit", tx.commit())?;
+        return Ok(replayed);
+    }
+    let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
+    match asset.lifecycle {
+        LifecycleState::Purged => return Err(not_found_error()),
+        LifecycleState::Trashed => return Err(asset_not_active_error()),
+        LifecycleState::Active => {}
+    }
+    let current_version_id = asset
+        .current_version_id
+        .clone()
+        .ok_or_else(not_found_error)?;
+    if current_version_id != parsed.expected_version {
+        return Err(stale_version_error(
+            &tx,
+            &asset.asset_id,
+            &current_version_id,
+        ));
+    }
+    let next_version_number: i64 = db::map_db(
+        "version number query",
+        tx.query_row(
+            "SELECT COALESCE(MAX(version_number), 0) + 1 FROM asset_versions WHERE asset_id = ?1",
+            params![parsed.asset_id],
+            |row| row.get(0),
+        ),
+    )?;
+    let version_number = next_version_number.max(1) as u32;
+    let version_id = uuid::Uuid::new_v4().to_string();
+    let created_by = auth.actor_ref();
+    let technical_facts = placed.technical_facts.clone();
+    insert_version_row(
+        &tx,
+        &version_id,
+        &parsed.asset_id,
+        version_number,
+        VersionOrigin::ReplaceContent,
+        &now_text,
+        &created_by,
+        &[FileRefView {
+            role: FileRole::Primary,
+            name: file_name.clone(),
+            mime: "image/png".to_string(),
+            blob_sha256: placed.sha256.clone(),
+            size_bytes: placed.size_bytes,
+        }],
+        &technical_facts,
+        &normalized.frame_map,
+        &normalized.sequences,
+        normalized.default_sequence.as_deref(),
+        &normalized.summary,
+    )?;
+    db::map_db(
+        "asset current version update",
+        tx.execute(
+            "UPDATE assets
+             SET asset_class = ?1, current_version_id = ?2, updated_at = ?3
+             WHERE asset_id = ?4",
+            params![
+                asset_class_as_str(normalized.asset_class),
+                version_id,
+                now_text,
+                parsed.asset_id
+            ],
+        ),
+    )?;
+    ensure_blob_row(&tx, &placed.sha256, placed.size_bytes, &now_text)?;
+    let version_view = VersionRow {
+        version_id: version_id.clone(),
+        asset_id: parsed.asset_id.clone(),
+        version_number,
+        origin: VersionOrigin::ReplaceContent,
+        created_at: now_text.clone(),
+        created_by,
+        file_refs: vec![FileRefView {
+            role: FileRole::Primary,
+            name: file_name.clone(),
+            mime: "image/png".to_string(),
+            blob_sha256: placed.sha256.clone(),
+            size_bytes: placed.size_bytes,
+        }],
+        technical_facts,
+        frame_map: normalized.frame_map.clone(),
+        sequences: normalized.sequences.clone(),
+        default_sequence: normalized.default_sequence.clone(),
+        summary: normalized.summary.clone(),
+    }
+    .view();
+    let resource = format!("asset:{}", parsed.asset_id);
+    store::insert_audit(
+        &tx,
+        &auth.audit_record(
+            &now_text,
+            request_id,
+            METHOD,
+            Some(&resource),
+            "ok",
+            None,
+            json!({
+                "previous_version_id": current_version_id,
+                "version_id": version_id,
+                "version_number": version_number,
+                "blob_sha256": placed.sha256,
+                "asset_class": asset_class_as_str(normalized.asset_class),
+            }),
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    store::insert_outbox(
+        &tx,
+        "derived.version_stats",
+        &json!({ "asset_id": parsed.asset_id, "version_id": version_id }),
+        &now_text,
+    )
+    .map_err(|error| db::internal_error("outbox insert", error))?;
+    store::insert_outbox(
+        &tx,
+        "derived.preview",
+        &json!({ "asset_id": parsed.asset_id, "version_id": version_id }),
+        &now_text,
+    )
+    .map_err(|error| db::internal_error("outbox insert", error))?;
+    store::insert_event(
+        &tx,
+        "asset.version_created",
+        &now_text,
+        &json!({
+            "asset_id": parsed.asset_id,
+            "version_id": version_id,
+            "version_number": version_number,
+            "origin": "replace_content",
+        }),
+    )
+    .map_err(|error| db::internal_error("event insert", error))?;
+    store::bump_index_generation(&tx)?;
+
+    let result = ReplaceContentResult {
+        asset_id: parsed.asset_id.clone(),
+        dry_run: false,
+        applied: true,
+        previous_version_id: current_version_id,
+        current_version_id: version_id.clone(),
+        new_version_id: Some(version_id),
+        version: Some(version_view),
+        plan: None,
+        warnings: normalized.warnings,
+    };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("result encode", error))?;
+    if let Some(key) = idempotency_key {
+        store::record_idempotency(
+            &tx,
+            &principal,
+            METHOD,
+            key,
+            &hash,
+            &value,
+            &now_text,
+            now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+        )?;
+    }
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    drop(placed);
+    fault::trigger("response.after_commit_before_send");
+    Ok(value)
+}
+
+struct ParsedReplace {
+    asset_id: String,
+    expected_version: String,
+    root_id: String,
+    source: String,
+    frame_structure: FrameStructureSpec,
+    dry_run: bool,
+}
+
+fn parse_replace_content(values: &Value) -> Result<ParsedReplace, ApiError> {
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "asset_id" | "expected_version" | "root_id" | "source" | "frame_structure" | "dry_run"
+        ) {
+            return Err(params::unknown_field(key, "assets.replace_content params"));
+        }
+    }
+    let required_string = |field: &str| -> Result<String, ApiError> {
+        let value = object.get(field).ok_or_else(|| {
+            params::invalid_params(format!("missing field `{field}`"))
+                .with_detail("field", field)
+                .with_detail("reason", "missing_field")
+        })?;
+        Ok(params::require_string(value, field, false)?.to_string())
+    };
+    let asset_id = required_string("asset_id")?;
+    let expected_version = required_string("expected_version")?;
+    let root_id = required_string("root_id")?;
+    let source = required_string("source")?;
+    let dry_run = params::optional_bool(object, "dry_run")?.unwrap_or(false);
+    let frame_structure = match object.get("frame_structure") {
+        None => FrameStructureSpec {
+            mode: FrameStructureMode::Single,
+            grid: None,
+            empty_keys: None,
+            sequences: None,
+        },
+        Some(raw) => serde_json::from_value::<FrameStructureSpec>(raw.clone())
+            .map_err(params::map_serde_error)?,
+    };
+    // Validate the DTO shape and unknown field rules end-to-end.
+    let _: ReplaceContentParams = params::deserialize(values)?;
+    Ok(ParsedReplace {
+        asset_id,
+        expected_version,
+        root_id,
+        source,
+        frame_structure,
+        dry_run,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// assets.trash / assets.restore
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleOp {
+    Trash,
+    Restore,
+}
+
+pub(crate) fn lifecycle_batch(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+    op: LifecycleOp,
+) -> (Result<Value, ApiError>, bool) {
+    match lifecycle_batch_inner(state, auth, values, idempotency_key, request_id, op) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+struct LifecyclePrep {
+    asset_id: String,
+    expected_version: Option<String>,
+}
+
+fn lifecycle_batch_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+    op: LifecycleOp,
+) -> Result<Value, ApiError> {
+    let method = match op {
+        LifecycleOp::Trash => "assets.trash",
+        LifecycleOp::Restore => "assets.restore",
+    };
+    let (dry_run, items) = parse_lifecycle_params(values, method)?;
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let principal = auth.idempotency_principal();
+    let hash = store::params_hash(values);
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    if !dry_run
+        && let Some(key) = idempotency_key
+        && let Some(replayed) = store::check_idempotency(&tx, &principal, method, key, &hash, now)?
+    {
+        db::map_db("transaction commit", tx.commit())?;
+        drop(conn);
+        return Ok(replayed);
+    }
+
+    let mut results = Vec::with_capacity(items.len());
+    let mut success_count = 0u32;
+    let mut failure_count = 0u32;
+    let mut any_changed = false;
+    for item in items {
+        let result = process_lifecycle_item(
+            &tx,
+            auth,
+            &item,
+            op,
+            dry_run,
+            now,
+            &now_text,
+            request_id,
+            &mut any_changed,
+        )?;
+        if result.ok {
+            success_count += 1;
+        } else {
+            failure_count += 1;
+        }
+        results.push(result);
+    }
+    let result = LifecycleBatchResult {
+        dry_run,
+        items: results,
+        success_count,
+        failure_count,
+        status: batch_status(success_count, failure_count),
+    };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("result encode", error))?;
+
+    if !dry_run {
+        if any_changed || idempotency_key.is_some() {
+            if any_changed {
+                store::bump_index_generation(&tx)?;
+            }
+            if let Some(key) = idempotency_key {
+                store::record_idempotency(
+                    &tx,
+                    &principal,
+                    method,
+                    key,
+                    &hash,
+                    &value,
+                    &now_text,
+                    now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+                )?;
+            }
+            fault::trigger("tx.after_authority_writes_before_commit");
+            db::map_db("transaction commit", tx.commit())?;
+            drop(conn);
+            fault::trigger("response.after_commit_before_send");
+        } else {
+            drop(tx);
+        }
+    } else {
+        drop(tx);
+    }
+    Ok(value)
+}
+
+fn parse_lifecycle_params(
+    values: &Value,
+    method: &str,
+) -> Result<(bool, Vec<LifecyclePrep>), ApiError> {
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "dry_run" | "items") {
+            return Err(params::unknown_field(key, &format!("{method} params")));
+        }
+    }
+    let dry_run = params::optional_bool(object, "dry_run")?.unwrap_or(false);
+    let raw_items =
+        validate_batch_items(values, &["dry_run", "items"], &format!("{method} params"))?;
+    let mut items = Vec::with_capacity(raw_items.len());
+    for raw in raw_items {
+        let Some(item) = raw.as_object() else {
+            return Err(params::invalid_params("item must be an object")
+                .with_detail("field", "items")
+                .with_detail("reason", "invalid_type"));
+        };
+        for key in item.keys() {
+            if !matches!(key.as_str(), "asset_id" | "expected_version") {
+                return Err(params::unknown_field(key, &format!("{method} item")));
+            }
+        }
+        let asset_id_value = item.get("asset_id").ok_or_else(|| {
+            params::invalid_params("missing field `asset_id`")
+                .with_detail("field", "asset_id")
+                .with_detail("reason", "missing_field")
+        })?;
+        let asset_id = params::require_string(asset_id_value, "asset_id", false)?.to_string();
+        let expected_version = match item.get("expected_version") {
+            None => None,
+            Some(value) => {
+                Some(params::require_string(value, "expected_version", false)?.to_string())
+            }
+        };
+        let _: LifecycleItemRequest = params::deserialize(&raw)?;
+        items.push(LifecyclePrep {
+            asset_id,
+            expected_version,
+        });
+    }
+    let _: LifecycleBatchParams = params::deserialize(values)?;
+    Ok((dry_run, items))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_lifecycle_item(
+    conn: &Connection,
+    auth: &AuthContext,
+    item: &LifecyclePrep,
+    op: LifecycleOp,
+    dry_run: bool,
+    now: i64,
+    now_text: &str,
+    request_id: &str,
+    any_changed: &mut bool,
+) -> Result<LifecycleItemResult, ApiError> {
+    let failed = |error: ApiError| LifecycleItemResult {
+        asset_id: item.asset_id.clone(),
+        ok: false,
+        error: Some(error),
+        applied: false,
+        changed: false,
+        status: LifecycleItemStatus::Failed,
+        lifecycle: None,
+        purge_after: None,
+    };
+    let Some(asset) = load_asset(conn, &item.asset_id)? else {
+        return Ok(failed(not_found_error()));
+    };
+    if asset.lifecycle == LifecycleState::Purged {
+        return Ok(failed(not_found_error()));
+    }
+    if let Some(expected_version) = &item.expected_version {
+        let current = asset.current_version_id.as_deref().unwrap_or("");
+        if expected_version != current {
+            return Ok(failed(stale_version_error(conn, &asset.asset_id, current)));
+        }
+    }
+
+    match op {
+        LifecycleOp::Trash => {
+            if asset.lifecycle == LifecycleState::Trashed {
+                return Ok(LifecycleItemResult {
+                    asset_id: item.asset_id.clone(),
+                    ok: true,
+                    error: None,
+                    applied: false,
+                    changed: false,
+                    status: LifecycleItemStatus::Unchanged,
+                    lifecycle: Some(asset.lifecycle_info()),
+                    purge_after: asset.purge_after.clone(),
+                });
+            }
+            let purge_epoch = now + TRASH_RETENTION_SECONDS as i64;
+            let purge_after = format_epoch(purge_epoch);
+            if dry_run {
+                return Ok(LifecycleItemResult {
+                    asset_id: item.asset_id.clone(),
+                    ok: true,
+                    error: None,
+                    applied: false,
+                    changed: true,
+                    status: LifecycleItemStatus::WouldTrash,
+                    lifecycle: Some(asset.lifecycle_info()),
+                    purge_after: Some(purge_after),
+                });
+            }
+            db::map_db(
+                "asset trash update",
+                conn.execute(
+                    "UPDATE assets
+                     SET lifecycle = 'trashed', trashed_at = ?1, purge_after = ?2,
+                         purge_after_epoch = ?3, updated_at = ?1
+                     WHERE asset_id = ?4",
+                    params![now_text, purge_after, purge_epoch, item.asset_id],
+                ),
+            )?;
+            let resource = format!("asset:{}", item.asset_id);
+            store::insert_audit(
+                conn,
+                &auth.audit_record(
+                    now_text,
+                    request_id,
+                    "assets.trash",
+                    Some(&resource),
+                    "ok",
+                    None,
+                    json!({ "lifecycle": "trashed", "purge_after": purge_after }),
+                ),
+            )
+            .map_err(|error| db::internal_error("audit insert", error))?;
+            store::insert_outbox(
+                conn,
+                "derived.lifecycle_stats",
+                &json!({ "asset_id": item.asset_id, "lifecycle": "trashed" }),
+                now_text,
+            )
+            .map_err(|error| db::internal_error("outbox insert", error))?;
+            store::insert_event(
+                conn,
+                "asset.trashed",
+                now_text,
+                &json!({
+                    "asset_id": item.asset_id,
+                    "trashed_at": now_text,
+                    "purge_after": purge_after,
+                }),
+            )
+            .map_err(|error| db::internal_error("event insert", error))?;
+            *any_changed = true;
+            Ok(LifecycleItemResult {
+                asset_id: item.asset_id.clone(),
+                ok: true,
+                error: None,
+                applied: true,
+                changed: true,
+                status: LifecycleItemStatus::Trashed,
+                lifecycle: Some(LifecycleInfo {
+                    status: LifecycleState::Trashed,
+                    trashed_at: Some(now_text.to_string()),
+                    purge_after: Some(purge_after.clone()),
+                }),
+                purge_after: Some(purge_after),
+            })
+        }
+        LifecycleOp::Restore => {
+            if asset.lifecycle == LifecycleState::Active {
+                return Ok(LifecycleItemResult {
+                    asset_id: item.asset_id.clone(),
+                    ok: true,
+                    error: None,
+                    applied: false,
+                    changed: false,
+                    status: LifecycleItemStatus::Unchanged,
+                    lifecycle: Some(asset.lifecycle_info()),
+                    purge_after: None,
+                });
+            }
+            if dry_run {
+                return Ok(LifecycleItemResult {
+                    asset_id: item.asset_id.clone(),
+                    ok: true,
+                    error: None,
+                    applied: false,
+                    changed: true,
+                    status: LifecycleItemStatus::WouldRestore,
+                    lifecycle: Some(asset.lifecycle_info()),
+                    purge_after: None,
+                });
+            }
+            db::map_db(
+                "asset restore update",
+                conn.execute(
+                    "UPDATE assets
+                     SET lifecycle = 'active', trashed_at = NULL, purge_after = NULL,
+                         purge_after_epoch = NULL, updated_at = ?1
+                     WHERE asset_id = ?2",
+                    params![now_text, item.asset_id],
+                ),
+            )?;
+            let resource = format!("asset:{}", item.asset_id);
+            store::insert_audit(
+                conn,
+                &auth.audit_record(
+                    now_text,
+                    request_id,
+                    "assets.restore",
+                    Some(&resource),
+                    "ok",
+                    None,
+                    json!({ "lifecycle": "active" }),
+                ),
+            )
+            .map_err(|error| db::internal_error("audit insert", error))?;
+            store::insert_outbox(
+                conn,
+                "derived.lifecycle_stats",
+                &json!({ "asset_id": item.asset_id, "lifecycle": "active" }),
+                now_text,
+            )
+            .map_err(|error| db::internal_error("outbox insert", error))?;
+            store::insert_event(
+                conn,
+                "asset.restored",
+                now_text,
+                &json!({ "asset_id": item.asset_id }),
+            )
+            .map_err(|error| db::internal_error("event insert", error))?;
+            *any_changed = true;
+            Ok(LifecycleItemResult {
+                asset_id: item.asset_id.clone(),
+                ok: true,
+                error: None,
+                applied: true,
+                changed: true,
+                status: LifecycleItemStatus::Restored,
+                lifecycle: Some(LifecycleInfo::active()),
+                purge_after: None,
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// content.read
+// ---------------------------------------------------------------------------
+
+pub fn content_read(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
+    match content_read_inner(state, values) {
+        Ok(value) => (Ok(value), false),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn content_read_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "asset_id" | "version_id" | "file_role" | "offset" | "max_bytes"
+        ) {
+            return Err(params::unknown_field(key, "content.read params"));
+        }
+    }
+    let asset_id_value = object.get("asset_id").ok_or_else(|| {
+        params::invalid_params("missing field `asset_id`")
+            .with_detail("field", "asset_id")
+            .with_detail("reason", "missing_field")
+    })?;
+    let asset_id = params::require_string(asset_id_value, "asset_id", false)?.to_string();
+    let version_id = match object.get("version_id") {
+        None => None,
+        Some(value) => Some(params::require_string(value, "version_id", false)?.to_string()),
+    };
+    let file_role = match object.get("file_role") {
+        None => FileRole::Primary,
+        Some(Value::String(text)) => parse_role(text).ok_or_else(|| {
+            params::invalid_params("file_role is not a valid role")
+                .with_detail("field", "file_role")
+                .with_detail("reason", "invalid_value")
+        })?,
+        Some(_) => {
+            return Err(params::invalid_params("file_role must be a string")
+                .with_detail("field", "file_role")
+                .with_detail("reason", "invalid_type"));
+        }
+    };
+    let offset = match object.get("offset") {
+        None => 0u64,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            params::invalid_params("offset must be a non-negative integer")
+                .with_detail("field", "offset")
+                .with_detail("reason", "invalid_type")
+        })?,
+    };
+    let max_bytes = match object.get("max_bytes") {
+        None => DEFAULT_CONTENT_READ_BYTES,
+        Some(value) => {
+            let Some(raw) = value.as_u64() else {
+                return Err(
+                    params::invalid_params("max_bytes must be a non-negative integer")
+                        .with_detail("field", "max_bytes")
+                        .with_detail("reason", "invalid_type"),
+                );
+            };
+            if !(1..=MAX_CONTENT_READ_BYTES).contains(&raw) {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("max_bytes must be between 1 and {MAX_CONTENT_READ_BYTES}"),
+                )
+                .with_detail("field", "max_bytes")
+                .with_detail("reason", "out_of_range")
+                .with_detail("max", MAX_CONTENT_READ_BYTES));
+            }
+            raw
+        }
+    };
+    let _: ContentReadParams = params::deserialize(values)?;
+
+    let (version_id, file_ref) = {
+        let conn = state.db.lock();
+        let Some(asset) = load_asset(&conn, &asset_id)? else {
+            return Err(not_found_error());
+        };
+        if asset.lifecycle == LifecycleState::Purged {
+            return Err(not_found_error());
+        }
+        let selected_version = match version_id {
+            Some(id) => id,
+            None => asset
+                .current_version_id
+                .clone()
+                .ok_or_else(not_found_error)?,
+        };
+        let Some(version) = load_version(&conn, &selected_version)? else {
+            return Err(not_found_error());
+        };
+        if version.asset_id != asset.asset_id {
+            return Err(not_found_error());
+        }
+        let Some(file_ref) = version
+            .file_refs
+            .iter()
+            .find(|file_ref| file_ref.role == file_role)
+            .cloned()
+        else {
+            return Err(not_found_error());
+        };
+        (version.version_id, file_ref)
+    };
+
+    let total_size = file_ref.size_bytes;
+    if offset > total_size {
+        return Err(
+            ApiError::new(ErrorCode::InvalidRequest, "offset exceeds file size")
+                .with_detail("field", "offset")
+                .with_detail("reason", "out_of_range")
+                .with_detail("max", total_size),
+        );
+    }
+    let mut bytes = Vec::new();
+    if offset < total_size {
+        let path = blob::blob_path(state.library.root(), &file_ref.blob_sha256);
+        let mut file = File::open(&path).map_err(|error| {
+            crate::log::error(
+                "content_blob_open_failed",
+                &[("detail", Value::String(error.to_string()))],
+            );
+            ApiError::new(ErrorCode::Internal, "failed to read content")
+        })?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|error| db::internal_error("content seek", error))?;
+        let remaining = total_size - offset;
+        let to_read = remaining.min(max_bytes);
+        bytes.resize(to_read as usize, 0);
+        file.read_exact(&mut bytes)
+            .map_err(|error| db::internal_error("content read", error))?;
+    }
+    let bytes_returned = bytes.len() as u64;
+    let truncated = offset + bytes_returned < total_size;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let result = ContentReadResult {
+        asset_id,
+        version_id,
+        file_role,
+        name: file_ref.name,
+        mime: file_ref.mime,
+        sha256: file_ref.blob_sha256,
+        total_size,
+        offset,
+        bytes_returned,
+        truncated,
+        encoding: "base64".to_string(),
+        data_base64: encoded,
+    };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+}
+
+// ---------------------------------------------------------------------------
+// Shared persistence helpers (also used by import commit)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn insert_version_row(
+    conn: &Connection,
+    version_id: &str,
+    asset_id: &str,
+    version_number: u32,
+    origin: VersionOrigin,
+    created_at: &str,
+    created_by: &ActorRef,
+    file_refs: &[FileRefView],
+    technical_facts: &TechnicalFacts,
+    frame_map: &FrameMapView,
+    sequences: &[SequenceView],
+    default_sequence: Option<&str>,
+    summary: &FrameStructureSummary,
+) -> Result<(), ApiError> {
+    let created_by_json = serde_json::to_string(created_by)
+        .map_err(|error| db::internal_error("created_by encode", error))?;
+    let facts_json = serde_json::to_string(technical_facts)
+        .map_err(|error| db::internal_error("facts encode", error))?;
+    let frame_map_json = serde_json::to_string(frame_map)
+        .map_err(|error| db::internal_error("frame map encode", error))?;
+    let sequences_json = serde_json::to_string(sequences)
+        .map_err(|error| db::internal_error("sequences encode", error))?;
+    let summary_json = serde_json::to_string(summary)
+        .map_err(|error| db::internal_error("summary encode", error))?;
+    db::map_db(
+        "version insert",
+        conn.execute(
+            "INSERT INTO asset_versions(
+                version_id, asset_id, version_number, origin, created_at, created_by_json,
+                technical_facts_json, frame_map_json, sequences_json, default_sequence,
+                frame_structure_summary_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                version_id,
+                asset_id,
+                version_number as i64,
+                origin_as_str(origin),
+                created_at,
+                created_by_json,
+                facts_json,
+                frame_map_json,
+                sequences_json,
+                default_sequence,
+                summary_json,
+            ],
+        ),
+    )?;
+    for (ordinal, file_ref) in file_refs.iter().enumerate() {
+        db::map_db(
+            "file ref insert",
+            conn.execute(
+                "INSERT INTO version_file_refs(
+                    version_id, role, ordinal, name, mime, blob_sha256, size_bytes
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    version_id,
+                    role_as_str(file_ref.role),
+                    ordinal as i64,
+                    file_ref.name,
+                    file_ref.mime,
+                    file_ref.blob_sha256,
+                    file_ref.size_bytes as i64,
+                ],
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn ensure_blob_row(
+    conn: &Connection,
+    sha256: &str,
+    size_bytes: u64,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    db::map_db(
+        "blob metadata upsert",
+        conn.execute(
+            "INSERT INTO blobs(sha256, size_bytes, created_at, verified_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(sha256) DO UPDATE SET
+                size_bytes = excluded.size_bytes,
+                verified_at = excluded.verified_at",
+            params![sha256, size_bytes as i64, now_text],
+        ),
+    )?;
+    Ok(())
+}
+
+/// Inserts an asset and its initial imported version, metadata revision 1 and
+/// history. Shared by import commit and fixture seeding.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_initial_asset(
+    conn: &Connection,
+    asset_id: &str,
+    version_id: &str,
+    asset_class: AssetClass,
+    metadata: &MetadataFields,
+    now_text: &str,
+    created_by: &ActorRef,
+    file_refs: &[FileRefView],
+    technical_facts: &TechnicalFacts,
+    frame_map: &FrameMapView,
+    sequences: &[SequenceView],
+    default_sequence: Option<&str>,
+    summary: &FrameStructureSummary,
+    field_source: &FieldSource,
+) -> Result<(), ApiError> {
+    let created_by_json = serde_json::to_string(created_by)
+        .map_err(|error| db::internal_error("created_by encode", error))?;
+    let scenes_a = serde_json::to_string(&metadata.applicable_scenes)
+        .map_err(|error| db::internal_error("scene encode", error))?;
+    let scenes_b = serde_json::to_string(&metadata.avoid_scenes)
+        .map_err(|error| db::internal_error("scene encode", error))?;
+    let tags_json = serde_json::to_string(&metadata.tags)
+        .map_err(|error| db::internal_error("tags encode", error))?;
+    db::map_db(
+        "asset insert",
+        conn.execute(
+            "INSERT INTO assets(
+                asset_id, asset_class, lifecycle, placement_path, current_version_id,
+                metadata_revision, title, summary, description, category, series,
+                applicable_scenes_json, avoid_scenes_json, notes, tags_json,
+                created_at, updated_at, trashed_at, purge_after, purge_after_epoch,
+                created_by_json
+             ) VALUES (?1, ?2, 'active', '/', ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                       ?13, ?13, NULL, NULL, NULL, ?14)",
+            params![
+                asset_id,
+                asset_class_as_str(asset_class),
+                version_id,
+                metadata.title,
+                metadata.summary,
+                metadata.description,
+                metadata.category,
+                metadata.series,
+                scenes_a,
+                scenes_b,
+                metadata.notes,
+                tags_json,
+                now_text,
+                created_by_json,
+            ],
+        ),
+    )?;
+    insert_version_row(
+        conn,
+        version_id,
+        asset_id,
+        1,
+        VersionOrigin::Import,
+        now_text,
+        created_by,
+        file_refs,
+        technical_facts,
+        frame_map,
+        sequences,
+        default_sequence,
+        summary,
+    )?;
+    for file_ref in file_refs {
+        ensure_blob_row(conn, &file_ref.blob_sha256, file_ref.size_bytes, now_text)?;
+    }
+    let source_json = serde_json::to_string(field_source)
+        .map_err(|error| db::internal_error("field source encode", error))?;
+    for field in metadata::METADATA_FIELD_ORDER {
+        if metadata::field_value_json(metadata, field).is_some() {
+            db::map_db(
+                "import field source insert",
+                conn.execute(
+                    "INSERT INTO metadata_field_sources(asset_id, field, source_json)
+                     VALUES (?1, ?2, ?3)",
+                    params![asset_id, field, source_json],
+                ),
+            )?;
+        }
+    }
+    let changes = metadata::initial_history_changes(metadata);
+    let changes_json = serde_json::to_string(&changes)
+        .map_err(|error| db::internal_error("history changes encode", error))?;
+    db::map_db(
+        "import history insert",
+        conn.execute(
+            "INSERT INTO metadata_history(asset_id, revision, at, source_json, changes_json)
+             VALUES (?1, 1, ?2, ?3, ?4)",
+            params![asset_id, now_text, source_json, changes_json],
+        ),
+    )?;
+    store::insert_outbox(
+        conn,
+        "derived.version_stats",
+        &json!({ "asset_id": asset_id, "version_id": version_id }),
+        now_text,
+    )
+    .map_err(|error| db::internal_error("outbox insert", error))?;
+    store::insert_outbox(
+        conn,
+        "derived.preview",
+        &json!({ "asset_id": asset_id, "version_id": version_id }),
+        now_text,
+    )
+    .map_err(|error| db::internal_error("outbox insert", error))?;
+    store::insert_event(
+        conn,
+        "asset.created",
+        now_text,
+        &json!({ "asset_id": asset_id, "version_id": version_id }),
+    )
+    .map_err(|error| db::internal_error("event insert", error))?;
+    store::bump_index_generation(conn)?;
+    Ok(())
+}
