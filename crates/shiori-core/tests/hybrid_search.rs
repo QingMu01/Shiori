@@ -1270,7 +1270,7 @@ fn corpus_specs(root: &Path) -> Vec<CorpusAsset> {
                 "Upward Burst",
                 "Gray white upward burst effect",
                 "Upward burst effect for under character feet",
-                &["upward burst", "gray white", "burst"],
+                &["向上爆发", "灰白", "爆发"],
             ),
             [235, 235, 235],
             1,

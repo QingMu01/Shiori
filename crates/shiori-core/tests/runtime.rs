@@ -599,7 +599,7 @@ fn capability_matrix_and_unimplemented_methods() {
     let facets = fw_data
         .call_value("facets.list", json!({}), None)
         .expect("facets");
-    assert_eq!(facets["fields"].as_array().expect("fields").len(), 10);
+    assert_eq!(facets["fields"].as_array().expect("fields").len(), 12);
 
     // Admin channel can execute ordinary methods.
     let admin_info = admin.admin_server_info().expect("admin server info");

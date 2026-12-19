@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 10;
+pub const CURRENT_SCHEMA_VERSION: u32 = 11;
 
 struct Migration {
     version: u32,
@@ -59,6 +59,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 10,
         sql: V10_SCHEMA,
+    },
+    Migration {
+        version: 11,
+        sql: V11_SCHEMA,
     },
 ];
 
@@ -723,6 +727,66 @@ CREATE INDEX idx_analysis_results_digest ON analysis_results(asset_id, version_i
 
 ALTER TABLE search_documents ADD COLUMN ocr_json TEXT NOT NULL DEFAULT '[]';
 INSERT OR REPLACE INTO settings(key, value) VALUES ('search_documents_reconcile', 'true');
+"#;
+
+const V11_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS collections (
+    collection_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT,
+    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    created_by_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS collection_members (
+    collection_id TEXT NOT NULL REFERENCES collections(collection_id) ON DELETE CASCADE,
+    asset_id TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    added_by_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (collection_id, asset_id)
+);
+CREATE INDEX IF NOT EXISTS idx_collection_members_asset ON collection_members(asset_id, collection_id);
+CREATE TABLE IF NOT EXISTS field_policies (
+    field TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK (mode IN ('open', 'restricted')),
+    allowed_kinds_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO field_policies(field, mode, allowed_kinds_json, updated_at) VALUES
+    ('title', 'open', '[]', '2026-12-19T00:00:00Z'),
+    ('summary', 'open', '[]', '2026-12-19T00:00:00Z'),
+    ('description', 'open', '[]', '2026-12-19T00:00:00Z'),
+    ('category', 'open', '[]', '2026-12-19T00:00:00Z'),
+    ('series', 'open', '[]', '2026-12-19T00:00:00Z'),
+    ('applicable_scenes', 'open', '[]', '2026-12-19T00:00:00Z'),
+    ('avoid_scenes', 'open', '[]', '2026-12-19T00:00:00Z'),
+    ('notes', 'open', '[]', '2026-12-19T00:00:00Z'),
+    ('tags', 'open', '[]', '2026-12-19T00:00:00Z'),
+    ('relations', 'open', '[]', '2026-12-19T00:00:00Z');
+CREATE TABLE IF NOT EXISTS asset_relations (
+    asset_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('variant_of','alternative_to','references','derived_from')),
+    target_asset_id TEXT NOT NULL,
+    source_json TEXT NOT NULL,
+    PRIMARY KEY (asset_id, kind, target_asset_id)
+);
+CREATE INDEX IF NOT EXISTS idx_asset_relations_target ON asset_relations(target_asset_id, kind);
+CREATE TABLE IF NOT EXISTS tag_promotions (
+    promotion_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_key TEXT NOT NULL,
+    asset_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    from_revision INTEGER NOT NULL,
+    to_revision INTEGER NOT NULL,
+    tags_json TEXT NOT NULL,
+    source_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    reverted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tag_promotions_batch ON tag_promotions(batch_key, reverted_at);
+CREATE INDEX IF NOT EXISTS idx_tag_promotions_asset ON tag_promotions(asset_id, reverted_at);
+INSERT OR REPLACE INTO settings(key, value) VALUES ('tag_promotion_policy', '{"enabled":false,"min_confidence":0.8,"updated_at":"2026-12-19T00:00:00Z"}');
 "#;
 
 pub struct Database {

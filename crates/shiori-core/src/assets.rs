@@ -2,7 +2,6 @@
 //! `assets.update_metadata`, `assets.replace_content`, `assets.trash`,
 //! `assets.restore` and `content.read`.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
@@ -15,19 +14,23 @@ use shiori_api::{
     ErrorCode, FieldSource, FileRefView, FileRole, FileSpec, FrameMapView, FrameStructureMode,
     FrameStructureSpec, FrameStructureSummary, IDEMPOTENCY_RETENTION_SECONDS, LifecycleBatchParams,
     LifecycleBatchResult, LifecycleInfo, LifecycleItemRequest, LifecycleItemResult,
-    LifecycleItemStatus, LifecycleState, MAX_BATCH_ITEMS, MAX_CONTENT_READ_BYTES, MetadataChange,
-    MetadataFields, MetadataRevisionEntry, MetadataView, PlannedVersion, ReplaceContentParams,
-    ReplaceContentResult, SequenceView, TRASH_RETENTION_SECONDS, TechnicalFacts,
-    UpdateMetadataItemResult, UpdateMetadataItemStatus, UpdateMetadataResult, VersionOrigin,
-    VersionView,
+    LifecycleItemStatus, LifecycleState, MAX_BATCH_ITEMS, MAX_CONTENT_READ_BYTES,
+    MachineSuggestions, MetadataChange, MetadataFields, MetadataRevisionEntry, MetadataUpdateMode,
+    MetadataView, PlannedVersion, RelationKind, RelationRef, ReplaceContentParams,
+    ReplaceContentResult, SemanticSuggestion, SequenceView, SuggestionCoverageState,
+    SuggestionSource, TRASH_RETENTION_SECONDS, TechnicalFacts, UpdateMetadataItemResult,
+    UpdateMetadataItemStatus, UpdateMetadataResult, VersionOrigin, VersionView,
 };
 
 use crate::blob::{self, PlacedBlob};
+use crate::controlled_terms;
 use crate::db;
 use crate::dispatch::AuthContext;
 use crate::fault;
+use crate::field_policy;
 use crate::frames::{self, NormalizedFrameStructure};
-use crate::metadata::{self, ParsedPatch};
+use crate::metadata::{self, ParsedPatch, TagNormalizer};
+use crate::metadata_commands;
 use crate::params;
 use crate::state::CoreState;
 use crate::store;
@@ -37,7 +40,7 @@ pub fn not_found_error() -> ApiError {
     ApiError::new(ErrorCode::NotFound, "resource not found")
 }
 
-fn asset_not_active_error() -> ApiError {
+pub(crate) fn asset_not_active_error() -> ApiError {
     ApiError::new(ErrorCode::Conflict, "asset is not active")
         .with_detail("reason", "asset_not_active")
 }
@@ -225,6 +228,8 @@ pub fn load_asset(conn: &Connection, asset_id: &str) -> Result<Option<AssetRow>,
         serde_json::from_str::<Vec<String>>(&text)
             .map_err(|error| db::internal_error("metadata list decode", error))
     };
+    let relations = load_relations(conn, &asset_id)?;
+    let collections = load_collection_ids(conn, &asset_id)?;
     Ok(Some(AssetRow {
         asset_id,
         asset_class,
@@ -242,8 +247,8 @@ pub fn load_asset(conn: &Connection, asset_id: &str) -> Result<Option<AssetRow>,
             avoid_scenes: parse_list(avoid_scenes_json)?,
             notes,
             tags: parse_list(tags_json)?,
-            relations: Vec::new(),
-            collections: Vec::new(),
+            relations,
+            collections,
         },
         created_at,
         updated_at,
@@ -251,6 +256,64 @@ pub fn load_asset(conn: &Connection, asset_id: &str) -> Result<Option<AssetRow>,
         purge_after,
         purge_after_epoch,
     }))
+}
+
+pub(crate) fn parse_relation_kind(text: &str) -> Result<RelationKind, ApiError> {
+    match text {
+        "variant_of" => Ok(RelationKind::VariantOf),
+        "alternative_to" => Ok(RelationKind::AlternativeTo),
+        "references" => Ok(RelationKind::References),
+        "derived_from" => Ok(RelationKind::DerivedFrom),
+        _ => Err(db::internal_error("relation kind decode", text)),
+    }
+}
+
+/// Relations of an asset ordered by kind name then target id, which is the
+/// contract order `alternative_to` < `derived_from` < `references` <
+/// `variant_of`.
+pub(crate) fn load_relations(
+    conn: &Connection,
+    asset_id: &str,
+) -> Result<Vec<RelationRef>, ApiError> {
+    let mut statement = db::map_db(
+        "asset relations prepare",
+        conn.prepare(
+            "SELECT kind, target_asset_id FROM asset_relations
+             WHERE asset_id = ?1 ORDER BY kind ASC, target_asset_id ASC",
+        ),
+    )?;
+    let rows = statement
+        .query_map(params![asset_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let mut relations = Vec::new();
+    for (kind_text, target_asset_id) in db::map_db("asset relations query", rows)? {
+        relations.push(RelationRef {
+            kind: parse_relation_kind(&kind_text)?,
+            asset_id: target_asset_id,
+        });
+    }
+    Ok(relations)
+}
+
+/// Collection memberships of an asset ordered by collection id. Memberships
+/// only change through `collections.update`.
+pub(crate) fn load_collection_ids(
+    conn: &Connection,
+    asset_id: &str,
+) -> Result<Vec<String>, ApiError> {
+    let mut statement = db::map_db(
+        "collection members prepare",
+        conn.prepare(
+            "SELECT collection_id FROM collection_members WHERE asset_id = ?1
+             ORDER BY collection_id ASC",
+        ),
+    )?;
+    let rows = statement
+        .query_map(params![asset_id], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    db::map_db("collection members query", rows)
 }
 
 #[derive(Debug, Clone)]
@@ -416,59 +479,49 @@ pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<Versio
     }))
 }
 
-fn load_metadata_view(conn: &Connection, asset: &AssetRow) -> Result<MetadataView, ApiError> {
-    let mut field_sources = BTreeMap::new();
-    {
-        let mut statement = db::map_db(
-            "field sources prepare",
-            conn.prepare(
-                "SELECT field, source_json FROM metadata_field_sources
-                 WHERE asset_id = ?1 ORDER BY field ASC",
-            ),
-        )?;
-        let rows = statement
-            .query_map(params![asset.asset_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        for (field, source_json) in db::map_db("field sources query", rows)? {
-            let source: FieldSource = serde_json::from_str(&source_json)
-                .map_err(|error| db::internal_error("field source decode", error))?;
-            field_sources.insert(field, source);
-        }
-    }
+pub(crate) fn load_history(
+    conn: &Connection,
+    asset_id: &str,
+) -> Result<Vec<MetadataRevisionEntry>, ApiError> {
+    let mut statement = db::map_db(
+        "history prepare",
+        conn.prepare(
+            "SELECT revision, at, source_json, changes_json FROM metadata_history
+             WHERE asset_id = ?1 ORDER BY revision ASC",
+        ),
+    )?;
+    let rows = statement
+        .query_map(params![asset_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
     let mut history = Vec::new();
-    {
-        let mut statement = db::map_db(
-            "history prepare",
-            conn.prepare(
-                "SELECT revision, at, source_json, changes_json FROM metadata_history
-                 WHERE asset_id = ?1 ORDER BY revision ASC",
-            ),
-        )?;
-        let rows = statement
-            .query_map(params![asset.asset_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        for (revision, at, source_json, changes_json) in db::map_db("history query", rows)? {
-            let source: FieldSource = serde_json::from_str(&source_json)
-                .map_err(|error| db::internal_error("history source decode", error))?;
-            let changes: Vec<MetadataChange> = serde_json::from_str(&changes_json)
-                .map_err(|error| db::internal_error("history changes decode", error))?;
-            history.push(MetadataRevisionEntry {
-                revision: revision.max(0) as u64,
-                at,
-                source,
-                changes,
-            });
-        }
+    for (revision, at, source_json, changes_json) in db::map_db("history query", rows)? {
+        let source: FieldSource = serde_json::from_str(&source_json)
+            .map_err(|error| db::internal_error("history source decode", error))?;
+        let changes: Vec<MetadataChange> = serde_json::from_str(&changes_json)
+            .map_err(|error| db::internal_error("history changes decode", error))?;
+        history.push(MetadataRevisionEntry {
+            revision: revision.max(0) as u64,
+            at,
+            source: metadata::with_default_review_status(source),
+            changes,
+        });
     }
+    Ok(history)
+}
+
+pub(crate) fn load_metadata_view(
+    conn: &Connection,
+    asset: &AssetRow,
+) -> Result<MetadataView, ApiError> {
+    let field_sources = metadata_commands::load_field_sources(conn, &asset.asset_id)?;
+    let history = load_history(conn, &asset.asset_id)?;
     Ok(MetadataView {
         revision: asset.metadata_revision,
         fields: asset.metadata.clone(),
@@ -509,7 +562,11 @@ fn load_asset_view(
     })
 }
 
-fn stale_version_error(conn: &Connection, asset_id: &str, current_version_id: &str) -> ApiError {
+pub(crate) fn stale_version_error(
+    conn: &Connection,
+    asset_id: &str,
+    current_version_id: &str,
+) -> ApiError {
     let version_number: i64 = conn
         .query_row(
             "SELECT version_number FROM asset_versions WHERE version_id = ?1",
@@ -530,7 +587,10 @@ fn stale_version_error(conn: &Connection, asset_id: &str, current_version_id: &s
     )
 }
 
-fn stale_revision_error(conn: &Connection, asset: &AssetRow) -> Result<ApiError, ApiError> {
+pub(crate) fn stale_revision_error(
+    conn: &Connection,
+    asset: &AssetRow,
+) -> Result<ApiError, ApiError> {
     let metadata = load_metadata_view(conn, asset)?;
     let metadata_value = serde_json::to_value(&metadata)
         .map_err(|error| db::internal_error("metadata encode", error))?;
@@ -545,7 +605,7 @@ fn stale_revision_error(conn: &Connection, asset: &AssetRow) -> Result<ApiError,
     )
 }
 
-fn validate_batch_items(
+pub(crate) fn validate_batch_items(
     values: &Value,
     allowed_keys: &[&str],
     context: &str,
@@ -605,7 +665,17 @@ pub fn get(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool)
 
 #[allow(clippy::type_complexity)]
 fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
-    let items_raw = validate_batch_items(values, &["items"], "assets.get params")?;
+    let items_raw = validate_batch_items(
+        values,
+        &["items", "include_suggestions"],
+        "assets.get params",
+    )?;
+    let include_suggestions = {
+        let object = values
+            .as_object()
+            .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        params::optional_bool(object, "include_suggestions")?.unwrap_or(false)
+    };
     let mut requests: Vec<(String, Result<(String, Option<String>), ApiError>)> =
         Vec::with_capacity(items_raw.len());
     for raw in &items_raw {
@@ -670,13 +740,18 @@ fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             };
             match outcome {
                 Ok(asset) => {
+                    let suggestions = if include_suggestions {
+                        machine_suggestions(&conn, &asset)?
+                    } else {
+                        None
+                    };
                     success_count += 1;
                     results.push(AssetGetItemResult {
                         asset_id: display_id,
                         ok: true,
                         error: None,
                         asset: Some(asset),
-                        suggestions: None,
+                        suggestions,
                     });
                 }
                 Err(error) => {
@@ -702,6 +777,100 @@ fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
 }
 
 // ---------------------------------------------------------------------------
+// Machine suggestions (assets.get?include_suggestions=true)
+// ---------------------------------------------------------------------------
+
+fn suggestion_text(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|text| !text.is_empty())
+}
+
+fn suggestion_list(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn stage_hints(value: Option<&Value>) -> Option<shiori_api::StageHints> {
+    let hints = value?.as_object()?;
+    let hint = |key: &str| -> Option<shiori_api::StageHint> {
+        match hints.get(key)? {
+            Value::String(text) => Some(shiori_api::StageHint::FrameKey(text.clone())),
+            Value::Number(number) => number
+                .as_u64()
+                .and_then(|label| u32::try_from(label).ok())
+                .map(shiori_api::StageHint::Label),
+            _ => None,
+        }
+    };
+    let start_frame = hint("start_frame");
+    let peak_frame = hint("peak_frame");
+    let fade_frame = hint("fade_frame");
+    (start_frame.is_some() || peak_frame.is_some() || fade_frame.is_some()).then_some(
+        shiori_api::StageHints {
+            start_frame,
+            peak_frame,
+            fade_frame,
+        },
+    )
+}
+
+/// Derived suggestions of the current version: the effective semantic
+/// suggestion (including partial aggregations) and the number of frames with
+/// a valid OCR result. `None` when there is nothing to show.
+fn machine_suggestions(
+    conn: &Connection,
+    view: &AssetView,
+) -> Result<Option<MachineSuggestions>, ApiError> {
+    let Some(version) = load_version(conn, &view.current_version_id)? else {
+        return Ok(None);
+    };
+    let semantic = crate::analysis::current_semantic_evidence(conn, &view.asset_id, &version)?;
+    let ocr_frame_count = crate::analysis::current_ocr_frame_count(conn, &view.asset_id, &version)?;
+    if semantic.is_none() && ocr_frame_count == 0 {
+        return Ok(None);
+    }
+    Ok(Some(MachineSuggestions {
+        semantic: semantic.as_ref().map(|evidence| SemanticSuggestion {
+            summary: suggestion_text(&evidence.suggestion, "summary"),
+            description: suggestion_text(&evidence.suggestion, "description"),
+            tags: suggestion_list(&evidence.suggestion, "tags"),
+            applicable_scenes: suggestion_list(&evidence.suggestion, "applicable_scenes"),
+            avoid_scenes: suggestion_list(&evidence.suggestion, "avoid_scenes"),
+            stage_hints: stage_hints(evidence.suggestion.get("stage_hints")),
+            confidence: evidence
+                .suggestion
+                .get("confidence")
+                .and_then(Value::as_f64),
+            coverage: if evidence.coverage_complete {
+                SuggestionCoverageState::Full
+            } else {
+                SuggestionCoverageState::Partial
+            },
+            frames_seen: suggestion_list(&evidence.suggestion, "frames_seen"),
+        }),
+        source: semantic.as_ref().map(|evidence| SuggestionSource {
+            provider_id: evidence.provider_id.clone(),
+            model: evidence.model.clone(),
+            model_version: evidence.model_version.clone(),
+            input_digest: evidence.input_digest.clone(),
+        }),
+        ocr_frame_count: (ocr_frame_count > 0).then_some(ocr_frame_count),
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // assets.update_metadata
 // ---------------------------------------------------------------------------
 
@@ -709,7 +878,16 @@ struct UpdateMetadataPrep {
     asset_id: String,
     expected_revision: u64,
     expected_version: Option<String>,
+    mode: MetadataUpdateMode,
+    /// Structural errors (unknown or read-only keys, types, lengths,
+    /// relation kinds, self references) are reported per item.
     patch: Result<ParsedPatch, ApiError>,
+}
+
+struct UpdateMetadataParsed {
+    dry_run: bool,
+    atomic: bool,
+    items: Vec<UpdateMetadataPrep>,
 }
 
 pub(crate) fn update_metadata(
@@ -719,221 +897,290 @@ pub(crate) fn update_metadata(
     idempotency_key: Option<&str>,
     request_id: &str,
 ) -> (Result<Value, ApiError>, bool) {
-    match update_metadata_inner(state, auth, values, idempotency_key, request_id) {
-        Ok(value) => (Ok(value), true),
-        Err(error) => (Err(error), false),
-    }
-}
-
-fn update_metadata_inner(
-    state: &CoreState,
-    auth: &AuthContext,
-    values: &Value,
-    idempotency_key: Option<&str>,
-    request_id: &str,
-) -> Result<Value, ApiError> {
-    const METHOD: &str = "assets.update_metadata";
-    let prep = parse_update_metadata(values)?;
-    let dry_run = prep.0;
-    let items = prep.1;
-
-    let now = now_epoch();
-    let now_text = now_rfc3339();
-    let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
-    let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
-    if !dry_run
-        && let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
-    {
-        db::map_db("transaction commit", tx.commit())?;
-        drop(conn);
-        return Ok(replayed);
-    }
-
-    let mut results = Vec::with_capacity(items.len());
-    let mut success_count = 0u32;
-    let mut failure_count = 0u32;
-    let mut any_changed = false;
-
-    for item in items {
-        let result = process_update_metadata_item(
-            &tx,
-            auth,
-            &item,
-            dry_run,
-            &now_text,
-            request_id,
-            &mut any_changed,
-        )?;
-        if result.ok {
-            success_count += 1;
-        } else {
-            failure_count += 1;
-        }
-        results.push(result);
-    }
-
-    let result = UpdateMetadataResult {
-        dry_run,
-        atomic: false,
-        items: results,
-        success_count,
-        failure_count,
-        status: batch_status(success_count, failure_count),
+    let parsed = match parse_update_metadata(values) {
+        Ok(parsed) => parsed,
+        Err(error) => return (Err(error), false),
     };
-    let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
-
-    if !dry_run {
-        if any_changed {
-            store::bump_index_generation(&tx)?;
-        }
-        if any_changed || idempotency_key.is_some() {
-            if let Some(key) = idempotency_key {
-                store::record_idempotency(
-                    &tx,
-                    &principal,
-                    METHOD,
-                    key,
-                    &hash,
-                    &value,
-                    &now_text,
-                    now + IDEMPOTENCY_RETENTION_SECONDS as i64,
-                )?;
+    let mut normalizer: Option<TagNormalizer> = None;
+    let result = metadata_commands::run_metadata_batch(
+        state,
+        auth,
+        values,
+        "assets.update_metadata",
+        idempotency_key,
+        parsed.dry_run,
+        parsed.atomic,
+        true,
+        parsed.items,
+        |item: &UpdateMetadataPrep| item.asset_id.clone(),
+        |conn, item, now_text, any_changed| {
+            if normalizer.is_none() {
+                normalizer = Some(controlled_terms::load_normalizer(conn)?);
             }
-            if any_changed {
-                fault::trigger("tx.after_authority_writes_before_commit");
-            }
-            db::map_db("transaction commit", tx.commit())?;
-            drop(conn);
-            fault::trigger("response.after_commit_before_send");
-        } else {
-            // Unchanged metadata writes neither audit nor history.
-            drop(tx);
-        }
-    } else {
-        drop(tx);
-    }
-    Ok(value)
+            process_update_metadata_item(
+                conn,
+                auth,
+                item,
+                parsed.dry_run,
+                normalizer.as_ref(),
+                now_text,
+                request_id,
+                any_changed,
+            )
+        },
+        |items, success_count, failure_count| {
+            let result = UpdateMetadataResult {
+                dry_run: parsed.dry_run,
+                atomic: parsed.atomic,
+                items,
+                success_count,
+                failure_count,
+                status: metadata_commands::batch_status(success_count, failure_count),
+            };
+            serde_json::to_value(&result)
+                .map_err(|error| db::internal_error("result encode", error))
+        },
+    );
+    let audit_written = result.is_ok();
+    (result, audit_written)
 }
 
-fn parse_update_metadata(values: &Value) -> Result<(bool, Vec<UpdateMetadataPrep>), ApiError> {
-    let object = values
-        .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
-    for key in object.keys() {
-        if !matches!(key.as_str(), "dry_run" | "items") {
-            return Err(params::unknown_field(key, "assets.update_metadata params"));
-        }
-    }
-    let dry_run = params::optional_bool(object, "dry_run")?.unwrap_or(false);
-    let raw_items = validate_batch_items(
+fn parse_update_metadata(values: &Value) -> Result<UpdateMetadataParsed, ApiError> {
+    const METHOD: &str = "assets.update_metadata";
+    let (dry_run, atomic, raw_items) = metadata_commands::parse_batch_envelope(
         values,
-        &["dry_run", "items"],
-        "assets.update_metadata params",
+        METHOD,
+        &["dry_run", "atomic", "items"],
+        &[
+            "asset_id",
+            "expected_metadata_revision",
+            "expected_version",
+            "mode",
+            "patch",
+        ],
     )?;
     let mut items = Vec::with_capacity(raw_items.len());
     for raw in raw_items {
-        let Some(item) = raw.as_object() else {
-            return Err(params::invalid_params("item must be an object")
+        let item = raw.as_object().ok_or_else(|| {
+            params::invalid_params("item must be an object")
                 .with_detail("field", "items")
-                .with_detail("reason", "invalid_type"));
-        };
-        for key in item.keys() {
-            if !matches!(
-                key.as_str(),
-                "asset_id" | "expected_metadata_revision" | "expected_version" | "patch"
-            ) {
-                return Err(params::unknown_field(key, "assets.update_metadata item"));
-            }
-        }
-        let asset_id_value = item.get("asset_id").ok_or_else(|| {
-            params::invalid_params("missing field `asset_id`")
-                .with_detail("field", "asset_id")
-                .with_detail("reason", "missing_field")
+                .with_detail("reason", "invalid_type")
         })?;
-        let asset_id = params::require_string(asset_id_value, "asset_id", false)?.to_string();
-        let revision_value = item.get("expected_metadata_revision").ok_or_else(|| {
-            params::invalid_params("missing field `expected_metadata_revision`")
-                .with_detail("field", "expected_metadata_revision")
-                .with_detail("reason", "missing_field")
-        })?;
-        let Some(expected_revision) = revision_value.as_u64() else {
-            return Err(params::invalid_params(
-                "expected_metadata_revision must be a non-negative integer",
-            )
-            .with_detail("field", "expected_metadata_revision")
-            .with_detail("reason", "invalid_type"));
-        };
+        let asset_id = item
+            .get("asset_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let expected_revision = item
+            .get("expected_metadata_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
         let expected_version = match item.get("expected_version") {
             None => None,
             Some(value) => {
                 Some(params::require_string(value, "expected_version", false)?.to_string())
             }
         };
+        let mode = match item.get("mode") {
+            None => MetadataUpdateMode::Merge,
+            Some(Value::String(text)) => match text.as_str() {
+                "merge" => MetadataUpdateMode::Merge,
+                "fill_missing" => MetadataUpdateMode::FillMissing,
+                _ => {
+                    return Err(params::invalid_params("mode must be merge or fill_missing")
+                        .with_detail("field", "mode")
+                        .with_detail("reason", "invalid_value"));
+                }
+            },
+            Some(_) => {
+                return Err(params::invalid_params("mode must be a string")
+                    .with_detail("field", "mode")
+                    .with_detail("reason", "invalid_type"));
+            }
+        };
         let patch = match item.get("patch") {
             None => Err(params::invalid_params("missing field `patch`")
                 .with_detail("field", "patch")
                 .with_detail("reason", "missing_field")),
-            Some(raw_patch) => metadata::parse_patch(raw_patch),
+            Some(raw_patch) => metadata::parse_patch(raw_patch).and_then(|patch| {
+                metadata::check_self_relations(&patch, &asset_id).map(|()| patch)
+            }),
         };
         items.push(UpdateMetadataPrep {
             asset_id,
             expected_revision,
             expected_version,
+            mode,
             patch,
         });
     }
-    Ok((dry_run, items))
+    Ok(UpdateMetadataParsed {
+        dry_run,
+        atomic,
+        items,
+    })
 }
 
+fn update_failed(
+    item: &UpdateMetadataPrep,
+    error: ApiError,
+) -> metadata_commands::BatchItem<UpdateMetadataItemResult> {
+    metadata_commands::BatchItem::failed(
+        UpdateMetadataItemResult {
+            asset_id: item.asset_id.clone(),
+            ok: false,
+            error: Some(error.clone()),
+            applied: false,
+            status: UpdateMetadataItemStatus::Failed,
+            changed_fields: Vec::new(),
+            skipped_fields: Vec::new(),
+            metadata_revision: None,
+            metadata: None,
+        },
+        error,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_succeeded(
+    item: &UpdateMetadataPrep,
+    status: UpdateMetadataItemStatus,
+    applied: bool,
+    changed_fields: Vec<String>,
+    skipped_fields: Vec<String>,
+    metadata_revision: u64,
+    metadata: MetadataView,
+) -> metadata_commands::BatchItem<UpdateMetadataItemResult> {
+    metadata_commands::BatchItem::ok(UpdateMetadataItemResult {
+        asset_id: item.asset_id.clone(),
+        ok: true,
+        error: None,
+        applied,
+        status,
+        changed_fields,
+        skipped_fields,
+        metadata_revision: Some(metadata_revision),
+        metadata: Some(metadata),
+    })
+}
+
+/// Drops the keys of every touched field that already has a value, so only
+/// missing fields are written; returns the skipped field names in fixed
+/// order.
+fn restrict_to_missing(
+    patch: &ParsedPatch,
+    current: &MetadataFields,
+) -> (ParsedPatch, Vec<String>) {
+    let mut restricted = patch.clone();
+    let mut skipped = Vec::new();
+    for field in patch.touched_fields() {
+        if !metadata::field_missing(current, field) {
+            skipped.push(field.to_string());
+            restricted = restricted.without_field(field);
+        }
+    }
+    (restricted, skipped)
+}
+
+/// Checks that every relation added by the patch points at an asset that
+/// exists and is not purged. A trashed target is allowed.
+fn check_relation_targets(
+    conn: &Connection,
+    patch: &ParsedPatch,
+) -> Result<Option<ApiError>, ApiError> {
+    for relation in patch
+        .relations_add
+        .iter()
+        .flatten()
+        .chain(patch.relations_remove.iter().flatten())
+    {
+        let target = load_asset(conn, &relation.asset_id)?;
+        let exists = target.is_some_and(|target| target.lifecycle != LifecycleState::Purged);
+        if !exists {
+            return Ok(Some(
+                not_found_error().with_detail("target_asset_id", relation.asset_id.clone()),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_update_metadata_item(
     conn: &Connection,
     auth: &AuthContext,
     item: &UpdateMetadataPrep,
     dry_run: bool,
+    normalizer: Option<&TagNormalizer>,
     now_text: &str,
     request_id: &str,
     any_changed: &mut bool,
-) -> Result<UpdateMetadataItemResult, ApiError> {
-    let failed = |error: ApiError| UpdateMetadataItemResult {
-        asset_id: item.asset_id.clone(),
-        ok: false,
-        error: Some(error),
-        applied: false,
-        status: UpdateMetadataItemStatus::Failed,
-        changed_fields: Vec::new(),
-        skipped_fields: Vec::new(),
-        metadata_revision: None,
-        metadata: None,
+) -> Result<metadata_commands::BatchItem<UpdateMetadataItemResult>, ApiError> {
+    // A malformed patch is reported before the asset is looked up, so a
+    // caller sees the fixable problem instead of a resource error.
+    let parsed = match &item.patch {
+        Ok(parsed) => parsed,
+        Err(error) => return Ok(update_failed(item, error.clone())),
     };
-    let parsed_patch = match &item.patch {
-        Ok(patch) => patch,
-        Err(error) => return Ok(failed(error.clone())),
+    let Some(normalizer) = normalizer else {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "tag normalizer unavailable",
+        ));
     };
-    let Some(asset) = load_asset(conn, &item.asset_id)? else {
-        return Ok(failed(not_found_error()));
+    let resolved = match metadata::resolve_patch(parsed, normalizer) {
+        Ok(resolved) => resolved,
+        Err(error) => return Ok(update_failed(item, error)),
     };
-    match asset.lifecycle {
-        LifecycleState::Purged => return Ok(failed(not_found_error())),
-        LifecycleState::Trashed => return Ok(failed(asset_not_active_error())),
-        LifecycleState::Active => {}
-    }
+    let asset = match metadata_commands::load_active_asset(conn, &item.asset_id)? {
+        Ok(asset) => asset,
+        Err(error) => return Ok(update_failed(item, error)),
+    };
     if asset.metadata_revision != item.expected_revision {
-        return Ok(failed(stale_revision_error(conn, &asset)?));
+        return Ok(update_failed(item, stale_revision_error(conn, &asset)?));
     }
-    if let Some(expected_version) = &item.expected_version {
-        let current = asset.current_version_id.as_deref().unwrap_or("");
-        if expected_version != current {
-            return Ok(failed(stale_version_error(conn, &asset.asset_id, current)));
-        }
+    if let Some(expected_version) = &item.expected_version
+        && expected_version != asset.current_version_id.as_deref().unwrap_or("")
+    {
+        return Ok(update_failed(
+            item,
+            stale_version_error(
+                conn,
+                &asset.asset_id,
+                asset.current_version_id.as_deref().unwrap_or(""),
+            ),
+        ));
     }
-    let applied = match metadata::apply_patch(&asset.metadata, parsed_patch) {
-        Ok(applied) => applied,
-        Err(error) => return Ok(failed(error)),
+    let (patch, skipped_fields) = if item.mode == MetadataUpdateMode::FillMissing {
+        restrict_to_missing(&resolved, &asset.metadata)
+    } else {
+        (resolved.clone(), Vec::new())
     };
+    // The policy guards the write attempt itself, even when the new value
+    // would equal the old one.
+    let touched: Vec<String> = patch
+        .touched_fields()
+        .iter()
+        .map(|field| (*field).to_string())
+        .collect();
+    if let Err(error) = field_policy::check_field_policies(conn, &touched, auth) {
+        return Ok(update_failed(item, error));
+    }
+    let applied = match metadata::apply_patch(&asset.metadata, &patch) {
+        Ok(applied) => applied,
+        Err(error) => return Ok(update_failed(item, error)),
+    };
+    // fill_missing never touches a non-missing value, so it cannot trip the
+    // protection; merge mode can.
+    if item.mode != MetadataUpdateMode::FillMissing
+        && let Some(error) =
+            metadata_commands::human_value_protection(conn, &asset, &applied.changed_fields, auth)?
+    {
+        return Ok(update_failed(item, error));
+    }
+    if let Some(error) = check_relation_targets(conn, &patch)? {
+        return Ok(update_failed(item, error));
+    }
     if applied.changes.is_empty() {
         let metadata = load_metadata_view(conn, &asset)?;
         let status = if dry_run {
@@ -941,151 +1188,67 @@ fn process_update_metadata_item(
         } else {
             UpdateMetadataItemStatus::Unchanged
         };
-        return Ok(UpdateMetadataItemResult {
-            asset_id: item.asset_id.clone(),
-            ok: true,
-            error: None,
-            applied: false,
+        return Ok(update_succeeded(
+            item,
             status,
-            changed_fields: Vec::new(),
-            skipped_fields: Vec::new(),
-            metadata_revision: Some(asset.metadata_revision),
-            metadata: Some(metadata),
-        });
+            false,
+            Vec::new(),
+            skipped_fields,
+            asset.metadata_revision,
+            metadata,
+        ));
     }
     if dry_run {
         let metadata = load_metadata_view(conn, &asset)?;
-        return Ok(UpdateMetadataItemResult {
-            asset_id: item.asset_id.clone(),
-            ok: true,
-            error: None,
-            applied: false,
-            status: UpdateMetadataItemStatus::WouldUpdate,
-            changed_fields: applied.changed_fields,
-            skipped_fields: Vec::new(),
-            metadata_revision: Some(asset.metadata_revision),
-            metadata: Some(metadata),
-        });
+        return Ok(update_succeeded(
+            item,
+            UpdateMetadataItemStatus::WouldUpdate,
+            false,
+            applied.changed_fields,
+            skipped_fields,
+            asset.metadata_revision,
+            metadata,
+        ));
     }
 
-    let new_revision = asset.metadata_revision + 1;
     let source = auth.field_source(now_text, item.expected_version.as_deref());
-    let source_json = serde_json::to_string(&source)
-        .map_err(|error| db::internal_error("field source encode", error))?;
-    let changes_json = serde_json::to_string(&applied.changes)
-        .map_err(|error| db::internal_error("metadata changes encode", error))?;
-    let new_fields = &applied.fields;
-    db::map_db(
-        "asset metadata update",
-        conn.execute(
-            "UPDATE assets SET
-                title = ?1, summary = ?2, description = ?3, category = ?4, series = ?5,
-                applicable_scenes_json = ?6, avoid_scenes_json = ?7, notes = ?8, tags_json = ?9,
-                metadata_revision = ?10, updated_at = ?11
-             WHERE asset_id = ?12",
-            params![
-                new_fields.title,
-                new_fields.summary,
-                new_fields.description,
-                new_fields.category,
-                new_fields.series,
-                serde_json::to_string(&new_fields.applicable_scenes)
-                    .map_err(|error| db::internal_error("scene encode", error))?,
-                serde_json::to_string(&new_fields.avoid_scenes)
-                    .map_err(|error| db::internal_error("scene encode", error))?,
-                new_fields.notes,
-                serde_json::to_string(&new_fields.tags)
-                    .map_err(|error| db::internal_error("tags encode", error))?,
-                new_revision as i64,
-                now_text,
-                item.asset_id,
-            ],
-        ),
-    )?;
-    for field in &applied.changed_fields {
-        db::map_db(
-            "field source upsert",
-            conn.execute(
-                "INSERT INTO metadata_field_sources(asset_id, field, source_json)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(asset_id, field) DO UPDATE SET source_json = excluded.source_json",
-                params![item.asset_id, field, source_json],
-            ),
-        )?;
-    }
-    db::map_db(
-        "metadata history insert",
-        conn.execute(
-            "INSERT INTO metadata_history(asset_id, revision, at, source_json, changes_json)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                item.asset_id,
-                new_revision as i64,
-                now_text,
-                source_json,
-                changes_json
-            ],
-        ),
-    )?;
-
     let resource = format!("asset:{}", item.asset_id);
-    store::insert_audit(
+    let audit = auth.audit_record(
+        now_text,
+        request_id,
+        "assets.update_metadata",
+        Some(&resource),
+        "ok",
+        None,
+        json!({}),
+    );
+    let commit = metadata_commands::commit_metadata_change(
         conn,
-        &auth.audit_record(
+        &metadata_commands::MetadataCommitRequest {
+            asset: &asset,
+            new_fields: &applied.fields,
+            source: &source,
+            audit: Some(audit),
+            event_type: metadata_commands::EVENT_METADATA_UPDATED,
+            event_extra: None,
             now_text,
-            request_id,
-            "assets.update_metadata",
-            Some(&resource),
-            "ok",
-            None,
-            json!({
-                "previous_metadata_revision": asset.metadata_revision,
-                "metadata_revision": new_revision,
-                "changed_fields": applied.changed_fields,
-            }),
-        ),
-    )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    store::insert_outbox(
-        conn,
-        "derived.metadata_stats",
-        &json!({ "asset_id": item.asset_id, "metadata_revision": new_revision }),
-        now_text,
-    )
-    .map_err(|error| db::internal_error("outbox insert", error))?;
-    store::insert_event(
-        conn,
-        "asset.metadata_updated",
-        now_text,
-        &json!({
-            "asset_id": item.asset_id,
-            "metadata_revision": new_revision,
-            "previous_revision": asset.metadata_revision,
-            "changed_fields": applied.changed_fields,
-        }),
-    )
-    .map_err(|error| db::internal_error("event insert", error))?;
-    if let Some(version_id) = asset.current_version_id.as_deref() {
-        crate::analysis::on_metadata_updated_tx(conn, &item.asset_id, version_id, now_text)?;
-    }
-
-    let mut updated_asset = asset.clone();
-    updated_asset.metadata = applied.fields;
-    updated_asset.metadata_revision = new_revision;
-    updated_asset.updated_at = now_text.to_string();
-    let metadata = load_metadata_view(conn, &updated_asset)?;
+        },
+    )?;
+    let mut updated = asset.clone();
+    updated.metadata = applied.fields;
+    updated.metadata_revision = commit.revision;
+    updated.updated_at = now_text.to_string();
+    let metadata = load_metadata_view(conn, &updated)?;
     *any_changed = true;
-    Ok(UpdateMetadataItemResult {
-        asset_id: item.asset_id.clone(),
-        ok: true,
-        error: None,
-        applied: true,
-        status: UpdateMetadataItemStatus::Updated,
-        changed_fields: applied.changed_fields,
-        skipped_fields: Vec::new(),
-        metadata_revision: Some(new_revision),
-        metadata: Some(metadata),
-    })
+    Ok(update_succeeded(
+        item,
+        UpdateMetadataItemStatus::Updated,
+        true,
+        commit.changed_fields,
+        skipped_fields,
+        commit.revision,
+        metadata,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1333,6 +1496,10 @@ fn replace_content_inner(
             ],
         ),
     )?;
+    // Invalidation reads the row as it is now so a revision it writes is
+    // based on the new current version.
+    let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
+    crate::tag_promotion::invalidate_on_version_change_tx(&tx, &asset, &version_id, &now_text)?;
     for (_, _, _, placed) in &placed_files {
         ensure_blob_row(&tx, &placed.sha256, placed.size_bytes, &now_text)?;
     }

@@ -26,6 +26,7 @@ use crate::frames;
 use crate::import_roots;
 use crate::jobs::{self, ClaimedJob, JobItemInput, JobRunner, NewJob};
 use crate::media;
+use crate::metadata::TagNormalizer;
 use crate::params;
 use crate::preview::{self, DraftKey, PreviewFileInfo, PreviewFilePixels, PreviewInput};
 use crate::processor;
@@ -352,9 +353,9 @@ fn parse_import_metadata(raw: Option<&Value>) -> Result<MetadataFields, ApiError
                 | "tags"
         ) {
             return Err(invalid_metadata(
-                format!("unknown metadata field `{key}`"),
+                format!("metadata field `{key}` is not writable on import"),
                 key,
-                "unknown_field",
+                "field_not_writable",
             ));
         }
     }
@@ -504,7 +505,7 @@ impl DraftOwnerInfo {
             adapter: self.adapter.clone(),
             written_at: written_at.to_string(),
             based_on_version_id: None,
-            review_status: None,
+            review_status: Some(shiori_api::ReviewStatus::Accepted),
             reviewed_at: None,
             reviewer_id: None,
             policy: None,
@@ -640,6 +641,7 @@ fn process_plan_item(
     index: u32,
     root_path: &Path,
     item: &RawManifestItem,
+    tag_normalizer: &TagNormalizer,
 ) -> Result<PlanItemOutcome, ApiError> {
     let fail = |error: ApiError| PlanItemOutcome {
         result: ImportPlanItemResult {
@@ -730,7 +732,10 @@ fn process_plan_item(
         Err(error) => return Ok(fail(error)),
     };
     let metadata = match parse_import_metadata(item.metadata.as_ref()) {
-        Ok(metadata) => metadata,
+        Ok(mut metadata) => {
+            metadata.tags = tag_normalizer.normalize_all(&metadata.tags);
+            metadata
+        }
         Err(error) => return Ok(fail(error)),
     };
     let preview_files = draft_file_pixels(&files);
@@ -871,12 +876,22 @@ fn plan_inner(
     let expires_at = format_epoch(expires_epoch);
     let owner = DraftOwnerInfo::from_auth(auth);
 
+    let tag_normalizer = {
+        let conn = state.db.lock();
+        crate::controlled_terms::load_normalizer(&conn)?
+    };
     let mut results = Vec::with_capacity(raw.manifest.items.len());
     let mut records = Vec::new();
     let mut previews = Vec::new();
     for (index, item) in raw.manifest.items.iter().enumerate() {
-        let outcome =
-            process_plan_item(state, &draft_id, index as u32, Path::new(&root_path), item)?;
+        let outcome = process_plan_item(
+            state,
+            &draft_id,
+            index as u32,
+            Path::new(&root_path),
+            item,
+            &tag_normalizer,
+        )?;
         if let Some(record) = outcome.record {
             records.push(record);
         }

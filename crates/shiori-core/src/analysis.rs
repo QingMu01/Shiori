@@ -16,18 +16,17 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use shiori_api::{
-    AnalysisBatchByClassParams, AnalysisBatchCounts, AnalysisBatchExcluded, AnalysisBatchJobResult,
-    AnalysisBatchParams, AnalysisBatchPreviewResult, AnalysisBatchSubmitResult,
-    AnalysisBatchUnitOutcome, AnalysisCoverageParams, AnalysisCoverageResult, AnalysisPolicy,
-    AnalysisPolicyListResult, AnalysisProviderInfo, AnalysisProviderKind, AnalysisSettings,
-    AnalysisTaskCoverage, AnalysisTrigger, AnalysisUnitError, AnalysisUsageEntry,
-    AnalysisUsageParams, AnalysisUsageResult, AnalysisWindow, ApiError, CoverageFraction,
-    ErrorCode, FileRole, GetAnalysisPolicyParams, IDEMPOTENCY_RETENTION_SECONDS, JobKind,
-    JobOwnerKind, JobResult, JobStatus, ListAnalysisProvidersResult, OcrPartialSequence,
-    PreviewBackground, PreviewKind, Rect, RemoveAnalysisProviderParams,
-    RemoveAnalysisProviderResult, SemanticCoverageInterval, SemanticPartialSequence,
-    SetAnalysisProviderParams, SetAnalysisProviderResult, SetAnalysisSettingsParams,
-    SuggestionCoverage, TaskKind, VisualPartialSequence,
+    AnalysisBatchCounts, AnalysisBatchExcluded, AnalysisBatchJobResult, AnalysisBatchParams,
+    AnalysisBatchPreviewResult, AnalysisBatchSubmitResult, AnalysisBatchUnitOutcome,
+    AnalysisCoverageParams, AnalysisCoverageResult, AnalysisPolicy, AnalysisPolicyListResult,
+    AnalysisProviderInfo, AnalysisProviderKind, AnalysisSettings, AnalysisTaskCoverage,
+    AnalysisTrigger, AnalysisUnitError, AnalysisUsageEntry, AnalysisUsageParams,
+    AnalysisUsageResult, AnalysisWindow, ApiError, CoverageFraction, ErrorCode, FileRole,
+    GetAnalysisPolicyParams, IDEMPOTENCY_RETENTION_SECONDS, JobKind, JobOwnerKind, JobResult,
+    JobStatus, ListAnalysisProvidersResult, OcrPartialSequence, PreviewBackground, PreviewKind,
+    Rect, RemoveAnalysisProviderParams, RemoveAnalysisProviderResult, SemanticCoverageInterval,
+    SemanticPartialSequence, SetAnalysisProviderParams, SetAnalysisProviderResult,
+    SetAnalysisSettingsParams, SuggestionCoverage, TaskKind, VisualPartialSequence,
 };
 
 use crate::assets::{self, AssetRow, VersionRow};
@@ -2451,6 +2450,53 @@ struct StoredOcrRegion {
     confidence: Option<f64>,
 }
 
+/// Number of applicable frames of the version that have a current valid OCR
+/// result under the effective provider, including results with no regions.
+pub(crate) fn current_ocr_frame_count(
+    conn: &Connection,
+    asset_id: &str,
+    version: &VersionRow,
+) -> Result<u64, ApiError> {
+    let provider = resolve_effective_provider(conn, TaskKind::Ocr)?;
+    let Some(provider_row) = provider.provider() else {
+        return Ok(0);
+    };
+    let identity = (
+        provider_row.provider_id.clone(),
+        provider_row.model.clone(),
+        provider_row.version.clone(),
+    );
+    let mut count = 0u64;
+    for frame in applicable_frames(version) {
+        let digest = ocr_digest_for(version, &frame, &identity)?;
+        let exists: Option<i64> = db::map_db(
+            "ocr result exists lookup",
+            conn.query_row(
+                "SELECT 1 FROM analysis_results
+                 WHERE task_kind = 'ocr' AND asset_id = ?1 AND version_id = ?2
+                   AND frame_key = ?3 AND input_digest = ?4
+                   AND provider_id = ?5 AND model = ?6 AND model_version = ?7
+                 LIMIT 1",
+                params![
+                    asset_id,
+                    version.version_id,
+                    frame.key,
+                    digest,
+                    provider_row.provider_id,
+                    provider_row.model,
+                    provider_row.version
+                ],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        if exists.is_some() {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// Returns the current valid OCR regions for all applicable frames of the
 /// version under the effective OCR provider, sorted deterministically.
 pub(crate) fn current_ocr_entries(
@@ -3022,32 +3068,59 @@ fn upsert_queued_for_spec(
 // Batch preview / submit
 // ---------------------------------------------------------------------------
 
+fn collection_active_asset_ids(
+    conn: &Connection,
+    collection_id: &str,
+) -> Result<Vec<String>, ApiError> {
+    let mut statement = db::map_db(
+        "analysis collection scope prepare",
+        conn.prepare(
+            "SELECT m.asset_id FROM collection_members m
+             JOIN assets a ON a.asset_id = m.asset_id
+             WHERE m.collection_id = ?1 AND a.lifecycle = 'active'
+               AND a.current_version_id IS NOT NULL
+             ORDER BY m.asset_id ASC",
+        ),
+    )?;
+    let ids = statement
+        .query_map(params![collection_id], |row| row.get(0))
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    db::map_db("analysis collection scope query", ids)
+}
+
 fn parse_batch_params(conn: &Connection, values: &Value) -> Result<AnalysisBatchParams, ApiError> {
     params::check_known_keys(
         values,
-        &["task_kind", "asset_ids", "asset_class", "retry_failed"],
+        &[
+            "task_kind",
+            "asset_ids",
+            "asset_class",
+            "collection_id",
+            "retry_failed",
+        ],
         "analysis batch params",
     )?;
-    let parsed = if values.get("asset_class").is_some() {
-        if values.get("asset_ids").is_some() {
-            return Err(invalid(
-                "asset_class",
-                "conflict",
-                "asset_class and asset_ids are mutually exclusive",
-            ));
-        }
-        let by_class: AnalysisBatchByClassParams = params::deserialize(values)?;
-        let ids = active_asset_ids(conn, Some(by_class.asset_class))?;
-        AnalysisBatchParams {
-            task_kind: by_class.task_kind,
-            asset_ids: Some(ids),
-            asset_class: None,
-            collection_id: None,
-            retry_failed: by_class.retry_failed,
-        }
-    } else {
-        params::deserialize(values)?
-    };
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    let selectors = ["asset_ids", "asset_class", "collection_id"]
+        .iter()
+        .filter(|key| object.contains_key(**key))
+        .count();
+    if selectors > 1 {
+        return Err(invalid(
+            "asset_class",
+            "conflict",
+            "asset_ids, asset_class and collection_id are mutually exclusive",
+        ));
+    }
+    let mut parsed: AnalysisBatchParams = params::deserialize(values)?;
+    if let Some(class) = parsed.asset_class.take() {
+        parsed.asset_ids = Some(active_asset_ids(conn, Some(class))?);
+    }
+    if let Some(collection_id) = parsed.collection_id.take() {
+        parsed.asset_ids = Some(collection_active_asset_ids(conn, &collection_id)?);
+    }
     if !is_configurable_task(parsed.task_kind) {
         return Err(invalid(
             "task_kind",
@@ -3751,12 +3824,19 @@ pub(crate) fn usage(state: &CoreState, values: &Value) -> (Result<Value, ApiErro
 
 pub(crate) fn coverage(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(values, &["asset_ids"], "coverage params")?;
+        params::check_known_keys(values, &["asset_ids", "collection_id"], "coverage params")?;
         let parsed: AnalysisCoverageParams = params::deserialize(values)?;
         let conn = state.db.lock();
-        let (scope, _excluded) = resolve_batch_scope(&conn, parsed.asset_ids.as_deref())?;
+        let (mut scope, _excluded) = resolve_batch_scope(&conn, parsed.asset_ids.as_deref())?;
+        if let Some(collection_id) = &parsed.collection_id {
+            let members: HashSet<String> = collection_active_asset_ids(&conn, collection_id)?
+                .into_iter()
+                .collect();
+            scope.retain(|scope_asset| members.contains(&scope_asset.asset.asset_id));
+        }
         let total_active = scope.len() as u64;
         let mut description_covered = 0u64;
+        let mut tags_covered = 0u64;
         for scope_asset in &scope {
             if scope_asset
                 .asset
@@ -3767,6 +3847,15 @@ pub(crate) fn coverage(state: &CoreState, values: &Value) -> (Result<Value, ApiE
                 .unwrap_or(false)
             {
                 description_covered += 1;
+            }
+            if scope_asset
+                .asset
+                .metadata
+                .tags
+                .iter()
+                .any(|tag| !tag.trim().is_empty())
+            {
+                tags_covered += 1;
             }
         }
         let semantic_provider = resolve_effective_provider(&conn, TaskKind::SemanticAnalysis)?;
@@ -3980,7 +4069,7 @@ pub(crate) fn coverage(state: &CoreState, values: &Value) -> (Result<Value, ApiE
                 total: total_active,
             },
             authoritative_tags: CoverageFraction {
-                covered: 0,
+                covered: tags_covered,
                 total: total_active,
             },
             machine_suggestions: SuggestionCoverage {
@@ -3988,7 +4077,7 @@ pub(crate) fn coverage(state: &CoreState, values: &Value) -> (Result<Value, ApiE
                 total: total_active,
             },
             tasks,
-            collection_id: None,
+            collection_id: parsed.collection_id.clone(),
             visual_partial_sequences,
             ocr_partial_sequences,
             semantic_partial_sequences,
@@ -4077,6 +4166,9 @@ pub(crate) fn on_metadata_updated_tx(
     let Some(asset) = assets::load_asset(conn, asset_id)? else {
         return Ok(());
     };
+    if asset.lifecycle != shiori_api::LifecycleState::Active {
+        return Ok(());
+    }
     let Some(version) = assets::load_version(conn, version_id)? else {
         return Ok(());
     };
@@ -7118,13 +7210,33 @@ fn settle_call(
                             == Some(reservation.version_id.as_str())
                         && let Some(version) = assets::load_version(&tx, &reservation.version_id)?
                     {
-                        enqueue_auto_task_tx(
-                            &tx,
-                            TaskKind::TextEmbedding,
-                            &asset,
-                            &version,
-                            &now_text,
-                        )?;
+                        let promoted = if reservation.task_kind == TaskKind::SemanticAnalysis {
+                            crate::tag_promotion::promote_after_semantic_tx(
+                                &tx,
+                                &reservation.asset_id,
+                                &reservation.version_id,
+                                reservation.job_id.as_deref(),
+                                (
+                                    &reservation.provider.provider_id,
+                                    &reservation.provider.model,
+                                    &reservation.provider.version,
+                                ),
+                                &now_text,
+                            )?
+                        } else {
+                            false
+                        };
+                        // A promotion revision already enqueued auto text
+                        // embedding from the fresh metadata inside the commit.
+                        if !promoted {
+                            enqueue_auto_task_tx(
+                                &tx,
+                                TaskKind::TextEmbedding,
+                                &asset,
+                                &version,
+                                &now_text,
+                            )?;
+                        }
                     }
                 }
                 Some(stale_error) => {

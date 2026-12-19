@@ -55,6 +55,8 @@ const MISSING_FIELD_NAMES: &[&str] = &[
     "avoid_scenes",
     "notes",
     "tags",
+    "relations",
+    "collections",
 ];
 const FACET_FIELD_NAMES: &[&str] = &[
     "asset_class",
@@ -67,6 +69,36 @@ const FACET_FIELD_NAMES: &[&str] = &[
     "fps",
     "loop",
     "tags",
+    "series",
+    "collection",
+    "completeness",
+];
+const DEFAULT_FACET_FIELDS: &[&str] = &[
+    "asset_class",
+    "mime",
+    "frame_structure_mode",
+    "transparent",
+    "has_alpha_channel",
+    "slot_count",
+    "playback_frame_count",
+    "fps",
+    "loop",
+    "tags",
+    "series",
+    "collection",
+];
+const COMPLETENESS_FIELD_ORDER: &[&str] = &[
+    "title",
+    "summary",
+    "description",
+    "category",
+    "series",
+    "applicable_scenes",
+    "avoid_scenes",
+    "notes",
+    "tags",
+    "relations",
+    "collections",
 ];
 
 fn invalid(message: impl Into<String>, field: &str, reason: &str) -> ApiError {
@@ -162,6 +194,7 @@ fn active_revisions(conn: &Connection) -> Result<Vec<ActiveRevision>, ApiError> 
 struct Snapshot {
     candidates: Vec<Candidate>,
     aliases: Vec<AliasGroup>,
+    normalizer: crate::metadata::TagNormalizer,
     derived_paused: bool,
     index_generation: u64,
     total_active: u64,
@@ -658,9 +691,15 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         });
     }
     let total_active = candidates.len() as u64;
+    let normalizer = crate::metadata::TagNormalizer::from_terms(
+        aliases
+            .iter()
+            .map(|group| (group.canonical.as_str(), group.aliases.as_slice())),
+    );
     Ok(Snapshot {
         candidates,
         aliases,
+        normalizer,
         derived_paused,
         index_generation,
         total_active,
@@ -776,6 +815,8 @@ fn parse_filters(raw: &Value) -> Result<SearchFilters, ApiError> {
                 | "loop"
                 | "missing_fields"
                 | "tags"
+                | "collection_ids"
+                | "series"
         ) {
             return Err(ApiError::new(
                 ErrorCode::InvalidRequest,
@@ -909,33 +950,28 @@ fn parse_filters(raw: &Value) -> Result<SearchFilters, ApiError> {
     if let Some(value) = object.get("tags") {
         filters.tags = Some(parse_string_list(value, "tags")?);
     }
+    if let Some(value) = object.get("collection_ids") {
+        let ids = parse_string_list(value, "collection_ids")?;
+        if ids.is_empty() || ids.len() > 50 {
+            return Err(invalid(
+                "collection_ids must contain between 1 and 50 entries",
+                "collection_ids",
+                "out_of_range",
+            ));
+        }
+        filters.collection_ids = Some(ids);
+    }
+    if let Some(value) = object.get("series") {
+        let Some(text) = value.as_str() else {
+            return Err(invalid("series must be a string", "series", "invalid_type"));
+        };
+        filters.series = Some(text.to_string());
+    }
     Ok(filters)
 }
 
-fn scalar_missing(value: &Option<String>) -> bool {
-    match value {
-        None => true,
-        Some(text) => text.trim().is_empty(),
-    }
-}
-
-fn list_missing(values: &[String]) -> bool {
-    values.iter().all(|item| item.trim().is_empty())
-}
-
 fn metadata_field_missing(metadata: &MetadataFields, field: &str) -> bool {
-    match field {
-        "title" => scalar_missing(&metadata.title),
-        "summary" => scalar_missing(&metadata.summary),
-        "description" => scalar_missing(&metadata.description),
-        "category" => scalar_missing(&metadata.category),
-        "series" => scalar_missing(&metadata.series),
-        "applicable_scenes" => list_missing(&metadata.applicable_scenes),
-        "avoid_scenes" => list_missing(&metadata.avoid_scenes),
-        "notes" => scalar_missing(&metadata.notes),
-        "tags" => list_missing(&metadata.tags),
-        _ => true,
-    }
+    crate::metadata::field_missing(metadata, field)
 }
 
 fn has_sequence_filters(filters: &SearchFilters) -> bool {
@@ -980,7 +1016,11 @@ fn filter_reason(field: &str, detail: String) -> HitReason {
     }
 }
 
-fn evaluate_filters(candidate: &Candidate, filters: &SearchFilters) -> FilterOutcome {
+fn evaluate_filters(
+    candidate: &Candidate,
+    filters: &SearchFilters,
+    normalizer: &crate::metadata::TagNormalizer,
+) -> FilterOutcome {
     let facts = &candidate.version.technical_facts;
     let summary = &candidate.version.summary;
     let mut reasons = Vec::new();
@@ -1158,16 +1198,16 @@ fn evaluate_filters(candidate: &Candidate, filters: &SearchFilters) -> FilterOut
         }
     }
     if let Some(tags) = &filters.tags {
-        let asset_tags: BTreeSet<&str> = candidate
+        let asset_tags: BTreeSet<String> = candidate
             .metadata
             .tags
             .iter()
-            .map(|tag| tag.trim())
+            .map(|tag| normalizer.normalize(tag))
             .filter(|tag| !tag.is_empty())
             .collect();
         for tag in tags {
-            let normalized = tag.trim();
-            if !asset_tags.contains(normalized) {
+            let normalized = normalizer.normalize(tag);
+            if !asset_tags.contains(&normalized) {
                 return FilterOutcome {
                     matched: false,
                     matched_sequence: None,
@@ -1176,12 +1216,49 @@ fn evaluate_filters(candidate: &Candidate, filters: &SearchFilters) -> FilterOut
             }
         }
         if !tags.is_empty() {
-            let display: Vec<&str> = tags.iter().map(|tag| tag.trim()).collect();
+            let display: Vec<String> = tags.iter().map(|tag| normalizer.normalize(tag)).collect();
             reasons.push(filter_reason(
                 "tags",
                 format!("has tags: {}", display.join(", ")),
             ));
         }
+    }
+    if let Some(collection_ids) = &filters.collection_ids {
+        for collection_id in collection_ids {
+            if !candidate
+                .metadata
+                .collections
+                .iter()
+                .any(|id| id == collection_id)
+            {
+                return FilterOutcome {
+                    matched: false,
+                    matched_sequence: None,
+                    reasons,
+                };
+            }
+        }
+        reasons.push(filter_reason(
+            "collection_ids",
+            format!("belongs to collections: {}", collection_ids.join(", ")),
+        ));
+    }
+    if let Some(series) = &filters.series {
+        let expected = series.trim();
+        let actual = candidate
+            .metadata
+            .series
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if actual.is_empty() || actual != expected {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        reasons.push(filter_reason("series", format!("series is {expected}")));
     }
     FilterOutcome {
         matched: true,
@@ -3216,6 +3293,23 @@ fn parse_search_params(values: &Value) -> Result<ParsedSearch, ApiError> {
 struct SearchCursor {
     offset: u64,
     prefix: Option<String>,
+    keyset: Option<KeysetCursor>,
+}
+
+/// Continuation point of a structured listing by `asset_id` (and frame key
+/// for frame-level results).
+struct KeysetCursor {
+    asset_id: String,
+    frame_order: Option<u64>,
+    frame_key: Option<String>,
+}
+
+fn keyset_mode_requested(query: &Option<String>, filters: &SearchFilters) -> bool {
+    query.as_deref().is_none_or(|text| text.trim().is_empty())
+        && filters
+            .missing_fields
+            .as_ref()
+            .is_some_and(|fields| !fields.is_empty())
 }
 
 fn cursor_payload(
@@ -3245,6 +3339,38 @@ fn encode_cursor(library_id: &str, payload: &Value) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+fn keyset_cursor_payload(
+    query: &Option<String>,
+    filters: &SearchFilters,
+    limit: u32,
+    result_level: SearchResultLevel,
+    last_asset_id: &str,
+    last_frame: Option<(u64, &str)>,
+) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("v".to_string(), json!(SEARCH_CURSOR_VERSION));
+    payload.insert(
+        "q".to_string(),
+        serde_json::to_value(query).unwrap_or(Value::Null),
+    );
+    payload.insert(
+        "f".to_string(),
+        serde_json::to_value(filters).unwrap_or(Value::Null),
+    );
+    payload.insert("l".to_string(), json!(limit));
+    payload.insert(
+        "r".to_string(),
+        serde_json::to_value(result_level).unwrap_or(Value::Null),
+    );
+    payload.insert("m".to_string(), json!("keyset"));
+    payload.insert("a".to_string(), json!(last_asset_id));
+    if let Some((order, key)) = last_frame {
+        payload.insert("fo".to_string(), json!(order));
+        payload.insert("fk".to_string(), json!(key));
+    }
+    Value::Object(payload)
+}
+
 fn decode_cursor(
     library_id: &str,
     cursor: &str,
@@ -3252,6 +3378,7 @@ fn decode_cursor(
     filters: &SearchFilters,
     limit: u32,
     result_level: SearchResultLevel,
+    keyset_mode: bool,
 ) -> Result<SearchCursor, ApiError> {
     let invalid_cursor = || invalid("invalid cursor", "cursor", "invalid_cursor");
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -3302,20 +3429,77 @@ fn decode_cursor(
     if !query_matches || !filters_match || !limit_matches || !result_level_matches {
         return Err(invalid_cursor());
     }
-    let offset = fields
-        .get("o")
-        .and_then(Value::as_u64)
-        .ok_or_else(invalid_cursor)?;
-    let prefix = match fields.get("p") {
-        None => None,
-        Some(Value::String(value))
-            if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
-        {
-            Some(value.clone())
+    match fields.get("m").and_then(Value::as_str) {
+        Some("keyset") => {
+            if !keyset_mode || fields.contains_key("o") || fields.contains_key("p") {
+                return Err(invalid_cursor());
+            }
+            let Some(asset_id) = fields
+                .get("a")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            else {
+                return Err(invalid_cursor());
+            };
+            let frame_order = match fields.get("fo") {
+                None => None,
+                Some(value) => Some(value.as_u64().ok_or_else(invalid_cursor)?),
+            };
+            let frame_key = match fields.get("fk") {
+                None => None,
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(invalid_cursor)?
+                        .to_string(),
+                ),
+            };
+            if result_level == SearchResultLevel::Frame
+                && (frame_order.is_none() || frame_key.is_none())
+            {
+                return Err(invalid_cursor());
+            }
+            if result_level == SearchResultLevel::Asset
+                && (frame_order.is_some() || frame_key.is_some())
+            {
+                return Err(invalid_cursor());
+            }
+            Ok(SearchCursor {
+                offset: 0,
+                prefix: None,
+                keyset: Some(KeysetCursor {
+                    asset_id: asset_id.to_string(),
+                    frame_order,
+                    frame_key,
+                }),
+            })
         }
-        _ => return Err(invalid_cursor()),
-    };
-    Ok(SearchCursor { offset, prefix })
+        None => {
+            if keyset_mode {
+                return Err(invalid_cursor());
+            }
+            let offset = fields
+                .get("o")
+                .and_then(Value::as_u64)
+                .ok_or_else(invalid_cursor)?;
+            let prefix = match fields.get("p") {
+                None => None,
+                Some(Value::String(value))
+                    if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    Some(value.clone())
+                }
+                _ => return Err(invalid_cursor()),
+            };
+            Ok(SearchCursor {
+                offset,
+                prefix,
+                keyset: None,
+            })
+        }
+        Some(_) => Err(invalid_cursor()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4579,9 +4763,15 @@ fn build_asset_card(
         asset_class: candidate.asset_class,
         title: candidate.metadata.title.clone(),
         summary: candidate.metadata.summary.clone(),
-        series: None,
+        series: candidate
+            .metadata
+            .series
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
         tags: candidate.metadata.tags.clone(),
-        relations: Vec::new(),
+        relations: candidate.metadata.relations.clone(),
         facts,
         matched_sequence,
         matched_frame_key,
@@ -4622,9 +4812,15 @@ fn build_frame_card(
         asset_class: candidate.asset_class,
         title: candidate.metadata.title.clone(),
         summary: candidate.metadata.summary.clone(),
-        series: None,
+        series: candidate
+            .metadata
+            .series
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
         tags: candidate.metadata.tags.clone(),
-        relations: Vec::new(),
+        relations: candidate.metadata.relations.clone(),
         facts,
         matched_sequence: matched_sequence.clone(),
         matched_frame_key: Some(frame.frame_key.clone()),
@@ -4716,6 +4912,7 @@ fn search_inner(
     session_id: Option<&str>,
 ) -> Result<Value, ApiError> {
     let parsed = parse_search_params(values)?;
+    let keyset_mode = keyset_mode_requested(&parsed.query, &parsed.filters);
     // Reject malformed or mismatched cursors before any paid provider calls.
     let cursor = match &parsed.cursor {
         None => SearchCursor::default(),
@@ -4726,6 +4923,7 @@ fn search_inner(
             &parsed.filters,
             parsed.limit,
             parsed.result_level,
+            keyset_mode,
         )?,
     };
     let mut calls = SearchCalls {
@@ -4766,6 +4964,7 @@ fn search_snapshot(
     let total_active = snapshot.total_active;
     let index_generation = snapshot.index_generation;
     let result_level = parsed.result_level;
+    let keyset_mode = keyset_mode_requested(&parsed.query, &parsed.filters);
     // A known filename can itself contain constraints like "30fps" or "opaque".
     let literal_filename = parsed.query.as_deref().map(str::trim).filter(|name| {
         name.rsplit_once('.')
@@ -4789,7 +4988,7 @@ fn search_snapshot(
 
     let mut filtered: Vec<FilterMatch> = Vec::new();
     for (index, candidate) in snapshot.candidates.iter_mut().enumerate() {
-        let outcome = evaluate_filters(candidate, &effective_filters);
+        let outcome = evaluate_filters(candidate, &effective_filters, &snapshot.normalizer);
         if outcome.matched {
             if let Some(name) = outcome.matched_sequence.as_deref()
                 && Some(name) != candidate.version.default_sequence.as_deref()
@@ -5557,6 +5756,16 @@ fn search_snapshot(
         }
         scored_frames = kept;
     }
+    let keyed_frame_order = |scored: &ScoredFrame| -> (String, u64, String) {
+        (
+            snapshot.candidates[scored.candidate_index].asset_id.clone(),
+            scored.frame.order as u64,
+            scored.frame.frame_key.clone(),
+        )
+    };
+    if keyset_mode && result_level == SearchResultLevel::Frame {
+        scored_frames.sort_by_key(|left| keyed_frame_order(left));
+    }
 
     if visual_used
         && snapshot.providers.rerank
@@ -5630,50 +5839,105 @@ fn search_snapshot(
     } else {
         scored_assets.len()
     };
-    let offset = cursor.offset;
-    if offset > total_matches as u64 || (offset == total_matches as u64 && offset > 0) {
-        return Err(invalid("invalid cursor", "cursor", "invalid_cursor"));
-    }
-    // A change in model scores or a budget fallback can move a previous hit
-    // onto the next page even at the same index generation.
-    let prefix_digest = |count| {
-        let mut prefix = Vec::with_capacity(count);
-        for hit in scored_assets.iter().take(count) {
-            let version = &snapshot.candidates[hit.candidate_index].version;
-            prefix.push((&version.version_id, None));
-        }
-        for hit in scored_frames.iter().take(count) {
-            let version = &snapshot.candidates[hit.candidate_index].version;
-            prefix.push((&version.version_id, Some(&hit.frame.frame_key)));
-        }
-        sha256_hex(store::canonical_json(&json!(prefix)))
-    };
-    let start = offset as usize;
-    if let Some(expected) = &cursor.prefix
-        && *expected != prefix_digest(start)
-    {
-        return Err(invalid(
-            "search ranking changed",
-            "cursor",
-            "invalid_cursor",
-        ));
-    }
-    let end = (start + parsed.limit as usize).min(total_matches);
-    let has_more = end < total_matches;
-    let next_cursor = if has_more {
-        let mut payload = cursor_payload(
-            &parsed.query,
-            &parsed.filters,
-            parsed.limit,
-            result_level,
-            end as u64,
-        );
-        if query_supplied {
-            payload["p"] = Value::String(prefix_digest(end));
-        }
-        Some(encode_cursor(state.library_id(), &payload))
+    let (start, end, has_more, next_cursor) = if keyset_mode {
+        let after = cursor.keyset.as_ref();
+        let start = match after {
+            None => 0,
+            Some(after) if result_level == SearchResultLevel::Frame => {
+                let after_key = (
+                    after.asset_id.clone(),
+                    after.frame_order.unwrap_or(0),
+                    after.frame_key.clone().unwrap_or_default(),
+                );
+                scored_frames
+                    .iter()
+                    .position(|scored| keyed_frame_order(scored) > after_key)
+                    .unwrap_or(scored_frames.len())
+            }
+            Some(after) => scored_assets
+                .iter()
+                .position(|scored| {
+                    snapshot.candidates[scored.candidate_index].asset_id > after.asset_id
+                })
+                .unwrap_or(scored_assets.len()),
+        };
+        let end = (start + parsed.limit as usize).min(total_matches);
+        let has_more = end < total_matches;
+        let next_cursor = if has_more && end > start {
+            let (last_asset_id, last_frame) = if result_level == SearchResultLevel::Frame {
+                let last = &scored_frames[end - 1];
+                let asset_id = snapshot.candidates[last.candidate_index].asset_id.clone();
+                (
+                    asset_id,
+                    Some((last.frame.order as u64, last.frame.frame_key.as_str())),
+                )
+            } else {
+                let last = &scored_assets[end - 1];
+                (
+                    snapshot.candidates[last.candidate_index].asset_id.clone(),
+                    None,
+                )
+            };
+            let payload = keyset_cursor_payload(
+                &parsed.query,
+                &parsed.filters,
+                parsed.limit,
+                result_level,
+                &last_asset_id,
+                last_frame,
+            );
+            Some(encode_cursor(state.library_id(), &payload))
+        } else {
+            None
+        };
+        (start, end, has_more, next_cursor)
     } else {
-        None
+        let offset = cursor.offset;
+        if offset > total_matches as u64 || (offset == total_matches as u64 && offset > 0) {
+            return Err(invalid("invalid cursor", "cursor", "invalid_cursor"));
+        }
+        // A change in model scores or a budget fallback can move a previous hit
+        // onto the next page even at the same index generation.
+        let prefix_digest = |count| {
+            let mut prefix = Vec::with_capacity(count);
+            for hit in scored_assets.iter().take(count) {
+                let version = &snapshot.candidates[hit.candidate_index].version;
+                prefix.push((&version.version_id, None));
+            }
+            for hit in scored_frames.iter().take(count) {
+                let version = &snapshot.candidates[hit.candidate_index].version;
+                prefix.push((&version.version_id, Some(&hit.frame.frame_key)));
+            }
+            sha256_hex(store::canonical_json(&json!(prefix)))
+        };
+        let start = offset as usize;
+        if let Some(expected) = &cursor.prefix
+            && *expected != prefix_digest(start)
+        {
+            return Err(invalid(
+                "search ranking changed",
+                "cursor",
+                "invalid_cursor",
+            ));
+        }
+        let end = (start + parsed.limit as usize).min(total_matches);
+        let has_more = end < total_matches;
+        let next_cursor = if has_more {
+            let mut payload = cursor_payload(
+                &parsed.query,
+                &parsed.filters,
+                parsed.limit,
+                result_level,
+                end as u64,
+            );
+            if query_supplied {
+                payload["p"] = Value::String(prefix_digest(end));
+            }
+            Some(encode_cursor(state.library_id(), &payload))
+        } else {
+            None
+        };
+        (start, end, has_more, next_cursor)
     };
 
     let mut cards: Vec<CardWork> = Vec::with_capacity(end - start);
@@ -5896,7 +6160,7 @@ fn parse_facets_params(values: &Value) -> Result<ParsedFacets, ApiError> {
         Some(value) => parse_filters(value)?,
     };
     let fields = match object.get("fields") {
-        None => FACET_FIELD_NAMES
+        None => DEFAULT_FACET_FIELDS
             .iter()
             .map(|name| (*name).to_string())
             .collect(),
@@ -5936,7 +6200,9 @@ fn parse_facets_params(values: &Value) -> Result<ParsedFacets, ApiError> {
 
 fn facet_value_type(name: &str) -> FacetValueType {
     match name {
-        "asset_class" | "mime" | "frame_structure_mode" => FacetValueType::Enum,
+        "asset_class" | "mime" | "frame_structure_mode" | "series" | "collection" => {
+            FacetValueType::Enum
+        }
         "transparent" | "has_alpha_channel" | "loop" => FacetValueType::Boolean,
         "slot_count" | "playback_frame_count" => FacetValueType::Integer,
         "fps" => FacetValueType::Number,
@@ -5986,18 +6252,56 @@ fn facets_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
         let conn = state.db.lock();
         load_snapshot(&conn)?
     };
-    let groups = snapshot.aliases;
+    let groups = snapshot.aliases.clone();
+    let collection_names: BTreeMap<String, String> = {
+        let conn = state.db.lock();
+        let mut statement = db::map_db(
+            "facet collections prepare",
+            conn.prepare("SELECT collection_id, name FROM collections ORDER BY collection_id ASC"),
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("facet collections query", rows)?
+            .into_iter()
+            .collect()
+    };
     let filtered: Vec<(&Candidate, FilterOutcome)> = snapshot
         .candidates
         .iter()
         .filter_map(|candidate| {
-            let outcome = evaluate_filters(candidate, &parsed.filters);
+            let outcome = evaluate_filters(candidate, &parsed.filters, &snapshot.normalizer);
             outcome.matched.then_some((candidate, outcome))
         })
         .collect();
 
     let mut result_fields = Vec::with_capacity(parsed.fields.len());
     for name in &parsed.fields {
+        if name == "completeness" {
+            let mut values = Vec::new();
+            for field in COMPLETENESS_FIELD_ORDER {
+                let missing = filtered
+                    .iter()
+                    .filter(|(candidate, _)| metadata_field_missing(&candidate.metadata, field))
+                    .count() as u64;
+                if missing > 0 {
+                    values.push(FacetValue {
+                        value: (*field).to_string(),
+                        aliases: Vec::new(),
+                        count: missing,
+                    });
+                }
+            }
+            result_fields.push(FacetField {
+                name: name.clone(),
+                value_type: FacetValueType::String,
+                values,
+                unknown_count: 0,
+            });
+            continue;
+        }
         let mut counts: BTreeMap<String, u64> = BTreeMap::new();
         let mut unknown_count = 0u64;
         for (candidate, outcome) in &filtered {
@@ -6062,15 +6366,41 @@ fn facets_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     }
                 }
                 "tags" => {
-                    let asset_tags: BTreeSet<&str> = candidate
+                    let asset_tags: BTreeSet<String> = candidate
                         .metadata
                         .tags
                         .iter()
-                        .map(|tag| tag.trim())
+                        .map(|tag| snapshot.normalizer.normalize(tag))
                         .filter(|tag| !tag.is_empty())
                         .collect();
                     for tag in asset_tags {
-                        *counts.entry(tag.to_string()).or_insert(0) += 1;
+                        *counts.entry(tag).or_insert(0) += 1;
+                    }
+                }
+                "series" => {
+                    let series = candidate
+                        .metadata
+                        .series
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    match series {
+                        Some(value) => {
+                            *counts.entry(value.to_string()).or_insert(0) += 1;
+                        }
+                        None => unknown_count += 1,
+                    }
+                }
+                "collection" => {
+                    let mut any = false;
+                    for collection_id in &candidate.metadata.collections {
+                        if collection_names.contains_key(collection_id) {
+                            *counts.entry(collection_id.clone()).or_insert(0) += 1;
+                            any = true;
+                        }
+                    }
+                    if !any {
+                        unknown_count += 1;
                     }
                 }
                 _ => {}
@@ -6081,10 +6411,17 @@ fn facets_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
         values.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
         let facet_values = values
             .into_iter()
-            .map(|(value, count)| FacetValue {
-                aliases: facet_aliases(&value, name, &groups),
-                value,
-                count,
+            .map(|(value, count)| {
+                let aliases = if name == "collection" {
+                    collection_names.get(&value).cloned().into_iter().collect()
+                } else {
+                    facet_aliases(&value, name, &groups)
+                };
+                FacetValue {
+                    aliases,
+                    value,
+                    count,
+                }
             })
             .collect();
         result_fields.push(FacetField {

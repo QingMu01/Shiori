@@ -6,11 +6,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use shiori_api::{
     ApiError, ErrorCode, GetJobParams, JobKind, JobOwner, JobOwnerKind, JobProgress, JobResult,
-    JobStatus, JobView,
+    JobStatus, JobSummary, JobView, JobsListParams, JobsListResult,
 };
 
 use crate::db;
@@ -610,6 +611,284 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
         }
     }
     serde_json::to_value(&view).map_err(|error| db::internal_error("result encode", error))
+}
+
+const JOBS_CURSOR_VERSION: u32 = 1;
+const JOBS_DEFAULT_LIMIT: u32 = 50;
+const JOBS_MAX_LIMIT: u32 = 200;
+
+pub(crate) fn list(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+) -> (Result<Value, ApiError>, bool) {
+    match list_inner(state, auth, values) {
+        Ok(value) => (Ok(value), false),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn jobs_invalid(message: impl Into<String>, field: &str, reason: &str) -> ApiError {
+    ApiError::new(ErrorCode::InvalidRequest, message)
+        .with_detail("field", field)
+        .with_detail("reason", reason)
+}
+
+fn encode_jobs_cursor(library_id: &str, payload: &Value) -> String {
+    let envelope = serde_json::json!({
+        "d": payload,
+        "c": crate::auth::sha256_hex(format!(
+            "shiori-jobs-cursor-v1\n{library_id}\n{}",
+            store::canonical_json(payload)
+        )),
+    });
+    let bytes = serde_json::to_vec(&envelope).unwrap_or_default();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn decode_jobs_cursor(
+    library_id: &str,
+    cursor: &str,
+    status: Option<JobStatus>,
+    kind: Option<JobKind>,
+    limit: u32,
+) -> Result<u64, ApiError> {
+    let invalid_cursor = || jobs_invalid("invalid cursor", "cursor", "invalid_cursor");
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor.as_bytes())
+        .map_err(|_| invalid_cursor())?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_cursor())?;
+    let payload = value.get("d").ok_or_else(invalid_cursor)?;
+    let expected = crate::auth::sha256_hex(format!(
+        "shiori-jobs-cursor-v1\n{library_id}\n{}",
+        store::canonical_json(payload)
+    ));
+    if value.get("c").and_then(Value::as_str) != Some(expected.as_str()) {
+        return Err(invalid_cursor());
+    }
+    if payload.get("v").and_then(Value::as_u64) != Some(JOBS_CURSOR_VERSION as u64) {
+        return Err(invalid_cursor());
+    }
+    if payload.get("l").and_then(Value::as_u64) != Some(limit as u64) {
+        return Err(invalid_cursor());
+    }
+    if payload.get("s").and_then(Value::as_str) != status.map(JobStatus::as_str) {
+        return Err(invalid_cursor());
+    }
+    if payload.get("k").and_then(Value::as_str) != kind.map(kind_as_str_for_cursor) {
+        return Err(invalid_cursor());
+    }
+    payload
+        .get("o")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid_cursor)
+}
+
+fn kind_as_str_for_cursor(kind: JobKind) -> &'static str {
+    kind.as_str()
+}
+
+fn list_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Value, ApiError> {
+    params::check_known_keys(
+        values,
+        &["status", "kind", "limit", "cursor"],
+        "jobs.list params",
+    )?;
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    if let Some(value) = object.get("status") {
+        let Some(text) = value.as_str() else {
+            return Err(jobs_invalid(
+                "status must be a string",
+                "status",
+                "invalid_type",
+            ));
+        };
+        if parse_status(text).is_none() {
+            return Err(jobs_invalid(
+                "unsupported job status",
+                "status",
+                "invalid_value",
+            ));
+        }
+    }
+    if let Some(value) = object.get("kind") {
+        let Some(text) = value.as_str() else {
+            return Err(jobs_invalid(
+                "kind must be a string",
+                "kind",
+                "invalid_type",
+            ));
+        };
+        if parse_kind(text).is_none() {
+            return Err(jobs_invalid(
+                "unsupported job kind",
+                "kind",
+                "invalid_value",
+            ));
+        }
+    }
+    if let Some(value) = object.get("cursor")
+        && value.as_str().is_none()
+    {
+        return Err(jobs_invalid(
+            "cursor must be a string",
+            "cursor",
+            "invalid_type",
+        ));
+    }
+    let parsed: JobsListParams = params::deserialize(values)?;
+    if parsed.kind == Some(JobKind::Unknown) {
+        return Err(jobs_invalid(
+            "unsupported job kind",
+            "kind",
+            "invalid_value",
+        ));
+    }
+    let limit = match parsed.limit {
+        None => JOBS_DEFAULT_LIMIT,
+        Some(raw) if !(1..=JOBS_MAX_LIMIT).contains(&raw) => {
+            return Err(jobs_invalid(
+                format!("limit must be between 1 and {JOBS_MAX_LIMIT}"),
+                "limit",
+                "out_of_range",
+            ));
+        }
+        Some(raw) => raw,
+    };
+    let _ = object;
+    let offset = match parsed.cursor.as_deref() {
+        Some(cursor) => decode_jobs_cursor(
+            state.library_id(),
+            cursor,
+            parsed.status,
+            parsed.kind,
+            limit,
+        )?,
+        None => 0,
+    };
+
+    let mut sql = String::from(
+        "SELECT job_id, kind, status, created_at, started_at, finished_at, attempts,
+                progress_completed, progress_total, owner_kind, owner_session_id, library_visible
+         FROM jobs WHERE 1 = 1",
+    );
+    let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(status) = parsed.status {
+        sql.push_str(" AND status = ?");
+        binds.push(rusqlite::types::Value::Text(status.as_str().to_string()));
+    }
+    if let Some(kind) = parsed.kind {
+        sql.push_str(" AND kind = ?");
+        binds.push(rusqlite::types::Value::Text(kind.as_str().to_string()));
+    }
+    if !auth.is_admin() {
+        match auth.session() {
+            Some(session) => {
+                sql.push_str(
+                    " AND ((owner_kind = 'session' AND owner_session_id = ?) OR library_visible = 1)",
+                );
+                binds.push(rusqlite::types::Value::Text(session.session_id.clone()));
+            }
+            None => sql.push_str(" AND 0"),
+        }
+    }
+    sql.push_str(" ORDER BY created_at DESC, job_id ASC LIMIT ? OFFSET ?");
+    binds.push(rusqlite::types::Value::Integer(limit as i64 + 1));
+    binds.push(rusqlite::types::Value::Integer(offset as i64));
+
+    let conn = state.db.lock();
+    let mut statement = db::map_db("jobs list prepare", conn.prepare(&sql))?;
+    let rows = statement
+        .query_map(rusqlite::params_from_iter(binds), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, i64>(11)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let rows = db::map_db("jobs list query", rows)?;
+    drop(statement);
+    drop(conn);
+
+    let has_more = rows.len() > limit as usize;
+    let mut jobs = Vec::new();
+    for (
+        job_id,
+        kind_text,
+        status_text,
+        created_at,
+        started_at,
+        finished_at,
+        attempts,
+        progress_completed,
+        progress_total,
+        owner_kind_text,
+        owner_session_id,
+        library_visible,
+    ) in rows.into_iter().take(limit as usize)
+    {
+        let Some(kind) = parse_kind(&kind_text) else {
+            return Err(ApiError::new(ErrorCode::Internal, "unsupported job kind"));
+        };
+        let Some(status) = parse_status(&status_text) else {
+            return Err(ApiError::new(ErrorCode::Internal, "invalid job status"));
+        };
+        let owner_kind = match owner_kind_text.as_str() {
+            "session" => JobOwnerKind::Session,
+            "admin" => JobOwnerKind::Admin,
+            _ => return Err(ApiError::new(ErrorCode::Internal, "invalid job owner kind")),
+        };
+        jobs.push(JobSummary {
+            job_id,
+            kind,
+            status,
+            created_at,
+            started_at,
+            finished_at,
+            attempts: attempts.max(0) as u32,
+            progress: JobProgress {
+                completed: progress_completed.max(0) as u32,
+                total: progress_total.max(0) as u32,
+            },
+            owner: JobOwner {
+                kind: owner_kind,
+                session_id: owner_session_id,
+            },
+            library_visible: library_visible != 0,
+        });
+    }
+    let next_cursor = if has_more {
+        Some(encode_jobs_cursor(
+            state.library_id(),
+            &serde_json::json!({
+                "v": JOBS_CURSOR_VERSION,
+                "o": offset + jobs.len() as u64,
+                "s": parsed.status.map(JobStatus::as_str),
+                "k": parsed.kind.map(JobKind::as_str),
+                "l": limit,
+            }),
+        ))
+    } else {
+        None
+    };
+    let result = JobsListResult {
+        jobs,
+        next_cursor,
+        has_more,
+    };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
 }
 
 #[allow(clippy::type_complexity)]

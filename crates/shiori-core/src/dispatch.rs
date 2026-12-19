@@ -76,36 +76,35 @@ impl AuthContext {
         based_on_version_id: Option<&str>,
     ) -> shiori_api::FieldSource {
         let based_on_version_id = based_on_version_id.map(str::to_string);
-        match self {
-            AuthContext::Admin => shiori_api::FieldSource {
-                kind: shiori_api::FieldSourceKind::Admin,
-                principal_id: Some(sessions::ADMIN_PRINCIPAL_ID.to_string()),
-                session_id: None,
-                adapter: None,
-                written_at: written_at.to_string(),
-                based_on_version_id,
-                review_status: None,
-                reviewed_at: None,
-                reviewer_id: None,
-                policy: None,
-                promotion_batch: None,
-            },
-            AuthContext::Session(row) => shiori_api::FieldSource {
-                kind: match row.principal.kind {
+        let (kind, principal_id, session_id, adapter) = match self {
+            AuthContext::Admin => (
+                shiori_api::FieldSourceKind::Admin,
+                Some(sessions::ADMIN_PRINCIPAL_ID.to_string()),
+                None,
+                None,
+            ),
+            AuthContext::Session(row) => (
+                match row.principal.kind {
                     shiori_api::PrincipalKind::Ai => shiori_api::FieldSourceKind::Ai,
                     shiori_api::PrincipalKind::Human => shiori_api::FieldSourceKind::Human,
                 },
-                principal_id: Some(row.principal.id.clone()),
-                session_id: Some(row.session_id.clone()),
-                adapter: Some(row.adapter.clone()),
-                written_at: written_at.to_string(),
-                based_on_version_id,
-                review_status: None,
-                reviewed_at: None,
-                reviewer_id: None,
-                policy: None,
-                promotion_batch: None,
-            },
+                Some(row.principal.id.clone()),
+                Some(row.session_id.clone()),
+                Some(row.adapter.clone()),
+            ),
+        };
+        shiori_api::FieldSource {
+            kind,
+            principal_id,
+            session_id,
+            adapter,
+            written_at: written_at.to_string(),
+            based_on_version_id,
+            review_status: Some(crate::metadata::default_review_status(kind)),
+            reviewed_at: None,
+            reviewer_id: None,
+            policy: None,
+            promotion_batch: None,
         }
     }
 
@@ -469,6 +468,8 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "previews.read"
             | "content.read"
             | "jobs.get"
+            | "jobs.list"
+            | "collections.list"
             | "analysis.coverage"
             | "admin.analysis.provider.list"
             | "admin.analysis.settings.get"
@@ -476,6 +477,11 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "admin.analysis.policy.list"
             | "admin.analysis.batch.preview"
             | "admin.analysis.usage"
+            | "admin.field_policy.get"
+            | "admin.field_policy.list"
+            | "admin.tag_promotion.get"
+            | "admin.tag_promotion.list"
+            | "admin.controlled_terms.list"
     )
 }
 
@@ -578,6 +584,43 @@ fn dispatch_authenticated(
         "assets.update_metadata" => {
             crate::assets::update_metadata(state, auth, params_value, idempotency_key, request_id)
         }
+        "assets.revert_metadata" => crate::metadata_commands::revert_metadata(
+            state,
+            auth,
+            params_value,
+            idempotency_key,
+            request_id,
+        ),
+        "assets.review_metadata" => crate::metadata_commands::review_metadata(
+            state,
+            auth,
+            params_value,
+            idempotency_key,
+            request_id,
+        ),
+        "jobs.list" => crate::jobs::list(state, auth, params_value),
+        "collections.list" => crate::collections::list(state, params_value),
+        "collections.update" => {
+            crate::collections::update(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.field_policy.get" => crate::field_policy::get(state, params_value),
+        "admin.field_policy.list" => crate::field_policy::list(state, params_value),
+        "admin.field_policy.set" => {
+            crate::field_policy::set(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.tag_promotion.get" => crate::tag_promotion::get(state, params_value),
+        "admin.tag_promotion.set" => {
+            crate::tag_promotion::set(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.tag_promotion.list" => crate::tag_promotion::list(state, params_value),
+        "admin.tag_promotion.revert" => {
+            crate::tag_promotion::revert(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.controlled_terms.list" => crate::controlled_terms::list(state, params_value),
+        "admin.controlled_terms.set" => {
+            crate::controlled_terms::set(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.audit.read" => crate::audit_read::read(state, params_value),
         "assets.replace_content" => {
             crate::assets::replace_content(state, auth, params_value, idempotency_key, request_id)
         }
@@ -945,19 +988,29 @@ fn record_admin_audit(
     let at = now_rfc3339();
     let (result_text, error_code, detail) = match result {
         Ok(value) => {
-            let mut detail = Map::new();
-            detail.insert(
-                "channel".to_string(),
-                Value::String(channel_name(Channel::Admin).to_string()),
-            );
-            if let Some(tier) = value
-                .get("session")
-                .and_then(|session| session.get("tier"))
-                .and_then(Value::as_str)
-            {
-                detail.insert("tier".to_string(), Value::String(tier.to_string()));
+            // Reading the audit log is itself audited, but only by what was
+            // asked and how much came back, never by a copy of the events.
+            if method == "admin.audit.read" {
+                (
+                    "ok".to_string(),
+                    None,
+                    audit_read_detail(params_value, value),
+                )
+            } else {
+                let mut detail = Map::new();
+                detail.insert(
+                    "channel".to_string(),
+                    Value::String(channel_name(Channel::Admin).to_string()),
+                );
+                if let Some(tier) = value
+                    .get("session")
+                    .and_then(|session| session.get("tier"))
+                    .and_then(Value::as_str)
+                {
+                    detail.insert("tier".to_string(), Value::String(tier.to_string()));
+                }
+                (("ok".to_string()), None, Value::Object(detail))
             }
-            (("ok".to_string()), None, Value::Object(detail))
         }
         Err(error) => {
             let mut detail = Map::new();
@@ -976,7 +1029,7 @@ fn record_admin_audit(
         }
     };
     let resource = audit_resource(method, params_value, result);
-    let target_session_id = target_session_id(params_value, result);
+    let target_session_id = target_session_id(method, params_value, result);
     let record = AuditRecord {
         at: &at,
         principal_kind: Some("human"),
@@ -1005,7 +1058,37 @@ fn record_admin_audit(
     }
 }
 
-fn target_session_id(params_value: &Value, result: &Result<Value, ApiError>) -> Option<String> {
+fn audit_read_detail(params_value: &Value, value: &Value) -> Value {
+    let mut detail = Map::new();
+    for key in [
+        "after_seq",
+        "limit",
+        "asset_id",
+        "session_id",
+        "command",
+        "result",
+    ] {
+        if let Some(filter) = params_value.get(key) {
+            detail.insert(key.to_string(), filter.clone());
+        }
+    }
+    let returned = value
+        .get("events")
+        .and_then(Value::as_array)
+        .map(|events| events.len() as u64)
+        .unwrap_or(0);
+    detail.insert("returned".to_string(), Value::from(returned));
+    Value::Object(detail)
+}
+
+fn target_session_id(
+    method: &str,
+    params_value: &Value,
+    result: &Result<Value, ApiError>,
+) -> Option<String> {
+    if method == "admin.audit.read" {
+        return None;
+    }
     if let Some(session_id) = params_value
         .get("session_id")
         .and_then(Value::as_str)
@@ -1029,6 +1112,9 @@ fn audit_resource(
     params_value: &Value,
     result: &Result<Value, ApiError>,
 ) -> Option<String> {
+    if method == "admin.audit.read" {
+        return None;
+    }
     if let Some(session_id) = params_value
         .get("session_id")
         .and_then(Value::as_str)

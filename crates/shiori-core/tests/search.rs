@@ -926,7 +926,10 @@ fn hard_filters_matrix_unknown_facts_and_missing_fields() {
             tags: Some(vec!["gray".to_string()]),
             ..SearchFilters::default()
         },
-        Vec::new(),
+        ids(
+            &[SampleCode::A, SampleCode::B, SampleCode::C, SampleCode::D],
+            &assets,
+        ),
     );
     check(
         &mut data,
@@ -1595,6 +1598,8 @@ fn facets_counts_unknowns_aliases_ordering_and_validation() {
         "fps",
         "loop",
         "tags",
+        "series",
+        "collection",
     ];
     let names: Vec<&str> = result
         .fields
@@ -2455,7 +2460,7 @@ fn search_permissions_revoked_session_and_admin_access() {
             fields: None,
         })
         .expect("ro facets");
-    assert_eq!(facets.fields.len(), 10);
+    assert_eq!(facets.fields.len(), 12);
 
     // Admin channel can run read-only search/facets without audit side effects.
     let audit_before = {

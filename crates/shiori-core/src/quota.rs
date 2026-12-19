@@ -85,9 +85,13 @@ pub fn enforce_batch_quota(
             .get("manifest")
             .and_then(|manifest| manifest.get("items"))
             .and_then(Value::as_array),
-        "assets.get" | "assets.update_metadata" | "assets.trash" | "assets.restore" => {
-            params.get("items").and_then(Value::as_array)
-        }
+        "assets.get"
+        | "assets.update_metadata"
+        | "assets.revert_metadata"
+        | "assets.review_metadata"
+        | "assets.trash"
+        | "assets.restore" => params.get("items").and_then(Value::as_array),
+        "collections.update" => params.get("operations").and_then(Value::as_array),
         _ => None,
     };
     if let Some(items) = items

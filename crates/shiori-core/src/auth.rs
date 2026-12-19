@@ -99,8 +99,13 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
     let spec = match method {
         "server.info" | "session.info" | "events.read" | "assets.get" | "assets.search"
         | "facets.list" | "previews.get" | "previews.read" | "content.read" | "jobs.get"
-        | "analysis.coverage" => MethodSpec::regular(CapabilityTier::ReadOnly, false),
-        "assets.update_metadata" => MethodSpec::regular(CapabilityTier::MetadataWrite, true),
+        | "jobs.list" | "collections.list" | "analysis.coverage" => {
+            MethodSpec::regular(CapabilityTier::ReadOnly, false)
+        }
+        "assets.update_metadata"
+        | "assets.revert_metadata"
+        | "assets.review_metadata"
+        | "collections.update" => MethodSpec::regular(CapabilityTier::MetadataWrite, true),
         "assets.import.plan"
         | "assets.import.commit"
         | "assets.replace_content"
@@ -115,7 +120,13 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.analysis.policy.get"
         | "admin.analysis.policy.list"
         | "admin.analysis.batch.preview"
-        | "admin.analysis.usage" => MethodSpec::admin(false),
+        | "admin.analysis.usage"
+        | "admin.field_policy.get"
+        | "admin.field_policy.list"
+        | "admin.tag_promotion.get"
+        | "admin.tag_promotion.list"
+        | "admin.controlled_terms.list"
+        | "admin.audit.read" => MethodSpec::admin(false),
         "admin.session.issue" => MethodSpec::admin(false),
         "admin.session.refresh"
         | "admin.session.set_tier"
@@ -131,7 +142,11 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.analysis.provider.remove"
         | "admin.analysis.settings.set"
         | "admin.analysis.policy.set"
-        | "admin.analysis.batch.submit" => MethodSpec::admin(true),
+        | "admin.analysis.batch.submit"
+        | "admin.field_policy.set"
+        | "admin.tag_promotion.set"
+        | "admin.tag_promotion.revert"
+        | "admin.controlled_terms.set" => MethodSpec::admin(true),
         _ => return None,
     };
     Some(spec)
@@ -213,15 +228,23 @@ mod tests {
             "previews.read",
             "content.read",
             "jobs.get",
+            "jobs.list",
+            "analysis.coverage",
         ] {
             let spec = method_spec(method).expect("read method must exist");
             assert!(!spec.admin_only);
             assert_eq!(spec.required_tier, CapabilityTier::ReadOnly);
         }
-        assert_eq!(
-            method_spec("assets.update_metadata").unwrap().required_tier,
-            CapabilityTier::MetadataWrite
-        );
+        for method in [
+            "assets.update_metadata",
+            "assets.revert_metadata",
+            "assets.review_metadata",
+        ] {
+            let spec = method_spec(method).expect("metadata write method must exist");
+            assert!(!spec.admin_only);
+            assert_eq!(spec.required_tier, CapabilityTier::MetadataWrite);
+            assert!(spec.idempotent);
+        }
         for method in [
             "assets.import.plan",
             "assets.import.commit",
@@ -261,10 +284,35 @@ mod tests {
             "admin.analysis.batch.preview",
             "admin.analysis.batch.submit",
             "admin.analysis.usage",
+            "admin.field_policy.get",
+            "admin.field_policy.list",
+            "admin.field_policy.set",
+            "admin.tag_promotion.get",
+            "admin.tag_promotion.set",
+            "admin.tag_promotion.list",
+            "admin.tag_promotion.revert",
+            "admin.controlled_terms.list",
+            "admin.controlled_terms.set",
+            "admin.audit.read",
         ] {
             let spec = method_spec(method).expect("admin method must exist");
             assert!(spec.admin_only, "{method} must be admin-only");
         }
+        for method in [
+            "admin.field_policy.set",
+            "admin.tag_promotion.set",
+            "admin.tag_promotion.revert",
+            "admin.controlled_terms.set",
+        ] {
+            assert!(
+                method_spec(method).unwrap().idempotent,
+                "{method} must accept idempotency keys"
+            );
+        }
+        assert!(
+            !method_spec("admin.audit.read").unwrap().idempotent,
+            "audit reads are read-only and ignore idempotency keys"
+        );
         assert!(method_spec("admin.unknown").is_none());
         assert!(method_spec("assets.unknown").is_none());
     }

@@ -466,6 +466,15 @@ pub(crate) fn purge_expired_with(
                 params![now_text, asset_id],
             ),
         )?;
+        // Collection membership does not outlive the asset and, per the
+        // lifecycle contract, creates no metadata revision when purged.
+        db::map_db(
+            "purged asset memberships delete",
+            tx.execute(
+                "DELETE FROM collection_members WHERE asset_id = ?1",
+                params![asset_id],
+            ),
+        )?;
         let resource = format!("asset:{asset_id}");
         let detail = serde_json::json!({ "lifecycle": "purged", "asset_id": asset_id });
         let audit = match auth {
