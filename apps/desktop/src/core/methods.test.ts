@@ -47,11 +47,39 @@ test("stage 3.1 content and retention methods are allowed", () => {
   assert.equal(isCoreMethod("assets.update_metadata"), true);
 });
 
-test("shutdown, later-stage export and unexposed upload methods stay out of the whitelist", () => {
+test("stage 3.2/3.3 delivery, approval and operations methods are allowed", () => {
+  const allowed = [
+    "assets.export",
+    "assets.save_as",
+    "deliveries.list",
+    "deliveries.get",
+    "admin.output_root.list",
+    "admin.output_root.add",
+    "admin.output_root.remove",
+    "admin.output_root.grant",
+    "admin.output_root.revoke",
+    "admin.approval.policy.get",
+    "admin.approval.policy.set",
+    "admin.approval.list",
+    "admin.approval.get",
+    "admin.approval.decide",
+    "admin.approval.execute",
+    "admin.approval.revoke",
+    "admin.backup.create",
+    "admin.backup.verify",
+    "admin.backup.restore",
+    "admin.maintenance.rebuild_index",
+    "admin.jobs.diagnose",
+  ];
+  for (const method of allowed) {
+    assert.equal(isCoreMethod(method), true, method);
+  }
+});
+
+test("shutdown and unexposed upload methods stay out of the whitelist", () => {
   const forbidden = [
     "admin.shutdown",
     "export_assets",
-    "assets.export",
     "admin.upload_session.create",
     "admin.upload_session.list",
     "admin.upload_session.put",

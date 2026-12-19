@@ -2,12 +2,21 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
 
 import Badge from "../components/Badge.vue";
+import DeliveriesPanel from "../components/DeliveriesPanel.vue";
 import ErrorNotice from "../components/ErrorNotice.vue";
 import JsonDetails from "../components/JsonDetails.vue";
 import { useLoader } from "../composables/useLoader.ts";
 import { api } from "../core/api.ts";
-import { formatTime, shortId } from "../core/format.ts";
-import { JOB_KIND_LABELS, JOB_STATUS_LABELS, UNIT_STATUS_LABELS, WAIT_REASON_LABELS, label } from "../core/labels.ts";
+import { formatBytes, formatTime, shortId } from "../core/format.ts";
+import {
+  ASSET_CLASS_LABELS,
+  EXPORT_ITEM_STATUS_LABELS,
+  JOB_KIND_LABELS,
+  JOB_STATUS_LABELS,
+  UNIT_STATUS_LABELS,
+  WAIT_REASON_LABELS,
+  label,
+} from "../core/labels.ts";
 import type { AnalysisBatchJobResult, JobKind, JobStatus, JobSummary, JobView } from "../core/types.ts";
 import { events } from "../stores/events.ts";
 import { navigation, openAsset, presetBatch } from "../stores/navigation.ts";
@@ -21,7 +30,7 @@ const STATUS_TONE = {
   cancelled: "neutral",
 } as const;
 const STATUSES = ["queued", "running", "succeeded", "partial", "failed", "cancelled"] as const;
-const KINDS = ["import_commit", "analysis_batch"] as const;
+const KINDS = ["import_commit", "analysis_batch", "export_assets", "save_as"] as const;
 const REFRESH_MS = 5000;
 
 const statusFilter = ref<"" | JobStatus>("");
@@ -85,6 +94,8 @@ async function open(jobId: string): Promise<void> {
 
 const importResult = computed(() => detail.value?.result?.import_commit ?? null);
 const analysisResult = computed(() => detail.value?.result?.analysis_batch ?? null);
+const exportResult = computed(() => detail.value?.result?.export_assets ?? null);
+const saveAsResult = computed(() => detail.value?.result?.save_as ?? null);
 
 /** Prefills a retry batch scoped to the assets that failed in this batch. */
 function retryFailed(result: AnalysisBatchJobResult): void {
@@ -160,6 +171,7 @@ function analysisProblem(item: AnalysisBatchJobResult["items"][number]): string 
 </script>
 
 <template>
+  <div class="flex flex-col gap-4">
   <div class="grid gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
@@ -334,10 +346,87 @@ function analysisProblem(item: AnalysisBatchJobResult["items"][number]): string 
               </div>
             </template>
 
+            <template v-if="exportResult">
+              <div class="flex flex-wrap items-center gap-2 text-sm">
+                <span>导出交付</span>
+                <Badge
+                  :text="exportResult.aborted ? '全有或全无中止（未发布）' : '已交付'"
+                  :tone="exportResult.aborted ? 'error' : 'success'"
+                />
+                <Badge :text="`成功 ${exportResult.success_count} / 失败 ${exportResult.failure_count}`" tone="ghost" />
+                <span class="font-mono text-xs" :title="exportResult.delivery_id">交付 {{ shortId(exportResult.delivery_id) }}</span>
+              </div>
+              <div class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
+                <span class="text-base-content/60">输出根 root_id</span><span class="break-all font-mono">{{ exportResult.root_id }}</span>
+                <span class="text-base-content/60">目标相对路径</span><span class="break-all font-mono">{{ exportResult.target_relative_path }}</span>
+                <span class="text-base-content/60">清单 SHA-256</span>
+                <span class="break-all font-mono">{{ exportResult.manifest_sha256 || "（未发布）" }}</span>
+                <span class="text-base-content/60">清单字节</span><span>{{ formatBytes(exportResult.manifest_size_bytes) }}</span>
+              </div>
+              <div class="max-h-80 overflow-auto">
+                <table class="table table-xs table-pin-header">
+                  <thead>
+                    <tr><th>#</th><th>资产</th><th>绑定版本</th><th>结果</th><th>输出数</th><th>输出字节</th><th>错误</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="item in exportResult.items" :key="item.index">
+                      <td>{{ item.index }}</td>
+                      <td>
+                        <button type="button" class="link link-hover font-mono text-xs" :title="item.asset_id" @click="openAsset(item.asset_id)">
+                          {{ shortId(item.asset_id) }}
+                        </button>
+                      </td>
+                      <td class="font-mono text-xs" :title="item.version_id">{{ shortId(item.version_id) }}</td>
+                      <td>
+                        <Badge
+                          :text="label(EXPORT_ITEM_STATUS_LABELS, item.status) || item.status"
+                          :tone="item.ok ? 'success' : 'error'"
+                        />
+                      </td>
+                      <td>{{ item.output_count }}</td>
+                      <td>{{ item.output_bytes }}</td>
+                      <td class="max-w-64">
+                        <ErrorNotice v-if="item.error" :error="item.error" compact />
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="text-xs text-base-content/60">
+                全有或全无发布：任一项失败会中止并不发布目标文件或清单；交付状态与清单见下方“交付记录”。
+              </div>
+            </template>
+
+            <template v-if="saveAsResult">
+              <div class="flex flex-wrap items-center gap-2 text-sm">
+                <span>另存为新资产</span>
+                <Badge :text="label(ASSET_CLASS_LABELS, saveAsResult.asset_class)" tone="ghost" />
+                <button type="button" class="btn btn-primary btn-xs" @click="openAsset(saveAsResult.asset_id)">
+                  打开新资产 {{ shortId(saveAsResult.asset_id) }}
+                </button>
+              </div>
+              <div class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
+                <span class="text-base-content/60">新资产 ID</span><span class="break-all font-mono">{{ saveAsResult.asset_id }}</span>
+                <span class="text-base-content/60">新版本 ID</span><span class="break-all font-mono">{{ saveAsResult.version_id }}</span>
+                <span class="text-base-content/60">来源资产</span>
+                <span>
+                  <button type="button" class="link link-hover font-mono" @click="openAsset(saveAsResult.source_asset_id)">
+                    {{ saveAsResult.source_asset_id }}
+                  </button>
+                </span>
+                <span class="text-base-content/60">来源版本 ID</span><span class="break-all font-mono">{{ saveAsResult.source_version_id }}</span>
+                <span class="text-base-content/60">帧槽位 / 文件引用</span><span>{{ saveAsResult.frame_count }} / {{ saveAsResult.file_count }}</span>
+                <span class="text-base-content/60">新写入 Blob / 总字节</span>
+                <span>{{ saveAsResult.created_blob_count }} / {{ formatBytes(saveAsResult.total_bytes) }}</span>
+              </div>
+            </template>
+
             <JsonDetails :value="detail" label="查看完整任务 JSON" />
           </template>
         </template>
       </div>
     </section>
+  </div>
+  <DeliveriesPanel />
   </div>
 </template>

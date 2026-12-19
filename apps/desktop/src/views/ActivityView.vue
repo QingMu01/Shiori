@@ -7,7 +7,18 @@ import JsonDetails from "../components/JsonDetails.vue";
 import { useLoader } from "../composables/useLoader.ts";
 import { api } from "../core/api.ts";
 import { formatNumber, formatTime, shortId } from "../core/format.ts";
-import { EVENT_LABELS, label } from "../core/labels.ts";
+import {
+  APPROVAL_ACTION_LABELS,
+  APPROVAL_DECISION_LABELS,
+  APPROVAL_STATUS_LABELS,
+  DELIVERY_STATUS_LABELS,
+  EVENT_LABELS,
+  JOB_STATUS_LABELS,
+  OUTPUT_SCOPE_ACTION_LABELS,
+  SESSION_STATUS_LABELS,
+  label,
+  reasonLabel,
+} from "../core/labels.ts";
 import type { AuditEventView, Event } from "../core/types.ts";
 import { events } from "../stores/events.ts";
 
@@ -40,6 +51,23 @@ watch(
   },
 );
 
+const EVENT_STATUS_LABELS: Record<string, string> = {
+  ...JOB_STATUS_LABELS,
+  ...APPROVAL_STATUS_LABELS,
+  ...SESSION_STATUS_LABELS,
+  ...DELIVERY_STATUS_LABELS,
+};
+
+function eventTone(eventType: string): "primary" | "info" | "warning" | "success" | "error" | "neutral" {
+  if (eventType.startsWith("asset.")) return "primary";
+  if (eventType === "job.updated") return "info";
+  if (eventType.startsWith("approval.")) return "warning";
+  if (eventType === "export.delivered" || eventType === "library.restored") return "success";
+  if (eventType === "export.failed") return "error";
+  if (eventType.startsWith("output_root.") || eventType === "session.output_scope_changed") return "info";
+  return "neutral";
+}
+
 function eventSummary(event: Event): string {
   const data = event.data;
   const parts: string[] = [];
@@ -52,9 +80,33 @@ function eventSummary(event: Event): string {
   if (job) parts.push(`任务 ${shortId(job)}`);
   const session = text("session_id");
   if (session) parts.push(`会话 ${shortId(session)}`);
+  const delivery = text("delivery_id");
+  if (delivery) parts.push(`交付 ${shortId(delivery)}`);
+  const approval = text("approval_id");
+  if (approval) parts.push(`审批 ${shortId(approval)}`);
+  const root = text("root_id") ?? text("output_root_id");
+  if (root) parts.push(`输出根 ${shortId(root)}`);
+  const backup = text("backup_id");
+  if (backup) parts.push(`备份 ${shortId(backup)}`);
+  const action = text("action");
+  if (action) {
+    parts.push(`动作 ${OUTPUT_SCOPE_ACTION_LABELS[action] ?? label(APPROVAL_ACTION_LABELS, action)}`);
+  }
+  const decision = text("decision");
+  if (decision) parts.push(`决定 ${label(APPROVAL_DECISION_LABELS, decision)}`);
+  const relativePath = text("target_relative_path");
+  if (relativePath) parts.push(`路径 ${relativePath}`);
+  const manifest = text("manifest_sha256");
+  if (manifest) parts.push(`清单 ${shortId(manifest)}`);
+  const reason = text("reason");
+  if (reason) parts.push(`原因 ${reasonLabel(reason)}`);
+  const labelText = text("label");
+  if (labelText) parts.push(`标签 ${labelText}`);
   for (const key of ["status", "tier", "name"]) {
     const value = text(key);
-    if (value) parts.push(key === "status" ? label({ queued: "排队中", running: "执行中", succeeded: "成功", partial: "部分成功", failed: "失败", cancelled: "已取消" }, value) : value);
+    if (value) {
+      parts.push(key === "status" ? label(EVENT_STATUS_LABELS, value) : value);
+    }
   }
   if (typeof data.metadata_revision === "number") parts.push(`修订 ${data.metadata_revision}`);
   for (const key of ["changed_fields", "fields"]) {
@@ -128,7 +180,7 @@ const activitySinceLoad = computed(() => events.generation !== lastAuditActivity
               <span class="w-14 shrink-0 font-mono tabular-nums text-base-content/60">{{ event.seq }}</span>
               <span class="w-32 shrink-0 text-base-content/60 sm:w-40">{{ formatTime(event.at) }}</span>
               <span class="min-w-0 flex-1">
-                <Badge :text="label(EVENT_LABELS, event.event_type)" :tone="event.event_type.startsWith('asset.') ? 'primary' : event.event_type === 'job.updated' ? 'info' : 'neutral'" />
+                <Badge :text="label(EVENT_LABELS, event.event_type)" :tone="eventTone(event.event_type)" />
                 <span class="ml-1 break-all">{{ eventSummary(event) }}</span>
               </span>
             </button>

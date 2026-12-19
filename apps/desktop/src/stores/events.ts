@@ -7,7 +7,16 @@
 import { reactive } from "vue";
 
 import { api } from "../core/api.ts";
-import { addImpact, applyEventPage, emptyImpact, type EventImpact } from "../core/eventCursor.ts";
+import {
+  addImpact,
+  addSupplementalImpact,
+  applyEventPage,
+  emptyImpact,
+  emptySupplementalImpact,
+  supplementalEventImpact,
+  type EventImpact,
+  type SupplementalImpact,
+} from "../core/eventCursor.ts";
 import { normalizeError } from "../core/transport.ts";
 import type { ApiError, Event } from "../core/types.ts";
 
@@ -31,6 +40,9 @@ export interface EventsState {
   collections: number;
   sessions: number;
   jobs: number;
+  approvals: number;
+  deliveries: number;
+  outputRoots: number;
   polls: number;
   lastPollAt: string | null;
   error: ApiError | null;
@@ -52,6 +64,9 @@ function initialState(): EventsState {
     collections: 0,
     sessions: 0,
     jobs: 0,
+    approvals: 0,
+    deliveries: 0,
+    outputRoots: 0,
     polls: 0,
     lastPollAt: null,
     error: null,
@@ -70,6 +85,9 @@ export function invalidateAll(): void {
   events.collections += 1;
   events.sessions += 1;
   events.jobs += 1;
+  events.approvals += 1;
+  events.deliveries += 1;
+  events.outputRoots += 1;
 }
 
 function pushRecent(delivered: Event[]): void {
@@ -85,10 +103,19 @@ function applyImpact(impact: EventImpact): void {
   if (impact.jobs) events.jobs += 1;
 }
 
+function applySupplementalImpact(impact: SupplementalImpact): void {
+  if (impact.sessions) events.sessions += 1;
+  if (impact.jobs) events.jobs += 1;
+  if (impact.approvals) events.approvals += 1;
+  if (impact.deliveries) events.deliveries += 1;
+  if (impact.outputRoots) events.outputRoots += 1;
+}
+
 async function pollCycle(): Promise<void> {
   events.inFlight = true;
   // Impacts are coalesced per cycle so a burst of events re-reads each view once.
   const impact = emptyImpact();
+  const supplemental = emptySupplementalImpact();
   try {
     for (let page = 0; page < MAX_PAGES_PER_CYCLE; page += 1) {
       const result = await api.eventsRead({ after_seq: events.afterSeq, limit: PAGE_LIMIT });
@@ -103,8 +130,13 @@ async function pollCycle(): Promise<void> {
       events.oldestAvailableSeq = result.oldest_available_seq;
       events.hasMore = result.has_more;
       addImpact(impact, step.impact);
+      for (const event of step.events) addSupplementalImpact(supplemental, supplementalEventImpact(event.event_type));
       pushRecent(step.events);
-      if (step.gap) impact.assets = impact.collections = impact.sessions = impact.jobs = true;
+      if (step.gap) {
+        impact.assets = impact.collections = impact.sessions = impact.jobs = true;
+        supplemental.sessions = supplemental.jobs = supplemental.approvals = true;
+        supplemental.deliveries = supplemental.outputRoots = true;
+      }
       if (!result.has_more || step.stalled) break;
     }
     events.error = null;
@@ -115,6 +147,7 @@ async function pollCycle(): Promise<void> {
     events.polls += 1;
     events.lastPollAt = new Date().toISOString();
     applyImpact(impact);
+    applySupplementalImpact(supplemental);
   }
 }
 

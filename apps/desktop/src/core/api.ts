@@ -7,6 +7,8 @@
 import type { CoreMethod } from "./methods.ts";
 import { coreRequest, type ConnectResult, coreConnect, coreDisconnect } from "./transport.ts";
 import type {
+  AddOutputRootParams,
+  AddOutputRootResult,
   AdminServerInfo,
   AnalysisBatchParams,
   AnalysisBatchPreviewResult,
@@ -15,14 +17,35 @@ import type {
   AnalysisPolicy,
   AnalysisSettings,
   AnalysisUsageResult,
+  ApprovalDecideParams,
+  ApprovalExecuteParams,
+  ApprovalExecuteResult,
+  ApprovalListParams,
+  ApprovalListResult,
+  ApprovalPolicy,
+  ApprovalPolicySetParams,
+  ApprovalRevokeParams,
+  ApprovalView,
   AssetsGetResult,
   AuditReadResult,
+  BackupCreateParams,
+  BackupInfo,
+  BackupRestoreParams,
+  BackupVerifyParams,
+  BackupVerifyResult,
   CollectionsListResult,
   CollectionsUpdateResult,
   ControlledTerm,
+  DeliveriesGetParams,
+  DeliveriesListParams,
+  DeliveriesListResult,
+  DeliveryView,
   DetectFrameStructureParams,
   DetectFrameStructureResult,
+  DiagnoseJobsParams,
   EventsReadResult,
+  ExportParams,
+  ExportSubmitResult,
   FacetsListResult,
   FieldPolicy,
   GcResult,
@@ -32,26 +55,38 @@ import type {
   ImportPlanResult,
   ImportRootInfo,
   IssueSessionResult,
-  JobsListResult,
+  JobDiagnoseResult,
   JobView,
+  JobsListResult,
   LifecycleBatchParams,
   LifecycleBatchResult,
+  ListOutputRootsParams,
+  ListOutputRootsResult,
   MoveAssetsParams,
   MoveAssetsResult,
+  OutputScopeParams,
+  OutputScopeResult,
   Params,
   PreviewManifest,
   PreviewReadResult,
   ProviderInfo,
   PurgeBatchResult,
+  RebuildIndexParams,
+  RebuildIndexResult,
+  RemoveOutputRootParams,
+  RemoveOutputRootResult,
   ReplaceContentParams,
   ReplaceContentResult,
-  RetentionPolicy,
-  RetentionPurgeParams,
+  RestoreResult,
   RestoreVersionParams,
   RestoreVersionResult,
+  RetentionPolicy,
+  RetentionPurgeParams,
   RevertMetadataParams,
   ReviewMetadataParams,
   ReviewMetadataResult,
+  SaveAsParams,
+  SaveAsSubmitResult,
   SearchResult,
   ServerInfo,
   SessionListResult,
@@ -185,4 +220,48 @@ export const api = {
     call("admin.retention.set", params, key),
   adminRetentionPurge: (params: RetentionPurgeParams, key?: string): Promise<PurgeBatchResult> =>
     call("admin.retention.purge", params, key),
+
+  assetsExport: (params: ExportParams, key?: string): Promise<ExportSubmitResult> =>
+    call("assets.export", params, key),
+  assetsSaveAs: (params: SaveAsParams, key?: string): Promise<SaveAsSubmitResult> =>
+    call("assets.save_as", params, key),
+  deliveriesList: (params: DeliveriesListParams = {}): Promise<DeliveriesListResult> =>
+    call("deliveries.list", params),
+  deliveriesGet: (params: DeliveriesGetParams): Promise<DeliveryView> => call("deliveries.get", params),
+
+  adminOutputRootList: (params: ListOutputRootsParams = {}): Promise<ListOutputRootsResult> =>
+    call("admin.output_root.list", params),
+  adminOutputRootAdd: (params: AddOutputRootParams, key?: string): Promise<AddOutputRootResult> =>
+    call("admin.output_root.add", params, key),
+  adminOutputRootRemove: (params: RemoveOutputRootParams, key?: string): Promise<RemoveOutputRootResult> =>
+    call("admin.output_root.remove", params, key),
+  adminOutputRootGrant: (params: OutputScopeParams, key?: string): Promise<OutputScopeResult> =>
+    call("admin.output_root.grant", params, key),
+  adminOutputRootRevoke: (params: OutputScopeParams, key?: string): Promise<OutputScopeResult> =>
+    call("admin.output_root.revoke", params, key),
+
+  adminApprovalPolicyGet: (): Promise<ApprovalPolicy> => call("admin.approval.policy.get"),
+  adminApprovalPolicySet: (params: ApprovalPolicySetParams, key?: string): Promise<ApprovalPolicy> =>
+    call("admin.approval.policy.set", params, key),
+  adminApprovalList: (params: ApprovalListParams = {}): Promise<ApprovalListResult> =>
+    call("admin.approval.list", params),
+  adminApprovalGet: (approvalId: string): Promise<ApprovalView> =>
+    call("admin.approval.get", { approval_id: approvalId }),
+  adminApprovalDecide: (params: ApprovalDecideParams, key?: string): Promise<ApprovalView> =>
+    call("admin.approval.decide", params, key),
+  adminApprovalExecute: (params: ApprovalExecuteParams, key?: string): Promise<ApprovalExecuteResult> =>
+    call("admin.approval.execute", params, key),
+  adminApprovalRevoke: (params: ApprovalRevokeParams, key?: string): Promise<ApprovalView> =>
+    call("admin.approval.revoke", params, key),
+
+  adminBackupCreate: (params: BackupCreateParams, key?: string): Promise<BackupInfo> =>
+    call("admin.backup.create", params, key),
+  adminBackupVerify: (params: BackupVerifyParams): Promise<BackupVerifyResult> =>
+    call("admin.backup.verify", params),
+  adminBackupRestore: (params: BackupRestoreParams, key?: string): Promise<RestoreResult> =>
+    call("admin.backup.restore", params, key),
+  adminRebuildIndex: (params: RebuildIndexParams, key?: string): Promise<RebuildIndexResult> =>
+    call("admin.maintenance.rebuild_index", params, key),
+  adminJobsDiagnose: (params: DiagnoseJobsParams = {}): Promise<JobDiagnoseResult> =>
+    call("admin.jobs.diagnose", params),
 };

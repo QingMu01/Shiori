@@ -8,6 +8,7 @@ import ConnectionGate from "./components/ConnectionGate.vue";
 import AppNav from "./components/AppNav.vue";
 import StatusView from "./views/StatusView.vue";
 import SessionsView from "./views/SessionsView.vue";
+import ApprovalsView from "./views/ApprovalsView.vue";
 import ActivityView from "./views/ActivityView.vue";
 import JobsView from "./views/JobsView.vue";
 import ImportView from "./views/ImportView.vue";
@@ -23,6 +24,7 @@ import { VIEWS, navigation, type ViewId } from "./stores/navigation.ts";
 const VIEW_COMPONENTS: Record<ViewId, Component> = {
   status: StatusView,
   sessions: SessionsView,
+  approvals: ApprovalsView,
   activity: ActivityView,
   jobs: JobsView,
   import: ImportView,

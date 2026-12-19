@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 
+import AssetExportPanel from "./AssetExportPanel.vue";
+import AssetSaveAsPanel from "./AssetSaveAsPanel.vue";
 import Badge from "./Badge.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import ErrorNotice from "./ErrorNotice.vue";
@@ -255,6 +257,9 @@ async function restoreVersion(): Promise<void> {
       </div>
       <ErrorNotice v-if="restoreVersionError" class="mt-2" :error="restoreVersionError" title="恢复历史版本失败" />
     </details>
+
+    <AssetExportPanel :asset="asset" />
+    <AssetSaveAsPanel :asset="asset" />
 
     <ConfirmDialog
       :open="confirmTrashOpen"

@@ -10,9 +10,11 @@ import { api } from "../core/api.ts";
 import { formatBytes, formatTime, shortId } from "../core/format.ts";
 import { PRINCIPAL_KIND_LABELS, SESSION_STATUS_LABELS, TIER_LABELS, label } from "../core/labels.ts";
 import { newIdempotencyKey, normalizeError } from "../core/transport.ts";
-import type { ApiError, IssueSessionResult, SessionInfo, SessionStatus } from "../core/types.ts";
+import type { ApiError, IssueSessionResult, OutputRootInfo, SessionInfo, SessionStatus } from "../core/types.ts";
+import { connection } from "../stores/connection.ts";
 import { events } from "../stores/events.ts";
 import { notify, notifyError } from "../stores/notice.ts";
+import { loadOutputRoots, outputRoots } from "../stores/outputRoots.ts";
 
 const TIER_TONE = {
   read_only: "ghost",
@@ -41,6 +43,7 @@ const busyId = ref<string | null>(null);
 const refreshTtl = reactive<Record<string, string>>({});
 const tierChoice = reactive<Record<string, string>>({});
 const revokeTarget = ref<SessionInfo | null>(null);
+const scopeBusy = ref<string | null>(null);
 const issued = ref<IssueSessionResult | null>(null);
 const copied = ref(false);
 const issuing = ref(false);
@@ -58,6 +61,7 @@ const form = reactive({
   quota_day: "",
   quota_batch: "",
   quota_bytes: "",
+  output_root_ids: [] as string[],
 });
 const issueError = ref<ApiError | null>(null);
 
@@ -78,12 +82,20 @@ async function load(): Promise<void> {
 
 onMounted(() => {
   void load();
+  void loadOutputRoots(true);
 });
 
 // `session.changed` events (issue, refresh, tier change, revoke) refresh the table.
 watch(
   () => events.sessions,
   () => void load(),
+);
+watch(
+  () => events.outputRoots,
+  () => {
+    void loadOutputRoots(true);
+    void load();
+  },
 );
 watch(includeRevoked, () => void load());
 
@@ -106,6 +118,52 @@ function quotaText(quota: SessionInfo["quota"]): string {
   if (quota.max_batch_size !== undefined) parts.push(`批量 ≤${quota.max_batch_size}`);
   if (quota.max_content_bytes !== undefined) parts.push(`内容 ≤${formatBytes(quota.max_content_bytes)}`);
   return parts.length > 0 ? parts.join(" · ") : "不限";
+}
+
+function hasRoot(session: SessionInfo, rootId: string): boolean {
+  return session.scope.output_root_ids?.includes(rootId) ?? false;
+}
+
+function unknownRootIds(session: SessionInfo): string[] {
+  const known = new Set(outputRoots.items.map((root) => root.root_id));
+  return (session.scope.output_root_ids ?? []).filter((rootId) => !known.has(rootId));
+}
+
+function rootScopeKey(session: SessionInfo, root: OutputRootInfo): string {
+  return `${session.session_id}:${root.root_id}`;
+}
+
+async function toggleRoot(session: SessionInfo, root: OutputRootInfo, granted: boolean): Promise<boolean> {
+  scopeBusy.value = rootScopeKey(session, root);
+  try {
+    if (granted) {
+      await api.adminOutputRootGrant(
+        { session_id: session.session_id, root_id: root.root_id },
+        newIdempotencyKey("admin.output_root.grant"),
+      );
+      notify({ kind: "success", title: `已授予输出根 ${root.label || shortId(root.root_id)}` });
+    } else {
+      await api.adminOutputRootRevoke(
+        { session_id: session.session_id, root_id: root.root_id },
+        newIdempotencyKey("admin.output_root.revoke"),
+      );
+      notify({ kind: "success", title: `已撤销输出根 ${root.label || shortId(root.root_id)}` });
+    }
+    await load();
+    return true;
+  } catch (error) {
+    notifyError(granted ? "授予输出根失败" : "撤销输出根失败", error);
+    return false;
+  } finally {
+    scopeBusy.value = null;
+  }
+}
+
+async function onRootToggle(session: SessionInfo, root: OutputRootInfo, event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const granted = input.checked;
+  const ok = await toggleRoot(session, root, granted);
+  if (!ok) input.checked = !granted;
 }
 
 async function refreshSession(session: SessionInfo): Promise<void> {
@@ -183,9 +241,18 @@ async function issue(): Promise<void> {
       tier: form.tier,
       ttl_seconds: Number(form.ttl_seconds),
       ...(Object.keys(quota).length > 0 ? { quota } : {}),
+      ...(form.output_root_ids.length > 0 && connection.server
+        ? {
+            scope: {
+              library_id: connection.server.server.library_id,
+              output_root_ids: [...form.output_root_ids],
+            },
+          }
+        : {}),
     });
     issued.value = result;
     copied.value = false;
+    form.output_root_ids = [];
     notify({ kind: "success", title: "会话已签发" });
     await load();
   } catch (error) {
@@ -279,7 +346,51 @@ async function copyToken(): Promise<void> {
                   <td colspan="10" class="bg-base-200">
                     <div class="flex flex-col gap-3 p-2 text-sm">
                       <div class="font-mono text-xs text-base-content/60">
-                        会话 {{ session.session_id }} · 库 {{ session.scope.library_id }}
+                        会话 {{ session.session_id }} · 库 {{ session.scope.library_id }} · 输出根授权 {{ session.scope.output_root_ids?.length ?? 0 }}
+                      </div>
+                      <div class="rounded border border-base-300 p-2 text-xs">
+                        <div class="mb-1 flex items-center justify-between gap-2">
+                          <span class="text-sm font-medium">输出根授权</span>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-xs"
+                            :disabled="outputRoots.loading"
+                            @click="loadOutputRoots(true)"
+                          >
+                            刷新输出根
+                          </button>
+                        </div>
+                        <div class="mb-2 text-base-content/60">
+                          勾选表示允许该会话向对应输出根导出。数据会话只能看到不透明的 root ID，这里的规范路径仅管理员可见。
+                        </div>
+                        <ErrorNotice v-if="outputRoots.error" :error="outputRoots.error" title="读取输出根失败" compact />
+                        <div v-else-if="outputRoots.loading && outputRoots.items.length === 0" class="loading loading-spinner loading-xs"></div>
+                        <div v-else-if="outputRoots.items.length === 0" class="text-base-content/60">
+                          还没有登记输出根，请先到“管理设置 > 输出根”登记。
+                        </div>
+                        <div v-else class="flex flex-col gap-1">
+                          <label
+                            v-for="root in outputRoots.items"
+                            :key="root.root_id"
+                            class="flex flex-wrap items-center gap-2"
+                            :class="{ 'opacity-60': session.status === 'revoked' }"
+                          >
+                            <input
+                              type="checkbox"
+                              class="checkbox checkbox-xs"
+                              :checked="hasRoot(session, root.root_id)"
+                              :disabled="scopeBusy !== null || session.status === 'revoked'"
+                              @change="onRootToggle(session, root, $event)"
+                            />
+                            <span class="font-mono break-all">{{ root.path }}</span>
+                            <Badge v-if="root.label" :text="root.label" tone="ghost" />
+                            <span class="font-mono text-base-content/50" :title="root.root_id">#{{ root.root_id.slice(0, 8) }}</span>
+                          </label>
+                        </div>
+                        <div v-for="rootId in unknownRootIds(session)" :key="rootId" class="mt-1 text-warning">
+                          已授权但未登记的输出根：<span class="font-mono">{{ rootId }}</span>
+                        </div>
+                        <div v-if="scopeBusy" class="mt-1 text-base-content/60">正在更新输出根授权…</div>
                       </div>
                       <div v-if="session.status !== 'revoked'" class="flex flex-wrap items-center gap-4">
                         <label class="flex items-center gap-2 whitespace-nowrap">
@@ -416,6 +527,16 @@ async function copyToken(): Promise<void> {
               <label class="flex items-center gap-1 whitespace-nowrap">
                 <span class="text-xs">内容字节</span>
                 <input v-model="form.quota_bytes" class="input input-sm" inputmode="numeric" />
+              </label>
+            </div>
+          </fieldset>
+          <fieldset v-if="outputRoots.items.length > 0" class="form-control sm:col-span-2 lg:col-span-3">
+            <legend class="mb-1 text-xs text-base-content/60">初始输出根授权（可选；签发时同时写入授权行）</legend>
+            <div class="flex flex-wrap gap-3">
+              <label v-for="root in outputRoots.items" :key="root.root_id" class="flex items-center gap-1 text-xs">
+                <input v-model="form.output_root_ids" type="checkbox" class="checkbox checkbox-xs" :value="root.root_id" />
+                <span class="font-mono break-all">{{ root.path }}</span>
+                <span v-if="root.label" class="text-base-content/60">({{ root.label }})</span>
               </label>
             </div>
           </fieldset>

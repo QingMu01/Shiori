@@ -16,7 +16,7 @@ import SuggestionsPanel from "../components/SuggestionsPanel.vue";
 import Thumbnail from "../components/Thumbnail.vue";
 import { useLoader } from "../composables/useLoader.ts";
 import { api } from "../core/api.ts";
-import { formatBytes, formatTime, shortId } from "../core/format.ts";
+import { formatBytes, formatTime, jsonText, shortId } from "../core/format.ts";
 import {
   ASSET_CLASS_LABELS,
   FIELD_LABELS,
@@ -264,7 +264,15 @@ const interpretationText = computed(() => {
 });
 
 const version = computed(() => asset.value?.version ?? null);
+const derivation = computed(() => asset.value?.derivation ?? null);
+const derivedFromRelations = computed(() =>
+  (asset.value?.metadata.fields.relations ?? []).filter((relation) => relation.kind === "derived_from"),
+);
 const LIFECYCLE_TONE = { active: "success", trashed: "warning", purged: "error" } as const;
+
+function openRelatedAsset(assetId: string): void {
+  void selectAsset(assetId);
+}
 </script>
 
 <template>
@@ -364,6 +372,47 @@ const LIFECYCLE_TONE = { active: "success", trashed: "warning", purged: "error" 
               </div>
               <div v-if="asset.lifecycle.status !== 'active'" class="text-xs text-warning">
                 资产不在活跃状态：元数据写入会被 Core 拒绝，只能查看。
+              </div>
+            </div>
+
+            <div
+              v-if="derivation || derivedFromRelations.length > 0"
+              class="flex flex-col gap-1 rounded border border-base-300 p-2 text-xs"
+            >
+              <div class="text-sm font-medium">来源与派生</div>
+              <template v-if="derivation">
+                <div>
+                  派生自资产
+                  <button
+                    type="button"
+                    class="link link-hover font-mono"
+                    :title="derivation.source_asset_id"
+                    @click="openRelatedAsset(derivation.source_asset_id)"
+                  >
+                    {{ derivation.source_asset_id }}
+                  </button>
+                  的来源版本 <span class="font-mono">{{ derivation.source_version_id }}</span>
+                </div>
+                <div class="break-all font-mono text-base-content/70">selection: {{ jsonText(derivation.selection) }}</div>
+                <div>
+                  处理器 {{ derivation.processor.id }} v{{ derivation.processor.version }} · {{ formatTime(derivation.created_at) }}
+                  <template v-if="derivation.source_delivery_id">
+                    · 来源交付 <span class="font-mono">{{ derivation.source_delivery_id }}</span> 项 {{ derivation.source_delivery_item_index ?? "—" }}
+                  </template>
+                </div>
+              </template>
+              <div v-if="derivedFromRelations.length > 0" class="flex flex-wrap items-center gap-1">
+                <span class="text-base-content/60">derived_from 关系：</span>
+                <button
+                  v-for="relation in derivedFromRelations"
+                  :key="relation.asset_id"
+                  type="button"
+                  class="link link-hover font-mono"
+                  :title="relation.asset_id"
+                  @click="openRelatedAsset(relation.asset_id)"
+                >
+                  {{ relation.asset_id }}
+                </button>
               </div>
             </div>
 

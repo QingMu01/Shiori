@@ -1,6 +1,7 @@
 /** Chinese labels for Core's stable snake_case names; unknown values pass through. */
 
 import type { ApiError } from "./types.ts";
+import { formatTime } from "./format.ts";
 import { errorReason, isCapabilityMissing } from "./transport.ts";
 
 type LabelMap = Record<string, string>;
@@ -31,6 +32,37 @@ export const FIELD_LABELS: LabelMap = {
   fps: "FPS",
   frame_durations_ms: "逐帧时长",
   trash_retention_seconds: "回收站保留秒数",
+  root_id: "输出根 ID",
+  path: "路径",
+  destination: "目标路径",
+  backup_path: "备份路径",
+  target_path: "恢复目标路径",
+  expected_snapshot_sha256: "期望快照摘要",
+  relative_dir: "相对目录",
+  scope: "范围",
+  mode: "模式",
+  selection: "选择",
+  sequence: "序列",
+  frame_keys: "帧键列表",
+  timing: "计时",
+  loop: "循环",
+  pivot: "pivot",
+  placement: "位置",
+  metadata: "元数据",
+  delivery_id: "交付 ID",
+  delivery_item_index: "交付项下标",
+  approval_id: "审批 ID",
+  decision: "决定",
+  reason: "原因",
+  policy: "策略",
+  planned_changes: "计划变化数",
+  threshold: "阈值",
+  max_pending: "待审上限",
+  frame_key: "帧键",
+  item_index: "条目下标",
+  asset_id: "资产 ID",
+  current_version_id: "当前版本 ID",
+  status: "状态",
 };
 
 export const TIER_LABELS: LabelMap = {
@@ -57,6 +89,62 @@ export const JOB_STATUS_LABELS: LabelMap = {
 export const JOB_KIND_LABELS: LabelMap = {
   import_commit: "导入提交",
   analysis_batch: "分析批次",
+  export_assets: "受控导出",
+  save_as: "另存为新资产",
+};
+
+export const DELIVERY_STATUS_LABELS: LabelMap = {
+  queued: "排队中",
+  running: "交付中",
+  delivered: "已交付",
+  failed: "失败",
+};
+
+export const EXPORT_MODE_LABELS: LabelMap = {
+  frames: "帧输出",
+  source_files: "源文件",
+};
+
+export const EXPORT_SCOPE_LABELS: LabelMap = {
+  sequence: "按序列",
+  frames: "指定帧",
+  all: "全部槽位",
+};
+
+export const EXPORT_ITEM_STATUS_LABELS: LabelMap = {
+  succeeded: "成功",
+  failed: "失败",
+};
+
+export const APPROVAL_STATUS_LABELS: LabelMap = {
+  pending: "待审批",
+  approved: "已批准",
+  denied: "已拒绝",
+  expired: "已过期",
+  revoked: "已撤销",
+  consumed: "已执行",
+};
+
+export const APPROVAL_ACTION_LABELS: LabelMap = {
+  "session.set_tier": "提升会话档位",
+  "session.grant_output_root": "授予输出根",
+  "session.revoke_output_root": "撤销输出根",
+  "output_root.add": "登记输出根",
+  "output_root.remove": "移除输出根",
+  "admin.retention.purge": "提前物理清除",
+  "assets.trash": "批量移入回收站",
+  "assets.update_metadata": "写入受限字段",
+  "assets.revert_metadata": "回退受限字段",
+};
+
+export const APPROVAL_DECISION_LABELS: LabelMap = {
+  approve: "批准",
+  deny: "拒绝",
+};
+
+export const OUTPUT_SCOPE_ACTION_LABELS: LabelMap = {
+  granted: "授予",
+  revoked: "撤销",
 };
 
 export const TASK_KIND_LABELS: LabelMap = {
@@ -165,6 +253,7 @@ export const FIELD_POLICY_MODE_LABELS: LabelMap = {
 export const PRINCIPAL_KIND_LABELS: LabelMap = {
   ai: "AI",
   human: "人类",
+  admin: "管理员",
 };
 
 export const BATCH_STATUS_LABELS: LabelMap = {
@@ -235,6 +324,49 @@ export const EVENT_LABELS: LabelMap = {
   "collection.deleted": "集合删除",
   "job.updated": "任务状态",
   "session.changed": "会话变更",
+  "session.output_scope_changed": "会话输出范围变更",
+  "output_root.added": "输出根登记",
+  "output_root.removed": "输出根移除",
+  "export.delivered": "导出已交付",
+  "export.failed": "导出失败",
+  "approval.requested": "审批请求",
+  "approval.decided": "审批决定",
+  "approval.executed": "审批已执行",
+  "approval.revoked": "审批撤销",
+  "approval.expired": "审批过期",
+  "library.restored": "库已恢复",
+};
+
+export const BACKUP_ISSUE_LABELS: LabelMap = {
+  manifest_missing: "缺少 backup.json",
+  manifest_unreadable: "无法读取 backup.json",
+  manifest_invalid_json: "backup.json 不是合法 JSON",
+  manifest_schema_unsupported: "备份清单 schema 不受支持",
+  manifest_not_canonical: "备份清单不是规范化 JSON",
+  catalog_missing: "缺少 catalog.db",
+  catalog_sha256_mismatch: "catalog.db 摘要不一致",
+  library_meta_missing: "缺少 library.json",
+  library_meta_sha256_mismatch: "library.json 摘要不一致",
+  library_meta_mismatch: "library.json 与清单不一致",
+  blob_missing: "缺少 Blob 文件",
+  blob_size_mismatch: "Blob 大小不一致",
+  blob_sha256_mismatch: "Blob 摘要不一致",
+  blob_list_mismatch: "Blob 列表与清单不一致",
+  count_mismatch: "数量统计不一致",
+  catalog_integrity_failed: "catalog.db 完整性检查失败",
+  foreign_key_violation: "catalog.db 外键检查失败",
+  schema_newer_than_supported: "备份 schema 高于当前支持版本",
+  reference_integrity_failed: "备份引用完整性检查失败",
+};
+
+export const JOB_FINDING_LABELS: LabelMap = {
+  stuck_running: "长时间运行的执行中任务",
+  queued_no_runner: "排队但无可用 runner 的任务",
+  retrying: "正在重试的非终态任务",
+  derived_paused: "派生处理已暂停",
+  index_paused: "索引消费已暂停",
+  outbox_backlog: "outbox 积压",
+  reconcile_pending: "搜索索引等待重建",
 };
 
 const REASON_LABELS: LabelMap = {
@@ -329,6 +461,54 @@ const REASON_LABELS: LabelMap = {
   upload_file_too_large: "上传文件超过大小上限",
   upload_limit_exceeded: "上传会话超过文件数量或总大小上限",
   upload_empty: "上传会话没有文件",
+  invalid_relative_dir: "相对目录不合法",
+  not_directory: "路径不是目录",
+  not_writable: "路径不可写",
+  not_readable: "路径不可读",
+  output_root_exists: "输出根已存在",
+  output_root_not_granted: "会话未授权该输出根",
+  output_root_not_authorized: "输出根未登记或不可用",
+  root_id_required: "需要显式选择输出根",
+  output_root_changed: "输出根路径已变化或不再是真实目录",
+  target_exists: "目标路径已存在，不能覆盖",
+  target_outside_root: "目标位于输出根之外",
+  parent_not_found: "父目录不存在",
+  parent_not_directory: "父路径不是目录",
+  symlink_not_allowed: "路径中不允许符号链接",
+  output_verification_failed: "导出产物核对失败",
+  unsupported_format: "不支持的格式",
+  sequence_not_available: "该版本没有序列",
+  sequence_not_found: "序列不存在",
+  empty_frame_keys: "帧键列表不能为空",
+  item_frame_limit_exceeded: "单项帧数超过上限",
+  output_count_limit_exceeded: "导出输出总数超过上限",
+  output_file_too_large: "输出文件超过大小上限",
+  export_total_bytes_limit_exceeded: "导出总字节超过上限",
+  not_allowed_for_mode: "当前模式不允许该字段",
+  delivery_not_delivered: "交付尚未完成",
+  delivery_item_mismatch: "交付项与来源资产或版本不一致",
+  approval_required: "需要人工审批",
+  approval_pending_limit: "待审批请求数量已达上限",
+  approval_pending: "审批尚未批准",
+  approval_not_approved: "审批未处于已批准状态",
+  approval_expired: "审批已过期",
+  approval_preview_mismatch: "当前状态与审批时的预览不一致",
+  approval_payload_mismatch: "请求参数与审批绑定的参数不一致",
+  approval_already_decided: "审批已有相反决定",
+  approval_not_pending: "审批不在待审批状态",
+  approval_already_executed: "审批已执行",
+  approval_not_required: "该操作不需要审批",
+  action_not_executable: "该审批动作只能由请求者携带审批重试原请求",
+  backup_destination_exists: "备份目标已存在",
+  backup_invalid: "备份校验未通过",
+  snapshot_sha256_mismatch: "备份快照摘要不一致",
+  backup_schema_too_new: "备份 schema 高于当前支持版本",
+  backup_inconsistent: "备份内容不一致",
+  index_paused: "索引消费已暂停",
+  stale_version: "版本已变化",
+  item_failed: "导出项失败",
+  target_mismatch: "目标目录与交付记录不一致",
+  library_restored: "库已恢复",
 };
 
 export function reasonLabel(reason: string | undefined): string {
@@ -338,6 +518,36 @@ export function reasonLabel(reason: string | undefined): string {
 function detailString(error: ApiError, key: string): string | undefined {
   const value = error.details[key];
   return typeof value === "string" || typeof value === "number" ? String(value) : undefined;
+}
+
+function detailBool(error: ApiError, key: string): boolean {
+  return error.details[key] === true;
+}
+
+function detailPairs(error: ApiError, keys: readonly string[]): string {
+  const parts: string[] = [];
+  for (const key of keys) {
+    const value = detailString(error, key);
+    if (value) parts.push(`${label(FIELD_LABELS, key)}：${value}`);
+  }
+  return parts.join("，");
+}
+
+/** Human-readable approval context included in explain/detail for approval rejections. */
+function approvalText(error: ApiError): string {
+  const approvalId = detailString(error, "approval_id");
+  const expiresAt = detailString(error, "expires_at");
+  if (approvalId) {
+    return `审批 ${approvalId}${expiresAt ? `（有效期至 ${formatTime(expiresAt)}）` : ""}；请管理员在“审批”页处理。`;
+  }
+  const unavailable = detailString(error, "approval_unavailable");
+  if (unavailable === "max_pending") {
+    return "待审批请求已达上限（max_pending），请管理员先处理已有审批后重试。";
+  }
+  if (detailBool(error, "approval_required")) {
+    return "该操作需要人工审批，但 Core 未创建审批请求；请检查待审上限或稍后重试。";
+  }
+  return "";
 }
 
 function detailList(error: ApiError, key: string): string[] {
@@ -375,22 +585,59 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
         title: `管理令牌无效${reason ? `：${reasonLabel(reason)}` : ""}。`,
         nextStep: "运行时目录可能属于另一个 Core，或 admin.token 已变化；请重新连接。",
       };
-    case "capability_required":
+    case "capability_required": {
+      if (detailBool(error, "approval_required") || reason === "approval_required") {
+        const approval = approvalText(error);
+        return {
+          title: `权限不足，需要人工审批提升档位${detailString(error, "required_tier") ? `（目标档位：${label(TIER_LABELS, detailString(error, "required_tier"))}）` : ""}。${approval}`,
+          nextStep: "管理员在“审批”页批准并执行提档后，请求会话重发原请求即可。",
+        };
+      }
       return {
         title: `权限不足${detailString(error, "required_tier") ? `，需要档位 ${label(TIER_LABELS, detailString(error, "required_tier"))}` : ""}。`,
         nextStep: "桌面窗口走管理员通道；若仍出现此错误，说明运行时目录不是当前库的运行时目录。",
       };
-    case "out_of_scope":
+    }
+    case "out_of_scope": {
+      const approval = approvalText(error);
+      if (reason === "approval_required") {
+        return {
+          title: `该操作需要人工审批${detailPairs(error, ["policy", "planned_changes", "threshold"]) ? `（${detailPairs(error, ["policy", "planned_changes", "threshold"])}）` : ""}。${approval}`,
+          nextStep: "管理员批准后，请求者携带 approval_id 重发同一请求；审批只放行绑定的参数。",
+        };
+      }
+      if (reason === "field_restricted") {
+        const allowed = detailList(error, "allowed_kinds").map((k) => label(SOURCE_KIND_LABELS, k)).join("、") || "指定主体";
+        return {
+          title: `超出范围${fieldText}：${reasonLabel(reason) || error.message}${approval ? `。${approval}` : ""}`,
+          nextStep: `该字段只允许 ${allowed} 或管理员通道写入${detailBool(error, "approval_required") || detailString(error, "approval_id") ? "；批准后重发绑定的单项请求。" : "。"}`,
+        };
+      }
+      if (reason === "output_root_not_granted") {
+        return {
+          title: `超出范围：${reasonLabel(reason) || error.message}。${approval ? `${approval}` : ""}`,
+          nextStep: approval
+            ? "管理员批准并执行授权后，请求者重发原导出请求。"
+            : "请管理员在“会话与授权”页为会话授予该输出根；若无可授权根需先登记输出根。",
+        };
+      }
+      if (reason === "output_root_not_authorized") {
+        return {
+          title: `超出范围：${reasonLabel(reason) || error.message}。`,
+          nextStep: "该输出根未登记或不属于当前库，请先在“管理设置 > 输出根”登记；此错误不会自动创建审批。",
+        };
+      }
       return {
-        title: `超出范围${fieldText}：${reasonLabel(reason) || error.message}`,
-        nextStep:
-          reason === "field_restricted"
-            ? `该字段只允许 ${detailList(error, "allowed_kinds").map((k) => label(SOURCE_KIND_LABELS, k)).join("、") || "指定主体"} 或管理员通道写入。`
-            : "请确认目标属于当前库且在允许的范围内。",
+        title: `超出范围${fieldText}：${reasonLabel(reason) || error.message}${approval ? `。${approval}` : ""}`,
+        nextStep: approval ? "管理员处理后重试原请求。" : "请确认目标属于当前库且在允许的范围内。",
       };
+    }
     case "not_found":
       if (reason === "asset_purged") {
         return { title: "资产已被物理清除。", nextStep: "已清除的资产不能恢复或修改。" };
+      }
+      if (reason === "sequence_not_found") {
+        return { title: "指定的序列不存在。", nextStep: "请读取版本序列列表，使用存在的序列名或留空选择默认序列。" };
       }
       return {
         title: `目标不存在或不可见${detailString(error, "target_asset_id") ? "（关系指向的资产不存在）" : ""}。`,
@@ -421,6 +668,68 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
       }
       if (reason === "derived_paused") {
         return { title: "派生处理已暂停，预览尚未生成。", nextStep: "在“状态”页恢复派生处理后重试。" };
+      }
+      if (reason === "approval_expired") {
+        return { title: "审批已过期。", nextStep: "已过期审批不能批准、执行或撤销；请重新发起审批请求。" };
+      }
+      if (reason === "approval_pending") {
+        return { title: "审批尚未批准。", nextStep: "请管理员先在“审批”页批准该审批，再执行。" };
+      }
+      if (reason === "approval_not_approved") {
+        const status = detailString(error, "status");
+        return {
+          title: `审批当前状态不允许此操作${status ? `（${label(APPROVAL_STATUS_LABELS, status)}）` : ""}。`,
+          nextStep: "只有未过期且状态为“已批准”的审批才能执行；待审批请先批准，已拒绝/撤销/已执行需重新发起。",
+        };
+      }
+      if (reason === "approval_preview_mismatch") {
+        return {
+          title: "当前状态与审批时的预览摘要不一致。",
+          nextStep: "审批保持已批准但不会执行；请核对资源变化，撤销该审批后重新发起或重新审批。",
+        };
+      }
+      if (reason === "approval_payload_mismatch") {
+        return {
+          title: "请求参数与审批绑定的参数不一致。",
+          nextStep: "审批只放行绑定的动作与参数；请使用完全一致的单项/批量请求携带 approval_id 重发。",
+        };
+      }
+      if (reason === "approval_already_decided") {
+        const status = detailString(error, "status");
+        return {
+          title: `审批已有决定${status ? `（${label(APPROVAL_STATUS_LABELS, status)}）` : ""}，不能改为相反决定。`,
+          nextStep: "如需改变结果，请先撤销或重新发起审批请求。",
+        };
+      }
+      if (reason === "approval_not_pending" || reason === "approval_already_executed") {
+        return {
+          title: reasonLabel(reason) || error.message,
+          nextStep: "请刷新审批状态；已执行、已撤销或已拒绝的审批不能重复决定或执行。",
+        };
+      }
+      if (reason === "approval_pending_limit") {
+        return {
+          title: `待审批请求已达上限${detailString(error, "max_pending") ? `（${detailString(error, "max_pending")}）` : ""}。`,
+          nextStep: "请管理员在“审批”页处理已有审批后重试。",
+        };
+      }
+      if (reason === "target_exists" || reason === "output_root_changed") {
+        return {
+          title: reasonLabel(reason) || error.message,
+          nextStep: "请更换相对目录或重新登记/授权输出根后重试；Core 不会覆盖既有目标。",
+        };
+      }
+      if (reason === "output_root_exists") {
+        return {
+          title: reasonLabel(reason) || error.message,
+          nextStep: "同一规范路径的输出根已登记；可直接在列表中使用它。",
+        };
+      }
+      if (reason === "delivery_not_delivered") {
+        return { title: "来源交付尚未完成。", nextStep: "等待交付状态变为“已交付”后再另存或关联该交付。" };
+      }
+      if (reason === "index_paused") {
+        return { title: "索引消费已暂停，无法重建索引。", nextStep: "请先在“状态”页恢复索引消费，再执行索引重建。" };
       }
       if (reason === "placement_conflict") {
         return { title: "目标位置已被其他活跃资产占用。", nextStep: "请换一个路径，或先移动占用该位置的资产后重试。" };

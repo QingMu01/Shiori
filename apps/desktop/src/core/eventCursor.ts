@@ -75,6 +75,60 @@ export function impactOf(events: readonly Event[]): EventImpact {
   return impact;
 }
 
+
+/** Domains added after stage 3.1 that share the same polling loop. */
+export interface SupplementalImpact {
+  sessions: boolean;
+  jobs: boolean;
+  approvals: boolean;
+  deliveries: boolean;
+  outputRoots: boolean;
+}
+
+export function emptySupplementalImpact(): SupplementalImpact {
+  return { sessions: false, jobs: false, approvals: false, deliveries: false, outputRoots: false };
+}
+
+/**
+ * Extra read-model invalidations for events outside the original four
+ * domains. Kept separate from `EventImpact` so existing cursor tests remain
+ * stable while the poller still wakes up new views.
+ */
+export function supplementalEventImpact(eventType: string): SupplementalImpact {
+  const impact = emptySupplementalImpact();
+  if (
+    eventType === "session.output_scope_changed" ||
+    eventType === "output_root.added" ||
+    eventType === "output_root.removed"
+  ) {
+    impact.sessions = true;
+    impact.outputRoots = true;
+  }
+  if (eventType.startsWith("approval.")) {
+    impact.approvals = true;
+  }
+  if (eventType === "export.delivered" || eventType === "export.failed") {
+    impact.deliveries = true;
+    impact.jobs = true;
+  }
+  if (eventType === "library.restored") {
+    impact.sessions = true;
+    impact.jobs = true;
+    impact.approvals = true;
+    impact.deliveries = true;
+    impact.outputRoots = true;
+  }
+  return impact;
+}
+
+export function addSupplementalImpact(target: SupplementalImpact, addition: SupplementalImpact): void {
+  target.sessions = target.sessions || addition.sessions;
+  target.jobs = target.jobs || addition.jobs;
+  target.approvals = target.approvals || addition.approvals;
+  target.deliveries = target.deliveries || addition.deliveries;
+  target.outputRoots = target.outputRoots || addition.outputRoots;
+}
+
 /**
  * Advance the cursor by one `events.read` page.
  *

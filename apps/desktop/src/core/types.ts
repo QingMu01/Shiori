@@ -1,6 +1,6 @@
 /**
  * Hand-written mirrors of the Core API DTOs this window uses
- * (docs/contracts/core-api.md v0.19). Optional fields are absent, not null.
+ * (docs/contracts/core-api.md v0.21). Optional fields are absent, not null.
  *
  * Enum unions list the values known today; Core may add values within the same
  * API version, so every display helper takes the raw string and falls back to
@@ -44,13 +44,14 @@ export type LifecycleState = "active" | "trashed" | "purged";
 export type CapabilityTier = "read_only" | "metadata_write" | "full_content_write";
 export type SessionStatus = "active" | "expired" | "revoked";
 export type PrincipalKind = "ai" | "human";
+export type ApprovalRequesterKind = "ai" | "human" | "admin";
 export type FieldSourceKind = "import" | "ai" | "human" | "admin" | "system";
 export type ReviewStatus = "unreviewed" | "accepted";
 export type FieldPolicyMode = "open" | "restricted";
 export type RelationKind = "variant_of" | "alternative_to" | "references" | "derived_from";
 export type WritableRelationKind = "variant_of" | "alternative_to" | "references";
 export type JobStatus = "queued" | "running" | "succeeded" | "partial" | "failed" | "cancelled";
-export type JobKind = "import_commit" | "analysis_batch";
+export type JobKind = "import_commit" | "analysis_batch" | "export_assets" | "save_as";
 export type TaskKind = "semantic_analysis" | "text_embedding" | "visual_embedding" | "ocr";
 export type UsageTaskKind = TaskKind | "query_embedding" | "multimodal_rerank";
 export type ProviderCapability = TaskKind | "multimodal_rerank";
@@ -58,6 +59,12 @@ export type AnalysisTrigger = "auto" | "manual" | "scheduled";
 export type PreviewKind = "frame" | "contact_sheet" | "filmstrip" | "slot_overlay";
 export type PreviewBackground = "checkerboard" | "light" | "dark";
 export type BatchStatus = "succeeded" | "partial" | "failed";
+export type DeliveryStatus = "queued" | "running" | "delivered" | "failed";
+export type ExportMode = "frames" | "source_files";
+export type ExportScope = "sequence" | "frames" | "all";
+export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "revoked" | "consumed";
+export type ApprovalDecision = "approve" | "deny";
+export type RebuildIndexScope = "all" | "search";
 export type HitReasonKind =
   | "lexical"
   | "filter"
@@ -129,7 +136,7 @@ export interface SessionInfo {
   adapter: string;
   client_name?: string;
   tier: CapabilityTier;
-  scope: { library_id: string };
+  scope: { library_id: string; output_root_ids?: string[] };
   status: SessionStatus;
   created_at: string;
   expires_at: string;
@@ -352,6 +359,17 @@ export interface VersionView {
   frame_structure_summary: FrameStructureSummary;
 }
 
+export interface AssetDerivation {
+  source_asset_id: string;
+  source_version_id: string;
+  selection: JsonObject;
+  processor: { id: string; version: string };
+  params: JsonObject;
+  source_delivery_id?: string;
+  source_delivery_item_index?: number;
+  created_at: string;
+}
+
 export interface AssetView {
   asset_id: string;
   asset_class: AssetClass;
@@ -362,6 +380,7 @@ export interface AssetView {
   metadata_revision: number;
   metadata: MetadataView;
   version: VersionView;
+  derivation?: AssetDerivation;
   created_at: string;
   updated_at: string;
 }
@@ -1110,8 +1129,452 @@ export interface AnalysisBatchJobResult {
 }
 
 export interface JobView extends JobSummary {
-  result?: { import_commit?: ImportCommitJobResult; analysis_batch?: AnalysisBatchJobResult };
+  result?: {
+    import_commit?: ImportCommitJobResult;
+    analysis_batch?: AnalysisBatchJobResult;
+    export_assets?: ExportJobResult;
+    save_as?: SaveAsJobResult;
+  };
   error?: ApiError;
+}
+
+// ---------------------------------------------------------------------------
+// Output roots, exports and deliveries (stage 3.2)
+// ---------------------------------------------------------------------------
+
+export interface OutputRootInfo {
+  root_id: string;
+  path: string;
+  label?: string;
+  added_at: string;
+}
+
+export interface AddOutputRootParams {
+  path: string;
+  label?: string;
+}
+
+export interface AddOutputRootResult {
+  root: OutputRootInfo;
+}
+
+export interface ListOutputRootsParams {
+  session_id?: string;
+}
+
+export interface RemoveOutputRootParams {
+  root_id: string;
+}
+
+export interface OutputScopeParams {
+  session_id: string;
+  root_id: string;
+}
+
+export interface ListOutputRootsResult {
+  roots: OutputRootInfo[];
+}
+
+export interface RemoveOutputRootResult {
+  root_id: string;
+  removed: true;
+}
+
+export interface OutputScopeResult {
+  session_id: string;
+  output_root_ids: string[];
+}
+
+export interface ExportItemRequest {
+  asset_id: string;
+  version_id?: string;
+}
+
+export interface ExportSelection {
+  scope?: ExportScope;
+  sequence?: string;
+  frame_keys?: string[];
+}
+
+export interface ExportSpec {
+  mode?: ExportMode;
+  format?: "png";
+  selection?: ExportSelection;
+}
+
+export interface ExportParams {
+  root_id?: string;
+  relative_dir?: string;
+  spec?: ExportSpec;
+  items: ExportItemRequest[];
+}
+
+export interface ExportSubmitItem {
+  index: number;
+  asset_id: string;
+  version_id: string;
+  asset_class: string;
+  output_count: number;
+  output_bytes?: number;
+}
+
+export interface ExportSubmitResult {
+  job_id: string;
+  delivery_id: string;
+  status: string;
+  root_id: string;
+  target_relative_path: string;
+  processor: { id: string; version: string };
+  items: ExportSubmitItem[];
+}
+
+export interface ExportJobItemResult {
+  index: number;
+  asset_id: string;
+  version_id: string;
+  ok: boolean;
+  status: string;
+  output_count: number;
+  output_bytes: number;
+  error?: ApiError;
+}
+
+export interface ExportJobResult {
+  delivery_id: string;
+  root_id: string;
+  target_relative_path: string;
+  manifest_sha256: string;
+  manifest_size_bytes: number;
+  items: ExportJobItemResult[];
+  success_count: number;
+  failure_count: number;
+  aborted: boolean;
+}
+
+export interface DeliverySummary {
+  delivery_id: string;
+  job_id: string;
+  status: DeliveryStatus;
+  root_id: string;
+  target_relative_path: string;
+  manifest_schema?: string;
+  manifest_sha256?: string;
+  manifest_size_bytes?: number;
+  processor: { id: string; version: string };
+  item_count: number;
+  output_count: number;
+  total_bytes: number;
+  created_at: string;
+  started_at?: string;
+  delivered_at?: string;
+  failed_at?: string;
+  error?: ApiError;
+}
+
+export interface DeliveriesListParams {
+  status?: DeliveryStatus;
+  root_id?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface DeliveriesListResult {
+  deliveries: DeliverySummary[];
+  next_cursor?: string;
+  has_more: boolean;
+}
+
+export interface DeliveriesGetParams {
+  delivery_id: string;
+  include_manifest?: boolean;
+}
+
+export interface DeliveryView {
+  delivery: DeliverySummary;
+  manifest_json?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Save-as (stage 3.2)
+// ---------------------------------------------------------------------------
+
+export interface SaveAsTiming {
+  fps?: number;
+  frame_durations_ms?: number[];
+  loop: boolean;
+  pivot?: Point;
+}
+
+export interface SaveAsSelection {
+  scope?: ExportScope;
+  sequence?: string;
+  frame_keys?: string[];
+  timing?: SaveAsTiming;
+}
+
+export interface SaveAsParams {
+  asset_id: string;
+  version_id?: string;
+  selection?: SaveAsSelection;
+  placement?: Placement;
+  metadata?: ImportMetadata;
+  delivery_id?: string;
+  delivery_item_index?: number;
+}
+
+export interface SaveAsSubmitResult {
+  job_id: string;
+  status: string;
+}
+
+export interface SaveAsJobResult {
+  asset_id: string;
+  version_id: string;
+  asset_class: AssetClass;
+  source_asset_id: string;
+  source_version_id: string;
+  frame_count: number;
+  file_count: number;
+  created_blob_count: number;
+  total_bytes: number;
+}
+
+// ---------------------------------------------------------------------------
+// Approvals (stage 3.2)
+// ---------------------------------------------------------------------------
+
+export interface ApprovalPolicy {
+  bulk_delete_threshold: number;
+  approval_ttl_seconds: number;
+  restricted_field_approval: boolean;
+  max_pending_per_session: number;
+  updated_at?: string;
+}
+
+export interface ApprovalRequester {
+  kind: ApprovalRequesterKind;
+  principal_id: string;
+  session_id?: string;
+}
+
+export interface ApprovalView {
+  approval_id: string;
+  action: string;
+  status: ApprovalStatus;
+  requester: ApprovalRequester;
+  target_session_id?: string;
+  params: JsonObject;
+  payload_digest: string;
+  preview_digest: string;
+  created_at: string;
+  expires_at: string;
+  decided_at?: string;
+  decided_by?: unknown;
+  decision_reason?: string;
+  executed_at?: string;
+  execution_result?: unknown;
+  execution_error?: ApiError;
+  revoked_at?: string;
+  revoked_reason?: string;
+}
+
+export interface ApprovalSummary {
+  approval_id: string;
+  action: string;
+  status: ApprovalStatus;
+  requester: ApprovalRequester;
+  target_session_id?: string;
+  payload_digest: string;
+  preview_digest: string;
+  created_at: string;
+  expires_at: string;
+  decided_at?: string;
+  decided_by?: unknown;
+  decision_reason?: string;
+  executed_at?: string;
+  revoked_at?: string;
+  revoked_reason?: string;
+}
+
+export interface ApprovalPolicySetParams {
+  bulk_delete_threshold?: number;
+  approval_ttl_seconds?: number;
+  restricted_field_approval?: boolean;
+  max_pending_per_session?: number;
+}
+
+export interface ApprovalListParams {
+  status?: ApprovalStatus;
+  action?: string;
+  session_id?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface ApprovalListResult {
+  approvals: ApprovalSummary[];
+  next_cursor?: string;
+  has_more: boolean;
+}
+
+export interface ApprovalGetParams {
+  approval_id: string;
+}
+
+export interface ApprovalDecideParams {
+  approval_id: string;
+  decision: ApprovalDecision;
+  reason?: string;
+}
+
+export interface ApprovalExecuteParams {
+  approval_id: string;
+}
+
+export interface ApprovalRevokeParams {
+  approval_id: string;
+  reason?: string;
+}
+
+export interface ApprovalExecuteResult {
+  approval_id: string;
+  action: string;
+  status: string;
+  executed_at: string;
+  result: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// Backup, restore and diagnostics (stage 3.2/3.3)
+// ---------------------------------------------------------------------------
+
+export interface BackupCreateParams {
+  destination: string;
+}
+
+export interface BackupInfo {
+  backup_id: string;
+  path: string;
+  created_at: string;
+  library_id: string;
+  library_schema_version: number;
+  snapshot_sha256: string;
+  catalog_sha256: string;
+  library_meta_sha256: string;
+  blob_count: number;
+  blob_bytes: number;
+}
+
+export interface BackupIssue {
+  code: string;
+  detail?: string;
+}
+
+export interface BackupVerifyParams {
+  path: string;
+}
+
+export interface BackupVerifyResult {
+  valid: boolean;
+  backup_id?: string;
+  library_id?: string;
+  library_schema_version?: number;
+  snapshot_sha256?: string;
+  blob_count?: number;
+  issues: BackupIssue[];
+}
+
+export interface BackupRestoreParams {
+  backup_path: string;
+  target_path: string;
+  expected_snapshot_sha256?: string;
+}
+
+export interface RestoreResult {
+  library_id: string;
+  library_path: string;
+  library_schema_version: number;
+  backup_id: string;
+  snapshot_sha256: string;
+  blobs_verified: number;
+  sessions_revoked: number;
+  derived_cleared: boolean;
+  rebuild_required: boolean;
+  requires_session_reissue: boolean;
+  warnings: string[];
+}
+
+export interface RebuildIndexParams {
+  scope?: RebuildIndexScope;
+}
+
+export interface RebuildIndexResult {
+  scope: string;
+  cleared_search_documents: number;
+  cleared_derived_outputs: number;
+  cleared_outbox_entries: number;
+  removed_preview_files: number;
+  cleared_analysis_units: number;
+  cleared_analysis_results: number;
+  cleared_analysis_vectors: number;
+  scheduled_version_stats: number;
+  scheduled_previews: number;
+  search_documents_reconcile: boolean;
+  index_generation: number;
+}
+
+export interface JobDiagnoseServer {
+  server_version: string;
+  library_id: string;
+  library_schema_version: number;
+  started_at: string;
+  derived_paused: boolean;
+  index_paused: boolean;
+  index_generation: number;
+}
+
+export interface JobDiagnoseQueue {
+  kind: string;
+  status: string;
+  count: number;
+  oldest_age_seconds: number;
+}
+
+export interface JobDiagnoseItem {
+  job_id: string;
+  kind: string;
+  status: string;
+  created_at: string;
+  started_at?: string;
+  finished_at?: string;
+  age_seconds: number;
+  stale: boolean;
+  attempts: number;
+  pending_items: number;
+  progress: JobProgress;
+  error_reason?: string;
+}
+
+export interface JobDiagnoseFinding {
+  code: string;
+  count: number;
+}
+
+export interface DiagnoseJobsParams {
+  job_id?: string;
+  stale_after_seconds?: number;
+  limit?: number;
+}
+
+export interface JobDiagnoseResult {
+  server: JobDiagnoseServer;
+  queues: JobDiagnoseQueue[];
+  outbox: { pending: number; oldest_age_seconds: number };
+  reconcile: { search_documents_reconcile: boolean };
+  registered_kinds: string[];
+  jobs_truncated: boolean;
+  jobs: JobDiagnoseItem[];
+  findings: JobDiagnoseFinding[];
 }
 
 // ---------------------------------------------------------------------------
@@ -1384,4 +1847,5 @@ export interface GcResult {
   removed_bytes: number;
   removed_tmp_files: number;
   removed_blob_hashes: string[];
+  removed_export_staging?: number;
 }
