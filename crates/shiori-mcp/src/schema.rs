@@ -1,12 +1,24 @@
 //! MCP tool schemas (docs/contracts/mcp.md §3) and strict argument validation.
 
 use serde_json::{Value, json};
-use shiori_api::{ApiError, ErrorCode};
+use shiori_api::{ApiError, CapabilityTier, ErrorCode};
 
 pub struct ToolDef {
     pub name: &'static str,
     pub description: &'static str,
+    pub min_tier: CapabilityTier,
     pub input_schema: Value,
+}
+
+pub fn tier_allows(min_tier: CapabilityTier, tier: CapabilityTier) -> bool {
+    match min_tier {
+        CapabilityTier::ReadOnly => true,
+        CapabilityTier::MetadataWrite => matches!(
+            tier,
+            CapabilityTier::MetadataWrite | CapabilityTier::FullContentWrite
+        ),
+        CapabilityTier::FullContentWrite => matches!(tier, CapabilityTier::FullContentWrite),
+    }
 }
 
 fn search_filters_schema() -> Value {
@@ -40,11 +52,19 @@ fn search_filters_schema() -> Value {
                     "type": "string",
                     "enum": [
                         "title", "summary", "description", "category", "series",
-                        "applicable_scenes", "avoid_scenes", "notes", "tags"
+                        "applicable_scenes", "avoid_scenes", "notes", "tags",
+                        "relations", "collections"
                     ]
                 }
             },
-            "tags": { "type": "array", "items": { "type": "string" } }
+            "tags": { "type": "array", "items": { "type": "string" } },
+            "collection_ids": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "items": { "type": "string" }
+            },
+            "series": { "type": "string" }
         }
     })
 }
@@ -54,6 +74,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "search_assets",
             description: "Search active assets by query and structured facts; optionally return numbered previews.",
+            min_tier: CapabilityTier::ReadOnly,
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -80,6 +101,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "get_assets",
             description: "Read full metadata, version, frame structure summary, lifecycle and source facts for one or more assets.",
+            min_tier: CapabilityTier::ReadOnly,
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -105,6 +127,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "get_previews",
             description: "Generate a numbered frame, contact sheet, filmstrip or slot overlay preview for a version.",
+            min_tier: CapabilityTier::ReadOnly,
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -123,6 +146,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "read_content",
             description: "Read original file bytes or a byte range for a specific version.",
+            min_tier: CapabilityTier::ReadOnly,
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -140,6 +164,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "list_facets",
             description: "List controlled filter fields, values, aliases and effective candidate counts.",
+            min_tier: CapabilityTier::ReadOnly,
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -152,7 +177,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                             "enum": [
                                 "asset_class", "mime", "frame_structure_mode", "transparent",
                                 "has_alpha_channel", "slot_count", "playback_frame_count",
-                                "fps", "loop", "tags"
+                                "fps", "loop", "tags", "series", "collection", "completeness"
                             ]
                         }
                     }
@@ -162,6 +187,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "get_job",
             description: "Read status and result of an import or other background job visible to this session.",
+            min_tier: CapabilityTier::ReadOnly,
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -169,6 +195,93 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     "job_id": { "type": "string" }
                 },
                 "required": ["job_id"]
+            }),
+        },
+        ToolDef {
+            name: "update_metadata",
+            description: "Patch or revert descriptive metadata for assets with revision preconditions; supports dry_run and per-item results.",
+            min_tier: CapabilityTier::MetadataWrite,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "dry_run": { "type": "boolean" },
+                    "atomic": { "type": "boolean" },
+                    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 100,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "asset_id": { "type": "string" },
+                                "expected_metadata_revision": { "type": "integer", "minimum": 1 },
+                                "expected_version": { "type": "string" },
+                                "mode": { "type": "string", "enum": ["merge", "fill_missing"] },
+                                "patch": { "type": "object" },
+                                "revert_to": { "type": "integer", "minimum": 1 },
+                                "fields": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": 10,
+                                    "items": {
+                                        "type": "string",
+                                        "enum": [
+                                            "title", "summary", "description", "category", "series",
+                                            "applicable_scenes", "avoid_scenes", "notes", "tags",
+                                            "relations"
+                                        ]
+                                    }
+                                }
+                            },
+                            "required": ["asset_id", "expected_metadata_revision"]
+                        }
+                    }
+                },
+                "required": ["items"]
+            }),
+        },
+        ToolDef {
+            name: "update_collections",
+            description: "Create, rename, delete virtual collections and manage their members with per-operation results.",
+            min_tier: CapabilityTier::MetadataWrite,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "dry_run": { "type": "boolean" },
+                    "atomic": { "type": "boolean" },
+                    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "operations": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 100,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "op": {
+                                    "type": "string",
+                                    "enum": ["create", "rename", "delete", "add_members", "remove_members"]
+                                },
+                                "collection_id": { "type": "string" },
+                                "name": { "type": "string" },
+                                "description": { "type": "string", "maxLength": 1024 },
+                                "expected_revision": { "type": "integer", "minimum": 1 },
+                                "asset_ids": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": 100,
+                                    "items": { "type": "string" }
+                                }
+                            },
+                            "required": ["op"]
+                        }
+                    }
+                },
+                "required": ["operations"]
             }),
         },
     ]
@@ -305,6 +418,25 @@ fn validate_value(schema: &Value, value: &Value, field: &str) -> Result<(), ApiE
                         "invalid_value",
                     ));
                 }
+                let length = text.chars().count() as u64;
+                if let Some(minimum) = schema.get("minLength").and_then(Value::as_u64)
+                    && length < minimum
+                {
+                    return Err(invalid(
+                        format!("argument `{field}` is shorter than {minimum}"),
+                        field,
+                        "out_of_range",
+                    ));
+                }
+                if let Some(maximum) = schema.get("maxLength").and_then(Value::as_u64)
+                    && length > maximum
+                {
+                    return Err(invalid(
+                        format!("argument `{field}` is longer than {maximum}"),
+                        field,
+                        "out_of_range",
+                    ));
+                }
             }
             "boolean" => {
                 if !value.is_boolean() {
@@ -384,6 +516,167 @@ fn validate_value(schema: &Value, value: &Value, field: &str) -> Result<(), ApiE
     Ok(())
 }
 
+fn validate_idempotency_key(arguments: &Value) -> Result<(), ApiError> {
+    let Some(key) = arguments.get("idempotency_key").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let valid = !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid(
+            "idempotency_key may only contain A-Za-z0-9._:- (1-128 characters)".to_string(),
+            "idempotency_key",
+            "invalid_value",
+        ))
+    }
+}
+
+fn validate_update_metadata(arguments: &Value) -> Result<(), ApiError> {
+    validate_idempotency_key(arguments)?;
+    let Some(items) = arguments.get("items").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let mut action: Option<&str> = None;
+    for (index, item) in items.iter().enumerate() {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let prefix = format!("items[{index}]");
+        let has_patch = object.contains_key("patch");
+        let has_revert = object.contains_key("revert_to");
+        match (has_patch, has_revert) {
+            (true, true) => {
+                return Err(invalid(
+                    format!("`{prefix}` must carry only one of patch or revert_to"),
+                    &format!("{prefix}.patch"),
+                    "invalid_value",
+                ));
+            }
+            (false, false) => {
+                return Err(invalid(
+                    format!("`{prefix}` must carry one of patch or revert_to"),
+                    &format!("{prefix}.patch"),
+                    "invalid_value",
+                ));
+            }
+            _ => {}
+        }
+        if has_patch {
+            if object.contains_key("fields") {
+                return Err(invalid(
+                    format!("`{prefix}.fields` is only allowed with revert_to"),
+                    &format!("{prefix}.fields"),
+                    "invalid_value",
+                ));
+            }
+            if action == Some("revert_to") {
+                return Err(invalid(
+                    "all items must use the same action (patch or revert_to)".to_string(),
+                    "items",
+                    "invalid_value",
+                ));
+            }
+            action = Some("patch");
+        } else {
+            if object.contains_key("mode") {
+                return Err(invalid(
+                    format!("`{prefix}.mode` is only allowed with patch"),
+                    &format!("{prefix}.mode"),
+                    "invalid_value",
+                ));
+            }
+            if action == Some("patch") {
+                return Err(invalid(
+                    "all items must use the same action (patch or revert_to)".to_string(),
+                    "items",
+                    "invalid_value",
+                ));
+            }
+            action = Some("revert_to");
+        }
+    }
+    Ok(())
+}
+
+fn validate_update_collections(arguments: &Value) -> Result<(), ApiError> {
+    validate_idempotency_key(arguments)?;
+    let Some(operations) = arguments.get("operations").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for (index, operation) in operations.iter().enumerate() {
+        let Some(object) = operation.as_object() else {
+            continue;
+        };
+        let Some(op) = object.get("op").and_then(Value::as_str) else {
+            continue;
+        };
+        let require = |name: &str| -> Result<(), ApiError> {
+            if object.contains_key(name) {
+                Ok(())
+            } else {
+                let field = format!("operations[{index}].{name}");
+                Err(invalid(
+                    format!("missing required argument `{field}`"),
+                    &field,
+                    "missing_field",
+                ))
+            }
+        };
+        let forbid = |name: &str| -> Result<(), ApiError> {
+            if object.contains_key(name) {
+                let field = format!("operations[{index}].{name}");
+                Err(invalid(
+                    format!("unknown argument `{field}` for `{op}`"),
+                    &field,
+                    "unknown_field",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        match op {
+            "create" => {
+                require("name")?;
+                forbid("collection_id")?;
+                forbid("expected_revision")?;
+                forbid("asset_ids")?;
+            }
+            "rename" => {
+                require("collection_id")?;
+                if !object.contains_key("name") && !object.contains_key("description") {
+                    let field = format!("operations[{index}].name");
+                    return Err(invalid(
+                        format!("`{field}` or description is required"),
+                        &field,
+                        "missing_field",
+                    ));
+                }
+                forbid("asset_ids")?;
+            }
+            "delete" => {
+                require("collection_id")?;
+                forbid("name")?;
+                forbid("description")?;
+                forbid("asset_ids")?;
+            }
+            "add_members" | "remove_members" => {
+                require("collection_id")?;
+                require("asset_ids")?;
+                forbid("name")?;
+                forbid("description")?;
+                forbid("expected_revision")?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_tool_arguments(tool: &str, arguments: &Value) -> Result<(), ApiError> {
     let Some(schema) = tool_schema(tool) else {
         return Err(
@@ -399,5 +692,10 @@ pub fn validate_tool_arguments(tool: &str, arguments: &Value) -> Result<(), ApiE
             "invalid_type",
         ));
     }
-    validate_value(&schema, arguments, "")
+    validate_value(&schema, arguments, "")?;
+    match tool {
+        "update_metadata" => validate_update_metadata(arguments),
+        "update_collections" => validate_update_collections(arguments),
+        _ => Ok(()),
+    }
 }

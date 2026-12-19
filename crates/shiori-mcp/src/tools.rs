@@ -1,12 +1,13 @@
 //! `tools/call` execution and content-block formatting for the read-only tool
 //! set (docs/contracts/mcp.md §3).
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use shiori_api::{
-    ApiError, AssetView, AssetsGetResult, ContentReadResult, ErrorCode, FacetField,
-    FacetsListResult, FileRole, FrameStructureSummary, HitReason, JobResult, JobView, PreviewFrame,
-    PreviewManifest, PreviewReadResult, ProcessingState, Rect, SearchCard, SearchResult,
-    TechnicalFacts,
+    ApiError, AssetView, AssetsGetResult, CollectionOperationKind, CollectionOperationStatus,
+    CollectionsUpdateResult, ContentReadResult, ErrorCode, FacetField, FacetsListResult, FileRole,
+    FrameStructureSummary, HitReason, JobResult, JobView, PreviewFrame, PreviewManifest,
+    PreviewReadResult, ProcessingState, Rect, SearchCard, SearchResult, TechnicalFacts,
+    UpdateMetadataItemStatus, UpdateMetadataResult,
 };
 
 use crate::core_client::{CoreConfig, CoreError, parse_result};
@@ -64,6 +65,8 @@ pub fn execute_tool(
         "read_content" => read_content(config, arguments),
         "list_facets" => list_facets(config, arguments),
         "get_job" => get_job(config, arguments),
+        "update_metadata" => update_metadata(config, arguments),
+        "update_collections" => update_collections(config, arguments),
         _ => Err(CoreError::Api(unknown_tool_error(name))),
     }
 }
@@ -157,6 +160,18 @@ fn format_card(index: usize, card: &SearchCard) -> String {
     }
     if !card.tags.is_empty() {
         lines.push(format!("tags: {}", card.tags.join(", ")));
+    }
+    if let Some(series) = &card.series {
+        lines.push(format!("series: {series}"));
+    }
+    if !card.relations.is_empty() {
+        let relations = card
+            .relations
+            .iter()
+            .map(|relation| format!("{}:{}", relation.kind.as_str(), relation.asset_id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("relations: {relations}"));
     }
     lines.push(format!("facts: {}", format_facts(&card.facts)));
     if let Some(sequence) = &card.matched_sequence {
@@ -813,6 +828,281 @@ fn get_job(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreErr
     }
     Ok(ToolOutput {
         content: vec![text_block(lines.join("\n"))],
+        structured: raw,
+    })
+}
+
+fn error_reason_or_message(error: &ApiError) -> String {
+    error
+        .details
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| error.message.clone())
+}
+
+fn update_status_str(status: UpdateMetadataItemStatus) -> &'static str {
+    match status {
+        UpdateMetadataItemStatus::Updated => "updated",
+        UpdateMetadataItemStatus::Unchanged => "unchanged",
+        UpdateMetadataItemStatus::WouldUpdate => "would_update",
+        UpdateMetadataItemStatus::WouldUnchanged => "would_unchanged",
+        UpdateMetadataItemStatus::Failed => "failed",
+    }
+}
+
+fn format_update_metadata_text(result: &UpdateMetadataResult) -> String {
+    let mut lines = vec![format!(
+        "dry_run={} atomic={} status={} success={} failure={}",
+        result.dry_run,
+        result.atomic,
+        result.status.as_str(),
+        result.success_count,
+        result.failure_count
+    )];
+    for (index, item) in result.items.iter().enumerate() {
+        if item.ok {
+            let revision = item
+                .metadata_revision
+                .map(|revision| revision.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let mut line = format!(
+                "[{index}] {} {} applied={} revision={revision}",
+                item.asset_id,
+                update_status_str(item.status),
+                item.applied
+            );
+            if !item.changed_fields.is_empty() {
+                line.push_str(&format!(" changed=[{}]", item.changed_fields.join(",")));
+            }
+            if !item.skipped_fields.is_empty() {
+                line.push_str(&format!(" skipped=[{}]", item.skipped_fields.join(",")));
+            }
+            lines.push(line);
+        } else {
+            let mut line = format!("[{index}] {} failed", item.asset_id);
+            match &item.error {
+                Some(error) => {
+                    let code = error.code.as_str();
+                    line.push_str(&format!(" {code}: {}", error_reason_or_message(error)));
+                    let current = error.details.get("current");
+                    if code == "stale_revision" {
+                        if let Some(revision) = current
+                            .and_then(|current| current.get("metadata_revision"))
+                            .and_then(Value::as_u64)
+                        {
+                            line.push_str(&format!(" current_revision={revision}"));
+                        }
+                    } else if code == "stale_version" {
+                        if let Some(version_id) = current
+                            .and_then(|current| current.get("current_version_id"))
+                            .and_then(Value::as_str)
+                        {
+                            line.push_str(&format!(" current_version={version_id}"));
+                        }
+                    } else if error.details.get("reason").and_then(Value::as_str)
+                        == Some("human_value_protected")
+                        && let Some(fields) = error.details.get("fields").and_then(Value::as_array)
+                    {
+                        let fields = fields
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        line.push_str(&format!(" fields=[{fields}]"));
+                    }
+                }
+                None => line.push_str(" internal: error"),
+            }
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+fn update_metadata(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let Some(object) = arguments.as_object() else {
+        return Err(CoreError::Api(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "tool arguments must be an object",
+        )));
+    };
+    let items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let is_revert = items.iter().any(|item| item.get("revert_to").is_some());
+    let mut params = Map::new();
+    if let Some(dry_run) = object.get("dry_run") {
+        params.insert("dry_run".to_string(), dry_run.clone());
+    }
+    if let Some(atomic) = object.get("atomic") {
+        params.insert("atomic".to_string(), atomic.clone());
+    }
+    let mapped_items: Vec<Value> = items
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|item| {
+            let mut mapped = Map::new();
+            if let Some(asset_id) = item.get("asset_id") {
+                mapped.insert("asset_id".to_string(), asset_id.clone());
+            }
+            if let Some(revision) = item.get("expected_metadata_revision") {
+                mapped.insert("expected_metadata_revision".to_string(), revision.clone());
+            }
+            if is_revert {
+                if let Some(to_revision) = item.get("revert_to") {
+                    mapped.insert("to_revision".to_string(), to_revision.clone());
+                }
+                if let Some(fields) = item.get("fields") {
+                    mapped.insert("fields".to_string(), fields.clone());
+                }
+            } else {
+                if let Some(version) = item.get("expected_version") {
+                    mapped.insert("expected_version".to_string(), version.clone());
+                }
+                if let Some(mode) = item.get("mode") {
+                    mapped.insert("mode".to_string(), mode.clone());
+                }
+                if let Some(patch) = item.get("patch") {
+                    mapped.insert("patch".to_string(), patch.clone());
+                }
+            }
+            Value::Object(mapped)
+        })
+        .collect();
+    params.insert("items".to_string(), Value::Array(mapped_items));
+    let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
+    let method = if is_revert {
+        "assets.revert_metadata"
+    } else {
+        "assets.update_metadata"
+    };
+    let raw = config.call_value_with_key(method, Value::Object(params), idempotency_key)?;
+    let result: UpdateMetadataResult = parse_result(raw.clone())?;
+    Ok(ToolOutput {
+        content: vec![text_block(format_update_metadata_text(&result))],
+        structured: raw,
+    })
+}
+
+fn collection_op_kind_str(kind: CollectionOperationKind) -> &'static str {
+    match kind {
+        CollectionOperationKind::Create => "create",
+        CollectionOperationKind::Rename => "rename",
+        CollectionOperationKind::Delete => "delete",
+        CollectionOperationKind::AddMembers => "add_members",
+        CollectionOperationKind::RemoveMembers => "remove_members",
+    }
+}
+
+fn collection_status_str(status: CollectionOperationStatus) -> &'static str {
+    match status {
+        CollectionOperationStatus::Applied => "applied",
+        CollectionOperationStatus::Partial => "partial",
+        CollectionOperationStatus::Unchanged => "unchanged",
+        CollectionOperationStatus::WouldApply => "would_apply",
+        CollectionOperationStatus::WouldUnchanged => "would_unchanged",
+        CollectionOperationStatus::Failed => "failed",
+    }
+}
+
+fn format_collections_update_text(result: &CollectionsUpdateResult) -> String {
+    let mut lines = vec![format!(
+        "dry_run={} atomic={} status={} success={} failure={}",
+        result.dry_run,
+        result.atomic,
+        result.status.as_str(),
+        result.success_count,
+        result.failure_count
+    )];
+    for operation in &result.operations {
+        let op = collection_op_kind_str(operation.op);
+        if operation.ok {
+            let revision = operation
+                .revision
+                .map(|revision| revision.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let mut line = format!(
+                "[{}] {op} {} {} revision={revision}",
+                operation.index,
+                operation.collection_id.as_deref().unwrap_or("-"),
+                collection_status_str(operation.status)
+            );
+            if matches!(
+                operation.op,
+                CollectionOperationKind::AddMembers | CollectionOperationKind::RemoveMembers
+            ) {
+                line.push_str(&format!(
+                    " added={} removed={} unchanged={}",
+                    operation.added.len(),
+                    operation.removed.len(),
+                    operation.unchanged.len()
+                ));
+            }
+            if !operation.failed.is_empty() {
+                let failed = operation
+                    .failed
+                    .iter()
+                    .map(|failure| format!("{}:{}", failure.asset_id, failure.error.code))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                line.push_str(&format!(" failed=[{failed}]"));
+            }
+            lines.push(line);
+        } else {
+            let mut line = format!("[{}] {op} failed", operation.index);
+            match &operation.error {
+                Some(error) => {
+                    let code = error.code.as_str();
+                    line.push_str(&format!(" {code}: {}", error_reason_or_message(error)));
+                    let name_exists = error.code == ErrorCode::Conflict
+                        && error.details.get("reason").and_then(Value::as_str)
+                            == Some("collection_name_exists");
+                    if (name_exists || error.code == ErrorCode::StaleRevision)
+                        && let Some(current) = error.details.get("current")
+                    {
+                        let name = current.get("name").and_then(Value::as_str).unwrap_or("-");
+                        let revision = current
+                            .get("revision")
+                            .and_then(Value::as_u64)
+                            .map(|revision| revision.to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        line.push_str(&format!(" current_name={name} current_revision={revision}"));
+                    }
+                }
+                None => line.push_str(" internal: error"),
+            }
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+fn update_collections(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let Some(object) = arguments.as_object() else {
+        return Err(CoreError::Api(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "tool arguments must be an object",
+        )));
+    };
+    let mut params = Map::new();
+    if let Some(dry_run) = object.get("dry_run") {
+        params.insert("dry_run".to_string(), dry_run.clone());
+    }
+    if let Some(atomic) = object.get("atomic") {
+        params.insert("atomic".to_string(), atomic.clone());
+    }
+    if let Some(operations) = object.get("operations") {
+        params.insert("operations".to_string(), operations.clone());
+    }
+    let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
+    let raw =
+        config.call_value_with_key("collections.update", Value::Object(params), idempotency_key)?;
+    let result: CollectionsUpdateResult = parse_result(raw.clone())?;
+    Ok(ToolOutput {
+        content: vec![text_block(format_collections_update_text(&result))],
         structured: raw,
     })
 }

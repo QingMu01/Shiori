@@ -11,12 +11,20 @@ use shiori_api::{
     AnalysisBatchPreviewResult, AnalysisBatchSubmitResult, AnalysisCoverageParams,
     AnalysisCoverageResult, AnalysisPolicy, AnalysisPolicyListResult, AnalysisProviderKind,
     AnalysisTrigger, AnalysisUsageParams, AnalysisUsageResult, AnalysisWindow, ApiClient,
-    AssetClass, CapabilityTier, ClientError, GetAnalysisPolicyParams, GetJobParams,
-    ImportCommitParams, ImportCommitResult, ImportPlanResult, IssueSessionParams, JobView,
-    PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams, PreviewReadResult,
-    PreviewsGetParams, PrincipalKind, PrincipalRef, RefreshSessionParams,
-    RemoveAnalysisProviderParams, RemoveImportRootParams, RevokeSessionParams, SessionListParams,
-    SessionStatus, SetAnalysisProviderParams, SetAnalysisSettingsParams, SetTierParams, TaskKind,
+    AssetClass, AuditOutcome, AuditReadParams, AuditReadResult, CapabilityTier, ClientError,
+    CollectionOperation, CollectionOperationKind, CollectionsListParams, CollectionsListResult,
+    CollectionsUpdateParams, CollectionsUpdateResult, ControlledTermSetParams, FieldPolicyMode,
+    FieldPolicySetParams, GetAnalysisPolicyParams, GetFieldPolicyParams, GetJobParams,
+    ImportCommitParams, ImportCommitResult, ImportPlanResult, IssueSessionParams, JobKind,
+    JobStatus, JobView, JobsListParams, JobsListResult, MetadataUpdateMode, PreviewBackground,
+    PreviewKind, PreviewManifest, PreviewReadParams, PreviewReadResult, PreviewsGetParams,
+    PrincipalKind, PrincipalRef, RefreshSessionParams, RemoveAnalysisProviderParams,
+    RemoveImportRootParams, RevertMetadataItem, RevertMetadataParams, ReviewItemStatus,
+    ReviewMetadataItem, ReviewMetadataParams, RevokeSessionParams, SessionListParams,
+    SessionStatus, SetAnalysisProviderParams, SetAnalysisSettingsParams, SetTierParams,
+    TagPromotionListParams, TagPromotionListResult, TagPromotionPolicy, TagPromotionRevertParams,
+    TagPromotionRevertResult, TagPromotionSetParams, TaskKind, UpdateMetadataItem,
+    UpdateMetadataParams, UpdateMetadataResult,
 };
 
 #[derive(Parser)]
@@ -82,6 +90,15 @@ enum Commands {
         /// Opaque pagination cursor
         #[arg(long)]
         cursor: Option<String>,
+        /// Require membership in this collection ID (repeatable, comma-separated)
+        #[arg(long = "collection", value_delimiter = ',')]
+        collections: Vec<String>,
+        /// Exact authoritative series name
+        #[arg(long)]
+        series: Option<String>,
+        /// Require these metadata fields to be missing (repeatable, comma-separated)
+        #[arg(long = "missing-field", value_delimiter = ',')]
+        missing_fields: Vec<String>,
     },
     /// Manage model analysis providers, settings, policies, batches and coverage
     Analysis {
@@ -92,6 +109,269 @@ enum Commands {
     Maintenance {
         #[command(subcommand)]
         command: MaintenanceCommands,
+    },
+    /// Update, revert or review asset metadata
+    Metadata {
+        #[command(subcommand)]
+        command: MetadataCommands,
+    },
+    /// Manage virtual collections and their members
+    Collection {
+        #[command(subcommand)]
+        command: CollectionCommands,
+    },
+    /// Read or update library-wide metadata field policies
+    FieldPolicy {
+        #[command(subcommand)]
+        command: FieldPolicyCommands,
+    },
+    /// Read or configure automatic tag promotion and roll back batches
+    TagPromotion {
+        #[command(subcommand)]
+        command: TagPromotionCommands,
+    },
+    /// List or set controlled vocabulary terms and aliases
+    ControlledTerms {
+        #[command(subcommand)]
+        command: ControlledTermsCommands,
+    },
+    /// Read the audit log
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum MetadataCommands {
+    /// Patch descriptive metadata with revision preconditions
+    Update {
+        /// Items as a JSON array, or a path to a JSON file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        items: Option<String>,
+        /// Single-item asset ID
+        #[arg(long)]
+        asset_id: Option<String>,
+        /// Single-item expected metadata revision
+        #[arg(long)]
+        expected_metadata_revision: Option<u64>,
+        /// Single-item expected current version ID
+        #[arg(long)]
+        expected_version: Option<String>,
+        /// Single-item patch mode: merge or fill_missing
+        #[arg(long, default_value = "merge", value_name = "merge|fill_missing")]
+        mode: String,
+        /// Single-item patch as a JSON object
+        #[arg(long, value_name = "JSON")]
+        patch: Option<String>,
+        /// Validate without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Abort the whole batch if any item fails
+        #[arg(long)]
+        atomic: bool,
+        /// Idempotency key for the request
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Restore metadata fields to their value at an earlier revision
+    Revert {
+        /// Items as a JSON array, or a path to a JSON file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        items: Option<String>,
+        /// Single-item asset ID
+        #[arg(long)]
+        asset_id: Option<String>,
+        /// Single-item expected metadata revision
+        #[arg(long)]
+        expected_metadata_revision: Option<u64>,
+        /// Single-item target revision
+        #[arg(long)]
+        to_revision: Option<u64>,
+        /// Field to restore for the single-item form (repeatable, comma-separated)
+        #[arg(long = "field", value_delimiter = ',')]
+        fields: Vec<String>,
+        /// Validate without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Abort the whole batch if any item fails
+        #[arg(long)]
+        atomic: bool,
+        /// Idempotency key for the request
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Mark unreviewed metadata fields as accepted (human session only on data channel)
+    Review {
+        /// Items as a JSON array, or a path to a JSON file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        items: Option<String>,
+        /// Single-item asset ID
+        #[arg(long)]
+        asset_id: Option<String>,
+        /// Single-item expected metadata revision
+        #[arg(long)]
+        expected_metadata_revision: Option<u64>,
+        /// Field to review for the single-item form (repeatable, comma-separated)
+        #[arg(long = "field", value_delimiter = ',')]
+        fields: Vec<String>,
+        /// Validate without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Abort the whole batch if any item fails
+        #[arg(long)]
+        atomic: bool,
+        /// Idempotency key for the request
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CollectionCommands {
+    /// List collections
+    List {
+        /// Restrict to these collection IDs (repeatable, comma-separated)
+        #[arg(long = "collection-id", value_delimiter = ',')]
+        collection_ids: Vec<String>,
+    },
+    /// Create a collection
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Rename or change a collection's description
+    Rename {
+        #[arg(long)]
+        collection_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Delete a collection and its memberships
+    Delete {
+        #[arg(long)]
+        collection_id: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Add assets to a collection
+    Add {
+        #[arg(long)]
+        collection_id: String,
+        #[arg(long = "asset-id", alias = "asset-ids", value_delimiter = ',')]
+        asset_ids: Vec<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Remove assets from a collection
+    Remove {
+        #[arg(long)]
+        collection_id: String,
+        #[arg(long = "asset-id", alias = "asset-ids", value_delimiter = ',')]
+        asset_ids: Vec<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum FieldPolicyCommands {
+    /// Show one field policy
+    Get {
+        #[arg(long)]
+        field: String,
+    },
+    /// List all field policies
+    List,
+    /// Set a field policy
+    Set {
+        #[arg(long)]
+        field: String,
+        #[arg(long, value_name = "open|restricted")]
+        mode: String,
+        /// Comma-separated allowed kinds (ai, human)
+        #[arg(long, value_delimiter = ',')]
+        allowed_kinds: Vec<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TagPromotionCommands {
+    /// Show the tag promotion policy
+    Get,
+    /// Update the tag promotion policy
+    Set {
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_name = "true|false")]
+        enabled: Option<bool>,
+        #[arg(long)]
+        min_confidence: Option<f64>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// List promotion records
+    List {
+        #[arg(long)]
+        batch_key: Option<String>,
+        #[arg(long)]
+        asset_id: Option<String>,
+    },
+    /// Roll back all promotions in a batch
+    Revert {
+        #[arg(long)]
+        batch_key: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ControlledTermsCommands {
+    /// List controlled terms and aliases
+    List,
+    /// Add or replace a controlled term's aliases
+    Set {
+        #[arg(long)]
+        canonical: String,
+        /// Alias (repeatable, comma-separated)
+        #[arg(long = "alias", alias = "aliases", value_delimiter = ',')]
+        aliases: Vec<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCommands {
+    /// Read audit events in seq order
+    Read {
+        #[arg(long)]
+        after_seq: Option<u64>,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        asset_id: Option<String>,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        command: Option<String>,
+        #[arg(long, value_name = "ok|error")]
+        result: Option<String>,
     },
 }
 
@@ -200,6 +480,17 @@ enum JobCommands {
         #[arg(long)]
         job_id: String,
     },
+    /// List visible background jobs
+    List {
+        #[arg(long, value_name = "queued|running|succeeded|partial|failed|cancelled")]
+        status: Option<String>,
+        #[arg(long, value_name = "import_commit|analysis_batch")]
+        kind: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -230,6 +521,8 @@ enum AnalysisCommands {
         asset_ids: Vec<String>,
         #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence")]
         asset_class: Option<AssetClass>,
+        #[arg(long = "collection-id", alias = "collection", conflicts_with_all = ["asset_ids", "asset_class"])]
+        collection_id: Option<String>,
         #[arg(long)]
         retry_failed: bool,
     },
@@ -244,6 +537,8 @@ enum AnalysisCommands {
         asset_ids: Vec<String>,
         #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence")]
         asset_class: Option<AssetClass>,
+        #[arg(long = "collection-id", alias = "collection", conflicts_with_all = ["asset_ids", "asset_class"])]
+        collection_id: Option<String>,
         #[arg(long)]
         retry_failed: bool,
         #[arg(long)]
@@ -255,6 +550,12 @@ enum AnalysisCommands {
     Coverage {
         #[arg(long = "asset-id", value_delimiter = ',')]
         asset_ids: Vec<String>,
+        #[arg(
+            long = "collection",
+            alias = "collection-id",
+            conflicts_with = "asset_ids"
+        )]
+        collection_id: Option<String>,
     },
     /// Show analysis usage ledger and daily budget
     Usage {
@@ -465,9 +766,23 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
         },
         Commands::Job { command } => match command {
             JobCommands::Get { job_id } => cmd_job_get(&runtime_dir, cli.json, job_id),
+            JobCommands::List {
+                status,
+                kind,
+                limit,
+                cursor,
+            } => cmd_job_list(&runtime_dir, cli.json, status, kind, limit, cursor),
         },
         Commands::Analysis { command } => cmd_analysis(&runtime_dir, cli.json, command),
         Commands::Maintenance { command } => cmd_maintenance(&runtime_dir, cli.json, command),
+        Commands::Metadata { command } => cmd_metadata(&runtime_dir, cli.json, command),
+        Commands::Collection { command } => cmd_collection(&runtime_dir, cli.json, command),
+        Commands::FieldPolicy { command } => cmd_field_policy(&runtime_dir, cli.json, command),
+        Commands::TagPromotion { command } => cmd_tag_promotion(&runtime_dir, cli.json, command),
+        Commands::ControlledTerms { command } => {
+            cmd_controlled_terms(&runtime_dir, cli.json, command)
+        }
+        Commands::Audit { command } => cmd_audit(&runtime_dir, cli.json, command),
         Commands::Search {
             query,
             filters,
@@ -475,6 +790,9 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
             limit,
             result_level,
             cursor,
+            collections,
+            series,
+            missing_fields,
         } => cmd_search(
             &runtime_dir,
             cli.json,
@@ -485,6 +803,9 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
                 limit,
                 result_level,
                 cursor,
+                collections,
+                series,
+                missing_fields,
             },
         ),
         Commands::Preview { command } => match command {
@@ -1903,6 +2224,7 @@ fn cmd_analysis(
             task_kind,
             asset_ids,
             asset_class,
+            collection_id,
             retry_failed,
         } => {
             let task_kind = parse_task_kind_arg(&task_kind)?;
@@ -1917,7 +2239,7 @@ fn cmd_analysis(
                     task_kind,
                     asset_ids: (!asset_ids.is_empty()).then_some(asset_ids),
                     asset_class: None,
-                    collection_id: None,
+                    collection_id,
                     retry_failed: Some(retry_failed),
                 })
             }
@@ -1952,6 +2274,7 @@ fn cmd_analysis(
             task_kind,
             asset_ids,
             asset_class,
+            collection_id,
             retry_failed,
             wait,
             idempotency_key,
@@ -1972,7 +2295,7 @@ fn cmd_analysis(
                         task_kind,
                         asset_ids: (!asset_ids.is_empty()).then_some(asset_ids),
                         asset_class: None,
-                        collection_id: None,
+                        collection_id,
                         retry_failed: Some(retry_failed),
                     },
                     idempotency_key.as_deref(),
@@ -2020,14 +2343,17 @@ fn cmd_analysis(
             }
             Ok(())
         }
-        AnalysisCommands::Coverage { asset_ids } => {
+        AnalysisCommands::Coverage {
+            asset_ids,
+            collection_id,
+        } => {
             let params = AnalysisCoverageParams {
                 asset_ids: if asset_ids.is_empty() {
                     None
                 } else {
                     Some(asset_ids)
                 },
-                collection_id: None,
+                collection_id,
             };
             let result: AnalysisCoverageResult = client
                 .analysis_coverage(&params)
@@ -2038,13 +2364,18 @@ fn cmd_analysis(
                 print_json(&value)?;
             } else {
                 println!(
-                    "Active assets: {}  authoritative descriptions: {}/{}  machine suggestions: {}/{}",
+                    "Active assets: {}  authoritative descriptions: {}/{}  authoritative tags: {}/{}  machine suggestions: {}/{}",
                     result.total_active,
                     result.authoritative_descriptions.covered,
                     result.authoritative_descriptions.total,
+                    result.authoritative_tags.covered,
+                    result.authoritative_tags.total,
                     result.machine_suggestions.assets_with_suggestions,
                     result.machine_suggestions.total
                 );
+                if let Some(collection_id) = &result.collection_id {
+                    println!("Collection: {collection_id}");
+                }
                 for task in &result.tasks {
                     println!(
                         "{} covered={} partial={} waiting={} failed={} pending={} units={} (queued={} running={} succeeded={} failed={} unknown={} skipped={})",
@@ -2156,6 +2487,9 @@ struct SearchArgs {
     limit: Option<u32>,
     result_level: String,
     cursor: Option<String>,
+    collections: Vec<String>,
+    series: Option<String>,
+    missing_fields: Vec<String>,
 }
 
 fn load_search_filters(args: &SearchArgs) -> Result<Option<Value>, CliError> {
@@ -2202,7 +2536,40 @@ fn cmd_search(runtime_dir: &Path, json_output: bool, args: SearchArgs) -> Result
         return Err(CliError::new("result-level must be asset or frame"));
     }
     let mut params = serde_json::Map::new();
-    let filters = load_search_filters(&args)?;
+    let mut filters = load_search_filters(&args)?;
+    if !args.collections.is_empty() || args.series.is_some() || !args.missing_fields.is_empty() {
+        let object = filters.get_or_insert_with(|| Value::Object(serde_json::Map::new()));
+        let Some(map) = object.as_object_mut() else {
+            return Err(CliError::new("filters must be a JSON object"));
+        };
+        if !args.collections.is_empty() {
+            map.insert(
+                "collection_ids".to_string(),
+                Value::Array(
+                    args.collections
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(series) = &args.series {
+            map.insert("series".to_string(), Value::String(series.clone()));
+        }
+        if !args.missing_fields.is_empty() {
+            map.insert(
+                "missing_fields".to_string(),
+                Value::Array(
+                    args.missing_fields
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
+    }
     if let Some(query) = args.query {
         params.insert("query".to_string(), Value::String(query));
     }
@@ -2285,6 +2652,18 @@ fn cmd_search(runtime_dir: &Path, json_output: bool, args: SearchArgs) -> Result
         if let Some(title) = &card.title {
             println!("     title: {title}");
         }
+        if let Some(series) = &card.series {
+            println!("     series: {series}");
+        }
+        if !card.relations.is_empty() {
+            let relations = card
+                .relations
+                .iter()
+                .map(|relation| format!("{}:{}", relation.kind.as_str(), relation.asset_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("     relations: {relations}");
+        }
         if let Some(sequence) = &card.matched_sequence {
             println!("     matched_sequence: {sequence}");
         }
@@ -2316,6 +2695,901 @@ fn cmd_search(runtime_dir: &Path, json_output: bool, args: SearchArgs) -> Result
     }
     if let Some(cursor) = &result.next_cursor {
         println!("Next cursor: {cursor}");
+    }
+    Ok(())
+}
+
+fn load_json_or_file(raw: &str, label: &str) -> Result<Value, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::new(format!("{label} must not be empty")));
+    }
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        return serde_json::from_str::<Value>(trimmed)
+            .map_err(|error| CliError::new(format!("{label} is not valid JSON: {error}")));
+    }
+    let bytes = fs::read(trimmed)
+        .map_err(|error| CliError::new(format!("failed to read {label} {trimmed}: {error}")))?;
+    serde_json::from_slice::<Value>(&bytes)
+        .map_err(|error| CliError::new(format!("{label} file is not valid JSON: {error}")))
+}
+
+fn load_items_value(raw: &str, label: &str, key: &str) -> Result<Vec<Value>, CliError> {
+    let value = load_json_or_file(raw, label)?;
+    if let Some(items) = value.as_array() {
+        return Ok(items.clone());
+    }
+    if let Some(items) = value.get(key).and_then(Value::as_array) {
+        return Ok(items.clone());
+    }
+    Err(CliError::new(format!(
+        "{label} must be a JSON array or an object with `{key}`"
+    )))
+}
+
+fn print_update_metadata_human(result: &UpdateMetadataResult) {
+    println!(
+        "Status: {} (dry_run={}, atomic={}, success={}, failure={})",
+        result.status.as_str(),
+        result.dry_run,
+        result.atomic,
+        result.success_count,
+        result.failure_count
+    );
+    for (index, item) in result.items.iter().enumerate() {
+        if item.ok {
+            let detail = serde_json::json!({
+                "status": item.status,
+                "applied": item.applied,
+                "changed_fields": item.changed_fields,
+                "skipped_fields": item.skipped_fields,
+                "metadata_revision": item.metadata_revision,
+            });
+            println!(
+                "[{index}] {} ok {}",
+                item.asset_id,
+                serde_json::to_string(&detail).unwrap_or_default()
+            );
+        } else {
+            let error = item
+                .error
+                .as_ref()
+                .map(|error| client_error_message(ClientError::Api(error.clone())))
+                .unwrap_or_else(|| "internal: error".to_string());
+            println!("[{index}] {} failed {}", item.asset_id, error);
+        }
+    }
+}
+
+fn parse_update_mode(text: &str) -> Result<MetadataUpdateMode, CliError> {
+    match text {
+        "merge" => Ok(MetadataUpdateMode::Merge),
+        "fill_missing" => Ok(MetadataUpdateMode::FillMissing),
+        other => Err(CliError::with_code(
+            format!("invalid mode `{other}` (expected merge or fill_missing)"),
+            2,
+        )),
+    }
+}
+
+fn cmd_metadata(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: MetadataCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        MetadataCommands::Update {
+            items,
+            asset_id,
+            expected_metadata_revision,
+            expected_version,
+            mode,
+            patch,
+            dry_run,
+            atomic,
+            idempotency_key,
+        } => {
+            let items = if let Some(raw) = items {
+                let values = load_items_value(&raw, "items", "items")?;
+                values
+                    .into_iter()
+                    .map(|value| {
+                        serde_json::from_value::<UpdateMetadataItem>(value).map_err(|error| {
+                            CliError::new(format!("invalid metadata update item: {error}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let asset_id = asset_id
+                    .ok_or_else(|| CliError::with_code("--asset-id or --items is required", 2))?;
+                let expected = expected_metadata_revision.ok_or_else(|| {
+                    CliError::with_code("--expected-metadata-revision is required", 2)
+                })?;
+                let patch_raw = patch
+                    .ok_or_else(|| CliError::with_code("--patch or --items is required", 2))?;
+                let patch_value: Value = serde_json::from_str(&patch_raw)
+                    .map_err(|error| CliError::new(format!("patch is not valid JSON: {error}")))?;
+                if !patch_value.is_object() {
+                    return Err(CliError::with_code("--patch must be a JSON object", 2));
+                }
+                let patch: shiori_api::MetadataPatch = serde_json::from_value(patch_value)
+                    .map_err(|error| CliError::new(format!("invalid metadata patch: {error}")))?;
+                vec![UpdateMetadataItem {
+                    asset_id,
+                    expected_metadata_revision: expected,
+                    expected_version,
+                    mode: Some(parse_update_mode(&mode)?),
+                    patch,
+                }]
+            };
+            let params = UpdateMetadataParams {
+                dry_run: Some(dry_run),
+                atomic: Some(atomic),
+                items,
+            };
+            let result = client
+                .assets_update_metadata(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_update_metadata_human(&result);
+            }
+        }
+        MetadataCommands::Revert {
+            items,
+            asset_id,
+            expected_metadata_revision,
+            to_revision,
+            fields,
+            dry_run,
+            atomic,
+            idempotency_key,
+        } => {
+            let items = if let Some(raw) = items {
+                let values = load_items_value(&raw, "items", "items")?;
+                values
+                    .into_iter()
+                    .map(|mut value| {
+                        if let Some(object) = value.as_object_mut() {
+                            if !object.contains_key("to_revision")
+                                && let Some(revert_to) = object.remove("revert_to")
+                            {
+                                object.insert("to_revision".to_string(), revert_to);
+                            }
+                            object.remove("expected_version");
+                        }
+                        serde_json::from_value::<RevertMetadataItem>(value).map_err(|error| {
+                            CliError::new(format!("invalid metadata revert item: {error}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let asset_id = asset_id
+                    .ok_or_else(|| CliError::with_code("--asset-id or --items is required", 2))?;
+                let expected = expected_metadata_revision.ok_or_else(|| {
+                    CliError::with_code("--expected-metadata-revision is required", 2)
+                })?;
+                let to_revision = to_revision
+                    .ok_or_else(|| CliError::with_code("--to-revision is required", 2))?;
+                vec![RevertMetadataItem {
+                    asset_id,
+                    expected_metadata_revision: expected,
+                    to_revision,
+                    fields: (!fields.is_empty()).then_some(fields),
+                }]
+            };
+            let params = RevertMetadataParams {
+                dry_run: Some(dry_run),
+                atomic: Some(atomic),
+                items,
+            };
+            let result = client
+                .assets_revert_metadata(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_update_metadata_human(&result);
+            }
+        }
+        MetadataCommands::Review {
+            items,
+            asset_id,
+            expected_metadata_revision,
+            fields,
+            dry_run,
+            atomic,
+            idempotency_key,
+        } => {
+            let items = if let Some(raw) = items {
+                let values = load_items_value(&raw, "items", "items")?;
+                values
+                    .into_iter()
+                    .map(|value| {
+                        serde_json::from_value::<ReviewMetadataItem>(value).map_err(|error| {
+                            CliError::new(format!("invalid metadata review item: {error}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let asset_id = asset_id
+                    .ok_or_else(|| CliError::with_code("--asset-id or --items is required", 2))?;
+                let expected = expected_metadata_revision.ok_or_else(|| {
+                    CliError::with_code("--expected-metadata-revision is required", 2)
+                })?;
+                if fields.is_empty() {
+                    return Err(CliError::with_code("--field is required", 2));
+                }
+                vec![ReviewMetadataItem {
+                    asset_id,
+                    expected_metadata_revision: expected,
+                    fields,
+                }]
+            };
+            let params = ReviewMetadataParams {
+                dry_run: Some(dry_run),
+                atomic: Some(atomic),
+                items,
+            };
+            let result = client
+                .assets_review_metadata(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!(
+                    "Status: {} (dry_run={}, atomic={}, success={}, failure={})",
+                    result.status.as_str(),
+                    result.dry_run,
+                    result.atomic,
+                    result.success_count,
+                    result.failure_count
+                );
+                for (index, item) in result.items.iter().enumerate() {
+                    if item.ok {
+                        let status = match item.status {
+                            ReviewItemStatus::Reviewed => "reviewed",
+                            ReviewItemStatus::Unchanged => "unchanged",
+                            ReviewItemStatus::WouldReview => "would_review",
+                            ReviewItemStatus::WouldUnchanged => "would_unchanged",
+                            ReviewItemStatus::Failed => "failed",
+                        };
+                        println!(
+                            "[{index}] {} {status} applied={} revision={} fields=[{}]",
+                            item.asset_id,
+                            item.applied,
+                            item.metadata_revision
+                                .map(|revision| revision.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                            item.fields.join(",")
+                        );
+                    } else {
+                        let error = item
+                            .error
+                            .as_ref()
+                            .map(|error| client_error_message(ClientError::Api(error.clone())))
+                            .unwrap_or_else(|| "internal: error".to_string());
+                        println!("[{index}] {} failed {error}", item.asset_id);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collection_op_name(kind: CollectionOperationKind) -> &'static str {
+    match kind {
+        CollectionOperationKind::Create => "create",
+        CollectionOperationKind::Rename => "rename",
+        CollectionOperationKind::Delete => "delete",
+        CollectionOperationKind::AddMembers => "add_members",
+        CollectionOperationKind::RemoveMembers => "remove_members",
+    }
+}
+
+fn print_collections_update_human(result: &CollectionsUpdateResult) {
+    println!(
+        "Status: {} (dry_run={}, atomic={}, success={}, failure={})",
+        result.status.as_str(),
+        result.dry_run,
+        result.atomic,
+        result.success_count,
+        result.failure_count
+    );
+    for operation in &result.operations {
+        let op = collection_op_name(operation.op);
+        if operation.ok {
+            let detail = serde_json::json!({
+                "op": op,
+                "collection_id": operation.collection_id,
+                "revision": operation.revision,
+                "status": operation.status,
+                "added": operation.added,
+                "removed": operation.removed,
+                "unchanged": operation.unchanged,
+                "failed": operation.failed,
+            });
+            println!(
+                "[{}] ok {}",
+                operation.index,
+                serde_json::to_string(&detail).unwrap_or_default()
+            );
+        } else {
+            let error = operation
+                .error
+                .as_ref()
+                .map(|error| client_error_message(ClientError::Api(error.clone())))
+                .unwrap_or_else(|| "internal: error".to_string());
+            println!("[{}] {op} failed {error}", operation.index);
+        }
+    }
+}
+
+fn cmd_collection(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: CollectionCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    let (operation, idempotency_key) = match command {
+        CollectionCommands::List { collection_ids } => {
+            let result: CollectionsListResult = client
+                .collections_list(&CollectionsListParams {
+                    collection_ids: (!collection_ids.is_empty()).then_some(collection_ids),
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else if result.collections.is_empty() {
+                println!("No collections");
+            } else {
+                for collection in &result.collections {
+                    println!(
+                        "{}  {}  revision={}  members={}  {}",
+                        collection.collection_id,
+                        collection.name,
+                        collection.revision,
+                        collection.member_count,
+                        collection.description.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            return Ok(());
+        }
+        CollectionCommands::Create {
+            name,
+            description,
+            idempotency_key,
+        } => (
+            CollectionOperation::Create { name, description },
+            idempotency_key,
+        ),
+        CollectionCommands::Rename {
+            collection_id,
+            name,
+            description,
+            expected_revision,
+            idempotency_key,
+        } => (
+            CollectionOperation::Rename {
+                collection_id,
+                expected_revision,
+                name,
+                description,
+            },
+            idempotency_key,
+        ),
+        CollectionCommands::Delete {
+            collection_id,
+            expected_revision,
+            idempotency_key,
+        } => (
+            CollectionOperation::Delete {
+                collection_id,
+                expected_revision,
+            },
+            idempotency_key,
+        ),
+        CollectionCommands::Add {
+            collection_id,
+            asset_ids,
+            idempotency_key,
+        } => (
+            CollectionOperation::AddMembers {
+                collection_id,
+                asset_ids,
+            },
+            idempotency_key,
+        ),
+        CollectionCommands::Remove {
+            collection_id,
+            asset_ids,
+            idempotency_key,
+        } => (
+            CollectionOperation::RemoveMembers {
+                collection_id,
+                asset_ids,
+            },
+            idempotency_key,
+        ),
+    };
+    let result = client
+        .collections_update(
+            &CollectionsUpdateParams {
+                dry_run: None,
+                atomic: None,
+                operations: vec![operation],
+            },
+            idempotency_key.as_deref(),
+        )
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        print_collections_update_human(&result);
+    }
+    Ok(())
+}
+
+fn parse_field_policy_mode(text: &str) -> Result<FieldPolicyMode, CliError> {
+    match text {
+        "open" => Ok(FieldPolicyMode::Open),
+        "restricted" => Ok(FieldPolicyMode::Restricted),
+        other => Err(CliError::with_code(
+            format!("invalid field policy mode `{other}` (expected open or restricted)"),
+            2,
+        )),
+    }
+}
+
+fn parse_field_source_kind(text: &str) -> Result<shiori_api::FieldSourceKind, CliError> {
+    match text {
+        "ai" => Ok(shiori_api::FieldSourceKind::Ai),
+        "human" => Ok(shiori_api::FieldSourceKind::Human),
+        other => Err(CliError::with_code(
+            format!("invalid allowed kind `{other}` (expected ai or human)"),
+            2,
+        )),
+    }
+}
+
+fn field_policy_human(policy: &shiori_api::FieldPolicy) {
+    let kinds = policy
+        .allowed_kinds
+        .iter()
+        .map(|kind| {
+            serde_json::to_value(kind)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let mode = match policy.mode {
+        FieldPolicyMode::Open => "open",
+        FieldPolicyMode::Restricted => "restricted",
+    };
+    println!(
+        "{} mode={} allowed_kinds=[{kinds}] updated_at={}",
+        policy.field, mode, policy.updated_at
+    );
+}
+
+fn cmd_field_policy(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: FieldPolicyCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        FieldPolicyCommands::Get { field } => {
+            let policy = client
+                .admin_field_policy_get(&GetFieldPolicyParams { field })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&policy)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                field_policy_human(&policy);
+            }
+        }
+        FieldPolicyCommands::List => {
+            let result = client
+                .admin_field_policy_list()
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                for policy in &result.policies {
+                    field_policy_human(policy);
+                }
+            }
+        }
+        FieldPolicyCommands::Set {
+            field,
+            mode,
+            allowed_kinds,
+            idempotency_key,
+        } => {
+            let mode = parse_field_policy_mode(&mode)?;
+            let allowed_kinds = allowed_kinds
+                .iter()
+                .map(|kind| parse_field_source_kind(kind))
+                .collect::<Result<Vec<_>, _>>()?;
+            let policy = client
+                .admin_field_policy_set(
+                    &FieldPolicySetParams {
+                        field,
+                        mode,
+                        allowed_kinds: (!allowed_kinds.is_empty()).then_some(allowed_kinds),
+                    },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&policy)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                field_policy_human(&policy);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_tag_promotion_policy(policy: &TagPromotionPolicy) {
+    println!(
+        "enabled={} min_confidence={} updated_at={}",
+        policy.enabled, policy.min_confidence, policy.updated_at
+    );
+}
+
+fn cmd_tag_promotion(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: TagPromotionCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        TagPromotionCommands::Get => {
+            let policy = client
+                .admin_tag_promotion_get()
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&policy)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_tag_promotion_policy(&policy);
+            }
+        }
+        TagPromotionCommands::Set {
+            enabled,
+            min_confidence,
+            idempotency_key,
+        } => {
+            let params = TagPromotionSetParams {
+                enabled,
+                min_confidence,
+            };
+            let policy = client
+                .admin_tag_promotion_set(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&policy)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_tag_promotion_policy(&policy);
+            }
+        }
+        TagPromotionCommands::List {
+            batch_key,
+            asset_id,
+        } => {
+            let result: TagPromotionListResult = client
+                .admin_tag_promotion_list(&TagPromotionListParams {
+                    batch_key,
+                    asset_id,
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else if result.promotions.is_empty() {
+                println!("No tag promotions");
+            } else {
+                for promotion in &result.promotions {
+                    println!(
+                        "{} batch={} asset={} version={} revisions={}->{} tags=[{}] provider={} model={}@{} created_at={} reverted_at={}",
+                        promotion.promotion_id,
+                        promotion.batch_key,
+                        promotion.asset_id,
+                        promotion.version_id,
+                        promotion.from_revision,
+                        promotion.to_revision,
+                        promotion.tags.join(","),
+                        promotion.provider_id,
+                        promotion.model,
+                        promotion.model_version,
+                        promotion.created_at,
+                        promotion.reverted_at.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+        }
+        TagPromotionCommands::Revert {
+            batch_key,
+            dry_run,
+            idempotency_key,
+        } => {
+            let result: TagPromotionRevertResult = client
+                .admin_tag_promotion_revert(
+                    &TagPromotionRevertParams {
+                        batch_key,
+                        dry_run: Some(dry_run),
+                    },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!(
+                    "Batch {}: status={} dry_run={} success={} failure={}",
+                    result.batch_key,
+                    result.status.as_str(),
+                    result.dry_run,
+                    result.success_count,
+                    result.failure_count
+                );
+                for (index, item) in result.items.iter().enumerate() {
+                    if item.ok {
+                        let status = match item.status {
+                            shiori_api::TagPromotionRevertItemStatus::Reverted => "reverted",
+                            shiori_api::TagPromotionRevertItemStatus::Unchanged => "unchanged",
+                            shiori_api::TagPromotionRevertItemStatus::WouldRevert => "would_revert",
+                            shiori_api::TagPromotionRevertItemStatus::Failed => "failed",
+                        };
+                        println!(
+                            "[{index}] {} {status} applied={} removed=[{}] revision={}",
+                            item.asset_id,
+                            item.applied,
+                            item.removed_tags.join(","),
+                            item.metadata_revision
+                                .map(|revision| revision.to_string())
+                                .unwrap_or_else(|| "-".to_string())
+                        );
+                    } else {
+                        let error = item
+                            .error
+                            .as_ref()
+                            .map(|error| client_error_message(ClientError::Api(error.clone())))
+                            .unwrap_or_else(|| "internal: error".to_string());
+                        println!("[{index}] {} failed {error}", item.asset_id);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_controlled_terms(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: ControlledTermsCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        ControlledTermsCommands::List => {
+            let result = client
+                .admin_controlled_terms_list()
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else if result.terms.is_empty() {
+                println!("No controlled terms");
+            } else {
+                for term in &result.terms {
+                    println!("{}  aliases=[{}]", term.canonical, term.aliases.join(","));
+                }
+            }
+        }
+        ControlledTermsCommands::Set {
+            canonical,
+            aliases,
+            idempotency_key,
+        } => {
+            let result = client
+                .admin_controlled_terms_set(
+                    &ControlledTermSetParams { canonical, aliases },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!(
+                    "{}  aliases=[{}]",
+                    result.term.canonical,
+                    result.term.aliases.join(",")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_audit_outcome(text: &str) -> Result<AuditOutcome, CliError> {
+    match text {
+        "ok" => Ok(AuditOutcome::Ok),
+        "error" => Ok(AuditOutcome::Error),
+        other => Err(CliError::with_code(
+            format!("invalid audit result `{other}` (expected ok or error)"),
+            2,
+        )),
+    }
+}
+
+fn actor_kind_name(kind: shiori_api::ActorKind) -> &'static str {
+    match kind {
+        shiori_api::ActorKind::Ai => "ai",
+        shiori_api::ActorKind::Human => "human",
+        shiori_api::ActorKind::Admin => "admin",
+        shiori_api::ActorKind::System => "system",
+    }
+}
+
+fn cmd_audit(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: AuditCommands,
+) -> Result<(), CliError> {
+    let AuditCommands::Read {
+        after_seq,
+        limit,
+        asset_id,
+        session_id,
+        command,
+        result,
+    } = command;
+    let result = result.as_deref().map(parse_audit_outcome).transpose()?;
+    let mut client = admin_client(runtime_dir)?;
+    let output: AuditReadResult = client
+        .admin_audit_read(&AuditReadParams {
+            after_seq,
+            limit,
+            asset_id,
+            session_id,
+            command,
+            result,
+        })
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&output)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else if output.events.is_empty() {
+        println!("No audit events");
+    } else {
+        for event in &output.events {
+            let principal = event
+                .principal
+                .as_ref()
+                .map(|principal| format!("{}:{}", actor_kind_name(principal.kind), principal.id))
+                .unwrap_or_else(|| "-".to_string());
+            let resource = event.resource.as_deref().unwrap_or("-");
+            let detail = serde_json::to_string(&event.detail).unwrap_or_default();
+            println!(
+                "seq={} {} result={} command={} resource={} principal={} session={} detail={}",
+                event.seq,
+                event.at,
+                event.result.as_str(),
+                event.command,
+                resource,
+                principal,
+                event.session_id.as_deref().unwrap_or("-"),
+                detail
+            );
+        }
+        println!("next_seq={} has_more={}", output.next_seq, output.has_more);
+    }
+    Ok(())
+}
+
+fn parse_job_status(text: &str) -> Result<JobStatus, CliError> {
+    match text {
+        "queued" => Ok(JobStatus::Queued),
+        "running" => Ok(JobStatus::Running),
+        "succeeded" => Ok(JobStatus::Succeeded),
+        "partial" => Ok(JobStatus::Partial),
+        "failed" => Ok(JobStatus::Failed),
+        "cancelled" => Ok(JobStatus::Cancelled),
+        other => Err(CliError::with_code(
+            format!("invalid job status `{other}`"),
+            2,
+        )),
+    }
+}
+
+fn parse_job_kind(text: &str) -> Result<JobKind, CliError> {
+    match text {
+        "import_commit" => Ok(JobKind::ImportCommit),
+        "analysis_batch" => Ok(JobKind::AnalysisBatch),
+        other => Err(CliError::with_code(
+            format!("invalid job kind `{other}`"),
+            2,
+        )),
+    }
+}
+
+fn cmd_job_list(
+    runtime_dir: &Path,
+    json_output: bool,
+    status: Option<String>,
+    kind: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+) -> Result<(), CliError> {
+    let status = status.as_deref().map(parse_job_status).transpose()?;
+    let kind = kind.as_deref().map(parse_job_kind).transpose()?;
+    let mut client = admin_client(runtime_dir)?;
+    let result: JobsListResult = client
+        .jobs_list(&JobsListParams {
+            status,
+            kind,
+            limit,
+            cursor,
+        })
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else if result.jobs.is_empty() {
+        println!("No jobs");
+    } else {
+        for job in &result.jobs {
+            println!(
+                "{}  {}  {}  {}/{}  owner={} library_visible={} created={}",
+                job.job_id,
+                job.kind.as_str(),
+                job.status.as_str(),
+                job.progress.completed,
+                job.progress.total,
+                job.owner.kind.as_str(),
+                job.library_visible,
+                job.created_at
+            );
+        }
+        if let Some(cursor) = &result.next_cursor {
+            println!("Next cursor: {cursor}");
+        }
     }
     Ok(())
 }

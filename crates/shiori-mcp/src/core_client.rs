@@ -48,9 +48,18 @@ impl CoreConfig {
     }
 
     pub fn call_value(&self, method: &str, params: Value) -> Result<Value, CoreError> {
+        self.call_value_with_key(method, params, None)
+    }
+
+    pub fn call_value_with_key(
+        &self,
+        method: &str,
+        params: Value,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, CoreError> {
         let mut client = ApiClient::connect_data(&self.runtime_dir, self.token.clone())?;
         client
-            .call_value(method, params, None)
+            .call_value(method, params, idempotency_key)
             .map_err(CoreError::from)
     }
 

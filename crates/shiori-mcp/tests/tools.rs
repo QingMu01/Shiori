@@ -90,7 +90,7 @@ fn tools_list_schema_visibility_and_session_restart() {
         CapabilityTier::FullContentWrite,
     );
 
-    let expected_names = [
+    let read_only_names = [
         "search_assets",
         "get_assets",
         "get_previews",
@@ -98,7 +98,21 @@ fn tools_list_schema_visibility_and_session_restart() {
         "list_facets",
         "get_job",
     ];
-    for session in [&ro, &mw, &fw] {
+    let write_names = [
+        "search_assets",
+        "get_assets",
+        "get_previews",
+        "read_content",
+        "list_facets",
+        "get_job",
+        "update_metadata",
+        "update_collections",
+    ];
+    for (session, expected_names) in [
+        (&ro, &read_only_names[..]),
+        (&mw, &write_names[..]),
+        (&fw, &write_names[..]),
+    ] {
         let mut client = McpClient::start(&fixture.runtime, &session.token);
         client.initialize_and_notify();
         let response = client.request("tools/list", json!({}));
@@ -112,7 +126,7 @@ fn tools_list_schema_visibility_and_session_restart() {
             .collect();
         assert_eq!(
             names, expected_names,
-            "MVP exposes exactly six read-only tools"
+            "tools are filtered by effective tier"
         );
         for tool in tools {
             assert!(
@@ -180,6 +194,8 @@ fn tools_list_schema_visibility_and_session_restart() {
             "loop",
             "missing_fields",
             "tags",
+            "collection_ids",
+            "series",
         ] {
             assert!(filter_props.contains(&key), "search filters missing {key}");
         }
@@ -201,7 +217,15 @@ fn tools_list_schema_visibility_and_session_restart() {
                 .as_array()
                 .unwrap()
                 .len(),
-            9
+            11
+        );
+        assert_eq!(
+            filters["properties"]["collection_ids"]["minItems"],
+            json!(1)
+        );
+        assert_eq!(
+            filters["properties"]["collection_ids"]["maxItems"],
+            json!(50)
         );
 
         let get_assets = by_name("get_assets");
@@ -257,7 +281,10 @@ fn tools_list_schema_visibility_and_session_restart() {
                 "playback_frame_count",
                 "fps",
                 "loop",
-                "tags"
+                "tags",
+                "series",
+                "collection",
+                "completeness"
             ])
         );
         assert_eq!(
@@ -266,13 +293,17 @@ fn tools_list_schema_visibility_and_session_restart() {
         );
         let get_job = by_name("get_job");
         assert_eq!(get_job["inputSchema"]["required"], json!(["job_id"]));
-        for hidden in [
-            "update_metadata",
-            "assets.update_metadata",
-            "admin.session.list",
-            "replace_content",
-        ] {
+        for hidden in ["admin.session.list", "replace_content", "import_assets"] {
             assert!(!names.contains(&hidden), "unexpected tool {hidden}");
+        }
+        if expected_names.len() == 8 {
+            let update_metadata = by_name("update_metadata");
+            assert_eq!(update_metadata["inputSchema"]["required"], json!(["items"]));
+            let update_collections = by_name("update_collections");
+            assert_eq!(
+                update_collections["inputSchema"]["required"],
+                json!(["operations"])
+            );
         }
         drop(client);
     }
@@ -306,12 +337,12 @@ fn tools_list_schema_visibility_and_session_restart() {
     let mut first = McpClient::start(&fixture.runtime, &mw.token);
     first.initialize_and_notify();
     let first_list = first.request("tools/list", json!({}));
-    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 8);
     drop(first);
     let mut second = McpClient::start(&fixture.runtime, &mw.token);
     second.initialize_and_notify();
     let second_list = second.request("tools/list", json!({}));
-    assert_eq!(second_list["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(second_list["result"]["tools"].as_array().unwrap().len(), 8);
     drop(second);
 
     fixture.stop();
@@ -1200,7 +1231,7 @@ fn list_facets_get_job_isolation_unknown_tools_and_validation() {
     assert_eq!(error["details"]["field"], json!("extra"));
 
     // Unknown/unmapped tools never call Core.
-    for tool in ["update_metadata", "totally_unknown"] {
+    for tool in ["import_assets", "totally_unknown"] {
         let response = client.tools_call(tool, json!({}));
         let error = assert_tool_error(&response, ErrorCode::InvalidRequest);
         assert_eq!(error["details"]["reason"], json!("unknown_tool"));
@@ -1312,7 +1343,7 @@ fn revoked_session_precedence_and_schema_validation_without_business_call() {
     }
 
     // Unknown tool names stay adapter-side even on a revoked session.
-    for tool in ["update_metadata", "totally_unknown"] {
+    for tool in ["import_assets", "totally_unknown"] {
         let response = client.tools_call(tool, json!({ "bogus": true }));
         let error = assert_tool_error(&response, ErrorCode::InvalidRequest);
         assert_eq!(error["details"]["reason"], json!("unknown_tool"));
