@@ -2,7 +2,7 @@
 
 Shiori 是面向 AI 的本地资产库：Core 持有唯一权威，AI 通过 MCP 操作资产库，人类通过 UI 观察、授权和例外处理。实现使用 Rust 与 Tauri 2，目标平台为 Linux 和 Windows。
 
-当前已交付阶段 0.1–1.2（MVP 试用版）：阶段 0.1–0.3 的契约文档、`shiori-api`、合成样本与 Core 权威存储/版本/权限/会话/任务/审计/事件/幂等/outbox，阶段 1.1 的入库与预览，阶段 1.2 的只读检索与独立 `shiori-mcp` 适配器（6 个只读工具与 content/preview 资源）均已实现；`shiori` CLI 提供 Core 生命周期、会话、导入根、导入与预览命令。阶段 1.3 混合检索/模型/向量索引、v1 写工具与桌面业务界面尚未实现，与文末“当前实现状态”一致。开始工作前先阅读：
+当前已交付阶段 0.1–1.2（MVP 试用版）与阶段 1.3（帧模式、模型分析调度/OCR/长序列语义分段、派生向量与混合检索）：阶段 0.1–0.3 的契约文档、`shiori-api`、合成样本与 Core 权威存储/版本/权限/会话/任务/审计/事件/幂等/outbox，阶段 1.1 的入库与预览，阶段 1.2 的只读检索与独立 `shiori-mcp` 适配器（6 个只读工具与 content/preview 资源），以及阶段 1.3 的 `single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖率、画面文字 OCR 与长序列语义分段/部分覆盖、索引消费暂停与分析派发解耦的维护开关、派生向量存储/读时查询向量与混合检索（查询理解、别名/软意图、词法/文本向量/视觉向量、帧级结果、确定性与可选多模态重排、评估报告）均已实现；`shiori` CLI 提供 Core 生命周期、会话、导入根、导入、预览、检索、分析与维护命令。阶段 2 写工具、桌面业务界面与后续阶段尚未实现，与文末“当前实现状态”一致。开始工作前先阅读：
 
 - [docs/DESIGN.md](docs/DESIGN.md)：系统设计基准。
 - [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)：技术基线、第一版交付范围、暂缓能力、实施顺序与验收条件。
@@ -16,8 +16,8 @@ Cargo.toml
 Cargo.lock
 crates/
   shiori-api/       Core API 契约类型、协议信封与同步客户端（不依赖 Core）
-  shiori-core/      Core 库（shiori_core）与 shiori-core 常驻进程；含库/运行目录、会话、权限、事件与样本模块
-  shiori-cli/       CLI 可执行文件 shiori（Core 生命周期、会话、导入根、导入与预览）
+  shiori-core/      Core 库（shiori_core）与 shiori-core 常驻进程；含库/运行目录、会话、权限、事件、导入与预览、分析调度、混合检索与样本模块
+  shiori-cli/       CLI 可执行文件 shiori（Core 生命周期、会话、导入根、导入与预览、检索、分析与维护）
   shiori-mcp/       MCP 适配器可执行文件 shiori-mcp（stdio，6 个只读工具与资源读取）
 apps/desktop/
   src/              Vue 3 + TypeScript + Vite + Tailwind CSS 4 + daisyUI 5 前端
@@ -38,6 +38,8 @@ docs/
     02-v1.md
     03-full.md
     04-acceptance.md
+  reports/
+    v1-retrieval-eval.md
 ```
 
 结构边界：
@@ -160,11 +162,17 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 - 阶段 1.1：入库计划/提交、帧结构规范化、预览处理器与缓存、预览/内容读取、任务恢复与派生故障重放。
 - 阶段 1.2：schema v4 派生词法索引（`search_documents` 与 `controlled_terms`，可清空重建、权威回退）、`assets.search`（硬过滤、词法/别名/中文短词、确定性排序、分页、预览引用/内联预览、处理状态与检索覆盖）、`facets.list`，以及独立 `shiori-mcp` stdio 适配器（`initialize`/`tools/list`/`tools/call`/`resources/list`/`resources/read`、6 个只读工具与 content/preview 资源 URI）。
 
-尚未实现：阶段 1.3 混合检索/模型/向量索引、v1 写工具与桌面业务 UI；`shiori-mcp` 目前只暴露 MVP 6 个只读工具，Tauri 窗口仍显示 Hello world。后续按 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) 推进。
+阶段 1.3 已实现（v1 单机版第一阶段，库 schema v10）：
+
+- 帧模式：`single`/`grid`/`explicit`/`files`、多文件 `files[]`（重复角色 `ordinal`）、`rotated`/`trim`/`source_size`/`pivot`/`empty`、逐帧时长与多命名序列。
+- 模型分析与维护：`semantic_analysis`、`text_embedding`、`visual_embedding`、`ocr` 画面文字任务的 provider 协议、策略（自动/手动/定时窗口）、库级日预算与全局并发预留/计量/出域日志/审计、覆盖率（含 `ocr_partial_sequences` 与 `semantic_partial_sequences`）、长序列语义分段与部分覆盖；`admin.maintenance.pause_index`/`resume_index` 将索引/outbox 消费暂停与分析派发解耦。
+- 混合检索与评估：派生向量存储、读时 `query_embedding`（授权/预算/并发/计量/审计与失败降级）、确定性查询理解与别名/软意图、词法（含可定位 OCR 文本）/文本向量/视觉向量、帧级结果、视觉近似副本合并、确定性融合与可选多模态重排、低置信度/无结果建议，以及五轮评估与新鲜度验收报告 [docs/reports/v1-retrieval-eval.md](docs/reports/v1-retrieval-eval.md)。
+
+尚未实现：阶段 2 的元数据写工具与监督界面、阶段 3.x 的内容/导出工具与单机发布、阶段 4+ 的完整版能力；`shiori-mcp` 仍只暴露 MVP 6 个只读工具，Tauri 窗口仍显示 Hello world。后续按 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) 推进。
 
 ## Git 约定
 
-- 默认分支为 `main`；除非用户另有要求，从 `main` 建主题分支。
+- 默认分支为 `main`；开始修改前，除非用户另有要求，否则从 `main` 新建主题分支后再修改内容。
 - 改动前确认 `git status`，不覆盖用户未提交的改动；不自动 push、不改写历史。
 - 按逻辑单元提交，提交信息说明改了什么、为什么。不要混入无关格式改动。
 - 不提交构建产物、`.scratch/`、真实资产库、凭证或本机配置。

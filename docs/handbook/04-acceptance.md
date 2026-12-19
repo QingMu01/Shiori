@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.4 |
-| 日期 | 2026-12-17 |
-| 依据 | [设计书 v0.8](../DESIGN.md) · [实现与交付计划 v0.8](../IMPLEMENTATION.md) |
+| 版本 | v0.6 |
+| 日期 | 2026-12-19 |
+| 依据 | [设计书 v0.11](../DESIGN.md) · [实现与交付计划 v0.10](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -59,7 +59,7 @@
 | 分批补写 | 按缺少描述查询“特效”集合，每批 50 份。分别用原游标续查、首批后重连并重查两种方式跑完同一份初始清单 | 两次均补齐相同的 102 份素材，每批分别为 50、50、2 份。人工描述及其来源保留，最终描述覆盖率为 103/103 |
 | 费用归属 | 用 `metadata_write` 客户端在默认配置下补写一份描述。再单独启用并授权自动文本向量，补写第二份 | 两次写入均可按词法查到。第一份的 Core 模型调用为零，第二份只触发相应文本的向量计算。库级费用记录只含 Core 发起的调用 |
 | 并发更改 | 预演后让人类补写其中一项，另一项只换内容版本，再提交原批次 | 两项分别返回 `stale_revision`、`stale_version`，保留人工值。换版项重新看预览，成功项可查来源和撤销记录 |
-| 索引滞后 | 暂停索引消费，连续两次修改描述，先完成新版文本向量，再交付旧结果 | 待补清单以权威字段为准。当前检索使用匹配新输入的结果，视觉向量新增调用数为零 |
+| 索引滞后 | 暂停索引消费（`admin.maintenance.pause_index`/`resume_index`，或 CLI `shiori maintenance pause-index\|resume-index`），连续两次修改描述，先完成新版文本向量，再交付旧结果 | 待补清单以权威字段为准。当前检索使用匹配新输入的结果，视觉向量新增调用数为零。阶段 1.3 证据：`crates/shiori-core/tests/analysis.rs` 的 `pause_index_keeps_analysis_running_and_defers_index_rebuild`、`crates/shiori-cli/tests/analysis.rs` 的维护命令验证，以及[阶段 1.3 实测验收记录](#阶段-13-实测验收记录)与[评估报告](../reports/v1-retrieval-eval.md)的新鲜度验收 |
 | 覆盖率 | 对照初始集合中已有人工描述、仅有模型建议和部分帧已处理的素材，逐项核对 UI 与 CLI | 正式描述初始为 1/103，模型建议分开统计。部分完成的序列在全部适用帧完成后计入该项完整覆盖数 |
 | 检索覆盖 | 在视觉索引为空、部分建立和全部建好时，用相同的画面偏好查询同一集合 | 结果标明各次实际使用的检索方式和覆盖情况。三次均能按缺失字段找到同一批待补素材 |
 
@@ -109,7 +109,7 @@
 
 ## 设计覆盖表
 
-阶段列标出对应实施位置。每个阶段执行与当期能力有关的用例，后续版本沿用已有证据并复测。发布时复制此表，在每行追加实测版本、用例或报告链接、结果和待修正项。当前各行是计划中的验收任务。
+阶段列标出对应实施位置。每个阶段执行与当期能力有关的用例，后续版本沿用已有证据并复测。发布时复制此表，在每行追加实测版本、用例或报告链接、结果和待修正项。当前各行尚未逐行签收；阶段 1.3 相关条目（§4.4、§5.1、§6.7、§8.1–§8.4、§8.6–§8.8）的当前证据见下文[阶段 1.3 实测验收记录](#阶段-13-实测验收记录)，其余仍为计划中的验收任务。
 
 | 设计书章节 | 阶段 | 验收证据 |
 |---|---|---|
@@ -170,6 +170,95 @@
 | 多主机、远程与多租户 | 6.2 | 各租户结果清单、服务接管、单租户恢复记录 |
 | 多人实时协作 | 6.3 | 两人和两个 AI 会话的断线重连、合并与撤销记录 |
 | 完整版联合验收 | 7 | 空环境与两代历史样本库的安装、升级和跨媒体交付报告 |
+
+## 阶段 1.3 实测验收记录
+
+### 修复后复验
+
+2026-12-18 至 2026-12-19 在 `codex/acceptance-1-3` 分支复验，基于 `8652cbf` 和本地 1.3 工作区。Linux 上使用真实临时库、独立 Core、CLI、stdio MCP 和本地 HTTP 测试提供方。
+
+| 命令或任务 | 实测结果 |
+|---|---|
+| `cargo fmt --all -- --check`、`git diff --check` | 通过 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过 |
+| `cargo test --workspace --locked` | 186 项通过，失败与忽略均为 0。Core 154 项，其中 `analysis` 37 项、`hybrid_search` 17 项。API 13 项、CLI 5 项、MCP 14 项 |
+| `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo clippy --target x86_64-pc-windows-gnu -p shiori-api -p shiori-core -p shiori-cli -p shiori-mcp --all-targets --locked -- -D warnings` | 四个非桌面 crate 的 Windows GNU 目标静态检查通过 |
+| `SHIORI_EVAL_VERBOSE=1 cargo test -p shiori-core --test hybrid_search retrieval_evaluation_baseline_vs_hybrid --locked -- --nocapture` | 独立运行 4 次，五轮对照和新鲜度检查均通过。混合检索已知项 Top-5 为 5/5，探索式为 2/2，无解正确 1/1 |
+| MCP 选材 | 冻结集与独立菱形动画各调用 `search_assets` 两次，2/2 选中当前目标版本和峰值帧。见[逐次调用和复现条件](../reports/v1-retrieval-eval.md#通过-mcp-选材) |
+
+CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，每次 1 分。先导入一条两帧序列，按 `--asset-class frame_sequence` 手动预演并提交语义分析，预计和实际各 1 次。启用文本向量自动策略后再导入一张静态图，新增 1 次调用。视觉向量处于 03:00–04:00 窗口时调用数为 0，切至 01:00–03:00 后补算 3 帧。`analysis usage` 的 5 条成功记录合计 5 分，预留余额为 0。`analysis coverage` 显示语义、文本、视觉覆盖分别为 1、1、2 份资产。
+
+### 本地纹理补充验证
+
+另建临时库测试 37 张 PNG，涵盖灰度、16 位灰度、RGB 和带 Alpha 的纹理。帧结构、播放顺序和帧率按测试场景指定。以下结果单独统计，冻结评估集仍为 12 份合成样本。
+
+| 场景 | 结果 |
+|---|---|
+| 导入与回读 | 31 张静态图和 5 份帧序列入库成功，覆盖四种帧模式。1 张 6144 × 6144 纹理超过 16,777,216 像素上限，逐项返回 `pixel_limit_exceeded`。核对 109 个草稿预览帧的像素摘要，通过只读 MCP 回读的 38 个文件引用均与源文件逐字节一致。37 份原图的测试前后 SHA-256 一致 |
+| 过滤与预览 | 18 张有透明像素，9 张带 Alpha 且全不透明，9 张无 Alpha。独立遍历结果与检索一致。8 条序列的 63 个播放位置逐一对照联络表与帧条，帧键、编号、时间和像素摘要相符，含倒序、重复帧和空帧 |
+| 视觉补算 | 按类型预演再提交，39 个非空序列帧和 31 张静态图全部完成。重启后预演可复用 70 个单元，新增调用 0 次 |
+| 两步选材 | 手册中的中文探索查询首位命中烟雾图集。追加 7 帧、12 FPS、单次播放后，仅保留符合条件的版本。资产卡和帧卡的起始、峰值、消散分别命中 `f00`、`f01`、`f06`。第 2 帧有 41,721 个可见像素，为该序列最大值。另一图集的 7 帧 24 FPS 和 8 帧 12 FPS 被正确排除 |
+| 完整文件名 | 词法检索首位命中 36/36。启用视觉向量后曾降为 31/36，5 次查询将文件名中的英文词用于视觉匹配，目标跌出前五。修复后使用相同库和视觉配置复测，首位命中 36/36，查询向量和多模态重排调用均为 0 |
+
+### 修复前的环境与命令
+
+以下为 2026-12-18 在 `feat/v1-standalone`（`8652cbf` 加前序工作区修复）的基线记录。
+
+- 环境：Linux 7.3.9-1-cachyos x86_64；AMD Ryzen 5 5600H（12 逻辑 CPU，约 13 GiB 内存）；`rustc 1.99.1`、`cargo 1.99.1`；Node.js v24.22.3、pnpm 12.29.0；测试为 `dev` 未优化配置；Core 为独立子进程，表格中的评估与 OCR/分析测试使用同机回环 stub provider。
+
+| 命令 | 实测结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 通过（exit 0） |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过（exit 0） |
+| `cargo clippy -p shiori-cli -p shiori-api --all-targets --locked -- -D warnings` | 通过（exit 0） |
+| `cargo test --workspace --locked` | 181 passed，0 failed，0 ignored，耗时 48s |
+| `cargo test -p shiori-cli --locked` | 5 passed，0 failed；新增文本输出断言覆盖会话、导入计划与预览枚举/背景的 snake_case 稳定名称 |
+| `SHIORI_EVAL_VERBOSE=1 cargo test -p shiori-core --test hybrid_search retrieval_evaluation_baseline_vs_hybrid --locked -- --nocapture` | 1 passed，0 failed，测试耗时 5.61s；稳定指标与评估报告一致（见下） |
+| `pnpm --dir apps/desktop build` | 通过（`vue-tsc --noEmit` 与 Vite 构建成功） |
+| `pnpm --dir apps/desktop tauri build --debug --no-bundle` | 通过，产出 `target/debug/shiori-desktop` |
+| `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo clippy -p shiori-core -p shiori-cli -p shiori-mcp -p shiori-api --all-targets --target x86_64-pc-windows-gnu --locked -- -D warnings` | 通过（exit 0）：四个非桌面 crate 的 Windows GNU 目标静态 Clippy 通过 |
+| `cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu --locked -- -D warnings` | 未通过（exit 101）：`apps/desktop/src-tauri` 构建脚本的 `tauri-winres` 缺少 `x86_64-w64-mingw32-windres`（未设置 `LIBSQLITE3_SYS_USE_PKG_CONFIG=1` 时 `libsqlite3-sys` 也因缺少 `x86_64-w64-mingw32-gcc` 失败）；完整 workspace/桌面 Tauri Windows 构建未验证，原生 Windows 运行测试未执行 |
+| `git diff --check` | 通过（exit 0） |
+
+`cargo test --workspace --locked` 的 181 项分布：`shiori-core` 149 项（单元测试 11；`analysis` 36、`frame_modes` 9、`hybrid_search` 13、`import_preview` 12、`runtime` 9、`samples` 5、`search` 13、`search_1_3c_regression` 7、`semantic_long` 2、`storage` 32），`shiori-api` 13 项，`shiori-cli` 5 项，`shiori-mcp` 14 项；doc-tests 0 项。
+
+### 已实现能力与关键证据
+
+| 能力 | 证据 | 实测/说明 |
+|---|---|---|
+| 1.3a 帧模式与基线夹具摘要 | [`crates/shiori-core/tests/frame_modes.rs`](../../crates/shiori-core/tests/frame_modes.rs)、[`crates/shiori-core/tests/import_preview.rs`](../../crates/shiori-core/tests/import_preview.rs)、[`crates/shiori-core/tests/fixtures/eval_queries.json`](../../crates/shiori-core/tests/fixtures/eval_queries.json) | 9 项帧模式与 12 项导入/预览测试通过；评估夹具 version 1 冻结每份样本的 `source_sha256`、字节数、尺寸、整图像素哈希及逐帧 `key/rect/empty/pixel_sha256`，评估测试对生成文件、规范化 FrameMap 与 Core 权威 Version 三处交叉核对 |
+| 1.3b 分析调度、预算、覆盖率与恢复 | [`crates/shiori-core/tests/analysis.rs`](../../crates/shiori-core/tests/analysis.rs)（37 项）、[`crates/shiori-cli/tests/analysis.rs`](../../crates/shiori-cli/tests/analysis.rs)（2 项）；Core API 契约 v0.17 §7.6、§8.20–§8.23 | 覆盖按类型和选中资产预演、三种调度策略、预算与全局并发预留结算、重启恢复、失败重试、provider 切换、任务终态、恶意 HTTP 降级（`malicious_provider_http_responses_degrade_search_without_panic`）与启动恢复先于接收请求（`startup_recovery_completes_before_accepting_requests`）；CLI 文本输出覆盖语义部分覆盖 |
+| 1.3b 索引消费暂停与分析派发解耦 | `admin.maintenance.pause_index`/`resume_index`、CLI `shiori maintenance pause-index`/`resume-index`；`crates/shiori-core/tests/analysis.rs::pause_index_keeps_analysis_running_and_defers_index_rebuild`、`auto_queued_units_follow_switched_scheduled_policy`、`scheduled_queued_units_follow_switched_auto_policy`；CLI 分析测试中的维护命令调用；Core API 契约 v0.17 §8.6/§7.6 | 仅暂停 outbox/索引/预览派生消费，分析派发与读时查询向量继续；`server.info.derived_paused` 仍只反映完整派生暂停，搜索结果卡 `processing.derived_paused` 反映合并暂停状态 |
+| 1.3c 查询理解、多序列视觉、低置信度与帧级结果 | [`crates/shiori-core/tests/search_1_3c_regression.rs`](../../crates/shiori-core/tests/search_1_3c_regression.rs)（7 项）、`hybrid_search.rs` 回归用例、[`crates/shiori-core/tests/search.rs`](../../crates/shiori-core/tests/search.rs) | 7 项 1.3c 回归覆盖 tag 语法遮蔽、尺寸短语与 ASCII 关键词最长匹配/词边界、源图与单元格尺寸短语任意顺序、`once` 短语遮蔽、低置信度建议保留硬约束、多序列视觉候选仅限匹配序列帧；另覆盖单字中文/软意图、游标先于付费查询向量校验、帧级视觉 Top-K 截断、维度不匹配说明、语义/别名漂移重建、预览模式编号一致、帧级结果排除确认空帧 |
+| 1.3c 五轮评估与新鲜度验收 | [混合检索报告](../reports/v1-retrieval-eval.md)、`hybrid_search.rs::retrieval_evaluation_baseline_vs_hybrid`、`hybrid_preview_modes_share_card_order_and_numbering` | 词法基线 Top-5 为 8/13，加入图文向量后为 13/13，Recall@5 为 1.000，MRR 为 1.000，nDCG@5 为 0.988。硬约束违反与泄露均为 0。五轮查询向量 91 次，含新鲜度共 99 次，另有多模态重排 11 次。暂停索引期间验证换版、回收站、会话变化、历史版本与预览，恢复后检查索引代次与 outbox |
+| 画面文字 OCR 任务与 schema v10 | `crates/shiori-core/tests/analysis.rs` 的 5 项 OCR 测试；[`crates/shiori-core/tests/storage.rs`](../../crates/shiori-core/tests/storage.rs) 的 3 项 v9→v10 迁移测试；Core API 契约 v0.17 §7.6/§8.20/§8.23 | OCR 任务协议/存储/覆盖率、响应校验与不可信文本、预算用量审计与出域日志、文本向量输入与视觉向量复用、词法索引范围/版本/回收站/会话均通过；迁移保留既有行、失败回滚并保留备份、迁移后重建搜索文档 |
+| 长序列语义分段与部分覆盖 | [`crates/shiori-core/tests/semantic_long.rs`](../../crates/shiori-core/tests/semantic_long.rs)（2 项）、`crates/shiori-cli/tests/analysis.rs::cli_semantic_partial_coverage_text_output`；Core API 契约 v0.17 §7.6/§8.14/§8.23 | 验证代表帧优先分段、跨预算/重启复用已完成分段、分段输入摘要与响应 `frames_seen` 校验、部分覆盖聚合建议、`semantic_partial_sequences`/`semantic_partial` 与 CLI 文本输出；schema 仍为 v10（复用既有分析列） |
+| 契约与文档同步 | Core API v0.17（schema v10）、MCP v0.12、设计书 v0.11、实现计划 v0.10、本记录 v0.6、检索报告 v0.2 | Core API §8.14、§8.20、§8.22–§8.24 记录检索与分析行为，MCP §3.1 的 `search_assets` 返回编号和命中证据 |
+
+### 缺陷修复证据
+
+| 修复项 | 回归证据 |
+|---|---|
+| 1.3c 查询解析边界（约束短语与标签遮蔽、最长匹配、ASCII 词边界、单次播放短语、尺寸顺序） | `search_1_3c_regression.rs` 的 `tag_syntax_is_masked_before_constraint_parsing`、`dimension_phrases_use_longest_char_masked_keywords`、`combined_source_and_cell_dimensions_parse_in_any_order`、`ascii_constraint_keywords_require_word_boundaries_and_longest_match`、`once_play_phrase_is_masked_with_longest_match` |
+| 1.3c 低置信度建议与硬约束保持 | `search_1_3c_regression.rs::low_confidence_suggestions_are_evidence_based_and_keep_hard_constraints`、`hybrid_search.rs::hybrid_no_result_suggestions_and_explicit_override_echo`、`single_cjk_query_soft_intent_and_structured_guard` |
+| 1.3c 多序列视觉路径隔离与帧级边界 | `search_1_3c_regression.rs::visual_route_is_restricted_to_matched_sequence_frames`、`hybrid_search.rs::frame_level_visual_route_truncates_strictly_to_top_k`、`search.rs::frame_level_search_excludes_confirmed_empty_slots` |
+| 1.3a 基线摘要、夹具冻结与三处交叉校验 | `eval_queries.json` version 1 冻结摘要；`hybrid_search.rs::retrieval_evaluation_baseline_vs_hybrid`；评估报告“冻结样本与夹具校验”与“实测环境与适用范围” |
+| 1.3b 索引消费暂停解耦、时间窗策略切换、启动恢复与 HTTP 防护 | `analysis.rs::pause_index_keeps_analysis_running_and_defers_index_rebuild`、`auto_queued_units_follow_switched_scheduled_policy`、`scheduled_queued_units_follow_switched_auto_policy`、`startup_recovery_completes_before_accepting_requests`、`malicious_provider_http_responses_degrade_search_without_panic`；CLI 分析测试与 Core API v0.13 变更记录 |
+| OCR 协议、词法定位、覆盖率与迁移 | `analysis.rs::ocr_batch_protocol_storage_and_coverage`、`ocr_response_validation_retry_and_untrusted_text`、`ocr_budget_usage_audit_and_outbound_log`、`ocr_text_embedding_input_and_visual_vector_reuse`、`ocr_lexical_search_index_scope_versions_trash_and_sessions`；`storage.rs` 的 `schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup`、`failed_schema_v9_to_v10_migration_rolls_back_and_keeps_backup`、`schema_v9_to_v10_migration_marks_search_rebuild_before_worker_runs` |
+| 长序列语义分段与部分覆盖 | `semantic_long.rs::long_sequence_semantic_segments_budget_restart_and_search`、`semantic_frames_seen_validation_and_partial_coverage`；`shiori-cli/tests/analysis.rs::cli_semantic_partial_coverage_text_output`；Core API v0.15 变更记录 |
+| 按类型提交的范围、空集合和输入变化 | `analysis.rs::manual_semantic_batch_and_coverage_smoke`、`batch_coverage_tracks_empty_scopes_imports_and_changed_inputs`、`batch_submit_idempotency_records_covered_active_jobs` 验证空范围计零、导入和改文后重新补算、相同请求复用与幂等重放 |
+| 完整主文件名查找 | `hybrid_search.rs::full_filename_lookup_preserves_spelling_filters_and_budget` 验证原始拼写、大小写、下划线与连字符、名称中的约束词、显式过滤、帧级结果、分页和调用量 |
+| 序列方向、预览编号、分段峰值与 OCR 证据 | `frame_modes.rs::same_frame_map_sequences_reverse_and_interleaved_are_independent` 验证倒序 `f06` 对应预览第 1 帧。`semantic_long.rs` 验证 256 帧序列中的 `f128`。`analysis.rs::ocr_lexical_search_index_scope_versions_trash_and_sessions` 核对帧级文字证据 |
+| 检索期间的撤销和删除、视觉去重、多模态重排 | `hybrid_search.rs` 中的 `search_rechecks_session_and_catalog_after_query_embedding`、`visual_duplicates_collapse_before_paging_and_preserve_playback_variants` 和 `multimodal_rerank_checks_shortlist_budget_and_output` |
+| 评估报告五轮指标与新鲜度 | `docs/reports/v1-retrieval-eval.md`；`hybrid_search.rs::retrieval_evaluation_baseline_vs_hybrid` 与 `hybrid_preview_modes_share_card_order_and_numbering` |
+| CLI 文本输出枚举稳定名称 | `crates/shiori-cli/src/main.rs` 的本地 snake_case 映射；`lifecycle.rs::cli_lifecycle_detach_status_sessions_and_restart`、`import_preview.rs::cli_import_plan_preview_commit_job_e2e`、`analysis.rs` 与 `search.rs` 文本输出断言。会话 tier/status、导入计划 `BatchStatus`/asset_class/预览 kind、预览清单 kind/background 及搜索/分析/任务枚举文本均输出稳定 snake_case（如 `read_only`、`active`、`frame_sequence`、`contact_sheet`、`slot_overlay`、`checkerboard`），不再使用 `Debug` 名称；JSON 输出与字段名不变 |
+
+### 实测范围与待验证项
+
+- **检索质量**受样本和提供方限制。12 份冻结样本的 14 条查询中，混合检索的第 4、5 名共出现 9 个偏离颜色、方向或位置意图的候选。6 份独立保留样本只复测了一项两步选材任务。真实模型的排序、OCR、长序列语义质量、延迟和计费待验证。
+- **调用成本**已记录卡片文本、图片数、传输字节、文本 token 估算、工具耗时、超时和重试。完整客户端决策耗时、图片 token 和实际账单仍待测量。
+- **跨平台验证**完成了 Linux 工作区测试和四个非桌面 crate 的 Windows GNU 目标静态检查。本机缺少 `x86_64-w64-mingw32-windres`，完整 Windows 桌面构建和原生运行待验证。Arch 打包沿用既有流程，复验范围为阶段 1.3。
+- **后续交付**中的元数据写工具、监督界面、内容交付及发布签收见阶段 2 至 3.3，完整版见阶段 4 及以后。当前 MCP 提供 6 个只读工具，Tauri 窗口为 Hello world。
 
 ## 发布检查
 

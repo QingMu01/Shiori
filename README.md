@@ -6,7 +6,7 @@ Shiori 是一个面向 AI 的资产存储、理解、检索与交付系统。
 
 Shiori 把资产的事实、内容、版本与权限集中在单一 Core 进程。AI 通过 MCP 操作资产库，人类通过桌面 UI 观察、授权、校验和处理例外。大部分时间由 AI 操作，Core、MCP 和后台任务在 UI 关闭时照常工作。
 
-> 当前已完成阶段 0.1–1.3（MVP 试用版）：`docs/contracts/` 冻结 Core API 与 MCP 契约，`crates/shiori-api` 提供契约类型与客户端，`shiori-core` 提供常驻 daemon、权威存储/版本/权限/审计/outbox、导入与预览、`single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖与读时查询向量、混合检索（查询理解、别名/软意图、词法、文本/视觉向量、帧级结果、确定性重排与 `assets.search` / `facets.list`）；`shiori` CLI 提供 Core/会话/导入根/导入/预览/检索/分析命令，`crates/shiori-mcp` 提供独立 stdio MCP 适配器（6 个只读工具与预览/内容资源）。检索评估见[阶段 1.3c 评估报告](docs/reports/v1-retrieval-eval.md)。v1 写工具与桌面业务界面尚未实现；系统设计见[设计书](docs/DESIGN.md)，技术选型与交付计划见[实现与交付计划](docs/IMPLEMENTATION.md)。
+> 当前已完成阶段 0.1–1.2（MVP 试用版）与阶段 1.3（v1 单机版第一阶段）：`docs/contracts/` 冻结 Core API（v0.17）与 MCP（v0.12）契约，`crates/shiori-api` 提供契约类型与客户端；`shiori-core` 提供常驻 daemon、权威存储/版本/权限/审计/outbox、导入与预览、`single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖（`semantic_analysis`、`text_embedding`、`visual_embedding`、`ocr` 画面文字任务与长序列语义分段/部分覆盖）、派生向量存储与读时查询向量、混合检索（查询理解、别名/软意图、词法/文本向量/视觉向量、帧级结果、视觉近似副本合并、确定性与可选多模态重排、`assets.search` / `facets.list`）以及索引消费暂停/恢复维护开关；库格式为 schema v10。`shiori` CLI 提供 Core/会话/导入根/导入/预览/检索/分析/维护命令，`crates/shiori-mcp` 提供独立 stdio MCP 适配器（6 个只读工具与预览/内容资源）。检索评估见[阶段 1.3c 评估报告](docs/reports/v1-retrieval-eval.md)。v1 写工具与桌面业务界面尚未实现；系统设计见[设计书](docs/DESIGN.md)，技术选型与交付计划见[实现与交付计划](docs/IMPLEMENTATION.md)。
 
 ## 设计重点
 
@@ -41,7 +41,7 @@ AI 客户端 ──MCP──> MCP 适配器 ─┐
 crates/
   shiori-api/    Core API 契约类型、协议信封与同步客户端
   shiori-core/   Core 库与 shiori-core 常驻进程（库/运行目录、会话、权限、事件、样本、分析调度与混合检索）
-  shiori-cli/    CLI 可执行文件 shiori（Core 生命周期、会话、导入根、导入、预览、检索与分析）
+  shiori-cli/    CLI 可执行文件 shiori（Core 生命周期、会话、导入根、导入、预览、检索、分析与维护）
   shiori-mcp/    MCP 适配器可执行文件 shiori-mcp（6 个只读工具与 content/preview 资源）
 apps/desktop/    Tauri 2 + Vue 3 + TypeScript + Vite + Tailwind CSS + daisyUI 桌面壳（pnpm）
 brand/           Shiori 书签图标、手写字标与组合预览
@@ -63,7 +63,7 @@ docs/            系统设计、实现计划、接口契约（docs/contracts/）
 | [Core API 契约](docs/contracts/core-api.md) | Core 本地传输、鉴权、方法、错误码、存储/幂等语义、合成样本与预览指纹 |
 | [MCP 契约](docs/contracts/mcp.md) | MCP 适配器 stdio 行为、6 个只读工具 schema、资源 URI 与错误映射 |
 | [实现与交付计划](docs/IMPLEMENTATION.md) | 技术基线、各阶段依赖、试用版至完整版的交付范围 |
-| [阶段 1.3c 检索评估报告](docs/reports/v1-retrieval-eval.md) | 词法基线与混合检索在冻结查询集上的指标、阈值断言与复现命令 |
+| [阶段 1.3c 混合检索评估报告](docs/reports/v1-retrieval-eval.md) | 词法基线与混合检索在冻结查询集上的指标、阈值断言、新鲜度验收与复现命令 |
 | 实施手册 | [MVP 试用版](docs/handbook/01-mvp.md) · [v1 单机版](docs/handbook/02-v1.md) · [扩展与协作](docs/handbook/03-full.md) · [验收与设计覆盖表](docs/handbook/04-acceptance.md) |
 | [AGENTS.md](AGENTS.md) | 仓库开发约定：工程设计边界、实现与测试、注释、临时文件、Git 约定 |
 
@@ -75,7 +75,7 @@ docs/            系统设计、实现计划、接口契约（docs/contracts/）
 sudo apt-get install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf
 ```
 
-已完成契约文档、`shiori-api` 类型/客户端、阶段 0.1 合成样本、阶段 1.1 入库与预览、阶段 1.2 只读检索与只读 MCP、阶段 1.3 帧模式（`explicit`/`files`）、模型分析调度/预算/覆盖、混合检索与查询理解/帧级结果/评估（详见[评估报告](docs/reports/v1-retrieval-eval.md)）。v1 写工具（内容写 MCP 工具）和桌面业务界面尚未实现；Tauri 窗口仍为 hello-world 占位。
+已完成阶段 0.1–1.2（MVP 试用版：契约文档、`shiori-api` 类型/客户端、合成样本、入库与预览、只读检索与只读 MCP）以及阶段 1.3（`single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖率、画面文字 OCR、长序列语义分段与部分覆盖、派生向量与读时查询向量、混合检索与查询理解/帧级结果/评估、索引消费暂停维护；详见[评估报告](docs/reports/v1-retrieval-eval.md)）。v1 写工具（内容写 MCP 工具）和桌面业务界面尚未实现；Tauri 窗口仍为 hello-world 占位。
 
 ```bash
 # 启动库（默认后台运行，日志写入 <runtime>/core.log）
@@ -101,15 +101,21 @@ cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime search \
 # 分析：配置模型 provider/预算/策略，批量提交与查看覆盖和用量
 cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime analysis provider set \
   --provider-id demo --endpoint http://127.0.0.1:8080 --model demo-model --version 1 \
-  --capabilities semantic_analysis,text_embedding,visual_embedding --cost-cents-per-call 1 --json
+  --capabilities semantic_analysis,text_embedding,visual_embedding,ocr --cost-cents-per-call 1 --json
 cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime analysis settings set \
   --daily-budget-cents 1000 --max-concurrency 2 --json
 cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime analysis policy set \
-  --task-kind semantic_analysis --enabled true --trigger manual --outbound-authorized true --json
+  --task-kind semantic_analysis --enabled true --trigger manual --provider-id demo --outbound-authorized true --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime analysis preview \
+  --task-kind semantic_analysis --asset-class frame_sequence --json
 cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime analysis submit \
-  --task-kind semantic_analysis --wait --json
+  --task-kind semantic_analysis --asset-class frame_sequence --wait --json
 cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime analysis coverage --json
 cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime analysis usage --json
+
+# 仅暂停/恢复 outbox、索引与预览派生消费；分析派发与读时查询向量继续可用
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime maintenance pause-index
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime maintenance resume-index
 
 cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime core stop
 
