@@ -1750,14 +1750,94 @@ fn cmd_core_status(runtime_dir: &Path, json_output: bool) -> Result<(), CliError
     }
 }
 
-fn endpoint_present(runtime_dir: &Path) -> bool {
+fn endpoint_present(runtime_dir: &Path, channel: &str) -> bool {
     #[cfg(unix)]
     {
-        runtime_dir.join("admin.sock").exists()
+        runtime_dir.join(format!("{channel}.sock")).exists()
     }
     #[cfg(windows)]
     {
-        runtime_dir.join("admin.pipe").exists()
+        runtime_dir.join(format!("{channel}.pipe")).exists()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (runtime_dir, channel);
+        false
+    }
+}
+
+fn endpoints_present(runtime_dir: &Path) -> bool {
+    endpoint_present(runtime_dir, "admin") || endpoint_present(runtime_dir, "data")
+}
+
+#[cfg(unix)]
+fn library_lock_held(library: &Path) -> bool {
+    let path = library.join("core.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    match options.open(&path) {
+        Ok(file) => {
+            use std::os::unix::io::AsRawFd;
+            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if result == 0 {
+                let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                false
+            } else {
+                let error = std::io::Error::last_os_error();
+                error
+                    .raw_os_error()
+                    .is_some_and(|code| code == libc::EWOULDBLOCK || code == libc::EAGAIN)
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+#[cfg(windows)]
+fn library_lock_held(library: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path = library.join("core.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).share_mode(0);
+    match options.open(&path) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn library_lock_held(_library: &Path) -> bool {
+    false
+}
+
+fn wait_core_stopped(
+    runtime_dir: &Path,
+    library: &Path,
+    timeout: Duration,
+) -> Result<(), CliError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let endpoints = endpoints_present(runtime_dir);
+        let lock_held = library_lock_held(library);
+        if !endpoints && !lock_held {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let mut reasons = Vec::new();
+            if endpoints {
+                reasons.push("runtime endpoints are still present");
+            }
+            if lock_held {
+                reasons.push("library lock is still held");
+            }
+            return Err(CliError::new(format!(
+                "timed out waiting for Core to stop ({})",
+                reasons.join(", ")
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1768,18 +1848,15 @@ fn cmd_core_stop(runtime_dir: &Path, json_output: bool) -> Result<(), CliError> 
             client_error_message(error)
         ))
     })?;
+    let info = client
+        .admin_server_info()
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    let library = PathBuf::from(&info.library_path);
+    let core_runtime = PathBuf::from(&info.runtime_dir);
     let result = client
         .admin_shutdown()
         .map_err(|error| CliError::new(client_error_message(error)))?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while endpoint_present(runtime_dir) {
-        if Instant::now() >= deadline {
-            return Err(CliError::new(
-                "timed out waiting for Core endpoints to disappear",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_core_stopped(&core_runtime, &library, Duration::from_secs(10))?;
     if json_output {
         print_json(&json!({
             "stopped": true,
@@ -1931,18 +2008,7 @@ fn stop_running_core(
     client
         .admin_shutdown()
         .map_err(|error| CliError::new(client_error_message(error)))?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while endpoint_present(&runtime) {
-        if Instant::now() >= deadline {
-            return Err(CliError::new(
-                "timed out waiting for Core endpoints to disappear",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // Give the old process a moment to release the library lock before the
-    // replacement process opens it.
-    std::thread::sleep(Duration::from_millis(100));
+    wait_core_stopped(&runtime, &library, Duration::from_secs(10))?;
     Ok((library, runtime))
 }
 
@@ -3066,9 +3132,11 @@ fn cmd_maintenance(
                             limit: Some(200),
                         })
                         .map_err(|error| CliError::new(client_error_message(error)))?;
-                    let complete = diagnose.outbox.pending == 0
-                        && !diagnose.reconcile.search_documents_reconcile
-                        && diagnose.queues.is_empty();
+                    let complete = rebuild_wait_complete(
+                        diagnose.outbox.pending,
+                        diagnose.reconcile.search_documents_reconcile,
+                        &diagnose.queues,
+                    );
                     if complete {
                         break;
                     }
@@ -3091,6 +3159,22 @@ fn cmd_maintenance(
         }
     }
     Ok(())
+}
+
+fn is_derived_related_job_kind(kind: &str) -> bool {
+    kind == "derived" || kind.starts_with("derived_") || kind.starts_with("derived.")
+}
+
+fn rebuild_wait_complete(
+    outbox_pending: u64,
+    search_documents_reconcile: bool,
+    queues: &[shiori_api::JobDiagnoseQueue],
+) -> bool {
+    outbox_pending == 0
+        && !search_documents_reconcile
+        && !queues
+            .iter()
+            .any(|queue| is_derived_related_job_kind(&queue.kind))
 }
 
 fn print_rebuild_index_result(result: &RebuildIndexResult) {
@@ -6751,4 +6835,47 @@ fn cmd_backup(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rebuild_wait_complete;
+    use shiori_api::JobDiagnoseQueue;
+
+    fn queue(kind: &str) -> JobDiagnoseQueue {
+        JobDiagnoseQueue {
+            kind: kind.to_string(),
+            status: "running".to_string(),
+            count: 1,
+            oldest_age_seconds: 1,
+        }
+    }
+
+    #[test]
+    fn rebuild_wait_only_waits_for_derived_related_jobs() {
+        assert!(rebuild_wait_complete(0, false, &[]));
+        assert!(rebuild_wait_complete(
+            0,
+            false,
+            &[
+                queue("analysis_batch"),
+                queue("export_assets"),
+                queue("import_commit"),
+                queue("save_as"),
+            ]
+        ));
+        assert!(!rebuild_wait_complete(
+            0,
+            false,
+            &[queue("analysis_batch"), queue("derived.preview")]
+        ));
+        assert!(!rebuild_wait_complete(
+            0,
+            false,
+            &[queue("derived_preview")]
+        ));
+        assert!(!rebuild_wait_complete(0, false, &[queue("derived")]));
+        assert!(!rebuild_wait_complete(1, false, &[]));
+        assert!(!rebuild_wait_complete(0, true, &[]));
+    }
 }

@@ -44,6 +44,61 @@ pub fn paths_overlap(left: &Path, right: &Path) -> io::Result<bool> {
     Ok(left.starts_with(&right) || right.starts_with(&left))
 }
 
+/// Reserved prefix used by Core's own staging/internal directories.
+/// Compared as ASCII case-insensitively so Windows paths cannot alias it.
+pub fn reserved_shiori_prefix(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b".shiori-")
+}
+
+fn is_reserved_windows_device_name(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches([' ', '.']);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// True for a single path segment that is ambiguous or unsafe on Windows
+/// (trailing space/dot, separators/control chars, reserved device names,
+/// including extension and trailing-space/dot forms).
+pub fn portable_segment_invalid(segment: &str) -> bool {
+    segment.is_empty()
+        || matches!(segment, "." | "..")
+        || segment.ends_with(' ')
+        || segment.ends_with('.')
+        || segment
+            .chars()
+            .any(|ch| ch == '\\' || ch == ':' || ch == '\0' || (ch as u32) < 0x20 || ch == '\u{7f}')
+        || is_reserved_windows_device_name(segment)
+}
+
 pub fn ensure_private_dir(path: &Path) -> Result<(), StartupError> {
     match fs::metadata(path) {
         Ok(metadata) => {
@@ -474,6 +529,24 @@ pub fn rename_dir_noreplace(source: &Path, destination: &Path) -> io::Result<()>
             "destination already exists",
         ));
     }
+    // Kernels/filesystems without RENAME_NOREPLACE cannot do an atomic
+    // no-replace rename; fall back to the portability path with a pre-check.
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+    ) {
+        match fs::symlink_metadata(destination) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        return fs::rename(source, destination);
+    }
     Err(error)
 }
 
@@ -523,9 +596,11 @@ pub fn rename_dir_noreplace(source: &Path, destination: &Path) -> io::Result<()>
         return Ok(());
     }
     let error = io::Error::last_os_error();
-    if matches!(error.raw_os_error(), Some(5) | Some(80) | Some(183))
-        || fs::symlink_metadata(destination).is_ok()
-    {
+    // ERROR_FILE_EXISTS (80) and ERROR_ALREADY_EXISTS (183) explicitly mean
+    // the target exists. ERROR_ACCESS_DENIED (5) can come from permissions or
+    // ACLs, so only map it to AlreadyExists when the destination is confirmed.
+    let already_exists = matches!(error.raw_os_error(), Some(80) | Some(183));
+    if already_exists || fs::symlink_metadata(destination).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "destination already exists",
@@ -547,4 +622,50 @@ pub fn rename_dir_noreplace(source: &Path, destination: &Path) -> io::Result<()>
         Err(error) => return Err(error),
     }
     fs::rename(source, destination)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{portable_segment_invalid, reserved_shiori_prefix};
+
+    #[test]
+    fn portable_segment_rules_cover_windows_aliases() {
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "CON",
+            "con",
+            "CON.txt",
+            "CON .txt",
+            "NUL",
+            "prn.log",
+            "AUX",
+            "COM1",
+            "com9.png",
+            "LPT1",
+            "lpt9.txt",
+            "trailing ",
+            "trailing.",
+            "bad:name",
+            "bad\\name",
+            "control\u{1f}",
+            "delete\u{7f}",
+        ] {
+            assert!(portable_segment_invalid(invalid), "{invalid:?}");
+        }
+        for valid in ["normal", "COM10", "LPT0", "console", "con-1", "file.name"] {
+            assert!(!portable_segment_invalid(valid), "{valid:?}");
+        }
+    }
+
+    #[test]
+    fn reserved_shiori_prefix_is_ascii_case_insensitive() {
+        for prefix in [".shiori-foo", ".SHIORI-foo", ".Shiori-backup"] {
+            assert!(reserved_shiori_prefix(prefix), "{prefix:?}");
+        }
+        for allowed in [".shiori", "shiori-foo", ".shior", "normal"] {
+            assert!(!reserved_shiori_prefix(allowed), "{allowed:?}");
+        }
+    }
 }

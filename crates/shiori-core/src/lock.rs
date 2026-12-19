@@ -60,17 +60,19 @@ impl LibraryLock {
     }
 }
 
+/// Attempts to acquire a non-blocking exclusive advisory lock on an already
+/// open file. Returns `Ok(false)` when another handle holds the lock.
 #[cfg(unix)]
-fn acquire_exclusive(file: &File) -> io::Result<()> {
+pub(crate) fn try_lock_exclusive(file: &File) -> io::Result<bool> {
     use std::os::unix::io::AsRawFd;
     let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if result == 0 {
-        Ok(())
+        Ok(true)
     } else {
         let error = io::Error::last_os_error();
         let code = error.raw_os_error();
         if code == Some(libc::EWOULDBLOCK) || code == Some(libc::EAGAIN) {
-            Err(io::Error::new(io::ErrorKind::WouldBlock, error))
+            Ok(false)
         } else {
             Err(error)
         }
@@ -78,7 +80,7 @@ fn acquire_exclusive(file: &File) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn acquire_exclusive(file: &File) -> io::Result<()> {
+pub(crate) fn try_lock_exclusive(file: &File) -> io::Result<bool> {
     use std::mem::zeroed;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
@@ -99,13 +101,47 @@ fn acquire_exclusive(file: &File) -> io::Result<()> {
         )
     };
     if ok != 0 {
-        Ok(())
+        Ok(true)
     } else {
         let error = io::Error::last_os_error();
         if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
-            Err(io::Error::new(io::ErrorKind::WouldBlock, error))
+            Ok(false)
         } else {
             Err(error)
         }
     }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn try_lock_exclusive(_file: &File) -> io::Result<bool> {
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn acquire_exclusive(file: &File) -> io::Result<()> {
+    if try_lock_exclusive(file)? {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "lock is already held",
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn acquire_exclusive(file: &File) -> io::Result<()> {
+    if try_lock_exclusive(file)? {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "lock is already held",
+        ))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn acquire_exclusive(_file: &File) -> io::Result<()> {
+    Ok(())
 }

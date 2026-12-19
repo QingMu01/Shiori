@@ -5,7 +5,7 @@
 | 版本 | v0.17 |
 | 日期 | 2026-12-19 |
 | 状态 | 接口真源（阶段 1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 `export_assets` 与阶段 3.3 回环 HTTP 均已实现，底层 Core API 库 schema v14；工具表覆盖 6 个只读工具、2 个元数据写工具与 7 个内容工具，共 15 个） |
-| 设计依据 | [设计书 v0.15](../DESIGN.md) · [Core API 契约](./core-api.md) v0.22 |
+| 设计依据 | [设计书 v0.15](../DESIGN.md) · [Core API 契约](./core-api.md) v0.23 |
 | 实现位置 | `crates/shiori-mcp`（MCP 适配器，独立进程；15 个工具） |
 
 本文定义 MCP 适配器与 AI 客户端之间的协议、启动配置、本机 stdio 与鉴权回环 HTTP 传输、`initialize`/`tools/list`/`tools/call`/`resources/list`/`resources/read` 行为、15 个工具 schema、资源 URI 与错误映射。底层请求/响应字段以 [Core API 契约](./core-api.md) 和 `crates/shiori-api` 为准。

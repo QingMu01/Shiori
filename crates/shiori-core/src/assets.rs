@@ -1090,6 +1090,7 @@ fn parse_update_metadata(values: &Value) -> Result<UpdateMetadataParsed, ApiErro
         .as_object()
         .ok_or_else(|| params::invalid_params("params must be an object"))?;
     let approval_id = metadata_commands::parse_optional_approval_id(object, dry_run)?;
+    metadata_commands::verify_single_item_approval(&approval_id, raw_items.len())?;
     let approval_normalized = match &approval_id {
         Some(_) => Some(crate::approvals::normalized_update_command_params(values)?),
         None => None,

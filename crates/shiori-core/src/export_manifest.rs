@@ -383,6 +383,7 @@ pub fn resolve_export_selection(
                     ErrorCode::InvalidRequest,
                     "selection exceeds maximum frame count",
                 )
+                .with_detail("field", "spec.selection.sequence")
                 .with_detail("reason", "item_frame_limit_exceeded")
                 .with_detail("max_frames", shiori_api::MAX_EXPORT_FRAMES_PER_ITEM));
             }
@@ -412,6 +413,7 @@ pub fn resolve_export_selection(
                     ErrorCode::InvalidRequest,
                     "selection exceeds maximum frame count",
                 )
+                .with_detail("field", "spec.selection.scope")
                 .with_detail("reason", "item_frame_limit_exceeded")
                 .with_detail("max_frames", shiori_api::MAX_EXPORT_FRAMES_PER_ITEM));
             }
@@ -447,6 +449,7 @@ pub fn resolve_export_selection(
                     ErrorCode::InvalidRequest,
                     "selection exceeds maximum frame count",
                 )
+                .with_detail("field", "spec.selection.frame_keys")
                 .with_detail("reason", "item_frame_limit_exceeded")
                 .with_detail("max_frames", shiori_api::MAX_EXPORT_FRAMES_PER_ITEM));
             }

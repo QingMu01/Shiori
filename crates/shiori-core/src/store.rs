@@ -230,3 +230,11 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), ApiE
     )?;
     Ok(())
 }
+
+pub fn delete_setting(conn: &Connection, key: &str) -> Result<(), ApiError> {
+    db::map_db(
+        "settings delete",
+        conn.execute("DELETE FROM settings WHERE key = ?1", params![key]),
+    )?;
+    Ok(())
+}

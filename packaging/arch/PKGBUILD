@@ -24,6 +24,7 @@ depends=(
   'dbus'
   'libsoup3'
   'webkit2gtk-4.1'
+  'librsvg'
 )
 makedepends=('rust' 'nodejs' 'pnpm' 'pkgconf')
 source=()

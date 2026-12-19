@@ -2340,3 +2340,296 @@ fn approval_execute_rejects_bound_actions_and_atomic_restricted_failure_creates_
         json!("action_not_executable")
     );
 }
+
+#[test]
+fn approval_request_target_session_id_rules() {
+    let mut ws = Workspace::start();
+    let assets = ws.import_static_assets(1);
+    let asset_id = assets[0].0.clone();
+    let session = ws.issue("identity-full", CapabilityTier::FullContentWrite);
+    let session_id = session.session.session_id.clone();
+    let mut data = ws.data_client(&session.token);
+    let root_path = ws.temp_path("identity-root");
+    fs::create_dir_all(&root_path).unwrap();
+    let root_text = root_path.to_string_lossy().into_owned();
+
+    // Admin-only actions reject any target_session_id (on the admin channel).
+    for (action, params) in [
+        ("output_root.add", json!({"path": root_text})),
+        (
+            "output_root.remove",
+            json!({"root_id": uuid::Uuid::new_v4().to_string()}),
+        ),
+        (
+            "admin.retention.purge",
+            json!({"items": [{"asset_id": asset_id}]}),
+        ),
+    ] {
+        let error = expect_api_error(ws.admin.approval_request(
+            &ApprovalRequestParams {
+                action: action.to_string(),
+                params,
+                target_session_id: Some(session_id.clone()),
+            },
+            None,
+        ));
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{action}");
+        assert_eq!(
+            error.details["field"],
+            json!("target_session_id"),
+            "{action}"
+        );
+        assert_eq!(
+            error.details["reason"],
+            json!("field_not_allowed"),
+            "{action}"
+        );
+    }
+    // Admin-only action from data still reports capability_required first.
+    let denied_channel = expect_api_error(data.approval_request(
+        &ApprovalRequestParams {
+            action: "output_root.add".to_string(),
+            params: json!({"path": root_text}),
+            target_session_id: Some(session_id.clone()),
+        },
+        None,
+    ));
+    assert_eq!(denied_channel.code, ErrorCode::CapabilityRequired);
+    assert_eq!(denied_channel.details["required_channel"], json!("admin"));
+
+    // Non-session data actions reject target_session_id too.
+    for (action, params) in [
+        ("assets.trash", json!({"items": [{"asset_id": asset_id}]})),
+        (
+            "assets.update_metadata",
+            json!({"items": [{
+                "asset_id": asset_id,
+                "expected_metadata_revision": 1,
+                "patch": {"title": "不应写入"}
+            }]}),
+        ),
+        (
+            "assets.revert_metadata",
+            json!({"items": [{
+                "asset_id": asset_id,
+                "expected_metadata_revision": 1,
+                "to_revision": 1
+            }]}),
+        ),
+    ] {
+        let error = expect_api_error(data.approval_request(
+            &ApprovalRequestParams {
+                action: action.to_string(),
+                params,
+                target_session_id: Some(session_id.clone()),
+            },
+            None,
+        ));
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{action}");
+        assert_eq!(
+            error.details["field"],
+            json!("target_session_id"),
+            "{action}"
+        );
+        assert_eq!(
+            error.details["reason"],
+            json!("field_not_allowed"),
+            "{action}"
+        );
+    }
+
+    // Session actions require target_session_id == params.session_id.
+    let read_session = ws.issue("identity-read", CapabilityTier::ReadOnly);
+    let read_session_id = read_session.session.session_id.clone();
+    let mut read_data = ws.data_client(&read_session.token);
+    let set_tier = json!({"session_id": read_session_id, "tier": "metadata_write"});
+    let mismatch = expect_api_error(read_data.approval_request(
+        &ApprovalRequestParams {
+            action: "session.set_tier".to_string(),
+            params: set_tier.clone(),
+            target_session_id: Some(session_id.clone()),
+        },
+        None,
+    ));
+    assert_eq!(mismatch.code, ErrorCode::InvalidRequest);
+    assert_eq!(mismatch.details["field"], json!("target_session_id"));
+    assert_eq!(mismatch.details["reason"], json!("invalid_value"));
+
+    let matching = read_data
+        .approval_request(
+            &ApprovalRequestParams {
+                action: "session.set_tier".to_string(),
+                params: set_tier.clone(),
+                target_session_id: Some(read_session_id.clone()),
+            },
+            None,
+        )
+        .expect("matching target session action");
+    assert_eq!(
+        matching.target_session_id.as_deref(),
+        Some(read_session_id.as_str())
+    );
+    let admin_matching = ws
+        .admin
+        .approval_request(
+            &ApprovalRequestParams {
+                action: "session.set_tier".to_string(),
+                params: set_tier,
+                target_session_id: Some(read_session_id.clone()),
+            },
+            None,
+        )
+        .expect("admin matching target session action");
+    assert_eq!(
+        admin_matching.target_session_id.as_deref(),
+        Some(read_session_id.as_str())
+    );
+    assert_ne!(matching.approval_id, admin_matching.approval_id);
+    let _ = session_id;
+}
+
+#[test]
+fn approval_id_metadata_requests_reject_multiple_items() {
+    let mut ws = Workspace::start();
+    let assets = ws.import_static_assets(2);
+    let first = assets[0].0.clone();
+    let second = assets[1].0.clone();
+    ws.admin
+        .admin_field_policy_set(
+            &FieldPolicySetParams {
+                field: "notes".to_string(),
+                mode: FieldPolicyMode::Restricted,
+                allowed_kinds: Some(vec![FieldSourceKind::Human]),
+            },
+            None,
+        )
+        .expect("restrict notes");
+    let session = ws.issue("multi-item-approval", CapabilityTier::MetadataWrite);
+    let mut data = ws.data_client(&session.token);
+    let denied = data
+        .call_value(
+            "assets.update_metadata",
+            json!({
+                "items": [{
+                    "asset_id": first,
+                    "expected_metadata_revision": 1,
+                    "patch": {"notes": "AI 备注"}
+                }]
+            }),
+            None,
+        )
+        .expect("restricted single item");
+    let approval_id = denied["items"][0]["error"]["details"]["approval_id"]
+        .as_str()
+        .expect("approval id")
+        .to_string();
+    ws.admin
+        .admin_approval_decide(
+            &ApprovalDecideParams {
+                approval_id: approval_id.clone(),
+                decision: ApprovalDecision::Approve,
+                reason: None,
+            },
+            None,
+        )
+        .expect("approve single-item approval");
+
+    let revision_first = ws.get_asset(&first).metadata_revision;
+    let revision_second = ws.get_asset(&second).metadata_revision;
+    let multi_update = json!({
+        "approval_id": approval_id,
+        "items": [
+            {
+                "asset_id": first,
+                "expected_metadata_revision": 1,
+                "patch": {"notes": "AI 备注"}
+            },
+            {
+                "asset_id": second,
+                "expected_metadata_revision": 1,
+                "patch": {"title": "第二项"}
+            }
+        ]
+    });
+    for atomic in [false, true] {
+        let params = if atomic {
+            let mut value = multi_update.clone();
+            value["atomic"] = json!(true);
+            value
+        } else {
+            multi_update.clone()
+        };
+        let error = expect_api_error(data.call_value("assets.update_metadata", params, None));
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(error.details["field"], json!("items"));
+        assert_eq!(error.details["reason"], json!("single_item_required"));
+    }
+    assert_eq!(ws.get_asset(&first).metadata_revision, revision_first);
+    assert_eq!(ws.get_asset(&second).metadata_revision, revision_second);
+    let still_approved = ws
+        .admin
+        .admin_approval_get(&ApprovalGetParams {
+            approval_id: approval_id.clone(),
+        })
+        .expect("approval after rejected multi-item update");
+    assert_eq!(still_approved.status, ApprovalStatus::Approved);
+
+    let multi_revert = json!({
+        "approval_id": approval_id,
+        "items": [
+            {
+                "asset_id": first,
+                "expected_metadata_revision": 1,
+                "to_revision": 1
+            },
+            {
+                "asset_id": second,
+                "expected_metadata_revision": 1,
+                "to_revision": 1
+            }
+        ]
+    });
+    let revert_error =
+        expect_api_error(data.call_value("assets.revert_metadata", multi_revert, None));
+    assert_eq!(revert_error.code, ErrorCode::InvalidRequest);
+    assert_eq!(revert_error.details["field"], json!("items"));
+    assert_eq!(
+        revert_error.details["reason"],
+        json!("single_item_required")
+    );
+    assert_eq!(
+        ws.admin
+            .admin_approval_get(&ApprovalGetParams {
+                approval_id: approval_id.clone(),
+            })
+            .expect("approval after rejected multi-item revert")
+            .status,
+        ApprovalStatus::Approved
+    );
+
+    // The same approval still works for its bound single item.
+    let single = data
+        .call_value(
+            "assets.update_metadata",
+            json!({
+                "approval_id": approval_id,
+                "items": [{
+                    "asset_id": first,
+                    "expected_metadata_revision": 1,
+                    "patch": {"notes": "AI 备注"}
+                }]
+            }),
+            None,
+        )
+        .expect("bound single item retry");
+    assert_eq!(single["items"][0]["status"], json!("updated"));
+    assert_eq!(
+        ws.admin
+            .admin_approval_get(&ApprovalGetParams {
+                approval_id: approval_id.clone(),
+            })
+            .expect("consumed approval")
+            .status,
+        ApprovalStatus::Consumed
+    );
+}

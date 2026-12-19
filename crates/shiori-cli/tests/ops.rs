@@ -1,6 +1,10 @@
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -33,12 +37,19 @@ fn core_bin() -> PathBuf {
 }
 
 fn run_shiori(runtime: &Path, args: &[&str]) -> Output {
+    run_shiori_with_env(runtime, args, &[])
+}
+
+fn run_shiori_with_env(runtime: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
     let mut command = Command::new(shiori_bin());
     command
         .arg("--runtime-dir")
         .arg(runtime)
         .args(args)
         .env("SHIORI_CORE_BIN", core_bin());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
     command.output().expect("run shiori")
 }
 
@@ -63,15 +74,113 @@ fn run_json(runtime: &Path, args: &[&str]) -> Value {
 }
 
 fn start_core(tmp: &Path) -> (PathBuf, PathBuf) {
+    start_core_with_env(tmp, &[])
+}
+
+fn start_core_with_env(tmp: &Path, envs: &[(&str, &str)]) -> (PathBuf, PathBuf) {
     let library = tmp.join("library");
     let runtime = tmp.join("runtime");
     let library_str = library.to_string_lossy().into_owned();
-    let started = run_json(
+    let output = run_shiori_with_env(
         &runtime,
         &["core", "start", "--library", &library_str, "--json"],
+        envs,
     );
+    let started = parse_json(&output);
     assert_eq!(started["started"], json!(true));
     (library, runtime)
+}
+
+struct SlowStub {
+    endpoint: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SlowStub {
+    fn start(delay_ms: u64) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow stub");
+        let addr = listener.local_addr().expect("stub addr");
+        listener.set_nonblocking(true).expect("nonblocking stub");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut raw = Vec::new();
+                            let mut chunk = [0u8; 4096];
+                            let mut header_end = None;
+                            let mut content_length = 0usize;
+                            loop {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(read) => {
+                                        raw.extend_from_slice(&chunk[..read]);
+                                        if header_end.is_none()
+                                            && let Some(pos) =
+                                                raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            let end = pos + 4;
+                                            header_end = Some(end);
+                                            let head_string = String::from_utf8_lossy(&raw[..pos]);
+                                            for line in head_string.lines() {
+                                                if let Some((name, value)) = line.split_once(':')
+                                                    && name
+                                                        .trim()
+                                                        .eq_ignore_ascii_case("content-length")
+                                                {
+                                                    content_length =
+                                                        value.trim().parse().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                        if header_end
+                                            .is_some_and(|end| raw.len() >= end + content_length)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                            let bytes = serde_json::to_vec(&json!({
+                                "summary": "slow summary",
+                                "tags": [],
+                                "confidence": 0.9
+                            }))
+                            .unwrap_or_default();
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bytes.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&bytes);
+                            let _ = stream.flush();
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        Self {
+            endpoint: format!("http://{addr}/"),
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for SlowStub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {
@@ -495,6 +604,16 @@ fn cli_core_restart_upgrade_and_failure_exit_codes() {
 
     let stopped = run_json(&runtime, &["core", "stop", "--json"]);
     assert_eq!(stopped["stopped"], json!(true));
+    #[cfg(unix)]
+    {
+        assert!(!runtime.join("admin.sock").exists());
+        assert!(!runtime.join("data.sock").exists());
+    }
+    #[cfg(windows)]
+    {
+        assert!(!runtime.join("admin.pipe").exists());
+        assert!(!runtime.join("data.pipe").exists());
+    }
     let not_running = run_shiori(&runtime, &["core", "restart", "--json"]);
     assert_eq!(not_running.status.code(), Some(1));
     assert!(
@@ -574,6 +693,145 @@ fn cli_core_restart_upgrade_and_failure_exit_codes() {
     {
         let _ = library;
     }
+}
+
+#[test]
+fn cli_rebuild_wait_ignores_unrelated_jobs_and_times_out_on_derived_backlog() {
+    // An unrelated long-running job (analysis_batch) must not block or fail
+    // `rebuild-index --wait`.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_library, runtime) = start_core(tmp.path());
+    let asset_id = seed_asset(&runtime, tmp.path());
+    let stub = SlowStub::start(2500);
+    run_json(
+        &runtime,
+        &[
+            "analysis",
+            "provider",
+            "set",
+            "--provider-id",
+            "slow",
+            "--kind",
+            "http_json",
+            "--endpoint",
+            &stub.endpoint,
+            "--model",
+            "slow-model",
+            "--version",
+            "1",
+            "--capabilities",
+            "semantic_analysis",
+            "--cost-cents-per-call",
+            "0",
+            "--json",
+        ],
+    );
+    run_json(
+        &runtime,
+        &[
+            "analysis",
+            "settings",
+            "set",
+            "--daily-budget-cents",
+            "100",
+            "--max-concurrency",
+            "1",
+            "--json",
+        ],
+    );
+    run_json(
+        &runtime,
+        &[
+            "analysis",
+            "policy",
+            "set",
+            "--task-kind",
+            "semantic_analysis",
+            "--enabled",
+            "--trigger",
+            "manual",
+            "--provider-id",
+            "slow",
+            "--outbound-authorized",
+            "--json",
+        ],
+    );
+    let submitted = run_json(
+        &runtime,
+        &[
+            "analysis",
+            "submit",
+            "--task-kind",
+            "semantic_analysis",
+            "--asset-id",
+            &asset_id,
+            "--json",
+        ],
+    );
+    assert!(submitted["job_id"].is_string(), "{submitted}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let diagnose = run_json(&runtime, &["job", "diagnose", "--json"]);
+        if diagnose["queues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|queue| queue["kind"] == json!("analysis_batch"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "analysis batch did not appear in queues: {diagnose}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let rebuilt = run_json(
+        &runtime,
+        &[
+            "maintenance",
+            "rebuild-index",
+            "--scope",
+            "search",
+            "--wait",
+            "--timeout-seconds",
+            "2",
+            "--json",
+        ],
+    );
+    assert_eq!(rebuilt["scope"], json!("search"));
+    let _ = run_json(&runtime, &["core", "stop", "--json"]);
+    drop(stub);
+
+    // A pending derived outbox must still make `--wait` time out (exit 1).
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_library, runtime) = start_core_with_env(
+        tmp.path(),
+        &[
+            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+            ("SHIORI_TEST_DERIVED_DELAY_MS", "5000"),
+        ],
+    );
+    let _asset_id = seed_asset(&runtime, tmp.path());
+    let timed_out = run_shiori(
+        &runtime,
+        &[
+            "maintenance",
+            "rebuild-index",
+            "--scope",
+            "search",
+            "--wait",
+            "--timeout-seconds",
+            "1",
+        ],
+    );
+    assert_eq!(timed_out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&timed_out.stderr);
+    assert!(
+        stderr.contains("timed out waiting for index rebuild"),
+        "{stderr}"
+    );
+    let _ = run_json(&runtime, &["core", "stop", "--json"]);
 }
 
 fn uuid_like() -> String {

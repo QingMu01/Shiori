@@ -1124,7 +1124,13 @@ fn export_frames_source_files_manifest_limits_and_validation() {
         "trailing/",
         "bad:name",
         ".shiori-internal",
+        ".SHIORI-upper",
         "CON",
+        "nul.txt",
+        "Aux ",
+        "COM1.any",
+        "Trailing.",
+        "Trailing ",
     ] {
         let error = expect_api_error(data.assets_export(
             &ExportParams {
@@ -1145,6 +1151,25 @@ fn export_frames_source_files_manifest_limits_and_validation() {
             json!("invalid_relative_dir"),
             "{bad_dir}"
         );
+    }
+    let long_segment = "a".repeat(65);
+    let too_many_segments = vec!["a"; 17].join("/");
+    for bad_dir in [long_segment, too_many_segments] {
+        let error = expect_api_error(data.assets_export(
+            &ExportParams {
+                root_id: None,
+                relative_dir: Some(bad_dir.clone()),
+                spec: None,
+                items: vec![ExportItemRequest {
+                    asset_id: asset_id.clone(),
+                    version_id: None,
+                }],
+            },
+            None,
+        ));
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(error.details["field"], json!("relative_dir"));
+        assert_eq!(error.details["reason"], json!("invalid_relative_dir"));
     }
     let error = expect_api_error(data.assets_export(
         &ExportParams {
@@ -1271,6 +1296,27 @@ fn export_frames_source_files_manifest_limits_and_validation() {
             assert_eq!(error.details["field"], json!(field), "{selection}");
         }
     }
+    let too_many_frames: Vec<String> = (0..=shiori_api::MAX_EXPORT_FRAMES_PER_ITEM)
+        .map(|_| "f00".to_string())
+        .collect();
+    let error = expect_api_error(data.call_value(
+        "assets.export",
+        json!({
+            "spec": {
+                "mode": "frames",
+                "selection": {"scope": "frames", "frame_keys": too_many_frames}
+            },
+            "items": [{"asset_id": asset_id}]
+        }),
+        None,
+    ));
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.details["field"], json!("spec.selection.frame_keys"));
+    assert_eq!(error.details["reason"], json!("item_frame_limit_exceeded"));
+    assert_eq!(
+        error.details["max_frames"],
+        json!(shiori_api::MAX_EXPORT_FRAMES_PER_ITEM)
+    );
     let error = expect_api_error(data.call_value(
         "assets.export",
         json!({

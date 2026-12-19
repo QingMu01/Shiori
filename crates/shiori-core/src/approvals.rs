@@ -2471,28 +2471,26 @@ fn check_action_identity(
     target_session_id: Option<&str>,
     session_action_id: Option<&str>,
 ) -> Result<(), ApiError> {
-    if is_admin_only_action(action) {
-        if !auth.is_admin() {
-            return Err(ApiError::new(
-                ErrorCode::CapabilityRequired,
-                "action requires the admin channel",
-            )
-            .with_detail("required_channel", "admin")
-            .with_detail("action", action)
-            .with_detail("method", "approval.request"));
-        }
-        return Ok(());
+    if is_admin_only_action(action) && !auth.is_admin() {
+        return Err(ApiError::new(
+            ErrorCode::CapabilityRequired,
+            "action requires the admin channel",
+        )
+        .with_detail("required_channel", "admin")
+        .with_detail("action", action)
+        .with_detail("method", "approval.request"));
     }
     if let Some(target) = target_session_id {
         if is_session_action(action) {
-            if let Some(session_id) = session_action_id
-                && target != session_id
-            {
-                return Err(invalid(
-                    "target_session_id must equal params.session_id for session actions",
-                    "target_session_id",
-                    "invalid_value",
-                ));
+            match session_action_id {
+                Some(session_id) if target == session_id => {}
+                _ => {
+                    return Err(invalid(
+                        "target_session_id must equal params.session_id for session actions",
+                        "target_session_id",
+                        "invalid_value",
+                    ));
+                }
             }
         } else {
             return Err(invalid(
@@ -2501,6 +2499,9 @@ fn check_action_identity(
                 "field_not_allowed",
             ));
         }
+    }
+    if is_admin_only_action(action) {
+        return Ok(());
     }
     if auth.is_admin()
         && matches!(

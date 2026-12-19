@@ -2,7 +2,9 @@
 //! processing (contract §8.38, §8.39, §9.4).
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -242,6 +244,7 @@ fn parse_selection(raw: &Value) -> Result<ExportSelection, ApiError> {
                     ErrorCode::InvalidRequest,
                     "selection exceeds maximum frame count",
                 )
+                .with_detail("field", "spec.selection.frame_keys")
                 .with_detail("reason", "item_frame_limit_exceeded")
                 .with_detail("max_frames", MAX_EXPORT_FRAMES_PER_ITEM));
             }
@@ -438,28 +441,10 @@ fn validate_relative_dir_syntax(relative_dir: &str) -> Result<(), ApiError> {
         return Err(bad());
     }
     for segment in segments {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(bad());
-        }
         if segment.chars().count() > MAX_RELATIVE_DIR_SEGMENT_CHARS {
             return Err(bad());
         }
-        if segment
-            .chars()
-            .any(|ch| ch == '\\' || ch == ':' || ch == '\0' || (ch as u32) < 0x20 || ch == '\u{7f}')
-        {
-            return Err(bad());
-        }
-        if segment.starts_with(".shiori-") {
-            return Err(bad());
-        }
-        let base = segment.split('.').next().unwrap_or(segment);
-        let upper = base.to_ascii_uppercase();
-        const RESERVED: [&str; 22] = [
-            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-        ];
-        if RESERVED.contains(&upper.as_str()) {
+        if fsutil::portable_segment_invalid(segment) || fsutil::reserved_shiori_prefix(segment) {
             return Err(bad());
         }
     }
@@ -647,6 +632,7 @@ fn load_export_plans(
                                 ErrorCode::InvalidRequest,
                                 "export output file exceeds 64 MiB limit",
                             )
+                            .with_detail("field", "items")
                             .with_detail("reason", "output_file_too_large")
                             .with_detail("max_bytes", MAX_EXPORT_OUTPUT_FILE_BYTES),
                             index_u32,
@@ -670,6 +656,7 @@ fn load_export_plans(
                 ErrorCode::InvalidRequest,
                 "export output count exceeds limit",
             )
+            .with_detail("field", "items")
             .with_detail("reason", "output_count_limit_exceeded")
             .with_detail("max_outputs", MAX_EXPORT_OUTPUTS));
         }
@@ -678,6 +665,7 @@ fn load_export_plans(
                 ErrorCode::InvalidRequest,
                 "export total output bytes exceed limit",
             )
+            .with_detail("field", "items")
             .with_detail("reason", "export_total_bytes_limit_exceeded")
             .with_detail("max_bytes", MAX_EXPORT_TOTAL_BYTES));
         }
@@ -1699,6 +1687,7 @@ fn process_export_item_inner(
                         ErrorCode::InvalidRequest,
                         "export output file exceeds 64 MiB limit",
                     )
+                    .with_detail("field", "items")
                     .with_detail("reason", "output_file_too_large")
                     .with_detail("max_bytes", MAX_EXPORT_OUTPUT_FILE_BYTES));
                 }
@@ -1734,6 +1723,7 @@ fn process_export_item_inner(
                         ErrorCode::InvalidRequest,
                         "export total output bytes exceed limit",
                     )
+                    .with_detail("field", "items")
                     .with_detail("reason", "export_total_bytes_limit_exceeded")
                     .with_detail("max_bytes", MAX_EXPORT_TOTAL_BYTES));
                 }
@@ -1769,6 +1759,7 @@ fn process_export_item_inner(
                         ErrorCode::InvalidRequest,
                         "export output file exceeds 64 MiB limit",
                     )
+                    .with_detail("field", "items")
                     .with_detail("reason", "output_file_too_large")
                     .with_detail("max_bytes", MAX_EXPORT_OUTPUT_FILE_BYTES));
                 }
@@ -1800,6 +1791,7 @@ fn process_export_item_inner(
                         ErrorCode::InvalidRequest,
                         "export total output bytes exceed limit",
                     )
+                    .with_detail("field", "items")
                     .with_detail("reason", "export_total_bytes_limit_exceeded")
                     .with_detail("max_bytes", MAX_EXPORT_TOTAL_BYTES));
                 }
@@ -1901,18 +1893,12 @@ fn cleanup_working_dirs(state: &CoreState, job_id: &str, delivery: &DeliveryRow)
 }
 
 fn safe_manifest_relative(path: &str) -> Option<PathBuf> {
-    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+    if path.is_empty() || path.starts_with('/') {
         return None;
     }
     let mut output = PathBuf::new();
     for segment in path.split('/') {
-        if segment.is_empty()
-            || segment == "."
-            || segment == ".."
-            || segment.contains(':')
-            || segment.contains('\\')
-            || segment.contains('\0')
-        {
+        if fsutil::portable_segment_invalid(segment) || fsutil::reserved_shiori_prefix(segment) {
             return None;
         }
         output.push(segment);
@@ -2990,13 +2976,13 @@ fn scan_export_staging_dirs(root: &Path, depth: usize, out: &mut Vec<(PathBuf, S
         }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(STAGING_PREFIX) && name.ends_with(".tmp") {
-            let delivery_id = name
-                .strip_prefix(STAGING_PREFIX)
-                .and_then(|rest| rest.strip_suffix(".tmp"))
-                .unwrap_or_default()
-                .to_string();
-            out.push((path, delivery_id));
+        if let Some(rest) = name.strip_prefix(STAGING_PREFIX)
+            && let Some(delivery_id) = rest.strip_suffix(".tmp")
+            && uuid::Uuid::parse_str(delivery_id)
+                .map(|parsed| parsed.to_string() == delivery_id)
+                .unwrap_or(false)
+        {
+            out.push((path, delivery_id.to_string()));
         } else {
             scan_export_staging_dirs(&path, depth + 1, out);
         }

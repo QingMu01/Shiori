@@ -538,6 +538,20 @@ fn missing_field(field: &str) -> ApiError {
     invalid(format!("missing field `{field}`"), field, "missing_field")
 }
 
+pub(crate) fn verify_single_item_approval(
+    approval_id: &Option<String>,
+    item_count: usize,
+) -> Result<(), ApiError> {
+    if approval_id.is_some() && item_count != 1 {
+        return Err(invalid(
+            "approval_id requires exactly one item",
+            "items",
+            "single_item_required",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_optional_approval_id(
     object: &serde_json::Map<String, Value>,
     dry_run: bool,
@@ -710,6 +724,7 @@ fn parse_revert(values: &Value) -> Result<BatchParsed<RevertPrep>, ApiError> {
         .as_object()
         .ok_or_else(|| params::invalid_params("params must be an object"))?;
     let approval_id = parse_optional_approval_id(object, dry_run)?;
+    verify_single_item_approval(&approval_id, raw_items.len())?;
     let approval_normalized = match &approval_id {
         Some(_) => Some(crate::approvals::normalized_revert_command_params(values)?),
         None => None,

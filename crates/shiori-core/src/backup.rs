@@ -31,6 +31,9 @@ use crate::time::{now_epoch, now_rfc3339};
 const BACKUP_PREFIX: &str = ".shiori-backup-";
 const RESTORE_PREFIX: &str = ".shiori-restore-";
 const STAGING_SUFFIX: &str = ".tmp";
+const STAGING_MARKER_SUFFIX: &str = ".stage";
+const PENDING_PUBLICATION_SETTING_PREFIX: &str = "backup_pending_publication:";
+const STALE_ORPHAN_MARKER_AGE_SECONDS: u64 = 86_400;
 const EXCLUDES: &[&str] = &["backups", "core.lock", "derived", "tmp"];
 
 fn ops_lock() -> &'static Mutex<()> {
@@ -86,33 +89,151 @@ impl BackupManifest {
     }
 }
 
-struct StagingDir {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct StagingMarker {
+    version: u32,
+    operation: String,
+    staging_id: String,
+    created_at_epoch: i64,
+    pid: u32,
+}
+
+/// A crossing-process publication marker stored beside the staging directory.
+/// The creating Core holds an exclusive lock on this file for the lifetime of
+/// the staging/publication, so another process's cleanup can tell a live
+/// operation from a crashed one. The marker stays outside the staging tree so
+/// the published backup/restored library layout is never polluted.
+struct StagingGuard {
     path: PathBuf,
     parent: PathBuf,
-    active: bool,
+    marker_path: PathBuf,
+    marker_file: Option<File>,
+    remove_staging_on_drop: bool,
+    remove_marker_on_drop: bool,
 }
 
-impl StagingDir {
-    fn new(path: PathBuf, parent: PathBuf) -> Self {
-        Self {
-            path,
-            parent,
-            active: true,
+impl StagingGuard {
+    fn begin(parent: &Path, prefix: &str, operation: &str, token: &str) -> Result<Self, ApiError> {
+        let marker_path = parent.join(format!("{prefix}{token}{STAGING_MARKER_SUFFIX}"));
+        let staging_path = parent.join(format!("{prefix}{token}{STAGING_SUFFIX}"));
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let file = options.open(&marker_path).map_err(|error| {
+            log_io_error("staging marker create", &error);
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                conflict("staging_conflict", "staging marker already exists")
+            } else {
+                ApiError::new(ErrorCode::Internal, "failed to prepare staging directory")
+            }
+        })?;
+        let mut guard = Self {
+            path: staging_path.clone(),
+            parent: parent.to_path_buf(),
+            marker_path,
+            marker_file: Some(file),
+            remove_staging_on_drop: true,
+            remove_marker_on_drop: true,
+        };
+        {
+            let file = guard
+                .marker_file
+                .as_mut()
+                .expect("marker file present during creation");
+            let locked = crate::lock::try_lock_exclusive(file).map_err(|error| {
+                log_io_error("staging marker lock", error);
+                ApiError::new(ErrorCode::Internal, "failed to lock staging marker")
+            })?;
+            if !locked {
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    "staging marker is already locked",
+                ));
+            }
+            let marker = StagingMarker {
+                version: 1,
+                operation: operation.to_string(),
+                staging_id: token.to_string(),
+                created_at_epoch: now_epoch(),
+                pid: std::process::id(),
+            };
+            let bytes = serde_json::to_vec(&marker)
+                .map_err(|error| db::internal_error("staging marker encode", error))?;
+            file.write_all(&bytes).map_err(|error| {
+                log_io_error("staging marker write", error);
+                ApiError::new(ErrorCode::Internal, "failed to write staging marker")
+            })?;
+            file.sync_all().map_err(|error| {
+                log_io_error("staging marker sync", error);
+                ApiError::new(ErrorCode::Internal, "failed to sync staging marker")
+            })?;
+        }
+        set_private_file(&guard.marker_path)?;
+        ensure_private_dir(&staging_path)?;
+        Ok(guard)
     }
 
-    fn disarm(&mut self) {
-        self.active = false;
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn marker_path(&self) -> &Path {
+        &self.marker_path
+    }
+
+    fn disarm_after_rename(&mut self) {
+        self.remove_staging_on_drop = false;
+        self.remove_marker_on_drop = false;
+    }
+
+    fn finish(mut self) {
+        self.marker_file.take();
+        let _ = fs::remove_file(&self.marker_path);
+        sync_dir(&self.parent);
+        self.remove_staging_on_drop = false;
+        self.remove_marker_on_drop = false;
     }
 }
 
-impl Drop for StagingDir {
+impl Drop for StagingGuard {
     fn drop(&mut self) {
-        if self.active {
+        if self.remove_staging_on_drop
+            && let Ok(meta) = fs::symlink_metadata(&self.path)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
             let _ = fs::remove_dir_all(&self.path);
             sync_dir(&self.parent);
         }
+        if self.remove_marker_on_drop {
+            self.marker_file.take();
+            let _ = fs::remove_file(&self.marker_path);
+            sync_dir(&self.parent);
+        }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingPublication {
+    version: u32,
+    method: String,
+    params_hash: String,
+    operation: String,
+    token: String,
+    destination: String,
+    marker_path: String,
+    catalog_sha256: Option<String>,
+    library_meta_sha256: Option<String>,
+    previous_schema_version: Option<u32>,
+    request_at: String,
+    request_epoch: i64,
+    result: Value,
 }
 
 fn invalid(field: &str, reason: &str, message: impl Into<String>) -> ApiError {
@@ -331,23 +452,467 @@ fn probe_writable(parent: &Path, field: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn cleanup_stale_staging(parent: &Path, prefix: &str) {
+fn parse_uuid_suffix(name: &str, prefix: &str, suffix: &str) -> Option<String> {
+    let rest = name.strip_prefix(prefix)?;
+    let id = rest.strip_suffix(suffix)?;
+    let parsed = uuid::Uuid::parse_str(id).ok()?;
+    (parsed.to_string() == id).then(|| id.to_string())
+}
+
+fn parse_staging_id(name: &str, prefix: &str) -> Option<String> {
+    parse_uuid_suffix(name, prefix, STAGING_SUFFIX)
+}
+
+fn parse_marker_id(name: &str, prefix: &str) -> Option<String> {
+    parse_uuid_suffix(name, prefix, STAGING_MARKER_SUFFIX)
+}
+
+/// Opens and exclusively locks a marker written by this implementation. Only
+/// a valid marker matching the expected operation and staging ID is accepted;
+/// holding the returned file keeps cleanup from racing the owner.
+fn claim_staging_marker(path: &Path, operation: &str, staging_id: &str) -> Option<File> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let mut file = options.open(path).ok()?;
+    match crate::lock::try_lock_exclusive(&file).ok()? {
+        true => {}
+        false => return None,
+    }
+    let mut content = Vec::new();
+    (&mut file).take(4096).read_to_end(&mut content).ok()?;
+    let marker: StagingMarker = serde_json::from_slice(&content).ok()?;
+    if marker.version != 1 || marker.operation != operation || marker.staging_id != staging_id {
+        return None;
+    }
+    Some(file)
+}
+
+fn cleanup_stale_staging(parent: &Path, prefix: &str, operation: &str) {
     let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
+    let mut staging_ids: BTreeSet<String> = BTreeSet::new();
+    let mut marker_ids: BTreeSet<String> = BTreeSet::new();
+    let mut stale_dirs: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if file_type.is_symlink() || !file_type.is_dir() {
+        if file_type.is_symlink() {
             continue;
         }
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name.starts_with(prefix) && name.ends_with(STAGING_SUFFIX) {
-            let _ = fs::remove_dir_all(entry.path());
+        if file_type.is_dir() {
+            if let Some(id) = parse_staging_id(name, prefix) {
+                staging_ids.insert(id.clone());
+                stale_dirs.push((id, entry.path()));
+            }
+        } else if file_type.is_file()
+            && let Some(id) = parse_marker_id(name, prefix)
+        {
+            marker_ids.insert(id);
+        }
+    }
+    for (id, path) in stale_dirs {
+        let marker_path = parent.join(format!("{prefix}{id}{STAGING_MARKER_SUFFIX}"));
+        let Some(guard) = claim_staging_marker(&marker_path, operation, &id) else {
+            continue;
+        };
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            let _ = fs::remove_dir_all(&path);
+        }
+        drop(guard);
+        let _ = fs::remove_file(&marker_path);
+        sync_dir(parent);
+    }
+    // Orphan markers left by a crash after publication are only removed once
+    // old enough that a recovery retry can no longer need them.
+    for id in marker_ids {
+        if staging_ids.contains(&id) {
+            continue;
+        }
+        let marker_path = parent.join(format!("{prefix}{id}{STAGING_MARKER_SUFFIX}"));
+        let old_enough = fs::symlink_metadata(&marker_path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|age| {
+                (now_epoch().max(0) as u64).saturating_sub(age.as_secs())
+                    >= STALE_ORPHAN_MARKER_AGE_SECONDS
+            });
+        if !old_enough {
+            continue;
+        }
+        let Some(guard) = claim_staging_marker(&marker_path, operation, &id) else {
+            continue;
+        };
+        let staging_path = parent.join(format!("{prefix}{id}{STAGING_SUFFIX}"));
+        let staging_absent = fs::symlink_metadata(&staging_path).is_err();
+        drop(guard);
+        if staging_absent {
+            let _ = fs::remove_file(&marker_path);
+            sync_dir(parent);
+        }
+    }
+}
+
+fn pending_setting_key(principal: &str, method: &str, key: &str) -> String {
+    format!(
+        "{PENDING_PUBLICATION_SETTING_PREFIX}{}",
+        sha256_hex(format!("{principal}\n{method}\n{key}"))
+    )
+}
+
+fn load_pending_publication(
+    state: &CoreState,
+    setting_key: &str,
+) -> Result<Option<PendingPublication>, ApiError> {
+    let raw = {
+        let conn = state.db.lock();
+        store::get_setting(&conn, setting_key)?
+    };
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let pending: PendingPublication = serde_json::from_str(&raw)
+        .map_err(|error| db::internal_error("pending publication decode", error))?;
+    if pending.version != 1 {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "unsupported pending publication record",
+        ));
+    }
+    Ok(Some(pending))
+}
+
+fn save_pending_publication(
+    state: &CoreState,
+    setting_key: &str,
+    pending: &PendingPublication,
+) -> Result<(), ApiError> {
+    let raw = serde_json::to_string(pending)
+        .map_err(|error| db::internal_error("pending publication encode", error))?;
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    store::set_setting(&tx, setting_key, &raw)?;
+    db::map_db("transaction commit", tx.commit())?;
+    Ok(())
+}
+
+fn clear_pending_publication(state: &CoreState, setting_key: &str) {
+    let outcome = (|| -> Result<(), ApiError> {
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        store::delete_setting(&tx, setting_key)?;
+        db::map_db("transaction commit", tx.commit())?;
+        Ok(())
+    })();
+    if let Err(error) = outcome {
+        crate::log::error(
+            "pending_publication_clear_failed",
+            &[
+                ("code", Value::String(error.code.as_str().to_string())),
+                ("detail", Value::String(error.to_string())),
+            ],
+        );
+    }
+}
+
+fn verify_regular_hash(path: &Path, expected: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    hash_file(path)
+        .map(|(sha, _)| sha == expected)
+        .unwrap_or(false)
+}
+
+fn verify_pending_publication(pending: &PendingPublication) -> bool {
+    let destination = Path::new(&pending.destination);
+    let marker = Path::new(&pending.marker_path);
+    if marker.parent() != destination.parent() {
+        return false;
+    }
+    let Ok(destination_meta) = fs::symlink_metadata(destination) else {
+        return false;
+    };
+    if destination_meta.file_type().is_symlink() || !destination_meta.is_dir() {
+        return false;
+    }
+    let Some(_marker_guard) = claim_staging_marker(marker, &pending.operation, &pending.token)
+    else {
+        return false;
+    };
+    let result = &pending.result;
+    match pending.operation.as_str() {
+        "backup" => {
+            let manifest_path = destination.join("backup.json");
+            let Ok(meta) = fs::symlink_metadata(&manifest_path) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+            let Ok(bytes) = fs::read(&manifest_path) else {
+                return false;
+            };
+            let Some(expected_snapshot) = result.get("snapshot_sha256").and_then(Value::as_str)
+            else {
+                return false;
+            };
+            if sha256_hex(&bytes) != expected_snapshot {
+                return false;
+            }
+            let Ok(manifest) = serde_json::from_slice::<BackupManifest>(&bytes) else {
+                return false;
+            };
+            if manifest.schema != shiori_api::BACKUP_MANIFEST_SCHEMA {
+                return false;
+            }
+            if Some(manifest.backup_id.as_str()) != result.get("backup_id").and_then(Value::as_str)
+            {
+                return false;
+            }
+            if Some(manifest.catalog_sha256.as_str())
+                != result.get("catalog_sha256").and_then(Value::as_str)
+            {
+                return false;
+            }
+            if Some(manifest.library_meta_sha256.as_str())
+                != result.get("library_meta_sha256").and_then(Value::as_str)
+            {
+                return false;
+            }
+            if Some(manifest.library_schema_version as u64)
+                != result.get("library_schema_version").and_then(Value::as_u64)
+            {
+                return false;
+            }
+            verify_regular_hash(&destination.join("catalog.db"), &manifest.catalog_sha256)
+                && verify_regular_hash(
+                    &destination.join("library.json"),
+                    &manifest.library_meta_sha256,
+                )
+        }
+        "restore" => {
+            let Some(expected_catalog) = pending.catalog_sha256.as_deref() else {
+                return false;
+            };
+            let Some(expected_meta) = pending.library_meta_sha256.as_deref() else {
+                return false;
+            };
+            if !verify_regular_hash(&destination.join("catalog.db"), expected_catalog)
+                || !verify_regular_hash(&destination.join("library.json"), expected_meta)
+            {
+                return false;
+            }
+            let Ok(meta_bytes) = fs::read(destination.join("library.json")) else {
+                return false;
+            };
+            let Ok(meta) = serde_json::from_slice::<LibraryMeta>(&meta_bytes) else {
+                return false;
+            };
+            if Some(meta.library_id.as_str()) != result.get("library_id").and_then(Value::as_str) {
+                return false;
+            }
+            Some(meta.schema_version as u64)
+                == result.get("library_schema_version").and_then(Value::as_u64)
+        }
+        _ => false,
+    }
+}
+
+fn finalize_pending_publication(
+    state: &CoreState,
+    auth: &AuthContext,
+    pending: &PendingPublication,
+    setting_key: &str,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Value, ApiError> {
+    let principal = auth.idempotency_principal();
+    let now_text = pending.request_at.clone();
+    let now = now_epoch().max(pending.request_epoch);
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    if let Some(key) = idempotency_key
+        && let Some(replayed) = store::check_idempotency(
+            &tx,
+            &principal,
+            &pending.method,
+            key,
+            &pending.params_hash,
+            now,
+        )?
+    {
+        store::delete_setting(&tx, setting_key)?;
+        db::map_db("transaction commit", tx.commit())?;
+        return Ok(replayed);
+    }
+    let result = &pending.result;
+    let (resource, detail) = match pending.operation.as_str() {
+        "backup" => (
+            format!(
+                "backup:{}",
+                result
+                    .get("backup_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            ),
+            json!({
+                "path": result.get("path").cloned().unwrap_or(Value::Null),
+                "snapshot_sha256": result.get("snapshot_sha256").cloned().unwrap_or(Value::Null),
+                "blob_count": result.get("blob_count").cloned().unwrap_or(Value::Null),
+                "blob_bytes": result.get("blob_bytes").cloned().unwrap_or(Value::Null),
+                "library_schema_version": result
+                    .get("library_schema_version")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            }),
+        ),
+        "restore" => (
+            format!(
+                "library:{}",
+                result
+                    .get("library_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            ),
+            json!({
+                "backup_id": result.get("backup_id").cloned().unwrap_or(Value::Null),
+                "snapshot_sha256": result.get("snapshot_sha256").cloned().unwrap_or(Value::Null),
+                "blobs_verified": result.get("blobs_verified").cloned().unwrap_or(Value::Null),
+                "sessions_revoked": result.get("sessions_revoked").cloned().unwrap_or(Value::Null),
+                "derived_cleared": true,
+                "rebuild_required": true,
+                "previous_schema_version": pending
+                    .previous_schema_version
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
+                "library_schema_version": result
+                    .get("library_schema_version")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            }),
+        ),
+        _ => {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "unsupported pending publication operation",
+            ));
+        }
+    };
+    store::insert_audit(
+        &tx,
+        &auth.audit_record(
+            &now_text,
+            request_id,
+            &pending.method,
+            Some(&resource),
+            "ok",
+            None,
+            detail,
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    if let Some(key) = idempotency_key {
+        store::record_idempotency(
+            &tx,
+            &principal,
+            &pending.method,
+            key,
+            &pending.params_hash,
+            result,
+            &now_text,
+            now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+        )?;
+    }
+    store::delete_setting(&tx, setting_key)?;
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    fault::trigger("response.after_commit_before_send");
+    Ok(result.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_pending_publication(
+    state: &CoreState,
+    auth: &AuthContext,
+    method: &str,
+    operation: &str,
+    setting_key: &str,
+    params_hash: &str,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Option<Value>, ApiError> {
+    let Some(pending) = load_pending_publication(state, setting_key)? else {
+        return Ok(None);
+    };
+    if pending.method != method
+        || pending.operation != operation
+        || pending.params_hash != params_hash
+    {
+        return Err(conflict(
+            "idempotency_key_reused_with_different_params",
+            "idempotency key was reused with different parameters",
+        ));
+    }
+    let destination = PathBuf::from(&pending.destination);
+    match fs::symlink_metadata(&destination) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            clear_pending_publication(state, setting_key);
+            Ok(None)
+        }
+        Err(error) => {
+            log_io_error("pending publication destination inspect", error);
+            Err(ApiError::new(
+                ErrorCode::Internal,
+                "failed to inspect pending publication destination",
+            ))
+        }
+        Ok(_) => {
+            if !verify_pending_publication(&pending) {
+                clear_pending_publication(state, setting_key);
+                let reason = if operation == "backup" {
+                    "backup_destination_exists"
+                } else {
+                    "target_exists"
+                };
+                let message = if operation == "backup" {
+                    "backup destination already exists"
+                } else {
+                    "restore target already exists"
+                };
+                return Err(conflict(reason, message));
+            }
+            let value = finalize_pending_publication(
+                state,
+                auth,
+                &pending,
+                setting_key,
+                idempotency_key,
+                request_id,
+            )?;
+            let marker_path = Path::new(&pending.marker_path);
+            let _ = fs::remove_file(marker_path);
+            if let Some(parent) = marker_path.parent() {
+                sync_dir(parent);
+            }
+            Ok(Some(value))
         }
     }
 }
@@ -364,6 +929,15 @@ struct ValidatedTarget {
     parent: PathBuf,
 }
 
+fn invalid_absolute_path_component(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(part) => part.to_str().is_none_or(|text| {
+            fsutil::portable_segment_invalid(text) || fsutil::reserved_shiori_prefix(text)
+        }),
+        _ => false,
+    })
+}
+
 fn validate_backup_destination(
     raw: &str,
     library_root: &Path,
@@ -377,6 +951,13 @@ fn validate_backup_destination(
         ));
     }
     let parsed = Path::new(raw);
+    if invalid_absolute_path_component(parsed) {
+        return Err(invalid(
+            "destination",
+            "path_not_allowed",
+            "destination path is not portable",
+        ));
+    }
     let Some(file_name) = parsed.file_name() else {
         return Err(invalid(
             "destination",
@@ -470,6 +1051,14 @@ fn validate_restore_target(
     for (index, component) in components.iter().enumerate() {
         if matches!(component, Component::CurDir | Component::ParentDir) {
             return Err(invalid_path());
+        }
+        if let Component::Normal(part) = component {
+            let Some(text) = part.to_str() else {
+                return Err(invalid_path());
+            };
+            if fsutil::portable_segment_invalid(text) || fsutil::reserved_shiori_prefix(text) {
+                return Err(invalid_path());
+            }
         }
         current.push(component.as_os_str());
         if matches!(component, Component::Prefix(_) | Component::RootDir) {
@@ -649,6 +1238,7 @@ fn create_inner(
     let principal = auth.idempotency_principal();
     let hash = store::params_hash(values);
 
+    let pending_key = idempotency_key.map(|key| pending_setting_key(&principal, METHOD, key));
     if let Some(key) = idempotency_key {
         let mut conn = state.db.lock();
         let tx = db::map_db("transaction begin", conn.transaction())?;
@@ -659,6 +1249,20 @@ fn create_inner(
         }
         drop(tx);
     }
+    if let Some(setting_key) = pending_key.as_deref()
+        && let Some(value) = recover_pending_publication(
+            state,
+            auth,
+            METHOD,
+            "backup",
+            setting_key,
+            &hash,
+            idempotency_key,
+            request_id,
+        )?
+    {
+        return Ok(value);
+    }
 
     let destination = validate_backup_destination(
         &parsed.destination,
@@ -666,12 +1270,11 @@ fn create_inner(
         &state.runtime_dir,
     )?;
     let backup_id = uuid::Uuid::new_v4().to_string();
-    cleanup_stale_staging(&destination.parent, BACKUP_PREFIX);
-    let staging_path = destination
-        .parent
-        .join(format!("{BACKUP_PREFIX}{backup_id}{STAGING_SUFFIX}"));
-    ensure_private_dir(&staging_path)?;
-    let mut staging = StagingDir::new(staging_path.clone(), destination.parent.clone());
+    cleanup_stale_staging(&destination.parent, BACKUP_PREFIX, "backup");
+    let mut staging =
+        StagingGuard::begin(&destination.parent, BACKUP_PREFIX, "backup", &backup_id)?;
+    let staging_path = staging.path().to_path_buf();
+    let marker_path = staging.marker_path().to_path_buf();
     let catalog_dest = staging_path.join("catalog.db");
     let catalog_dest_str = catalog_dest.to_str().ok_or_else(|| {
         ApiError::new(
@@ -802,8 +1405,45 @@ fn create_inner(
     sync_dir(&staging_path);
     let snapshot_sha256 = sha256_hex(&manifest_bytes);
 
+    let paths = destination.target.to_string_lossy().into_owned();
+    let result = BackupInfo {
+        backup_id: backup_id.clone(),
+        path: paths.clone(),
+        created_at: now_text.clone(),
+        library_id: state.library_id().to_string(),
+        library_schema_version: state.library.schema_version(),
+        snapshot_sha256: snapshot_sha256.clone(),
+        catalog_sha256: catalog_sha256.clone(),
+        library_meta_sha256: library_meta_sha256.clone(),
+        blob_count: blob_refs.len() as u64,
+        blob_bytes,
+    };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("backup result encode", error))?;
     fault::trigger("backup.after_staging_before_rename");
+    if let Some(setting_key) = pending_key.as_deref() {
+        let pending = PendingPublication {
+            version: 1,
+            method: METHOD.to_string(),
+            params_hash: hash.clone(),
+            operation: "backup".to_string(),
+            token: backup_id.clone(),
+            destination: paths.clone(),
+            marker_path: marker_path.to_string_lossy().into_owned(),
+            catalog_sha256: Some(catalog_sha256.clone()),
+            library_meta_sha256: Some(library_meta_sha256.clone()),
+            previous_schema_version: None,
+            request_at: now_text.clone(),
+            request_epoch: now,
+            result: value.clone(),
+        };
+        save_pending_publication(state, setting_key, &pending)?;
+    }
+    fault::trigger("backup.after_pending_before_rename");
     if let Err(error) = fsutil::rename_dir_noreplace(&staging_path, &destination.target) {
+        if let Some(setting_key) = pending_key.as_deref() {
+            clear_pending_publication(state, setting_key);
+        }
         if error.kind() == io::ErrorKind::AlreadyExists {
             return Err(conflict(
                 "backup_destination_exists",
@@ -816,32 +1456,22 @@ fn create_inner(
             "failed to publish backup directory",
         ));
     }
-    staging.disarm();
+    staging.disarm_after_rename();
     sync_dir(&destination.parent);
     drop(_protection);
-
-    let paths = destination.target.to_string_lossy().into_owned();
-    let result = BackupInfo {
-        backup_id: backup_id.clone(),
-        path: paths.clone(),
-        created_at: now_text.clone(),
-        library_id: state.library_id().to_string(),
-        library_schema_version: state.library.schema_version(),
-        snapshot_sha256: snapshot_sha256.clone(),
-        catalog_sha256,
-        library_meta_sha256: library_meta_sha256.clone(),
-        blob_count: blob_refs.len() as u64,
-        blob_bytes,
-    };
-    let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("backup result encode", error))?;
+    fault::trigger("backup.after_rename_before_commit");
 
     let mut conn = state.db.lock();
     let tx = db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
         && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
+        if let Some(setting_key) = pending_key.as_deref() {
+            store::delete_setting(&tx, setting_key)?;
+        }
         db::map_db("transaction commit", tx.commit())?;
+        drop(conn);
+        staging.finish();
         return Ok(replayed);
     }
     let resource = format!("backup:{backup_id}");
@@ -876,9 +1506,13 @@ fn create_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
+    if let Some(setting_key) = pending_key.as_deref() {
+        store::delete_setting(&tx, setting_key)?;
+    }
     fault::trigger("tx.after_authority_writes_before_commit");
     db::map_db("transaction commit", tx.commit())?;
     drop(conn);
+    staging.finish();
     fault::trigger("response.after_commit_before_send");
     Ok(value)
 }
@@ -1398,18 +2032,6 @@ fn inspect_catalog(
             );
         }
     }
-    let _ = db_schema;
-
-    if let Some(manifest) = manifest {
-        inspect_catalog_references(conn, manifest, issues);
-    }
-}
-
-fn inspect_catalog_references(
-    conn: &Connection,
-    manifest: &BackupManifest,
-    issues: &mut Vec<BackupIssue>,
-) {
     let table_exists = |name: &str| -> bool {
         conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -1419,12 +2041,52 @@ fn inspect_catalog_references(
         .map(|count| count > 0)
         .unwrap_or(false)
     };
-    if !table_exists("assets")
-        || !table_exists("asset_versions")
-        || !table_exists("version_file_refs")
+    let missing: Vec<&'static str> = ["assets", "asset_versions", "version_file_refs"]
+        .into_iter()
+        .filter(|name| !table_exists(name))
+        .collect();
+    // Schema v1 predates the asset tables; only a genuinely empty v1 catalog
+    // may omit them. Any newer supported schema missing them is corrupt.
+    let legacy_v1 = db_schema == Some(1)
+        && manifest.is_none_or(|manifest| {
+            manifest.library_schema_version == 1
+                && manifest.counts.assets == 0
+                && manifest.counts.versions == 0
+                && manifest.counts.file_refs == 0
+        });
+    if !missing.is_empty() && !legacy_v1 {
+        push_issue(
+            issues,
+            "catalog_integrity_failed",
+            Some(format!(
+                "catalog is missing required tables: {}",
+                missing.join(", ")
+            )),
+        );
+    }
+
+    if let Some(manifest) = manifest
+        && (missing.is_empty() || !legacy_v1)
     {
-        // Very old schemas before assets existed still have no reference
-        // tables to validate; current backups always include them.
+        inspect_catalog_references(conn, manifest, &missing, issues);
+    }
+}
+
+fn inspect_catalog_references(
+    conn: &Connection,
+    manifest: &BackupManifest,
+    missing_tables: &[&str],
+    issues: &mut Vec<BackupIssue>,
+) {
+    if !missing_tables.is_empty() {
+        push_issue(
+            issues,
+            "reference_integrity_failed",
+            Some(format!(
+                "catalog is missing required tables for reference checks: {}",
+                missing_tables.join(", ")
+            )),
+        );
         return;
     }
     let counts: rusqlite::Result<u32> = conn.query_row(
@@ -1547,25 +2209,28 @@ fn inspect_counts(issues: &mut Vec<BackupIssue>, manifest: &BackupManifest, cata
         .ok()
         .map(|value| value.max(0) as u64)
     };
-    if let (Some(assets), Some(versions), Some(file_refs)) = (
-        table_count("assets"),
-        table_count("asset_versions"),
-        table_count("version_file_refs"),
-    ) {
-        for (label, expected, actual) in [
-            ("assets", manifest.counts.assets, assets),
-            ("versions", manifest.counts.versions, versions),
-            ("file_refs", manifest.counts.file_refs, file_refs),
-        ] {
-            if expected != actual {
-                push_issue(
-                    issues,
-                    "count_mismatch",
-                    Some(format!(
-                        "counts.{label} {expected} does not match catalog rows {actual}"
-                    )),
-                );
-            }
+    for (label, table, expected) in [
+        ("assets", "assets", manifest.counts.assets),
+        ("versions", "asset_versions", manifest.counts.versions),
+        ("file_refs", "version_file_refs", manifest.counts.file_refs),
+    ] {
+        match table_count(table) {
+            Some(actual) if expected != actual => push_issue(
+                issues,
+                "count_mismatch",
+                Some(format!(
+                    "counts.{label} {expected} does not match catalog rows {actual}"
+                )),
+            ),
+            Some(_) => {}
+            None if expected != 0 => push_issue(
+                issues,
+                "count_mismatch",
+                Some(format!(
+                    "counts.{label} {expected} cannot be verified because table {table} is missing"
+                )),
+            ),
+            None => {}
         }
     }
 }
@@ -1817,6 +2482,7 @@ fn restore_inner(
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
     let hash = store::params_hash(values);
+    let pending_key = idempotency_key.map(|key| pending_setting_key(&principal, METHOD, key));
     if let Some(key) = idempotency_key {
         let mut conn = state.db.lock();
         let tx = db::map_db("transaction begin", conn.transaction())?;
@@ -1826,6 +2492,20 @@ fn restore_inner(
             return Ok(replayed);
         }
         drop(tx);
+    }
+    if let Some(setting_key) = pending_key.as_deref()
+        && let Some(value) = recover_pending_publication(
+            state,
+            auth,
+            METHOD,
+            "restore",
+            setting_key,
+            &hash,
+            idempotency_key,
+            request_id,
+        )?
+    {
+        return Ok(value);
     }
 
     let backup_path_raw = Path::new(&parsed.backup_path);
@@ -1919,13 +2599,11 @@ fn restore_inner(
         &state.runtime_dir,
         &fs::canonicalize(backup_path_raw).unwrap_or_else(|_| backup_path_raw.to_path_buf()),
     )?;
-    cleanup_stale_staging(&target.parent, RESTORE_PREFIX);
+    cleanup_stale_staging(&target.parent, RESTORE_PREFIX, "restore");
     let staging_id = uuid::Uuid::new_v4().to_string();
-    let staging_path = target
-        .parent
-        .join(format!("{RESTORE_PREFIX}{staging_id}{STAGING_SUFFIX}"));
-    ensure_private_dir(&staging_path)?;
-    let mut staging = StagingDir::new(staging_path.clone(), target.parent.clone());
+    let mut staging = StagingGuard::begin(&target.parent, RESTORE_PREFIX, "restore", &staging_id)?;
+    let staging_path = staging.path().to_path_buf();
+    let marker_path = staging.marker_path().to_path_buf();
 
     let copy_failure = |code: &str, detail: Option<String>| -> ApiError {
         invalid(
@@ -2159,20 +2837,6 @@ fn restore_inner(
         sync_file(&staging_catalog)?;
         sync_file(&staging_library_meta)?;
         sync_dir(&staging_path);
-        fault::trigger("restore.after_staging_before_rename");
-        if let Err(error) = fsutil::rename_dir_noreplace(&staging_path, &target.target) {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                return Err(conflict("target_exists", "restore target already exists"));
-            }
-            log_io_error("restore rename", error);
-            return Err(ApiError::new(
-                ErrorCode::Internal,
-                "failed to publish restored library",
-            ));
-        }
-        staging.disarm();
-        sync_dir(&target.parent);
-
         let result = RestoreResult {
             library_id: library_meta.library_id.clone(),
             library_path: target.target.to_string_lossy().into_owned(),
@@ -2188,6 +2852,58 @@ fn restore_inner(
         };
         let value = serde_json::to_value(&result)
             .map_err(|error| db::internal_error("restore result encode", error))?;
+        let staging_catalog_sha256 =
+            hash_file(&staging_catalog)
+                .map(|(sha, _)| sha)
+                .map_err(|error| {
+                    log_io_error("restore staged catalog hash", error);
+                    ApiError::new(ErrorCode::Internal, "failed to hash staged library catalog")
+                })?;
+        let staging_meta_sha256 = hash_file(&staging_library_meta)
+            .map(|(sha, _)| sha)
+            .map_err(|error| {
+                log_io_error("restore staged metadata hash", error);
+                ApiError::new(
+                    ErrorCode::Internal,
+                    "failed to hash staged library metadata",
+                )
+            })?;
+        fault::trigger("restore.after_staging_before_rename");
+        if let Some(setting_key) = pending_key.as_deref() {
+            let pending = PendingPublication {
+                version: 1,
+                method: METHOD.to_string(),
+                params_hash: hash.clone(),
+                operation: "restore".to_string(),
+                token: staging_id.clone(),
+                destination: target.target.to_string_lossy().into_owned(),
+                marker_path: marker_path.to_string_lossy().into_owned(),
+                catalog_sha256: Some(staging_catalog_sha256),
+                library_meta_sha256: Some(staging_meta_sha256),
+                previous_schema_version: Some(previous_schema_version),
+                request_at: now_text.clone(),
+                request_epoch: now,
+                result: value.clone(),
+            };
+            save_pending_publication(state, setting_key, &pending)?;
+        }
+        fault::trigger("restore.after_pending_before_rename");
+        if let Err(error) = fsutil::rename_dir_noreplace(&staging_path, &target.target) {
+            if let Some(setting_key) = pending_key.as_deref() {
+                clear_pending_publication(state, setting_key);
+            }
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                return Err(conflict("target_exists", "restore target already exists"));
+            }
+            log_io_error("restore rename", error);
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "failed to publish restored library",
+            ));
+        }
+        staging.disarm_after_rename();
+        sync_dir(&target.parent);
+        fault::trigger("restore.after_rename_before_commit");
 
         let mut conn = state.db.lock();
         let tx = db::map_db("transaction begin", conn.transaction())?;
@@ -2195,7 +2911,12 @@ fn restore_inner(
             && let Some(replayed) =
                 store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
         {
+            if let Some(setting_key) = pending_key.as_deref() {
+                store::delete_setting(&tx, setting_key)?;
+            }
             db::map_db("transaction commit", tx.commit())?;
+            drop(conn);
+            staging.finish();
             return Ok(replayed);
         }
         let detail = restore_audit_detail(
@@ -2232,9 +2953,13 @@ fn restore_inner(
                 now + IDEMPOTENCY_RETENTION_SECONDS as i64,
             )?;
         }
+        if let Some(setting_key) = pending_key.as_deref() {
+            store::delete_setting(&tx, setting_key)?;
+        }
         fault::trigger("tx.after_authority_writes_before_commit");
         db::map_db("transaction commit", tx.commit())?;
         drop(conn);
+        staging.finish();
         fault::trigger("response.after_commit_before_send");
         Ok(value)
     }
