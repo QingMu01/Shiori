@@ -9,6 +9,7 @@ name = "shiori-mcp"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2.191"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 shiori-api = { path = "../shiori-api" }
