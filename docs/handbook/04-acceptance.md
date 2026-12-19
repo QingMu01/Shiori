@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.6 |
+| 版本 | v0.7 |
 | 日期 | 2026-12-19 |
-| 依据 | [设计书 v0.11](../DESIGN.md) · [实现与交付计划 v0.10](../IMPLEMENTATION.md) |
+| 依据 | [设计书 v0.12](../DESIGN.md) · [实现与交付计划 v0.12](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -109,7 +109,7 @@
 
 ## 设计覆盖表
 
-阶段列标出对应实施位置。每个阶段执行与当期能力有关的用例，后续版本沿用已有证据并复测。发布时复制此表，在每行追加实测版本、用例或报告链接、结果和待修正项。当前各行尚未逐行签收；阶段 1.3 相关条目（§4.4、§5.1、§6.7、§8.1–§8.4、§8.6–§8.8）的当前证据见下文[阶段 1.3 实测验收记录](#阶段-13-实测验收记录)，其余仍为计划中的验收任务。
+阶段列标出对应实施位置。每个阶段执行与当期能力有关的用例，后续版本沿用已有证据并复测。发布时复制此表，在每行追加实测版本、用例或报告链接、结果和待修正项。当前各行尚未逐行签收；阶段 1.3 相关条目（§4.4、§5.1、§6.7、§8.1–§8.4、§8.6–§8.8）的证据见下文[阶段 1.3 实测验收记录](#阶段-13-实测验收记录)，阶段 2 元数据、集合、监督与审计条目的证据见[阶段 2 实测验收记录](#阶段-2-实测验收记录)，其余仍为计划中的验收任务。
 
 | 设计书章节 | 阶段 | 验收证据 |
 |---|---|---|
@@ -259,6 +259,42 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 - **调用成本**已记录卡片文本、图片数、传输字节、文本 token 估算、工具耗时、超时和重试。完整客户端决策耗时、图片 token 和实际账单仍待测量。
 - **跨平台验证**完成了 Linux 工作区测试和四个非桌面 crate 的 Windows GNU 目标静态检查。本机缺少 `x86_64-w64-mingw32-windres`，完整 Windows 桌面构建和原生运行待验证。Arch 打包沿用既有流程，复验范围为阶段 1.3。
 - **后续交付**中的元数据写工具、监督界面、内容交付及发布签收见阶段 2 至 3.3，完整版见阶段 4 及以后。当前 MCP 提供 6 个只读工具，Tauri 窗口为 Hello world。
+
+## 阶段 2 实测验收记录
+
+2026-12-19 在 `feat/v1-standalone` 分支工作区用真实临时库、独立 Core、CLI、stdio MCP、桌面端开发态浏览器桥接与本地 HTTP 测试提供方验证。库格式为 schema v11，桌面端通过 Core 管理通道调用全部方法。
+
+| 命令或任务 | 实测结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过 |
+| `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo clippy --target x86_64-pc-windows-gnu -p shiori-api -p shiori-core -p shiori-cli -p shiori-mcp --all-targets --locked -- -D warnings` | 四个非桌面 crate 的 Windows GNU 目标静态检查通过 |
+| `cargo test --workspace --locked` | 211 项通过，失败与忽略均为 0：`shiori-api` 26、`shiori-cli` 6、`shiori-core` 160、`shiori-mcp` 19；`metadata_stage2` 6 项、`metadata_admin`（CLI）1 项、MCP 元数据工具 5 项 |
+| `pnpm --dir apps/desktop test` | 31 项通过（事件游标、元数据差异、白名单一致性、传输与桥接参数） |
+| `pnpm --dir apps/desktop build`、`pnpm --dir apps/desktop tauri build --debug --no-bundle` | 前端类型检查与 Vite 构建通过；Tauri debug 二进制构建成功（`target/debug/shiori-desktop`） |
+| 桌面端真实 Core 点击验证 | 以 CLI 建库导入 3 份样本，启动独立 Core 与开发态浏览器桥接：连接状态页显示 schema 11；整理页按“向上爆发”检索、打开 7 帧联络表预览与字段/来源/复核/策略表；编辑表单以“仅补缺失”预演后正式提交描述与系列（修订 1→2，来源管理员）；集合页创建“特效”；活动与审计页显示事件流；分析进度页按集合限定显示覆盖率与批次预演；管理设置的字段策略页列出 10 个字段及开放策略 |
+| 桌面端实测范围 | 桌面验证使用 Vite 开发服务器经回环桥接同一管理通道，未在原生 Tauri 窗口内执行点击；原生窗口构建通过。Windows 原生运行未执行 |
+
+### 已实现能力与关键证据
+
+| 能力 | 证据 | 实测/说明 |
+|---|---|---|
+| 元数据补丁、仅补缺失、人工值保护、关系与原子批次 | `metadata_stage2.rs::metadata_update_fill_missing_protection_tags_relations_and_atomic`、`crates/shiori-core/tests/storage.rs` 既有元数据回归；Core API v0.18 §8.11 | 验证导入标签归一化与复核缺省、人工写入已被复核、AI 覆盖人工描述返回 `human_value_protected`、`fill_missing` 跳过已有人工值并报告 `skipped_fields`、标签冲突与关系增删/种类/自引用/目标缺失错误、字段策略 `field_restricted`、原子批次整批回滚、逐项只读字段 `field_not_writable` |
+| 元数据回退与复核 | `metadata_stage2.rs::metadata_revert_and_review_lifecycle`；Core API v0.18 §8.25–§8.26 | 验证按历史修订重建字段、只回退指定字段、`to_revision` 与字段名校验、幂等重放、AI 复核返回 `review_requires_human`、人类复核保持修订号并写入 `reviewed_at`/`reviewer_id`、缺失字段与请求级不可复核字段错误、回退同样受人工值保护 |
+| 字段策略、受控词表、任务列表与审计读取 | `metadata_stage2.rs::field_policies_controlled_terms_jobs_list_and_audit_read`；Core API v0.18 §8.19、§8.27、§8.30–§8.31 | 验证默认策略顺序与开放状态、受限策略幂等与 `allowed_kinds` 校验、词表别名归一化/冲突/重建标记、`jobs.list` 游标绑定与 limit 校验、会话任务可见性隔离、`admin.audit.read` 资产/会话/命令/结果过滤与分页、审计读取自身记录但不复制内容 |
+| 集合、键集翻页、扩展 facet 与集合范围 | `metadata_stage2.rs::collections_membership_revisions_filters_and_keyset_paging`；Core API v0.18 §8.14–§8.15、§8.23、§8.28 | 验证集合创建/重名冲突/幂等、成员去重、成员变化推进资产修订与历史 `collections`、回收站成员计数与移除规则、改名修订前置、删除清理成员、原子批次中止与审计详情；`search` 按集合+系列过滤与卡片 `series`；`facets` series/collection/completeness 计数与别名；缺失字段翻页在首项补齐后沿原游标继续不遗漏且两种游标不可混用；覆盖率与批次预演按集合限定及选择器互斥 |
+| 标签自动晋升、机器建议、复核、回滚与换版失效 | `metadata_stage2.rs::tag_promotion_suggestions_review_revert_and_invalidation`；Core API v0.18 §8.10、§8.29 | 用本地 HTTP stub 提供方完成语义分析结算：仅受控标签自动晋升并记录批次/来源/版本/策略、`assets.get` `include_suggestions` 返回有效建议与来源、复核保留晋升信息；显式重写标签后换版保留标签并退役旧记录，未重写素材换版自动移除并写失效来源；按批回滚 dry_run/正式执行/未知批次；审计与事件写入 |
+| schema v11 迁移 | `metadata_stage2.rs::schema_v10_migrates_to_v11_with_default_policies_and_backup`、`crates/shiori-core/tests/storage.rs` 迁移回归 | 从 schema v10 库启动时创建 `migration-v10-to-v11-*` 备份并迁移：10 个字段策略默认开放、标签晋升策略默认关闭 0.8、既有元数据保留、集合为空 |
+| MCP 写工具与档位裁剪 | `crates/shiori-mcp/tests/metadata_tools.rs`（5 项）、`tools.rs`、`stdio.rs`、`end_to_end.rs`；MCP 契约 v0.13 §2.2–§2.3、§3.7–§3.8 | 验证 read_only 6 工具 / metadata_write 8 工具、`tools/list_changed`、未知工具检查顺序与撤销会话、schema 与幂等键校验、`update_metadata`/`update_collections` 结果文本与原子错误、`update_metadata` 同时覆盖修改与回退映射 |
+| CLI 元数据与管理命令 | `crates/shiori-cli/tests/metadata_admin.rs`、`import_preview.rs`、`analysis.rs`、`search.rs` | 新增 `metadata update/revert/review`、`collection`、`field-policy`、`tag-promotion`、`controlled-terms`、`audit read`、`job list`，并扩展搜索/分析批次/覆盖率的集合与系列参数；JSON 与文本输出走真实临时 Core |
+| 桌面端监督界面 | `apps/desktop/src`（8 个视图、元数据编辑器、预览面板、集合/策略/词表/晋升/提供方设置、事件游标）与 `src-tauri/src/lib.rs`、`vite.config.ts`；`pnpm --dir apps/desktop test` | Tauri 桥接只暴露白名单管理方法，前端不复制领域规则；单元测试核对 Rust 白名单与前端列表逐项一致，并验证事件游标缺口重读、补丁差异（含标签增删与关系）及传输错误归一化；真实 Core 点击验证见上表 |
+
+### 实测范围与待验证项
+
+- **跨平台**：Linux 工作区测试、clippy 与 Tauri 构建通过；Windows 原生执行未进行。
+- **桌面原生窗口**：Tauri debug 二进制构建通过；点击验证经由开发态浏览器桥接同一 Core 管理通道完成，原生窗口内的 WebView 点击与平台文件对话框待后续发布阶段复验。
+- **模型质量**：标签晋升与机器建议验证使用本地确定性 stub 提供方；真实模型的描述质量、晋升阈值与成本未在本记录测量。
+- **后续交付**：内容写工具、导出、审批、备份恢复、单机发布见阶段 3.1–3.3，完整版见阶段 4 及以后。当前 MCP 提供 8 个工具（6 只读 + 2 元数据写）。
 
 ## 发布检查
 
