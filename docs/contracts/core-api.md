@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.20 |
+| 版本 | v0.21 |
 | 日期 | 2026-12-19 |
-| 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2 元数据写工具与阶段 3.1 内容与生命周期定稿，含阶段 3.2 导出清单 v1 契约） |
+| 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1，以及阶段 3.2 交付与运维、阶段 3.3 单机发布契约定稿；库 schema v14 待实现） |
 | 协议版本 | `1` |
-| 设计依据 | [设计书 v0.14](../DESIGN.md) · [实现与交付计划 v0.14](../IMPLEMENTATION.md) |
+| 设计依据 | [设计书 v0.15](../DESIGN.md) · [实现与交付计划 v0.15](../IMPLEMENTATION.md) |
 | 对应类型 | `crates/shiori-api` |
 
 本文定义 Core daemon 的本地传输、通道鉴权、方法、错误、存储语义、合成样本和预览/指纹规则。接口字段、错误码和信封以本文为准；实现、测试与 `crates/shiori-api` 的 DTO 必须与本文同步。设计行为以设计书为准，交付范围以实现计划为准。
@@ -16,7 +16,7 @@
 - **协议版本**：所有信封带 `protocol_version: "1"`。服务端收到其他值时返回 `invalid_request`，`details.reason = "unsupported_protocol_version"`，并附 `supported_protocol_versions: ["1"]`。客户端不得重试，需升级后重连。
 - **API 版本**：`server.info` 返回 `api_version: "1"`；同一协议版本内只做向后兼容的字段扩展。客户端必须忽略响应中未知字段；服务端拒绝请求中未知字段（`invalid_request`，`details.reason = "unknown_field"`，`details.field` 指出字段）。
 - **枚举扩展与未知值**：同一 API 版本内允许向响应中的字符串枚举追加新值（例如 `HitReasonKind`、`RetrievalMode`、`TaskKind` 已新增的检索理由与 `query_embedding`）。客户端反向解码时必须把无法识别的值映射为安全的 `unknown` 哨兵而不是解码失败或协议错误；适配器/CLI 文本输出使用 snake_case 稳定名称（如 `text_vector`、`query_embedding`），未知值输出 `unknown`。已知值名称与既有 JSON 示例保持不变。请求中的枚举字段仍只接受当前契约列出的值（未知 `task_kind`/能力项等返回 `invalid_request`，`details.reason = "invalid_value"`）。
-- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前实现为 `13`）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。schema v7 迁移重建 `version_file_refs`，主键改为 `(version_id, role, ordinal)` 并保留请求顺序列；既有行按原顺序保留、`ordinal` 复制为 0；迁移前后的备份与单事务语义不变。schema v8 清理既有重复的活跃分析单元（`queued`/`running` 按规范化目标与 queued 作用域合并到最小 `unit_id`，关联 `job_items.unit_id` 一并重定向）并建立唯一索引 `idx_analysis_units_active_target`（规范化目标，活跃状态）与 `idx_analysis_units_queued_scope`（queued 单元作用域），防止同一输入身份被重复派发。schema v9 为 `search_documents` 增加 `semantic_json`（存储当前有效语义建议的身份与文本，供词法索引重建核对），并扩展 `controlled_terms` 的中英文同义别名（含向上/向下/特效/受击/循环/透明/起始/峰值/消散/角色脚下等）；旧文档的 `semantic_json` 默认为 `{}`，重建时由 Core 从权威字段与当前有效派生建议重新生成。schema v9 迁移同时将 `search_documents_reconcile` 标记为 `true`，后台协调器据此重建搜索文档；协调器还比对当前别名、语义建议与文档字段内容，检测到漂移后重建。旧库中 `processor_version` 为 `1` 或缺少 `manifest_json` 的 `version_stats` 派生输出由后台协调逻辑按当前处理器版本重新入队重建，不修改权威元数据。schema v10 为画面文字 OCR 任务扩展分析实体：重建 `analysis_policies`（`task_kind` CHECK 增加 `ocr`，保留既有策略行并补入默认禁用的 `ocr` 策略）、`analysis_units`（`task_kind` CHECK 增加 `ocr`，保留既有单元并重建既有索引）与 `analysis_results`（`task_kind` CHECK 增加 `ocr`，保留既有语义结果）；为 `search_documents` 增加 `ocr_json`（存储当前有效可定位 OCR 区域文本，供词法索引重建核对，默认 `[]`）；同时将 `search_documents_reconcile` 标记为 `true`，由后台协调器重建搜索文档。v0.15 的语义长序列分段复用既有 `analysis_units`、`analysis_results` 与 `frame_key` 列，不新增迁移，库 schema 仍为 `10`。schema v12 增加受控上传会话（`upload_sessions`、`upload_files`）、为 `assets` 增加 `trashed_at_epoch` 以按调整后的保留期限重算 `purge_after`，并让 `import_drafts` 记录来源类型（`root` 或 `upload`）与上传会话引用；回收站保留秒数保存在 `settings` 键 `trash_retention_seconds`（缺省 604800），无需额外表。既有行保持，导入已提交/草稿行为不变。schema v11 增加集合与成员（`collections`、`collection_members`，成员变化推进资产元数据修订）、字段策略（`field_policies`，为 10 个描述性字段写入默认 `open` 行）、资产关系（`asset_relations`）与标签晋升记录（`tag_promotions`），并以 `settings` 键 `tag_promotion_policy` 保存库级晋升策略（默认 `{"enabled":false,"min_confidence":0.8}`，无需专用表）；既有元数据行不变，字段来源 JSON 新增的复核状态、策略与晋升批次按缺省值补齐（导入、人工与管理员写入视为已复核，AI 写入视为未复核）。schema v13 为标签晋升增加逐标签归属表 `tag_promotion_tags`（`promotion_id`、`asset_id`、`tag`、`batch_key`、`version_id`、`added_at`、`taken_over_at`、`reverted_at`，主键 `(promotion_id, tag)`），用于同一版本多批晋升的独立回滚、换版全部失效与显式重写保护；迁移时从既有 `tag_promotions.tags_json` 回填所有权行，若 tags 字段来源缺失或已不是 `tag_promotion` 则将未回滚行标记为已被显式接管。迁移前备份与单事务语义不变。
+- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前契约定为 `14`；阶段 3.2 实现自 v13 单次迁移至 v14，阶段 3.1 及以前的实现为 v13）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留；迁移过程中进程崩溃/断电时，已提交事务保留、未提交事务回滚，下次启动按 `schema_migrations` 当前版本继续（未提交则重新生成备份并重试，已提交则补齐 `library.json`）。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。schema v7 迁移重建 `version_file_refs`，主键改为 `(version_id, role, ordinal)` 并保留请求顺序列；既有行按原顺序保留、`ordinal` 复制为 0；迁移前后的备份与单事务语义不变。schema v8 清理既有重复的活跃分析单元（`queued`/`running` 按规范化目标与 queued 作用域合并到最小 `unit_id`，关联 `job_items.unit_id` 一并重定向）并建立唯一索引 `idx_analysis_units_active_target`（规范化目标，活跃状态）与 `idx_analysis_units_queued_scope`（queued 单元作用域），防止同一输入身份被重复派发。schema v9 为 `search_documents` 增加 `semantic_json`（存储当前有效语义建议的身份与文本，供词法索引重建核对），并扩展 `controlled_terms` 的中英文同义别名（含向上/向下/特效/受击/循环/透明/起始/峰值/消散/角色脚下等）；旧文档的 `semantic_json` 默认为 `{}`，重建时由 Core 从权威字段与当前有效派生建议重新生成。schema v9 迁移同时将 `search_documents_reconcile` 标记为 `true`，后台协调器据此重建搜索文档；协调器还比对当前别名、语义建议与文档字段内容，检测到漂移后重建。旧库中 `processor_version` 为 `1` 或缺少 `manifest_json` 的 `version_stats` 派生输出由后台协调逻辑按当前处理器版本重新入队重建，不修改权威元数据。schema v10 为画面文字 OCR 任务扩展分析实体：重建 `analysis_policies`（`task_kind` CHECK 增加 `ocr`，保留既有策略行并补入默认禁用的 `ocr` 策略）、`analysis_units`（`task_kind` CHECK 增加 `ocr`，保留既有单元并重建既有索引）与 `analysis_results`（`task_kind` CHECK 增加 `ocr`，保留既有语义结果）；为 `search_documents` 增加 `ocr_json`（存储当前有效可定位 OCR 区域文本，供词法索引重建核对，默认 `[]`）；同时将 `search_documents_reconcile` 标记为 `true`，由后台协调器重建搜索文档。v0.15 的语义长序列分段复用既有 `analysis_units`、`analysis_results` 与 `frame_key` 列，不新增迁移，库 schema 仍为 `10`。schema v12 增加受控上传会话（`upload_sessions`、`upload_files`）、为 `assets` 增加 `trashed_at_epoch` 以按调整后的保留期限重算 `purge_after`，并让 `import_drafts` 记录来源类型（`root` 或 `upload`）与上传会话引用；回收站保留秒数保存在 `settings` 键 `trash_retention_seconds`（缺省 604800），无需额外表。既有行保持，导入已提交/草稿行为不变。schema v11 增加集合与成员（`collections`、`collection_members`，成员变化推进资产元数据修订）、字段策略（`field_policies`，为 10 个描述性字段写入默认 `open` 行）、资产关系（`asset_relations`）与标签晋升记录（`tag_promotions`），并以 `settings` 键 `tag_promotion_policy` 保存库级晋升策略（默认 `{"enabled":false,"min_confidence":0.8}`，无需专用表）；既有元数据行不变，字段来源 JSON 新增的复核状态、策略与晋升批次按缺省值补齐（导入、人工与管理员写入视为已复核，AI 写入视为未复核）。schema v13 为标签晋升增加逐标签归属表 `tag_promotion_tags`（`promotion_id`、`asset_id`、`tag`、`batch_key`、`version_id`、`added_at`、`taken_over_at`、`reverted_at`，主键 `(promotion_id, tag)`），用于同一版本多批晋升的独立回滚、换版全部失效与显式重写保护；迁移时从既有 `tag_promotions.tags_json` 回填所有权行，若 tags 字段来源缺失或已不是 `tag_promotion` 则将未回滚行标记为已被显式接管。schema v14 为交付与运维一次迁移新增：`output_roots`（根输出目录）、`session_output_roots`（会话输出根授权）、`export_deliveries` 与 `export_delivery_items`（受控导出交付与逐项记录）、`asset_derivations`（另存为新资产的来源与处理规格）与 `approvals`（人工审批）表及对应索引，并在 `settings` 键 `approval_policy` 写入默认策略 `{"bulk_delete_threshold":10,"approval_ttl_seconds":3600,"restricted_field_approval":true,"max_pending_per_session":20}`；不修改 `sessions`、`asset_versions` 等既有主表结构，会话输出范围通过 `session_output_roots` 关联，另存来源由 `asset_derivations`、`derived_from` 关系与审计记录，资产与版本主表不新增列。既有行保持不变，迁移前备份与单事务语义不变。
 - **公共格式**：
   - ID 为小写 UUID 字符串（`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）；`session_id` 用作 token 的一段。
   - 时间为 UTC RFC 3339 字符串，例如 `2026-12-17T10:00:00Z`。
@@ -114,6 +114,28 @@
 | `assets.set_frame_structure` | data / admin | `full_content_write` 或 admin | 支持 |
 | `assets.move` | data / admin | `full_content_write` 或 admin | 支持 |
 | `assets.frame_structure.detect` | data / admin | `full_content_write` 或 admin | 忽略 |
+| `assets.export` | data / admin | `full_content_write` 或 admin | 支持 |
+| `deliveries.list` | data / admin | `read_only` | 忽略 |
+| `deliveries.get` | data / admin | `read_only` | 忽略 |
+| `assets.save_as` | data / admin | `full_content_write` 或 admin | 支持 |
+| `approval.request` | data / admin | `read_only`（按动作校验权限与参数） | 支持 |
+| `admin.output_root.add` | 仅 admin | 管理员 | 支持 |
+| `admin.output_root.list` | 仅 admin | 管理员 | 忽略 |
+| `admin.output_root.remove` | 仅 admin | 管理员 | 支持 |
+| `admin.output_root.grant` | 仅 admin | 管理员 | 支持 |
+| `admin.output_root.revoke` | 仅 admin | 管理员 | 支持 |
+| `admin.approval.policy.get` | 仅 admin | 管理员 | 忽略 |
+| `admin.approval.policy.set` | 仅 admin | 管理员 | 支持 |
+| `admin.approval.list` | 仅 admin | 管理员 | 忽略 |
+| `admin.approval.get` | 仅 admin | 管理员 | 忽略 |
+| `admin.approval.decide` | 仅 admin | 管理员 | 支持 |
+| `admin.approval.execute` | 仅 admin | 管理员 | 支持 |
+| `admin.approval.revoke` | 仅 admin | 管理员 | 支持 |
+| `admin.backup.create` | 仅 admin | 管理员 | 支持 |
+| `admin.backup.verify` | 仅 admin | 管理员 | 忽略 |
+| `admin.backup.restore` | 仅 admin | 管理员 | 支持 |
+| `admin.maintenance.rebuild_index` | 仅 admin | 管理员 | 支持 |
+| `admin.jobs.diagnose` | 仅 admin | 管理员 | 忽略 |
 | `admin.upload_session.create` | 仅 admin | 管理员 | 支持 |
 | `admin.upload_session.list` | 仅 admin | 管理员 | 忽略 |
 | `admin.upload_session.put` | 仅 admin | 管理员 | 支持 |
@@ -151,7 +173,7 @@
 | `admin.maintenance.resume_index` | 仅 admin | 管理员 | 支持 |
 | `admin.*` | 仅 admin | 管理员 | 见各方法 |
 
-admin 通道可用管理员主体执行上表中的普通方法（无需档位字段）。档位不足时返回 `capability_required`，`details` 至少含 `required_tier`、`present_tier`（管理员通道不返回此错误）和 `method`，不可重试。
+admin 通道可用管理员主体执行上表中的普通方法（无需档位字段）。档位不足时返回 `capability_required`，`details` 至少含 `required_tier`、`present_tier`（管理员通道不返回此错误）和 `method`，不可重试；数据会话提档被拒时还附审批字段，见 §8.41。`deliveries.*` 面向会话的输出根描述不包含绝对路径；`admin.*` 仅可在 admin 通道调用。
 
 ## 5. 信封与错误
 
@@ -238,6 +260,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 错误信息不泄露调用方无权知道的内容或存在性。对不可见任务、其他会话的草稿、不存在或已清除的资源统一返回 `not_found`，`message` 使用通用文案（例如 `"resource not found"`）。
 - `stale_revision` / `stale_version` 的 `details.current` 返回调用方可读取的当前状态，便于合并或重读，不自动覆盖。
 - 可重试仅 `rate_limited`；对同一请求的重放依赖幂等键而不是盲目重试。
+- **审批相关附加字段与原因**：需要人工审批的拒绝在原有错误码与 `details.reason` 上追加 `approval_required: true`、`approval_action`、`approval_id`、`expires_at`（详见 §8.41）；未创建审批或不需要审批的拒绝不含这些字段。审批重试可能返回 `conflict`，`details.reason` 为 `approval_pending`、`approval_not_approved`、`approval_expired`、`approval_payload_mismatch`、`approval_preview_mismatch` 或 `approval_pending_limit`。新增稳定错误原因不新增错误码。
 
 ## 6. 并发、幂等与批量语义
 
@@ -263,7 +286,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ### 6.3 批量上限与顺序
 
-- 批量方法（`assets.get`、`assets.update_metadata`、`assets.revert_metadata`、`assets.review_metadata`、`assets.trash`、`assets.restore`、`assets.move`、`admin.retention.purge`）`items` 长度 1–100；`collections.update` 的 `operations` 长度 1–100，其中成员操作的 `asset_ids` 长度 1–100；`assets.import.plan` 的 manifest `items` 长度 1–100。超限返回 `invalid_request`（`details.reason = "batch_too_large"`，附 `max_items`）。
+- 批量方法（`assets.get`、`assets.update_metadata`、`assets.revert_metadata`、`assets.review_metadata`、`assets.trash`、`assets.restore`、`assets.move`、`assets.export`、`admin.retention.purge`）`items` 长度 1–100；`collections.update` 的 `operations` 长度 1–100，其中成员操作的 `asset_ids` 长度 1–100；`assets.import.plan` 的 manifest `items` 长度 1–100。超限返回 `invalid_request`（`details.reason = "batch_too_large"`，附 `max_items`）。
 - 结果 `items` 与请求 `items` 按相同顺序一一对应，逐项错误使用完整 `ApiError` 对象。空的 `items` 返回 `invalid_request`（`details.reason = "empty_batch"`）。
 - 逐项处理按请求顺序进行，同一请求中重复的 `asset_id` 按出现顺序各自处理；后项看到前项产生的权威状态变化（位置占用、元数据修订、生命周期、成员关系、标签归属等）。
 - `dry_run = true` 时在上述顺序上使用事务内虚拟状态模拟前项效果并在结束时整体回滚（不提交权威状态、审计、outbox、事件或幂等记录）；因此逐项判定、冲突与计数与随后相同前置条件的正式提交一致，但各条目的 `metadata_revision`/`metadata` 等快照仍按该条目自身应用前状态返回。
@@ -272,7 +295,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 - **执行范围**：`quota` 仅在 data 通道按会话执行；admin 通道不受会话配额限制。配额在请求完成鉴权、范围与三档能力检查之后、进入具体方法处理之前检查；被鉴权或权限检查拒绝的请求不计入请求速率计数。未配置的配额字段为空，表示不限制。
 - **请求速率**：data 通道所有通过鉴权与权限检查的方法调用都计入该会话的全局请求计数，包括 MCP 适配器内部发起的调用：`initialize`/`tools/list` 各一次 `session.info`，已知工具 `tools/call` 先一次 `session.info` 再执行映射方法，`get_previews` 依次调用 `previews.get` 与 `previews.read`；管理员或调用方配置会话配额时需计入这些内部与多步调用。`max_requests_per_minute` 与 `max_requests_per_day` 分别使用按 UTC 对齐的 1 分钟与 1 天固定窗口；计数器保存在 Core 进程内存中，按 `session_id` 隔离，并发安全，Core 重启后重置。超限返回 `rate_limited`（`retryable = true`），`details.limit` 为 `max_requests_per_minute` 或 `max_requests_per_day`，`details.retry_after_ms` 为当前窗口剩余毫秒数（非负）。被 `max_batch_size` 或 `max_content_bytes` 拒绝的请求与超限请求均不增加计数；先校验不增加计数的批量/内容配额，再原子检查并计入请求速率。
-- **批量大小**：配置 `max_batch_size` 时，批量入口（`assets.get`、`assets.update_metadata`、`assets.revert_metadata`、`assets.review_metadata`、`assets.trash`、`assets.restore`、`assets.move`、`admin.retention.purge` 的 `items`，`collections.update` 的 `operations`，以及 `assets.import.plan` 的 `manifest.items`）长度超过该值时在方法参数处理前返回 `rate_limited`，`details.limit = "max_batch_size"`、`details.retry_after_ms = 0`。单条 `invalid_request`/`batch_too_large` 上限（100）仍独立适用。
+- **批量大小**：配置 `max_batch_size` 时，批量入口（`assets.get`、`assets.update_metadata`、`assets.revert_metadata`、`assets.review_metadata`、`assets.trash`、`assets.restore`、`assets.move`、`assets.export`、`admin.retention.purge` 的 `items`，`collections.update` 的 `operations`，以及 `assets.import.plan` 的 `manifest.items`）长度超过该值时在方法参数处理前返回 `rate_limited`，`details.limit = "max_batch_size"`、`details.retry_after_ms = 0`。单条 `invalid_request`/`batch_too_large` 上限（100）仍独立适用。
 - **内容读取**：配置 `max_content_bytes` 时，`content.read` 的有效 `max_bytes`（显式值或默认 4 MiB）超过该配额即返回 `rate_limited`（`details.limit = "max_content_bytes"`、`details.retry_after_ms = 0`），不执行读取，也不静默裁剪到配额；未超过配额时按 `offset`/`max_bytes` 正常读取并可能因 `max_bytes` 小于剩余内容而标记 `truncated = true`。因此配额低于默认值时，未显式传 `max_bytes` 的默认读取也会被拒绝。
 - 配额失败统一使用 `rate_limited` 错误码；现有其他错误码均保持 `retryable = false`。
 
@@ -295,15 +318,20 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - **生命周期**：`active` → `trashed` → `purged`。API 不返回 `purged` 资产（查询为 `not_found`，生命周期批量方法可带 `details.reason = "asset_purged"` 区分已清除条目）。移入回收站时记录 `trashed_at` 与 `trashed_at_epoch`，`purge_after = trashed_at + trash_retention_seconds`（默认 7 天/604800 秒）；恢复清除这些字段并回到 `active`。管理员可读取/调整 `trash_retention_seconds`（0–31536000 秒）；调整后按 `trashed_at_epoch + 新期限` 重算所有 `trashed` 资产的 `purge_after`/`purge_after_epoch`。管理员也可提前清除指定资产。物理清除由保留策略或管理员维护执行，不在三档能力内。
 - **Placement**：默认 `{"path": "/"}`。路径必须是规范化的绝对库内路径：以 `/` 开头，`/` 本身或由一个或多个非空段组成，无 `..`/`.` 段、无重复 `/`、无反斜杠/NUL/控制字符、非根路径不以 `/` 结尾；总长 ≤1024 字符、段数 ≤64。非根路径在活跃资产间唯一；层级命名空间按需隐式存在，无需单独创建。Collection/Tag 属于元数据，不参与访问控制。
 - **UploadSession**：管理员创建的受控一次性上传。字段 `upload_id`、绑定的 `session_id`、`target_placement`（默认 `/`，导入条目的默认/边界目标位置）、状态（`open`/`sealed`/`consumed`/`cancelled`）、创建/过期/封存/消耗时间与文件清单 `{path, size_bytes, sha256?}`。暂存文件位于库内 `tmp/uploads/<upload_id>/`，由 Core 写入；整体数据不进入 Blob 仓库，封存时逐文件校验哈希与大小。`sealed` 后可由绑定会话（或管理员通道）在 `assets.import.plan`、`assets.replace_content`、`assets.frame_structure.detect` 中作为受控来源使用；导入 `commit` 或替换成功时标记 `consumed` 并绑定作业/版本，关联导入作业终态、取消或过期后由维护周期清理行与暂存文件。过期未使用、取消、上传中断残留的文件均可清理。
-- **Derived**：预览、索引、缓存均记录来源 `version_id`、处理器标识与版本、生成时间，位于 `derived/`，删除后可重建。当前版本的检索/展示只使用当前版本派生数据；旧版本派生数据只服务旧版本。
+- **OutputRoot / SessionOutputRoot**：`output_roots` 保存管理员登记的库外输出根（`root_id`、规范化绝对 `path` 唯一、可选 `label`、`added_at`、`created_by_json`）；根路径必须为存在的目录、可写、非符号链接、非文件系统根且与库目录和运行时目录无任何双向包含关系。`session_output_roots` 保存会话级授权（`session_id`、`root_id`、`granted_at`、`granted_by_json`，主键 `(session_id, root_id)`）；移除输出根时级联删除授权。`SessionScope.output_root_ids` 只暴露根 ID（非空时按输出根 `added_at`、`root_id` 升序），不向数据会话暴露绝对路径。输出根用于 `assets.export` 的目标选择；移除根不删除根目录已有文件，但不影响历史交付记录。
+- **ExportDelivery / ExportDeliveryItem**：每次 `assets.export` 创建一条交付记录（`delivery_id`、唯一 `job_id`、`owner_kind`、`owner_session_id?`、`root_id`、`target_relative_path`、仅管理员/内部可见的 `target_path`、状态 `queued`/`running`/`delivered`/`failed`、`manifest_schema`/`manifest_sha256`/`manifest_size_bytes`/`manifest_json`、`processor_id`/`processor_version`、`item_count`、`output_count`、`total_bytes`、时间戳与 `error_json`）；`(root_id, target_relative_path)` 唯一。逐项记录保存在 `export_delivery_items`（`delivery_id`、`item_index`、`asset_id`、`version_id`、绑定当前版本标志、规范化选择、状态、输出计数/字节与错误）。交付记录与清单是权威事实，不因输出根被移除而删除。
+- **AssetDerivation**：`asset_derivations` 每个子资产一行（主键 `child_asset_id`）：`source_asset_id`、`source_version_id`、规范化 `selection_json`、`processor_id`/`processor_version`（另存为 `shiori-save-as` v1）、规范化 `params_json`、可选 `source_delivery_id`/`source_delivery_item_index`、`created_at`。子资产的初始版本 `origin` 仍使用既有枚举 `import`；来源由该行、`derived_from` 关系与审计共同记录，不修改 `asset_versions` 主表。
+- **Approval**：`approvals` 记录人工审批（`approval_id`、`action`、请求者 `requester_kind`/`requester_session_id?`/`requester_principal_id`、`target_session_id?`、`params_json`、`payload_digest`、`preview_digest`、状态 `pending`/`approved`/`denied`/`expired`/`revoked`/`consumed`、`created_at`、`expires_at`、`expires_epoch`、决定/执行/撤销时间与操作者、决定/撤销原因、执行结果/错误 JSON）。`settings` 键 `approval_policy` 保存策略 `{"bulk_delete_threshold":10,"approval_ttl_seconds":3600,"restricted_field_approval":true,"max_pending_per_session":20}`。审批绑定主体、动作、规范化参数和当前状态预览摘要；只能由 admin 通道批准/执行/撤销，数据会话只能请求或在拒绝后按 `approval_id` 重试绑定操作。
+- **Derived**：预览、索引、缓存均记录来源 `version_id`、处理器标识与版本、生成时间，位于 `derived/`，删除后可重建。当前版本的检索/展示只使用当前版本派生数据；旧版本派生数据只服务旧版本。备份与恢复不备份派生层；恢复后派生层清空并按权威状态重建。
 
 ### 7.2 Blob 暂存与校验
 
 1. 在 `tmp/` 中创建唯一临时文件（同一文件系统），流式复制源字节；核对长度与 SHA-256，按 PNG 规范校验格式、尺寸上限、解压后的像素上限。
 2. 将临时文件原子重命名到 `blobs/<aa>/<bb>/<sha256>`（先创建目录）；已存在且校验合格的 Blob 可直接复用，不重复写。全部在数据库事务之外完成。
 3. 事务提交权威引用后 Blob 才成为可达内容；失败遗留的孤立 Blob 由 GC 清理。暂存和“待提交引用”受保护，GC 不得删除。
-4. GC 条件：Blob 无任何 FileRef 引用、文件年龄 ≥ 保留期（`admin.maintenance.gc` 的 `min_age_seconds`，默认 0；保留策略任务自动 GC 默认使用 0 并做合理节流）、且不受在途暂存/待提交事务保护；`tmp/` 中超过同一年龄阈值的残留文件可清理。物理删除在确认引用计数与在途保护后执行；删除成功后同步删除其 `blobs` 元数据行，但删除元数据的最终事务会再次确认无有效（非 `purged` 资产）FileRef 引用，若期间并发提交了同内容的新引用则保留该行；删除失败保留待下次清理。
+4. GC 条件：Blob 无任何 FileRef 引用、文件年龄 ≥ 保留期（`admin.maintenance.gc` 的 `min_age_seconds`，默认 0；保留策略任务自动 GC 默认使用 0 并做合理节流）、且不受在途暂存/待提交事务、备份快照或导出暂存保护；`tmp/` 中超过同一年龄阈值的残留文件可清理。物理删除在确认引用计数与在途保护后执行；删除成功后同步删除其 `blobs` 元数据行，但删除元数据的最终事务会再次确认无有效（非 `purged` 资产）FileRef 引用，若期间并发提交了同内容的新引用则保留该行；删除失败保留下次清理。进行中的 `admin.backup.create` 对其快照引用的 Blob 实施保护；并发的物理清除/GC 跳过受保护 Blob（`admin.retention.purge` 可先提交权威 `purged` 状态，把物理删除延迟到保护结束后的 GC）。导出在输出根父目录使用的 `.shiori-export-<delivery_id>.tmp` 暂存目录与库内导出任务派生目录由任务失败/完成清理；`admin.maintenance.gc` 与自动维护周期清理终态交付对应的输出根暂存目录，以及未知交付且年龄达到 `min_age_seconds` 的 `.shiori-export-*.tmp` 目录（活动中的交付受保护）。
 5. 保留策略由后台 worker 周期执行：到期回收站资产先在权威事务中提交 `purged`、审计、outbox 与事件，事务提交后再执行与 `admin.maintenance.gc` 相同的物理 GC；过期 `open` 草稿及其预览文件也在维护周期中清理（不受鉴权上下文影响）。`committed` 草稿在关联任务未终态（`queued`/`running` 或待恢复）时保留以支持任务恢复；关联任务到达终态（`succeeded`/`partial`/`failed`/`cancelled`）后，维护周期清理该草稿及其残留的草稿预览记录与文件。过期、取消或关联导入作业已终态的受控上传会话同样在维护周期及 `admin.maintenance.gc` 中清理其记录与 `tmp/uploads/<upload_id>/` 目录。
+6. **备份与恢复的快照/暂存**：`admin.backup.create` 先在目标父目录同文件系统暂存目录写入一致的 SQLite 快照、`library.json`、快照引用的 Blob 与最后生成的规范化 `backup.json`，fsync 后原子改名为目标（不覆盖已存在目标）；失败或校验不符清理暂存、不留下目标。`admin.backup.restore` 在目标父目录同文件系统暂存目录解包校验、向前迁移并完成恢复后处理，fsync 后原子改名为全新目标目录；失败清理暂存、不影响当前库与目标路径。
 
 ### 7.3 事务、审计、outbox 与事件
 
@@ -314,8 +342,8 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ### 7.4 任务
 
-- 长操作（MVP 为 `assets.import.commit`）先在短事务中持久化 `queued` 任务并返回 `job_id`。
-- 状态：`queued` → `running` → 终态 `succeeded` | `partial` | `failed` | `cancelled`。`succeeded` 表示全部条目成功；`partial` 表示有成功也有失败；`failed` 表示没有条目成功或任务级失败；终态不再改变。`progress.completed` 为已处理条目数（成功+失败），`total` 为条目数。
+- 长操作（`assets.import.commit`、`analysis_batch`、`assets.export`、`assets.save_as`）先在短事务中持久化 `queued` 任务并返回 `job_id`。
+- 状态：`queued` → `running` → 终态 `succeeded` | `partial` | `failed` | `cancelled`。`succeeded` 表示全部条目成功；`partial` 表示有成功也有失败；`failed` 表示没有条目成功或任务级失败；终态不再改变。`progress.completed` 为已处理条目数（成功+失败），`total` 为条目数。`assets.export` 与 `assets.save_as` 为单次原子交付：任一必需步骤失败时任务为 `failed`（不产生部分成功结果），不进入 `partial`。
 - 重试：任务记录 `attempts`。意外 I/O/内部失败最多尝试 3 次（带退避）；确定性失败（源文件变化、不支持、越界等）直接写入条目错误，不盲目重试。重启后恢复中断任务：已完成条目（与其资产在同事务提交的条目结果）跳过，未完成条目继续；Blob 暂存幂等。
 - 任务级失败时 `JobView.error` 使用 `job_failed`（`details.job_id`、`reason`）；部分失败时 `error` 为空，失败原因在各条目的 `error` 中。任务结果一经终态固定。
 
@@ -329,6 +357,10 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `tx.after_authority_writes_before_commit` | 事务内权威行、审计、outbox、幂等结果已写，尚未提交 | 全部回滚，无半写状态 |
 | `response.after_commit_before_send` | 事务已提交，成功响应尚未发送 | 同键同参重试返回原结果或同一 `job_id`，业务变更只发生一次 |
 | `derived.after_output_write_before_ack` | Worker 写完派生文件，outbox 确认尚未提交 | 重放后只有一份有效输出，预览/索引条数不重复 |
+| `export.after_staging_before_rename` | 导出产物与清单已写入目标父目录暂存目录且已 fsync，尚未改名发布 | 目标目录不存在；重试清理暂存并重建，不留下部分结果 |
+| `export.after_rename_before_delivery_commit` | 暂存目录已原子改名为目标，交付记录仍为 `running` | 重启恢复校验目标 `manifest.json` 与全部产物哈希；一致则补记 `delivered`，不一致失败为 `target_mismatch` |
+| `backup.after_staging_before_rename` | 备份内容已写入目标父目录暂存目录且已 fsync，尚未改名 | 目标路径不存在；重试清理暂存并重建，不留半成品 |
+| `restore.after_staging_before_rename` | 恢复库已在目标父目录暂存目录完成迁移与恢复后处理，尚未改名 | 目标路径不存在；重试清理暂存，当前库不受影响 |
 
 `SHIORI_TEST_DERIVED_DELAY_MS`（派生处理人为延迟，用于验证慢任务在数据库事务外执行）与测试处理器覆盖（`SHIORI_TEST_PREVIEW_PROCESSORS`、`SHIORI_TEST_DISABLE_DEFAULT_PROCESSOR` 等）遵循同一门控：仅调试构建且 `SHIORI_ALLOW_TEST_FAULTS=1` 时生效。分析测试钩子 `SHIORI_TEST_ANALYSIS_DISPATCH_DELAY_MS`、`SHIORI_TEST_ANALYSIS_PREPARE_DELAY_MS`、`SHIORI_TEST_ANALYSIS_PANIC`、`SHIORI_TEST_ANALYSIS_SPAWN_FAIL` 与 `SHIORI_TEST_HTTP_TIMEOUT_MS` 同样遵循该门控，release 构建忽略。
 
@@ -374,7 +406,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `api_version` | string | `"1"` |
 | `server_version` | string | Core 构建版本 |
 | `library_id` | string | 当前库 UUID |
-| `library_schema_version` | u32 | 当前库 schema 版本（当前为 12） |
+| `library_schema_version` | u32 | 当前库 schema 版本（当前契约为 14） |
 | `started_at` | string | Core 启动时间 |
 | `pid` | u32? | Core 进程 PID（兼容扩展，可省略） |
 | `event_seq` | u64? | 当前已分配的最新事件序号（兼容扩展，可省略） |
@@ -388,7 +420,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 成功示例：
 
 ```json
-{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":12,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
+{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":14,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
 ```
 
 - 失败示例（缺少 token）：
@@ -415,7 +447,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - `admin.shutdown` 参数 `{}`，结果 `ShutdownResult { shutting_down: true }`。Core 停止接受新请求，等待在途写事务完成，关闭连接并退出；不影响已提交状态。调用后连接可能立即关闭。
 
 ```json
-{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":12,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
+{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":14,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
 ```
 
 ```json
@@ -441,12 +473,12 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `adapter` | string | 必填；`mcp` / `cli` / `ui` / 其他适配器标识 |
 | `client_name` | string? | 可选客户端名 |
 | `tier` | `CapabilityTier`? | 默认 `read_only`；也可直接签发更高档位（由人类管理员决定） |
-| `scope` | `{library_id}`? | 默认当前库；不同库返回 `out_of_scope` |
+| `scope` | `{library_id, output_root_ids?}`? | 默认当前库；不同库返回 `out_of_scope`；`output_root_ids` 可选，引用已登记输出根并在创建会话时同时写入授权行；未知根、重复或格式错误返回 `invalid_request`（`field = "scope.output_root_ids"`，`reason = "unknown_output_root"` / `"duplicate_output_root"` / `"invalid_value"`） |
 | `ttl_seconds` | u64? | 默认 86400；范围 60–2592000 |
 | `quota` | `SessionQuota`? | 可选配额：`max_requests_per_minute`、`max_requests_per_day`、`max_batch_size`、`max_content_bytes` |
 
-- 结果 `IssueSessionResult`：`session: SessionInfo`、`token: string`。`token` 仅此次返回。
-- 错误：`invalid_request`（参数/ttl）、`out_of_scope`（scope 非当前库）、`conflict`（主体配置冲突等）。
+- 结果 `IssueSessionResult`：`session: SessionInfo`、`token: string`。`token` 仅此次返回。`SessionScope` 为 `{library_id, output_root_ids?}`；`output_root_ids` 为空时省略，非空时按输出根 `added_at`、`root_id` 升序且只包含不透明根 ID（数据会话的任何响应都不包含输出根绝对路径）。签发时携带的 `scope.output_root_ids` 在同一事务写入 `session_output_roots`（`granted_by_json` 为管理员主体），不单独发 `session.output_scope_changed` 事件；审计 `admin.session.issue` 的 detail 记录 `output_root_ids`。
+- 错误：`invalid_request`（参数/ttl/输出根）、`out_of_scope`（scope 非当前库）、`conflict`（主体配置冲突等）。
 
 成功示例：
 
@@ -462,7 +494,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 #### `admin.session.list`
 
-- 参数 `SessionListParams { include_revoked?: bool }`（默认 `true`）。结果 `SessionListResult { sessions: SessionInfo[] }`，包含状态、过期与撤销时间；按创建时间倒序。`include_revoked: false` 时排除已撤销会话（过期但仍可刷新者保留）。
+- 参数 `SessionListParams { include_revoked?: bool }`（默认 `true`）。结果 `SessionListResult { sessions: SessionInfo[] }`，包含状态、过期与撤销时间、`scope.output_root_ids?`；按创建时间倒序。`include_revoked: false` 时排除已撤销会话（过期但仍可刷新者保留）。
 
 ```json
 {"protocol_version":"1","id":"r7","ok":true,"result":{"sessions":[]}}
@@ -556,8 +588,8 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ### 8.6 维护
 
-- `admin.maintenance.gc`：参数 `GcParams { min_age_seconds? }`（默认 0）。结果 `GcResult { removed_blobs, removed_bytes, removed_tmp_files, removed_blob_hashes }`。按 7.2 的 GC 条件清理孤立 Blob 和过期 `tmp/` 条目；不删除有引用或受保护的 Blob，删除成功的 Blob 同步删除 `blobs` 元数据行（删除前重新确认无有效引用）；过期 `open` 草稿及其预览文件也会被清理，`committed` 草稿在关联任务未终态时保留、终态后连同草稿预览记录/文件一并清理。`removed_blob_hashes` 列出本次删除的 SHA-256（按字典序）。支持幂等键（同键重放返回原结果）。
-- 后台保留策略任务自动执行与上述相同的过期回收站 purged 流程和物理 GC（默认 `min_age_seconds = 0`，带合理节流），并在到期资产权威状态、审计、outbox 与事件提交后才删除 Blob/临时文件；过期 `open` 草稿及预览、关联任务已终态的 `committed` 草稿及预览、过期/取消/关联导入作业已终态的受控上传会话及其暂存目录由同一维护周期清理（不受鉴权上下文影响）。`admin.maintenance.gc` 也触发同一清理。
+- `admin.maintenance.gc`：参数 `GcParams { min_age_seconds? }`（默认 0）。结果 `GcResult { removed_blobs, removed_bytes, removed_tmp_files, removed_blob_hashes, removed_export_staging? }`（`removed_export_staging` 为本次清理的导出暂存目录数，值为 0 时省略）。按 7.2 的 GC 条件清理孤立 Blob 和过期 `tmp/` 条目；不删除有引用或受保护（在途暂存、备份快照、活动导出）的 Blob，删除成功的 Blob 同步删除 `blobs` 元数据行（删除前重新确认无有效引用）；过期 `open` 草稿及其预览文件也会被清理，`committed` 草稿在关联任务未终态时保留、终态后连同草稿预览记录/文件一并清理。同时清理终态交付在输出根留下的 `.shiori-export-<delivery_id>.tmp` 暂存目录与库内导出任务目录，以及未知交付且年龄达到 `min_age_seconds` 的 `.shiori-export-*.tmp` 目录；仍处于 `queued`/`running` 的交付暂存受保护。`removed_blob_hashes` 列出本次删除的 SHA-256（按字典序）。支持幂等键（同键重放返回原结果）。
+- 后台保留策略任务自动执行与上述相同的过期回收站 purged 流程和物理 GC（默认 `min_age_seconds = 0`，带合理节流），并在到期资产权威状态、审计、outbox 与事件提交后才删除 Blob/临时文件；过期 `open` 草稿及预览、关联任务已终态的 `committed` 草稿及预览、过期/取消/关联导入作业已终态的受控上传会话及其暂存目录、终态导出暂存目录由同一维护周期清理（不受鉴权上下文影响）。备份快照保护期间不物理删除快照引用 Blob；`admin.maintenance.gc` 也触发同一清理。索引重建见 §8.43。
 - `admin.maintenance.pause_derived` / `resume_derived`：参数 `{}`，结果 `DerivedMaintenanceResult { derived_paused: bool }`。设置持久化开关 `derived_paused`，幂等；暂停后 outbox 消费者、预览后台生成、索引更新/重建和分析派发停止，权威命令/查询继续；`server.info.derived_paused` 与 `search` 的 `processing.derived_paused` 反映状态。支持幂等键。
 - `admin.maintenance.pause_index` / `resume_index`：参数 `{}`，结果 `IndexMaintenanceResult { index_paused: bool }`。设置持久化开关 `index_paused`（以 `settings` 键保存，缺省 false，无需 schema 迁移），幂等。暂停 outbox 消费、索引更新/搜索文档重建和预览派生生成（含按需缓存），但**不暂停**分析调度与 `query_embedding` 读时向量调用：文本/视觉向量仍可按策略派发并完成，权威命令和检索继续使用权威字段与当前有效向量。恢复后 worker 重放积压 outbox 并重建 `search_documents`。`pause_derived` 仍包含全部派生消费暂停；两个开关任一为 true 时 outbox/索引/预览派生消费均暂停，`search` 的 `processing.derived_paused` 反映该合并状态，`server.info.derived_paused` 仍只反映完整暂停开关。支持幂等键。
 
@@ -590,6 +622,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
   - 若 `after_seq + 1 < oldest_available_seq`（或事件已全部裁掉而 `after_seq < latest_seq`），`gap = true`：Core 从 `oldest_available_seq` 开始最多返回 `limit` 条；调用方必须重新查询相关读模型。否则返回 `seq > after_seq` 的事件。
   - `next_seq` 为最后返回事件的 `seq`，没有返回事件时等于 `after_seq`；`has_more` 表示在 `next_seq` 之后仍有可读事件。`gap = true` 时调用方仍应从返回事件继续或重查。
   - MVP 事件类型：`asset.created`、`asset.version_created`、`asset.metadata_updated`、`asset.trashed`、`asset.restored`、`asset.purged`、`job.updated`、`session.changed`。`data` 不含 token/密钥；`job.updated` 仅含 `job_id`、`status`、`progress`，`session.changed` 仅含 `session_id`、`status`、`tier`。阶段 3.1 增加 `asset.moved`（`asset_id`、`previous_placement`、`placement`）；`asset.version_created` 的 `origin` 可为 `import`/`replace_content`/`structure_update`/`restore`，恢复历史版本时另含 `restored_from_version_id`。阶段 2 增加 `asset.metadata_reverted`（`asset_id`、`metadata_revision`、`previous_revision`、`to_revision?`、`changed_fields`、`reason?`）、`asset.metadata_reviewed`（`asset_id`、`fields`）、`collection.created`（`collection_id`、`name`、`revision`）、`collection.updated`（`collection_id`、`name`、`description?`、`revision`）与 `collection.deleted`（`collection_id`）。
+  - 阶段 3.2 增加：`session.output_scope_changed`（`session_id`、`output_root_id`、`action: "granted" | "revoked"`、`output_root_ids`）、`output_root.added`（`root_id`、`label?`）、`output_root.removed`（`root_id`）、`export.delivered`（`delivery_id`、`job_id`、`root_id`、`target_relative_path`、`manifest_sha256`、`manifest_size_bytes`、`item_count`、`output_count`、`total_bytes`）、`export.failed`（`delivery_id`、`job_id`、`root_id`、`target_relative_path`、`reason`）、`approval.requested`（`approval_id`、`action`、`expires_at`）、`approval.decided`（`approval_id`、`action`、`decision`、`status`、`decided_at`）、`approval.executed`（`approval_id`、`action`、`executed_at`）、`approval.revoked`（`approval_id`、`action`、`revoked_at`）、`approval.expired`（`approval_id`、`action`）与 `library.restored`（写入恢复后的库：`library_id`、`backup_id`、`snapshot_sha256`）。另存为新资产创建初始版本时事件 `asset.created` 的 `data` 追加可选 `asset_class`、`source_asset_id`、`source_version_id`；不额外发 `asset.version_created`。
 - 权限与范围过滤先于返回；MVP 单库范围返回全库事件（不含敏感字段）。
 
 ```json
@@ -678,7 +711,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 通道：data/admin；最低档位：`read_only`；只读。
 - 参数 `AssetsGetParams { items: AssetGetRequest[], include_suggestions?: bool }`，每项 `{ asset_id, version_id? }`（1–100 项）。`version_id` 省略时读取当前版本；指定旧版本可复现历史。`include_suggestions` 默认 `false`；为 `true` 时每项附带当前版本的机器建议（`suggestions`）。
 - 结果 `AssetsGetResult { items, success_count, failure_count, status }`；每项 `{ asset_id, ok, error?, asset?, suggestions? }`，`asset: AssetView`。
-- 行为：`AssetView` 包含资产级 `lifecycle`（可查看 `trashed` 资产以显示状态；`purged`/不存在返回 `not_found`）、当前位置、当前版本 ID、所选版本 ID、当前 `metadata_revision` 与元数据（含字段来源、修订历史）、所选 `VersionView`、时间戳。元数据始终是资产级当前元数据，不随所选旧版本回退。`metadata.fields` 含 `relations` 与 `collections`；`field_sources` 条目带 `review_status`，AI 写入与自动晋升的字段为 `unreviewed`。`AssetGetItemResult.suggestions?: MachineSuggestions`（仅在请求且存在有效建议时）：
+- 行为：`AssetView` 包含资产级 `lifecycle`（可查看 `trashed` 资产以显示状态；`purged`/不存在返回 `not_found`）、当前位置、当前版本 ID、所选版本 ID、当前 `metadata_revision` 与元数据（含字段来源、修订历史）、所选 `VersionView`、时间戳。由 `assets.save_as` 创建的资产额外携带 `derivation: {source_asset_id, source_version_id, selection, processor: {id, version}, params, source_delivery_id?, source_delivery_item_index?, created_at}`（来自 `asset_derivations`；其他资产省略该字段；`selection`、`params` 为规范化 JSON 对象）。元数据始终是资产级当前元数据，不随所选旧版本回退。`metadata.fields` 含 `relations` 与 `collections`；`field_sources` 条目带 `review_status`，AI 写入与自动晋升的字段为 `unreviewed`。`AssetGetItemResult.suggestions?: MachineSuggestions`（仅在请求且存在有效建议时）：
   - `semantic?`：当前版本与当前生效 provider/model/version 及当前语义输入摘要匹配的有效语义建议（含部分覆盖聚合结果）的 `{summary?, description?, tags, applicable_scenes, avoid_scenes, stage_hints?, confidence?, coverage: "full" | "partial", frames_seen: [string]}`；
   - `source?`：`{provider_id, model, model_version, input_digest}`；
   - `ocr_frame_count?`：当前有效 OCR 结果的帧数（为 0 时省略）。
@@ -700,14 +733,15 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 ### 8.11 `assets.update_metadata`
 
 - 通道：data（需 `metadata_write`）或 admin；写命令，支持幂等键（`dry_run = true` 不写记录）。
-- 参数 `UpdateMetadataParams { dry_run?: bool, atomic?: bool, items: UpdateMetadataItem[] }`（1–100 项）；每项：
+- 参数 `UpdateMetadataParams { dry_run?: bool, atomic?: bool, approval_id?: string, items: UpdateMetadataItem[] }`（1–100 项）；每项：
   - `asset_id`、`expected_metadata_revision`（必填，必须等于当前资产 `metadata_revision`）、可选 `expected_version`（若提供必须等于当前 `current_version_id`）、可选 `mode`（`merge`（默认）或 `fill_missing`，见下）、`patch: MetadataPatch`。
+- `approval_id` 为阶段 3.2 增加的可选字段，用于携带 §8.41 中 `assets.update_metadata` 单项受限字段审批；`dry_run = true` 时提供 `approval_id` 返回 `invalid_request`（`field = "approval_id"`，`reason = "not_allowed_with_dry_run"`）。审批校验与错误优先级见 §8.41。
 - `MetadataPatch` 可写字段：`title`、`summary`、`description`、`category`、`series`、`applicable_scenes`、`avoid_scenes`、`notes`、`tags_add`、`tags_remove`、`relations_add`、`relations_remove`。字段语义：
   - 标量字段出现即替换为给定字符串（不提供则不变；不支持清空，`null` 视为类型错误）；列表字段出现即整体替换；标签按 `tags_add` 增、`tags_remove` 删合并（标签先 trim 并按 §7.1 归一化，空串无效；结果保持既有顺序并在末尾追加新标签；同一标签同时出现在 `tags_add` 与 `tags_remove`（按归一化后比较）返回 `invalid_request` / `tag_conflict`）。
   - 资产关系：`relations_add` / `relations_remove` 为 `[{kind, asset_id}]`（每个列表 ≤ 64 项）；`kind` 取 `variant_of`、`alternative_to`、`references`，其他值（含保留给另存操作的 `derived_from`）为逐项 `invalid_request`（`field = "relations"`，`reason = "invalid_relation_kind"`）。`asset_id` 必须是存在且未清除的其他资产：引用自身 → `invalid_value` / `self_relation`；目标不存在或已清除 → 逐项 `not_found`（`details.target_asset_id` 指出目标）；目标处于回收站时允许建立关系。同一补丁内先应用 `relations_remove` 再应用 `relations_add`；关系按 `(kind, asset_id)` 唯一，结果按 `kind` 升序（`alternative_to` < `derived_from` < `references` < `variant_of`）、再 `asset_id` 升序保存。
   - 未知键、只读事实字段（如 `sha256`、`width`、`lifecycle`、`has_alpha_channel`）以及集合成员字段 `collections`（只能经 `collections.update` 修改）产生逐项 `invalid_request`，`details = {field, reason: "field_not_writable"}`。类型错误产生逐项 `invalid_request`（`field`、`reason: "invalid_type"`）。导入 manifest 的 `metadata` 同样只接受 §9.1 列出的 9 个字段：带 `relations` 或 `collections` 的导入项在 `assets.import.plan` 中逐项返回同样的 `invalid_request`。
   - 长度限制：`title` ≤ 256，`summary` ≤ 1024，`description` ≤ 8192，其余字符串 ≤ 1024；`applicable_scenes`/`avoid_scenes`/`tags`/`relations` 每项列表 ≤ 64 个元素，每个标签 ≤ 64 字符。超限逐项 `invalid_request`（`reason: "too_long"`）。
-- **字段策略**：10 个描述性字段（含 `tags`、`relations`）各受库级字段策略约束（§8.27）。管理员通道不受限制；data 通道调用者对 `mode = "restricted"` 且自身主体类型不在 `allowed_kinds` 中的字段写入时，该条目失败为 `out_of_scope`（`details = {field, reason: "field_restricted", allowed_kinds}`，多个受限字段时 `fields` 一并列出）。
+- **字段策略**：10 个描述性字段（含 `tags`、`relations`）各受库级字段策略约束（§8.27）。管理员通道不受限制；data 通道调用者对 `mode = "restricted"` 且自身主体类型不在 `allowed_kinds` 中的字段写入时，该条目失败为 `out_of_scope`（`details = {field, reason: "field_restricted", allowed_kinds}`，多个受限字段时 `fields` 一并列出）。当 `approval_policy.restricted_field_approval = true`、请求非 `dry_run` 且未提供有效 `approval_id` 时，Core 为该失败条目创建或复用单项审批（动作 `assets.update_metadata`）并在该条目 `error.details` 追加 `approval_required: true`、`approval_action: "assets.update_metadata"`、`approval_id`、`expires_at`；`dry_run` 或策略关闭时不创建审批也不追加这些字段；`approval_required` 场景的完整规则见 §8.41。携带匹配且已批准的 `approval_id` 重发同一单项请求时，只对该审批绑定的单项/字段放行字段策略限制（字段策略、人工值保护、关系目标等其余检查仍执行并重新核对预览摘要）。
 - **人工值保护**：data 通道的 AI 主体（`principal.kind = "ai"`）不能改写当前来源 `kind` 为 `human` 或 `admin` 且当前值非缺失的字段（缺失定义同 `missing_fields`）；违反时条目失败为 `conflict`（`details = {reason: "human_value_protected", fields: [...]}` 列出全部被拒字段）。人类会话与管理员通道不受此限制。`fill_missing` 模式下非缺失字段一律跳过，不触发该错误。
 - **仅补缺失模式**（`mode = "fill_missing"`，用于分批补标）：补丁中当前权威值非缺失的字段不被修改并列入结果的 `skipped_fields`；`tags` 非缺失时 `tags_add`/`tags_remove` 同样跳过；`relations` 非缺失时增删同样跳过；其余缺失字段按补丁写入。补丁涉及的字段全部被跳过时条目为 `unchanged`（`dry_run` 时 `would_unchanged`）。
 - 逐项前置与结果（按此顺序判定，不满足即返回，不修改任何权威状态）：
@@ -717,7 +751,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
   - 有变化且正式执行：`status = "updated"`、`applied = true`、`metadata_revision = 旧 + 1`；在事务中更新字段、对应 `field_sources`（`kind` 取 `ai`（会话主体为 AI）、`human`（人类会话）、`admin`（管理员通道）、`system`；`session_id`/`adapter`/`principal_id` 按调用者填写；`based_on_version_id` 为提供的 `expected_version`；`written_at` 为提交时间；`review_status` 为 `unreviewed`（AI）或 `accepted`（人类与管理员）；未涉及字段的来源与复核状态保持不变；对 `tags` 的显式写入同时把所有当前仍归属晋升的标签标记为已被显式接管（§8.29））、追加修订历史条目（changes 按固定字段顺序 `title, summary, description, category, series, applicable_scenes, avoid_scenes, notes, tags, relations`）、审计、outbox `derived.metadata_stats`、事件 `asset.metadata_updated`，并按文本向量策略调度受影响的文本向量。
 - **`atomic`**：语义见 §6.2。任一条目失败时整批不写入，顶层 `conflict` 的 `details.failures[]` 给出每个失败条目的完整错误。
 - 结果 `UpdateMetadataResult`：`dry_run`、`atomic`、`items`（`asset_id`、`ok`、`error?`、`applied`、`status`、`changed_fields`、`skipped_fields?`（仅 `fill_missing` 模式且有跳过字段时出现）、`metadata_revision?`、`metadata?`）、`success_count`、`failure_count`、`status`。`assets.revert_metadata` 复用同一结果形状（不出现 `skipped_fields`）。
-- 逐项错误不阻断其他项（未声明 `atomic` 时）；`status` 为 `succeeded`/`partial`/`failed`。
+- 逐项错误不阻断其他项（未声明 `atomic` 时）；`status` 为 `succeeded`/`partial`/`failed`。携带 `approval_id` 的请求在成功执行后于同一权威事务把对应审批置为 `consumed`，并在本次命令审计中记录 `approval_id`（§8.41）。
 
 成功示例（`dry_run: true`）：
 
@@ -779,14 +813,15 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 ### 8.13 `assets.trash` / `assets.restore`
 
 - 通道：data（需 `full_content_write`）或 admin；写命令；支持幂等键与 `dry_run`。
-- 参数 `LifecycleBatchParams { dry_run?: bool, items: LifecycleItemRequest[] }`（1–100 项）；每项 `{ asset_id, expected_version?, placement? }`；`placement` 仅 `assets.restore` 允许（`trash` 提供为逐项 `invalid_request`，`reason = "field_not_allowed"`）。`expected_version` 提供时必须等于当前版本，否则逐项 `stale_version`。
+- 参数 `LifecycleBatchParams { dry_run?: bool, approval_id?: string, items: LifecycleItemRequest[] }`（1–100 项）；每项 `{ asset_id, expected_version?, placement? }`；`placement` 仅 `assets.restore` 允许（`trash` 提供为逐项 `invalid_request`，`reason = "field_not_allowed"`）。`expected_version` 提供时必须等于当前版本，否则逐项 `stale_version`。`approval_id` 仅 `assets.trash` 允许（`restore` 提供为请求级 `invalid_request`，`field = "approval_id"`，`reason = "field_not_allowed"`），用于携带 §8.41 中越过批量删除阈值的审批；`dry_run = true` 时提供 `approval_id` 返回 `invalid_request`（`reason = "not_allowed_with_dry_run"`）。
+- **批量删除审批**：`dry_run = false` 且本次请求按顺序模拟后实际将 `active` 转 `trashed` 的唯一资产数超过 `approval_policy.bulk_delete_threshold` 且未提供匹配的已批准 `approval_id` 时，在写入前以请求级 `out_of_scope` 拒绝（`details` 见 §8.41）；`dry_run = true` 仍按正常逐项预演返回，并在顶层结果附可选的 `approval_required`、`approval_action`、`policy`、`threshold`、`planned_changes`、`preview_digest`（不创建审批）。阈值按实际 `active→trashed` 的唯一资产数计算，重复条目和已处于回收站/失败预检的条目不计入。
 - 行为：
   - `trash`：`active` → `trashed`，记录 `trashed_at = now`、`trashed_at_epoch = now`、`purge_after = trashed_at + trash_retention_seconds`（默认 604800s）；已是 `trashed` 返回 `ok = true`、`changed = false`、`status = "unchanged"`（保留原时间）；`purged` 返回逐项 `not_found`（`details.reason = "asset_purged"`），不存在返回 `not_found`（`details = {}`）。
   - `restore`：`trashed` → `active`（清除 `trashed_at`/`trashed_at_epoch`/`purge_after`/`purge_after_epoch`），即使已过 `purge_after` 但尚未物理清除也允许；已是 `active` 返回 `unchanged`；`purged`/不存在同上返回 `not_found`（`asset_purged`/空）。
   - restore 恢复位置检查：目标位置为请求的 `placement`（需符合 §7.1，非法逐项 `invalid_request`/`invalid_placement_path`）或资产的既有 `placement`。目标为非根路径且当前有另一个活跃资产占用时逐项 `conflict`（`reason = "placement_conflict"`，`details.current_asset_id`、`details.placement`）；该资产保持回收站状态与位置。允许在恢复请求中显式提供新的 `placement` 以避开冲突。
   - `dry_run = true`：校验但不写；有变化时 `applied = false`、`changed = true`、`status = "would_trash"`/`"would_restore"`，`lifecycle` 为当前状态，`purge_after` 为计划值（trash）或省略（restore）；无变化时 `status = "unchanged"`。同批后续条目看到前项模拟产生的生命周期与位置占用（§6.3）。正式写入时 `applied = true`，`lifecycle` 为结果状态，trash 时 `purge_after` 同时填入。逐项 `status` 失败时 `"failed"`。
   - 事务写审计、outbox 与事件 `asset.trashed` / `asset.restored`；`trash` 写 `derived.lifecycle_stats`，`restore` 为当前版本写 `derived.metadata_stats`、`derived.version_stats` 与 `derived.preview` 以安排派生/索引刷新；检索立即不再返回 `trashed` 资产（active-only 过滤在 Top-K 前生效）。
-- 结果 `LifecycleBatchResult { dry_run, items, success_count, failure_count, status }`；每项 `{ asset_id, ok, error?, applied, changed, status, lifecycle?, purge_after?, placement? }`；`placement` 在成功恢复或移动后给出结果位置。
+- 结果 `LifecycleBatchResult { dry_run, items, success_count, failure_count, status, approval_required?, approval_action?, policy?, threshold?, planned_changes?, preview_digest? }`；每项 `{ asset_id, ok, error?, applied, changed, status, lifecycle?, purge_after?, placement? }`；`placement` 在成功恢复或移动后给出结果位置。带 `approval_id` 的成功 `trash` 请求在同一权威事务消耗对应审批并在审计中记录 `approval_id`。
 
 成功示例（trash）：
 
@@ -996,8 +1031,8 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 - 通道：data/admin；最低档位：`read_only`；只读。
 - 参数 `GetJobParams { job_id }`。结果 `JobView`：
-  - `job_id`、`kind`（`"import_commit"` 或 `"analysis_batch"`）、`status`（`queued`/`running`/`succeeded`/`partial`/`failed`/`cancelled`）、`created_at`、`started_at?`、`finished_at?`、`attempts`、`progress { completed, total }`、`result?`、`error?`、`owner { kind: "admin"|"session", session_id? }`、`library_visible`。
-  - `result` 为外部标记枚举：`{"import_commit": ImportCommitJobResult}`（字段见 8.9）或 `{"analysis_batch": AnalysisBatchJobResult}`（字段见 8.22）；终态后固定不变。
+  - `job_id`、`kind`（`"import_commit"`、`"analysis_batch"`、`"export_assets"` 或 `"save_as"`）、`status`（`queued`/`running`/`succeeded`/`partial`/`failed`/`cancelled`）、`created_at`、`started_at?`、`finished_at?`、`attempts`、`progress { completed, total }`、`result?`、`error?`、`owner { kind: "admin"|"session", session_id? }`、`library_visible`。
+  - `result` 为外部标记枚举：`{"import_commit": ImportCommitJobResult}`（字段见 8.9）、`{"analysis_batch": AnalysisBatchJobResult}`（字段见 8.22）、`{"export_assets": ExportJobResult}`（字段见 §8.39）或 `{"save_as": SaveAsJobResult}`（字段见 §8.40）；终态后固定不变。`export_assets` 任务由管理员通道创建时 `owner = admin` 且 `library_visible = true`，由数据会话创建时 `owner = session` 且 `library_visible = false`；`save_as` 同样。`export_assets` 失败时任务 `error` 为 `job_failed`，`details` 含 `job_id` 与稳定 `reason`（§8.39）；`save_as` 失败时 `details.reason` 为 `stale_version`、`asset_not_active`、`asset_purged`、`not_found`、`placement_conflict` 或 `internal`（并附当前状态等可恢复信息）。
   - `AnalysisBatchJobResult` 字段：`task_kind`、`counts { total, succeeded, failed, waiting, reused }`、`items: AnalysisBatchUnitOutcome[]`（最多 200 项，按 `(asset_id, version_id, frame_key)` 排序）、`items_truncated: bool`。`items` 每项 `{asset_id, version_id, frame_key?, unit_id?, status:"succeeded"|"failed"|"waiting"|"stale", wait_reason?, error?: AnalysisUnitError, provider_id?, model?}`。`counts.total = succeeded + failed + waiting`（本批次实际排队的工作单元数），`counts.reused` 为复用既有有效结果的单元数。终态 `succeeded` 当且仅当 `succeeded == total`（含复用）；`partial` 为有成功且有失败/等待；`failed` 为无成功。
 - 会话隔离：admin 通道可见全部任务；data 会话只能查看自己创建的任务（`owner.kind = "session"` 且 `session_id` 等于自己）或库级可见任务（管理员创建，`library_visible = true`）。其他任务与不存在的任务统一 `not_found`，不泄露存在性，`details = {}`。
 - 错误：`not_found`、`unauthenticated`。
@@ -1121,9 +1156,10 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 ### 8.25 `assets.revert_metadata`
 
 - 通道：data（需 `metadata_write`）或 admin；写命令，支持幂等键、`dry_run` 与 `atomic`。
-- 参数 `RevertMetadataParams { dry_run?: bool, atomic?: bool, items: RevertMetadataItem[] }`（1–100 项）；每项 `{ asset_id, expected_metadata_revision, to_revision, fields? }`：
+- 参数 `RevertMetadataParams { dry_run?: bool, atomic?: bool, approval_id?: string, items: RevertMetadataItem[] }`（1–100 项）；每项 `{ asset_id, expected_metadata_revision, to_revision, fields? }`：
   - `to_revision` 必须满足 `1 <= to_revision < 当前 metadata_revision`；否则逐项 `invalid_request`（`field = "to_revision"`，`reason = "invalid_to_revision"`）。
   - `fields` 省略时回退全部描述性字段（固定顺序，含 `relations`，不含 `collections`）；提供时为 1–10 个可写描述性字段名（去重后按固定顺序处理），未知或不可回退的字段名（含 `collections`、`tags_add` 等）为逐项 `invalid_request`（`field = "fields"`，`reason = "unknown_field"`，`details.value` 指出取值）。
+- `approval_id` 规则同 §8.11：用于 §8.41 中 `assets.revert_metadata` 单项受限字段审批；`dry_run = true` 时提供返回 `invalid_request`（`field = "approval_id"`，`reason = "not_allowed_with_dry_run"`）。字段策略拒绝且 `approval_policy.restricted_field_approval = true`、非 `dry_run` 时，逐项错误追加 `approval_required`、`approval_action: "assets.revert_metadata"`、`approval_id`、`expires_at`（若未携带匹配审批）。携带匹配已批准审批重发成功后在同一权威事务消耗审批并于审计记录 `approval_id`。
 - 行为：按修订历史重建 `to_revision` 时各字段的权威值（修订 1 之前视为全部缺失），与当前值比较，仅有差异的字段构成变更。字段策略与人工值保护对将变化的字段同样生效（错误形状同 §8.11）。无差异时条目为 `unchanged`（`dry_run` 时 `would_unchanged`），不递增修订、不写历史/审计；有差异且 `dry_run = true` 时为 `would_update`，`changed_fields` 为将恢复的字段（按 §6.3 顺序模拟并回滚；对 `tags` 的显式回退同样接管晋升标签）；有差异且正式执行时写入新修订（`metadata_revision = 旧 + 1`），变更字段的 `field_sources` 为调用者来源（`review_status` 规则同 §8.11，`based_on_version_id` 取当前版本），历史条目记录各字段 before/after，审计命令 `assets.revert_metadata`（资源 `asset:<id>`，`detail = {previous_metadata_revision, to_revision, changed_fields}`），outbox `derived.metadata_stats`，事件 `asset.metadata_reverted {asset_id, metadata_revision, previous_revision, to_revision, changed_fields}`，并按文本向量策略调度受影响的文本向量。
 - 结果：`UpdateMetadataResult`（同形；`items[].skipped_fields` 不出现，`atomic` 回显）。
 - 逐项错误：`invalid_request`、`not_found`、`conflict`/`asset_not_active`、`stale_revision`、`out_of_scope`/`field_restricted`、`conflict`/`human_value_protected`；`atomic` 中止见 §6.2。
@@ -1300,6 +1336,431 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ```json
 {"protocol_version":"1","id":"r53","ok":true,"result":{"dry_run":false,"items":[{"asset_id":"018f4c2a-0000-7000-8000-000000000001","ok":true,"applied":true,"changed":true,"status":"purged","lifecycle":{"status":"purged"}}],"success_count":1,"failure_count":0,"status":"succeeded"}}
+```
+
+### 8.38 输出根与会话输出范围：`admin.output_root.*`
+
+仅 admin 通道；`add`/`remove`/`grant`/`revoke` 为写命令，支持幂等键与审计；`list` 只读。输出根是库外受管目录，只有人类管理员可登记、移除和授权；数据会话只能经 `session.info`/签发/列表看到不透明的 `output_root_ids`，看不到绝对路径。输出根与导入根相互独立，不共享表或授权。
+
+- `OutputRootInfo { root_id, path, label?, added_at }`（`path` 为规范化绝对路径；`root_id` 为小写 UUID；`label` 省略时省略字段）。
+- `admin.output_root.add`：参数 `AddOutputRootParams { path, label? }`，结果 `AddOutputRootResult { root: OutputRootInfo }`。`label` 若提供则 trim 后 1–128 字符，否则 `invalid_request`（`field = "label"`，`reason = "invalid_value"`）。幂等键检查先于文件系统校验：同键同参重放即使目录随后被删除仍返回原结果，同键异参返回 `conflict`（`idempotency_key_reused_with_different_params`）。
+  - `path` 校验：必须是绝对路径（相对路径、盘符相对路径拒绝 `invalid_request`，`field = "path"`，`reason = "not_absolute_or_missing"`）；必须存在且为目录（不存在或非目录 `not_absolute_or_missing` / `not_directory`）；必须可写（在目录内创建、写入、同步并删除唯一临时探针文件，失败返回 `invalid_request`，`reason = "not_writable"`）；必须 canonicalize 后仍为目录且自身不是符号链接；拒绝文件系统根（Unix `/`、Windows 盘符根，`reason = "path_not_allowed"`）；canonicalize 后的根路径与库目录、运行时目录之间不得存在任何包含关系（相等、位于其中或是其祖先均拒绝，`reason = "path_not_allowed"`）。Core 保存 canonicalize 后的绝对路径；重复规范路径返回 `conflict`（`reason = "output_root_exists"`，`details.root_id` 为既有根 ID）。
+  - 写审计 `admin.output_root.add`（资源 `output_root:<root_id>`，detail 含 `path`、`label?`）与事件 `output_root.added {root_id, label?}`。
+- `admin.output_root.list`：参数 `ListOutputRootsParams { session_id? }`。结果 `ListOutputRootsResult { roots: OutputRootInfo[] }`，按 `added_at` 升序、`root_id` 升序。提供 `session_id` 时只返回当前已授予该会话的输出根（`session_output_roots` 中仍存在者）；未知 `session_id` 返回 `not_found`。始终只返回管理员可见的绝对路径（仅 admin 通道可调用）。
+- `admin.output_root.remove`：参数 `{ root_id }`，结果 `RemoveOutputRootResult { root_id, removed: true }`。未知根 `not_found`。同一事务删除根行及其全部 `session_output_roots` 授权（级联），不删除根目录中的任何文件，不删除历史 `export_deliveries`/清单/审计记录，也不撤销已经进入终态的交付。对每个因级联失去授权的会话发 `session.output_scope_changed` 事件（`action = "revoked"`，`output_root_id` 为被移除根，`output_root_ids` 为该会话剩余授权根 ID）；写审计 `admin.output_root.remove`（detail 含 `root_id` 与被级联撤销的会话 ID 列表）与事件 `output_root.removed {root_id}`。同键重放返回原结果；新键重复移除返回 `not_found`。
+- `admin.output_root.grant` / `revoke`：参数 `{ session_id, root_id }`，结果 `OutputScopeResult { session_id, output_root_ids }`（按输出根 `added_at`、`root_id` 升序的当前有效授权根 ID）。会话不存在 `not_found`；会话已撤销 `conflict`（`reason = "session_revoked"`）；根不存在 `not_found`。`grant` 对已授权会话幂等成功（不修改授权时间、不追加审计/事件）；`revoke` 对未授权关系幂等成功（不追加审计/事件）。有实际变化时：`grant` 插入授权行（`granted_by_json` 为管理员主体），写审计 `admin.output_root.grant`（资源 `session:<session_id>`，detail 含 `root_id`）与事件 `session.output_scope_changed {session_id, output_root_id, action: "granted", output_root_ids}`；`revoke` 删除授权行，写审计 `admin.output_root.revoke` 与事件 `session.output_scope_changed {…, action: "revoked", …}`。仅 admin 通道可调用；data 会话不能直接授予/撤销输出根，只能经 §8.41 审批（`session.grant_output_root` / `session.revoke_output_root`）。
+- **导出 `relative_dir` 规则**（用于 §8.39）：
+  - 省略时 Core 生成单段 `shiori-export-<delivery_id>`（`delivery_id` 为小写 UUID，长度 50 字符）。提供时：非空、≤ 256 字符、按 `/` 分隔为 1–16 段、每段 1–64 字符；禁止空段、`.`、`..`、反斜杠 `\`、NUL、ASCII 控制字符（`< 0x20` 或 `0x7F`）、冒号 `:`、Windows 盘符前缀、首尾 `/`；任何段不得以保留前缀 `.shiori-` 开头（暂存/内部目录保留）；Windows 保留设备名（`CON`、`PRN`、`AUX`、`NUL`、`COM1`–`COM9`、`LPT1`–`LPT9`，ASCII 大小写不敏感，含带扩展名形式）拒绝。以上语法违反返回 `invalid_request`（`field = "relative_dir"`，`reason = "invalid_relative_dir"`）。
+  - 解析与安全校验：从已登记的规范根逐段解析；根路径必须仍存在、为真实目录（非符号链接）、canonicalize 后与登记路径一致，否则 `conflict`（`details.reason = "output_root_changed"`）。目标的现有父路径从根开始逐段检查：每一段若存在必须是真实目录且不能是符号链接；父目录必须存在（缺失 `invalid_request`，`field = "relative_dir"`，`reason = "parent_not_found"`；非目录 `parent_not_directory`；任何现有组件为符号链接 `invalid_request`，`reason = "symlink_not_allowed"`）；解析或规范化后必须仍位于根内且不经过父级逃逸，否则 `out_of_scope`（`details.reason = "target_outside_root"`），不泄露根外信息。目标目录本身不得存在（含悬空符号链接）；存在返回 `conflict`（`details.reason = "target_exists"`）。父目录与目标路径最后一次检查在预检、任务开始、暂存前与发布前重复执行（根路径未变/未成符号链接、父目录仍为真实目录、目标仍不存在）。
+  - 输出根授权与选择：`assets.export` 的 `root_id` 省略时，仅当调用会话当前**恰有一个**已登记且已授权输出根可自动选择；0 个返回 `out_of_scope`（`details.reason = "output_root_not_granted"`，无审批字段，因无可授权目标）；多于 1 个返回 `invalid_request`（`details.reason = "root_id_required"`，`details.available_root_ids` 列出当前已授权根 ID，按根顺序）；提供 `root_id` 但未登记或不存在返回 `out_of_scope`（`details.reason = "output_root_not_authorized"`，**不**自动创建审批）；已登记但未授予当前会话返回 `out_of_scope`（`details.reason = "output_root_not_granted"`）并按 §8.41 自动创建/复用 `session.grant_output_root` 审批（审批字段见 §8.41，`root_id` 为绑定目标）；admin 通道调用 `assets.export` 必须显式提供 `root_id`（省略返回 `invalid_request`，`reason = "root_id_required"`，`details.available_root_ids` 列出已登记根 ID）。会话或 admin 通过 `root_id` 成功后，任务记录中的 `root_id` 与 `target_relative_path` 为最终值，不在响应中返回绝对路径。
+
+CLI：`shiori output-root add|list|remove|grant|revoke` 直接调用对应方法（`list --session-id` 可选）；数据会话的输出根授权由管理员经 CLI/桌面管理页完成，AI 只能收到 `approval_id` 后等待人工批准。
+
+### 8.39 受控导出：`assets.export`、交付记录与处理器
+
+`assets.export` 通道 data（需 `full_content_write`）或 admin；写命令，支持幂等键；异步任务，返回 `queued`。导出不修改任何库内资产/版本；只增加交付记录、审计、outbox/index 代次事件。
+
+**参数 `ExportParams`**：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `root_id` | string? | 输出根 ID；data 省略时按 §8.38 规则自动选择；admin 必填 |
+| `relative_dir` | string? | 目标相对目录；省略生成 `shiori-export-<delivery_id>`；规则与校验见 §8.38 |
+| `spec` | `ExportSpec`? | 处理规格；省略等价 `{ "mode": "frames", "format": "png" }` |
+| `items` | `ExportItemRequest[]` | 1–100 项，每项 `{ asset_id, version_id? }`；逐项顺序即清单 `items[]` 顺序 |
+
+`ExportSpec`：
+
+```ts
+{
+  mode?: "frames" | "source_files";   // 默认 "frames"
+  format?: "png";                     // 默认 "png"；v1 仅接受 "png"
+  selection?: {
+    scope?: "sequence" | "frames" | "all";
+    sequence?: string;
+    frame_keys?: string[];
+  };
+}
+```
+
+- `format` 省略或 `"png"`；其他值 `invalid_request`（`field = "spec.format"`，`reason = "unsupported_format"`）。`selection` 仅允许 `mode = "frames"`；`mode = "source_files"` 提供 `selection` 返回 `invalid_request`（`field = "spec.selection"`，`reason = "not_allowed_for_mode"`）。`mode` 为其他值 `invalid_request`（`field = "spec.mode"`，`reason = "invalid_value"`）。
+- 每项资产状态：不存在或已清除 `not_found`（已清除可带 `details.reason = "asset_purged"`）；资产处于 `trashed` 返回 `conflict`（`details.reason = "asset_not_active"`）；`version_id` 提供时必须存在且属于该资产，否则 `not_found`；省略时绑定提交时的当前版本（记为 `bind_current = true`），并记录冻结的 `version_id`。显式 `version_id` 可为历史或当前版本，内容不可变。
+- 预检在提交事务前对全部条目执行，任一失败不创建任务/交付记录也不写幂等结果（返回请求级错误，`details` 可带 `item_index`、`asset_id`）：
+  - `mode = "frames"`：按每项绑定的不可变版本解析选择。`selection.scope` 省略时：版本有序列则为 `sequence`，否则为 `all`。`scope = "sequence"`：`sequence` 省略时按默认序列规则（`default` 否则第一条）；不存在返回 `not_found`（`details.reason = "sequence_not_found"`）；版本无序列 `invalid_request`（`field = "spec.selection.scope"`，`reason = "sequence_not_available"`）；`frame_keys` 不允许（`reason = "field_not_allowed"`）；所选帧键为序列 `frames` 按首次出现去重的顺序（保留空帧；重复播放帧只输出一份）。`scope = "all"`：选择 FrameMap 全部槽位按 `index` 升序（含空槽）；`sequence`/`frame_keys` 不允许。`scope = "frames"`：`frame_keys` 必填、非空、不重复、每项为非空字符串且 ≤ 128 字符，最多 1024 个（`minItems`/去重/未知键：`invalid_request`，`field = "spec.selection.frame_keys"`，`reason = "empty_frame_keys"` / `"duplicate_frame_key"` / `"unknown_frame_key"`，details 带 `frame_key`；`sequence` 不允许）；顺序为请求给定顺序。任一选择产生超过 1024 个唯一帧 `invalid_request`（`reason = "item_frame_limit_exceeded"`，`max_frames = 1024`）。
+  - `mode = "source_files"`：输出为版本完整 `file_refs`（顺序与版本 `file_refs` 一致；v1 要求所有文件 MIME 为 `image/png`，否则该项 `unsupported_type`）；每项文件数计入输出数。
+  - 限制：`items` 长度按 §6.3 批量上限 1–100；每项帧数 ≤ 1024；整个任务输出文件总数 ≤ 4096（`invalid_request`，`reason = "output_count_limit_exceeded"`，`max_outputs = 4096`）；单输出文件 ≤ 67,108,864 字节（64 MiB，`invalid_request`，`reason = "output_file_too_large"`，`max_bytes = 67108864`；`source_files` 可在预检判定，`frames` 编码后在任务内判定）；全部输出总字节 ≤ 536,870,912 字节（512 MiB，`reason = "export_total_bytes_limit_exceeded"`）。预检能确定的限制在提交前拒绝；编码后才能确定的限制在 Worker 阶段按项失败并触发全有或全无中止（见下）。
+  - `root_id`/`relative_dir` 校验与目标存在性按 §8.38；目标已存在或与已有 `(root_id, target_relative_path)` 交付记录冲突返回 `conflict`（`details.reason = "target_exists"`）。幂等键检查先于目标存在性/文件系统校验（§6.1）。
+  - processor 固定为内置 `{ "id": "shiori-export-frames", "version": "1" }`（`mode` 两种模式共用）。
+- **结果 `ExportSubmitResult`**（不包含绝对目标路径）：
+
+```ts
+{
+  job_id: string;
+  delivery_id: string;
+  status: "queued";
+  root_id: string;
+  target_relative_path: string;
+  processor: { id: string; version: string };
+  items: [{
+    index: u32;
+    asset_id: string;
+    version_id: string;
+    asset_class: string;
+    output_count: u32;      // 计划输出数：唯一选中帧数或 file_refs 数
+    output_bytes?: u64;     // 仅 source_files 模式为文件字节之和；frames 省略
+  }];
+}
+```
+
+- **交付记录**：提交在短事务写入 `export_deliveries`（`status = "queued"`、`owner_kind`/`owner_session_id`、`root_id`、`target_relative_path`、仅内部保存的 `target_path`、`processor_id`/`processor_version`、`item_count`、`output_count = 0`、`total_bytes = 0`）与 `export_delivery_items`，同时持久化 `kind = "export_assets"` 的 queued 任务（管理员创建时 `owner = admin`、`library_visible = true`；数据会话创建时 `owner = session`、`library_visible = false`；`progress.total` 为 `items` 数），写审计 `assets.export`（资源 `delivery:<delivery_id>`，detail 含 `job_id`、`root_id`、`target_relative_path`、`item_count`、`mode`、`selection`）。导出不改变库内权威资产/版本/索引，`index_generation` 不变。`job.updated` 事件按 §7.4 发出。
+- **处理器 `shiori-export-frames` v1**：
+  - `frames` 模式：每个唯一选中帧输出一张 straight-alpha RGBA8 PNG，尺寸为帧未裁边显示尺寸 `U`；`rotated`/`trim`/`source_size` 按 §9.3 烘焙到帧画布，`pivot` 仅写入清单；空帧输出全透明 RGBA8 画布（全 0 字节）；编码为无辅助块 PNG（仅 `IHDR`/`IDAT`/`IEND`，无时间戳/文本/其他 ancillary chunk），同一输入与处理器版本输出字节确定；帧画布 `pixel_sha256` 按 §9.3 计算。输出路径：`items/{index:04}/frames/f{zero_pad(o, w)}.png`，其中 `index` 为请求项下标（0 起始，4 位十进制），`o` 为该项唯一选中帧按首次出现顺序的 0 起始输出序号（`scope = "sequence"` 按序列播放首次出现去重；`all` 按槽位顺序；`frames` 按请求顺序），`n` 为该项输出文件数，`w = max(2, decimal_digits(n - 1))`（`n = 1` 时 `w = 2`，文件名 `f00.png`）。
+  - `source_files` 模式：完整复制版本每个 `file_refs` 的 Blob 字节（不重编码、不重采样），保留角色/序号与哈希；输出路径 `items/{index:04}/source/file-{file_ref_index:04}.png`，`file_ref_index` 为版本 `file_refs` 顺序的 0 起始下标（固定 4 位十进制）。
+  - Worker 只向任务专用派生目录写入候选产物与内部描述；不写目标输出根。
+- **清单与 Core 核对**：Core 不信任 Worker 生成的清单或元数据，按权威版本快照重建 `ExportManifest v1`（§9.4）并逐项核对：输出文件存在且为普通文件（非符号链接）、相对路径与布局预期一致、字节大小与 SHA-256 匹配；`frames` 模式解码 PNG 为 RGBA8 并核对尺寸等于 `display_size`、像素 `pixel_sha256` 等于权威帧摘要、PNG 不含 ancillary chunk；`source_files` 模式字节 SHA-256 等于版本 FileRef 的 `blob_sha256`。任一不符该项失败为 `invalid_request`（`details.reason = "output_verification_failed"`，附项下标、预期路径与字段）。
+  - `manifest.params` 为规范化对象：`frames` 模式 `{"format":"png","mode":"frames","selection":{"scope":"sequence","sequence":"<解析后的序列名>"}}` 或 `{"scope":"all"}` 或 `{"scope":"frames","frame_keys":[...请求顺序]}`；`source_files` 模式 `{"format":"png","mode":"source_files"}`。对象键在清单字节中按 UTF-8 字节序排序。
+  - `manifest.items` 顺序与请求 `items` 一致，每项内嵌 §9.4 完整的 `source`、`source_files`、`frame_map`、`sequences`、`processor`、`outputs`；`frame_map` 与 `sequences` 始终完整反映该版本（不因选择而缩减），帧/序列指纹与像素摘要按 §9.3/§9.4 计算。`outputs` 按项下标升序、项内输出顺序排列，每项 `index` 为跨全部项连续 `0..m-1` 的输出序号。每项输出字段：
+    - `path`：上述相对路径；`mime = "image/png"`；`size_bytes`/`sha256` 为实际发布产物字节的大小与哈希。
+    - `source_file`：`frames` 模式为该帧的 `{role, ordinal?}`（ordinal 为 0 时省略）；`source_files` 模式为该输出对应 FileRef 的 `{role, ordinal?}`。
+    - `frame_key`：`frames` 模式必填，等于该输出对应的帧键；`source_files` 模式省略。
+    - `sequence`/`position`：仅 `frames` 模式且 `selection.scope = "sequence"` 时提供，`sequence` 为解析后的序列名，`position` 为该帧键在该序列播放列表中的首个 0 起始位置；`scope = "all"`/`"frames"` 或 `source_files` 模式省略。
+  - 清单字节规范化：UTF-8、对象键按 UTF-8 字节序升序、无多余空白、无末尾换行、数组保持所列顺序、数字为有限 IEEE-754 值的最短往返十进制表示（整数值不带 `.0`）；`manifest_sha256 = sha256(manifest.json 字节)`、`manifest_size_bytes = 字节数`。清单文件位于交付根 `manifest.json`，**不列入** `outputs`，且最后写入/发布作为完成标记。
+- **Worker 结果**：`JobView.result = {"export_assets": ExportJobResult}`：
+
+```ts
+{
+  delivery_id: string;
+  root_id: string;
+  target_relative_path: string;
+  manifest_sha256: string;
+  manifest_size_bytes: u64;
+  items: [{
+    index: u32;
+    asset_id: string;
+    version_id: string;
+    ok: bool;
+    status: "succeeded" | "failed";
+    output_count: u32;       // 成功项为实际核对通过的输出数；失败项为 0
+    output_bytes: u64;       // 成功项为实际输出字节之和；失败项为 0
+    error?: ApiError;
+  }];
+  success_count: u32;
+  failure_count: u32;
+  aborted: bool;
+}
+```
+
+`aborted = true` 时 `manifest_sha256` 为空字符串、`manifest_size_bytes = 0`；`items` 保留已核对成功项的结果与失败项的 `error`。
+
+- **全有或全无发布**：Worker 逐项生成/复制并核对；任一必需 item 失败（版本/资产状态或发布前检查失败、处理器失败、输出校验失败、限制超限、目标冲突等）令 `aborted = true`，不发布任何目标文件或 `manifest.json`；交付记录置 `failed`（`failed_at`、`error_json` 记录失败原因，`output_count = 0`、`total_bytes = 0`、清单字段为空），任务终态 `failed`（`error.code = "job_failed"`，`details.job_id` 与稳定 `reason`：逐项失败为 `item_failed`，发布前复核失败为 `session_revoked`/`session_expired`/`capability_required`/`output_root_not_granted`/`output_root_changed`/`target_exists`，崩溃恢复核对不一致为 `target_mismatch`，非预期异常为 `internal`），写审计 `assets.export.publish`（结果 error）与事件 `export.failed`。全部项成功且发布完成后 `aborted = false`，交付 `delivered`，任务 `succeeded`，`manifest_*`/`output_count`/`total_bytes` 为最终值，写审计 `assets.export.publish`（结果 ok，detail 含 `manifest_sha256`、`manifest_size_bytes`、`output_count`、`total_bytes`）与事件 `export.delivered`。任何情况下任务状态不使用 `partial`。
+- **发布前复核与暂存**：
+  1. Worker 产物核对通过后，Core 在内存/派生区构建最终清单字节并保存到交付记录（状态仍 `running`，写入 `manifest_schema = "shiori-export-manifest-v1"`、`manifest_sha256`、`manifest_size_bytes`、`manifest_json` 与逐项结果），随后在目标父目录内创建同文件系统暂存目录 `.shiori-export-<delivery_id>.tmp`（不得预先存在；若存在且不是自身残留按失败处理）。
+  2. 将全部输出文件按相对路径复制到暂存目录，逐文件回读校验大小与 SHA-256 并 fsync；最后写入 `manifest.json` 并回读校验其规范字节与 `manifest_sha256`；fsync 暂存目录。
+  3. 发布前重新校验：会话（若 `owner_kind = session`）必须仍 `active`、当前档位仍满足 `full_content_write`；输出根仍存在、已授权且规范路径未变/未成符号链接；目标父目录仍为真实目录且目标不存在。任一不满足则中止（不发布，清理暂存；失败原因写入任务 `error.details.reason`：`session_revoked`、`session_expired`、`capability_required`、`output_root_not_granted`、`output_root_changed`、`target_exists`），交付 `failed`。
+  4. 以平台抽象的**原子不覆盖目录改名**将 `.shiori-export-<delivery_id>.tmp` 改名为目标目录（Linux `renameat2(RENAME_NOREPLACE)` 等价语义，Windows 不覆盖目标的原子移动；目标已存在时失败为 `target_exists`，绝不覆盖既有目录/文件）。成功后提交交付 `delivered`、审计、事件与任务结果；清理任务派生目录。
+- **发布前状态复核的失败归属**：Worker 逐项处理时再次检查资产仍 `active`（`trashed` → 该项 `conflict`/`asset_not_active`；`purged`/不存在 → `not_found`）；仅对 `bind_current = true` 的项检查当前版本仍等于绑定版本，变化则该项失败 `stale_version`（`details.current` 含 `asset_id`、`current_version_id`、版本摘要）；显式 `version_id` 的不可变历史版本不受后续换版影响。
+- **重试、恢复与崩溃窗口**：任务意外 I/O/内部失败按 §7.4 最多尝试 3 次。若重启/重试时目标不存在：清理残留 `.shiori-export-<delivery_id>.tmp`（仅当匹配本交付且目标不存在的前提下）与任务派生目录后重建。若目标已存在且交付记录为 `running`（即已保存 `manifest_sha256` 的交付中窗口）：Core 检查目标 `manifest.json` 的规范字节 SHA-256 等于记录值且 `outputs` 全部文件存在、大小与哈希匹配——一致则补记 `delivered`、写完成审计/事件与任务结果；不一致（含目标缺少清单、清单/产物哈希不符）将交付与任务置 `failed`（`details.reason = "target_mismatch"`），不修改既有目标目录。若目标在预检后已被其他进程创建而本交付尚无已保存清单：按 `target_exists` 失败且不触碰目标。成功/失败/取消后清理任务派生目录与暂存；`admin.maintenance.gc`/自动维护按 §7.2 清理过期/终态暂存（`GcResult.removed_export_staging?`）。
+- **并发与幂等**：`(root_id, target_relative_path)` 唯一约束保证同一目标不产生两条交付；提交事务内再次检查冲突。并发同幂等键同参串行返回同一 `delivery_id`/`job_id`；同键异参 `conflict`（`idempotency_key_reused_with_different_params`）。
+- **错误**：`invalid_request`（参数、选择、限制、根选择多个/必需、路径语法）、`not_found`（资产/版本/序列/根）、`out_of_scope`（输出根未授权/不可用）、`conflict`（资产非活跃、目标已存在、输出根变化、幂等异参）、`capability_required`、`rate_limited`（批量/请求配额）、`internal`。逐项预检失败在提交前返回请求级错误并不建任务。
+
+**交付记录查询**：
+
+- `deliveries.list`：通道 data/admin；最低档位 `read_only`；只读。参数 `DeliveriesListParams { status?: "queued"|"running"|"delivered"|"failed", root_id?, limit?: u32, cursor?: string }`；`limit` 默认 50，范围 1–200。结果 `DeliveriesListResult { deliveries: DeliverySummary[], next_cursor?, has_more }`。排序 `created_at` 降序、`delivery_id` 升序；游标不透明并绑定 `status`、`root_id`、`limit`，不匹配 `invalid_request`（`reason = "invalid_cursor"`）。可见性：admin 通道全部；data 会话仅自己创建（`owner_kind = "session"` 且 `owner_session_id` 为自己）或管理员创建且 `library_visible = true` 的交付；不可见与不存在统一 `not_found`（列表直接过滤，不泄露）。**任何响应/错误都不包含 `target_path` 绝对路径**，只含 `root_id` 与 `target_relative_path`。
+- `DeliverySummary`：`delivery_id`、`job_id`、`status`、`root_id`、`target_relative_path`、`manifest_schema?`、`manifest_sha256?`、`manifest_size_bytes?`、`processor: {id, version}`、`item_count`、`output_count`、`total_bytes`、`created_at`、`started_at?`、`delivered_at?`、`failed_at?`、`error?`（`ApiError`，失败时给出）。`manifest_schema`/`manifest_sha256`/`manifest_size_bytes` 仅在 `delivered` 时出现；`item_count` 为请求项数。
+- `deliveries.get`：参数 `DeliveriesGetParams { delivery_id, include_manifest?: bool }`（默认 `false`）；结果 `DeliveryView { delivery: DeliverySummary, manifest_json?: string }`。`include_manifest = true` 且交付 `delivered` 时 `manifest_json` 为已发布 `manifest.json` 的规范 JSON 字符串（UTF-8、与 `manifest_sha256` 对应；未交付或失败时省略）；其他情况不返回清单。不可见/不存在统一 `not_found`（`details = {}`）。
+- CLI：`shiori export create --items <JSON_OR_FILE> [--root-id ID] [--relative-dir PATH] [--spec <JSON_OR_FILE>] [--wait] [--idempotency-key KEY]`、`shiori export list [--status ...] [--root-id ID] [--limit N] [--cursor C]`、`shiori export get --delivery-id ID [--include-manifest]`。桌面端在任务/活动页展示交付状态与逐项结果，并提供导出入口（输出根管理与授权在管理/会话页）。
+
+### 8.40 另存为新资产：`assets.save_as`
+
+通道 data（需 `full_content_write`）或 admin；显式命令，**不是** MCP 工具（工具面保持 15 个）；写命令，支持幂等键；异步任务，返回 `queued`。原资产及其所有版本、元数据、位置、生命周期保持不变；成功后资产数 +1。
+
+**参数 `SaveAsParams`**：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `asset_id` | string | 必填；来源资产必须是 `active` |
+| `version_id` | string? | 省略绑定提交时当前版本（`bind_current = true`）；提供时必须属于该资产（历史版本也允许，`bind_current = false`） |
+| `selection` | `SaveAsSelection`? | 省略时默认规则见下 |
+| `placement` | `Placement`? | 新资产初始位置，默认 `{"path":"/"}`；非根路径在活跃资产间唯一 |
+| `metadata` | object? | 初始描述性元数据，仅 9 个字段；不得含 `relations`/`collections`/`tags_add` 等 |
+| `delivery_id` | string? | 可选，记录来源交付；与 `delivery_item_index` 必须同时提供或同时省略 |
+| `delivery_item_index` | u32? | 来源交付项下标（0 起始）；必须落在该交付 `items` 范围内 |
+
+`SaveAsSelection`：
+
+```ts
+{
+  scope?: "sequence" | "frames" | "all";
+  sequence?: string;
+  frame_keys?: string[];
+  timing?: {
+    fps?: number;
+    frame_durations_ms?: u32[];
+    loop: boolean;
+    pivot?: { x: i32; y: i32 };
+  };
+}
+```
+
+- **选择解析与默认规则**：
+  - `selection` 省略或 `scope` 省略时：版本存在序列则为 `scope = "sequence"`（默认序列）；静态图/无序列则为 `scope = "all"`。
+  - `scope = "sequence"`：`sequence` 省略按默认序列规则（`default` 否则第一条）；指定名称不存在 `not_found`（`details.reason = "sequence_not_found"`）；版本无序列 `invalid_request`（`field = "selection.scope"`，`reason = "sequence_not_available"`）。继承该序列的完整帧列表（**保留重复帧与空帧**）、`fps` 或 `frame_durations_ms`、`loop`、可选 `pivot`；`frame_keys` 与 `timing` 不允许（`invalid_request`，`reason = "field_not_allowed"`）。结果为单一序列，名称沿用所选序列名。
+  - `scope = "frames"`：`frame_keys` 必填、非空、不重复、每项非空 ≤128 字符且存在于源版本 FrameMap（`empty_frame_keys` / `duplicate_frame_key` / `unknown_frame_key`），最多 1024；`sequence` 不允许。新序列帧列表按 `frame_keys` 请求顺序。`timing` 规则：若提供则必须且只能提供 `fps`（有限、`>0`、`≤1000`）或 `frame_durations_ms`（与 `frame_keys` 等长、每项 `>0`）之一，`loop` 必填，`pivot` 可选；若省略 `timing`，仅当源版本存在默认序列且该默认序列使用 `fps` 时继承其 `fps`、`loop` 与可选 `pivot`；否则 `invalid_request`（`field = "selection.timing"`，`reason = "timing_required"`）。新序列名为 `"default"`。
+  - `scope = "all"`：`sequence`、`frame_keys`、`timing` 不允许。`frame_sequence` 版本输出全部 FrameMap 槽位（含空槽，保持原槽位顺序与帧键）及全部 Sequence（名称、帧列表含重复/空帧、计时、循环、pivot、`default_sequence` 全部保留）；`static_image` 版本输出单个 `single` 帧。此模式无单序列选择。
+  - 选择解析在提交时完成并存入任务/交付（冻结的源版本不可变），Worker 重新核对源版本与解析结果。
+- **提交前预检**（任一失败不建任务、不写幂等结果）：来源资产不存在/已清除 `not_found`（已清除可带 `asset_purged`）；`trashed` `conflict`（`asset_not_active`）；`version_id` 不存在/不属于该资产 `not_found`；选择校验如上；`placement.path` 非法 `invalid_request`（`field = "placement.path"`，`reason = "invalid_placement_path"`），非根路径已被其他活跃资产占用 `conflict`（`reason = "placement_conflict"`，`details.current_asset_id`、`placement`）；`metadata` 仅允许 `title`、`summary`、`description`、`category`、`series`、`applicable_scenes`、`avoid_scenes`、`notes`、`tags`，出现 `relations`/`collections` 或其他只读/未知字段返回 `invalid_request`（`field`、`reason = "field_not_writable"`），类型/长度限制同 §8.11（`tags` 归一化与 trim 同 §7.1）；`delivery_id`/`delivery_item_index` 只出现一个返回 `invalid_request`（`missing_field`），交付不存在或对调用者不可见 `not_found`（可见性规则同 §8.39），交付状态非 `delivered` 返回 `conflict`（`details.reason = "delivery_not_delivered"`），下标越界 `invalid_request`（`field = "delivery_item_index"`，`reason = "out_of_range"`），该交付项记录的 `asset_id`/`version_id` 与本次绑定的来源资产/版本不一致返回 `invalid_request`（`field = "delivery_item_index"`，`reason = "delivery_item_mismatch"`）。
+- **结果与任务**：提交结果 `SaveAsSubmitResult { job_id, status: "queued" }`。任务 `kind = "save_as"`，管理员创建时 `owner = admin`、`library_visible = true`，数据会话创建时 `owner = session`、`library_visible = false`；`progress.total = 1`；任务结果 `JobView.result = {"save_as": SaveAsJobResult}`：
+
+```ts
+{
+  asset_id: string;
+  version_id: string;
+  asset_class: "static_image" | "frame_sequence";
+  source_asset_id: string;
+  source_version_id: string;
+  frame_count: u32;             // 新版本 FrameMap 槽位数
+  file_count: u32;              // 新版本 file_refs 数
+  created_blob_count: u32;      // 新写入的 Blob 数（已存在同内容 Blob 不计）
+  total_bytes: u64;             // 新版本全部文件字节之和
+}
+```
+
+- **Worker 行为**：
+  1. 重新核对来源资产仍 `active`（`trashed` → 任务失败 `job_failed` `details.reason = "asset_not_active"`；`purged`/不存在 → `details.reason = "asset_purged"`/`"not_found"`）、绑定版本仍存在；仅当 `bind_current = true` 且当前版本已变化时任务失败（`details.reason = "stale_version"`，附 `details.current = {asset_id, current_version_id, version}`）。显式历史版本 `bind_current = false` 不因换版失败。位置冲突在创建事务前复核（`placement_conflict`）。
+  2. 按选择与源版本生成每帧独立 PNG 文件：每帧画布为 straight-alpha RGBA8、尺寸为未裁边显示尺寸 `U`（§9.3；`rotated`/`trim`/`source_size` 烘焙；空帧全透明）；PNG 无辅助块、同一输入与处理器版本字节确定。帧内像素 `pixel_sha256` 与 §9.3 一致。逐文件走现有 Blob 暂存、校验、原子重命名流程（§7.2），相同字节复用既有 Blob；`created_blob_count` 只计新写入的 Blob。技术事实按每个新文件的实际解码像素重新计算（`source_width`/`source_height` 等于 `U`，`has_alpha_channel = true`，`transparent_pixel_count`/`is_fully_opaque` 按像素；版本级技术事实取 `primary` 文件）。
+  3. 构造新资产与新版本（`version_number = 1`，`origin = "import"`，`created_by` 为调用者）：
+     - 结果为静态单帧（`scope = "all"` 且源版本为 `static_image`）时：`asset_class = "static_image"`，FrameMap `mode = "single"`、唯一槽位 `f00`（完整图），无 Sequence；`file_refs` 仅一个 `primary` 文件，名称 `frame-0000.png`，`mime = "image/png"`。
+     - 其余结果为 `asset_class = "frame_sequence"`，FrameMap `mode = "files"`：唯一选中帧键按首次出现顺序作为新槽位（保留源帧键；`scope = "sequence"` 为所选序列中首次出现的唯一帧键；`scope = "all"` 为全部原槽位顺序；`scope = "frames"` 为请求顺序）。每个槽位对应一个独立 PNG FileRef：第 0 个槽位使用 `role = "primary"`（ordinal 0），其余使用 `role = "attachment"`，ordinal 为 0 起始顺序分配（槽位 i ≥ 1 对应 attachment ordinal `i - 1`）；文件显示名 `frame-{i:04}.png`（i 为 0 起始槽位序号）。每帧 `rect = {x:0, y:0, width:U.width, height:U.height}`（等于对应文件尺寸），`empty` 沿用源帧的 `empty`，`pivot` 若源帧有则保留，`rotated`/`trim`/`source_size` 省略（已烘焙进 PNG）。FileRef 顺序为 `primary` 在前，其余按槽位顺序。
+     - Sequence：`scope = "sequence"` 仅包含所选序列（名称、完整播放列表含重复/空帧、计时、循环、pivot 均继承，`default_sequence` 为该序列名）；`scope = "frames"` 仅包含名为 `"default"` 的序列（帧列表 = 请求 `frame_keys`，计时按解析后的 timing，`default_sequence = "default"`）；`scope = "all"` 保留源版本全部序列及其播放语义，`default_sequence` 沿用源版本规则。禁止空序列；空帧可被序列引用。
+     - `FileRef.technical_facts` 与版本级 `technical_facts` 按每个新文件实际 PNG 计算。
+  4. 元数据与来源：`metadata_revision = 1`，修订历史含修订 1 条目（source 为调用者来源：AI 会话 `ai`/`unreviewed`，人类会话 `human`/`accepted`，admin `admin`/`accepted`；`based_on_version_id = new_version_id`；`changes` 按固定字段顺序列出提供字段，可为空数组）。`metadata.fields` 只含提供的字段；`relations` 始终包含 `{kind: "derived_from", asset_id: source_asset_id}`（按关系排序规则保存；若源资产与调用者提供元数据无关，不重复）；`tags` 按 §7.1 归一化。`field_sources.relations` 记录调用者来源（同上规则）；未提供且非派生的字段无来源。写入 `asset_derivations`：`child_asset_id = new_asset_id`、`source_asset_id`、`source_version_id`（绑定的不可变版本）、`selection_json`（规范化选择：`scope`、解析后的 `sequence?`、`frame_keys?`（scope frames）、解析后的 `timing?`（scope sequence/frames；all 省略））、`processor_id = "shiori-save-as"`、`processor_version = "1"`、`params_json = {"format":"png"}`、可选 `source_delivery_id`/`source_delivery_item_index`、`created_at`。不修改源资产或其元数据/关系。
+  5. 权威事务（全部或回滚）：创建 Asset、初始 Version/FileRef/技术事实/FrameMap/Sequence/summary、元数据修订 1/历史/字段来源、`derived_from` 关系、`asset_derivations`、任务条目结果、审计 `assets.save_as.commit`（资源 `asset:<new_asset_id>`，detail 含 `job_id`、`source_asset_id`、`source_version_id`、`version_id`、`selection`、`frame_count`、`file_count`、`created_blob_count`、`source_delivery_id?`/`source_delivery_item_index?`）、outbox（`derived.version_stats`、`derived.preview`、`derived.metadata_stats`）、事件 `asset.created`（含 `asset_id`、`version_id`、`asset_class`、`source_asset_id`、`source_version_id`）并递增 `index_generation`。事务提交前若位置被其他活跃资产占用则失败 `placement_conflict`。失败不创建资产/版本/关系，遗留孤立 Blob 由 GC 清理；重复/重试通过任务条目结果与 Blob 幂等只创建一次。
+  - 提交审计 `assets.save_as`（资源 `asset:<source_asset_id>`，detail 含 `job_id`、`source_version_id`、`selection`、`placement`、`has_metadata`）；提交阶段记录幂等结果，重试同键同参返回同一 `job_id`（即使任务已终态）。
+  - 错误（提交阶段请求级）：`invalid_request`、`not_found`、`conflict`（`asset_not_active`/`placement_conflict`/`delivery_not_delivered`）、`capability_required`、`rate_limited`。任务失败：`job_failed`，`details` 含 `job_id` 与 `reason`（`stale_version`、`asset_not_active`、`asset_purged`、`not_found`、`placement_conflict`、`internal`）。
+- CLI：`shiori asset save-as --asset-id ID [--version-id VID] [--selection <JSON_OR_FILE>] [--placement PATH] [--metadata <JSON_OR_FILE>] [--delivery-id ID --delivery-item-index N] [--wait] [--idempotency-key KEY]`。桌面整理页与导出后入口可发起另存并展示来源关系/derivation。
+
+### 8.41 人工审批：`approval.request`、`admin.approval.*` 与策略
+
+审批用于超出自动授权或策略阈值的操作：提档、扩大/撤销输出范围、受限字段写入、超过阈值的批量删除、管理员输出根调整与提前物理清除。审批绑定请求者主体、动作、规范化参数、目标与当前状态预览摘要；**AI/数据会话只能提交请求或依赖拒绝时返回的 `approval_id`，不能批准、执行或撤销**；所有 `admin.approval.*` 仅 admin 通道可用，data 通道调用返回 `capability_required`（`details.required_channel = "admin"`）。管理员直接调用对应 `admin.*` 方法保留人类最高权限，但同样强制写审计。
+
+**策略**：`settings` 键 `approval_policy`（schema v14 默认写入）：
+
+```json
+{"bulk_delete_threshold":10,"approval_ttl_seconds":3600,"restricted_field_approval":true,"max_pending_per_session":20}
+```
+
+- `admin.approval.policy.get`：参数 `{}`，结果 `ApprovalPolicy {bulk_delete_threshold, approval_ttl_seconds, restricted_field_approval, max_pending_per_session, updated_at?}`。
+- `admin.approval.policy.set`：参数 `{bulk_delete_threshold?, approval_ttl_seconds?, restricted_field_approval?, max_pending_per_session?}`（省略字段保持当前值；`bulk_delete_threshold` 0–1000 整数；`approval_ttl_seconds` 60–86400；`max_pending_per_session` 1–100；越界/非法 `invalid_request`，`field` 指出字段，`reason = "out_of_range"`/`"invalid_type"`）。结果同 `ApprovalPolicy`；相同值重复设置幂等（不改 `updated_at`、不追加审计）；有变化时写 `updated_at`、审计 `admin.approval.policy.set`（detail 前后值）并支持幂等键。仅 admin。
+
+**请求方法 `approval.request`**：通道 data/admin；最低档位 `read_only`（按动作校验实际权限与参数）；写命令，支持幂等键与 `dry_run` 不允许（提供即 `invalid_request`）。参数 `ApprovalRequestParams { action, params, target_session_id? }`。返回 `ApprovalView`（新建或复用的 pending 审批）。动作与适用身份：
+
+| 动作 `action` | 可请求通道/身份 | 规范化 `params` | `preview` 快照 | 执行方式 |
+|---|---|---|---|---|
+| `session.set_tier` | data（仅自身会话、仅提档）或 admin | `{session_id, tier}`（`tier` 必须严格高于当前档位） | `{session_id, status, current_tier, requested_tier}`，要求会话 `active` | `admin.approval.execute` → `admin.session.set_tier` |
+| `session.grant_output_root` | data（仅自身、需 `full_content_write`）或 admin | `{session_id, root_id}`；根必须已登记且当前未授权（已授权 → `invalid_request`/`approval_not_required`） | `{session_id, session_status, root_id, root_path, granted: false}`，会话 `active` | `admin.approval.execute` → `admin.output_root.grant` |
+| `session.revoke_output_root` | data（仅自身）或 admin | `{session_id, root_id}`；根必须已登记且当前已授权（未授权 → `invalid_request`/`approval_not_required`） | `{session_id, session_status, root_id, root_path, granted: true}`，会话 `active` | `admin.approval.execute` → `admin.output_root.revoke` |
+| `output_root.add` | 仅 admin | `{path, label?}`（`path` 已 validate/canonicalize 并写入规范化参数） | `{canonical_path, label?, exists: true, writable: true, overlaps_library: false}` | `admin.approval.execute` → `admin.output_root.add` |
+| `output_root.remove` | 仅 admin | `{root_id}`，根必须存在 | `{root_id, path, exists: true}` | `admin.approval.execute` → `admin.output_root.remove` |
+| `admin.retention.purge` | 仅 admin | `{items:[{asset_id, expected_version?}]}`（1–100，`dry_run` 不允许） | `{items:[{asset_id, lifecycle, current_version_id?}]}`（按请求中唯一资产首次出现顺序，`lifecycle` 为 `active`/`trashed`） | `admin.approval.execute` → `admin.retention.purge` |
+| `assets.trash` | data（需 `full_content_write`）；admin 请求返回 `approval_not_required` | `{items:[{asset_id, expected_version?}]}`（原始顺序保留，允许重复；`dry_run` 不允许） | `{planned_changes, items:[{asset_id, state, current_version_id?}]}`（唯一资产首次出现顺序；`state` 为 `active`/`trashed`/`purged`/`missing`） | 绑定请求重发 `assets.trash`（带 `approval_id`），成功后同事务 consume |
+| `assets.update_metadata` | data（需 `metadata_write`）；admin 请求返回 `approval_not_required` | 单项 `{items:[{asset_id, expected_metadata_revision, expected_version?, mode, patch}]}`（`mode` 默认 `merge`；省略 `dry_run`/`atomic`） | 见下：资产版本/修订/生命周期与受限字段策略 | 绑定请求重发 `assets.update_metadata`（带 `approval_id`），成功后同事务 consume |
+| `assets.revert_metadata` | data（需 `metadata_write`）；admin 请求返回 `approval_not_required` | 单项 `{items:[{asset_id, expected_metadata_revision, to_revision, fields?}]}`（`fields` 按固定字段顺序规范化） | 同上 | 绑定请求重发 `assets.revert_metadata`（带 `approval_id`），成功后同事务 consume |
+
+- 认证/权限与动作参数不满足时返回对应错误：管理员专属动作由 data 通道请求返回 `capability_required`（`details.required_channel = "admin"`，附 `action`）；档位不足按 §4 返回 `capability_required`；`session_id` 非自身（data 请求者）返回 `out_of_scope`（`details.reason = "target_session_mismatch"`）；`target_session_id` 若提供：会话动作必须等于 `params.session_id`，其他动作不允许，违反返回 `invalid_request`（`field = "target_session_id"`，`reason = "invalid_value"`/`"field_not_allowed"`）；其他参数校验复用对应动作方法的规则与错误码（`assets.update_metadata`/`revert_metadata` 需通过补丁/回退参数校验且确认目标条目确有对请求者受限的字段，否则 `invalid_request`/`approval_not_required`；`assets.trash` 需按当前状态模拟后 `planned_changes > bulk_delete_threshold`，否则 `approval_not_required`；`admin.retention.purge` 逐项预检存在且 `expected_version` 匹配，否则返回对应错误；`output_root.add` 路径校验同 §8.38，已存在根返回 `conflict`/`output_root_exists`）。`approval.request` 不接受 `approval_id` 或 `dry_run` 字段。
+- **摘要算法**：
+  - 规范化 JSON 使用 §9.4 字节规则（对象键按 UTF-8 字节序、无多余空白、数字最短往返、整数无 `.0`、数组保序）。`normalized_params` 先按对应方法校验并填入默认值（如 `assets.update_metadata` 的 `mode` 缺省规范化为 `"merge"`；`assets.revert_metadata` 的 `fields` 省略时保持省略、提供时去重并按固定字段顺序排列；`assets.trash` 保留请求项顺序与重复项；`output_root.add` 的 `path` 为校验后的规范路径），且不包含 `dry_run`/`atomic`/`approval_id` 字段。
+  - `payload_digest = sha256_hex("shiori-approval-payload-v1\n" + action + "\n" + canonical_json(normalized_params))`（UTF-8 字符串连接后计算 SHA-256，小写十六进制）。
+  - `preview_digest = sha256_hex("shiori-approval-preview-v1\n" + action + "\n" + canonical_json(preview_snapshot))`。
+  - 各动作 `preview_snapshot` 精确字段：
+    - `session.set_tier`：`{session_id, status, current_tier, requested_tier}`（`status` 为会话当前状态，请求要求 `active`）。
+    - `session.grant_output_root` / `session.revoke_output_root`：`{session_id, session_status, root_id, root_path, granted}`（`granted` 为当前是否已授权）。
+    - `output_root.add`：`{canonical_path, label?, exists, writable, overlaps_library}`（请求时全部真/假按校验结果；路径 canonicalize 结果存入规范化参数 `path`）。
+    - `output_root.remove`：`{root_id, path, exists}`。
+    - `admin.retention.purge`：`{items:[{asset_id, lifecycle, current_version_id?}]}`，按请求中唯一 `asset_id` 首次出现顺序；`current_version_id` 仅当资产存在时出现；生命周期与当前版本任何变化都会改变摘要。
+    - `assets.trash`：`{planned_changes, items:[{asset_id, state, current_version_id?}]}`；`items` 按请求中唯一 `asset_id` 首次出现顺序，`state` 为 `active`/`trashed`/`purged`/`missing`；`planned_changes` 为按请求顺序模拟（含 `expected_version` 前置条件与重复条目）后实际会由 `active` 转 `trashed` 的唯一资产数。
+    - `assets.update_metadata`：`{asset_id, current_version_id, metadata_revision, lifecycle, field_policies:[{field, mode, allowed_kinds}]}`；`field_policies` 按固定描述性字段顺序列出该单项补丁触及的字段（`tags_add`/`tags_remove` 归入 `tags`，`relations_add`/`relations_remove` 归入 `relations`）；`lifecycle` 必须为 `active`。
+    - `assets.revert_metadata`：`{asset_id, current_version_id, metadata_revision, lifecycle, field_policies:[{field, mode, allowed_kinds}]}`；`field_policies` 对 `fields` 提供时列出这些字段，省略时列出全部 10 个描述性字段，均按固定字段顺序。
+- **创建/复用与上限**：同请求者（`requester_kind`/`requester_session_id`/`requester_principal_id` 相同）+ `action` + `target_session_id`（空视为相同）+ `payload_digest` 存在未过期 `pending` 审批时，复用原 `approval_id` 返回当前视图（不新建、不追加事件/审计，不消耗新额度）。否则创建 `pending`：`created_at = now`、`expires_at = now + approval_ttl_seconds`、`expires_epoch`、`params_json` 为规范化参数、`payload_digest`、`preview_digest`。请求者已有未过期 `pending` 审批数达到 `max_pending_per_session` 时返回 `conflict`（`details.reason = "approval_pending_limit"`，`max_pending = N`），不创建。创建时写审计 `approval.request`（资源 `approval:<approval_id>`，detail 含 `action`、`payload_digest`、`preview_digest`、`expires_at`）与事件 `approval.requested {approval_id, action, expires_at}`。`ApprovalView` 字段：`approval_id`、`action`、`status`、`requester {kind: "ai"|"human"|"admin", principal_id, session_id?}`、`target_session_id?`、`params`（规范化对象）、`payload_digest`、`preview_digest`、`created_at`、`expires_at`、`decided_at?`、`decided_by?`、`decision_reason?`、`executed_at?`、`execution_result?`、`execution_error?`、`revoked_at?`、`revoked_reason?`。
+- **状态机与过期**：`pending → approved | denied | expired | revoked`；`approved → consumed | expired | revoked`；`denied`/`expired`/`revoked`/`consumed` 为终态。`pending`/`approved` 在业务时钟 `now >= expires_epoch` 时视为过期：任何审批方法（`approval.request`、`admin.approval.*`）处理前以及后台维护周期把过期行惰性持久化为 `expired`，写审计 `approval.expire`（系统主体，detail 含 `approval_id`、原状态）与事件 `approval.expired {approval_id, action}`；已过期审批不可批准/执行/撤销。
+- **`admin.approval.list`**：仅 admin；只读。参数 `{status?, action?, session_id?, limit?, cursor?}`；`limit` 默认 50，范围 1–200；`session_id` 匹配 `requester.session.session_id` 或 `target_session_id`；游标绑定过滤条件与 `limit`；结果 `{approvals: ApprovalSummary[], next_cursor?, has_more}`，按 `created_at` 降序、`approval_id` 升序。`ApprovalSummary` 含 `ApprovalView` 除 `params`/`execution_result`/`execution_error` 外的摘要字段与 `payload_digest`、`preview_digest`。
+- **`admin.approval.get`**：仅 admin；参数 `{approval_id}`，结果 `ApprovalView`；未知 `not_found`；读取前惰性过期。
+- **`admin.approval.decide`**：仅 admin；写命令，支持幂等键。参数 `{approval_id, decision: "approve"|"deny", reason?}`（`reason` ≤ 512 字符）。仅 `pending` 且未过期可决定：`pending` 已过期先持久化 `expired` 并返回 `conflict`（`details.reason = "approval_expired"`）；`approve` → `approved`，`deny` → `denied`，写 `decided_at`、`decided_by`（admin 主体）、`decision_reason`，审计 `admin.approval.decide`（资源 `approval:<id>`，detail 含 decision/status/reason）与事件 `approval.decided {approval_id, action, decision, status, decided_at}`；返回 `ApprovalView`。重复同决定：已 `approved` 且决定 `approve` 或已 `denied` 且决定 `deny` 幂等返回当前视图（不追加审计/事件、不改时间）；`approved`/`denied` 上的相反决定返回 `conflict`（`details.reason = "approval_already_decided"`，`details.status` 为当前状态）；`revoked`/`expired`/`consumed` 返回 `conflict`（`details.reason = "approval_not_approved"`；其中 `expired` 用 `approval_expired`，均附 `details.status`）。
+- **`admin.approval.execute`**：仅 admin；写命令，支持幂等键（标准信封 `idempotency_key`，§6.1）；参数 `{approval_id}`。仅 `approved` 且未过期、未撤销可执行；先惰性过期并返回 `conflict`（`approval_expired`）如已过期。状态不符：`pending` → `conflict`/`approval_pending`；`denied`/`revoked`/`consumed` → `conflict`/`approval_not_approved`（`details.status`）；未知 `not_found`。仅适用于执行方式为 `admin.approval.execute` 的动作（`session.set_tier`、`session.grant_output_root`、`session.revoke_output_root`、`output_root.add`、`output_root.remove`、`admin.retention.purge`）；其他动作返回 `invalid_request`（`details.reason = "action_not_executable"`）。执行前按当前状态重算 `preview_snapshot` 与 `preview_digest`：不一致返回 `conflict`（`details.reason = "approval_preview_mismatch"`），审批保持 `approved` 并记录 `execution_error_json`（本次错误），不执行动作。重查目标会话状态/档位/范围（`session.set_tier` 要求目标会话仍 `active` 且当前档位仍低于请求档位；grant/revoke 要求当前授权状态与预览一致）以及 `admin.retention.purge` 逐项生命周期/版本前置。通过后在同一权威事务执行对应动作，成功时：审批置 `consumed`、`executed_at`、`execution_result_json = result`、清空 `execution_error_json`；写**动作自身审计**（命令为对应方法，如 `admin.session.set_tier`、`admin.output_root.grant`/`revoke`/`add`/`remove`、`admin.retention.purge`，resource 与 detail 沿用该方法并额外包含 `approval_id`）与事件 `approval.executed {approval_id, action, executed_at}` 及动作事件；返回 `ApprovalExecuteResult { approval_id, action, status: "consumed", executed_at, result }`，其中 `result` 分别为动作方法结果（`SessionResult`、`OutputScopeResult`、`AddOutputRootResult`、`RemoveOutputRootResult` 或 `PurgeBatchResult`）。不额外写 `admin.approval.execute` 审计行。动作执行失败（非预览不匹配，如路径失效、并发重名、内部错误）：保持 `approved`，写入 `execution_error_json`（完整 `ApiError`），返回该动作错误；可修复后重试或由管理员撤销。重复执行：同幂等键同参重放返回原成功结果；无幂等键或异键对已 `consumed` 返回 `conflict`（`details.reason = "approval_not_approved"`，`details.status = "consumed"`），不重复执行动作。
+- **`admin.approval.revoke`**：仅 admin；写命令，支持幂等键。参数 `{approval_id, reason?}`（reason ≤ 512 字符）。`pending`/`approved` 且未过期 → `revoked`，写 `revoked_at`、`revoked_reason`、审计 `admin.approval.revoke`（资源 `approval:<id>`，detail 含 reason）与事件 `approval.revoked {approval_id, action, revoked_at}`；返回 `ApprovalView`。已 `revoked` 重复撤销幂等返回当前视图（不追加审计/事件）；已 `expired`（含惰性过期）返回 `conflict`/`approval_expired`；`consumed`/`denied` 返回 `conflict`/`approval_not_approved`（`details.status`）；未知 `not_found`。
+- **拒绝时的自动审批集成**：
+  - **提档**：data 会话调用方法因档位不足被拒（`capability_required`，`required_tier` 高于当前档位且非 admin 专属方法）时，在保留 `required_tier`、`present_tier`、`method` 的基础上追加 `reason = "approval_required"`、`approval_required = true`、`approval_action = "session.set_tier"`、`approval_id`、`expires_at`；Core 自动创建/复用 `session.set_tier` 到 `required_tier` 的审批（绑定请求会话；参数规范化同表）。若已有未过期匹配审批复用；若 pending 上限已满或无法创建，则不创建且不附 `approval_id`/`expires_at`，附 `approval_required = true`、`approval_unavailable = "max_pending"`。管理员批准后调用 `admin.approval.execute` 使档位生效，调用者重发原请求。
+  - **输出范围**：`assets.export` 指定已登记但未授权的 `root_id` → `out_of_scope`（`details.reason = "output_root_not_granted"`），追加 `approval_required = true`、`approval_action = "session.grant_output_root"`、`approval_id`、`expires_at`（自动创建/复用 `session.grant_output_root`，绑定会话与根）；根未登记返回 `out_of_scope`（`output_root_not_authorized`），**不**自动审批；无任何授权根且省略 `root_id` 返回 `out_of_scope`（`output_root_not_granted`），无可绑定根不附审批字段。管理员批准并执行后调用者重发原请求。
+  - **受限字段**：见 §8.11/§8.25：`out_of_scope`/`field_restricted` 保持原 `field`/`fields`/`allowed_kinds`，非 `dry_run` 且 `restricted_field_approval = true` 时对失败条目自动创建/复用单项审批（`assets.update_metadata` 或 `assets.revert_metadata`，规范化参数为仅含该条目的单项请求），在条目 `error.details` 追加 `approval_required = true`、`approval_action`、`approval_id`、`expires_at`；`dry_run` 或策略关闭不创建、不追加。上限满时附 `approval_required = true` 与 `approval_unavailable = "max_pending"`。
+  - **批量删除**：见 §8.13。`dry_run = true` 正常返回逐项结果，当 `planned_changes > bulk_delete_threshold` 时顶层追加 `approval_required = true`、`approval_action = "assets.trash"`、`policy = "bulk_delete_threshold"`、`threshold`、`planned_changes`、`preview_digest`（不创建审批、无 `approval_id`/`expires_at`）。`dry_run = false` 且 `planned_changes > threshold`、无有效 `approval_id` 时返回请求级 `out_of_scope`：`details = {reason: "approval_required", policy: "bulk_delete_threshold", threshold, planned_changes, approval_action: "assets.trash", approval_id, expires_at, preview_digest}`，不写任何生命周期变化；同时创建/复用 pending 审批（上限满时无 `approval_id`/`expires_at` 并附 `approval_unavailable = "max_pending"`）。
+  - **批准后重试（绑定请求动作）**：`assets.trash`、`assets.update_metadata`、`assets.revert_metadata` 的请求携带 `approval_id` 时，Core 先解析审批：
+    - 审批不存在或不属于当前请求者（data 会话要求 `requester_session_id`、`requester_principal_id` 与主体一致；admin 通道要求 admin 请求者）→ `not_found`（`details = {}`），不泄露存在性。
+    - 动作不匹配请求方法或规范化参数与 `payload_digest` 不一致（请求必须与审批保存的单项/批量参数完全一致，忽略 `approval_id` 字段本身；`dry_run` 必须为 false/省略）→ `conflict`（`details.reason = "approval_payload_mismatch"`）。因此审批只放行绑定的单个动作/单项/批量参数，额外或修改的条目一律拒绝；携带 `approval_id` 的 `assets.update_metadata`/`revert_metadata` 请求必须为单项。
+    - `pending` → `conflict`/`approval_pending`；`expired`（含惰性过期）→ `conflict`/`approval_expired`；`denied`/`revoked`/`consumed` → `conflict`/`approval_not_approved`（`details.status`）。
+    - 仅 `approved` 且未过期：按当前状态重算 `preview_digest`，不一致 → `conflict`/`approval_preview_mismatch`，不做任何修改，审批保持 `approved`。
+    - 通过后按原方法执行（阈值或受限字段限制对绑定项放行，其余检查照常）；顶层请求成功（`ok = true`，含逐项全部失败/部分成功的成功信封）时在同一权威事务把审批置 `consumed`、写 `executed_at`、`execution_result_json`（`{status, success_count, failure_count}`）、写事件 `approval.executed`，并在原命令审计 detail 中包含 `approval_id`；请求因其他错误被拒绝时不消耗审批。
+  - **管理员直接调用**：admin 通道直接调用 `admin.session.set_tier`、`admin.output_root.*`、`admin.retention.purge`、`assets.trash`、`assets.update_metadata` 等不受自动审批阈值与字段策略限制（但字段策略对 data 通道；admin 直接执行仍写审计）。批量删除阈值与受限字段审批仅约束 data 通道。
+- CLI：`shiori approval request --action ACTION --params <JSON_OR_FILE> [--target-session ID]`、`shiori approval list [--status ...] [--action ...] [--session ID] [--limit N] [--cursor C]`、`shiori approval get --approval-id ID`、`shiori approval decide --approval-id ID --decision approve|deny [--reason TEXT]`、`shiori approval execute --approval-id ID [--idempotency-key KEY]`、`shiori approval revoke --approval-id ID [--reason TEXT]`、`shiori approval policy get`、`shiori approval policy set [--bulk-delete-threshold N] [--approval-ttl-seconds N] [--restricted-field-approval true|false] [--max-pending-per-session N] [--idempotency-key KEY]`。桌面端新增审批页（待处理/已决定/已执行/已撤销/已过期，查看动作、参数、预览摘要、决定/执行/撤销）与管理策略设置；需管理员通道。
+- 审计命令汇总：`approval.request`、`approval.expire`、`admin.approval.policy.set`、`admin.approval.decide`、`admin.approval.revoke`，以及执行/重试时带 `approval_id` 的动作审计（`admin.session.set_tier`、`admin.output_root.grant`、`admin.output_root.revoke`、`admin.output_root.add`、`admin.output_root.remove`、`admin.retention.purge`、`assets.trash`、`assets.update_metadata`、`assets.revert_metadata`）。事件：`approval.requested`、`approval.decided`、`approval.executed`、`approval.revoked`、`approval.expired`。
+
+### 8.42 备份与恢复：`admin.backup.create` / `verify` / `restore`
+
+仅 admin 通道；`create`/`restore` 为写命令，支持幂等键（标准信封 `idempotency_key`，§6.1）与审计；`verify` 只读。备份是自包含目录，可离线迁移/复制；恢复在运行中的 Core 上把备份恢复到全新目标路径，不替换当前服务中的库；要使用恢复后的库，停止当前 Core 后以 `--library <target>` 启动（CLI `shiori core stop` / `start`）。备份/恢复不包含派生层、临时文件或任何秘密值。
+
+**备份目录布局**：
+
+```text
+<backup>/
+  backup.json          # 规范化清单，最后写入
+  catalog.db           # SQLite 在线一致性快照
+  library.json         # 库元数据副本
+  blobs/ab/cd/<sha256> # 未 purged 资产引用的全部 Blob（前缀分层）
+```
+
+`backup.json`（`schema = "shiori-backup-manifest-v1"`）为规范化 JSON 对象（§9.4 字节规则）：
+
+```ts
+{
+  schema: "shiori-backup-manifest-v1";
+  backup_id: string;              // 小写 UUID，生成于本次备份
+  created_at: string;             // RFC 3339 UTC
+  library_id: string;
+  library_schema_version: u32;    // 备份时库 schema
+  catalog_sha256: string;
+  library_meta_sha256: string;
+  blobs: [{ sha256: string; size_bytes: u64 }]; // 按 sha256 升序
+  counts: {
+    assets: u64;
+    versions: u64;
+    file_refs: u64;
+    blobs: u64;
+    blob_bytes: u64;
+  };
+  excludes: ["backups", "core.lock", "derived", "tmp"];
+}
+```
+
+`snapshot_sha256 = sha256(backup.json 字节)`（清单自身不内嵌该值）。`counts.assets`/`versions`/`file_refs` 为备份目录中 `catalog.db` 的对应表行数；`blobs`/`blob_bytes` 为实际写入的 Blob 文件数与字节总数。Blob 集合包含所有生命周期为 `active` 或 `trashed` 的资产（所有版本）的 `FileRef` 所引用的唯一 Blob；`purged` 资产不要求 Blob。
+
+- `admin.backup.create`：参数 `{destination}`；结果 `BackupInfo`：
+
+```ts
+{
+  backup_id: string;
+  path: string;                 // 目标绝对路径
+  created_at: string;
+  library_id: string;
+  library_schema_version: u32;
+  snapshot_sha256: string;
+  catalog_sha256: string;
+  library_meta_sha256: string;
+  blob_count: u64;
+  blob_bytes: u64;
+}
+```
+
+  - `destination` 必须是绝对路径、目标**全新不存在**、父目录存在可写；`destination` 与库目录/运行时目录不得有任何双向包含关系（同 §8.38 路径校验；违反 `invalid_request`，`field = "destination"`，`reason = "path_not_allowed"`；父目录缺失 `parent_not_found`；不可写 `not_writable`；目标已存在 `conflict`，`details.reason = "backup_destination_exists"`）；拒绝文件系统根。幂等键检查先于文件系统校验（同键同参重放即使目标随后被移走仍返回原 `BackupInfo`）。
+  - 快照一致性：使用 SQLite 在线备份/等价一致性快照得到 `catalog.db`；读取 `library.json`。在枚举快照中的 Blob 集合后立即对快照引用的全部 Blob 实施过程内保护，直到备份完成或失败；期间保留策略/`admin.retention.purge` 的物理清除与 GC 不得删除受保护 Blob（可先提交权威 `purged`，物理删除延迟到保护结束）。复制每个 Blob 时核对其大小与 SHA-256；源 Blob 缺失或哈希/大小不符、数据库/快照写入失败等取消备份：删除暂存目录、不留目标目录。
+  - 写入顺序：在目标父目录内创建同文件系统暂存目录（如 `.shiori-backup-<backup_id>.tmp`），写入 `catalog.db`、`library.json`、`blobs/...`（逐文件校验并 fsync），最后写入规范化 `backup.json` 并 fsync；fsync 暂存目录后以原子不覆盖 rename 改名为 `destination`。不复制 `derived/`、`tmp/`、`backups/`、`core.lock`，也不包含库外运行时目录、令牌、会话密钥、provider 凭据或本机配置。
+  - 写审计 `admin.backup.create`（资源 `backup:<backup_id>`，detail 含 `path`、`snapshot_sha256`、`blob_count`、`blob_bytes`、`library_schema_version`）。不写事件（备份不属于库内权威变更）；不修改当前库权威数据或索引代次。
+- `admin.backup.verify`：参数 `{path}`；只读，不写审计或文件。`path` 必须为存在的目录（不存在 `not_found`；非目录/不可读 `invalid_request`，`field = "path"`，`reason = "not_directory"`/`"not_readable"`）。结果 `BackupVerifyResult { valid: bool, backup_id?, library_id?, library_schema_version?, snapshot_sha256?, blob_count?, issues: BackupIssue[] }`，`BackupIssue { code, detail? }`。校验：`backup.json` 存在、可解析、`schema = "shiori-backup-manifest-v1"`、字节为规范化 JSON（`manifest_not_canonical`）、字段类型与必填完整；`snapshot_sha256` 返回实际 `sha256(backup.json 字节)`；`catalog_sha256`/`library_meta_sha256` 与文件匹配；`library.json` 合法且 `library_id`/`schema_version` 与清单一致；清单 `blobs` 按 sha 升序、路径安全（`blobs/<aa>/<bb>/<sha256>`，无符号链接/额外路径）、文件存在且大小与 SHA-256 匹配、`counts` 与实际一致；以只读方式打开 `catalog.db` 做 `PRAGMA integrity_check` 与 `PRAGMA foreign_key_check`、确认 schema 版本不高于当前支持（高于则 `schema_newer_than_supported`），核对非 `purged` 资产引用 Blob 均在清单内且版本/文件引用一致。稳定 `issues[].code` 包括：`manifest_missing`、`manifest_unreadable`、`manifest_invalid_json`、`manifest_schema_unsupported`、`manifest_not_canonical`、`catalog_missing`、`catalog_sha256_mismatch`、`library_meta_missing`、`library_meta_sha256_mismatch`、`library_meta_mismatch`、`blob_missing`、`blob_size_mismatch`、`blob_sha256_mismatch`、`blob_list_mismatch`、`count_mismatch`、`catalog_integrity_failed`、`foreign_key_violation`、`schema_newer_than_supported`、`reference_integrity_failed`。`valid = true` 当且仅当 `issues` 为空；无法解析清单时 `backup_id` 等未知字段省略。验证不修改备份。
+- `admin.backup.restore`：参数 `{backup_path, target_path, expected_snapshot_sha256?}`；结果 `RestoreResult`：
+
+```ts
+{
+  library_id: string;
+  library_path: string;
+  library_schema_version: u32;
+  backup_id: string;
+  snapshot_sha256: string;
+  blobs_verified: u64;
+  sessions_revoked: u64;
+  derived_cleared: bool;
+  rebuild_required: bool;
+  requires_session_reissue: bool;
+  warnings: string[];
+}
+```
+
+  - `backup_path` 存在且通过 `verify`（缺失 `not_found`；无效 `invalid_request`，`field = "backup_path"`，`reason = "backup_invalid"`，`details.issues` 附问题码）；提供 `expected_snapshot_sha256` 时必须等于实际 `snapshot_sha256`，否则 `invalid_request`（`field = "expected_snapshot_sha256"`，`reason = "snapshot_sha256_mismatch"`，`details.actual`）。备份 `library_schema_version` 高于当前支持的 schema 返回 `invalid_request`（`field = "backup_path"`，`reason = "backup_schema_too_new"`）；低于当前 schema 时在暂存库内执行向前迁移（同 §1 单事务/失败整体回滚语义，不额外创建库内迁移备份），并更新恢复库的 `library.json` schema。
+  - `target_path` 校验：绝对路径；目标必须**全新不存在**；父目录存在可写；现有父路径组件与目标本身不得为符号链接（`invalid_request`，`field = "target_path"`，`reason = "symlink_not_allowed"`/`"parent_not_found"`/`"not_writable"`/`"invalid_path"`）；拒绝文件系统根；`target_path` 与当前库目录、运行时目录、`backup_path` 之间不得有任何双向包含关系（`path_not_allowed`）；目标已存在返回 `conflict`（`details.reason = "target_exists"`）。同幂等键同参重放返回原结果（记录在当前 Core 当前库的幂等表中），即使目标随后存在；同键异参 `conflict`。
+  - 恢复流程：恢复保留备份中的 `library_id` 不变，不合并当前服务的库，也不支持多库合并；在 `target_path` 父目录创建同文件系统暂存目录（`.shiori-restore-<uuid>.tmp`）；复制/解包备份并校验清单规范字节、`snapshot_sha256`（若提供）、文件大小/哈希/路径安全、Blob 完整性；备份 schema 低于当前支持版本时先在该暂存库上执行向前迁移并更新其 `library.json`；随后运行 `verify` 同级完整性与一致性校验并补充（在迁移后的暂存库上）：SQLite 外键、迁移后版本、每个非 `purged` 资产的 `current_version_id` 存在且属于该资产、版本 `version_number` 连续/唯一、`version_file_refs` 指向的 Blob 在备份清单与暂存目录中存在、FrameMap 帧键唯一且引用的 `(source_file, ordinal)` 存在、帧矩形在对应文件边界内、Sequence 引用的帧键存在且计时合法、`metadata_revision` 与修订历史连续（最新历史修订等于 `metadata_revision`）、`asset_relations` 目标存在、`asset_derivations` 的子/来源资产与来源版本存在、`export_deliveries` 的 `(root_id,target_relative_path)` 唯一/状态一致、`tag_promotion_tags` 归属一致。任一校验失败清理暂存并返回 `invalid_request`（`field = "backup_path"`，`reason = "backup_inconsistent"`，`details.issue` 稳定原因），不改动当前库或目标。
+  - 恢复后处理（仅对暂存恢复库）：
+    - 撤销所有未撤销会话：`sessions.status = "revoked"`、记录 `revoked_at`；保留会话行、`scope` 与 `session_output_roots` 授权历史；旧会话 token 失效且不能刷新，需管理员重新签发（`requires_session_reissue = true`）；`sessions_revoked` 为本次撤销数。同时把 `pending`/`approved` 审批置为 `revoked`（`revoked_reason = "library_restored"`），避免旧审批跨恢复执行。
+    - 清空幂等记录表（`idempotency` 相关行），避免跨恢复重放旧响应。
+    - 删除派生/搜索/分析运行数据：`derived_outputs`、`search_documents`、`search_documents_reconcile` 重建标记（置为 `true`）、`analysis_units`、`analysis_results`、`analysis_vectors`、库内 `derived/` 全部内容、`tmp/`、`upload_sessions`/`upload_files` 及暂存文件、`import_drafts` 及草稿预览；保留权威内容（资产/版本/元数据/集合/关系/派生来源/交付/审批历史/输出根/导入根）、审计、事件、分析配置（settings/providers/policies）、用量与出域日志。清空未确认 outbox；删除暂存库内 `backups/` 旧备份内容并创建空的 `derived/`、`tmp/`、`backups/`。`derived_cleared = true`、`rebuild_required = true`。
+    - 把恢复库中 `queued`/`running` 的任何任务（含导入、分析、导出、另存）标记为终态 `failed`，`error_json = {"code":"job_failed","message":"job interrupted by library restore","retryable":false,"details":{"job_id":"…","reason":"library_restored"}}`、`finished_at = now`，其 pending `job_items` 标记失败；对应的 `export_deliveries` `queued`/`running` 记录标记 `failed`（`error_json` 同 `library_restored`，`failed_at = now`）。输出根内尚未发布的 `.shiori-export-*.tmp` 不由恢复操作删除。
+    - 在恢复库 `settings` 标记搜索索引与派生重建（`search_documents_reconcile = true`；版本特征协调器按缺失派生输出重建；预览按 §5.4 按需/重建）；递增恢复库 `index_generation`；写入恢复审计 `admin.backup.restore`（资源 `library:<library_id>`，detail 含 `backup_id`、`snapshot_sha256`、`blobs_verified`、`sessions_revoked`、`derived_cleared`、`rebuild_required`、`previous_schema_version`、`library_schema_version`）与事件 `library.restored {library_id, backup_id, snapshot_sha256}`。保留恢复库内原审计/事件与 `event_seq` 连续性。
+    - `blobs_verified` 为实际校验通过的 Blob 数；`warnings` 为稳定可读警告（例如备份内存在已 `purged` 资产、恢复时迁移了 schema 等）。恢复不改变当前运行 Core 服务的库，也不自动切换；`target_path` 完成原子不覆盖 rename 后返回。
+  - 失败/中断：暂存目录残留由重试/维护清理；目标不存在时重试重建；原子 rename 后若响应未发送，重试同幂等键返回原结果（幂等记录在当前库）；目标已存在且非本恢复结果返回 `conflict`/`target_exists`。
+- CLI：`shiori backup create --destination DIR [--idempotency-key KEY]`、`shiori backup verify --path DIR`、`shiori backup restore --backup-path DIR --target-path DIR [--expected-snapshot-sha256 HEX] [--idempotency-key KEY]`；输出 JSON 与稳定文本摘要，不打印备份无关秘密。
+
+### 8.43 索引重建：`admin.maintenance.rebuild_index`
+
+仅 admin；写命令，支持幂等键与审计；参数 `RebuildIndexParams { scope?: "all" | "search" }`（默认 `"all"`，其他值 `invalid_request`，`field = "scope"`，`reason = "invalid_value"`）。若 `derived_paused = true` 返回 `conflict`（`details.reason = "derived_paused"`）；否则若 `index_paused = true` 返回 `conflict`（`details.reason = "index_paused"`），不清理任何数据。
+
+- 行为（事务内完成权威派生元数据清理与入队，文件删除在事务外/提交后执行并计入结果）：
+  - 两种 scope 都：清空 `search_documents`（删除全部词法/派生文档行）；清空 `derived_outputs`（version_stats/preview 等派生输出记录）；删除 outbox 中旧的派生任务（未确认与已确认的派生 outbox 行）；删除派生预览缓存文件与派生向量缓存文件；为每个 `active` 资产的当前版本各入队 `derived.version_stats` 与 `derived.preview` 重建任务；设置 `settings.search_documents_reconcile = "true"`（由后台搜索协调器重建搜索文档）；递增 `index_generation`。
+  - `scope = "all"` 额外清空 `analysis_units`、`analysis_results`、`analysis_vectors`（含库内派生向量存储），保留 `analysis_settings`、`analysis_providers`、`analysis_policies`、`analysis_usage`、`analysis_outbound_log`；`scope = "search"` 保留分析单元/结果/向量（仅重建搜索文档与派生输出/预览/特征）。
+  - 计数：`cleared_search_documents`、`cleared_derived_outputs`、`cleared_outbox_entries`、`removed_preview_files`、`cleared_analysis_units`、`cleared_analysis_results`、`cleared_analysis_vectors`（后三项 scope=search 时为 0）、`scheduled_version_stats`、`scheduled_previews`、`search_documents_reconcile: true`、`index_generation`（递增后的值）。
+  - 实际重建由现有 worker/outbox 消费者与搜索协调器异步完成；`search_documents_reconcile` 清除由协调器完成。写审计 `admin.maintenance.rebuild_index`（资源 `maintenance:index`，detail 含 `scope` 与计数）。不清除上传会话、导入草稿、交付记录、审批、凭证或输出根；不修改资产/版本/元数据权威行。
+- 错误：`invalid_request`、`conflict`（`derived_paused`/`index_paused`）、`capability_required`、`unauthenticated`。
+- CLI：`shiori maintenance rebuild-index [--scope all|search] [--wait] [--idempotency-key KEY]`；`--wait` 轮询 `admin.jobs.diagnose`，直到 outbox 无未确认项、`search_documents_reconcile = false` 且没有排队/进行中的派生相关任务（默认超时 60 秒），超时退出码 1。
+
+```json
+{"protocol_version":"1","id":"r54","ok":true,"result":{"scope":"all","cleared_search_documents":4,"cleared_derived_outputs":8,"cleared_outbox_entries":3,"removed_preview_files":12,"cleared_analysis_units":5,"cleared_analysis_results":2,"cleared_analysis_vectors":2,"scheduled_version_stats":4,"scheduled_previews":4,"search_documents_reconcile":true,"index_generation":8}}
+```
+
+### 8.44 任务诊断：`admin.jobs.diagnose`
+
+仅 admin；只读；不写审计或状态。参数 `DiagnoseJobsParams { job_id?, stale_after_seconds?, limit? }`：`stale_after_seconds` 默认 300，范围 1–86400；`limit` 默认 50，范围 1–200；越界 `invalid_request`。`job_id` 提供时只返回该任务（未知 `not_found`，`details = {}`），可包含终态任务；省略时列出全部非终态（`queued`/`running`）任务，按 `created_at` 升序、`job_id` 升序，最多 `limit` 条并如实给出 `jobs_truncated`。
+
+结果 `JobDiagnoseResult`：
+
+```ts
+{
+  server: {
+    server_version: string;
+    library_id: string;
+    library_schema_version: u32;
+    started_at: string;
+    derived_paused: bool;
+    index_paused: bool;
+    index_generation: u64;
+  };
+  queues: [{                       // 非终态任务按 kind/status 汇总；count>0 才出现，按 kind、status 排序
+    kind: string;
+    status: "queued" | "running";
+    count: u32;
+    oldest_age_seconds: u64;
+  }];
+  outbox: { pending: u64; oldest_age_seconds: u64 };
+  reconcile: { search_documents_reconcile: bool };
+  registered_kinds: string[];      // 已注册 runner 的 job kind，按字典序
+  jobs_truncated: bool;
+  jobs: [{
+    job_id: string;
+    kind: string;
+    status: string;
+    created_at: string;
+    started_at?: string;
+    finished_at?: string;
+    age_seconds: u64;              // 非终态：running 从 started_at、queued 从 created_at 起算；终态：finished_at - created_at
+    stale: bool;                   // 非终态且 age_seconds >= stale_after_seconds
+    attempts: u32;
+    pending_items: u32;            // job_items.status = pending 的数量
+    progress: { completed: u32; total: u32 };
+    error_reason?: string;         // job.error_json.details.reason（若有）
+  }];
+  findings: [{ code: string; count: u32 }]; // count>0 才出现；按代码字典序
+}
+```
+
+- 时间由 Core 业务时钟计算（受可控测试时钟影响）。`findings` 稳定代码：`stuck_running`（`running` 且 `stale` 的任务数）、`queued_no_runner`（`queued` 且 `kind` 不在 `registered_kinds` 的任务数）、`retrying`（非终态且 `attempts > 1` 的任务数）、`derived_paused`（`server.derived_paused` 为真时 count=1）、`index_paused`（`server.index_paused` 为真时 count=1）、`outbox_backlog`（`outbox.pending > 0` 且 `outbox.oldest_age_seconds >= stale_after_seconds` 时 count=pending）、`reconcile_pending`（`search_documents_reconcile` 为真时 count=1）。
+- 错误：`invalid_request`、`not_found`、`capability_required`、`unauthenticated`。
+- CLI：`shiori job diagnose [--job-id ID] [--stale-after-seconds N] [--limit N]`。
+
+```json
+{"protocol_version":"1","id":"r55","ok":true,"result":{"server":{"server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":14,"started_at":"2026-12-19T10:00:00Z","derived_paused":false,"index_paused":false,"index_generation":8},"queues":[{"kind":"export_assets","status":"running","count":1,"oldest_age_seconds":420}],"outbox":{"pending":0,"oldest_age_seconds":0},"reconcile":{"search_documents_reconcile":false},"registered_kinds":["analysis_batch","export_assets","import_commit","save_as"],"jobs_truncated":false,"jobs":[{"job_id":"018f4c2a-0000-7000-8000-0000000000ee","kind":"export_assets","status":"running","created_at":"2026-12-19T10:00:00Z","started_at":"2026-12-19T10:00:01Z","age_seconds":420,"stale":true,"attempts":1,"pending_items":1,"progress":{"completed":0,"total":2}}],"findings":[{"code":"stuck_running","count":1}]}}
 ```
 
 ## 9. 帧结构、样本与预览指纹
@@ -1511,7 +1972,7 @@ A–D 导入 manifest 片段（完整可解析 JSON 见 `crates/shiori-api/tests
 
 ### 9.4 导出清单契约（`ExportManifest` v1）
 
-本节定义阶段 3.2 受控直接导出所发布的导出清单格式；`export_assets` 的方法参数、输出根授权、任务结果与另存为新资产命令在阶段 3.2 的方法契约中补充。清单是交付内容的确定性描述，不随导出时间、会话、目标绝对路径或任务 ID 变化；这些环境信息保存在库内交付记录与审计中。清单只描述已导出的内容，不构成访问凭证。
+本节定义受控直接导出发布的导出清单格式；方法参数、输出根授权、处理器布局、任务结果与发布规则见 §8.38–§8.39，另存为新资产见 §8.40。清单是交付内容的确定性描述，不随导出时间、会话、目标绝对路径或任务 ID 变化；这些环境信息保存在库内交付记录与审计中。清单只描述已导出的内容，不构成访问凭证。
 
 ```ts
 type ExportManifest = {
@@ -1600,18 +2061,19 @@ type ExportManifestItem = {
 - **处理器与参数**：`processor.id`、`processor.version` 为非空字符串；`params` 为规范化 JSON 对象（对象键按字母序、无多余空白、UTF-8），记录可复现的处理规格且不得包含凭证、绝对输出根或环境路径；处理器调用外部工具时 `tools` 记录实际使用的工具标识与版本。Worker 返回的候选清单、处理器信息和产物必须经 Core 按任务输入与权威版本快照核对后由 Core 确定最终清单；Worker 提供的清单不是权威来源。
 - **输出文件**：`outputs` 按 `index` 连续 `0..m-1` 排列，表示实际交付的文件；`path` 相对清单目录，规则同导入 `source`（`/` 分隔、禁止绝对路径/`..`/盘符/NUL，规范化后位于清单目录内），同一清单内所有 `path` 必须唯一。`size_bytes` 与 `sha256` 是该文件实际字节的大小与哈希；直接复制的文件与 `source_files[].blob_sha256` 一致，转换产物记录产物自身哈希。帧派生产物提供 `frame_key`，对应特定序列播放位置时同时提供 `sequence` 与 `position`，且必须引用本项已有的帧/播放位置；`source_file` 表示来源文件（可直接复制或作为帧的来源文件），可与 `frame_key` 同时出现；每个产物最多关联一个来源文件和一个帧播放位置。
 - **清单文件、摘要与发布**：清单文件字节必须是上述对象的规范化 JSON（UTF-8、对象键按 UTF-8 字节序升序、无多余空白、无末尾换行；数组保持所列顺序；数字为有限 IEEE-754 值的最短往返十进制表示，整数值不带小数部分），`manifest_sha256 = sha256(清单文件字节)`。清单自身不内嵌 `manifest_sha256`；摘要由导出任务结果和库内交付记录返回。Core 在目标文件系统暂存并逐项核对产物存在性、大小、哈希、路径与来源引用，复核授权、生命周期与版本前提后原子发布；清单在全部产物核验通过后发布（作为完成标记），中断或重试时目标目录不留下部分清单，残留暂存由任务恢复/GC 清理。核对失败不发布，保留可查询失败原因。
-- **兼容性**：`schema` 必须为 `"shiori-export-manifest-v1"`；消费者可忽略本版本未识别的可选字段，不得删除或改变既有必填字段语义。后续资产类型（如视频片段转序列帧）按设计书 §5.5 以可选字段追加其专有来源信息（如逐帧目标采样时刻与实际源帧时间戳），不改变 v1 既有字段；破坏性格式变化使用新的 `schema` 值（如 `shiori-export-manifest-v2`）。阶段 3.2 的导出方法契约必须引用本节，且至少覆盖直接导出的清单发布与另存为新资产时保留来源版本引用。
+- **兼容性**：`schema` 必须为 `"shiori-export-manifest-v1"`；消费者可忽略本版本未识别的可选字段，不得删除或改变既有必填字段语义。后续资产类型（如视频片段转序列帧）按设计书 §5.5 以可选字段追加其专有来源信息（如逐帧目标采样时刻与实际源帧时间戳），不改变 v1 既有字段；破坏性格式变化使用新的 `schema` 值（如 `shiori-export-manifest-v2`）。§8.39 的导出方法契约引用本节，覆盖直接导出的清单发布；§8.40 的另存为新资产保留来源版本引用并记录 `asset_derivations` 与 `derived_from` 关系。
 
-成功示例（节选字段均完整；两个输出按顺序列出；`frames` 仅示意 2 帧）：
+成功示例（节选字段均完整；示例按字段可读顺序展示，实际发布清单字节按上述规范化 JSON 规则排序；两个输出按顺序列出；`frames` 仅示意 2 帧）：
 
 ```json
-{"schema":"shiori-export-manifest-v1","items":[{"index":0,"source":{"asset_id":"018f4c2a-0000-7000-8000-000000000001","version_id":"018f4c2a-0000-7000-8000-000000000002","version_number":1,"asset_class":"frame_sequence","default_sequence":"default"},"source_files":[{"role":"primary","name":"upward_burst.png","mime":"image/png","blob_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","size_bytes":8249,"source_width":128,"source_height":64}],"frame_map":{"mode":"grid","frames":[{"key":"f00","index":0,"source_file":"primary","source_rect":{"x":0,"y":0,"width":64,"height":64},"display_size":{"width":64,"height":64},"empty":false,"pixel_sha256":"3751c7e441920b2493577accf18663e50a994901f3e788f43b99644008bb6c52","fingerprint":"fp1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},{"key":"f01","index":1,"source_file":"primary","source_rect":{"x":64,"y":0,"width":64,"height":64},"display_size":{"width":64,"height":64},"empty":false,"pixel_sha256":"3751c7e441920b2493577accf18663e50a994901f3e788f43b99644008bb6c52","fingerprint":"fp1_1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]},"sequences":[{"name":"default","frames":["f00","f01"],"fps":12,"loop":false,"playback":[{"position":0,"frame_key":"f00","frame_index":0,"empty":false,"time_ms":0,"duration_ms":83.33333333333333,"fingerprint":"fp1_2123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},{"position":1,"frame_key":"f01","frame_index":1,"empty":false,"time_ms":83.33333333333333,"duration_ms":83.33333333333333,"fingerprint":"fp1_3123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}],"processor":{"id":"shiori-export-frames","version":"1","params":{"format":"png","frame_geometry":true},"tools":[{"id":"libpng","version":"1.6.43"}]},"outputs":[{"index":0,"path":"frames/f00.png","mime":"image/png","size_bytes":1234,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","source_file":{"role":"primary"},"frame_key":"f00","sequence":"default","position":0},{"index":1,"path":"frames/f01.png","mime":"image/png","size_bytes":1235,"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source_file":{"role":"primary"},"frame_key":"f01","sequence":"default","position":1}]}]}
+{"schema":"shiori-export-manifest-v1","items":[{"index":0,"source":{"asset_id":"018f4c2a-0000-7000-8000-000000000001","version_id":"018f4c2a-0000-7000-8000-000000000002","version_number":1,"asset_class":"frame_sequence","default_sequence":"default"},"source_files":[{"role":"primary","name":"upward_burst.png","mime":"image/png","blob_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","size_bytes":8249,"source_width":128,"source_height":64}],"frame_map":{"mode":"grid","frames":[{"key":"f00","index":0,"source_file":"primary","source_rect":{"x":0,"y":0,"width":64,"height":64},"display_size":{"width":64,"height":64},"empty":false,"pixel_sha256":"3751c7e441920b2493577accf18663e50a994901f3e788f43b99644008bb6c52","fingerprint":"fp1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},{"key":"f01","index":1,"source_file":"primary","source_rect":{"x":64,"y":0,"width":64,"height":64},"display_size":{"width":64,"height":64},"empty":false,"pixel_sha256":"3751c7e441920b2493577accf18663e50a994901f3e788f43b99644008bb6c52","fingerprint":"fp1_1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]},"sequences":[{"name":"default","frames":["f00","f01"],"fps":12,"loop":false,"playback":[{"position":0,"frame_key":"f00","frame_index":0,"empty":false,"time_ms":0,"duration_ms":83.33333333333333,"fingerprint":"fp1_2123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},{"position":1,"frame_key":"f01","frame_index":1,"empty":false,"time_ms":83.33333333333333,"duration_ms":83.33333333333333,"fingerprint":"fp1_3123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}],"processor":{"id":"shiori-export-frames","version":"1","params":{"format":"png","mode":"frames","selection":{"scope":"sequence","sequence":"default"}}},"outputs":[{"index":0,"path":"items/0000/frames/f00.png","mime":"image/png","size_bytes":1234,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","source_file":{"role":"primary"},"frame_key":"f00","sequence":"default","position":0},{"index":1,"path":"items/0000/frames/f01.png","mime":"image/png","size_bytes":1235,"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source_file":{"role":"primary"},"frame_key":"f01","sequence":"default","position":1}]}]}
 ```
 
 ## 10. 变更记录
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.21 | 2026-12-19 | 阶段 3.2 交付与运维、阶段 3.3 单机发布契约：schema v14 新增 `output_roots`、`session_output_roots`、`export_deliveries`、`export_delivery_items`、`asset_derivations`、`approvals` 与 `settings.approval_policy`；`SessionScope` 增加可选 `output_root_ids` 与 `admin.session.issue` 初始授权（§8.4）；新增 §8.38 输出根与 `relative_dir` 安全规则；§8.39 `assets.export`（全有或全无原子发布、处理器 `shiori-export-frames` v1、清单核对/规范化参数/输出布局、交付记录 `deliveries.list/get`、崩溃恢复、GC 暂存清理）；§8.40 `assets.save_as`（选择/时序、多文件帧包与来源关系、`asset_derivations`、AssetView `derivation`）；§8.41 人工审批（策略、`approval.request`、`admin.approval.*`、动作/摘要/状态机、拒绝集成与绑定重试、各方法可选 `approval_id`、§8.11/§8.13/§8.25 更新）；§8.42 备份与恢复（`admin.backup.create/verify/restore`、`shiori-backup-manifest-v1`、快照保护、恢复后撤销会话/清派生/重建）；§8.43 `admin.maintenance.rebuild_index`；§8.44 `admin.jobs.diagnose`；§8.6 GC 结果增加可选 `removed_export_staging` 与备份/导出保护；§8.7 新增事件类型；§8.19 `jobs.get` 增加 `export_assets`/`save_as` 任务类型；§9.4 示例与 §8.39 布局/参数对齐；同步 `library_schema_version = 14` 与 CLI 入口说明。 |
 | v0.20 | 2026-12-19 | 验收缺陷修复：schema v13 增加 `tag_promotion_tags` 逐标签晋升归属（迁移回填、显式重写接管、同版本多批独立回滚、换版移除全部旧版本晋升标签并正确退役记录/审计/事件）；换版同时清除基于旧版本的 AI 描述性字段并写新修订（`policy = "version_invalidate"`，人工/管理员/导入字段保留，搜索/覆盖率/缺失判断使用失效后的权威值）；批量 `dry_run` 按顺序在事务内虚拟状态模拟前项效果并整体回滚（位置占用、生命周期、元数据修订、集合成员等预演与正式提交一致）；`assets.import.plan` 草稿保留预检失败项，`assets.import.commit` 任务结果按原索引列出全部清单项、失败计数与任务状态如实反映预检失败；更新 §1、§6.3、§7.1、§8.8–§8.13、§8.25、§8.29、§8.33–§8.35。 |
 | v0.19 | 2026-12-19 | 阶段 3.1 内容与生命周期：schema v12（受控上传会话 `upload_sessions`/`upload_files`、`assets.trashed_at_epoch`、草稿来源 `root`/`upload`、`settings.trash_retention_seconds`）。新增 `assets.frame_structure.detect`（同级图集描述优先 + 透明投影/间隙/周期性候选 + single 回退）、`assets.set_frame_structure`（预演 diff 与新版本 `structure_update`）、`assets.move`（批量位置更新、命名/路径冲突、并发 `expected_placement`、位置事件）、`assets.restore_version`（历史版本恢复为新 `restore` 版本）与 `admin.upload_session.*`（绑定会话/目标的一次性分块上传、封存、取消与清理）；`admin.retention.get/set/purge`（保留期限调整重算与管理员提前清除/审计）；`assets.import.plan` 支持 `upload_id`、`placement`、预览底色/列数并把上传草稿绑定来源；`assets.import.commit` 消耗上传会话；`assets.replace_content` 支持 `upload_id` 与 `reuse_frame_structure` 逐帧校验；`assets.restore` 支持恢复位置冲突检查与可选 `placement`，`assets.trash`/`restore` 区分已清除条目并安排派生刷新；`asset.moved` 事件。 |
 | v0.18 | 2026-12-19 | 阶段 2 元数据写工具：schema v11（集合与成员、字段策略、资产关系、标签晋升记录、晋升策略设置）。`assets.update_metadata` 增加仅补缺失模式 `fill_missing`、显式整体原子 `atomic`、字段策略（`out_of_scope`/`field_restricted`）、AI 主体的人工值保护（`conflict`/`human_value_protected`）、标签归一化、资产关系 `relations_add/remove`、字段来源复核状态与 `skipped_fields`。新增 `assets.revert_metadata`、`assets.review_metadata`、`collections.list`、`collections.update`（成员变化推进资产元数据修订）、`admin.field_policy.*`、`admin.tag_promotion.*`（自动晋升、换版失效与按批回滚）、`admin.controlled_terms.*`、`admin.audit.read` 与 `jobs.list`。`assets.get` 增加 `include_suggestions` 并返回 `relations`/`collections`；`assets.search` 增加 `collection_ids`、`series` 过滤与缺失字段键集翻页，卡片携带 `series`/`relations`；`facets.list` 增加 `series`、`collection` 与 `completeness`；分析批次与 `analysis.coverage` 支持按集合限定范围，覆盖率增加 `authoritative_tags`；新增 5 种事件类型。 |
