@@ -1,0 +1,3552 @@
+//! Consistent backup, read-only verification and restore to a new library
+//! path (`admin.backup.*`, contract §8.42).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use shiori_api::{
+    ApiError, BackupCreateParams, BackupInfo, BackupIssue, BackupRestoreParams, BackupVerifyParams,
+    BackupVerifyResult, ErrorCode, IDEMPOTENCY_RETENTION_SECONDS, RestoreResult,
+};
+
+use crate::auth::sha256_hex;
+use crate::blob;
+use crate::canonical_json::canonical_json_bytes;
+use crate::db::{self, CURRENT_SCHEMA_VERSION};
+use crate::dispatch::AuthContext;
+use crate::fault;
+use crate::fsutil;
+use crate::params;
+use crate::state::CoreState;
+use crate::store;
+use crate::time::{now_epoch, now_rfc3339};
+
+const BACKUP_PREFIX: &str = ".shiori-backup-";
+const RESTORE_PREFIX: &str = ".shiori-restore-";
+const STAGING_SUFFIX: &str = ".tmp";
+const EXCLUDES: &[&str] = &["backups", "core.lock", "derived", "tmp"];
+
+fn ops_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryMeta {
+    library_id: String,
+    schema_version: u32,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupManifestBlob {
+    sha256: String,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupManifestCounts {
+    assets: u64,
+    versions: u64,
+    file_refs: u64,
+    blobs: u64,
+    blob_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupManifest {
+    schema: String,
+    backup_id: String,
+    created_at: String,
+    library_id: String,
+    library_schema_version: u32,
+    catalog_sha256: String,
+    library_meta_sha256: String,
+    blobs: Vec<BackupManifestBlob>,
+    counts: BackupManifestCounts,
+    excludes: Vec<String>,
+}
+
+impl BackupManifest {
+    fn canonical_bytes(&self) -> Result<Vec<u8>, ApiError> {
+        let value = serde_json::to_value(self)
+            .map_err(|error| db::internal_error("backup manifest encode", error))?;
+        canonical_json_bytes(&value)
+    }
+}
+
+struct StagingDir {
+    path: PathBuf,
+    parent: PathBuf,
+    active: bool,
+}
+
+impl StagingDir {
+    fn new(path: PathBuf, parent: PathBuf) -> Self {
+        Self {
+            path,
+            parent,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_dir_all(&self.path);
+            sync_dir(&self.parent);
+        }
+    }
+}
+
+fn invalid(field: &str, reason: &str, message: impl Into<String>) -> ApiError {
+    ApiError::new(ErrorCode::InvalidRequest, message)
+        .with_detail("field", field)
+        .with_detail("reason", reason)
+}
+
+fn conflict(reason: &str, message: impl Into<String>) -> ApiError {
+    ApiError::new(ErrorCode::Conflict, message).with_detail("reason", reason)
+}
+
+fn log_io_error(context: &'static str, error: impl std::fmt::Display) {
+    crate::log::error(
+        "backup_io_error",
+        &[
+            ("context", Value::String(context.to_string())),
+            ("detail", Value::String(error.to_string())),
+        ],
+    );
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), ApiError> {
+    fsutil::ensure_private_dir(path).map_err(|error| {
+        log_io_error("ensure_private_dir", error);
+        ApiError::new(ErrorCode::Internal, "failed to prepare directory")
+    })
+}
+
+fn set_private_file(path: &Path) -> Result<(), ApiError> {
+    fsutil::set_file_private(path).map_err(|error| {
+        log_io_error("set_private_file", error);
+        ApiError::new(ErrorCode::Internal, "failed to secure file")
+    })
+}
+
+fn sync_file(path: &Path) -> Result<(), ApiError> {
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| {
+            log_io_error("sync_file", error);
+            ApiError::new(ErrorCode::Internal, "failed to sync file")
+        })
+}
+
+fn sync_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = File::open(path) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn write_bytes_synced(path: &Path, bytes: &[u8]) -> Result<(), ApiError> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| {
+        log_io_error("write_staging_file", error);
+        ApiError::new(ErrorCode::Internal, "failed to write backup file")
+    })?;
+    file.write_all(bytes).map_err(|error| {
+        log_io_error("write_staging_file", error);
+        ApiError::new(ErrorCode::Internal, "failed to write backup file")
+    })?;
+    file.sync_all().map_err(|error| {
+        log_io_error("sync_staging_file", error);
+        ApiError::new(ErrorCode::Internal, "failed to sync backup file")
+    })?;
+    drop(file);
+    set_private_file(path)?;
+    Ok(())
+}
+
+fn hash_file(path: &Path) -> io::Result<(String, u64)> {
+    use sha2::{Digest, Sha256};
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        size += read as u64;
+        hasher.update(&buffer[..read]);
+    }
+    Ok((hex::encode(hasher.finalize()), size))
+}
+
+#[derive(Debug)]
+enum CopyFailure {
+    Missing,
+    NotRegular,
+    SizeMismatch { actual: u64, expected: u64 },
+    HashMismatch { actual: String, expected: String },
+    Io(io::Error),
+}
+
+fn copy_file_verified(
+    source: &Path,
+    destination: &Path,
+    expected_size: Option<u64>,
+    expected_sha: Option<&str>,
+) -> Result<u64, CopyFailure> {
+    use sha2::{Digest, Sha256};
+    let metadata = match fs::symlink_metadata(source) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(CopyFailure::Missing);
+        }
+        Err(error) => return Err(CopyFailure::Io(error)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(CopyFailure::NotRegular);
+    }
+    if let Some(expected) = expected_size
+        && metadata.len() != expected
+    {
+        return Err(CopyFailure::SizeMismatch {
+            actual: metadata.len(),
+            expected,
+        });
+    }
+    if let Some(parent) = destination.parent() {
+        ensure_private_dir(parent).map_err(|_| {
+            CopyFailure::Io(io::Error::other("failed to create destination directory"))
+        })?;
+    }
+    let mut input = File::open(source).map_err(CopyFailure::Io)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.open(destination).map_err(CopyFailure::Io)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = input.read(&mut buffer).map_err(CopyFailure::Io)?;
+        if read == 0 {
+            break;
+        }
+        size += read as u64;
+        hasher.update(&buffer[..read]);
+        output.write_all(&buffer[..read]).map_err(CopyFailure::Io)?;
+    }
+    if let Some(expected) = expected_size
+        && size != expected
+    {
+        return Err(CopyFailure::SizeMismatch {
+            actual: size,
+            expected,
+        });
+    }
+    if let Some(expected) = expected_sha {
+        let actual = hex::encode(hasher.finalize());
+        if actual != expected {
+            return Err(CopyFailure::HashMismatch {
+                actual,
+                expected: expected.to_string(),
+            });
+        }
+    }
+    output.sync_all().map_err(CopyFailure::Io)?;
+    drop(output);
+    fsutil::set_file_private(destination).map_err(CopyFailure::Io)?;
+    Ok(size)
+}
+
+fn probe_writable(parent: &Path, field: &str) -> Result<(), ApiError> {
+    let probe_path = parent.join(format!(
+        ".shiori-write-probe-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let result = (|| -> io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&probe_path)?;
+        file.write_all(b"shiori-backup-probe")?;
+        file.sync_all()?;
+        drop(file);
+        fs::remove_file(&probe_path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&probe_path);
+        return Err(invalid(
+            field,
+            "not_writable",
+            "destination parent directory is not writable",
+        ));
+    }
+    Ok(())
+}
+
+fn cleanup_stale_staging(parent: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(prefix) && name.ends_with(STAGING_SUFFIX) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn overlaps(path: &Path, other: &Path) -> Result<bool, ApiError> {
+    fsutil::paths_overlap(path, other).map_err(|error| {
+        log_io_error("paths_overlap", error);
+        ApiError::new(ErrorCode::Internal, "failed to compare paths")
+    })
+}
+
+struct ValidatedTarget {
+    target: PathBuf,
+    parent: PathBuf,
+}
+
+fn validate_backup_destination(
+    raw: &str,
+    library_root: &Path,
+    runtime_dir: &Path,
+) -> Result<ValidatedTarget, ApiError> {
+    if raw.contains('\0') || !Path::new(raw).is_absolute() {
+        return Err(invalid(
+            "destination",
+            "path_not_allowed",
+            "destination must be an absolute path",
+        ));
+    }
+    let parsed = Path::new(raw);
+    let Some(file_name) = parsed.file_name() else {
+        return Err(invalid(
+            "destination",
+            "path_not_allowed",
+            "destination must not be a filesystem root",
+        ));
+    };
+    let Some(raw_parent) = parsed.parent() else {
+        return Err(invalid(
+            "destination",
+            "path_not_allowed",
+            "destination must not be a filesystem root",
+        ));
+    };
+    let parent_meta = match fs::metadata(raw_parent) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(invalid(
+                "destination",
+                "parent_not_found",
+                "destination parent directory does not exist",
+            ));
+        }
+        Err(error) => {
+            log_io_error("backup destination parent", error);
+            return Err(invalid(
+                "destination",
+                "not_writable",
+                "destination parent directory is not accessible",
+            ));
+        }
+    };
+    if !parent_meta.is_dir() {
+        return Err(invalid(
+            "destination",
+            "parent_not_found",
+            "destination parent is not a directory",
+        ));
+    }
+    let parent = fs::canonicalize(raw_parent).map_err(|error| {
+        log_io_error("backup destination parent canonicalize", error);
+        invalid(
+            "destination",
+            "not_writable",
+            "destination parent directory is not accessible",
+        )
+    })?;
+    if parent.parent().is_none() {
+        // The parent of a filesystem root has no parent; a new child of the
+        // root is still a normal destination, so only reject when the target
+        // itself has no name (handled above).
+    }
+    let target = parent.join(file_name);
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(conflict(
+            "backup_destination_exists",
+            "backup destination already exists",
+        ));
+    }
+    if overlaps(&target, library_root)? || overlaps(&target, runtime_dir)? {
+        return Err(invalid(
+            "destination",
+            "path_not_allowed",
+            "backup destination must not overlap the library or runtime directory",
+        ));
+    }
+    probe_writable(&parent, "destination")?;
+    Ok(ValidatedTarget { target, parent })
+}
+
+fn validate_restore_target(
+    raw: &str,
+    library_root: &Path,
+    runtime_dir: &Path,
+    backup_path: &Path,
+) -> Result<ValidatedTarget, ApiError> {
+    let invalid_path = || invalid("target_path", "invalid_path", "target path is invalid");
+    if raw.contains('\0') {
+        return Err(invalid_path());
+    }
+    let parsed = Path::new(raw);
+    if !parsed.is_absolute() {
+        return Err(invalid_path());
+    }
+    let Some(file_name) = parsed.file_name() else {
+        return Err(invalid_path());
+    };
+    let components: Vec<Component<'_>> = parsed.components().collect();
+    let mut current = PathBuf::new();
+    let mut last_normal_seen = false;
+    for (index, component) in components.iter().enumerate() {
+        if matches!(component, Component::CurDir | Component::ParentDir) {
+            return Err(invalid_path());
+        }
+        current.push(component.as_os_str());
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        last_normal_seen = index + 1 == components.len();
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(invalid(
+                        "target_path",
+                        "symlink_not_allowed",
+                        "target path must not contain symbolic links",
+                    ));
+                }
+                if last_normal_seen {
+                    return Err(conflict("target_exists", "restore target already exists"));
+                }
+                if !meta.is_dir() {
+                    return Err(invalid(
+                        "target_path",
+                        "parent_not_found",
+                        "target parent path component is not a directory",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !last_normal_seen {
+                    return Err(invalid(
+                        "target_path",
+                        "parent_not_found",
+                        "target parent directory does not exist",
+                    ));
+                }
+            }
+            Err(error) => {
+                log_io_error("restore target inspect", error);
+                return Err(invalid(
+                    "target_path",
+                    "not_writable",
+                    "target path is not accessible",
+                ));
+            }
+        }
+    }
+    if !last_normal_seen {
+        return Err(invalid_path());
+    }
+    let raw_parent = parsed.parent().ok_or_else(invalid_path)?;
+    let parent_meta = fs::metadata(raw_parent).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            invalid(
+                "target_path",
+                "parent_not_found",
+                "target parent directory does not exist",
+            )
+        } else {
+            log_io_error("restore target parent", error);
+            invalid(
+                "target_path",
+                "not_writable",
+                "target parent directory is not accessible",
+            )
+        }
+    })?;
+    if !parent_meta.is_dir() {
+        return Err(invalid(
+            "target_path",
+            "parent_not_found",
+            "target parent is not a directory",
+        ));
+    }
+    let parent = fs::canonicalize(raw_parent).map_err(|error| {
+        log_io_error("restore target parent canonicalize", error);
+        invalid(
+            "target_path",
+            "not_writable",
+            "target parent directory is not accessible",
+        )
+    })?;
+    if parent.parent().is_none() && file_name.is_empty() {
+        return Err(invalid_path());
+    }
+    let target = parent.join(file_name);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(invalid(
+                "target_path",
+                "symlink_not_allowed",
+                "target path must not be a symbolic link",
+            ));
+        }
+        Ok(_) => return Err(conflict("target_exists", "restore target already exists")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            log_io_error("restore target inspect", error);
+            return Err(invalid(
+                "target_path",
+                "not_writable",
+                "target path is not accessible",
+            ));
+        }
+    }
+    if overlaps(&target, library_root)?
+        || overlaps(&target, runtime_dir)?
+        || overlaps(&target, backup_path)?
+    {
+        return Err(invalid(
+            "target_path",
+            "path_not_allowed",
+            "restore target must not overlap the library, runtime or backup directory",
+        ));
+    }
+    probe_writable(&parent, "target_path")?;
+    Ok(ValidatedTarget { target, parent })
+}
+
+fn parse_params<P>(values: &Value, allowed: &[&str], context: &str) -> Result<P, ApiError>
+where
+    P: serde::de::DeserializeOwned,
+{
+    params::check_known_keys(values, allowed, context)?;
+    params::deserialize(values)
+}
+
+// ---------------------------------------------------------------------------
+// admin.backup.create
+// ---------------------------------------------------------------------------
+
+pub(crate) fn create(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match create_inner(state, auth, values, idempotency_key, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn source_blob_failure(reason: &str, sha256: &str) -> ApiError {
+    crate::log::error(
+        "backup_source_blob_invalid",
+        &[
+            ("reason", Value::String(reason.to_string())),
+            ("sha256", Value::String(sha256.to_string())),
+        ],
+    );
+    ApiError::new(ErrorCode::Internal, "backup source content is incomplete")
+        .with_detail("reason", reason)
+}
+
+fn create_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "admin.backup.create";
+    let parsed: BackupCreateParams =
+        parse_params(values, &["destination"], "backup create params")?;
+    if parsed.destination.is_empty() {
+        return Err(invalid(
+            "destination",
+            "path_not_allowed",
+            "destination must not be empty",
+        ));
+    }
+    let _lock = ops_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let principal = auth.idempotency_principal();
+    let hash = store::params_hash(values);
+
+    if let Some(key) = idempotency_key {
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        if let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        {
+            db::map_db("transaction commit", tx.commit())?;
+            return Ok(replayed);
+        }
+        drop(tx);
+    }
+
+    let destination = validate_backup_destination(
+        &parsed.destination,
+        state.library.root(),
+        &state.runtime_dir,
+    )?;
+    let backup_id = uuid::Uuid::new_v4().to_string();
+    cleanup_stale_staging(&destination.parent, BACKUP_PREFIX);
+    let staging_path = destination
+        .parent
+        .join(format!("{BACKUP_PREFIX}{backup_id}{STAGING_SUFFIX}"));
+    ensure_private_dir(&staging_path)?;
+    let mut staging = StagingDir::new(staging_path.clone(), destination.parent.clone());
+    let catalog_dest = staging_path.join("catalog.db");
+    let catalog_dest_str = catalog_dest.to_str().ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::Internal,
+            "library path is not valid UTF-8 for backup snapshot",
+        )
+    })?;
+
+    let snapshot_outcome = blob::with_gc_lock(|registry| -> Result<_, ApiError> {
+        {
+            let conn = state.db.lock();
+            db::map_db(
+                "backup snapshot",
+                conn.execute("VACUUM INTO ?1", params![catalog_dest_str]),
+            )?;
+        }
+        set_private_file(&catalog_dest)?;
+        sync_file(&catalog_dest)?;
+        let snapshot = Connection::open_with_flags(
+            &catalog_dest,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| db::internal_error("backup snapshot open", error))?;
+        let counts = snapshot_counts(&snapshot)?;
+        let blob_refs = snapshot_blob_refs(&snapshot)?;
+        drop(snapshot);
+        let hashes: Vec<String> = blob_refs.iter().map(|(sha, _)| sha.clone()).collect();
+        let protection = blob::protect_in_registry(registry, &hashes);
+        Ok((blob_refs, counts, protection))
+    })?;
+    let (blob_refs, counts, _protection) = snapshot_outcome;
+
+    let library_meta_path = state.library.root().join("library.json");
+    let library_meta_bytes = fs::read(&library_meta_path).map_err(|error| {
+        log_io_error("backup library meta read", error);
+        ApiError::new(ErrorCode::Internal, "failed to read library metadata")
+    })?;
+    let library_meta_sha256 = sha256_hex(&library_meta_bytes);
+    write_bytes_synced(&staging_path.join("library.json"), &library_meta_bytes)?;
+
+    let delay = fault::backup_copy_delay();
+    if !delay.is_zero() {
+        std::thread::sleep(delay);
+    }
+
+    let blob_root = staging_path.join("blobs");
+    ensure_private_dir(&blob_root)?;
+    let mut blob_bytes = 0u64;
+    let mut manifest_blobs = Vec::with_capacity(blob_refs.len());
+    for (sha256, expected_size) in &blob_refs {
+        let source = blob_file_path(state.library.root(), sha256);
+        let destination_path = blob_file_path(&staging_path, sha256);
+        match copy_file_verified(
+            &source,
+            &destination_path,
+            Some(*expected_size),
+            Some(sha256),
+        ) {
+            Ok(_) => {}
+            Err(CopyFailure::Missing) => {
+                return Err(source_blob_failure("backup_source_blob_missing", sha256));
+            }
+            Err(CopyFailure::NotRegular) => {
+                return Err(source_blob_failure("backup_source_blob_invalid", sha256));
+            }
+            Err(CopyFailure::SizeMismatch { .. }) => {
+                return Err(source_blob_failure(
+                    "backup_source_blob_size_mismatch",
+                    sha256,
+                ));
+            }
+            Err(CopyFailure::HashMismatch { .. }) => {
+                return Err(source_blob_failure(
+                    "backup_source_blob_hash_mismatch",
+                    sha256,
+                ));
+            }
+            Err(CopyFailure::Io(error)) => {
+                log_io_error("backup blob copy", error);
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    "failed to copy backup content",
+                ));
+            }
+        }
+        blob_bytes = blob_bytes.saturating_add(*expected_size);
+        manifest_blobs.push(BackupManifestBlob {
+            sha256: sha256.to_string(),
+            size_bytes: *expected_size,
+        });
+    }
+    // Ensure every blob directory entry is flushed before the manifest.
+    for blob in &manifest_blobs {
+        let path = blob_file_path(&staging_path, &blob.sha256);
+        if let Some(parent) = path.parent() {
+            sync_dir(parent);
+        }
+    }
+    sync_dir(&blob_root);
+
+    let catalog_sha256 = {
+        let (sha, _) = hash_file(&catalog_dest).map_err(|error| {
+            log_io_error("backup catalog hash", error);
+            ApiError::new(ErrorCode::Internal, "failed to hash backup catalog")
+        })?;
+        sha
+    };
+    let manifest = BackupManifest {
+        schema: shiori_api::BACKUP_MANIFEST_SCHEMA.to_string(),
+        backup_id: backup_id.clone(),
+        created_at: now_text.clone(),
+        library_id: state.library_id().to_string(),
+        library_schema_version: state.library.schema_version(),
+        catalog_sha256: catalog_sha256.clone(),
+        library_meta_sha256: library_meta_sha256.clone(),
+        blobs: manifest_blobs,
+        counts: BackupManifestCounts {
+            assets: counts.assets,
+            versions: counts.versions,
+            file_refs: counts.file_refs,
+            blobs: blob_refs.len() as u64,
+            blob_bytes,
+        },
+        excludes: EXCLUDES.iter().map(|value| value.to_string()).collect(),
+    };
+    let manifest_bytes = manifest.canonical_bytes()?;
+    write_bytes_synced(&staging_path.join("backup.json"), &manifest_bytes)?;
+    sync_dir(&staging_path);
+    let snapshot_sha256 = sha256_hex(&manifest_bytes);
+
+    fault::trigger("backup.after_staging_before_rename");
+    if let Err(error) = fsutil::rename_dir_noreplace(&staging_path, &destination.target) {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            return Err(conflict(
+                "backup_destination_exists",
+                "backup destination already exists",
+            ));
+        }
+        log_io_error("backup rename", error);
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "failed to publish backup directory",
+        ));
+    }
+    staging.disarm();
+    sync_dir(&destination.parent);
+    drop(_protection);
+
+    let paths = destination.target.to_string_lossy().into_owned();
+    let result = BackupInfo {
+        backup_id: backup_id.clone(),
+        path: paths.clone(),
+        created_at: now_text.clone(),
+        library_id: state.library_id().to_string(),
+        library_schema_version: state.library.schema_version(),
+        snapshot_sha256: snapshot_sha256.clone(),
+        catalog_sha256,
+        library_meta_sha256: library_meta_sha256.clone(),
+        blob_count: blob_refs.len() as u64,
+        blob_bytes,
+    };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("backup result encode", error))?;
+
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    if let Some(key) = idempotency_key
+        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+    {
+        db::map_db("transaction commit", tx.commit())?;
+        return Ok(replayed);
+    }
+    let resource = format!("backup:{backup_id}");
+    store::insert_audit(
+        &tx,
+        &auth.audit_record(
+            &now_text,
+            request_id,
+            METHOD,
+            Some(&resource),
+            "ok",
+            None,
+            json!({
+                "path": paths,
+                "snapshot_sha256": snapshot_sha256,
+                "blob_count": result.blob_count,
+                "blob_bytes": result.blob_bytes,
+                "library_schema_version": result.library_schema_version,
+            }),
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    if let Some(key) = idempotency_key {
+        store::record_idempotency(
+            &tx,
+            &principal,
+            METHOD,
+            key,
+            &hash,
+            &value,
+            &now_text,
+            now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+        )?;
+    }
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    fault::trigger("response.after_commit_before_send");
+    Ok(value)
+}
+
+fn blob_file_path(library_root: &Path, sha256: &str) -> PathBuf {
+    crate::blob::blob_path(library_root, sha256)
+}
+
+struct SnapshotCounts {
+    assets: u64,
+    versions: u64,
+    file_refs: u64,
+}
+
+fn snapshot_counts(conn: &Connection) -> Result<SnapshotCounts, ApiError> {
+    let count = |sql: &str| -> Result<u64, ApiError> {
+        let value: i64 = db::map_db(
+            "backup snapshot count",
+            conn.query_row(sql, [], |row| row.get(0)),
+        )?;
+        Ok(value.max(0) as u64)
+    };
+    Ok(SnapshotCounts {
+        assets: count("SELECT COUNT(*) FROM assets")?,
+        versions: count("SELECT COUNT(*) FROM asset_versions")?,
+        file_refs: count("SELECT COUNT(*) FROM version_file_refs")?,
+    })
+}
+
+fn snapshot_blob_refs(conn: &Connection) -> Result<Vec<(String, u64)>, ApiError> {
+    let mut statement = db::map_db(
+        "backup snapshot blob refs prepare",
+        conn.prepare(
+            "SELECT DISTINCT f.blob_sha256, f.size_bytes
+             FROM version_file_refs f
+             JOIN asset_versions v ON v.version_id = f.version_id
+             JOIN assets a ON a.asset_id = v.asset_id
+             WHERE a.lifecycle IN ('active', 'trashed')
+             ORDER BY f.blob_sha256 ASC",
+        ),
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let rows = db::map_db("backup snapshot blob refs query", rows)?;
+    let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
+    for (sha, size_bytes) in rows {
+        let size = size_bytes.max(0) as u64;
+        match sizes.get(&sha) {
+            Some(existing) if *existing != size => {
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    "backup source metadata is inconsistent",
+                ));
+            }
+            _ => {
+                sizes.insert(sha, size);
+            }
+        }
+    }
+    Ok(sizes.into_iter().collect())
+}
+
+// ---------------------------------------------------------------------------
+// admin.backup.verify
+// ---------------------------------------------------------------------------
+
+pub(crate) fn verify(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
+    let _ = state;
+    match verify_inner(values) {
+        Ok(value) => (Ok(value), false),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn verify_inner(values: &Value) -> Result<Value, ApiError> {
+    let parsed: BackupVerifyParams = parse_params(values, &["path"], "backup verify params")?;
+    if parsed.path.is_empty() {
+        return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+    }
+    let path = Path::new(&parsed.path);
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+        }
+        Err(error) => {
+            log_io_error("backup verify path", error);
+            return Err(invalid(
+                "path",
+                "not_readable",
+                "backup path is not readable",
+            ));
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        // The backup directory itself may be reached through a symlink on
+        // platforms where callers mount it; verify its target as a directory.
+        match fs::metadata(path) {
+            Ok(target_meta) if target_meta.is_dir() => {}
+            _ => {
+                return Err(invalid(
+                    "path",
+                    "not_directory",
+                    "backup path must be a directory",
+                ));
+            }
+        }
+    } else if !metadata.is_dir() {
+        return Err(invalid(
+            "path",
+            "not_directory",
+            "backup path must be a directory",
+        ));
+    }
+    if fs::read_dir(path).is_err() {
+        return Err(invalid(
+            "path",
+            "not_readable",
+            "backup path is not readable",
+        ));
+    }
+    let inspection = inspect_backup(path)?;
+    serde_json::to_value(&inspection.result)
+        .map_err(|error| db::internal_error("backup verify result encode", error))
+}
+
+struct BackupInspection {
+    result: BackupVerifyResult,
+    manifest: Option<BackupManifest>,
+    library_meta: Option<LibraryMeta>,
+}
+
+enum ReadFileError {
+    Missing,
+    Unreadable,
+}
+
+fn read_regular_file(path: &Path) -> Result<Vec<u8>, ReadFileError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(ReadFileError::Unreadable);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(ReadFileError::Missing);
+        }
+        Err(_) => return Err(ReadFileError::Unreadable),
+    }
+    fs::read(path).map_err(|_| ReadFileError::Unreadable)
+}
+
+fn push_issue(issues: &mut Vec<BackupIssue>, code: &str, detail: Option<String>) {
+    let issue = BackupIssue {
+        code: code.to_string(),
+        detail,
+    };
+    if !issues.iter().any(|existing| existing == &issue) {
+        issues.push(issue);
+    }
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn inspect_backup(path: &Path) -> Result<BackupInspection, ApiError> {
+    let mut issues: Vec<BackupIssue> = Vec::new();
+    let mut snapshot_sha: Option<String> = None;
+    let mut manifest: Option<BackupManifest> = None;
+
+    let manifest_bytes = match read_regular_file(&path.join("backup.json")) {
+        Ok(bytes) => Some(bytes),
+        Err(ReadFileError::Missing) => {
+            push_issue(&mut issues, "manifest_missing", None);
+            None
+        }
+        Err(ReadFileError::Unreadable) => {
+            push_issue(&mut issues, "manifest_unreadable", None);
+            None
+        }
+    };
+    if let Some(bytes) = manifest_bytes {
+        snapshot_sha = Some(sha256_hex(&bytes));
+        match serde_json::from_slice::<Value>(&bytes) {
+            Err(error) => {
+                push_issue(
+                    &mut issues,
+                    "manifest_invalid_json",
+                    Some(error.to_string()),
+                );
+            }
+            Ok(value) => {
+                let canonical = canonical_json_bytes(&value).ok();
+                if canonical.as_deref() != Some(bytes.as_slice()) {
+                    push_issue(&mut issues, "manifest_not_canonical", None);
+                }
+                match value.get("schema") {
+                    Some(Value::String(schema)) if schema == shiori_api::BACKUP_MANIFEST_SCHEMA => {
+                        match serde_json::from_value::<BackupManifest>(value) {
+                            Ok(parsed) => {
+                                validate_manifest_shape(&parsed, &mut issues);
+                                manifest = Some(parsed);
+                            }
+                            Err(error) => {
+                                push_issue(
+                                    &mut issues,
+                                    "manifest_invalid_json",
+                                    Some(error.to_string()),
+                                );
+                            }
+                        }
+                    }
+                    Some(Value::String(_)) => {
+                        push_issue(&mut issues, "manifest_schema_unsupported", None);
+                    }
+                    _ => {
+                        push_issue(
+                            &mut issues,
+                            "manifest_invalid_json",
+                            Some("manifest schema field is missing or invalid".to_string()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut library_meta: Option<LibraryMeta> = None;
+    let library_meta_path = path.join("library.json");
+    match read_regular_file(&library_meta_path) {
+        Ok(bytes) => {
+            let meta_sha = sha256_hex(&bytes);
+            if let Some(manifest) = &manifest
+                && manifest.library_meta_sha256 != meta_sha
+            {
+                push_issue(&mut issues, "library_meta_sha256_mismatch", None);
+            }
+            match serde_json::from_slice::<LibraryMeta>(&bytes) {
+                Ok(meta) => {
+                    let valid = uuid::Uuid::parse_str(&meta.library_id).is_ok()
+                        && meta.schema_version >= 1
+                        && !meta.created_at.is_empty();
+                    if !valid {
+                        push_issue(
+                            &mut issues,
+                            "library_meta_mismatch",
+                            Some("library.json fields are invalid".to_string()),
+                        );
+                    } else {
+                        if meta.schema_version > CURRENT_SCHEMA_VERSION {
+                            push_issue(&mut issues, "schema_newer_than_supported", None);
+                        }
+                        if let Some(manifest) = &manifest
+                            && (manifest.library_id != meta.library_id
+                                || manifest.library_schema_version != meta.schema_version)
+                        {
+                            push_issue(
+                                &mut issues,
+                                "library_meta_mismatch",
+                                Some("library.json does not match backup manifest".to_string()),
+                            );
+                        }
+                        library_meta = Some(meta);
+                    }
+                }
+                Err(error) => {
+                    push_issue(
+                        &mut issues,
+                        "library_meta_mismatch",
+                        Some(format!("library.json is invalid: {error}")),
+                    );
+                }
+            }
+        }
+        Err(ReadFileError::Missing) => {
+            push_issue(&mut issues, "library_meta_missing", None);
+        }
+        Err(ReadFileError::Unreadable) => {
+            push_issue(
+                &mut issues,
+                "library_meta_mismatch",
+                Some("library.json is not a regular readable file".to_string()),
+            );
+        }
+    }
+
+    let catalog_path = path.join("catalog.db");
+    let catalog_meta = fs::symlink_metadata(&catalog_path);
+    match catalog_meta {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            push_issue(&mut issues, "catalog_missing", None);
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            push_issue(
+                &mut issues,
+                "catalog_integrity_failed",
+                Some("catalog.db is not a regular file".to_string()),
+            );
+        }
+        Ok(_) => {
+            match hash_file(&catalog_path) {
+                Ok((sha, _)) => {
+                    if let Some(manifest) = &manifest
+                        && manifest.catalog_sha256 != sha
+                    {
+                        push_issue(&mut issues, "catalog_sha256_mismatch", None);
+                    }
+                }
+                Err(error) => {
+                    log_io_error("backup verify catalog hash", error);
+                    push_issue(
+                        &mut issues,
+                        "catalog_integrity_failed",
+                        Some("failed to read catalog.db".to_string()),
+                    );
+                }
+            }
+            match Connection::open_with_flags(
+                &catalog_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                Ok(conn) => {
+                    inspect_catalog(&conn, manifest.as_ref(), library_meta.as_ref(), &mut issues);
+                }
+                Err(error) => {
+                    push_issue(
+                        &mut issues,
+                        "catalog_integrity_failed",
+                        Some(format!("failed to open catalog.db: {error}")),
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            log_io_error("backup verify catalog inspect", error);
+            push_issue(
+                &mut issues,
+                "catalog_integrity_failed",
+                Some("failed to inspect catalog.db".to_string()),
+            );
+        }
+    }
+
+    if let Some(manifest) = &manifest {
+        inspect_blobs(path, manifest, &mut issues);
+        inspect_counts(&mut issues, manifest, &path.join("catalog.db"));
+    }
+
+    let result = BackupVerifyResult {
+        valid: issues.is_empty(),
+        backup_id: manifest.as_ref().map(|m| m.backup_id.clone()),
+        library_id: manifest.as_ref().map(|m| m.library_id.clone()),
+        library_schema_version: manifest.as_ref().map(|m| m.library_schema_version),
+        snapshot_sha256: snapshot_sha,
+        blob_count: manifest.as_ref().map(|m| m.blobs.len() as u64),
+        issues,
+    };
+    Ok(BackupInspection {
+        result,
+        manifest,
+        library_meta,
+    })
+}
+
+fn validate_manifest_shape(manifest: &BackupManifest, issues: &mut Vec<BackupIssue>) {
+    if uuid::Uuid::parse_str(&manifest.backup_id).is_err() {
+        push_issue(
+            issues,
+            "manifest_invalid_json",
+            Some("backup_id must be a lowercase UUID".to_string()),
+        );
+    }
+    if uuid::Uuid::parse_str(&manifest.library_id).is_err() {
+        push_issue(
+            issues,
+            "manifest_invalid_json",
+            Some("library_id must be a lowercase UUID".to_string()),
+        );
+    }
+    if manifest.library_schema_version < 1 {
+        push_issue(
+            issues,
+            "manifest_invalid_json",
+            Some("library_schema_version must be positive".to_string()),
+        );
+    }
+    if manifest.library_schema_version > CURRENT_SCHEMA_VERSION {
+        push_issue(issues, "schema_newer_than_supported", None);
+    }
+    let expected: Vec<String> = EXCLUDES.iter().map(|v| v.to_string()).collect();
+    if manifest.excludes != expected {
+        push_issue(
+            issues,
+            "manifest_invalid_json",
+            Some("excludes must match the backup layout".to_string()),
+        );
+    }
+    let mut previous: Option<&str> = None;
+    let mut seen = BTreeSet::new();
+    for blob in &manifest.blobs {
+        if !is_sha256_hex(&blob.sha256) {
+            push_issue(
+                issues,
+                "blob_list_mismatch",
+                Some(format!("invalid blob hash `{}`", blob.sha256)),
+            );
+        }
+        if !seen.insert(blob.sha256.as_str()) {
+            push_issue(
+                issues,
+                "blob_list_mismatch",
+                Some(format!("duplicate blob hash `{}`", blob.sha256)),
+            );
+        }
+        if let Some(prev) = previous
+            && blob.sha256.as_str() <= prev
+        {
+            push_issue(
+                issues,
+                "blob_list_mismatch",
+                Some("blob list is not sorted by sha256 ascending".to_string()),
+            );
+        }
+        previous = Some(&blob.sha256);
+    }
+}
+
+fn inspect_catalog(
+    conn: &Connection,
+    manifest: Option<&BackupManifest>,
+    library_meta: Option<&LibraryMeta>,
+    issues: &mut Vec<BackupIssue>,
+) {
+    let integrity: rusqlite::Result<Vec<String>> =
+        conn.prepare("PRAGMA integrity_check")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            });
+    match integrity {
+        Ok(rows) if rows.len() == 1 && rows[0] == "ok" => {}
+        Ok(rows) => push_issue(issues, "catalog_integrity_failed", Some(rows.join("; "))),
+        Err(error) => push_issue(
+            issues,
+            "catalog_integrity_failed",
+            Some(format!("integrity_check failed: {error}")),
+        ),
+    }
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    let fk_rows: rusqlite::Result<Vec<()>> =
+        conn.prepare("PRAGMA foreign_key_check")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |_row| Ok(()))
+                    .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            });
+    match fk_rows {
+        Ok(rows) if rows.is_empty() => {}
+        Ok(_) => push_issue(issues, "foreign_key_violation", None),
+        Err(error) => push_issue(
+            issues,
+            "catalog_integrity_failed",
+            Some(format!("foreign_key_check failed: {error}")),
+        ),
+    }
+    let schema: rusqlite::Result<i64> = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    );
+    let mut db_schema: Option<u32> = None;
+    match schema {
+        Ok(version) => {
+            let version = version.max(0) as u32;
+            db_schema = Some(version);
+            if version > CURRENT_SCHEMA_VERSION {
+                push_issue(issues, "schema_newer_than_supported", None);
+            }
+            if let Some(manifest) = manifest
+                && manifest.library_schema_version != version
+            {
+                push_issue(
+                    issues,
+                    "library_meta_mismatch",
+                    Some(format!(
+                        "catalog schema version {version} does not match manifest {}",
+                        manifest.library_schema_version
+                    )),
+                );
+            }
+            if let Some(meta) = library_meta
+                && meta.schema_version != version
+            {
+                push_issue(
+                    issues,
+                    "library_meta_mismatch",
+                    Some(format!(
+                        "catalog schema version {version} does not match library.json {}",
+                        meta.schema_version
+                    )),
+                );
+            }
+        }
+        Err(error) => {
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(format!("schema_migrations is unreadable: {error}")),
+            );
+        }
+    }
+    let _ = db_schema;
+
+    if let Some(manifest) = manifest {
+        inspect_catalog_references(conn, manifest, issues);
+    }
+}
+
+fn inspect_catalog_references(
+    conn: &Connection,
+    manifest: &BackupManifest,
+    issues: &mut Vec<BackupIssue>,
+) {
+    let table_exists = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![name],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count > 0)
+        .unwrap_or(false)
+    };
+    if !table_exists("assets")
+        || !table_exists("asset_versions")
+        || !table_exists("version_file_refs")
+    {
+        // Very old schemas before assets existed still have no reference
+        // tables to validate; current backups always include them.
+        return;
+    }
+    let counts: rusqlite::Result<u32> = conn.query_row(
+        "SELECT
+            (SELECT COUNT(*) FROM asset_versions v
+             LEFT JOIN assets a ON a.asset_id = v.asset_id
+             WHERE a.asset_id IS NULL)
+            + (SELECT COUNT(*) FROM version_file_refs f
+               LEFT JOIN asset_versions v ON v.version_id = f.version_id
+               WHERE v.version_id IS NULL)
+            + (SELECT COUNT(*) FROM assets a
+               LEFT JOIN asset_versions v ON v.version_id = a.current_version_id
+               WHERE a.lifecycle IN ('active', 'trashed')
+                 AND (a.current_version_id IS NULL OR v.asset_id IS NULL OR v.asset_id != a.asset_id))",
+        [],
+        |row| row.get(0),
+    );
+    match counts {
+        Ok(0) => {}
+        Ok(_) => push_issue(issues, "reference_integrity_failed", None),
+        Err(error) => {
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(format!("reference query failed: {error}")),
+            );
+            return;
+        }
+    }
+    let mut blob_sizes: BTreeMap<&str, u64> = BTreeMap::new();
+    for blob in &manifest.blobs {
+        blob_sizes.entry(&blob.sha256).or_insert(blob.size_bytes);
+    }
+    let mut statement = match conn.prepare(
+        "SELECT DISTINCT f.blob_sha256, f.size_bytes
+         FROM version_file_refs f
+         JOIN asset_versions v ON v.version_id = f.version_id
+         JOIN assets a ON a.asset_id = v.asset_id
+         WHERE a.lifecycle IN ('active', 'trashed')",
+    ) {
+        Ok(statement) => statement,
+        Err(error) => {
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(format!("reference query failed: {error}")),
+            );
+            return;
+        }
+    };
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    match rows {
+        Ok(rows) => {
+            for (sha, size) in rows {
+                let size = size.max(0) as u64;
+                match blob_sizes.get(sha.as_str()) {
+                    None => push_issue(
+                        issues,
+                        "reference_integrity_failed",
+                        Some(format!(
+                            "blob {sha} referenced by a non-purged asset is not in the manifest"
+                        )),
+                    ),
+                    Some(manifest_size) if *manifest_size != size => push_issue(
+                        issues,
+                        "reference_integrity_failed",
+                        Some(format!(
+                            "blob {sha} size {size} does not match manifest size {manifest_size}"
+                        )),
+                    ),
+                    Some(_) => {}
+                }
+            }
+        }
+        Err(error) => push_issue(
+            issues,
+            "catalog_integrity_failed",
+            Some(format!("reference query failed: {error}")),
+        ),
+    }
+}
+
+fn inspect_counts(issues: &mut Vec<BackupIssue>, manifest: &BackupManifest, catalog_path: &Path) {
+    if manifest.counts.blobs != manifest.blobs.len() as u64 {
+        push_issue(
+            issues,
+            "count_mismatch",
+            Some(format!(
+                "manifest counts.blobs {} does not match blob entries {}",
+                manifest.counts.blobs,
+                manifest.blobs.len()
+            )),
+        );
+    }
+    let total: u64 = manifest.blobs.iter().map(|blob| blob.size_bytes).sum();
+    if manifest.counts.blob_bytes != total {
+        push_issue(
+            issues,
+            "count_mismatch",
+            Some(format!(
+                "manifest counts.blob_bytes {} does not match blob sizes {total}",
+                manifest.counts.blob_bytes
+            )),
+        );
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        catalog_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return;
+    };
+    let table_count = |table: &str| -> Option<u64> {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .ok()
+        .map(|value| value.max(0) as u64)
+    };
+    if let (Some(assets), Some(versions), Some(file_refs)) = (
+        table_count("assets"),
+        table_count("asset_versions"),
+        table_count("version_file_refs"),
+    ) {
+        for (label, expected, actual) in [
+            ("assets", manifest.counts.assets, assets),
+            ("versions", manifest.counts.versions, versions),
+            ("file_refs", manifest.counts.file_refs, file_refs),
+        ] {
+            if expected != actual {
+                push_issue(
+                    issues,
+                    "count_mismatch",
+                    Some(format!(
+                        "counts.{label} {expected} does not match catalog rows {actual}"
+                    )),
+                );
+            }
+        }
+    }
+}
+
+fn inspect_blobs(path: &Path, manifest: &BackupManifest, issues: &mut Vec<BackupIssue>) {
+    let blobs_root = path.join("blobs");
+    let mut expected_paths: BTreeSet<String> = BTreeSet::new();
+    let mut expected_dirs: BTreeSet<String> = BTreeSet::new();
+    for blob in &manifest.blobs {
+        if !is_sha256_hex(&blob.sha256) {
+            continue;
+        }
+        let relative = format!(
+            "{}/{}/{}",
+            &blob.sha256[..2],
+            &blob.sha256[2..4],
+            blob.sha256
+        );
+        expected_paths.insert(relative);
+        expected_dirs.insert(blob.sha256[..2].to_string());
+        expected_dirs.insert(format!("{}/{}", &blob.sha256[..2], &blob.sha256[2..4]));
+    }
+
+    let root_meta = fs::symlink_metadata(&blobs_root);
+    let mut actual_files = 0u64;
+    let mut actual_bytes = 0u64;
+    match root_meta {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => push_issue(
+            issues,
+            "blob_list_mismatch",
+            Some("blobs directory is not readable".to_string()),
+        ),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            push_issue(
+                issues,
+                "blob_list_mismatch",
+                Some("blobs path is not a directory".to_string()),
+            );
+        }
+        Ok(_) => {
+            scan_blob_tree(
+                &blobs_root,
+                "",
+                &expected_paths,
+                &expected_dirs,
+                &mut actual_files,
+                &mut actual_bytes,
+                issues,
+            );
+        }
+    }
+    if actual_files != manifest.counts.blobs || actual_bytes != manifest.counts.blob_bytes {
+        push_issue(
+            issues,
+            "count_mismatch",
+            Some(format!(
+                "catalog blobs contain {actual_files} files / {actual_bytes} bytes, manifest expects {} / {}",
+                manifest.counts.blobs, manifest.counts.blob_bytes
+            )),
+        );
+    }
+    for blob in &manifest.blobs {
+        if !is_sha256_hex(&blob.sha256) {
+            continue;
+        }
+        let relative = format!(
+            "{}/{}/{}",
+            &blob.sha256[..2],
+            &blob.sha256[2..4],
+            blob.sha256
+        );
+        let blob_path = blobs_root
+            .join(&blob.sha256[..2])
+            .join(&blob.sha256[2..4])
+            .join(&blob.sha256);
+        let meta = match fs::symlink_metadata(&blob_path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                push_issue(issues, "blob_missing", Some(relative.clone()));
+                continue;
+            }
+            Err(_) => {
+                push_issue(issues, "blob_missing", Some(relative.clone()));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            push_issue(
+                issues,
+                "blob_list_mismatch",
+                Some(format!("blob {relative} is not a regular file")),
+            );
+            continue;
+        }
+        if meta.len() != blob.size_bytes {
+            push_issue(
+                issues,
+                "blob_size_mismatch",
+                Some(format!(
+                    "blob {} size {} does not match manifest {}",
+                    blob.sha256,
+                    meta.len(),
+                    blob.size_bytes
+                )),
+            );
+        }
+        match hash_file(&blob_path) {
+            Ok((sha, _)) if sha == blob.sha256 => {}
+            Ok((sha, _)) => push_issue(
+                issues,
+                "blob_sha256_mismatch",
+                Some(format!("blob {} hashed to {sha}", blob.sha256)),
+            ),
+            Err(_) => push_issue(
+                issues,
+                "blob_sha256_mismatch",
+                Some(format!("blob {} is unreadable", blob.sha256)),
+            ),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_blob_tree(
+    dir: &Path,
+    relative_dir: &str,
+    expected_paths: &BTreeSet<String>,
+    expected_dirs: &BTreeSet<String>,
+    actual_files: &mut u64,
+    actual_bytes: &mut u64,
+    issues: &mut Vec<BackupIssue>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        push_issue(
+            issues,
+            "blob_list_mismatch",
+            Some(format!("directory blobs/{relative_dir} is unreadable")),
+        );
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let relative = if relative_dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{relative_dir}/{name}")
+        };
+        let Ok(file_type) = entry.file_type() else {
+            push_issue(
+                issues,
+                "blob_list_mismatch",
+                Some(format!("path blobs/{relative} is unreadable")),
+            );
+            continue;
+        };
+        if file_type.is_symlink() {
+            push_issue(
+                issues,
+                "blob_list_mismatch",
+                Some(format!("path blobs/{relative} is a symbolic link")),
+            );
+            continue;
+        }
+        if file_type.is_dir() {
+            if !expected_dirs.contains(&relative) {
+                push_issue(
+                    issues,
+                    "blob_list_mismatch",
+                    Some(format!("unexpected directory blobs/{relative}")),
+                );
+            }
+            scan_blob_tree(
+                &entry.path(),
+                &relative,
+                expected_paths,
+                expected_dirs,
+                actual_files,
+                actual_bytes,
+                issues,
+            );
+            continue;
+        }
+        if file_type.is_file() {
+            if !expected_paths.contains(&relative) {
+                push_issue(
+                    issues,
+                    "blob_list_mismatch",
+                    Some(format!("unexpected file blobs/{relative}")),
+                );
+            }
+            *actual_files += 1;
+            *actual_bytes =
+                actual_bytes.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            continue;
+        }
+        push_issue(
+            issues,
+            "blob_list_mismatch",
+            Some(format!("unexpected entry blobs/{relative}")),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// admin.backup.restore
+// ---------------------------------------------------------------------------
+
+pub(crate) fn restore(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match restore_inner(state, auth, values, idempotency_key, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn restore_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "admin.backup.restore";
+    let parsed: BackupRestoreParams = parse_params(
+        values,
+        &["backup_path", "target_path", "expected_snapshot_sha256"],
+        "backup restore params",
+    )?;
+    if parsed.backup_path.is_empty() {
+        return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+    }
+    if parsed.target_path.is_empty() {
+        return Err(invalid(
+            "target_path",
+            "invalid_path",
+            "target path is invalid",
+        ));
+    }
+    let _lock = ops_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let principal = auth.idempotency_principal();
+    let hash = store::params_hash(values);
+    if let Some(key) = idempotency_key {
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        if let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        {
+            db::map_db("transaction commit", tx.commit())?;
+            return Ok(replayed);
+        }
+        drop(tx);
+    }
+
+    let backup_path_raw = Path::new(&parsed.backup_path);
+    let backup_meta = match fs::metadata(backup_path_raw) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+        }
+        Err(error) => {
+            log_io_error("restore backup inspect", error);
+            return Err(invalid(
+                "backup_path",
+                "backup_invalid",
+                "backup path is not readable",
+            )
+            .with_detail("issues", json!([])));
+        }
+    };
+    if !backup_meta.is_dir() || fs::read_dir(backup_path_raw).is_err() {
+        return Err(invalid(
+            "backup_path",
+            "backup_invalid",
+            "backup path is not a readable directory",
+        )
+        .with_detail("issues", json!([])));
+    }
+    let inspection = inspect_backup(backup_path_raw)?;
+    if let Some(manifest) = &inspection.manifest
+        && manifest.library_schema_version > CURRENT_SCHEMA_VERSION
+    {
+        return Err(invalid(
+            "backup_path",
+            "backup_schema_too_new",
+            "backup schema version is newer than supported",
+        ));
+    }
+    if !inspection.result.valid {
+        let details_value = serde_json::to_value(&inspection.result.issues)
+            .map_err(|error| db::internal_error("issues encode", error))?;
+        let codes: Vec<String> = inspection
+            .result
+            .issues
+            .iter()
+            .map(|issue| issue.code.clone())
+            .collect();
+        return Err(invalid(
+            "backup_path",
+            "backup_invalid",
+            "backup verification failed",
+        )
+        .with_detail("issues", json!(codes))
+        .with_detail("issue_details", details_value));
+    }
+    let actual_snapshot_sha = inspection.result.snapshot_sha256.clone().ok_or_else(|| {
+        invalid(
+            "backup_path",
+            "backup_invalid",
+            "backup manifest is missing",
+        )
+    })?;
+    if let Some(expected) = parsed.expected_snapshot_sha256.as_deref()
+        && expected != actual_snapshot_sha
+    {
+        return Err(invalid(
+            "expected_snapshot_sha256",
+            "snapshot_sha256_mismatch",
+            "backup snapshot hash does not match expected value",
+        )
+        .with_detail("actual", actual_snapshot_sha.clone()));
+    }
+    let manifest = inspection.manifest.ok_or_else(|| {
+        invalid(
+            "backup_path",
+            "backup_invalid",
+            "backup manifest is missing",
+        )
+    })?;
+    let library_meta = inspection.library_meta.ok_or_else(|| {
+        invalid(
+            "backup_path",
+            "backup_invalid",
+            "backup library metadata is missing",
+        )
+    })?;
+    let previous_schema_version = manifest.library_schema_version;
+    let restore_schema_version = CURRENT_SCHEMA_VERSION;
+
+    let target = validate_restore_target(
+        &parsed.target_path,
+        state.library.root(),
+        &state.runtime_dir,
+        &fs::canonicalize(backup_path_raw).unwrap_or_else(|_| backup_path_raw.to_path_buf()),
+    )?;
+    cleanup_stale_staging(&target.parent, RESTORE_PREFIX);
+    let staging_id = uuid::Uuid::new_v4().to_string();
+    let staging_path = target
+        .parent
+        .join(format!("{RESTORE_PREFIX}{staging_id}{STAGING_SUFFIX}"));
+    ensure_private_dir(&staging_path)?;
+    let mut staging = StagingDir::new(staging_path.clone(), target.parent.clone());
+
+    let copy_failure = |code: &str, detail: Option<String>| -> ApiError {
+        invalid(
+            "backup_path",
+            "backup_invalid",
+            "failed to copy backup content",
+        )
+        .with_detail(
+            "issues",
+            json!([BackupIssue {
+                code: code.to_string(),
+                detail,
+            }]),
+        )
+    };
+
+    let backup_catalog = backup_path_raw.join("catalog.db");
+    let staging_catalog = staging_path.join("catalog.db");
+    if let Err(failure) = copy_file_verified(
+        &backup_catalog,
+        &staging_catalog,
+        None,
+        Some(&manifest.catalog_sha256),
+    ) {
+        return Err(match failure {
+            CopyFailure::Missing => copy_failure("catalog_missing", None),
+            CopyFailure::HashMismatch { actual, expected } => copy_failure(
+                "catalog_sha256_mismatch",
+                Some(format!("expected {expected}, got {actual}")),
+            ),
+            CopyFailure::SizeMismatch { .. } | CopyFailure::NotRegular => {
+                copy_failure("catalog_integrity_failed", None)
+            }
+            CopyFailure::Io(error) => {
+                log_io_error("restore catalog copy", error);
+                ApiError::new(ErrorCode::Internal, "failed to copy backup catalog")
+            }
+        });
+    }
+    let backup_library_meta = backup_path_raw.join("library.json");
+    let staging_library_meta = staging_path.join("library.json");
+    let meta_bytes = match read_regular_file(&backup_library_meta) {
+        Ok(bytes) => bytes,
+        Err(_) => return Err(copy_failure("library_meta_missing", None)),
+    };
+    if sha256_hex(&meta_bytes) != manifest.library_meta_sha256 {
+        return Err(copy_failure("library_meta_sha256_mismatch", None));
+    }
+    write_bytes_synced(&staging_library_meta, &meta_bytes)?;
+
+    ensure_private_dir(&staging_path.join("blobs"))?;
+    let mut blobs_verified = 0u64;
+    for blob in &manifest.blobs {
+        let relative = join_blob_segments(&blob.sha256);
+        let source = backup_path_raw.join("blobs").join(&relative);
+        let destination = staging_path.join("blobs").join(&relative);
+        match copy_file_verified(
+            &source,
+            &destination,
+            Some(blob.size_bytes),
+            Some(&blob.sha256),
+        ) {
+            Ok(_) => blobs_verified += 1,
+            Err(failure) => {
+                return Err(match failure {
+                    CopyFailure::Missing => copy_failure("blob_missing", Some(blob.sha256.clone())),
+                    CopyFailure::SizeMismatch { actual, expected } => copy_failure(
+                        "blob_size_mismatch",
+                        Some(format!(
+                            "blob {} expected {expected} bytes, got {actual}",
+                            blob.sha256
+                        )),
+                    ),
+                    CopyFailure::HashMismatch { actual, .. } => copy_failure(
+                        "blob_sha256_mismatch",
+                        Some(format!("blob {} hashed to {actual}", blob.sha256)),
+                    ),
+                    CopyFailure::NotRegular => copy_failure(
+                        "blob_list_mismatch",
+                        Some(format!("blob {} is not a regular file", blob.sha256)),
+                    ),
+                    CopyFailure::Io(error) => {
+                        log_io_error("restore blob copy", error);
+                        ApiError::new(ErrorCode::Internal, "failed to copy backup content")
+                    }
+                });
+            }
+        }
+    }
+
+    // Migration on the staged catalog uses the same forward-only single
+    // transaction as Core startup, without creating an extra library backup.
+    {
+        let mut conn = Connection::open(&staging_catalog).map_err(|error| {
+            log_io_error("restore catalog open", error);
+            invalid(
+                "backup_path",
+                "backup_inconsistent",
+                "failed to open staged catalog",
+            )
+            .with_detail("issue", "catalog_integrity_failed")
+        })?;
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        if manifest.library_schema_version < restore_schema_version {
+            let migration = {
+                let mut migrate_conn = conn;
+                let outcome = db::migrate(&mut migrate_conn);
+                match outcome {
+                    Ok(version) => {
+                        if version != restore_schema_version {
+                            Err(invalid(
+                                "backup_path",
+                                "backup_inconsistent",
+                                "failed to migrate staged library",
+                            )
+                            .with_detail("issue", "migration_failed"))
+                        } else {
+                            Ok(migrate_conn)
+                        }
+                    }
+                    Err(error) => {
+                        crate::log::error(
+                            "restore_migration_failed",
+                            &[("detail", Value::String(error.to_string()))],
+                        );
+                        Err(invalid(
+                            "backup_path",
+                            "backup_inconsistent",
+                            "failed to migrate staged library",
+                        )
+                        .with_detail("issue", "migration_failed"))
+                    }
+                }
+            };
+            conn = migration?;
+        }
+        let applied = db::applied_schema_version(&conn).map_err(|error| {
+            crate::log::error(
+                "restore_schema_inspect_failed",
+                &[("detail", Value::String(error.to_string()))],
+            );
+            invalid(
+                "backup_path",
+                "backup_inconsistent",
+                "failed to inspect staged library schema",
+            )
+            .with_detail("issue", "migration_failed")
+        })?;
+        if applied != restore_schema_version {
+            return Err(invalid(
+                "backup_path",
+                "backup_inconsistent",
+                "staged library schema does not match supported version",
+            )
+            .with_detail("issue", "migration_failed"));
+        }
+        if library_meta.schema_version < restore_schema_version {
+            let updated = LibraryMeta {
+                library_id: library_meta.library_id.clone(),
+                schema_version: restore_schema_version,
+                created_at: library_meta.created_at.clone(),
+            };
+            let mut bytes = serde_json::to_vec_pretty(&updated)
+                .map_err(|error| db::internal_error("library meta encode", error))?;
+            bytes.push(b'\n');
+            fs::write(&staging_library_meta, &bytes).map_err(|error| {
+                log_io_error("restore library meta write", error);
+                ApiError::new(
+                    ErrorCode::Internal,
+                    "failed to update staged library metadata",
+                )
+            })?;
+            set_private_file(&staging_library_meta)?;
+            sync_file(&staging_library_meta)?;
+        }
+        let manifest_sizes: BTreeMap<String, u64> = manifest
+            .blobs
+            .iter()
+            .map(|blob| (blob.sha256.clone(), blob.size_bytes))
+            .collect();
+        if let Err(failure) = validate_restored_catalog(&conn, &manifest_sizes, &staging_path) {
+            drop(conn);
+            drop(staging);
+            return Err(invalid(
+                "backup_path",
+                "backup_inconsistent",
+                "restored library validation failed",
+            )
+            .with_detail("issue", failure.code)
+            .with_detail("detail", failure.detail));
+        }
+
+        let purged_count: u64 = {
+            let count: i64 = db::map_db(
+                "restore purged count",
+                conn.query_row(
+                    "SELECT COUNT(*) FROM assets WHERE lifecycle = 'purged'",
+                    [],
+                    |row| row.get(0),
+                ),
+            )?;
+            count.max(0) as u64
+        };
+
+        let sessions_revoked = apply_restore_postprocessing(
+            &mut conn,
+            auth,
+            request_id,
+            &now_text,
+            &library_meta.library_id,
+            &manifest,
+            &actual_snapshot_sha,
+            blobs_verified,
+            previous_schema_version,
+            restore_schema_version,
+        )?;
+
+        let mut warnings = Vec::new();
+        if purged_count > 0 {
+            warnings.push("backup contains purged assets".to_string());
+        }
+        if previous_schema_version < restore_schema_version {
+            warnings.push(format!(
+                "library schema migrated from v{previous_schema_version} to v{restore_schema_version}"
+            ));
+        }
+
+        drop(conn);
+        prepare_empty_restored_dirs(&staging_path)?;
+        sync_file(&staging_catalog)?;
+        sync_file(&staging_library_meta)?;
+        sync_dir(&staging_path);
+        fault::trigger("restore.after_staging_before_rename");
+        if let Err(error) = fsutil::rename_dir_noreplace(&staging_path, &target.target) {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                return Err(conflict("target_exists", "restore target already exists"));
+            }
+            log_io_error("restore rename", error);
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "failed to publish restored library",
+            ));
+        }
+        staging.disarm();
+        sync_dir(&target.parent);
+
+        let result = RestoreResult {
+            library_id: library_meta.library_id.clone(),
+            library_path: target.target.to_string_lossy().into_owned(),
+            library_schema_version: restore_schema_version,
+            backup_id: manifest.backup_id.clone(),
+            snapshot_sha256: actual_snapshot_sha.clone(),
+            blobs_verified,
+            sessions_revoked,
+            derived_cleared: true,
+            rebuild_required: true,
+            requires_session_reissue: true,
+            warnings,
+        };
+        let value = serde_json::to_value(&result)
+            .map_err(|error| db::internal_error("restore result encode", error))?;
+
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        if let Some(key) = idempotency_key
+            && let Some(replayed) =
+                store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        {
+            db::map_db("transaction commit", tx.commit())?;
+            return Ok(replayed);
+        }
+        let detail = restore_audit_detail(
+            &manifest.backup_id,
+            &actual_snapshot_sha,
+            blobs_verified,
+            sessions_revoked,
+            previous_schema_version,
+            restore_schema_version,
+        );
+        let resource = format!("library:{}", library_meta.library_id);
+        store::insert_audit(
+            &tx,
+            &auth.audit_record(
+                &now_text,
+                request_id,
+                METHOD,
+                Some(&resource),
+                "ok",
+                None,
+                detail,
+            ),
+        )
+        .map_err(|error| db::internal_error("audit insert", error))?;
+        if let Some(key) = idempotency_key {
+            store::record_idempotency(
+                &tx,
+                &principal,
+                METHOD,
+                key,
+                &hash,
+                &value,
+                &now_text,
+                now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+            )?;
+        }
+        fault::trigger("tx.after_authority_writes_before_commit");
+        db::map_db("transaction commit", tx.commit())?;
+        drop(conn);
+        fault::trigger("response.after_commit_before_send");
+        Ok(value)
+    }
+}
+
+fn join_blob_segments(sha256: &str) -> PathBuf {
+    Path::new(&sha256[..2]).join(&sha256[2..4]).join(sha256)
+}
+
+fn restore_audit_detail(
+    backup_id: &str,
+    snapshot_sha256: &str,
+    blobs_verified: u64,
+    sessions_revoked: u64,
+    previous_schema_version: u32,
+    library_schema_version: u32,
+) -> Value {
+    json!({
+        "backup_id": backup_id,
+        "snapshot_sha256": snapshot_sha256,
+        "blobs_verified": blobs_verified,
+        "sessions_revoked": sessions_revoked,
+        "derived_cleared": true,
+        "rebuild_required": true,
+        "previous_schema_version": previous_schema_version,
+        "library_schema_version": library_schema_version,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_restore_postprocessing(
+    conn: &mut Connection,
+    auth: &AuthContext,
+    request_id: &str,
+    now_text: &str,
+    library_id: &str,
+    manifest: &BackupManifest,
+    snapshot_sha256: &str,
+    blobs_verified: u64,
+    previous_schema_version: u32,
+    restore_schema_version: u32,
+) -> Result<u64, ApiError> {
+    let tx = db::map_db("restore transaction begin", conn.transaction())?;
+    let sessions_revoked = db::map_db(
+        "restore sessions revoke",
+        tx.execute(
+            "UPDATE sessions SET revoked_at = ?1 WHERE revoked_at IS NULL",
+            params![now_text],
+        ),
+    )? as u64;
+    db::map_db(
+        "restore approvals revoke",
+        tx.execute(
+            "UPDATE approvals
+             SET status = 'revoked', revoked_at = ?1, revoked_reason = 'library_restored'
+             WHERE status IN ('pending', 'approved')",
+            params![now_text],
+        ),
+    )?;
+    for table in [
+        "idempotency",
+        "search_documents",
+        "derived_outputs",
+        "analysis_units",
+        "analysis_results",
+        "analysis_vectors",
+    ] {
+        db::map_db(
+            "restore clear table",
+            tx.execute(&format!("DELETE FROM {table}"), []),
+        )?;
+    }
+    db::map_db(
+        "restore upload files clear",
+        tx.execute("DELETE FROM upload_files", []),
+    )?;
+    db::map_db(
+        "restore upload sessions clear",
+        tx.execute("DELETE FROM upload_sessions", []),
+    )?;
+    db::map_db(
+        "restore draft previews clear",
+        tx.execute("DELETE FROM draft_previews", []),
+    )?;
+    db::map_db(
+        "restore drafts clear",
+        tx.execute("DELETE FROM import_drafts", []),
+    )?;
+    db::map_db(
+        "restore outbox clear",
+        tx.execute("DELETE FROM outbox WHERE acknowledged_at IS NULL", []),
+    )?;
+
+    let active_jobs: Vec<String> = {
+        let mut statement = db::map_db(
+            "restore active jobs select",
+            tx.prepare(
+                "SELECT job_id FROM jobs WHERE status IN ('queued', 'running') ORDER BY job_id",
+            ),
+        )?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("restore active jobs query", rows)?
+    };
+    for job_id in &active_jobs {
+        let error = ApiError::new(ErrorCode::JobFailed, "job interrupted by library restore")
+            .with_detail("job_id", job_id.clone())
+            .with_detail("reason", "library_restored");
+        let error_json = serde_json::to_string(&error)
+            .map_err(|error| db::internal_error("job error encode", error))?;
+        db::map_db(
+            "restore job fail",
+            tx.execute(
+                "UPDATE jobs
+                 SET status = 'failed', error_json = ?1, finished_at = ?2, updated_at = ?2
+                 WHERE job_id = ?3 AND status IN ('queued', 'running')",
+                params![error_json, now_text, job_id],
+            ),
+        )?;
+        db::map_db(
+            "restore job items fail",
+            tx.execute(
+                "UPDATE job_items SET status = 'failed', updated_at = ?1
+                 WHERE job_id = ?2 AND status = 'pending'",
+                params![now_text, job_id],
+            ),
+        )?;
+    }
+
+    let active_deliveries: Vec<(String, String)> = {
+        let mut statement = db::map_db(
+            "restore deliveries select",
+            tx.prepare(
+                "SELECT delivery_id, job_id FROM export_deliveries
+                 WHERE status IN ('queued', 'running') ORDER BY delivery_id",
+            ),
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("restore deliveries query", rows)?
+    };
+    for (delivery_id, job_id) in &active_deliveries {
+        let error = ApiError::new(ErrorCode::JobFailed, "job interrupted by library restore")
+            .with_detail("job_id", job_id.clone())
+            .with_detail("reason", "library_restored");
+        let error_json = serde_json::to_string(&error)
+            .map_err(|error| db::internal_error("delivery error encode", error))?;
+        db::map_db(
+            "restore delivery fail",
+            tx.execute(
+                "UPDATE export_deliveries
+                 SET status = 'failed', failed_at = ?1, error_json = ?2
+                 WHERE delivery_id = ?3",
+                params![now_text, error_json, delivery_id],
+            ),
+        )?;
+        db::map_db(
+            "restore delivery items fail",
+            tx.execute(
+                "UPDATE export_delivery_items
+                 SET status = 'failed', error_json = ?1
+                 WHERE delivery_id = ?2",
+                params![error_json, delivery_id],
+            ),
+        )?;
+    }
+
+    store::set_setting(&tx, "search_documents_reconcile", "true")?;
+    store::bump_index_generation(&tx)?;
+
+    let detail = restore_audit_detail(
+        &manifest.backup_id,
+        snapshot_sha256,
+        blobs_verified,
+        sessions_revoked,
+        previous_schema_version,
+        restore_schema_version,
+    );
+    let resource = format!("library:{library_id}");
+    store::insert_audit(
+        &tx,
+        &auth.audit_record(
+            now_text,
+            request_id,
+            "admin.backup.restore",
+            Some(&resource),
+            "ok",
+            None,
+            detail,
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    store::insert_event(
+        &tx,
+        "library.restored",
+        now_text,
+        &json!({
+            "library_id": library_id,
+            "backup_id": manifest.backup_id,
+            "snapshot_sha256": snapshot_sha256,
+        }),
+    )
+    .map_err(|error| db::internal_error("event insert", error))?;
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("restore transaction commit", tx.commit())?;
+    Ok(sessions_revoked)
+}
+
+fn prepare_empty_restored_dirs(staging_root: &Path) -> Result<(), ApiError> {
+    for name in ["derived", "tmp", "backups"] {
+        let path = staging_root.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                let _ = fs::remove_file(&path);
+            }
+            Ok(_) => {
+                let _ = fs::remove_dir_all(&path);
+            }
+            Err(_) => {}
+        }
+        ensure_private_dir(&path)?;
+    }
+    ensure_private_dir(&staging_root.join("blobs"))?;
+    sync_dir(staging_root);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Restored catalog validation
+// ---------------------------------------------------------------------------
+
+struct ValidationFailure {
+    code: &'static str,
+    detail: String,
+}
+
+fn reference_failure(detail: impl Into<String>) -> ValidationFailure {
+    ValidationFailure {
+        code: "reference_integrity_failed",
+        detail: detail.into(),
+    }
+}
+
+fn validate_restored_catalog(
+    conn: &Connection,
+    manifest_blobs: &BTreeMap<String, u64>,
+    staging_root: &Path,
+) -> Result<(), ValidationFailure> {
+    let integrity: rusqlite::Result<Vec<String>> =
+        conn.prepare("PRAGMA integrity_check")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            });
+    match integrity {
+        Ok(rows) if rows.len() == 1 && rows[0] == "ok" => {}
+        Ok(rows) => {
+            return Err(ValidationFailure {
+                code: "catalog_integrity_failed",
+                detail: rows.join("; "),
+            });
+        }
+        Err(error) => {
+            return Err(ValidationFailure {
+                code: "catalog_integrity_failed",
+                detail: format!("integrity_check failed: {error}"),
+            });
+        }
+    }
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    let fk_rows = conn
+        .prepare("PRAGMA foreign_key_check")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |_row| Ok(()))
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        })
+        .map_err(|error| ValidationFailure {
+            code: "catalog_integrity_failed",
+            detail: format!("foreign_key_check failed: {error}"),
+        })?;
+    if !fk_rows.is_empty() {
+        return Err(ValidationFailure {
+            code: "foreign_key_violation",
+            detail: format!("{} foreign key violations", fk_rows.len()),
+        });
+    }
+
+    let schema = db::applied_schema_version(conn).map_err(|error| ValidationFailure {
+        code: "catalog_integrity_failed",
+        detail: error.to_string(),
+    })?;
+    if schema != CURRENT_SCHEMA_VERSION {
+        return Err(reference_failure(format!(
+            "staged catalog schema {schema} is not current schema {CURRENT_SCHEMA_VERSION}"
+        )));
+    }
+
+    let mut asset_ids: BTreeSet<String> = BTreeSet::new();
+    let mut assets: Vec<(String, String, Option<String>, u64)> = Vec::new();
+    {
+        let mut statement = conn
+            .prepare(
+                "SELECT asset_id, lifecycle, current_version_id, metadata_revision,
+                        tags_json, applicable_scenes_json, avoid_scenes_json, created_by_json
+                 FROM assets ORDER BY asset_id",
+            )
+            .map_err(|error| reference_failure(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|error| reference_failure(error.to_string()))?;
+        for (
+            asset_id,
+            lifecycle,
+            current_version_id,
+            metadata_revision,
+            tags,
+            scenes,
+            avoid,
+            created_by,
+        ) in rows
+        {
+            for (label, raw) in [
+                ("tags_json", &tags),
+                ("applicable_scenes_json", &scenes),
+                ("avoid_scenes_json", &avoid),
+                ("created_by_json", &created_by),
+            ] {
+                serde_json::from_str::<Value>(raw).map_err(|error| {
+                    reference_failure(format!("asset {asset_id} has invalid {label}: {error}"))
+                })?;
+            }
+            if lifecycle != "active" && lifecycle != "trashed" && lifecycle != "purged" {
+                return Err(reference_failure(format!(
+                    "asset {asset_id} has invalid lifecycle {lifecycle}"
+                )));
+            }
+            if metadata_revision < 1 {
+                return Err(reference_failure(format!(
+                    "asset {asset_id} has invalid metadata_revision"
+                )));
+            }
+            asset_ids.insert(asset_id.clone());
+            assets.push((
+                asset_id,
+                lifecycle,
+                current_version_id,
+                metadata_revision.max(0) as u64,
+            ));
+        }
+    }
+
+    let mut versions_by_asset: BTreeMap<String, Vec<VersionValidation>> = BTreeMap::new();
+    let mut versions_by_id: BTreeMap<String, String> = BTreeMap::new();
+    {
+        let mut statement = conn
+            .prepare(
+                "SELECT version_id, asset_id, version_number, created_by_json,
+                        technical_facts_json, frame_map_json, sequences_json,
+                        default_sequence, frame_structure_summary_json
+                 FROM asset_versions ORDER BY asset_id, version_number",
+            )
+            .map_err(|error| reference_failure(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|error| reference_failure(error.to_string()))?;
+        for (
+            version_id,
+            asset_id,
+            version_number,
+            created_by_json,
+            technical_facts_json,
+            frame_map_json,
+            sequences_json,
+            default_sequence,
+            summary_json,
+        ) in rows
+        {
+            if !asset_ids.contains(&asset_id) {
+                return Err(reference_failure(format!(
+                    "version {version_id} references missing asset {asset_id}"
+                )));
+            }
+            for (label, raw) in [
+                ("created_by_json", &created_by_json),
+                ("technical_facts_json", &technical_facts_json),
+                ("summary_json", &summary_json),
+            ] {
+                serde_json::from_str::<Value>(raw).map_err(|error| {
+                    reference_failure(format!("version {version_id} invalid {label}: {error}"))
+                })?;
+            }
+            let frame_map: shiori_api::FrameMapView = serde_json::from_str(&frame_map_json)
+                .map_err(|error| {
+                    reference_failure(format!(
+                        "version {version_id} has invalid frame_map_json: {error}"
+                    ))
+                })?;
+            let sequences: Vec<shiori_api::SequenceView> = serde_json::from_str(&sequences_json)
+                .map_err(|error| {
+                    reference_failure(format!(
+                        "version {version_id} has invalid sequences_json: {error}"
+                    ))
+                })?;
+            let facts_value: Value = serde_json::from_str(&technical_facts_json)
+                .map_err(|error| reference_failure(error.to_string()))?;
+            let version_width = facts_value
+                .get("source_width")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let version_height = facts_value
+                .get("source_height")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let validation = VersionValidation {
+                version_id: version_id.clone(),
+                version_number: version_number.max(0) as u32,
+                frame_map,
+                sequences,
+                default_sequence,
+                version_width,
+                version_height,
+                file_refs: Vec::new(),
+            };
+            versions_by_id.insert(version_id.clone(), asset_id.clone());
+            versions_by_asset
+                .entry(asset_id)
+                .or_default()
+                .push(validation);
+        }
+    }
+    for (asset_id, versions) in &mut versions_by_asset {
+        for (index, version) in versions.iter().enumerate() {
+            let expected = (index + 1) as u32;
+            if version.version_number != expected {
+                return Err(reference_failure(format!(
+                    "asset {asset_id} version numbers are not contiguous at {expected}"
+                )));
+            }
+        }
+    }
+    for (asset_id, lifecycle, current_version_id, _) in &assets {
+        let has_versions = versions_by_asset
+            .get(asset_id)
+            .is_some_and(|versions| !versions.is_empty());
+        if lifecycle == "active" || lifecycle == "trashed" {
+            let Some(current) = current_version_id.as_deref() else {
+                return Err(reference_failure(format!(
+                    "asset {asset_id} has no current_version_id"
+                )));
+            };
+            match versions_by_id.get(current) {
+                Some(owner) if owner == asset_id => {}
+                _ => {
+                    return Err(reference_failure(format!(
+                        "asset {asset_id} current_version_id {current} is missing or belongs to another asset"
+                    )));
+                }
+            }
+            if !has_versions {
+                return Err(reference_failure(format!(
+                    "asset {asset_id} has no versions"
+                )));
+            }
+        } else if has_versions && current_version_id.is_some() {
+            let current = current_version_id.as_deref().unwrap_or_default();
+            if let Some(owner) = versions_by_id.get(current)
+                && owner != asset_id
+            {
+                return Err(reference_failure(format!(
+                    "asset {asset_id} current_version_id belongs to another asset"
+                )));
+            }
+        }
+    }
+
+    {
+        let mut statement = conn
+            .prepare(
+                "SELECT version_id, role, ordinal, blob_sha256, size_bytes, technical_facts_json
+                 FROM version_file_refs ORDER BY version_id, position",
+            )
+            .map_err(|error| reference_failure(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|error| reference_failure(error.to_string()))?;
+        for (version_id, role, ordinal, blob_sha256, size_bytes, facts_json) in rows {
+            let Some(asset_id) = versions_by_id.get(&version_id) else {
+                return Err(reference_failure(format!(
+                    "file reference {version_id} references missing version"
+                )));
+            };
+            let role = parse_file_role(&role).ok_or_else(|| {
+                reference_failure(format!("version {version_id} has invalid file role {role}"))
+            })?;
+            let facts = match facts_json {
+                Some(raw) => {
+                    let value: Value = serde_json::from_str(&raw).map_err(|error| {
+                        reference_failure(format!(
+                            "version {version_id} file facts are invalid JSON: {error}"
+                        ))
+                    })?;
+                    Some(value)
+                }
+                None => None,
+            };
+            let width = facts
+                .as_ref()
+                .and_then(|value| value.get("source_width"))
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let height = facts
+                .as_ref()
+                .and_then(|value| value.get("source_height"))
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let ref_info = FileRefValidation {
+                role,
+                ordinal: ordinal.max(0) as u32,
+                blob_sha256,
+                size_bytes: size_bytes.max(0) as u64,
+                width,
+                height,
+            };
+            versions_by_asset
+                .get_mut(asset_id)
+                .and_then(|versions| {
+                    versions
+                        .iter_mut()
+                        .find(|version| version.version_id == version_id)
+                })
+                .ok_or_else(|| reference_failure(format!("missing version {version_id}")))?
+                .file_refs
+                .push(ref_info);
+        }
+    }
+
+    let asset_lifecycles: BTreeMap<&str, &str> = assets
+        .iter()
+        .map(|(id, lifecycle, _, _)| (id.as_str(), lifecycle.as_str()))
+        .collect();
+    for (asset_id, versions) in &versions_by_asset {
+        let lifecycle = asset_lifecycles
+            .get(asset_id.as_str())
+            .copied()
+            .unwrap_or("purged");
+        for version in versions {
+            if version.file_refs.is_empty() {
+                return Err(reference_failure(format!(
+                    "version {} has no file references",
+                    version.version_id
+                )));
+            }
+            if !version
+                .file_refs
+                .iter()
+                .any(|file_ref| file_ref.role == "primary" && file_ref.ordinal == 0)
+            {
+                return Err(reference_failure(format!(
+                    "version {} is missing a primary file reference",
+                    version.version_id
+                )));
+            }
+            validate_version_structure(version)?;
+            if lifecycle != "purged" {
+                for file_ref in &version.file_refs {
+                    let Some(expected_size) = manifest_blobs.get(&file_ref.blob_sha256) else {
+                        return Err(reference_failure(format!(
+                            "version {} references blob {} that is not in the backup manifest",
+                            version.version_id, file_ref.blob_sha256
+                        )));
+                    };
+                    if *expected_size != file_ref.size_bytes {
+                        return Err(reference_failure(format!(
+                            "version {} file reference blob {} size {} does not match manifest size {}",
+                            version.version_id,
+                            file_ref.blob_sha256,
+                            file_ref.size_bytes,
+                            expected_size
+                        )));
+                    }
+                    let staged_blob = crate::blob::blob_path(staging_root, &file_ref.blob_sha256);
+                    let meta = fs::symlink_metadata(&staged_blob).map_err(|_| {
+                        reference_failure(format!(
+                            "version {} references missing staged blob {}",
+                            version.version_id, file_ref.blob_sha256
+                        ))
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(reference_failure(format!(
+                            "staged blob {} is not a regular file",
+                            file_ref.blob_sha256
+                        )));
+                    }
+                    if meta.len() != *expected_size {
+                        return Err(reference_failure(format!(
+                            "staged blob {} has wrong size",
+                            file_ref.blob_sha256
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    // Metadata history continuity and JSON integrity.
+    let mut metadata_history: BTreeMap<String, Vec<(u64, String, String)>> = BTreeMap::new();
+    {
+        let mut statement = conn
+            .prepare(
+                "SELECT asset_id, revision, source_json, changes_json
+                 FROM metadata_history ORDER BY asset_id, revision",
+            )
+            .map_err(|error| reference_failure(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|error| reference_failure(error.to_string()))?;
+        for (asset_id, revision, source_json, changes_json) in rows {
+            serde_json::from_str::<Value>(&source_json).map_err(|error| {
+                reference_failure(format!(
+                    "metadata history {asset_id} has invalid source_json: {error}"
+                ))
+            })?;
+            let changes: Value = serde_json::from_str(&changes_json).map_err(|error| {
+                reference_failure(format!(
+                    "metadata history {asset_id} has invalid changes_json: {error}"
+                ))
+            })?;
+            if !changes.is_array() {
+                return Err(reference_failure(format!(
+                    "metadata history {asset_id} changes_json is not an array"
+                )));
+            }
+            metadata_history.entry(asset_id).or_default().push((
+                revision.max(0) as u64,
+                source_json,
+                changes_json,
+            ));
+        }
+    }
+    for (asset_id, _, _, metadata_revision) in &assets {
+        let revisions = metadata_history
+            .get(asset_id)
+            .map(|rows| {
+                rows.iter()
+                    .map(|(revision, _, _)| *revision)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let expected: Vec<u64> = (1..=*metadata_revision).collect();
+        if revisions != expected {
+            return Err(reference_failure(format!(
+                "asset {asset_id} metadata history revisions do not cover metadata_revision {metadata_revision}"
+            )));
+        }
+    }
+    {
+        let mut statement = conn
+            .prepare("SELECT asset_id, source_json FROM metadata_field_sources")
+            .map_err(|error| reference_failure(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|error| reference_failure(error.to_string()))?;
+        for (asset_id, source_json) in rows {
+            serde_json::from_str::<Value>(&source_json).map_err(|error| {
+                reference_failure(format!(
+                    "asset {asset_id} field source is invalid JSON: {error}"
+                ))
+            })?;
+        }
+    }
+
+    // Relations.
+    {
+        let mut statement = conn
+            .prepare("SELECT asset_id, target_asset_id FROM asset_relations")
+            .map_err(|error| reference_failure(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|error| reference_failure(error.to_string()))?;
+        for (asset_id, target_asset_id) in rows {
+            if !asset_ids.contains(&asset_id) {
+                return Err(reference_failure(format!(
+                    "relation source asset {asset_id} does not exist"
+                )));
+            }
+            if !asset_ids.contains(&target_asset_id) {
+                return Err(reference_failure(format!(
+                    "relation target asset {target_asset_id} does not exist"
+                )));
+            }
+        }
+    }
+
+    // Derivations.
+    {
+        let mut statement = conn
+            .prepare(
+                "SELECT child_asset_id, source_asset_id, source_version_id,
+                        selection_json, params_json, source_delivery_id
+                 FROM asset_derivations",
+            )
+            .map_err(|error| reference_failure(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|error| reference_failure(error.to_string()))?;
+        for (child, source_asset, source_version, selection, params_json, source_delivery) in rows {
+            if !asset_ids.contains(&child) {
+                return Err(reference_failure(format!(
+                    "derivation child asset {child} does not exist"
+                )));
+            }
+            if !asset_ids.contains(&source_asset) {
+                return Err(reference_failure(format!(
+                    "derivation source asset {source_asset} does not exist"
+                )));
+            }
+            match versions_by_id.get(&source_version) {
+                Some(owner) if owner == &source_asset => {}
+                _ => {
+                    return Err(reference_failure(format!(
+                        "derivation source version {source_version} does not exist"
+                    )));
+                }
+            }
+            serde_json::from_str::<Value>(&selection).map_err(|error| {
+                reference_failure(format!(
+                    "derivation {child} has invalid selection_json: {error}"
+                ))
+            })?;
+            serde_json::from_str::<Value>(&params_json).map_err(|error| {
+                reference_failure(format!(
+                    "derivation {child} has invalid params_json: {error}"
+                ))
+            })?;
+            let _ = source_delivery;
+        }
+    }
+
+    validate_deliveries(conn)?;
+    validate_approvals(conn)?;
+    validate_tag_promotions(conn, &asset_ids, &versions_by_id)?;
+    Ok(())
+}
+
+struct FileRefValidation {
+    role: String,
+    ordinal: u32,
+    blob_sha256: String,
+    size_bytes: u64,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+struct VersionValidation {
+    version_id: String,
+    version_number: u32,
+    frame_map: shiori_api::FrameMapView,
+    sequences: Vec<shiori_api::SequenceView>,
+    default_sequence: Option<String>,
+    version_width: Option<u32>,
+    version_height: Option<u32>,
+    file_refs: Vec<FileRefValidation>,
+}
+
+fn parse_file_role(value: &str) -> Option<String> {
+    match value {
+        "primary" | "attachment" | "atlas_metadata" | "texture" | "skeleton" | "other" => {
+            Some(value.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn file_role_as_str(role: shiori_api::FileRole) -> &'static str {
+    match role {
+        shiori_api::FileRole::Primary => "primary",
+        shiori_api::FileRole::Attachment => "attachment",
+        shiori_api::FileRole::AtlasMetadata => "atlas_metadata",
+        shiori_api::FileRole::Texture => "texture",
+        shiori_api::FileRole::Skeleton => "skeleton",
+        shiori_api::FileRole::Other => "other",
+    }
+}
+
+fn validate_version_structure(version: &VersionValidation) -> Result<(), ValidationFailure> {
+    let mut frame_keys = BTreeSet::new();
+    for frame in &version.frame_map.frames {
+        if frame.key.is_empty() || !frame_keys.insert(frame.key.as_str()) {
+            return Err(reference_failure(format!(
+                "version {} has duplicate or empty frame key `{}`",
+                version.version_id, frame.key
+            )));
+        }
+        let role = file_role_as_str(frame.source_file);
+        let file_ref = version.file_refs.iter().find(|file_ref| {
+            file_ref.role == role && file_ref.ordinal == frame.source_file_ordinal
+        });
+        let Some(file_ref) = file_ref else {
+            return Err(reference_failure(format!(
+                "version {} frame {} references missing file {}",
+                version.version_id, frame.key, role
+            )));
+        };
+        let width = file_ref.width.or_else(|| {
+            if role == "primary" {
+                version.version_width
+            } else {
+                None
+            }
+        });
+        let height = file_ref.height.or_else(|| {
+            if role == "primary" {
+                version.version_height
+            } else {
+                None
+            }
+        });
+        if let (Some(width), Some(height)) = (width, height)
+            && (frame.rect.x as u64 + frame.rect.width as u64 > width as u64
+                || frame.rect.y as u64 + frame.rect.height as u64 > height as u64)
+        {
+            return Err(reference_failure(format!(
+                "version {} frame {} rect is outside source file bounds",
+                version.version_id, frame.key
+            )));
+        }
+        let _ = &file_ref.blob_sha256;
+        let _ = file_ref.size_bytes;
+    }
+    let mut names = BTreeSet::new();
+    for sequence in &version.sequences {
+        if sequence.name.is_empty() || !names.insert(sequence.name.as_str()) {
+            return Err(reference_failure(format!(
+                "version {} has duplicate or empty sequence name",
+                version.version_id
+            )));
+        }
+        for frame_key in &sequence.frames {
+            if !frame_keys.contains(frame_key.as_str()) {
+                return Err(reference_failure(format!(
+                    "version {} sequence {} references missing frame {}",
+                    version.version_id, sequence.name, frame_key
+                )));
+            }
+        }
+        let has_fps = sequence.fps.is_some();
+        let has_durations = sequence.frame_durations_ms.is_some();
+        if has_fps == has_durations {
+            return Err(reference_failure(format!(
+                "version {} sequence {} must provide exactly one timing mode",
+                version.version_id, sequence.name
+            )));
+        }
+        if let Some(fps) = sequence.fps
+            && (!fps.is_finite() || fps <= 0.0 || fps > 1000.0)
+        {
+            return Err(reference_failure(format!(
+                "version {} sequence {} has invalid fps",
+                version.version_id, sequence.name
+            )));
+        }
+        if let Some(durations) = &sequence.frame_durations_ms
+            && (durations.len() != sequence.frames.len() || durations.contains(&0))
+        {
+            return Err(reference_failure(format!(
+                "version {} sequence {} has invalid frame_durations_ms",
+                version.version_id, sequence.name
+            )));
+        }
+    }
+    if let Some(default_sequence) = &version.default_sequence
+        && !names.contains(default_sequence.as_str())
+    {
+        return Err(reference_failure(format!(
+            "version {} default sequence {} does not exist",
+            version.version_id, default_sequence
+        )));
+    }
+    Ok(())
+}
+
+fn validate_deliveries(conn: &Connection) -> Result<(), ValidationFailure> {
+    let mut unique_targets: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut unique_jobs: BTreeSet<String> = BTreeSet::new();
+    let mut delivery_ids: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut statement = conn
+            .prepare(
+                "SELECT delivery_id, job_id, root_id, target_relative_path, status,
+                        manifest_schema, manifest_sha256, manifest_size_bytes, manifest_json,
+                        item_count, output_count, total_bytes, created_at, started_at,
+                        delivered_at, failed_at, error_json
+                 FROM export_deliveries",
+            )
+            .map_err(|error| reference_failure(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, i64>(10)?,
+                    row.get::<_, i64>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, Option<String>>(13)?,
+                    row.get::<_, Option<String>>(14)?,
+                    row.get::<_, Option<String>>(15)?,
+                    row.get::<_, Option<String>>(16)?,
+                ))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|error| reference_failure(error.to_string()))?;
+        for (
+            delivery_id,
+            job_id,
+            root_id,
+            target_relative_path,
+            status,
+            manifest_schema,
+            manifest_sha256,
+            manifest_size_bytes,
+            manifest_json,
+            item_count,
+            output_count,
+            total_bytes,
+            created_at,
+            started_at,
+            delivered_at,
+            failed_at,
+            error_json,
+        ) in rows
+        {
+            if !unique_targets.insert((root_id.clone(), target_relative_path.clone())) {
+                return Err(reference_failure(format!(
+                    "export delivery target ({root_id}, {target_relative_path}) is not unique"
+                )));
+            }
+            if !unique_jobs.insert(job_id.clone()) {
+                return Err(reference_failure(format!(
+                    "export delivery job {job_id} is referenced by multiple deliveries"
+                )));
+            }
+            if created_at.is_empty() || item_count < 0 || output_count < 0 || total_bytes < 0 {
+                return Err(reference_failure(format!(
+                    "export delivery {delivery_id} has invalid fields"
+                )));
+            }
+            if let Some(raw) = &manifest_json {
+                serde_json::from_str::<Value>(raw).map_err(|error| {
+                    reference_failure(format!(
+                        "export delivery {delivery_id} has invalid manifest_json: {error}"
+                    ))
+                })?;
+            }
+            if let Some(raw) = &error_json {
+                serde_json::from_str::<Value>(raw).map_err(|error| {
+                    reference_failure(format!(
+                        "export delivery {delivery_id} has invalid error_json: {error}"
+                    ))
+                })?;
+            }
+            match status.as_str() {
+                "queued" => {
+                    if delivered_at.is_some() || failed_at.is_some() {
+                        return Err(reference_failure(format!(
+                            "export delivery {delivery_id} queued state has terminal timestamps"
+                        )));
+                    }
+                }
+                "running" => {
+                    if started_at.is_none() || delivered_at.is_some() || failed_at.is_some() {
+                        return Err(reference_failure(format!(
+                            "export delivery {delivery_id} running state is inconsistent"
+                        )));
+                    }
+                }
+                "delivered" => {
+                    let manifest_ok = manifest_json.is_some()
+                        && manifest_sha256
+                            .as_deref()
+                            .is_some_and(|value| !value.is_empty())
+                        && manifest_schema
+                            .as_deref()
+                            .is_some_and(|value| !value.is_empty())
+                        && manifest_size_bytes.is_some_and(|value| value >= 0)
+                        && delivered_at.is_some()
+                        && failed_at.is_none()
+                        && error_json.is_none();
+                    if !manifest_ok {
+                        return Err(reference_failure(format!(
+                            "export delivery {delivery_id} delivered state is inconsistent"
+                        )));
+                    }
+                }
+                "failed" => {
+                    if failed_at.is_none() || error_json.is_none() {
+                        return Err(reference_failure(format!(
+                            "export delivery {delivery_id} failed state is inconsistent"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(reference_failure(format!(
+                        "export delivery {delivery_id} has invalid status {status}"
+                    )));
+                }
+            }
+            delivery_ids.insert(delivery_id);
+        }
+    }
+    {
+        let mut statement = conn
+            .prepare(
+                "SELECT delivery_id, status, selection_json, error_json
+                 FROM export_delivery_items",
+            )
+            .map_err(|error| reference_failure(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|error| reference_failure(error.to_string()))?;
+        for (delivery_id, status, selection_json, error_json) in rows {
+            if !delivery_ids.contains(&delivery_id) {
+                return Err(reference_failure(format!(
+                    "delivery item references missing delivery {delivery_id}"
+                )));
+            }
+            if !matches!(
+                status.as_str(),
+                "queued" | "running" | "succeeded" | "failed"
+            ) {
+                return Err(reference_failure(format!(
+                    "delivery item for {delivery_id} has invalid status {status}"
+                )));
+            }
+            serde_json::from_str::<Value>(&selection_json).map_err(|error| {
+                reference_failure(format!(
+                    "delivery item for {delivery_id} has invalid selection_json: {error}"
+                ))
+            })?;
+            if let Some(raw) = error_json {
+                serde_json::from_str::<Value>(&raw).map_err(|error| {
+                    reference_failure(format!(
+                        "delivery item for {delivery_id} has invalid error_json: {error}"
+                    ))
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_approvals(conn: &Connection) -> Result<(), ValidationFailure> {
+    let mut statement = conn
+        .prepare(
+            "SELECT approval_id, status, params_json, payload_digest, preview_digest,
+                    execution_result_json, execution_error_json, decided_by_json
+             FROM approvals",
+        )
+        .map_err(|error| reference_failure(error.to_string()))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(|error| reference_failure(error.to_string()))?;
+    for (
+        approval_id,
+        status,
+        params_json,
+        payload_digest,
+        preview_digest,
+        execution_result,
+        execution_error,
+        decided_by,
+    ) in rows
+    {
+        if !matches!(
+            status.as_str(),
+            "pending" | "approved" | "denied" | "expired" | "revoked" | "consumed"
+        ) {
+            return Err(reference_failure(format!(
+                "approval {approval_id} has invalid status {status}"
+            )));
+        }
+        serde_json::from_str::<Value>(&params_json).map_err(|error| {
+            reference_failure(format!(
+                "approval {approval_id} has invalid params_json: {error}"
+            ))
+        })?;
+        if payload_digest.is_empty() || preview_digest.is_empty() {
+            return Err(reference_failure(format!(
+                "approval {approval_id} has an empty digest"
+            )));
+        }
+        for (label, raw) in [
+            ("execution_result_json", execution_result.as_deref()),
+            ("execution_error_json", execution_error.as_deref()),
+            ("decided_by_json", decided_by.as_deref()),
+        ] {
+            if let Some(raw) = raw {
+                serde_json::from_str::<Value>(raw).map_err(|error| {
+                    reference_failure(format!(
+                        "approval {approval_id} has invalid {label}: {error}"
+                    ))
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_tag_promotions(
+    conn: &Connection,
+    asset_ids: &BTreeSet<String>,
+    versions_by_id: &BTreeMap<String, String>,
+) -> Result<(), ValidationFailure> {
+    let promotions: Vec<(i64, String, String, String, Vec<String>)> = {
+        let mut statement = conn
+            .prepare(
+                "SELECT promotion_id, batch_key, asset_id, version_id, tags_json
+                 FROM tag_promotions",
+            )
+            .map_err(|error| reference_failure(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|error| reference_failure(error.to_string()))?;
+        let mut output = Vec::new();
+        for (promotion_id, batch_key, asset_id, version_id, tags_json) in rows {
+            let tags: Vec<String> = serde_json::from_str(&tags_json).map_err(|error| {
+                reference_failure(format!(
+                    "tag promotion {promotion_id} has invalid tags_json: {error}"
+                ))
+            })?;
+            output.push((promotion_id, batch_key, asset_id, version_id, tags));
+        }
+        output
+    };
+    let promotion_map: BTreeMap<i64, (&str, &str, &str, &[String])> = promotions
+        .iter()
+        .map(|(id, batch, asset, version, tags)| {
+            (
+                *id,
+                (
+                    batch.as_str(),
+                    asset.as_str(),
+                    version.as_str(),
+                    tags.as_slice(),
+                ),
+            )
+        })
+        .collect();
+    let mut ownership: BTreeSet<(i64, String)> = BTreeSet::new();
+    let mut statement = conn
+        .prepare(
+            "SELECT promotion_id, asset_id, tag, batch_key, version_id
+             FROM tag_promotion_tags",
+        )
+        .map_err(|error| reference_failure(error.to_string()))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(|error| reference_failure(error.to_string()))?;
+    for (promotion_id, asset_id, tag, batch_key, version_id) in rows {
+        let Some((promo_batch, promo_asset, promo_version, promo_tags)) =
+            promotion_map.get(&promotion_id)
+        else {
+            return Err(reference_failure(format!(
+                "tag promotion ownership references missing promotion {promotion_id}"
+            )));
+        };
+        if promo_batch != &batch_key
+            || promo_asset != &asset_id
+            || promo_version != &version_id
+            || !promo_tags.contains(&tag)
+        {
+            return Err(reference_failure(format!(
+                "tag promotion ownership for promotion {promotion_id} tag {tag} is inconsistent"
+            )));
+        }
+        if !asset_ids.contains(&asset_id) {
+            return Err(reference_failure(format!(
+                "tag promotion ownership references missing asset {asset_id}"
+            )));
+        }
+        match versions_by_id.get(&version_id) {
+            Some(owner) if owner == &asset_id => {}
+            _ => {
+                return Err(reference_failure(format!(
+                    "tag promotion ownership references missing version {version_id}"
+                )));
+            }
+        }
+        if !ownership.insert((promotion_id, tag)) {
+            return Err(reference_failure(format!(
+                "duplicate tag promotion ownership for promotion {promotion_id}"
+            )));
+        }
+    }
+    for (promotion_id, _, _, _, tags) in &promotions {
+        for tag in tags {
+            if !ownership.contains(&(*promotion_id, tag.clone())) {
+                return Err(reference_failure(format!(
+                    "tag promotion {promotion_id} missing ownership row for tag {tag}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}

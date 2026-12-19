@@ -9,8 +9,9 @@ use std::sync::{Mutex, OnceLock};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use shiori_api::{
-    ApiError, DerivedMaintenanceResult, GcParams, GcResult, IDEMPOTENCY_RETENTION_SECONDS,
-    IndexMaintenanceResult,
+    ApiError, DerivedMaintenanceResult, ErrorCode, GcParams, GcResult,
+    IDEMPOTENCY_RETENTION_SECONDS, IndexMaintenanceResult, RebuildIndexParams, RebuildIndexResult,
+    RebuildIndexScope,
 };
 
 use crate::blob;
@@ -25,6 +26,17 @@ use crate::time::{now_epoch, now_rfc3339};
 fn gc_command_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn rebuild_command_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn setting_is_true(conn: &Connection, key: &str) -> Result<bool, ApiError> {
+    Ok(store::get_setting(conn, key)?
+        .map(|value| value == "true")
+        .unwrap_or(false))
 }
 
 pub(crate) struct GcOutcome {
@@ -211,6 +223,278 @@ fn pause_or_resume_switch_inner(
     }
     fault::trigger("response.after_commit_before_send");
     Ok(value)
+}
+
+pub(crate) fn rebuild_index(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match rebuild_index_inner(state, auth, values, idempotency_key, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn rebuild_index_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "admin.maintenance.rebuild_index";
+    params::check_known_keys(values, &["scope"], "rebuild index params")?;
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    let scope = match object.get("scope") {
+        None => RebuildIndexScope::All,
+        Some(Value::String(text)) => match text.as_str() {
+            "all" => RebuildIndexScope::All,
+            "search" => RebuildIndexScope::Search,
+            _ => {
+                return Err(params::invalid_params("unsupported rebuild scope")
+                    .with_detail("field", "scope")
+                    .with_detail("reason", "invalid_value"));
+            }
+        },
+        Some(_) => {
+            return Err(params::invalid_params("scope must be a string")
+                .with_detail("field", "scope")
+                .with_detail("reason", "invalid_type"));
+        }
+    };
+    let _: RebuildIndexParams = params::deserialize(values)?;
+
+    let _lock = rebuild_command_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let principal = auth.idempotency_principal();
+    let hash = store::params_hash(values);
+
+    {
+        let mut conn = state.db.lock();
+        let tx = db::map_db("transaction begin", conn.transaction())?;
+        if let Some(key) = idempotency_key
+            && let Some(replayed) =
+                store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        {
+            db::map_db("transaction commit", tx.commit())?;
+            return Ok(replayed);
+        }
+        let derived_paused = setting_is_true(&tx, "derived_paused")?;
+        let index_paused = setting_is_true(&tx, "index_paused")?;
+        if derived_paused {
+            return Err(
+                ApiError::new(ErrorCode::Conflict, "derived processing is paused")
+                    .with_detail("reason", "derived_paused"),
+            );
+        }
+        if index_paused {
+            return Err(
+                ApiError::new(ErrorCode::Conflict, "index processing is paused")
+                    .with_detail("reason", "index_paused"),
+            );
+        }
+        drop(tx);
+    }
+
+    let preview_cache_files = collect_preview_cache_files(state.library.root());
+    let removed_preview_files = preview_cache_files.len() as u64;
+
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    if let Some(key) = idempotency_key
+        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+    {
+        db::map_db("transaction commit", tx.commit())?;
+        return Ok(replayed);
+    }
+    if setting_is_true(&tx, "derived_paused")? {
+        return Err(
+            ApiError::new(ErrorCode::Conflict, "derived processing is paused")
+                .with_detail("reason", "derived_paused"),
+        );
+    }
+    if setting_is_true(&tx, "index_paused")? {
+        return Err(
+            ApiError::new(ErrorCode::Conflict, "index processing is paused")
+                .with_detail("reason", "index_paused"),
+        );
+    }
+    let cleared_search_documents = db::map_db(
+        "rebuild clear search documents",
+        tx.execute("DELETE FROM search_documents", []),
+    )? as u64;
+    let cleared_derived_outputs = db::map_db(
+        "rebuild clear derived outputs",
+        tx.execute("DELETE FROM derived_outputs", []),
+    )? as u64;
+    let cleared_outbox_entries = db::map_db(
+        "rebuild clear outbox",
+        tx.execute("DELETE FROM outbox WHERE kind LIKE 'derived.%'", []),
+    )? as u64;
+    let (cleared_analysis_units, cleared_analysis_results, cleared_analysis_vectors) =
+        if matches!(scope, RebuildIndexScope::All) {
+            (
+                db::map_db(
+                    "rebuild clear analysis units",
+                    tx.execute("DELETE FROM analysis_units", []),
+                )? as u64,
+                db::map_db(
+                    "rebuild clear analysis results",
+                    tx.execute("DELETE FROM analysis_results", []),
+                )? as u64,
+                db::map_db(
+                    "rebuild clear analysis vectors",
+                    tx.execute("DELETE FROM analysis_vectors", []),
+                )? as u64,
+            )
+        } else {
+            (0, 0, 0)
+        };
+    let active_versions: Vec<(String, String)> = {
+        let mut statement = db::map_db(
+            "rebuild active versions prepare",
+            tx.prepare(
+                "SELECT asset_id, current_version_id FROM assets
+                 WHERE lifecycle = 'active' AND current_version_id IS NOT NULL
+                 ORDER BY asset_id ASC",
+            ),
+        )?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("rebuild active versions query", rows)?
+    };
+    let mut scheduled_version_stats = 0u64;
+    let mut scheduled_previews = 0u64;
+    for (asset_id, version_id) in &active_versions {
+        store::insert_outbox(
+            &tx,
+            "derived.version_stats",
+            &serde_json::json!({ "asset_id": asset_id, "version_id": version_id }),
+            &now_text,
+        )
+        .map_err(|error| db::internal_error("outbox insert", error))?;
+        scheduled_version_stats += 1;
+        store::insert_outbox(
+            &tx,
+            "derived.preview",
+            &serde_json::json!({ "asset_id": asset_id, "version_id": version_id }),
+            &now_text,
+        )
+        .map_err(|error| db::internal_error("outbox insert", error))?;
+        scheduled_previews += 1;
+    }
+    store::set_setting(&tx, "search_documents_reconcile", "true")?;
+    let index_generation = store::bump_index_generation(&tx)?;
+    let result = RebuildIndexResult {
+        scope: scope.as_str().to_string(),
+        cleared_search_documents,
+        cleared_derived_outputs,
+        cleared_outbox_entries,
+        removed_preview_files,
+        cleared_analysis_units,
+        cleared_analysis_results,
+        cleared_analysis_vectors,
+        scheduled_version_stats,
+        scheduled_previews,
+        search_documents_reconcile: true,
+        index_generation,
+    };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("result encode", error))?;
+    let detail = value.clone();
+    store::insert_audit(
+        &tx,
+        &auth.audit_record(
+            &now_text,
+            request_id,
+            METHOD,
+            Some("maintenance:index"),
+            "ok",
+            None,
+            detail,
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    if let Some(key) = idempotency_key {
+        store::record_idempotency(
+            &tx,
+            &principal,
+            METHOD,
+            key,
+            &hash,
+            &value,
+            &now_text,
+            now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+        )?;
+    }
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    // File removal happens outside the database transaction and only after
+    // the committed metadata clear so a failed transaction leaves caches in
+    // place.
+    for path in &preview_cache_files {
+        let _ = fs::remove_file(path);
+    }
+    let vectors_dir = state.library.root().join("derived").join("vectors");
+    remove_regular_files_recursive(&vectors_dir);
+    fault::trigger("response.after_commit_before_send");
+    Ok(value)
+}
+
+fn collect_preview_cache_files(library_root: &Path) -> Vec<PathBuf> {
+    let previews_dir = library_root.join("derived").join("previews");
+    let mut paths = Vec::new();
+    if let Ok(entries) = fs::read_dir(&previews_dir) {
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() || !file_type.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.starts_with("pv_") {
+                // Draft preview caches (dpv_*) belong to import drafts and are
+                // preserved by index rebuilds.
+                continue;
+            }
+            paths.push(entry.path());
+        }
+    }
+    paths.sort();
+    paths
+}
+
+fn remove_regular_files_recursive(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            remove_regular_files_recursive(&entry.path());
+        } else if file_type.is_file() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub(crate) fn gc(

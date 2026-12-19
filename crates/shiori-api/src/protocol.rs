@@ -56,6 +56,16 @@ pub const SAVE_AS_PROCESSOR_VERSION: &str = "1";
 /// Default approval policy written by schema v14 (used by the approval stage).
 pub const DEFAULT_APPROVAL_POLICY_JSON: &str = "{\"bulk_delete_threshold\":10,\"approval_ttl_seconds\":3600,\"restricted_field_approval\":true,\"max_pending_per_session\":20}";
 
+/// Backup manifest schema identifier (contract §8.42).
+pub const BACKUP_MANIFEST_SCHEMA: &str = "shiori-backup-manifest-v1";
+
+/// Defaults and bounds for `admin.jobs.diagnose` (contract §8.44).
+pub const DEFAULT_DIAGNOSE_STALE_AFTER_SECONDS: u64 = 300;
+pub const MIN_DIAGNOSE_STALE_AFTER_SECONDS: u64 = 1;
+pub const MAX_DIAGNOSE_STALE_AFTER_SECONDS: u64 = 86_400;
+pub const DEFAULT_DIAGNOSE_LIMIT: u32 = 50;
+pub const MAX_DIAGNOSE_LIMIT: u32 = 200;
+
 /// Retention windows defined by the contract.
 pub const TRASH_RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
 pub const MIN_TRASH_RETENTION_SECONDS: u64 = 0;

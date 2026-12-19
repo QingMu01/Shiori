@@ -7,36 +7,38 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use shiori_api::{
-    AddImportRootParams, AddOutputRootParams, AnalysisBatchByClassParams, AnalysisBatchParams,
-    AnalysisBatchPreviewResult, AnalysisBatchSubmitResult, AnalysisCoverageParams,
-    AnalysisCoverageResult, AnalysisPolicy, AnalysisPolicyListResult, AnalysisProviderKind,
-    AnalysisTrigger, AnalysisUsageParams, AnalysisUsageResult, AnalysisWindow, ApiClient,
-    ApprovalDecideParams, ApprovalDecision, ApprovalExecuteParams, ApprovalGetParams,
-    ApprovalListParams, ApprovalPolicy, ApprovalPolicySetParams, ApprovalRequestParams,
-    ApprovalRevokeParams, ApprovalStatus, ApprovalSummary, ApprovalView, AssetClass,
-    AssetGetRequest, AssetView, AssetsGetParams, AuditOutcome, AuditReadParams, AuditReadResult,
-    CapabilityTier, ClientError, CollectionOperation, CollectionOperationKind,
+    AddImportRootParams, AddOutputRootParams, AdminServerInfo, AnalysisBatchByClassParams,
+    AnalysisBatchParams, AnalysisBatchPreviewResult, AnalysisBatchSubmitResult,
+    AnalysisCoverageParams, AnalysisCoverageResult, AnalysisPolicy, AnalysisPolicyListResult,
+    AnalysisProviderKind, AnalysisTrigger, AnalysisUsageParams, AnalysisUsageResult,
+    AnalysisWindow, ApiClient, ApprovalDecideParams, ApprovalDecision, ApprovalExecuteParams,
+    ApprovalGetParams, ApprovalListParams, ApprovalPolicy, ApprovalPolicySetParams,
+    ApprovalRequestParams, ApprovalRevokeParams, ApprovalStatus, ApprovalSummary, ApprovalView,
+    AssetClass, AssetGetRequest, AssetView, AssetsGetParams, AuditOutcome, AuditReadParams,
+    AuditReadResult, BackupCreateParams, BackupInfo, BackupRestoreParams, BackupVerifyParams,
+    BackupVerifyResult, CapabilityTier, ClientError, CollectionOperation, CollectionOperationKind,
     CollectionsListParams, CollectionsListResult, CollectionsUpdateParams, CollectionsUpdateResult,
     ControlledTermSetParams, CreateUploadSessionParams, DeliveriesGetParams, DeliveriesListParams,
     DeliveryStatus, DeliverySummary, DeliveryView, DetectFrameStructureParams,
-    DetectFrameStructureResult, ExportSubmitResult, FieldPolicyMode, FieldPolicySetParams,
-    FileSpec, FrameStructureCandidateSource, FrameStructureDiff, FrameStructureMode,
-    FrameStructureSpec, FrameStructureSummary, GetAnalysisPolicyParams, GetFieldPolicyParams,
-    GetJobParams, ImportCommitParams, ImportCommitResult, ImportManifest, ImportPlanParams,
-    ImportPlanResult, ImportPreviewOptions, IssueSessionParams, JobKind, JobResult, JobStatus,
-    JobView, JobsListParams, JobsListResult, LifecycleBatchParams, LifecycleBatchResult,
-    LifecycleItemRequest, LifecycleItemStatus, LifecycleState, ListOutputRootsParams,
-    ListUploadSessionsParams, MachineSuggestions, MetadataUpdateMode, MoveAssetItem,
-    MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult, OutputRootInfo, OutputScopeParams,
-    OutputScopeResult, Placement, PlannedVersion, PreviewBackground, PreviewKind, PreviewManifest,
-    PreviewReadParams, PreviewReadResult, PreviewsGetParams, PrincipalKind, PrincipalRef,
-    PurgeBatchResult, PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams,
-    RefreshSessionParams, RemoveAnalysisProviderParams, RemoveImportRootParams,
-    RemoveOutputRootParams, ReplaceContentParams, ReplaceContentResult, RestoreVersionParams,
-    RestoreVersionResult, RestoreVersionStatus, RetentionPolicy, RevertMetadataItem,
-    RevertMetadataParams, ReviewItemStatus, ReviewMetadataItem, ReviewMetadataParams,
-    RevokeSessionParams, SaveAsSubmitResult, SessionListParams, SessionStatus,
-    SetAnalysisProviderParams, SetAnalysisSettingsParams, SetFrameStructureParams,
+    DetectFrameStructureResult, DiagnoseJobsParams, ExportSubmitResult, FieldPolicyMode,
+    FieldPolicySetParams, FileSpec, FrameStructureCandidateSource, FrameStructureDiff,
+    FrameStructureMode, FrameStructureSpec, FrameStructureSummary, GetAnalysisPolicyParams,
+    GetFieldPolicyParams, GetJobParams, ImportCommitParams, ImportCommitResult, ImportManifest,
+    ImportPlanParams, ImportPlanResult, ImportPreviewOptions, IssueSessionParams,
+    JobDiagnoseResult, JobKind, JobResult, JobStatus, JobView, JobsListParams, JobsListResult,
+    LifecycleBatchParams, LifecycleBatchResult, LifecycleItemRequest, LifecycleItemStatus,
+    LifecycleState, ListOutputRootsParams, ListUploadSessionsParams, MachineSuggestions,
+    MetadataUpdateMode, MoveAssetItem, MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult,
+    OutputRootInfo, OutputScopeParams, OutputScopeResult, Placement, PlannedVersion,
+    PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams, PreviewReadResult,
+    PreviewsGetParams, PrincipalKind, PrincipalRef, PurgeBatchResult, PurgeItemStatus,
+    PurgeRetentionItem, PurgeRetentionParams, RebuildIndexParams, RebuildIndexResult,
+    RebuildIndexScope, RefreshSessionParams, RemoveAnalysisProviderParams, RemoveImportRootParams,
+    RemoveOutputRootParams, ReplaceContentParams, ReplaceContentResult, RestoreResult,
+    RestoreVersionParams, RestoreVersionResult, RestoreVersionStatus, RetentionPolicy,
+    RevertMetadataItem, RevertMetadataParams, ReviewItemStatus, ReviewMetadataItem,
+    ReviewMetadataParams, RevokeSessionParams, SaveAsSubmitResult, SessionListParams,
+    SessionStatus, SetAnalysisProviderParams, SetAnalysisSettingsParams, SetFrameStructureParams,
     SetFrameStructureResult, SetFrameStructureStatus, SetRetentionPolicyParams, SetTierParams,
     TagPromotionListParams, TagPromotionListResult, TagPromotionPolicy, TagPromotionRevertParams,
     TagPromotionRevertResult, TagPromotionSetParams, TaskKind, UpdateMetadataItem,
@@ -187,6 +189,38 @@ enum Commands {
     Approval {
         #[command(subcommand)]
         command: ApprovalCommands,
+    },
+    /// Create, verify and restore library backups
+    Backup {
+        #[command(subcommand)]
+        command: BackupCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupCommands {
+    /// Create a consistent backup directory
+    Create {
+        #[arg(long, alias = "dest", value_name = "DIR")]
+        destination: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Verify a backup directory without modifying it
+    Verify {
+        #[arg(long, value_name = "DIR")]
+        path: String,
+    },
+    /// Restore a backup to a new library path
+    Restore {
+        #[arg(long, alias = "from", value_name = "DIR")]
+        backup_path: String,
+        #[arg(long, alias = "to", value_name = "DIR")]
+        target_path: String,
+        #[arg(long, alias = "expected-sha256", value_name = "HEX")]
+        expected_snapshot_sha256: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
     },
 }
 
@@ -528,6 +562,23 @@ enum CoreCommands {
     Status,
     /// Ask the running Core daemon to shut down
     Stop,
+    /// Restart the running Core daemon
+    Restart {
+        #[arg(long, value_name = "DIR")]
+        library: Option<PathBuf>,
+        #[arg(long)]
+        timeout_seconds: Option<u64>,
+    },
+    /// Stop the running Core and start a new Core binary (including schema
+    /// migration backup and forward migration)
+    Upgrade {
+        #[arg(long, value_name = "DIR")]
+        library: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        core_bin: Option<PathBuf>,
+        #[arg(long)]
+        timeout_seconds: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -948,6 +999,15 @@ enum JobCommands {
         #[arg(long)]
         cursor: Option<String>,
     },
+    /// Diagnose queues, outbox, reconciliation and stuck jobs (admin channel)
+    Diagnose {
+        #[arg(long)]
+        job_id: Option<String>,
+        #[arg(long)]
+        stale_after_seconds: Option<u64>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1111,6 +1171,17 @@ enum MaintenanceCommands {
     PauseIndex,
     /// Resume outbox and index consumption
     ResumeIndex,
+    /// Clear derived state and schedule index/derived rebuilds
+    RebuildIndex {
+        #[arg(long, value_name = "all|search")]
+        scope: Option<String>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        timeout_seconds: Option<u64>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1203,6 +1274,15 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
             } => cmd_core_start(&runtime_dir, cli.json, &library, foreground),
             CoreCommands::Status => cmd_core_status(&runtime_dir, cli.json),
             CoreCommands::Stop => cmd_core_stop(&runtime_dir, cli.json),
+            CoreCommands::Restart {
+                library,
+                timeout_seconds,
+            } => cmd_core_restart(&runtime_dir, cli.json, library, timeout_seconds),
+            CoreCommands::Upgrade {
+                library,
+                core_bin,
+                timeout_seconds,
+            } => cmd_core_upgrade(&runtime_dir, cli.json, library, core_bin, timeout_seconds),
         },
         Commands::ImportRoot { command } => match command {
             ImportRootCommands::Add { path, label } => {
@@ -1250,6 +1330,11 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
                 limit,
                 cursor,
             } => cmd_job_list(&runtime_dir, cli.json, status, kind, limit, cursor),
+            JobCommands::Diagnose {
+                job_id,
+                stale_after_seconds,
+                limit,
+            } => cmd_job_diagnose(&runtime_dir, cli.json, job_id, stale_after_seconds, limit),
         },
         Commands::Analysis { command } => cmd_analysis(&runtime_dir, cli.json, command),
         Commands::Maintenance { command } => cmd_maintenance(&runtime_dir, cli.json, command),
@@ -1264,6 +1349,7 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
         Commands::OutputRoot { command } => cmd_output_root(&runtime_dir, cli.json, command),
         Commands::Export { command } => cmd_export(&runtime_dir, cli.json, command),
         Commands::Approval { command } => cmd_approval(&runtime_dir, cli.json, command),
+        Commands::Backup { command } => cmd_backup(&runtime_dir, cli.json, command),
         Commands::Search {
             query,
             filters,
@@ -1463,6 +1549,9 @@ fn client_error_message(error: ClientError) -> String {
                 "threshold",
                 "planned_changes",
                 "preview_digest",
+                "issue_codes",
+                "actual",
+                "issue",
             ] {
                 if let Some(value) = api.details.get(key) {
                     let rendered = match value {
@@ -1700,6 +1789,352 @@ fn cmd_core_stop(runtime_dir: &Path, json_output: bool) -> Result<(), CliError> 
         println!("Core stopped");
     }
     Ok(())
+}
+
+fn configure_detached(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+fn spawn_detached_core(
+    binary: &Path,
+    library: &Path,
+    runtime: &Path,
+    log_path: &Path,
+) -> Result<std::process::Child, CliError> {
+    ensure_runtime_dir(runtime)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let log_file = options.open(log_path)?;
+    let log_stdout = log_file.try_clone()?;
+    let mut command = Command::new(binary);
+    command
+        .arg("--library")
+        .arg(library)
+        .arg("--runtime-dir")
+        .arg(runtime)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_stdout))
+        .stderr(Stdio::from(log_file));
+    configure_detached(&mut command);
+    command
+        .spawn()
+        .map_err(|error| CliError::new(format!("failed to start {}: {error}", binary.display())))
+}
+
+enum CoreWaitFailure {
+    Exited { code: u8, message: String },
+    Timeout { message: String },
+    Io(String),
+}
+
+fn wait_core_ready(
+    child: &mut std::process::Child,
+    runtime: &Path,
+    log_path: &Path,
+    timeout: Duration,
+) -> Result<AdminServerInfo, CoreWaitFailure> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let tail = read_log_tail(log_path, 4096);
+                let detail = if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {tail}")
+                };
+                let code = status.code().unwrap_or(1).clamp(1, 255) as u8;
+                return Err(CoreWaitFailure::Exited {
+                    code,
+                    message: format!("{status}{detail}"),
+                });
+            }
+            Ok(None) => {}
+            Err(error) => return Err(CoreWaitFailure::Io(error.to_string())),
+        }
+        let connected =
+            ApiClient::connect_admin(runtime).and_then(|mut client| client.admin_server_info());
+        if let Ok(info) = connected {
+            return Ok(info);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let tail = read_log_tail(log_path, 4096);
+            let detail = if tail.is_empty() {
+                String::new()
+            } else {
+                format!(": {tail}")
+            };
+            return Err(CoreWaitFailure::Timeout {
+                message: format!("timed out waiting for Core to become ready{detail}"),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn stop_running_core(
+    runtime_dir: &Path,
+    library_override: Option<&Path>,
+) -> Result<(PathBuf, PathBuf), CliError> {
+    let mut client = ApiClient::connect_admin(runtime_dir).map_err(|error| {
+        CliError::new(format!(
+            "Core is not running ({})",
+            client_error_message(error)
+        ))
+    })?;
+    let info = client
+        .admin_server_info()
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    let library = PathBuf::from(&info.library_path);
+    if let Some(requested) = library_override {
+        let requested_abs =
+            std::path::absolute(requested).unwrap_or_else(|_| requested.to_path_buf());
+        let running_abs = std::path::absolute(&library).unwrap_or_else(|_| library.clone());
+        let requested_canon =
+            fs::canonicalize(&requested_abs).unwrap_or_else(|_| requested_abs.clone());
+        let running_canon = fs::canonicalize(&running_abs).unwrap_or_else(|_| running_abs.clone());
+        if requested_canon != running_canon {
+            return Err(CliError::new(format!(
+                "running Core serves library {}; requested {}",
+                library.display(),
+                requested.display()
+            )));
+        }
+    }
+    let runtime = PathBuf::from(&info.runtime_dir);
+    client
+        .admin_shutdown()
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while endpoint_present(&runtime) {
+        if Instant::now() >= deadline {
+            return Err(CliError::new(
+                "timed out waiting for Core endpoints to disappear",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Give the old process a moment to release the library lock before the
+    // replacement process opens it.
+    std::thread::sleep(Duration::from_millis(100));
+    Ok((library, runtime))
+}
+
+fn backup_dir_names(library: &Path) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let Ok(entries) = fs::read_dir(library.join("backups")) else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+            && let Some(name) = entry.file_name().to_str()
+            && name.starts_with("migration-v")
+        {
+            names.insert(name.to_string());
+        }
+    }
+    names
+}
+
+fn latest_migration_backup(
+    library: &Path,
+    exclude: Option<&std::collections::BTreeSet<String>>,
+) -> Option<PathBuf> {
+    let backups = library.join("backups");
+    let entries = fs::read_dir(&backups).ok()?;
+    let mut candidates: Vec<(u64, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !name.starts_with("migration-v") {
+            continue;
+        }
+        if exclude.is_some_and(|excluded| excluded.contains(&name)) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        candidates.push((modified, name, entry.path()));
+    }
+    candidates.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    candidates.pop().map(|(_, _, path)| path)
+}
+
+fn print_core_ready_info(
+    info: &AdminServerInfo,
+    json_output: bool,
+    tag: &str,
+    pid: u32,
+    migration_backup: Option<&Path>,
+) -> Result<(), CliError> {
+    if json_output {
+        let mut value = serde_json::to_value(info)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("started".to_string(), Value::Bool(true));
+            object.insert(
+                if tag == "restarted" {
+                    "restarted".to_string()
+                } else {
+                    "upgraded".to_string()
+                },
+                Value::Bool(true),
+            );
+            object.insert("pid".to_string(), Value::from(pid));
+            if let Some(backup) = migration_backup {
+                let path = backup.to_string_lossy().into_owned();
+                object.insert("migration_backup".to_string(), Value::String(path.clone()));
+                object.insert("migration_backup_dir".to_string(), Value::String(path));
+            }
+        }
+        print_json(&value)?;
+        return Ok(());
+    }
+    if tag == "restarted" {
+        println!("Core restarted (pid {pid})");
+    } else {
+        println!("Core upgraded (pid {pid})");
+    }
+    println!("Version: {}", info.server.server_version);
+    println!("Library ID: {}", info.server.library_id);
+    println!("Library: {}", info.library_path);
+    println!("Runtime: {}", info.runtime_dir);
+    println!("Schema version: {}", info.server.library_schema_version);
+    if let Some(backup) = migration_backup {
+        println!("Migration backup: {}", backup.display());
+    }
+    Ok(())
+}
+
+fn cmd_core_restart(
+    runtime_dir: &Path,
+    json_output: bool,
+    library: Option<PathBuf>,
+    timeout_seconds: Option<u64>,
+) -> Result<(), CliError> {
+    let timeout = Duration::from_secs(timeout_seconds.unwrap_or(10));
+    let (library_path, runtime_path) = stop_running_core(runtime_dir, library.as_deref())?;
+    let binary = core_binary()?;
+    let log_path = runtime_path.join("core.log");
+    let mut child = spawn_detached_core(&binary, &library_path, &runtime_path, &log_path)?;
+    let pid = child.id();
+    match wait_core_ready(&mut child, &runtime_path, &log_path, timeout) {
+        Ok(info) => print_core_ready_info(&info, json_output, "restarted", pid, None),
+        Err(CoreWaitFailure::Exited { code, message }) => Err(CliError::with_code(
+            format!("Core exited before becoming ready: {message}"),
+            code,
+        )),
+        Err(CoreWaitFailure::Timeout { message }) => Err(CliError::new(message)),
+        Err(CoreWaitFailure::Io(message)) => {
+            Err(CliError::new(format!("failed to wait for Core: {message}")))
+        }
+    }
+}
+
+fn resolve_upgrade_binary(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
+    if let Some(path) = explicit {
+        if !path.is_file() {
+            return Err(CliError::new(format!(
+                "--core-bin does not point to a file: {}",
+                path.display()
+            )));
+        }
+        return Ok(path.to_path_buf());
+    }
+    core_binary()
+}
+
+fn cmd_core_upgrade(
+    runtime_dir: &Path,
+    json_output: bool,
+    library: Option<PathBuf>,
+    core_bin: Option<PathBuf>,
+    timeout_seconds: Option<u64>,
+) -> Result<(), CliError> {
+    let timeout = Duration::from_secs(timeout_seconds.unwrap_or(10));
+    let binary = resolve_upgrade_binary(core_bin.as_deref())?;
+    let (library_path, runtime_path) = stop_running_core(runtime_dir, library.as_deref())?;
+    let before_backups = backup_dir_names(&library_path);
+    let log_path = runtime_path.join("core.log");
+    let mut child = spawn_detached_core(&binary, &library_path, &runtime_path, &log_path)?;
+    let pid = child.id();
+    match wait_core_ready(&mut child, &runtime_path, &log_path, timeout) {
+        Ok(info) => {
+            let created_backup = latest_migration_backup(&library_path, Some(&before_backups));
+            print_core_ready_info(
+                &info,
+                json_output,
+                "upgraded",
+                pid,
+                created_backup.as_deref(),
+            )
+        }
+        Err(CoreWaitFailure::Exited { code, message }) => {
+            let latest = latest_migration_backup(&library_path, None);
+            let backup_text = latest
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "none".to_string());
+            Err(CliError::with_code(
+                format!(
+                    "Core upgrade failed with exit code {code}: {message}; latest migration backup: {backup_text}"
+                ),
+                code,
+            ))
+        }
+        Err(CoreWaitFailure::Timeout { message }) => {
+            let latest = latest_migration_backup(&library_path, None);
+            let backup_text = latest
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "none".to_string());
+            Err(CliError::with_code(
+                format!("{message}; latest migration backup: {backup_text}"),
+                1,
+            ))
+        }
+        Err(CoreWaitFailure::Io(message)) => Err(CliError::new(format!(
+            "failed to wait for upgraded Core: {message}"
+        ))),
+    }
 }
 
 struct IssueArgs {
@@ -2597,8 +3032,92 @@ fn cmd_maintenance(
                 println!("index_paused={}", result.index_paused);
             }
         }
+        MaintenanceCommands::RebuildIndex {
+            scope,
+            wait,
+            timeout_seconds,
+            idempotency_key,
+        } => {
+            let scope = match scope.as_deref() {
+                None => None,
+                Some("all") => Some(RebuildIndexScope::All),
+                Some("search") => Some(RebuildIndexScope::Search),
+                Some(other) => {
+                    return Err(CliError::with_code(
+                        format!("invalid scope `{other}` (expected all or search)"),
+                        2,
+                    ));
+                }
+            };
+            let result = client
+                .admin_maintenance_rebuild_index(
+                    &RebuildIndexParams { scope },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if wait {
+                let timeout = Duration::from_secs(timeout_seconds.unwrap_or(60));
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let diagnose = client
+                        .admin_jobs_diagnose(&DiagnoseJobsParams {
+                            job_id: None,
+                            stale_after_seconds: None,
+                            limit: Some(200),
+                        })
+                        .map_err(|error| CliError::new(client_error_message(error)))?;
+                    let complete = diagnose.outbox.pending == 0
+                        && !diagnose.reconcile.search_documents_reconcile
+                        && diagnose.queues.is_empty();
+                    if complete {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(CliError::with_code(
+                            "timed out waiting for index rebuild",
+                            1,
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_rebuild_index_result(&result);
+            }
+        }
     }
     Ok(())
+}
+
+fn print_rebuild_index_result(result: &RebuildIndexResult) {
+    println!("scope={}", result.scope);
+    println!(
+        "cleared_search_documents={}",
+        result.cleared_search_documents
+    );
+    println!("cleared_derived_outputs={}", result.cleared_derived_outputs);
+    println!("cleared_outbox_entries={}", result.cleared_outbox_entries);
+    println!("removed_preview_files={}", result.removed_preview_files);
+    println!("cleared_analysis_units={}", result.cleared_analysis_units);
+    println!(
+        "cleared_analysis_results={}",
+        result.cleared_analysis_results
+    );
+    println!(
+        "cleared_analysis_vectors={}",
+        result.cleared_analysis_vectors
+    );
+    println!("scheduled_version_stats={}", result.scheduled_version_stats);
+    println!("scheduled_previews={}", result.scheduled_previews);
+    println!(
+        "search_documents_reconcile={}",
+        result.search_documents_reconcile
+    );
+    println!("index_generation={}", result.index_generation);
 }
 
 fn cmd_analysis(
@@ -4190,6 +4709,96 @@ fn cmd_job_list(
         if let Some(cursor) = &result.next_cursor {
             println!("Next cursor: {cursor}");
         }
+    }
+    Ok(())
+}
+
+fn print_job_diagnose_human(result: &JobDiagnoseResult) {
+    println!(
+        "server version={} library_id={} schema={} started_at={} derived_paused={} index_paused={} index_generation={}",
+        result.server.server_version,
+        result.server.library_id,
+        result.server.library_schema_version,
+        result.server.started_at,
+        result.server.derived_paused,
+        result.server.index_paused,
+        result.server.index_generation
+    );
+    if result.queues.is_empty() {
+        println!("queues=[]");
+    } else {
+        for queue in &result.queues {
+            println!(
+                "queue kind={} status={} count={} oldest_age_seconds={}",
+                queue.kind, queue.status, queue.count, queue.oldest_age_seconds
+            );
+        }
+    }
+    println!(
+        "outbox pending={} oldest_age_seconds={}",
+        result.outbox.pending, result.outbox.oldest_age_seconds
+    );
+    println!(
+        "reconcile search_documents_reconcile={}",
+        result.reconcile.search_documents_reconcile
+    );
+    println!("registered_kinds={}", result.registered_kinds.join(","));
+    println!("jobs_truncated={}", result.jobs_truncated);
+    for job in &result.jobs {
+        let mut line = format!(
+            "job job_id={} kind={} status={} age_seconds={} stale={} attempts={} pending_items={} progress={}/{} created_at={}",
+            job.job_id,
+            job.kind,
+            job.status,
+            job.age_seconds,
+            job.stale,
+            job.attempts,
+            job.pending_items,
+            job.progress.completed,
+            job.progress.total,
+            job.created_at
+        );
+        if let Some(started_at) = &job.started_at {
+            line.push_str(&format!(" started_at={started_at}"));
+        }
+        if let Some(finished_at) = &job.finished_at {
+            line.push_str(&format!(" finished_at={finished_at}"));
+        }
+        if let Some(reason) = &job.error_reason {
+            line.push_str(&format!(" error_reason={reason}"));
+        }
+        println!("{line}");
+    }
+    if result.findings.is_empty() {
+        println!("findings=[]");
+    } else {
+        for finding in &result.findings {
+            println!("finding code={} count={}", finding.code, finding.count);
+        }
+    }
+}
+
+fn cmd_job_diagnose(
+    runtime_dir: &Path,
+    json_output: bool,
+    job_id: Option<String>,
+    stale_after_seconds: Option<u64>,
+    limit: Option<u32>,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    let result = client
+        .admin_jobs_diagnose(&DiagnoseJobsParams {
+            job_id,
+            stale_after_seconds,
+            limit,
+        })
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        print_job_diagnose_human(&result);
     }
     Ok(())
 }
@@ -6012,6 +6621,134 @@ fn cmd_approval(
                 }
             }
         },
+    }
+    Ok(())
+}
+
+fn print_backup_info_human(info: &BackupInfo) {
+    println!("backup_id={}", info.backup_id);
+    println!("path={}", info.path);
+    println!("created_at={}", info.created_at);
+    println!("library_id={}", info.library_id);
+    println!("library_schema_version={}", info.library_schema_version);
+    println!("snapshot_sha256={}", info.snapshot_sha256);
+    println!("catalog_sha256={}", info.catalog_sha256);
+    println!("library_meta_sha256={}", info.library_meta_sha256);
+    println!("blob_count={}", info.blob_count);
+    println!("blob_bytes={}", info.blob_bytes);
+}
+
+fn print_backup_verify_human(result: &BackupVerifyResult) {
+    println!("valid={}", result.valid);
+    if let Some(backup_id) = &result.backup_id {
+        println!("backup_id={backup_id}");
+    }
+    if let Some(library_id) = &result.library_id {
+        println!("library_id={library_id}");
+    }
+    if let Some(schema) = result.library_schema_version {
+        println!("library_schema_version={schema}");
+    }
+    if let Some(sha) = &result.snapshot_sha256 {
+        println!("snapshot_sha256={sha}");
+    }
+    if let Some(count) = result.blob_count {
+        println!("blob_count={count}");
+    }
+    for issue in &result.issues {
+        match &issue.detail {
+            Some(detail) => println!("issue code={} detail={detail}", issue.code),
+            None => println!("issue code={}", issue.code),
+        }
+    }
+}
+
+fn print_restore_result_human(result: &RestoreResult) {
+    println!("library_id={}", result.library_id);
+    println!("library_path={}", result.library_path);
+    println!("library_schema_version={}", result.library_schema_version);
+    println!("backup_id={}", result.backup_id);
+    println!("snapshot_sha256={}", result.snapshot_sha256);
+    println!("blobs_verified={}", result.blobs_verified);
+    println!("sessions_revoked={}", result.sessions_revoked);
+    println!("derived_cleared={}", result.derived_cleared);
+    println!("rebuild_required={}", result.rebuild_required);
+    println!(
+        "requires_session_reissue={}",
+        result.requires_session_reissue
+    );
+    for warning in &result.warnings {
+        println!("warning={warning}");
+    }
+}
+
+fn cmd_backup(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: BackupCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        BackupCommands::Create {
+            destination,
+            idempotency_key,
+        } => {
+            let result = client
+                .admin_backup_create(
+                    &BackupCreateParams { destination },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_backup_info_human(&result);
+            }
+        }
+        BackupCommands::Verify { path } => {
+            let result = client
+                .admin_backup_verify(&BackupVerifyParams { path })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_backup_verify_human(&result);
+            }
+            if !result.valid {
+                return Err(CliError::new(format!(
+                    "backup verification failed: {} issue(s)",
+                    result.issues.len()
+                )));
+            }
+        }
+        BackupCommands::Restore {
+            backup_path,
+            target_path,
+            expected_snapshot_sha256,
+            idempotency_key,
+        } => {
+            let result = client
+                .admin_backup_restore(
+                    &BackupRestoreParams {
+                        backup_path,
+                        target_path,
+                        expected_snapshot_sha256,
+                    },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_restore_result_human(&result);
+            }
+        }
     }
     Ok(())
 }

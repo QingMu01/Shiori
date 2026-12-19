@@ -58,6 +58,48 @@ pub(crate) fn is_blob_protected(state: &RegistryState, sha256: &str) -> bool {
     state.blob_refs.get(sha256).copied().unwrap_or(0) > 0
 }
 
+/// Process-local protection for blobs referenced by a backup snapshot.
+///
+/// The guard shares the same in-memory reference counts as staged/placed
+/// blobs, so GC and retention cleanup skip protected files until the snapshot
+/// finishes or fails.
+pub struct SnapshotProtection {
+    hashes: Vec<String>,
+    active: bool,
+}
+
+impl Drop for SnapshotProtection {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = lock_registry();
+        for hash in &self.hashes {
+            if let Some(count) = state.blob_refs.get_mut(hash) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.blob_refs.remove(hash);
+                }
+            }
+        }
+    }
+}
+
+/// Installs snapshot protection while the caller holds the GC serialization
+/// lock through `with_gc_lock`.
+pub(crate) fn protect_in_registry(
+    state: &mut RegistryState,
+    hashes: &[String],
+) -> SnapshotProtection {
+    for hash in hashes {
+        *state.blob_refs.entry(hash.clone()).or_insert(0) += 1;
+    }
+    SnapshotProtection {
+        hashes: hashes.to_vec(),
+        active: true,
+    }
+}
+
 pub(crate) fn is_tmp_protected(state: &RegistryState, path: &Path) -> bool {
     state.tmp_paths.contains(path)
 }

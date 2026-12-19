@@ -145,6 +145,13 @@ pub fn blob_staging_delay() -> Duration {
     }
 }
 
+/// Artificial delay during backup/restore staging after snapshot protection
+/// is installed (or files copied), only honoured in debug fault-enabled test
+/// runs. Lets tests exercise concurrent GC/purge protection windows.
+pub fn backup_copy_delay() -> Duration {
+    env_ms("SHIORI_TEST_BACKUP_DELAY_MS")
+}
+
 /// Artificial delay after a staged blob is atomically placed but before the
 /// authority transaction begins, only honoured in debug fault-enabled test
 /// runs. Lets tests trigger GC while the placed blob is still uncommitted.

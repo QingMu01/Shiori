@@ -3,15 +3,19 @@
 //! Job runners register their kind-specific handler here; the worker claims
 //! queued rows and dispatches them to the matching runner.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use shiori_api::{
-    ApiError, ErrorCode, GetJobParams, JobKind, JobOwner, JobOwnerKind, JobProgress, JobResult,
-    JobStatus, JobSummary, JobView, JobsListParams, JobsListResult,
+    ApiError, DEFAULT_DIAGNOSE_LIMIT, DEFAULT_DIAGNOSE_STALE_AFTER_SECONDS, DiagnoseJobsParams,
+    ErrorCode, GetJobParams, JobDiagnoseFinding, JobDiagnoseItem, JobDiagnoseOutbox,
+    JobDiagnoseQueue, JobDiagnoseReconcile, JobDiagnoseResult, JobDiagnoseServer, JobKind,
+    JobOwner, JobOwnerKind, JobProgress, JobResult, JobStatus, JobSummary, JobView, JobsListParams,
+    JobsListResult, MAX_DIAGNOSE_LIMIT, MAX_DIAGNOSE_STALE_AFTER_SECONDS,
+    MIN_DIAGNOSE_STALE_AFTER_SECONDS,
 };
 
 use crate::db;
@@ -19,7 +23,7 @@ use crate::dispatch::AuthContext;
 use crate::params;
 use crate::state::CoreState;
 use crate::store;
-use crate::time::now_rfc3339;
+use crate::time::{now_epoch, now_rfc3339};
 
 #[derive(Debug, Clone)]
 pub struct NewJob {
@@ -84,6 +88,26 @@ pub fn find_runner(kind: &str) -> Option<Arc<dyn JobRunner>> {
         .iter()
         .find(|runner| runner.kind() == kind)
         .cloned()
+}
+
+/// Job kinds with a registered runner, plus `analysis_batch` which is driven
+/// by the analysis scheduler rather than the worker runner registry.
+pub fn registered_kinds() -> Vec<String> {
+    let mut kinds: Vec<String> = {
+        let registry = runner_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry
+            .iter()
+            .map(|runner| runner.kind().to_string())
+            .collect()
+    };
+    if !kinds.iter().any(|kind| kind == "analysis_batch") {
+        kinds.push("analysis_batch".to_string());
+    }
+    kinds.sort();
+    kinds.dedup();
+    kinds
 }
 
 pub fn kind_as_str(kind: JobKind) -> &'static str {
@@ -1071,6 +1095,390 @@ pub fn pending_job_items(
         ));
     }
     Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// admin.jobs.diagnose (contract §8.44)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn diagnose(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
+    match diagnose_inner(state, values) {
+        Ok(value) => (Ok(value), false),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn diagnose_invalid(message: impl Into<String>, field: &str, reason: &str) -> ApiError {
+    ApiError::new(ErrorCode::InvalidRequest, message)
+        .with_detail("field", field)
+        .with_detail("reason", reason)
+}
+
+fn parse_rfc3339_epoch(text: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|value| value.timestamp())
+}
+
+fn non_terminal_age_seconds(
+    status: &str,
+    created_at: &str,
+    started_at: Option<&str>,
+    now: i64,
+) -> u64 {
+    let reference = if status == "running" {
+        started_at.or(Some(created_at))
+    } else {
+        Some(created_at)
+    };
+    let epoch = reference.and_then(parse_rfc3339_epoch).unwrap_or(now);
+    now.saturating_sub(epoch).max(0) as u64
+}
+
+fn terminal_age_seconds(created_at: &str, finished_at: Option<&str>) -> u64 {
+    let created = parse_rfc3339_epoch(created_at);
+    let finished = finished_at.and_then(parse_rfc3339_epoch);
+    match (created, finished) {
+        (Some(created), Some(finished)) => finished.saturating_sub(created).max(0) as u64,
+        _ => 0,
+    }
+}
+
+struct DiagnoseJobRow {
+    job_id: String,
+    kind: String,
+    status: String,
+    created_at: String,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    attempts: i64,
+    progress_completed: i64,
+    progress_total: i64,
+    pending_items: i64,
+    error_json: Option<String>,
+}
+
+impl DiagnoseJobRow {
+    fn into_item(self, stale_after_seconds: u64, now: i64) -> JobDiagnoseItem {
+        let non_terminal = self.status == "queued" || self.status == "running";
+        let age_seconds = if non_terminal {
+            non_terminal_age_seconds(
+                &self.status,
+                &self.created_at,
+                self.started_at.as_deref(),
+                now,
+            )
+        } else {
+            terminal_age_seconds(&self.created_at, self.finished_at.as_deref())
+        };
+        let stale = non_terminal && age_seconds >= stale_after_seconds;
+        let error_reason = self
+            .error_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|value| {
+                value
+                    .get("details")
+                    .and_then(|details| details.get("reason"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        JobDiagnoseItem {
+            job_id: self.job_id,
+            kind: self.kind,
+            status: self.status,
+            created_at: self.created_at,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            age_seconds,
+            stale,
+            attempts: self.attempts.max(0) as u32,
+            pending_items: self.pending_items.max(0) as u32,
+            progress: JobProgress {
+                completed: self.progress_completed.max(0) as u32,
+                total: self.progress_total.max(0) as u32,
+            },
+            error_reason,
+        }
+    }
+}
+
+fn load_diagnose_rows(
+    conn: &Connection,
+    job_id: Option<&str>,
+) -> Result<Vec<DiagnoseJobRow>, ApiError> {
+    const BASE_SELECT: &str = "SELECT j.job_id, j.kind, j.status, j.created_at, j.started_at,
+            j.finished_at, j.attempts, j.progress_completed, j.progress_total,
+            (SELECT COUNT(*) FROM job_items i
+             WHERE i.job_id = j.job_id AND i.status = 'pending') AS pending_items,
+            j.error_json
+        FROM jobs j";
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DiagnoseJobRow> {
+        Ok(DiagnoseJobRow {
+            job_id: row.get(0)?,
+            kind: row.get(1)?,
+            status: row.get(2)?,
+            created_at: row.get(3)?,
+            started_at: row.get(4)?,
+            finished_at: row.get(5)?,
+            attempts: row.get(6)?,
+            progress_completed: row.get(7)?,
+            progress_total: row.get(8)?,
+            pending_items: row.get(9)?,
+            error_json: row.get(10)?,
+        })
+    };
+    if let Some(job_id) = job_id {
+        let row = db::map_db(
+            "diagnose job lookup",
+            conn.query_row(
+                &format!("{BASE_SELECT} WHERE j.job_id = ?1"),
+                params![job_id],
+                map_row,
+            )
+            .optional(),
+        )?;
+        return Ok(row.into_iter().collect());
+    }
+    let mut statement = db::map_db(
+        "diagnose jobs prepare",
+        conn.prepare(&format!(
+            "{BASE_SELECT} WHERE j.status IN ('queued', 'running')
+             ORDER BY j.created_at ASC, j.job_id ASC"
+        )),
+    )?;
+    let rows = statement
+        .query_map([], map_row)
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    db::map_db("diagnose jobs query", rows)
+}
+
+fn diagnose_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
+    params::check_known_keys(
+        values,
+        &["job_id", "stale_after_seconds", "limit"],
+        "diagnose jobs params",
+    )?;
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    let job_id = match object.get("job_id") {
+        None => None,
+        Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        Some(Value::String(_)) => {
+            return Err(diagnose_invalid(
+                "job_id must not be empty",
+                "job_id",
+                "invalid_value",
+            ));
+        }
+        Some(_) => {
+            return Err(diagnose_invalid(
+                "job_id must be a string",
+                "job_id",
+                "invalid_type",
+            ));
+        }
+    };
+    let stale_after_seconds = match object.get("stale_after_seconds") {
+        None => DEFAULT_DIAGNOSE_STALE_AFTER_SECONDS,
+        Some(value) => {
+            let Some(raw) = value.as_u64() else {
+                return Err(diagnose_invalid(
+                    "stale_after_seconds must be an integer",
+                    "stale_after_seconds",
+                    "invalid_type",
+                ));
+            };
+            if !(MIN_DIAGNOSE_STALE_AFTER_SECONDS..=MAX_DIAGNOSE_STALE_AFTER_SECONDS).contains(&raw)
+            {
+                return Err(diagnose_invalid(
+                    format!(
+                        "stale_after_seconds must be between {MIN_DIAGNOSE_STALE_AFTER_SECONDS} and {MAX_DIAGNOSE_STALE_AFTER_SECONDS}"
+                    ),
+                    "stale_after_seconds",
+                    "out_of_range",
+                )
+                .with_detail("min", MIN_DIAGNOSE_STALE_AFTER_SECONDS)
+                .with_detail("max", MAX_DIAGNOSE_STALE_AFTER_SECONDS));
+            }
+            raw
+        }
+    };
+    let limit = match object.get("limit") {
+        None => DEFAULT_DIAGNOSE_LIMIT,
+        Some(value) => {
+            let Some(raw) = value.as_u64() else {
+                return Err(diagnose_invalid(
+                    "limit must be an integer",
+                    "limit",
+                    "invalid_type",
+                ));
+            };
+            if raw == 0 || raw > MAX_DIAGNOSE_LIMIT as u64 {
+                return Err(diagnose_invalid(
+                    format!("limit must be between 1 and {MAX_DIAGNOSE_LIMIT}"),
+                    "limit",
+                    "out_of_range",
+                )
+                .with_detail("min", 1)
+                .with_detail("max", MAX_DIAGNOSE_LIMIT));
+            }
+            raw as u32
+        }
+    };
+    let _: DiagnoseJobsParams = params::deserialize(values)?;
+
+    let now = now_epoch();
+    let registered_kinds = registered_kinds();
+    let (server, queues, outbox, reconcile, jobs, jobs_truncated, findings) = {
+        let conn = state.db.lock();
+        let derived_paused = store::get_setting(&conn, "derived_paused")?
+            .map(|value| value == "true")
+            .unwrap_or(false);
+        let index_paused = store::get_setting(&conn, "index_paused")?
+            .map(|value| value == "true")
+            .unwrap_or(false);
+        let index_generation = store::get_setting(&conn, "index_generation")?
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        let reconcile_flag = store::get_setting(&conn, "search_documents_reconcile")?
+            .map(|value| value == "true")
+            .unwrap_or(false);
+        let server = JobDiagnoseServer {
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            library_id: state.library.library_id().to_string(),
+            library_schema_version: state.library.schema_version(),
+            started_at: state.started_at.clone(),
+            derived_paused,
+            index_paused,
+            index_generation,
+        };
+        let (pending_count, oldest_created): (i64, Option<String>) = db::map_db(
+            "diagnose outbox summary",
+            conn.query_row(
+                "SELECT COUNT(*), MIN(created_at) FROM outbox WHERE acknowledged_at IS NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ),
+        )?;
+        let pending = pending_count.max(0) as u64;
+        let oldest_age_seconds = oldest_created
+            .as_deref()
+            .and_then(parse_rfc3339_epoch)
+            .map(|epoch| now.saturating_sub(epoch).max(0) as u64)
+            .unwrap_or(0);
+        let outbox = JobDiagnoseOutbox {
+            pending,
+            oldest_age_seconds,
+        };
+        let reconcile = JobDiagnoseReconcile {
+            search_documents_reconcile: reconcile_flag,
+        };
+
+        let all_non_terminal = load_diagnose_rows(&conn, None)?;
+        let mut queue_groups: BTreeMap<(String, String), (u32, u64)> = BTreeMap::new();
+        let mut stuck_running = 0u32;
+        let mut queued_no_runner = 0u32;
+        let mut retrying = 0u32;
+        for row in &all_non_terminal {
+            let age = non_terminal_age_seconds(
+                &row.status,
+                &row.created_at,
+                row.started_at.as_deref(),
+                now,
+            );
+            let entry = queue_groups
+                .entry((row.kind.clone(), row.status.clone()))
+                .or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.max(age);
+            if row.status == "running" && age >= stale_after_seconds {
+                stuck_running = stuck_running.saturating_add(1);
+            }
+            if row.status == "queued" && !registered_kinds.contains(&row.kind) {
+                queued_no_runner = queued_no_runner.saturating_add(1);
+            }
+            if row.attempts > 1 {
+                retrying = retrying.saturating_add(1);
+            }
+        }
+        let queues: Vec<JobDiagnoseQueue> = queue_groups
+            .into_iter()
+            .map(
+                |((kind, status), (count, oldest_age_seconds))| JobDiagnoseQueue {
+                    kind,
+                    status,
+                    count,
+                    oldest_age_seconds,
+                },
+            )
+            .collect();
+
+        let (rows, jobs_truncated) = if let Some(job_id) = job_id.as_deref() {
+            let rows = load_diagnose_rows(&conn, Some(job_id))?;
+            if rows.is_empty() {
+                return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+            }
+            (rows, false)
+        } else {
+            let truncated = all_non_terminal.len() > limit as usize;
+            let rows = all_non_terminal
+                .into_iter()
+                .take(limit as usize)
+                .collect::<Vec<_>>();
+            (rows, truncated)
+        };
+        let jobs: Vec<JobDiagnoseItem> = rows
+            .into_iter()
+            .map(|row| row.into_item(stale_after_seconds, now))
+            .collect();
+
+        let mut findings = Vec::new();
+        let mut push_finding = |code: &str, count: u32| {
+            if count > 0 {
+                findings.push(JobDiagnoseFinding {
+                    code: code.to_string(),
+                    count,
+                });
+            }
+        };
+        push_finding("derived_paused", if derived_paused { 1 } else { 0 });
+        push_finding("index_paused", if index_paused { 1 } else { 0 });
+        push_finding(
+            "outbox_backlog",
+            if pending > 0 && oldest_age_seconds >= stale_after_seconds {
+                pending.min(u32::MAX as u64) as u32
+            } else {
+                0
+            },
+        );
+        push_finding("queued_no_runner", queued_no_runner);
+        push_finding("reconcile_pending", if reconcile_flag { 1 } else { 0 });
+        push_finding("retrying", retrying);
+        push_finding("stuck_running", stuck_running);
+        findings.sort_by(|left, right| left.code.cmp(&right.code));
+        (
+            server,
+            queues,
+            outbox,
+            reconcile,
+            jobs,
+            jobs_truncated,
+            findings,
+        )
+    };
+    let result = JobDiagnoseResult {
+        server,
+        queues,
+        outbox,
+        reconcile,
+        registered_kinds,
+        jobs_truncated,
+        jobs,
+        findings,
+    };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
 }
 
 /// Convenience for callers creating a job with a fresh UUID and timestamp.

@@ -136,7 +136,9 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.audit.read"
         | "admin.upload_session.list"
         | "admin.retention.get"
-        | "admin.output_root.list" => MethodSpec::admin(false),
+        | "admin.output_root.list"
+        | "admin.backup.verify"
+        | "admin.jobs.diagnose" => MethodSpec::admin(false),
         "approval.request" => MethodSpec::regular(CapabilityTier::ReadOnly, true),
         "admin.approval.policy.get" | "admin.approval.list" | "admin.approval.get" => {
             MethodSpec::admin(false)
@@ -156,6 +158,9 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.maintenance.resume_derived"
         | "admin.maintenance.pause_index"
         | "admin.maintenance.resume_index"
+        | "admin.maintenance.rebuild_index"
+        | "admin.backup.create"
+        | "admin.backup.restore"
         | "admin.analysis.provider.set"
         | "admin.analysis.provider.remove"
         | "admin.analysis.settings.set"

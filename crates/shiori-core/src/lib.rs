@@ -19,6 +19,7 @@ pub mod approvals;
 pub mod assets;
 pub mod audit_read;
 pub mod auth;
+pub mod backup;
 pub mod blob;
 pub mod canonical_json;
 pub mod collections;

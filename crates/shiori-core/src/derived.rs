@@ -342,6 +342,81 @@ pub fn reconcile_version_stats(state: &CoreState) -> Result<bool, ApiError> {
     Ok(true)
 }
 
+/// Enqueues `derived.preview` for active current versions that have no ready
+/// preview output and no existing preview outbox row (so poison entries are
+/// not retried forever). Used after restores and manual derived cleanup.
+pub fn reconcile_previews(state: &CoreState) -> Result<bool, ApiError> {
+    let mut conn = state.db.lock();
+    if derived_paused_conn(&conn)? {
+        return Ok(false);
+    }
+    let active: Vec<(String, String)> = {
+        let mut statement = db::map_db(
+            "preview reconcile active prepare",
+            conn.prepare(
+                "SELECT asset_id, current_version_id FROM assets
+                 WHERE lifecycle = 'active' AND current_version_id IS NOT NULL
+                 ORDER BY asset_id ASC",
+            ),
+        )?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("preview reconcile active query", rows)?
+    };
+    let mut missing: Vec<(String, String)> = Vec::new();
+    for (asset_id, version_id) in active {
+        let ready: Option<i64> = db::map_db(
+            "preview reconcile output lookup",
+            conn.query_row(
+                "SELECT 1 FROM derived_outputs
+                 WHERE version_id = ?1 AND output_kind = 'preview'
+                   AND content_sha256 != '' AND manifest_json IS NOT NULL
+                 LIMIT 1",
+                params![version_id],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        if ready.is_some() {
+            continue;
+        }
+        let queued: Option<i64> = db::map_db(
+            "preview reconcile outbox lookup",
+            conn.query_row(
+                "SELECT 1 FROM outbox
+                 WHERE kind = 'derived.preview'
+                   AND json_extract(payload_json, '$.version_id') = ?1
+                   AND (acknowledged_at IS NULL OR attempts >= 3)
+                 LIMIT 1",
+                params![version_id],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        if queued.is_some() {
+            continue;
+        }
+        missing.push((asset_id, version_id));
+    }
+    if missing.is_empty() {
+        return Ok(false);
+    }
+    let now_text = now_rfc3339();
+    let tx = db::map_db("preview reconcile begin", conn.transaction())?;
+    for (asset_id, version_id) in missing {
+        store::insert_outbox(
+            &tx,
+            "derived.preview",
+            &json!({ "asset_id": asset_id, "version_id": version_id }),
+            &now_text,
+        )
+        .map_err(|error| db::internal_error("preview reconcile outbox insert", error))?;
+    }
+    db::map_db("preview reconcile commit", tx.commit())?;
+    Ok(true)
+}
+
 fn create_derived_dir(path: &Path) -> Result<(), ApiError> {
     fs::create_dir_all(path).map_err(|error| db::internal_error("derived directory create", error))
 }

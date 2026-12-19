@@ -862,6 +862,44 @@ impl ApiClient {
     ) -> Result<ApprovalView, ClientError> {
         self.call_with_key("admin.approval.revoke", params, idempotency_key)
     }
+
+    pub fn admin_backup_create(
+        &mut self,
+        params: &BackupCreateParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<BackupInfo, ClientError> {
+        self.call_with_key("admin.backup.create", params, idempotency_key)
+    }
+
+    pub fn admin_backup_verify(
+        &mut self,
+        params: &BackupVerifyParams,
+    ) -> Result<BackupVerifyResult, ClientError> {
+        self.call("admin.backup.verify", params)
+    }
+
+    pub fn admin_backup_restore(
+        &mut self,
+        params: &BackupRestoreParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<RestoreResult, ClientError> {
+        self.call_with_key("admin.backup.restore", params, idempotency_key)
+    }
+
+    pub fn admin_maintenance_rebuild_index(
+        &mut self,
+        params: &RebuildIndexParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<RebuildIndexResult, ClientError> {
+        self.call_with_key("admin.maintenance.rebuild_index", params, idempotency_key)
+    }
+
+    pub fn admin_jobs_diagnose(
+        &mut self,
+        params: &DiagnoseJobsParams,
+    ) -> Result<JobDiagnoseResult, ClientError> {
+        self.call("admin.jobs.diagnose", params)
+    }
 }
 
 fn read_admin_token(runtime_dir: &Path) -> Result<String, ClientError> {

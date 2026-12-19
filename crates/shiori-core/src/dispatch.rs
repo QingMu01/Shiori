@@ -503,6 +503,8 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "admin.approval.policy.get"
             | "admin.approval.list"
             | "admin.approval.get"
+            | "admin.backup.verify"
+            | "admin.jobs.diagnose"
     )
 }
 
@@ -628,6 +630,21 @@ fn dispatch_authenticated(
             idempotency_key,
             request_id,
         ),
+        "admin.maintenance.rebuild_index" => crate::maintenance::rebuild_index(
+            state,
+            auth,
+            params_value,
+            idempotency_key,
+            request_id,
+        ),
+        "admin.backup.create" => {
+            crate::backup::create(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.backup.verify" => crate::backup::verify(state, params_value),
+        "admin.backup.restore" => {
+            crate::backup::restore(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.jobs.diagnose" => crate::jobs::diagnose(state, params_value),
         "assets.import.plan" => {
             crate::import::plan(state, auth, params_value, idempotency_key, request_id)
         }

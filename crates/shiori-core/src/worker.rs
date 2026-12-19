@@ -38,6 +38,7 @@ fn run_loop(state: Arc<CoreState>) {
     recover_interrupted(&state);
     let mut last_purge = Instant::now() - Duration::from_secs(10);
     let mut last_gc = Instant::now() - Duration::from_secs(10);
+    let mut last_preview_reconcile = Instant::now() - Duration::from_secs(10);
     loop {
         if state.shutdown.is_requested() {
             break;
@@ -80,6 +81,14 @@ fn run_loop(state: Arc<CoreState>) {
             Ok(true) => did_work = true,
             Ok(false) => {}
             Err(error) => log_worker_error("derived_reconcile", &error),
+        }
+        if last_preview_reconcile.elapsed() >= Duration::from_millis(200) {
+            last_preview_reconcile = Instant::now();
+            match derived::reconcile_previews(&state) {
+                Ok(true) => did_work = true,
+                Ok(false) => {}
+                Err(error) => log_worker_error("preview_reconcile", &error),
+            }
         }
         let derived_outcome = derived::process_next(&state, &state.shutdown);
         match &derived_outcome {
