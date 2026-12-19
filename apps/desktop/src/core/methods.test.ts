@@ -90,3 +90,13 @@ test("shutdown and unexposed upload methods stay out of the whitelist", () => {
     assert.equal(isCoreMethod(method), false, method);
   }
 });
+
+test("Core lifecycle operations are Tauri commands, not relayed Core methods", () => {
+  for (const command of ["core_start", "core_stop", "core_restart"]) {
+    assert.equal(isCoreMethod(command), false, command);
+  }
+  for (const command of ["core_start", "core_stop", "core_restart"]) {
+    assert.match(rustSource, new RegExp(`\\b${command},`), command);
+  }
+  assert.match(rustSource, /client\s*\.\s*admin_shutdown\(\)/);
+});

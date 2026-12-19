@@ -4,11 +4,17 @@ import { test } from "node:test";
 import {
   buildBridgeBody,
   buildBridgeRequest,
+  buildCoreRestartArgs,
+  buildCoreStartArgs,
   buildInvokeArgs,
   coreRequest,
+  coreRestart,
+  coreStart,
+  coreStop,
   detectTransport,
   isCapabilityMissing,
   isTransportError,
+  lifecycleTransportError,
   makeError,
   newIdempotencyKey,
   normalizeError,
@@ -118,4 +124,38 @@ test("without a transport requests fail as transport errors and notify listeners
   }
   await assert.rejects(() => coreRequest({ method: "server.info" }));
   assert.equal(seen.length, 1);
+});
+
+test("lifecycle invoke arguments trim paths and send null for omitted fields", () => {
+  assert.deepEqual(buildCoreStartArgs("  /srv/shiori/library  ", "  /run/user/1000/shiori "), {
+    libraryDir: "/srv/shiori/library",
+    runtimeDir: "/run/user/1000/shiori",
+  });
+  assert.deepEqual(buildCoreStartArgs(" /srv/shiori/library ", "   "), {
+    libraryDir: "/srv/shiori/library",
+    runtimeDir: null,
+  });
+  assert.deepEqual(buildCoreRestartArgs(), { libraryDir: null, runtimeDir: null });
+  assert.deepEqual(buildCoreRestartArgs(" /lib ", " /run "), {
+    libraryDir: "/lib",
+    runtimeDir: "/run",
+  });
+  assert.deepEqual(buildCoreRestartArgs("", "  "), { libraryDir: null, runtimeDir: null });
+});
+
+test("Core process lifecycle is only available through the desktop transport", () => {
+  assert.equal(lifecycleTransportError("tauri"), null);
+  const devBridge = lifecycleTransportError("dev-bridge");
+  assert.equal(devBridge?.code, "internal");
+  assert.equal(devBridge?.details.reason, "lifecycle_unavailable");
+  const none = lifecycleTransportError("none");
+  assert.equal(none?.code, "internal");
+  assert.equal(none?.details.reason, "no_transport");
+});
+
+test("lifecycle commands reject clearly without the Tauri transport", async () => {
+  const expected = (error: unknown) => normalizeError(error).details.reason === "no_transport";
+  await assert.rejects(() => coreStart("/srv/shiori/library"), expected);
+  await assert.rejects(() => coreStop(), expected);
+  await assert.rejects(() => coreRestart("/srv/shiori/library"), expected);
 });

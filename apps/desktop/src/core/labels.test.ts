@@ -103,3 +103,65 @@ test("approval pending limit and unavailable details are mentioned", () => {
   );
   assert.match(unavailable.title, /max_pending/);
 });
+
+test("Core lifecycle errors explain the failure and log hints", () => {
+  const alreadyRunning = describeError(
+    makeError("conflict", "already running", {
+      reason: "already_running",
+      library_path: "/srv/shiori/library",
+      runtime_dir: "/run/user/1000/shiori",
+    }),
+  );
+  assert.match(alreadyRunning.title, /已有 Core 在运行/);
+  assert.match(alreadyRunning.title, /\/srv\/shiori\/library/);
+  assert.match(alreadyRunning.nextStep ?? "", /停止|重启/);
+
+  const missingBinary = describeError(
+    makeError("internal", "binary missing", {
+      reason: "binary_not_found",
+      expected_path: "/opt/shiori/shiori-core",
+    }),
+  );
+  assert.match(missingBinary.title, /找不到独立的 shiori-core/);
+  assert.match(missingBinary.nextStep ?? "", /\/opt\/shiori\/shiori-core/);
+
+  const exited = describeError(
+    makeError("internal", "core exited", {
+      reason: "start_exited",
+      exit_code: 3,
+      stopped: true,
+      library_dir: "/srv/shiori/library",
+      log_path: "/run/user/1000/shiori/core.log",
+    }),
+  );
+  assert.match(exited.title, /旧 Core 已停止/);
+  assert.match(exited.title, /退出码 3/);
+  assert.match(exited.nextStep ?? "", /core\.log/);
+  assert.match(exited.nextStep ?? "", /\/srv\/shiori\/library/);
+
+  const timeout = describeError(
+    makeError("internal", "timeout", {
+      reason: "start_timeout",
+      log_path: "/run/user/1000/shiori/core.log",
+    }),
+  );
+  assert.match(timeout.title, /等待 Core 启动超时/);
+  assert.match(timeout.nextStep ?? "", /core\.log/);
+
+  const shutdown = describeError(makeError("internal", "shutdown timeout", { reason: "shutdown_timeout" }));
+  assert.match(shutdown.title, /等待 Core 停止超时/);
+
+  const unavailable = describeError(
+    makeError("internal", "not available", { reason: "lifecycle_unavailable" }),
+  );
+  assert.match(unavailable.title, /不支持启动或停止 Core/);
+
+  const invalid = describeError(
+    makeError("invalid_request", "not absolute", {
+      field: "library_dir",
+      reason: "not_absolute",
+    }),
+  );
+  assert.match(invalid.title, /库目录/);
+  assert.match(invalid.title, /绝对路径/);
+});

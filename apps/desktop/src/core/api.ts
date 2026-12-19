@@ -5,7 +5,17 @@
  */
 
 import type { CoreMethod } from "./methods.ts";
-import { coreRequest, type ConnectResult, coreConnect, coreDisconnect } from "./transport.ts";
+import {
+  coreRequest,
+  type ConnectResult,
+  type CoreStartResult,
+  type CoreStopResult,
+  coreConnect,
+  coreDisconnect,
+  coreRestart,
+  coreStart,
+  coreStop,
+} from "./transport.ts";
 import type {
   AddOutputRootParams,
   AddOutputRootResult,
@@ -107,6 +117,11 @@ function call<T>(method: CoreMethod, params: Params = {}, idempotencyKey?: strin
 export const api = {
   connect: (runtimeDir?: string): Promise<ConnectResult> => coreConnect(runtimeDir),
   disconnect: (): Promise<void> => coreDisconnect(),
+  startCore: (libraryDir: string, runtimeDir?: string): Promise<CoreStartResult> =>
+    coreStart(libraryDir, runtimeDir),
+  stopCore: (): Promise<CoreStopResult> => coreStop(),
+  restartCore: (libraryDir?: string, runtimeDir?: string): Promise<CoreStartResult> =>
+    coreRestart(libraryDir, runtimeDir),
 
   serverInfo: (): Promise<ServerInfo> => call("server.info"),
   sessionInfo: (): Promise<SessionWhoAmIResult> => call("session.info"),

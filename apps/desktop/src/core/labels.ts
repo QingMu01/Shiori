@@ -33,6 +33,8 @@ export const FIELD_LABELS: LabelMap = {
   frame_durations_ms: "逐帧时长",
   trash_retention_seconds: "回收站保留秒数",
   root_id: "输出根 ID",
+  library_dir: "库目录",
+  runtime_dir: "运行时目录",
   path: "路径",
   destination: "目标路径",
   backup_path: "备份路径",
@@ -402,6 +404,17 @@ const REASON_LABELS: LabelMap = {
   alias_conflict: "别名与其他受控词冲突",
   path_not_allowed: "路径不允许",
   not_absolute_or_missing: "路径必须是已存在的绝对目录",
+  not_absolute: "路径必须是绝对路径",
+  paths_overlap: "运行时目录不能与库目录相同或互相包含",
+  binary_not_found: "找不到独立的 shiori-core 可执行文件",
+  already_running: "该运行时目录已有 Core 在运行",
+  start_failed: "无法启动 shiori-core 进程",
+  start_exited: "Core 在就绪前退出",
+  start_timeout: "等待 Core 就绪超时",
+  shutdown_timeout: "等待 Core 停止超时",
+  lifecycle_unavailable: "当前传输通道不支持管理 Core 进程",
+  runtime_mismatch: "已连接到另一个运行时目录",
+  library_mismatch: "请求的库目录与正在运行的 Core 不一致",
   import_root_exists: "导入根已存在",
   source_changed: "源文件已变化",
   draft_expired: "导入草稿已过期",
@@ -565,6 +578,15 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
   const reason = errorReason(error);
   const field = detailString(error, "field");
   const fieldText = field ? `（字段：${label(FIELD_LABELS, field) || field}）` : "";
+  const restartStopped = detailBool(error, "stopped");
+  const logPath = detailString(error, "log_path");
+  const libraryDir = detailString(error, "library_dir");
+  const lifecyclePaths = [
+    libraryDir ? `库目录：${libraryDir}` : "",
+    logPath ? `日志：${logPath}` : "",
+  ]
+    .filter(Boolean)
+    .join("；");
   if (isCapabilityMissing(error)) {
     return {
       title: "当前 Core 尚未提供该能力。",
@@ -579,7 +601,7 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
       };
     case "unauthenticated":
       if (reason === "not_connected") {
-        return { title: "尚未连接到 Core。", nextStep: "请先在连接页连接到一个运行中的 Core。" };
+        return { title: "尚未连接到 Core。", nextStep: "请先在连接页连接或启动一个运行中的 Core。" };
       }
       return {
         title: `管理令牌无效${reason ? `：${reasonLabel(reason)}` : ""}。`,
@@ -654,6 +676,13 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
         nextStep: "内容或帧结构已被替换。请重新读取资产与预览后再操作。",
       };
     case "conflict":
+      if (reason === "already_running") {
+        const runningLibrary = detailString(error, "library_path");
+        return {
+          title: `该运行时目录已有 Core 在运行${runningLibrary ? `（库目录：${runningLibrary}）` : ""}。`,
+          nextStep: "桌面不会重复启动第二个实例；请直接连接，或在“状态”页停止/重启现有 Core。",
+        };
+      }
       if (reason === "human_value_protected") {
         return {
           title: `人工值保护：${detailList(error, "fields").map((f) => label(FIELD_LABELS, f)).join("、") || "部分字段"}由人工或管理员写入。`,
@@ -751,6 +780,55 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
     case "job_failed":
       return { title: `任务失败${reason ? `：${reasonLabel(reason)}` : ""}。`, nextStep: "在“任务”页查看逐项结果。" };
     case "internal":
+      if (reason === "lifecycle_unavailable") {
+        return {
+          title: "当前运行方式不支持启动或停止 Core。",
+          nextStep: "启动/停止独立 Core 仅在桌面应用可用；浏览器联调请在终端使用 shiori core start/stop。",
+        };
+      }
+      if (reason === "binary_not_found") {
+        const expected =
+          detailString(error, "expected_path") ?? detailString(error, "configured_path");
+        return {
+          title: `${restartStopped ? "旧 Core 已停止，但" : ""}找不到独立的 shiori-core 可执行文件。`,
+          nextStep: `${expected ? `期望位置：${expected}。` : ""}请将 shiori-core（Windows 为 shiori-core.exe）放在桌面可执行文件同目录，或开发态设置 SHIORI_CORE_BIN 后重试。`,
+        };
+      }
+      if (reason === "start_failed") {
+        return {
+          title: `${restartStopped ? "旧 Core 已停止，但" : ""}无法启动 shiori-core 进程。`,
+          nextStep: `请检查可执行文件路径与权限${lifecyclePaths ? `（${lifecyclePaths}）` : ""}。`,
+        };
+      }
+      if (reason === "start_exited") {
+        const exitCode = detailString(error, "exit_code");
+        const hint =
+          exitCode === "3"
+            ? "库目录已被其他 Core 占用，请先停止其他实例"
+            : exitCode === "4"
+              ? "库 schema 高于当前 Core 支持版本"
+              : exitCode === "5"
+                ? "目录或文件权限不足"
+                : exitCode === "6"
+                  ? "运行时目录不可用或 I/O 错误"
+                  : "请检查 Core 日志";
+        return {
+          title: `${restartStopped ? "旧 Core 已停止，但" : ""}Core 在就绪前退出${exitCode ? `（退出码 ${exitCode}）` : ""}。`,
+          nextStep: `${hint}${logPath ? `；日志：${logPath}` : ""}${libraryDir ? `；库目录：${libraryDir}` : ""}。`,
+        };
+      }
+      if (reason === "start_timeout") {
+        return {
+          title: `${restartStopped ? "旧 Core 已停止，但" : ""}等待 Core 启动超时。`,
+          nextStep: `请检查日志${logPath ? `（${logPath}）` : ""}${libraryDir ? `与库目录 ${libraryDir}` : ""}；Core 可能被其他实例占用或迁移耗时较长。`,
+        };
+      }
+      if (reason === "shutdown_timeout") {
+        return {
+          title: "等待 Core 停止超时。",
+          nextStep: "Core 已收到停止请求但端点仍未消失；请稍后重试、查看 core.log，或确认是否有请求尚未结束。",
+        };
+      }
       if (reason === "transport_error") {
         return {
           title: "无法连接 Core。",

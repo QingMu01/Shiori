@@ -27,6 +27,28 @@ export interface ConnectResult {
   server: AdminServerInfo;
 }
 
+export interface CoreStartResult {
+  library_dir: string;
+  runtime_dir: string;
+  server: AdminServerInfo;
+}
+
+export interface CoreStopResult {
+  runtime_dir: string;
+  stopped: boolean;
+  already_stopped: boolean;
+}
+
+export type CoreStartArgs = {
+  libraryDir: string;
+  runtimeDir: string | null;
+};
+
+export type CoreRestartArgs = {
+  libraryDir: string | null;
+  runtimeDir: string | null;
+};
+
 interface RuntimeSignals {
   tauri: boolean;
   dev: boolean;
@@ -250,4 +272,74 @@ export async function coreConnect(runtimeDir?: string): Promise<ConnectResult> {
 
 export async function coreDisconnect(): Promise<void> {
   if (transportKind === "tauri") await tauriInvoke<void>("core_disconnect", {});
+}
+
+// --- Core process lifecycle -------------------------------------------------
+// Starting, stopping and restarting Core spawns or signals a local process.
+// Only the Tauri shell can do that; the browser dev bridge relays Core RPC
+// calls and cannot manage processes.
+
+export function buildCoreStartArgs(libraryDir: string, runtimeDir?: string): CoreStartArgs {
+  return {
+    libraryDir: libraryDir.trim(),
+    runtimeDir: runtimeDir?.trim() || null,
+  };
+}
+
+export function buildCoreRestartArgs(libraryDir?: string, runtimeDir?: string): CoreRestartArgs {
+  return {
+    libraryDir: libraryDir?.trim() || null,
+    runtimeDir: runtimeDir?.trim() || null,
+  };
+}
+
+export function lifecycleTransportError(kind: TransportKind): ApiError | null {
+  if (kind === "tauri") return null;
+  if (kind === "dev-bridge") {
+    return makeError(
+      "internal",
+      "浏览器联调模式不能启动或停止 Core；请在终端运行 shiori core start/stop，或使用桌面应用。",
+      { reason: "lifecycle_unavailable" },
+    );
+  }
+  return noTransport();
+}
+
+async function lifecycleInvoke<T>(command: string, args: Record<string, unknown>): Promise<T> {
+  const unavailable = lifecycleTransportError(transportKind);
+  if (unavailable) throw unavailable;
+  return tauriInvoke<T>(command, args);
+}
+
+export async function coreStart(libraryDir: string, runtimeDir?: string): Promise<CoreStartResult> {
+  try {
+    return await lifecycleInvoke<CoreStartResult>(
+      "core_start",
+      buildCoreStartArgs(libraryDir, runtimeDir),
+    );
+  } catch (error) {
+    throw normalizeError(error);
+  }
+}
+
+export async function coreStop(): Promise<CoreStopResult> {
+  try {
+    return await lifecycleInvoke<CoreStopResult>("core_stop", {});
+  } catch (error) {
+    throw normalizeError(error);
+  }
+}
+
+export async function coreRestart(
+  libraryDir?: string,
+  runtimeDir?: string,
+): Promise<CoreStartResult> {
+  try {
+    return await lifecycleInvoke<CoreStartResult>(
+      "core_restart",
+      buildCoreRestartArgs(libraryDir, runtimeDir),
+    );
+  } catch (error) {
+    throw normalizeError(error);
+  }
 }

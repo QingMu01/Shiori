@@ -23,12 +23,21 @@ import type {
   JobDiagnoseResult,
   RebuildIndexResult,
 } from "../core/types.ts";
-import { connection } from "../stores/connection.ts";
+import { connection, restartCore, stopCore } from "../stores/connection.ts";
 import { POLL_INTERVAL_MS, events } from "../stores/events.ts";
 import { openJob } from "../stores/navigation.ts";
 import { notify, notifyError } from "../stores/notice.ts";
 
-type ConfirmKind = "pause_derived" | "resume_derived" | "pause_index" | "resume_index" | "gc" | "rebuild_index" | null;
+type ConfirmKind =
+  | "pause_derived"
+  | "resume_derived"
+  | "pause_index"
+  | "resume_index"
+  | "gc"
+  | "rebuild_index"
+  | "stop_core"
+  | "restart_core"
+  | null;
 
 const info = ref<AdminServerInfo | null>(connection.server);
 const loader = useLoader();
@@ -40,6 +49,7 @@ const gcResult = ref<GcResult | null>(null);
 const rebuildScope = ref<"all" | "search">("all");
 const rebuildResult = ref<RebuildIndexResult | null>(null);
 const rebuildError = ref<ApiError | null>(null);
+const lifecycleError = ref<ApiError | null>(null);
 const diagnoseJobId = ref("");
 const diagnoseStale = ref("300");
 const diagnoseLimit = ref("50");
@@ -108,6 +118,18 @@ const CONFIRM_TEXT: Record<Exclude<ConfirmKind, null>, { title: string; message:
     label: "重建索引",
     danger: true,
   },
+  stop_core: {
+    title: "停止 Core",
+    message: "将通过管理通道调用 admin.shutdown，等待 Core 结束已提交的请求并退出。停止后界面回到连接页，正在进行的 AI 会话与任务也会中止；Core 是独立进程，不会随桌面窗口退出而停止。确定停止吗？",
+    label: "停止 Core",
+    danger: true,
+  },
+  restart_core: {
+    title: "重启 Core",
+    message: "将先停止当前 Core 并等待端点消失，再以相同或缓存的库目录/运行时目录启动新的独立 shiori-core 进程；期间界面会短暂显示“连接中”。重启不会删除权威数据，但会中断进行中的请求。确定重启吗？",
+    label: "重启 Core",
+    danger: false,
+  },
 };
 
 const confirmText = computed(() => (confirm.kind ? CONFIRM_TEXT[confirm.kind] : null));
@@ -117,9 +139,21 @@ async function runConfirmed(): Promise<void> {
   if (!kind) return;
   confirm.kind = null;
   busy.value = true;
+  if (kind === "stop_core" || kind === "restart_core") lifecycleError.value = null;
   try {
     const key = newIdempotencyKey(`admin.maintenance.${kind}`);
-    if (kind === "pause_derived") {
+    if (kind === "stop_core") {
+      await stopCore();
+      notify({ kind: "success", title: "Core 已停止" });
+      return;
+    } else if (kind === "restart_core") {
+      const libraryDir = info.value?.library_path ?? connection.server?.library_path;
+      const runtimeDir = connection.runtimeDir || info.value?.runtime_dir;
+      await restartCore(libraryDir || undefined, runtimeDir || undefined);
+      await refresh();
+      notify({ kind: "success", title: "Core 已重启" });
+      return;
+    } else if (kind === "pause_derived") {
       const result = await api.adminPauseDerived(key);
       notify({ kind: "success", title: `派生处理已${result.derived_paused ? "暂停" : "恢复"}` });
     } else if (kind === "resume_derived") {
@@ -154,8 +188,18 @@ async function runConfirmed(): Promise<void> {
     }
     await refresh();
   } catch (error) {
-    if (kind === "rebuild_index") rebuildError.value = normalizeError(error);
-    notifyError("维护操作失败", error);
+    if (kind === "rebuild_index") {
+      rebuildError.value = normalizeError(error);
+    } else if (kind === "stop_core" || kind === "restart_core") {
+      lifecycleError.value = normalizeError(error);
+    }
+    const failureTitle =
+      kind === "stop_core"
+        ? "停止 Core 失败"
+        : kind === "restart_core"
+          ? "重启 Core 失败"
+          : "维护操作失败";
+    notifyError(failureTitle, error);
   } finally {
     busy.value = false;
   }
@@ -256,6 +300,38 @@ const cursorRows = computed(() => [
           </div>
         </div>
         <JsonDetails v-if="server" :value="server" label="查看完整 server.info" />
+      </div>
+    </section>
+
+    <section class="card bg-base-100 shadow-sm">
+      <div class="card-body gap-3">
+        <h2 class="card-title text-base">Core 进程</h2>
+        <div class="text-xs text-base-content/60">
+          桌面窗口只通过 Core API 访问资产库。停止或重启会经管理通道调用 <code class="rounded bg-base-200 px-1">admin.shutdown</code>
+          并管理独立的 <code class="rounded bg-base-200 px-1">shiori-core</code> 进程，不会直接访问数据库、Blob 或索引；停止后界面回到连接页，可重新启动 Core。
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="btn btn-sm btn-outline btn-error"
+            :disabled="busy"
+            @click="confirm.kind = 'stop_core'"
+          >
+            停止 Core…
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-outline"
+            :disabled="busy"
+            @click="confirm.kind = 'restart_core'"
+          >
+            重启 Core…
+          </button>
+          <span v-if="connection.status === 'degraded'" class="text-xs text-warning">
+            连接已中断；重启会使用缓存的库目录与运行时目录尝试恢复。
+          </span>
+        </div>
+        <ErrorNotice v-if="lifecycleError" :error="lifecycleError" title="Core 生命周期操作失败" />
       </div>
     </section>
 

@@ -4,21 +4,29 @@
 //! database, blob or index access and relays every call to the admin channel of
 //! a running Core, the same way the CLI does. Core answers with its own
 //! structured errors; the bridge forwards them unchanged (see
-//! `docs/contracts/core-api.md`).
+//! `docs/contracts/core-api.md`). The shell may also spawn `shiori-core` as a
+//! detached child process on explicit human request; that process owns the
+//! library and the window still reaches it only through the admin endpoint.
 
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{PoisonError, RwLock};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use shiori_api::{AdminServerInfo, ApiClient, ApiError, ClientError, EmptyParams, ErrorCode};
+use shiori_api::{AdminServerInfo, ApiClient, ApiError, ClientError, ErrorCode};
 use tauri::State;
 use tauri::async_runtime::spawn_blocking;
 
 /// Methods the WebView may relay, mirrored by `src/core/methods.ts` (a unit
 /// test keeps both lists identical). Shutdown and unexposed upload commands are
 /// deliberately absent: this list is the boundary between the window and Core,
-/// so it is checked here rather than in UI code.
+/// so it is checked here rather than in UI code. `core_stop`/`core_restart`
+/// call `admin.shutdown` directly in Rust instead of relaying it.
 const ALLOWED_METHODS: &[&str] = &[
     "server.info",
     "session.info",
@@ -107,17 +115,41 @@ const ALLOWED_METHODS: &[&str] = &[
     "admin.jobs.diagnose",
 ];
 
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+// Endpoints vanish just before the daemon drops the library lock; give the
+// exiting process time to release it before a replacement opens the library.
+const LOCK_RELEASE_DELAY: Duration = Duration::from_millis(150);
+const LOCK_RELEASE_RETRY_DELAY: Duration = Duration::from_millis(300);
+const LOG_TAIL_BYTES: u64 = 2048;
+
 /// The only state the shell keeps: which runtime directory the window is
-/// attached to. Everything else lives in Core or in the WebView's view state.
-#[derive(Default)]
+/// attached to and a lock serializing lifecycle changes. Everything else lives
+/// in Core or in the WebView's view state.
+#[derive(Clone, Default)]
 struct CoreState {
-    runtime_dir: RwLock<Option<PathBuf>>,
+    runtime_dir: Arc<RwLock<Option<PathBuf>>>,
+    lifecycle: Arc<Mutex<()>>,
 }
 
 #[derive(Serialize)]
 struct ConnectResult {
     runtime_dir: String,
     server: AdminServerInfo,
+}
+
+#[derive(Debug, Serialize)]
+struct StartResult {
+    library_dir: String,
+    runtime_dir: String,
+    server: AdminServerInfo,
+}
+
+#[derive(Debug, Serialize)]
+struct StopResult {
+    runtime_dir: String,
+    stopped: bool,
+    already_stopped: bool,
 }
 
 #[tauri::command]
@@ -129,15 +161,10 @@ async fn core_connect(
     let probe = dir.clone();
     // A fresh connection per call keeps the blocking socket I/O off the main
     // thread and never shares one stream between tasks.
-    let server = spawn_blocking(move || {
-        let mut client = ApiClient::connect_admin(&probe).map_err(transport_error)?;
-        client
-            .call::<EmptyParams, AdminServerInfo>("admin.server.info", &EmptyParams {})
-            .map_err(transport_error)
-    })
-    .await
-    .unwrap_or_else(|error| Err(worker_error("connect to Core", error)))?;
-    *write_lock(&state.runtime_dir) = Some(dir.clone());
+    let server = spawn_blocking(move || probe_core(&probe).map_err(transport_error))
+        .await
+        .unwrap_or_else(|error| Err(worker_error("connect to Core", error)))?;
+    *write_lock(state.runtime_dir.as_ref()) = Some(dir.clone());
     Ok(ConnectResult {
         runtime_dir: dir.display().to_string(),
         server,
@@ -146,7 +173,64 @@ async fn core_connect(
 
 #[tauri::command]
 fn core_disconnect(state: State<'_, CoreState>) {
-    *write_lock(&state.runtime_dir) = None;
+    *write_lock(state.runtime_dir.as_ref()) = None;
+}
+
+/// Start the standalone `shiori-core` executable as a detached process and
+/// wait until its admin endpoint answers. The window never opens the library;
+/// only the library path string is forwarded to the Core process.
+#[tauri::command]
+async fn core_start(
+    library_dir: String,
+    runtime_dir: Option<String>,
+    state: State<'_, CoreState>,
+) -> Result<StartResult, ApiError> {
+    let lifecycle = state.lifecycle.clone();
+    let runtime_state = state.runtime_dir.clone();
+    spawn_blocking(move || {
+        let _guard = lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+        start_core_blocking(&library_dir, runtime_dir.as_deref(), &runtime_state)
+    })
+    .await
+    .unwrap_or_else(|error| Err(worker_error("start Core", error)))
+}
+
+/// Ask Core to shut down through `admin.shutdown` and wait for its endpoints
+/// to disappear. Core is never killed directly; an endpoint that is already
+/// gone counts as stopped.
+#[tauri::command]
+async fn core_stop(state: State<'_, CoreState>) -> Result<StopResult, ApiError> {
+    let lifecycle = state.lifecycle.clone();
+    let runtime_state = state.runtime_dir.clone();
+    spawn_blocking(move || {
+        let _guard = lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+        stop_core_blocking(&runtime_state)
+    })
+    .await
+    .unwrap_or_else(|error| Err(worker_error("stop Core", error)))
+}
+
+/// Stop the Core serving the target runtime (or the connected runtime), then
+/// start a fresh `shiori-core` process with the same or explicitly supplied
+/// library/runtime paths.
+#[tauri::command]
+async fn core_restart(
+    library_dir: Option<String>,
+    runtime_dir: Option<String>,
+    state: State<'_, CoreState>,
+) -> Result<StartResult, ApiError> {
+    let lifecycle = state.lifecycle.clone();
+    let runtime_state = state.runtime_dir.clone();
+    spawn_blocking(move || {
+        let _guard = lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+        restart_core_blocking(
+            library_dir.as_deref(),
+            runtime_dir.as_deref(),
+            &runtime_state,
+        )
+    })
+    .await
+    .unwrap_or_else(|error| Err(worker_error("restart Core", error)))
 }
 
 #[tauri::command]
@@ -174,7 +258,7 @@ async fn core_request(
                 .with_detail("reason", "invalid_type"),
         );
     }
-    let Some(dir) = read_copy(&state.runtime_dir) else {
+    let Some(dir) = read_copy(state.runtime_dir.as_ref()) else {
         return Err(ApiError::new(
             ErrorCode::Unauthenticated,
             "not connected to a Core runtime",
@@ -211,6 +295,807 @@ fn call_core(
     client
         .call_value(method, params, idempotency_key)
         .map_err(transport_error)
+}
+
+fn probe_core(runtime_dir: &Path) -> Result<AdminServerInfo, ClientError> {
+    let mut client = ApiClient::connect_admin(runtime_dir)?;
+    client.admin_server_info()
+}
+
+/// Probe the admin endpoint, treating a missing or dead endpoint as "no Core
+/// is running here" while preserving authentication errors from a live Core.
+fn probe_optional(runtime_dir: &Path) -> Result<Option<AdminServerInfo>, ApiError> {
+    if !admin_endpoint_path(runtime_dir).exists() {
+        return Ok(None);
+    }
+    match probe_core(runtime_dir) {
+        Ok(info) => Ok(Some(info)),
+        Err(ClientError::Api(api)) => Err(api),
+        Err(ClientError::Io(error)) if error.kind() == ErrorKind::ConnectionRefused => Ok(None),
+        Err(ClientError::Io(error))
+            if error.kind() == ErrorKind::NotFound && runtime_dir.join("admin.token").is_file() =>
+        {
+            Ok(None)
+        }
+        Err(other) => Err(transport_error(other)),
+    }
+}
+
+fn admin_endpoint_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join(if cfg!(windows) {
+        "admin.pipe"
+    } else {
+        "admin.sock"
+    })
+}
+
+fn data_endpoint_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join(if cfg!(windows) {
+        "data.pipe"
+    } else {
+        "data.sock"
+    })
+}
+
+fn endpoints_present(runtime_dir: &Path) -> bool {
+    admin_endpoint_path(runtime_dir).exists() || data_endpoint_path(runtime_dir).exists()
+}
+
+fn is_disconnected_io(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof
+    )
+}
+
+fn start_core_blocking(
+    library_dir: &str,
+    runtime_dir: Option<&str>,
+    runtime_state: &RwLock<Option<PathBuf>>,
+) -> Result<StartResult, ApiError> {
+    let library = parse_absolute_dir(library_dir, "library_dir")?;
+    let runtime = resolve_start_runtime_dir(runtime_dir)?;
+    check_paths(&library, &runtime)?;
+    if let Some(info) = probe_optional(&runtime)? {
+        return Err(already_running_error(&runtime, &info));
+    }
+    launch_core(&library, &runtime, runtime_state)
+}
+
+fn stop_core_blocking(runtime_state: &RwLock<Option<PathBuf>>) -> Result<StopResult, ApiError> {
+    let Some(runtime_dir) = read_copy(runtime_state) else {
+        return Err(ApiError::new(
+            ErrorCode::Unauthenticated,
+            "not connected to a Core runtime",
+        )
+        .with_detail("reason", "not_connected"));
+    };
+    if probe_optional(&runtime_dir)?.is_none() {
+        *write_lock(runtime_state) = None;
+        return Ok(StopResult {
+            runtime_dir: runtime_dir.display().to_string(),
+            stopped: true,
+            already_stopped: true,
+        });
+    }
+    shutdown_core_at(&runtime_dir)?;
+    wait_endpoints_gone(&runtime_dir, SHUTDOWN_TIMEOUT)?;
+    *write_lock(runtime_state) = None;
+    Ok(StopResult {
+        runtime_dir: runtime_dir.display().to_string(),
+        stopped: true,
+        already_stopped: false,
+    })
+}
+
+fn restart_core_blocking(
+    library_dir: Option<&str>,
+    runtime_dir: Option<&str>,
+    runtime_state: &RwLock<Option<PathBuf>>,
+) -> Result<StartResult, ApiError> {
+    restart_core_with_binary(library_dir, runtime_dir, runtime_state, None)
+}
+
+fn restart_core_with_binary(
+    library_dir: Option<&str>,
+    runtime_dir: Option<&str>,
+    runtime_state: &RwLock<Option<PathBuf>>,
+    binary: Option<&Path>,
+) -> Result<StartResult, ApiError> {
+    let launch = |library: &Path, runtime: &Path, state: &RwLock<Option<PathBuf>>| match binary {
+        Some(binary) => launch_core_with_binary(library, runtime, state, binary),
+        None => launch_core(library, runtime, state),
+    };
+    let explicit_library = parse_optional_absolute_dir(library_dir, "library_dir")?;
+    let explicit_runtime = parse_optional_absolute_dir(runtime_dir, "runtime_dir")?;
+    let current_runtime = read_copy(runtime_state);
+    let target_runtime = match (&explicit_runtime, &current_runtime) {
+        (Some(explicit), _) => explicit.clone(),
+        (None, Some(current)) => current.clone(),
+        (None, None) => resolve_start_runtime_dir(None)?,
+    };
+    if let (Some(current), Some(explicit)) = (&current_runtime, &explicit_runtime)
+        && !same_path(current, explicit)
+    {
+        if let Some(info) = probe_optional(current)? {
+            return Err(invalid_request(
+                "runtime_mismatch",
+                "runtime_dir",
+                format!(
+                    "already connected to Core runtime {} (library {}); disconnect or restart using that runtime directory",
+                    info.runtime_dir, info.library_path
+                ),
+            )
+            .with_detail("connected_runtime_dir", info.runtime_dir)
+            .with_detail("runtime_dir", explicit.display().to_string()));
+        }
+        *write_lock(runtime_state) = None;
+    }
+    if let Some(library) = &explicit_library {
+        check_paths(library, &target_runtime)?;
+    }
+    let running = probe_optional(&target_runtime)?;
+    let (library_path, stopped) = if let Some(info) = running {
+        let library_path = match explicit_library.clone() {
+            Some(library) => library,
+            None if !info.library_path.is_empty() => PathBuf::from(&info.library_path),
+            None => {
+                return Err(invalid_request(
+                    "missing_field",
+                    "library_dir",
+                    "running Core did not report a library path; provide library_dir to restart it",
+                )
+                .with_detail("runtime_dir", target_runtime.display().to_string()));
+            }
+        };
+        if !library_path.is_absolute() {
+            return Err(invalid_request(
+                "not_absolute",
+                "library_dir",
+                format!(
+                    "library directory is not an absolute path: {}",
+                    library_path.display()
+                ),
+            ));
+        }
+        if let Some(requested) = &explicit_library
+            && !info.library_path.is_empty()
+            && !same_path(&PathBuf::from(&info.library_path), requested)
+        {
+            return Err(invalid_request(
+                "library_mismatch",
+                "library_dir",
+                format!(
+                    "running Core serves library {}; requested {}",
+                    info.library_path,
+                    requested.display()
+                ),
+            )
+            .with_detail("running_library_path", info.library_path.clone())
+            .with_detail("requested_library_dir", requested.display().to_string()));
+        }
+        check_paths(&library_path, &target_runtime)?;
+        shutdown_core_at(&target_runtime)?;
+        wait_endpoints_gone(&target_runtime, SHUTDOWN_TIMEOUT)?;
+        *write_lock(runtime_state) = None;
+        std::thread::sleep(LOCK_RELEASE_DELAY);
+        (library_path, true)
+    } else {
+        *write_lock(runtime_state) = None;
+        match explicit_library {
+            Some(library) => (library, false),
+            None => {
+                return Err(invalid_request(
+                    "missing_field",
+                    "library_dir",
+                    format!(
+                        "no Core is running at {}; provide library_dir to start a new Core",
+                        target_runtime.display()
+                    ),
+                )
+                .with_detail("runtime_dir", target_runtime.display().to_string()));
+            }
+        }
+    };
+    let log_path = target_runtime.join("core.log");
+    let mut launched = launch(&library_path, &target_runtime, runtime_state);
+    let retry = stopped && result_error_reason(&launched) == Some("already_running");
+    if retry {
+        std::thread::sleep(LOCK_RELEASE_RETRY_DELAY);
+        launched = launch(&library_path, &target_runtime, runtime_state);
+    }
+    launched.map_err(|error| {
+        attach_restart_details(error, stopped, &library_path, &target_runtime, &log_path)
+    })
+}
+
+fn launch_core(
+    library: &Path,
+    runtime: &Path,
+    runtime_state: &RwLock<Option<PathBuf>>,
+) -> Result<StartResult, ApiError> {
+    let log_path = runtime.join("core.log");
+    let binary = find_core_binary()
+        .map_err(|error| with_start_details(error, library, runtime, &log_path))?;
+    launch_core_with_binary(library, runtime, runtime_state, &binary)
+}
+
+fn launch_core_with_binary(
+    library: &Path,
+    runtime: &Path,
+    runtime_state: &RwLock<Option<PathBuf>>,
+    binary: &Path,
+) -> Result<StartResult, ApiError> {
+    let log_path = runtime.join("core.log");
+    let mut child = spawn_core_process(binary, library, runtime, &log_path)
+        .map_err(|error| with_start_details(error, library, runtime, &log_path))?;
+    let mut info = wait_core_ready(&mut child, library, runtime, &log_path, START_TIMEOUT)
+        .map_err(|error| with_start_details(error, library, runtime, &log_path))?;
+    spawn_reaper(child);
+    if info.runtime_dir.is_empty() {
+        info.runtime_dir = runtime.display().to_string();
+    }
+    if info.library_path.is_empty() {
+        info.library_path = library.display().to_string();
+    }
+    *write_lock(runtime_state) = Some(PathBuf::from(&info.runtime_dir));
+    Ok(StartResult {
+        library_dir: info.library_path.clone(),
+        runtime_dir: info.runtime_dir.clone(),
+        server: info,
+    })
+}
+
+fn spawn_reaper(mut child: Child) {
+    // Reap the process when it eventually exits; failure to spawn the reaper
+    // only means an unreaped child on Unix, never a Core startup failure.
+    let _ = std::thread::Builder::new()
+        .name("shiori-core-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+fn spawn_core_process(
+    binary: &Path,
+    library: &Path,
+    runtime: &Path,
+    log_path: &Path,
+) -> Result<Child, ApiError> {
+    ensure_runtime_dir(runtime)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let log_file = options.open(log_path).map_err(|error| {
+        invalid_request(
+            "not_writable",
+            "runtime_dir",
+            format!("failed to open Core log {}: {error}", log_path.display()),
+        )
+    })?;
+    let log_stdout = log_file.try_clone().map_err(|error| {
+        invalid_request(
+            "not_writable",
+            "runtime_dir",
+            format!(
+                "failed to duplicate Core log handle {}: {error}",
+                log_path.display()
+            ),
+        )
+    })?;
+    let mut command = Command::new(binary);
+    command
+        .arg("--library")
+        .arg(library)
+        .arg("--runtime-dir")
+        .arg(runtime)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_stdout))
+        .stderr(Stdio::from(log_file));
+    configure_detached(&mut command);
+    command.spawn().map_err(|error| {
+        internal_error(
+            "start_failed",
+            format!("failed to start {}: {error}", binary.display()),
+        )
+    })
+}
+
+fn configure_detached(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` only detaches the freshly forked child into a new
+        // session so the Core daemon outlives the desktop window.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = command;
+}
+
+fn ensure_runtime_dir(runtime_dir: &Path) -> Result<(), ApiError> {
+    fs::create_dir_all(runtime_dir).map_err(|error| {
+        invalid_request(
+            "not_writable",
+            "runtime_dir",
+            format!(
+                "failed to create runtime directory {}: {error}",
+                runtime_dir.display()
+            ),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = fs::metadata(runtime_dir).map_err(|error| {
+            invalid_request(
+                "not_writable",
+                "runtime_dir",
+                format!(
+                    "failed to inspect runtime directory {}: {error}",
+                    runtime_dir.display()
+                ),
+            )
+        })?;
+        if metadata.permissions().mode() & 0o777 != 0o700 {
+            fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700)).map_err(
+                |error| {
+                    invalid_request(
+                        "not_writable",
+                        "runtime_dir",
+                        format!(
+                            "failed to restrict runtime directory {}: {error}",
+                            runtime_dir.display()
+                        ),
+                    )
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn wait_core_ready(
+    child: &mut Child,
+    library: &Path,
+    runtime: &Path,
+    log_path: &Path,
+    timeout: Duration,
+) -> Result<AdminServerInfo, ApiError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let tail = read_log_tail(log_path, LOG_TAIL_BYTES);
+                return Err(exit_status_error(status, tail, library, runtime, log_path));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    format!("failed to observe the Core process: {error}"),
+                )
+                .with_detail("reason", "start_failed")
+                .with_detail("library_dir", library.display().to_string())
+                .with_detail("runtime_dir", runtime.display().to_string())
+                .with_detail("log_path", log_path.display().to_string()));
+            }
+        }
+        if let Ok(info) = probe_core(runtime) {
+            if let Some(pid) = info.server.pid
+                && pid != child.id()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                let mut error = already_running_error(runtime, &info);
+                error = error.with_detail("library_dir", library.display().to_string());
+                error = error.with_detail("log_path", log_path.display().to_string());
+                return Err(error);
+            }
+            return Ok(info);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let tail = read_log_tail(log_path, LOG_TAIL_BYTES);
+            let suffix = log_tail_suffix(&tail);
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                format!(
+                    "timed out waiting for Core to become ready at {}{suffix}",
+                    runtime.display()
+                ),
+            )
+            .with_detail("reason", "start_timeout")
+            .with_detail("library_dir", library.display().to_string())
+            .with_detail("runtime_dir", runtime.display().to_string())
+            .with_detail("log_path", log_path.display().to_string())
+            .with_detail("log_tail", tail));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn exit_status_error(
+    status: std::process::ExitStatus,
+    tail: String,
+    library: &Path,
+    runtime: &Path,
+    log_path: &Path,
+) -> ApiError {
+    let suffix = log_tail_suffix(&tail);
+    let exit_code = status.code();
+    let error = if exit_code == Some(3) {
+        ApiError::new(
+            ErrorCode::Conflict,
+            format!(
+                "Core exited because the library is already in use by another instance{suffix}"
+            ),
+        )
+        .with_detail("reason", "already_running")
+        .with_detail("exit_code", 3)
+        .with_detail("library_path", library.display().to_string())
+    } else {
+        let mut error = ApiError::new(
+            ErrorCode::Internal,
+            format!("Core exited before becoming ready ({status}){suffix}"),
+        )
+        .with_detail("reason", "start_exited");
+        if let Some(code) = exit_code {
+            error = error.with_detail("exit_code", code);
+        }
+        error
+    };
+    error
+        .with_detail("library_dir", library.display().to_string())
+        .with_detail("runtime_dir", runtime.display().to_string())
+        .with_detail("log_path", log_path.display().to_string())
+        .with_detail("log_tail", tail)
+}
+
+fn shutdown_core_at(runtime_dir: &Path) -> Result<(), ApiError> {
+    let mut client = match ApiClient::connect_admin(runtime_dir) {
+        Ok(client) => client,
+        Err(ClientError::Api(api)) => return Err(api),
+        Err(ClientError::Io(error)) if is_disconnected_io(&error) => return Ok(()),
+        Err(other) => return Err(transport_error(other)),
+    };
+    match client.admin_shutdown() {
+        Ok(_) => Ok(()),
+        Err(ClientError::Api(api)) => Err(api),
+        Err(ClientError::Io(error)) if is_disconnected_io(&error) => Ok(()),
+        Err(other) => Err(transport_error(other)),
+    }
+}
+
+fn wait_endpoints_gone(runtime_dir: &Path, timeout: Duration) -> Result<(), ApiError> {
+    let deadline = Instant::now() + timeout;
+    while endpoints_present(runtime_dir) {
+        if Instant::now() >= deadline {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                format!(
+                    "timed out waiting for Core endpoints to disappear in {}",
+                    runtime_dir.display()
+                ),
+            )
+            .with_detail("reason", "shutdown_timeout")
+            .with_detail("runtime_dir", runtime_dir.display().to_string()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+fn find_core_binary() -> Result<PathBuf, ApiError> {
+    let current_exe = std::env::current_exe().ok();
+    let env_override = std::env::var_os("SHIORI_CORE_BIN")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    // Environment override is a development aid only; release builds use the
+    // sibling binary shipped alongside the desktop executable.
+    locate_core_binary(
+        current_exe.as_deref(),
+        env_override.as_deref(),
+        cfg!(debug_assertions),
+    )
+}
+
+fn locate_core_binary(
+    current_exe: Option<&Path>,
+    env_override: Option<&Path>,
+    allow_env_override: bool,
+) -> Result<PathBuf, ApiError> {
+    let expected_name = core_binary_name();
+    if allow_env_override && let Some(path) = env_override {
+        let valid_name = path.file_name().and_then(|name| name.to_str()) == Some(expected_name);
+        if !valid_name || !path.is_file() {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                format!(
+                    "SHIORI_CORE_BIN must point to a {expected_name} executable file: {}",
+                    path.display()
+                ),
+            )
+            .with_detail("reason", "binary_not_found")
+            .with_detail("source", "SHIORI_CORE_BIN")
+            .with_detail("configured_path", path.display().to_string()));
+        }
+        return Ok(path.to_path_buf());
+    }
+    let expected = current_exe
+        .and_then(Path::parent)
+        .map(|parent| parent.join(expected_name));
+    if let Some(sibling) = &expected
+        && sibling.is_file()
+    {
+        return Ok(sibling.clone());
+    }
+    let message = match &expected {
+        Some(sibling) => format!(
+            "could not find {expected_name} next to the desktop executable (expected at {})",
+            sibling.display()
+        ),
+        None => {
+            format!("could not locate the desktop executable directory to find {expected_name}")
+        }
+    };
+    let mut error = ApiError::new(ErrorCode::Internal, message)
+        .with_detail("reason", "binary_not_found")
+        .with_detail("expected_name", expected_name);
+    if let Some(sibling) = expected {
+        error = error.with_detail("expected_path", sibling.display().to_string());
+    }
+    Err(error)
+}
+
+fn core_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "shiori-core.exe"
+    } else {
+        "shiori-core"
+    }
+}
+
+fn parse_absolute_dir(value: &str, field: &str) -> Result<PathBuf, ApiError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_request(
+            "missing_field",
+            field,
+            format!("{field} is required"),
+        ));
+    }
+    if trimmed.contains('\0') {
+        return Err(invalid_request(
+            "invalid_value",
+            field,
+            format!("{field} contains an invalid character"),
+        ));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(invalid_request(
+            "not_absolute",
+            field,
+            format!("{field} must be an absolute path"),
+        ));
+    }
+    Ok(path)
+}
+
+fn parse_optional_absolute_dir(
+    value: Option<&str>,
+    field: &str,
+) -> Result<Option<PathBuf>, ApiError> {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(trimmed) => parse_absolute_dir(trimmed, field).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn resolve_start_runtime_dir(explicit: Option<&str>) -> Result<PathBuf, ApiError> {
+    if let Some(path) = parse_optional_absolute_dir(explicit, "runtime_dir")? {
+        return Ok(path);
+    }
+    let dir = resolve_runtime_dir(None);
+    if !dir.is_absolute() {
+        return Err(invalid_request(
+            "not_absolute",
+            "runtime_dir",
+            format!(
+                "resolved runtime directory is not absolute: {}",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(dir)
+}
+
+fn check_paths(library: &Path, runtime: &Path) -> Result<(), ApiError> {
+    let overlap = paths_overlap(library, runtime).map_err(|error| {
+        internal_error(
+            "path_check_failed",
+            format!("failed to compare library and runtime paths: {error}"),
+        )
+    })?;
+    if overlap {
+        return Err(invalid_request(
+            "paths_overlap",
+            "runtime_dir",
+            "runtime directory must not overlap library directory",
+        )
+        .with_detail("library_dir", library.display().to_string())
+        .with_detail("runtime_dir", runtime.display().to_string()));
+    }
+    Ok(())
+}
+
+fn canonicalize_lenient(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut current = absolute.as_path();
+    let mut suffix: Vec<OsString> = Vec::new();
+    loop {
+        match fs::canonicalize(current) {
+            Ok(mut base) => {
+                for component in suffix.iter().rev() {
+                    base.push(component);
+                }
+                return Ok(base);
+            }
+            Err(_) => {
+                let Some(name) = current.file_name() else {
+                    return Ok(absolute);
+                };
+                suffix.push(name.to_os_string());
+                let Some(parent) = current.parent() else {
+                    return Ok(absolute);
+                };
+                current = parent;
+            }
+        }
+    }
+}
+
+/// Returns true when either canonical path equals or contains the other.
+fn paths_overlap(left: &Path, right: &Path) -> io::Result<bool> {
+    let left = canonicalize_lenient(left)?;
+    let right = canonicalize_lenient(right)?;
+    Ok(left.starts_with(&right) || right.starts_with(&left))
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    match (canonicalize_lenient(left), canonicalize_lenient(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+fn already_running_error(runtime: &Path, info: &AdminServerInfo) -> ApiError {
+    let runtime_dir = if info.runtime_dir.is_empty() {
+        runtime.display().to_string()
+    } else {
+        info.runtime_dir.clone()
+    };
+    ApiError::new(
+        ErrorCode::Conflict,
+        format!(
+            "a Core is already running for runtime {runtime_dir} (library {})",
+            info.library_path
+        ),
+    )
+    .with_detail("reason", "already_running")
+    .with_detail("runtime_dir", runtime_dir)
+    .with_detail("library_path", info.library_path.clone())
+}
+
+fn internal_error(reason: &str, message: impl Into<String>) -> ApiError {
+    ApiError::new(ErrorCode::Internal, message).with_detail("reason", reason)
+}
+
+fn invalid_request(reason: &str, field: &str, message: impl Into<String>) -> ApiError {
+    ApiError::new(ErrorCode::InvalidRequest, message)
+        .with_detail("field", field)
+        .with_detail("reason", reason)
+}
+
+fn with_start_details(
+    mut error: ApiError,
+    library: &Path,
+    runtime: &Path,
+    log_path: &Path,
+) -> ApiError {
+    error
+        .details
+        .entry("library_dir".to_string())
+        .or_insert_with(|| Value::String(library.display().to_string()));
+    error
+        .details
+        .entry("runtime_dir".to_string())
+        .or_insert_with(|| Value::String(runtime.display().to_string()));
+    error
+        .details
+        .entry("log_path".to_string())
+        .or_insert_with(|| Value::String(log_path.display().to_string()));
+    error
+}
+
+fn attach_restart_details(
+    error: ApiError,
+    stopped: bool,
+    library: &Path,
+    runtime: &Path,
+    log_path: &Path,
+) -> ApiError {
+    let mut error = with_start_details(error, library, runtime, log_path);
+    error
+        .details
+        .insert("stopped".to_string(), Value::Bool(stopped));
+    error
+}
+
+fn result_error_reason<T>(result: &Result<T, ApiError>) -> Option<&str> {
+    result
+        .as_ref()
+        .err()
+        .and_then(|error| error.details.get("reason"))
+        .and_then(Value::as_str)
+}
+
+fn log_tail_suffix(tail: &str) -> String {
+    if tail.is_empty() {
+        String::new()
+    } else {
+        format!(": {tail}")
+    }
+}
+
+fn read_log_tail(path: &Path, max_bytes: u64) -> String {
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    let start = len.saturating_sub(max_bytes);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buffer = Vec::new();
+    if file.read_to_end(&mut buffer).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buffer);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let start_line = lines.len().saturating_sub(5);
+    lines[start_line..].join(" | ")
 }
 
 /// Core's own errors pass through untouched. Only failures below the API
@@ -289,9 +1174,258 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             core_connect,
             core_disconnect,
+            core_start,
+            core_stop,
+            core_restart,
             core_request,
             core_events
         ])
         .run(tauri::generate_context!())
         .expect("error while running Shiori");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let unique = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "shiori-desktop-test-{}-{label}-{unique}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn detail<'a>(error: &'a ApiError, key: &str) -> Option<&'a str> {
+        error.details.get(key).and_then(Value::as_str)
+    }
+
+    #[test]
+    fn lifecycle_arguments_require_non_empty_absolute_paths() {
+        let err = parse_absolute_dir("   ", "library_dir").unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert_eq!(detail(&err, "reason"), Some("missing_field"));
+        assert_eq!(detail(&err, "field"), Some("library_dir"));
+
+        let err = parse_absolute_dir("relative/library", "library_dir").unwrap_err();
+        assert_eq!(detail(&err, "reason"), Some("not_absolute"));
+        assert_eq!(detail(&err, "field"), Some("library_dir"));
+
+        let absolute = std::env::temp_dir().to_string_lossy().into_owned();
+        assert!(parse_absolute_dir(&absolute, "library_dir").is_ok());
+
+        let omitted = parse_optional_absolute_dir(Some("  "), "runtime_dir").unwrap();
+        assert!(omitted.is_none());
+        let err = parse_optional_absolute_dir(Some("relative/runtime"), "runtime_dir").unwrap_err();
+        assert_eq!(detail(&err, "reason"), Some("not_absolute"));
+        assert_eq!(detail(&err, "field"), Some("runtime_dir"));
+    }
+
+    #[test]
+    fn runtime_and_library_paths_must_not_overlap() {
+        let base = TempDir::new("overlap");
+        let library = base.path().join("library");
+        let nested_runtime = library.join("runtime");
+        let sibling_runtime = base.path().join("runtime");
+        assert!(paths_overlap(&library, &nested_runtime).unwrap());
+        assert!(paths_overlap(&library, &library).unwrap());
+        assert!(!paths_overlap(&library, &sibling_runtime).unwrap());
+        let err = check_paths(&library, &nested_runtime).unwrap_err();
+        assert_eq!(detail(&err, "reason"), Some("paths_overlap"));
+        assert_eq!(detail(&err, "field"), Some("runtime_dir"));
+    }
+
+    #[test]
+    fn core_binary_is_located_next_to_desktop_or_validated_override() {
+        let dir = TempDir::new("binary");
+        let exe = dir.path().join(if cfg!(windows) {
+            "shiori-desktop.exe"
+        } else {
+            "shiori-desktop"
+        });
+        let sibling = dir.path().join(core_binary_name());
+        fs::write(&sibling, b"").unwrap();
+        assert_eq!(
+            locate_core_binary(Some(&exe), None, false).unwrap(),
+            sibling
+        );
+
+        let override_file = dir.path().join(core_binary_name());
+        assert_eq!(
+            locate_core_binary(Some(&exe), Some(&override_file), true).unwrap(),
+            override_file
+        );
+
+        let bad_name = dir.path().join("not-shiori-core");
+        fs::write(&bad_name, b"").unwrap();
+        let err = locate_core_binary(Some(&exe), Some(&bad_name), true).unwrap_err();
+        assert_eq!(detail(&err, "reason"), Some("binary_not_found"));
+        assert_eq!(detail(&err, "source"), Some("SHIORI_CORE_BIN"));
+        // Release builds ignore the development override.
+        assert_eq!(
+            locate_core_binary(Some(&exe), Some(&bad_name), false).unwrap(),
+            sibling
+        );
+
+        let empty = TempDir::new("no-binary");
+        let missing_exe = empty.path().join("shiori-desktop");
+        let err = locate_core_binary(Some(&missing_exe), None, false).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Internal);
+        assert_eq!(detail(&err, "reason"), Some("binary_not_found"));
+    }
+
+    #[test]
+    fn probe_optional_reports_no_core_for_an_empty_runtime_dir() {
+        let dir = TempDir::new("empty-runtime");
+        assert!(probe_optional(dir.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn start_validates_arguments_before_spawning_core() {
+        let base = TempDir::new("start-validation");
+        let state = RwLock::new(None);
+
+        let err = start_core_blocking("", None, &state).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert_eq!(detail(&err, "reason"), Some("missing_field"));
+        assert_eq!(detail(&err, "field"), Some("library_dir"));
+
+        let err = start_core_blocking("relative/library", None, &state).unwrap_err();
+        assert_eq!(detail(&err, "reason"), Some("not_absolute"));
+        assert_eq!(detail(&err, "field"), Some("library_dir"));
+
+        let library = base.path().join("library");
+        fs::create_dir_all(&library).unwrap();
+        let runtime = library.join("runtime");
+        let err = start_core_blocking(
+            &library.to_string_lossy(),
+            Some(&runtime.to_string_lossy()),
+            &state,
+        )
+        .unwrap_err();
+        assert_eq!(detail(&err, "reason"), Some("paths_overlap"));
+
+        let err = start_core_blocking(&library.to_string_lossy(), Some("relative/runtime"), &state)
+            .unwrap_err();
+        assert_eq!(detail(&err, "reason"), Some("not_absolute"));
+        assert_eq!(detail(&err, "field"), Some("runtime_dir"));
+    }
+
+    #[test]
+    fn stop_requires_a_connected_runtime() {
+        let state = RwLock::new(None);
+        let err = stop_core_blocking(&state).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unauthenticated);
+        assert_eq!(detail(&err, "reason"), Some("not_connected"));
+    }
+
+    #[test]
+    fn restart_without_running_core_requires_library_dir() {
+        let base = TempDir::new("restart-validation");
+        let runtime = base.path().join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        let state = RwLock::new(None);
+        let err =
+            restart_core_blocking(None, Some(&runtime.to_string_lossy()), &state).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert_eq!(detail(&err, "reason"), Some("missing_field"));
+        assert_eq!(detail(&err, "field"), Some("library_dir"));
+
+        let err = restart_core_blocking(
+            Some("relative/library"),
+            Some(&runtime.to_string_lossy()),
+            &state,
+        )
+        .unwrap_err();
+        assert_eq!(detail(&err, "reason"), Some("not_absolute"));
+    }
+
+    fn workspace_core_binary() -> Option<PathBuf> {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let candidate = manifest
+            .ancestors()
+            .nth(3)?
+            .join("target")
+            .join("debug")
+            .join(core_binary_name());
+        candidate.is_file().then_some(candidate)
+    }
+
+    #[test]
+    fn lifecycle_roundtrip_with_real_core_binary_when_available() {
+        let Some(binary) = workspace_core_binary() else {
+            eprintln!("skipping lifecycle roundtrip: target/debug/shiori-core is not built");
+            return;
+        };
+        let base = TempDir::new("roundtrip");
+        let library = base.path().join("library");
+        let runtime = base.path().join("runtime");
+        let state = RwLock::new(None);
+
+        struct StopGuard<'a>(&'a RwLock<Option<PathBuf>>);
+        impl Drop for StopGuard<'_> {
+            fn drop(&mut self) {
+                if read_copy(self.0).is_some() {
+                    let _ = stop_core_blocking(self.0);
+                }
+            }
+        }
+
+        let started =
+            launch_core_with_binary(&library, &runtime, &state, &binary).expect("start Core");
+        let _guard = StopGuard(&state);
+        assert!(!started.server.server.library_id.is_empty());
+        assert!(read_copy(&state).is_some());
+        assert!(endpoints_present(&runtime));
+
+        let err = start_core_blocking(
+            &library.to_string_lossy(),
+            Some(&runtime.to_string_lossy()),
+            &state,
+        )
+        .expect_err("second start must conflict");
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert_eq!(detail(&err, "reason"), Some("already_running"));
+        assert!(!detail(&err, "library_path").unwrap_or("").is_empty());
+
+        let restarted = restart_core_with_binary(
+            Some(&library.to_string_lossy()),
+            Some(&runtime.to_string_lossy()),
+            &state,
+            Some(&binary),
+        )
+        .expect("restart Core");
+        assert!(!restarted.server.server.library_id.is_empty());
+        assert!(endpoints_present(&runtime));
+
+        let stopped = stop_core_blocking(&state).expect("stop Core");
+        assert!(stopped.stopped);
+        assert!(!stopped.already_stopped);
+        assert!(read_copy(&state).is_none());
+        assert!(!endpoints_present(&runtime));
+        drop(_guard);
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

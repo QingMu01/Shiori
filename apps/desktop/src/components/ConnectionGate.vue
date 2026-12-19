@@ -2,10 +2,20 @@
 import { computed, ref } from "vue";
 
 import ErrorNotice from "./ErrorNotice.vue";
-import { RUNTIME_DIR_RULES, connect, connection } from "../stores/connection.ts";
+import { validateCoreStartInput, type CoreStartInput } from "../core/lifecycle.ts";
+import { normalizeError } from "../core/transport.ts";
+import type { ApiError } from "../core/types.ts";
+import { RUNTIME_DIR_RULES, connect, connection, startCore } from "../stores/connection.ts";
 
-const runtimeDir = ref("");
+const failedDetails = connection.error?.details ?? {};
+const failedLibrary = typeof failedDetails.library_dir === "string" ? failedDetails.library_dir : "";
+const failedRuntime = typeof failedDetails.runtime_dir === "string" ? failedDetails.runtime_dir : "";
+const connectRuntimeDir = ref(failedRuntime || connection.runtimeDir);
+const startRuntimeDir = ref(failedRuntime || connection.runtimeDir);
+const libraryDir = ref(failedLibrary);
 const busy = ref(false);
+const starting = ref(false);
+const startError = ref<ApiError | null>(null);
 
 const transportText = computed(() => {
   switch (connection.transport) {
@@ -18,14 +28,35 @@ const transportText = computed(() => {
   }
 });
 
+const canManageCore = computed(() => connection.transport === "tauri");
 const rules = RUNTIME_DIR_RULES;
 
-async function submit(): Promise<void> {
+async function submitConnect(): Promise<void> {
   busy.value = true;
+  startError.value = null;
   try {
-    await connect(runtimeDir.value.trim() || undefined);
+    await connect(connectRuntimeDir.value.trim() || undefined);
   } finally {
     busy.value = false;
+  }
+}
+
+async function submitStart(): Promise<void> {
+  startError.value = null;
+  let input: CoreStartInput;
+  try {
+    input = validateCoreStartInput(libraryDir.value, startRuntimeDir.value);
+  } catch (error) {
+    startError.value = normalizeError(error);
+    return;
+  }
+  starting.value = true;
+  try {
+    await startCore(input.libraryDir, input.runtimeDir);
+  } catch (error) {
+    startError.value = normalizeError(error);
+  } finally {
+    starting.value = false;
   }
 }
 </script>
@@ -50,20 +81,67 @@ async function submit(): Promise<void> {
           <code class="rounded bg-base-200 px-1">SHIORI_DEV_BRIDGE=1 pnpm dev</code> 启动开发服务器。
         </p>
 
+        <div class="rounded-box border border-base-300 bg-base-200/40 p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-sm font-semibold">启动 Core</h2>
+            <span class="text-xs text-base-content/60">独立进程 · 不内嵌 Core</span>
+          </div>
+          <p class="mt-1 text-xs text-base-content/60">
+            桌面应用可直接启动同目录的独立 <code class="rounded bg-base-200 px-1">shiori-core</code>
+            进程；窗口仍只通过 Core API 访问资产库，不直接访问数据库、Blob 或索引。
+          </p>
+
+          <form v-if="canManageCore" class="mt-3 flex flex-col gap-2" @submit.prevent="submitStart">
+            <label class="form-control">
+              <span class="mb-1 text-xs text-base-content/60">库目录（必填，绝对路径）</span>
+              <input
+                v-model="libraryDir"
+                class="input input-sm w-full font-mono"
+                placeholder="/home/user/Shiori/library"
+              />
+            </label>
+            <label class="form-control">
+              <span class="mb-1 text-xs text-base-content/60">运行时目录（可选，留空则按下方规则解析）</span>
+              <input
+                v-model="startRuntimeDir"
+                class="input input-sm w-full font-mono"
+                placeholder="/run/user/1000/shiori"
+              />
+            </label>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="submit"
+                class="btn btn-primary btn-sm"
+                :disabled="starting || busy || connection.status === 'connecting'"
+              >
+                <span v-if="starting" class="loading loading-spinner loading-xs"></span>
+                {{ starting ? "正在启动…" : "启动 Core" }}
+              </button>
+              <span class="text-xs text-base-content/60">成功后自动连接；日志写入运行时目录的 core.log。</span>
+            </div>
+          </form>
+          <p v-else class="mt-2 text-xs text-base-content/70">
+            当前运行方式不能从窗口启动或停止 Core；请在终端使用下方 CLI 命令，或使用桌面应用。
+          </p>
+          <div v-if="startError" class="mt-2">
+            <ErrorNotice :error="startError" title="启动 Core 失败" />
+          </div>
+        </div>
+
         <div class="alert alert-info alert-soft text-sm">
           <div>
-            <div class="font-medium">如何让 Core 运行起来</div>
+            <div class="font-medium">也可以从终端启动 Core</div>
             <ol class="mt-1 list-decimal space-y-1 pl-5">
               <li>
-                启动 Core（运行时目录默认按下面的规则解析，也可用
-                <code class="rounded bg-base-200 px-1">--runtime-dir</code> 指定）：
+                运行时目录默认按下面的规则解析，也可用
+                <code class="rounded bg-base-200 px-1">--runtime-dir</code> 指定：
                 <div class="mockup-code mt-1 text-xs">
                   <pre data-prefix="$"><code>shiori core start --library &lt;库目录&gt;</code></pre>
                   <pre data-prefix="$"><code>shiori core status</code></pre>
                 </div>
               </li>
               <li>Core 启动后会在运行时目录写入 <code class="rounded bg-base-200 px-1">admin.token</code> 与管理通道端点。</li>
-              <li>回到这里点击“连接”；也可以手动指定运行时目录。</li>
+              <li>桌面启动会自动连接；从终端启动后回到这里点击“连接”，也可以手动指定运行时目录。</li>
             </ol>
           </div>
         </div>
@@ -75,14 +153,20 @@ async function submit(): Promise<void> {
           </ol>
         </div>
 
-        <ErrorNotice v-if="connection.error" :error="connection.error" title="连接失败" />
+        <div class="divider my-0 text-xs">连接到已运行的 Core</div>
 
-        <form class="flex items-end gap-2" @submit.prevent="submit">
+        <ErrorNotice v-if="connection.error" :error="connection.error" title="连接或启动 Core 失败" />
+
+        <form class="flex items-end gap-2" @submit.prevent="submitConnect">
           <label class="form-control flex-1">
             <span class="mb-1 text-xs text-base-content/60">运行时目录（留空则按默认规则解析）</span>
-            <input v-model="runtimeDir" class="input input-sm w-full font-mono" placeholder="/run/user/1000/shiori" />
+            <input v-model="connectRuntimeDir" class="input input-sm w-full font-mono" placeholder="/run/user/1000/shiori" />
           </label>
-          <button type="submit" class="btn btn-primary btn-sm" :disabled="busy || connection.status === 'connecting'">
+          <button
+            type="submit"
+            class="btn btn-primary btn-sm"
+            :disabled="busy || starting || connection.status === 'connecting'"
+          >
             <span v-if="busy || connection.status === 'connecting'" class="loading loading-spinner loading-xs"></span>
             连接
           </button>

@@ -7,7 +7,13 @@
 import { reactive } from "vue";
 
 import { api } from "../core/api.ts";
-import { normalizeError, onTransportFailure, transportKind } from "../core/transport.ts";
+import {
+  normalizeError,
+  onTransportFailure,
+  transportKind,
+  type CoreStartResult,
+  type CoreStopResult,
+} from "../core/transport.ts";
 import type { AdminServerInfo, ApiError } from "../core/types.ts";
 
 export type ConnectionStatus = "idle" | "connecting" | "connected" | "degraded";
@@ -69,6 +75,95 @@ export async function disconnect(): Promise<void> {
     connection.status = "idle";
     connection.server = null;
     connection.error = null;
+  }
+}
+
+/**
+ * Start a standalone Core process from the desktop shell. On success the
+ * server info returned by the new process attaches the window directly; on
+ * failure the caller receives the normalized Core/bridge error.
+ */
+export async function startCore(libraryDir: string, runtimeDir?: string): Promise<CoreStartResult> {
+  const current = ++attempt;
+  const previousStatus = connection.status;
+  const hadServer = connection.server !== null;
+  connection.status = "connecting";
+  connection.error = null;
+  try {
+    const result = await api.startCore(libraryDir, runtimeDir);
+    if (current === attempt) {
+      connection.runtimeDir = result.runtime_dir;
+      connection.server = result.server;
+      connection.status = "connected";
+      connection.epoch += 1;
+    }
+    return result;
+  } catch (error) {
+    if (current === attempt) {
+      if (hadServer) {
+        connection.status = previousStatus === "degraded" ? "degraded" : "connected";
+      } else {
+        connection.status = "idle";
+      }
+    }
+    throw normalizeError(error);
+  }
+}
+
+/** Stop the connected Core through the bridge's `admin.shutdown` flow. */
+export async function stopCore(): Promise<CoreStopResult> {
+  let result: CoreStopResult;
+  try {
+    result = await api.stopCore();
+  } catch (error) {
+    throw normalizeError(error);
+  }
+  attempt += 1;
+  connection.runtimeDir = result.runtime_dir;
+  connection.server = null;
+  connection.status = "idle";
+  connection.error = null;
+  return result;
+}
+
+/**
+ * Restart the connected Core. If the old Core stopped but the replacement did
+ * not become ready, the bridge reports `details.stopped === true`; the store
+ * then drops the stale connection so the gate can show the failure and let the
+ * user start again.
+ */
+export async function restartCore(
+  libraryDir?: string,
+  runtimeDir?: string,
+): Promise<CoreStartResult> {
+  const current = ++attempt;
+  const previousStatus = connection.status;
+  const hadServer = connection.server !== null;
+  connection.status = "connecting";
+  connection.error = null;
+  try {
+    const result = await api.restartCore(libraryDir, runtimeDir);
+    if (current === attempt) {
+      connection.runtimeDir = result.runtime_dir;
+      connection.server = result.server;
+      connection.status = "connected";
+      connection.epoch += 1;
+    }
+    return result;
+  } catch (error) {
+    const apiError = normalizeError(error);
+    if (current === attempt) {
+      if (apiError.details.stopped === true) {
+        connection.server = null;
+        connection.status = "idle";
+        connection.error = apiError;
+      } else if (hadServer) {
+        connection.status = previousStatus === "degraded" ? "degraded" : "connected";
+      } else {
+        connection.status = "idle";
+      }
+    }
+    throw apiError;
   }
 }
 
