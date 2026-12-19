@@ -314,9 +314,49 @@ fn add_inner(
         db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
+    let value = add_in_tx(
+        &tx,
+        auth,
+        &canonical_text,
+        label.as_deref(),
+        request_id,
+        &now_text,
+        None,
+    )?;
+    if let Some(key) = idempotency_key {
+        store::record_idempotency(
+            &tx,
+            &principal,
+            METHOD,
+            key,
+            &hash,
+            &value,
+            &now_text,
+            now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+        )?;
+    }
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    fault::trigger("response.after_commit_before_send");
+    Ok(value)
+}
+
+/// Registers a validated canonical output root inside the caller's
+/// transaction and writes its audit/event.
+pub(crate) fn add_in_tx(
+    conn: &Connection,
+    auth: &AuthContext,
+    canonical_text: &str,
+    label: Option<&str>,
+    request_id: &str,
+    now_text: &str,
+    approval_id: Option<&str>,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "admin.output_root.add";
     let existing: Option<String> = db::map_db(
         "output root duplicate check",
-        tx.query_row(
+        conn.query_row(
             "SELECT root_id FROM output_roots WHERE path = ?1",
             params![canonical_text],
             |row| row.get(0),
@@ -335,7 +375,7 @@ fn add_inner(
         .map_err(|error| db::internal_error("principal encode", error))?;
     db::map_db(
         "output root insert",
-        tx.execute(
+        conn.execute(
             "INSERT INTO output_roots(root_id, path, label, added_at, created_by_json)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![root_id, canonical_text, label, now_text, principal_json],
@@ -343,14 +383,23 @@ fn add_inner(
     )?;
     let resource = format!("output_root:{root_id}");
     let mut detail = Map::new();
-    detail.insert("path".to_string(), Value::String(canonical_text.clone()));
-    if let Some(label) = &label {
-        detail.insert("label".to_string(), Value::String(label.clone()));
+    detail.insert(
+        "path".to_string(),
+        Value::String(canonical_text.to_string()),
+    );
+    if let Some(label) = label {
+        detail.insert("label".to_string(), Value::String(label.to_string()));
+    }
+    if let Some(approval_id) = approval_id {
+        detail.insert(
+            "approval_id".to_string(),
+            Value::String(approval_id.to_string()),
+        );
     }
     store::insert_audit(
-        &tx,
+        conn,
         &auth.audit_record(
-            &now_text,
+            now_text,
             request_id,
             METHOD,
             Some(&resource),
@@ -362,43 +411,215 @@ fn add_inner(
     .map_err(|error| db::internal_error("audit insert", error))?;
     let mut event_data = Map::new();
     event_data.insert("root_id".to_string(), Value::String(root_id.clone()));
-    if let Some(label) = &label {
-        event_data.insert("label".to_string(), Value::String(label.clone()));
+    if let Some(label) = label {
+        event_data.insert("label".to_string(), Value::String(label.to_string()));
     }
     store::insert_event(
-        &tx,
+        conn,
         "output_root.added",
-        &now_text,
+        now_text,
         &Value::Object(event_data),
     )
     .map_err(|error| db::internal_error("event insert", error))?;
     let result = AddOutputRootResult {
         root: OutputRootInfo {
-            root_id: root_id.clone(),
-            path: canonical_text,
-            label,
-            added_at: now_text.clone(),
+            root_id,
+            path: canonical_text.to_string(),
+            label: label.map(str::to_string),
+            added_at: now_text.to_string(),
         },
     };
-    let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
-    if let Some(key) = idempotency_key {
-        store::record_idempotency(
-            &tx,
-            &principal,
-            METHOD,
-            key,
-            &hash,
-            &value,
-            &now_text,
-            now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+}
+
+/// Removes an output root and its grants inside the caller's transaction.
+pub(crate) fn remove_in_tx(
+    conn: &Connection,
+    auth: &AuthContext,
+    root_id: &str,
+    request_id: &str,
+    now_text: &str,
+    approval_id: Option<&str>,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "admin.output_root.remove";
+    let existing = find_root(conn, root_id)?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
+    let affected_sessions: Vec<String> = {
+        let mut statement = db::map_db(
+            "output root granted sessions prepare",
+            conn.prepare(
+                "SELECT session_id FROM session_output_roots WHERE root_id = ?1
+                 ORDER BY session_id ASC",
+            ),
         )?;
+        let rows = statement
+            .query_map(params![root_id], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("output root granted sessions query", rows)?
+    };
+    db::map_db(
+        "session output roots delete",
+        conn.execute(
+            "DELETE FROM session_output_roots WHERE root_id = ?1",
+            params![root_id],
+        ),
+    )?;
+    db::map_db(
+        "output root delete",
+        conn.execute(
+            "DELETE FROM output_roots WHERE root_id = ?1",
+            params![root_id],
+        ),
+    )?;
+    store::insert_event(
+        conn,
+        "output_root.removed",
+        now_text,
+        &json!({ "root_id": root_id }),
+    )
+    .map_err(|error| db::internal_error("event insert", error))?;
+    for session_id in &affected_sessions {
+        let remaining = session_output_root_ids(conn, session_id)?;
+        store::insert_event(
+            conn,
+            "session.output_scope_changed",
+            now_text,
+            &json!({
+                "session_id": session_id,
+                "output_root_id": root_id,
+                "action": "revoked",
+                "output_root_ids": remaining,
+            }),
+        )
+        .map_err(|error| db::internal_error("event insert", error))?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
-    drop(conn);
-    fault::trigger("response.after_commit_before_send");
-    Ok(value)
+    let resource = format!("output_root:{root_id}");
+    let mut detail = Map::new();
+    detail.insert("root_id".to_string(), Value::String(root_id.to_string()));
+    detail.insert("path".to_string(), Value::String(existing.path));
+    detail.insert(
+        "revoked_session_ids".to_string(),
+        Value::Array(affected_sessions.into_iter().map(Value::String).collect()),
+    );
+    if let Some(approval_id) = approval_id {
+        detail.insert(
+            "approval_id".to_string(),
+            Value::String(approval_id.to_string()),
+        );
+    }
+    store::insert_audit(
+        conn,
+        &auth.audit_record(
+            now_text,
+            request_id,
+            METHOD,
+            Some(&resource),
+            "ok",
+            None,
+            Value::Object(detail),
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    let result = RemoveOutputRootResult {
+        root_id: root_id.to_string(),
+        removed: true,
+    };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+}
+
+/// Grants or revokes an output root inside the caller's transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn grant_or_revoke_in_tx(
+    conn: &Connection,
+    auth: &AuthContext,
+    session_id: &str,
+    root_id: &str,
+    grant: bool,
+    request_id: &str,
+    now_text: &str,
+    approval_id: Option<&str>,
+) -> Result<Value, ApiError> {
+    let method = if grant {
+        "admin.output_root.grant"
+    } else {
+        "admin.output_root.revoke"
+    };
+    let session_row = sessions::find_session_by_id(conn, session_id)?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
+    if session_row.revoked_at.is_some() {
+        return Err(ApiError::new(ErrorCode::Conflict, "session is revoked")
+            .with_detail("reason", "session_revoked"));
+    }
+    find_root(conn, root_id)?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
+    let already = is_granted(conn, session_id, root_id)?;
+    let changed = if grant && !already {
+        let principal_json = serde_json::to_string(&auth.principal())
+            .map_err(|error| db::internal_error("principal encode", error))?;
+        db::map_db(
+            "session output root insert",
+            conn.execute(
+                "INSERT INTO session_output_roots(session_id, root_id, granted_at, granted_by_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![session_id, root_id, now_text, principal_json],
+            ),
+        )?;
+        true
+    } else if !grant && already {
+        db::map_db(
+            "session output root delete",
+            conn.execute(
+                "DELETE FROM session_output_roots WHERE session_id = ?1 AND root_id = ?2",
+                params![session_id, root_id],
+            ),
+        )?;
+        true
+    } else {
+        false
+    };
+    let output_root_ids = session_output_root_ids(conn, session_id)?;
+    if changed {
+        let action = if grant { "granted" } else { "revoked" };
+        let resource = format!("session:{session_id}");
+        let mut detail = Map::new();
+        detail.insert("root_id".to_string(), Value::String(root_id.to_string()));
+        if let Some(approval_id) = approval_id {
+            detail.insert(
+                "approval_id".to_string(),
+                Value::String(approval_id.to_string()),
+            );
+        }
+        store::insert_audit(
+            conn,
+            &auth.audit_record(
+                now_text,
+                request_id,
+                method,
+                Some(&resource),
+                "ok",
+                None,
+                Value::Object(detail),
+            ),
+        )
+        .map_err(|error| db::internal_error("audit insert", error))?;
+        store::insert_event(
+            conn,
+            "session.output_scope_changed",
+            now_text,
+            &json!({
+                "session_id": session_id,
+                "output_root_id": root_id,
+                "action": action,
+                "output_root_ids": output_root_ids,
+            }),
+        )
+        .map_err(|error| db::internal_error("event insert", error))?;
+    }
+    let result = OutputScopeResult {
+        session_id: session_id.to_string(),
+        output_root_ids,
+    };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
 }
 
 pub(crate) fn list(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
@@ -482,81 +703,7 @@ fn remove_inner(
         db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
-    let existing = find_root(&tx, &root_id)?
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
-    let affected_sessions: Vec<String> = {
-        let mut statement = db::map_db(
-            "output root granted sessions prepare",
-            tx.prepare(
-                "SELECT session_id FROM session_output_roots WHERE root_id = ?1
-                 ORDER BY session_id ASC",
-            ),
-        )?;
-        let rows = statement
-            .query_map(params![root_id], |row| row.get::<_, String>(0))
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("output root granted sessions query", rows)?
-    };
-    db::map_db(
-        "session output roots delete",
-        tx.execute(
-            "DELETE FROM session_output_roots WHERE root_id = ?1",
-            params![root_id],
-        ),
-    )?;
-    db::map_db(
-        "output root delete",
-        tx.execute(
-            "DELETE FROM output_roots WHERE root_id = ?1",
-            params![root_id],
-        ),
-    )?;
-    store::insert_event(
-        &tx,
-        "output_root.removed",
-        &now_text,
-        &json!({ "root_id": root_id }),
-    )
-    .map_err(|error| db::internal_error("event insert", error))?;
-    for session_id in &affected_sessions {
-        let remaining = session_output_root_ids(&tx, session_id)?;
-        store::insert_event(
-            &tx,
-            "session.output_scope_changed",
-            &now_text,
-            &json!({
-                "session_id": session_id,
-                "output_root_id": root_id,
-                "action": "revoked",
-                "output_root_ids": remaining,
-            }),
-        )
-        .map_err(|error| db::internal_error("event insert", error))?;
-    }
-    let resource = format!("output_root:{root_id}");
-    store::insert_audit(
-        &tx,
-        &auth.audit_record(
-            &now_text,
-            request_id,
-            METHOD,
-            Some(&resource),
-            "ok",
-            None,
-            json!({
-                "root_id": root_id,
-                "path": existing.path,
-                "revoked_session_ids": affected_sessions,
-            }),
-        ),
-    )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    let result = RemoveOutputRootResult {
-        root_id: root_id.clone(),
-        removed: true,
-    };
-    let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+    let value = remove_in_tx(&tx, auth, &root_id, request_id, &now_text, None)?;
     if let Some(key) = idempotency_key {
         store::record_idempotency(
             &tx,
@@ -636,75 +783,16 @@ fn grant_or_revoke_inner(
         db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
-    let session_row = sessions::find_session_by_id(&tx, &session_id)?
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
-    if session_row.revoked_at.is_some() {
-        return Err(ApiError::new(ErrorCode::Conflict, "session is revoked")
-            .with_detail("reason", "session_revoked"));
-    }
-    find_root(&tx, &root_id)?
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
-    let already = is_granted(&tx, &session_id, &root_id)?;
-    let changed = if grant && !already {
-        let principal_json = serde_json::to_string(&auth.principal())
-            .map_err(|error| db::internal_error("principal encode", error))?;
-        db::map_db(
-            "session output root insert",
-            tx.execute(
-                "INSERT INTO session_output_roots(session_id, root_id, granted_at, granted_by_json)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![session_id, root_id, now_text, principal_json],
-            ),
-        )?;
-        true
-    } else if !grant && already {
-        db::map_db(
-            "session output root delete",
-            tx.execute(
-                "DELETE FROM session_output_roots WHERE session_id = ?1 AND root_id = ?2",
-                params![session_id, root_id],
-            ),
-        )?;
-        true
-    } else {
-        false
-    };
-    let output_root_ids = session_output_root_ids(&tx, &session_id)?;
-    if changed {
-        let action = if grant { "granted" } else { "revoked" };
-        let resource = format!("session:{session_id}");
-        store::insert_audit(
-            &tx,
-            &auth.audit_record(
-                &now_text,
-                request_id,
-                method,
-                Some(&resource),
-                "ok",
-                None,
-                json!({ "root_id": root_id }),
-            ),
-        )
-        .map_err(|error| db::internal_error("audit insert", error))?;
-        store::insert_event(
-            &tx,
-            "session.output_scope_changed",
-            &now_text,
-            &json!({
-                "session_id": session_id,
-                "output_root_id": root_id,
-                "action": action,
-                "output_root_ids": output_root_ids,
-            }),
-        )
-        .map_err(|error| db::internal_error("event insert", error))?;
-    }
-    let result = OutputScopeResult {
-        session_id,
-        output_root_ids,
-    };
-    let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+    let value = grant_or_revoke_in_tx(
+        &tx,
+        auth,
+        &session_id,
+        &root_id,
+        grant,
+        request_id,
+        &now_text,
+        None,
+    )?;
     if let Some(key) = idempotency_key {
         store::record_idempotency(
             &tx,

@@ -628,6 +628,7 @@ fn update_metadata_merge_fill_missing_revert_dry_run_and_atomic() {
         .admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![UpdateMetadataItem {

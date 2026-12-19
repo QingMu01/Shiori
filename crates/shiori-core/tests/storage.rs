@@ -680,6 +680,7 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
     admin
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
@@ -767,6 +768,7 @@ fn metadata_updates_batches_history_permissions_and_validation() {
     let dry = mw_client
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: Some(true),
                 items: vec![shiori_api::UpdateMetadataItem {
                     asset_id: seeded.asset_id.clone(),
@@ -817,6 +819,7 @@ fn metadata_updates_batches_history_permissions_and_validation() {
     let updated = mw_client
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::UpdateMetadataItem {
                     asset_id: seeded.asset_id.clone(),
@@ -892,6 +895,7 @@ fn metadata_updates_batches_history_permissions_and_validation() {
     let replay = mw_client
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::UpdateMetadataItem {
                     asset_id: seeded.asset_id.clone(),
@@ -921,6 +925,7 @@ fn metadata_updates_batches_history_permissions_and_validation() {
     let unchanged = mw_client
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::UpdateMetadataItem {
                     asset_id: seeded.asset_id.clone(),
@@ -969,6 +974,7 @@ fn metadata_updates_batches_history_permissions_and_validation() {
     let unchanged_replay = mw_client
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::UpdateMetadataItem {
                     asset_id: seeded.asset_id.clone(),
@@ -1060,6 +1066,7 @@ fn metadata_updates_batches_history_permissions_and_validation() {
     let full_ok = fw_client
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: Some(true),
                 items: vec![shiori_api::UpdateMetadataItem {
                     asset_id: seeded.asset_id.clone(),
@@ -1080,6 +1087,7 @@ fn metadata_updates_batches_history_permissions_and_validation() {
     let admin_ok = admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: Some(true),
                 items: vec![shiori_api::UpdateMetadataItem {
                     asset_id: seeded.asset_id.clone(),
@@ -1101,6 +1109,7 @@ fn metadata_updates_batches_history_permissions_and_validation() {
     admin
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: second.asset_id.clone(),
@@ -1165,6 +1174,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
     let dry = fw_client
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: Some(true),
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
@@ -1191,6 +1201,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
     let trashed = fw_client
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
@@ -1215,6 +1226,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
     let replay = fw_client
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
@@ -1231,6 +1243,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
     let again = fw_client
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
@@ -1293,6 +1306,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
     let dry_restore = fw_client
         .assets_restore(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: Some(true),
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
@@ -1316,6 +1330,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
     let restored = fw_client
         .assets_restore(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
@@ -1338,6 +1353,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
     let restored_again = fw_client
         .assets_restore(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
@@ -1357,6 +1373,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
     let partial = fw_client
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![
                     shiori_api::LifecycleItemRequest {
@@ -1396,6 +1413,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
     admin
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
@@ -2092,6 +2110,7 @@ fn replace_content_dry_run_warnings_and_permissions() {
     fw_client
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
@@ -2384,6 +2403,7 @@ fn idempotency_scopes_expiry_and_dry_run_consumption() {
 
     // Trash idempotency returns identical stored timestamps.
     let trash_params = shiori_api::LifecycleBatchParams {
+        approval_id: None,
         dry_run: None,
         items: vec![shiori_api::LifecycleItemRequest {
             asset_id: seeded.asset_id.clone(),
@@ -2401,6 +2421,7 @@ fn idempotency_scopes_expiry_and_dry_run_consumption() {
     let restored = fw_client
         .assets_restore(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
@@ -2414,6 +2435,7 @@ fn idempotency_scopes_expiry_and_dry_run_consumption() {
     let restore_replay = fw_client
         .assets_restore(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
@@ -3589,6 +3611,7 @@ fn gc_keeps_blobs_referenced_by_active_assets_and_collects_after_purge() {
     admin
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: first.asset_id.clone(),
@@ -3646,6 +3669,7 @@ fn gc_keeps_blobs_referenced_by_active_assets_and_collects_after_purge() {
     admin
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: second.asset_id.clone(),
@@ -3688,6 +3712,7 @@ fn gc_keeps_blobs_referenced_by_active_assets_and_collects_after_purge() {
     admin
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: third.asset_id.clone(),
@@ -4161,6 +4186,7 @@ fn worker_retention_purge_auto_gc_and_open_draft_cleanup() {
     admin
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![
                     shiori_api::LifecycleItemRequest {

@@ -448,6 +448,7 @@ pub(crate) fn purge_expired_with(
 ) -> Result<usize, ApiError> {
     let mut conn = state.db.lock();
     let tx = db::map_db("transaction begin", conn.transaction())?;
+    let _ = crate::approvals::expire_due_tx(&tx, now, now_text)?;
     let expired: Vec<String> = {
         let mut statement = db::map_db(
             "purge select prepare",

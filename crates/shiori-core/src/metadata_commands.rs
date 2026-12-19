@@ -373,6 +373,7 @@ pub(crate) fn run_metadata_batch<I, T, F, G>(
     dry_run: bool,
     atomic: bool,
     bump_index: bool,
+    approval_retry: Option<&crate::approvals::BoundRetrySpec>,
     items: Vec<I>,
     asset_id_of: impl Fn(&I) -> String,
     mut process: F,
@@ -380,7 +381,13 @@ pub(crate) fn run_metadata_batch<I, T, F, G>(
 ) -> Result<Value, ApiError>
 where
     T: Serialize,
-    F: FnMut(&Connection, &I, &str, &mut bool) -> Result<BatchItem<T>, ApiError>,
+    F: FnMut(
+        &Connection,
+        &I,
+        &str,
+        &mut bool,
+        Option<&crate::approvals::ApprovalRow>,
+    ) -> Result<BatchItem<T>, ApiError>,
     G: FnOnce(Vec<T>, u32, u32) -> Result<Value, ApiError>,
 {
     let now = now_epoch();
@@ -398,12 +405,39 @@ where
         return Ok(replayed);
     }
 
+    let approval_row = match approval_retry {
+        Some(spec) => {
+            let current_preview = crate::approvals::recompute_preview_snapshot(
+                &tx,
+                spec.action,
+                &spec.normalized_params,
+                now,
+            )?;
+            Some(crate::approvals::resolve_retry_tx(
+                &tx,
+                auth,
+                spec.action,
+                &spec.approval_id,
+                &spec.normalized_params,
+                current_preview.as_ref(),
+                now,
+                &now_text,
+            )?)
+        }
+        None => None,
+    };
     let mut outcomes = Vec::with_capacity(items.len());
     let mut failures: Vec<Value> = Vec::new();
     let mut any_changed = false;
     for (index, item) in items.iter().enumerate() {
         let asset_id = asset_id_of(item);
-        let outcome = process(&tx, item, &now_text, &mut any_changed)?;
+        let outcome = process(
+            &tx,
+            item,
+            &now_text,
+            &mut any_changed,
+            approval_row.as_ref(),
+        )?;
         if !outcome.ok {
             failures.push(json!({
                 "item_index": index,
@@ -424,34 +458,41 @@ where
     let failure_count = (outcomes.len() as u32).saturating_sub(success_count);
     let finished = outcomes.into_iter().map(|item| item.value).collect();
     let value = finish(finished, success_count, failure_count)?;
+    if let Some(row) = &approval_row {
+        crate::approvals::consume_bound_retry_tx(
+            &tx,
+            row,
+            &value,
+            batch_status(success_count, failure_count),
+            success_count,
+            failure_count,
+            &now_text,
+        )?;
+    }
 
     if !dry_run {
-        if any_changed || idempotency_key.is_some() {
-            if any_changed && bump_index {
-                store::bump_index_generation(&tx)?;
-            }
-            if let Some(key) = idempotency_key {
-                store::record_idempotency(
-                    &tx,
-                    &principal,
-                    method,
-                    key,
-                    &hash,
-                    &value,
-                    &now_text,
-                    now + IDEMPOTENCY_RETENTION_SECONDS as i64,
-                )?;
-            }
-            if any_changed {
-                fault::trigger("tx.after_authority_writes_before_commit");
-            }
-            db::map_db("transaction commit", tx.commit())?;
-            drop(conn);
-            if any_changed {
-                fault::trigger("response.after_commit_before_send");
-            }
-        } else {
-            drop(tx);
+        if any_changed && bump_index {
+            store::bump_index_generation(&tx)?;
+        }
+        if let Some(key) = idempotency_key {
+            store::record_idempotency(
+                &tx,
+                &principal,
+                method,
+                key,
+                &hash,
+                &value,
+                &now_text,
+                now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+            )?;
+        }
+        if any_changed || approval_row.is_some() {
+            fault::trigger("tx.after_authority_writes_before_commit");
+        }
+        db::map_db("transaction commit", tx.commit())?;
+        drop(conn);
+        if any_changed || approval_row.is_some() {
+            fault::trigger("response.after_commit_before_send");
         }
     } else {
         drop(tx);
@@ -482,6 +523,8 @@ pub(crate) fn load_active_asset(
 struct BatchParsed<T> {
     dry_run: bool,
     atomic: bool,
+    approval_id: Option<String>,
+    approval_normalized: Option<Value>,
     items: Vec<T>,
 }
 
@@ -493,6 +536,38 @@ fn invalid(message: impl Into<String>, field: &str, reason: &str) -> ApiError {
 
 fn missing_field(field: &str) -> ApiError {
     invalid(format!("missing field `{field}`"), field, "missing_field")
+}
+
+pub(crate) fn parse_optional_approval_id(
+    object: &serde_json::Map<String, Value>,
+    dry_run: bool,
+) -> Result<Option<String>, ApiError> {
+    let value = match object.get("approval_id") {
+        None => return Ok(None),
+        Some(value) => value,
+    };
+    let Some(text) = value.as_str() else {
+        return Err(invalid(
+            "approval_id must be a string",
+            "approval_id",
+            "invalid_type",
+        ));
+    };
+    if text.is_empty() {
+        return Err(invalid(
+            "approval_id must not be empty",
+            "approval_id",
+            "invalid_value",
+        ));
+    }
+    if dry_run {
+        return Err(invalid(
+            "approval_id is not allowed with dry_run",
+            "approval_id",
+            "not_allowed_with_dry_run",
+        ));
+    }
+    Ok(Some(text.to_string()))
 }
 
 /// Checks the envelope (`dry_run`, `atomic`, `items`) and the keys of every
@@ -548,7 +623,7 @@ fn item_member<'a>(object: &'a serde_json::Map<String, Value>, key: &str) -> &'a
 
 /// Validates a `fields` list of descriptive field names: non-empty, at most
 /// [`MAX_FIELD_NAMES`], every name known, duplicates dropped, fixed order.
-fn parse_field_names(raw: &Value) -> Result<Vec<String>, ApiError> {
+pub(crate) fn parse_field_names(raw: &Value) -> Result<Vec<String>, ApiError> {
     let Some(items) = raw.as_array() else {
         return Err(invalid(
             "fields must be an array of strings",
@@ -615,6 +690,7 @@ struct RevertPrep {
     /// `Ok(None)` reverts every descriptive field; `Err` is the per-item
     /// `invalid_request` for a bad `fields` list.
     fields: Result<Option<Vec<String>>, ApiError>,
+    normalized_item: Value,
 }
 
 fn parse_revert(values: &Value) -> Result<BatchParsed<RevertPrep>, ApiError> {
@@ -622,7 +698,7 @@ fn parse_revert(values: &Value) -> Result<BatchParsed<RevertPrep>, ApiError> {
     let (dry_run, atomic, raw_items) = parse_batch_envelope(
         values,
         METHOD,
-        &["dry_run", "atomic", "items"],
+        &["dry_run", "atomic", "approval_id", "items"],
         &[
             "asset_id",
             "expected_metadata_revision",
@@ -630,6 +706,14 @@ fn parse_revert(values: &Value) -> Result<BatchParsed<RevertPrep>, ApiError> {
             "fields",
         ],
     )?;
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    let approval_id = parse_optional_approval_id(object, dry_run)?;
+    let approval_normalized = match &approval_id {
+        Some(_) => Some(crate::approvals::normalized_revert_command_params(values)?),
+        None => None,
+    };
     let mut items = Vec::with_capacity(raw_items.len());
     for raw in raw_items {
         let object = raw
@@ -656,17 +740,27 @@ fn parse_revert(values: &Value) -> Result<BatchParsed<RevertPrep>, ApiError> {
             None => Ok(None),
             Some(raw_fields) => parse_field_names(raw_fields).map(Some),
         };
+        let normalized_fields = fields.as_ref().ok().and_then(|fields| fields.as_deref());
+        let normalized_item = crate::approvals::normalized_revert_item_value(
+            &asset_id,
+            expected_revision,
+            to_revision,
+            normalized_fields,
+        );
         items.push(RevertPrep {
             asset_id,
             expected_revision,
             to_revision,
             fields,
+            normalized_item,
         });
     }
     let _: RevertMetadataParams = params::deserialize(values)?;
     Ok(BatchParsed {
         dry_run,
         atomic,
+        approval_id,
+        approval_normalized,
         items,
     })
 }
@@ -743,6 +837,7 @@ fn reconstruct_fields_at(
     Ok(state)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_revert_item(
     conn: &Connection,
     auth: &AuthContext,
@@ -751,6 +846,8 @@ fn process_revert_item(
     now_text: &str,
     request_id: &str,
     any_changed: &mut bool,
+    approval: Option<&crate::approvals::ApprovalRow>,
+    defer_restricted_approval: bool,
 ) -> Result<BatchItem<UpdateMetadataItemResult>, ApiError> {
     let fields = match &item.fields {
         Ok(fields) => fields.clone().unwrap_or_else(all_descriptive_fields),
@@ -799,7 +896,29 @@ fn process_revert_item(
             metadata,
         ));
     }
-    if let Err(error) = field_policy::check_field_policies(conn, &diff.changed_fields, auth) {
+    if approval.is_none()
+        && let Err(error) = field_policy::check_field_policies(conn, &diff.changed_fields, auth)
+    {
+        let mut error = error;
+        if !defer_restricted_approval {
+            let fields: Vec<String> = match &item.fields {
+                Ok(Some(fields)) => fields.clone(),
+                _ => all_descriptive_fields(),
+            };
+            let preview = crate::approvals::metadata_preview_snapshot(conn, &asset, &fields)?;
+            let normalized_params = json!({ "items": [item.normalized_item.clone()] });
+            error = crate::approvals::attach_restricted_approval_tx(
+                conn,
+                auth,
+                crate::approvals::ACTION_REVERT_METADATA,
+                &normalized_params,
+                &preview,
+                dry_run,
+                now_text,
+                request_id,
+                error,
+            )?;
+        }
         return Ok(revert_failed(item, error));
     }
     if let Some(error) = human_value_protection(conn, &asset, &diff.changed_fields, auth)? {
@@ -812,6 +931,15 @@ fn process_revert_item(
     };
     let source = auth.field_source(now_text, asset.current_version_id.as_deref());
     let resource = format!("asset:{}", asset.asset_id);
+    let mut audit_detail = json!({ "to_revision": item.to_revision });
+    if let Some(approval) = approval
+        && let Some(object) = audit_detail.as_object_mut()
+    {
+        object.insert(
+            "approval_id".to_string(),
+            Value::String(approval.approval_id.clone()),
+        );
+    }
     let audit = auth.audit_record(
         now_text,
         request_id,
@@ -819,7 +947,7 @@ fn process_revert_item(
         Some(&resource),
         "ok",
         None,
-        json!({ "to_revision": item.to_revision }),
+        audit_detail,
     );
     let commit = commit_metadata_change(
         conn,
@@ -876,6 +1004,28 @@ pub(crate) fn revert_metadata(
         Ok(parsed) => parsed,
         Err(error) => return (Err(error), false),
     };
+    if parsed.approval_id.is_some()
+        && let Err(error) = crate::approvals::expire_due(state)
+    {
+        return (Err(error), false);
+    }
+    let normalized_items: Vec<Value> = parsed
+        .items
+        .iter()
+        .map(|item| item.normalized_item.clone())
+        .collect();
+    let approval_retry =
+        parsed
+            .approval_id
+            .as_ref()
+            .map(|approval_id| crate::approvals::BoundRetrySpec {
+                action: crate::approvals::ACTION_REVERT_METADATA,
+                approval_id: approval_id.clone(),
+                normalized_params: parsed
+                    .approval_normalized
+                    .clone()
+                    .unwrap_or_else(|| json!({"items": []})),
+            });
     let result = run_metadata_batch(
         state,
         auth,
@@ -885,9 +1035,10 @@ pub(crate) fn revert_metadata(
         parsed.dry_run,
         parsed.atomic,
         true,
+        approval_retry.as_ref(),
         parsed.items,
         |item: &RevertPrep| item.asset_id.clone(),
-        |conn, item, now_text, any_changed| {
+        |conn, item, now_text, any_changed, approval| {
             process_revert_item(
                 conn,
                 auth,
@@ -896,6 +1047,8 @@ pub(crate) fn revert_metadata(
                 now_text,
                 request_id,
                 any_changed,
+                approval,
+                parsed.atomic,
             )
         },
         |items, success_count, failure_count| {
@@ -911,6 +1064,22 @@ pub(crate) fn revert_metadata(
                 .map_err(|error| db::internal_error("result encode", error))
         },
     );
+    let result = match result {
+        Err(mut error) if parsed.atomic && !parsed.dry_run && approval_retry.is_none() => {
+            if let Err(patch_error) = crate::approvals::patch_atomic_restricted_failures(
+                state,
+                auth,
+                crate::approvals::ACTION_REVERT_METADATA,
+                &normalized_items,
+                request_id,
+                &mut error,
+            ) {
+                return (Err(patch_error), false);
+            }
+            Err(error)
+        }
+        other => other,
+    };
     let audit_written = result.is_ok();
     (result, audit_written)
 }
@@ -962,6 +1131,8 @@ fn parse_review(values: &Value) -> Result<BatchParsed<ReviewPrep>, ApiError> {
     Ok(BatchParsed {
         dry_run,
         atomic,
+        approval_id: None,
+        approval_normalized: None,
         items,
     })
 }
@@ -1140,9 +1311,10 @@ pub(crate) fn review_metadata(
         parsed.atomic,
         // Reviewing changes neither indexed text nor vectors.
         false,
+        None,
         parsed.items,
         |item: &ReviewPrep| item.asset_id.clone(),
-        |conn, item, now_text, any_changed| {
+        |conn, item, now_text, any_changed, _approval| {
             process_review_item(
                 conn,
                 auth,

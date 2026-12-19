@@ -965,11 +965,14 @@ struct UpdateMetadataPrep {
     /// Structural errors (unknown or read-only keys, types, lengths,
     /// relation kinds, self references) are reported per item.
     patch: Result<ParsedPatch, ApiError>,
+    normalized_item: Value,
 }
 
 struct UpdateMetadataParsed {
     dry_run: bool,
     atomic: bool,
+    approval_id: Option<String>,
+    approval_normalized: Option<Value>,
     items: Vec<UpdateMetadataPrep>,
 }
 
@@ -984,6 +987,28 @@ pub(crate) fn update_metadata(
         Ok(parsed) => parsed,
         Err(error) => return (Err(error), false),
     };
+    if parsed.approval_id.is_some()
+        && let Err(error) = crate::approvals::expire_due(state)
+    {
+        return (Err(error), false);
+    }
+    let normalized_items: Vec<Value> = parsed
+        .items
+        .iter()
+        .map(|item| item.normalized_item.clone())
+        .collect();
+    let approval_retry =
+        parsed
+            .approval_id
+            .as_ref()
+            .map(|approval_id| crate::approvals::BoundRetrySpec {
+                action: crate::approvals::ACTION_UPDATE_METADATA,
+                approval_id: approval_id.clone(),
+                normalized_params: parsed
+                    .approval_normalized
+                    .clone()
+                    .unwrap_or_else(|| json!({"items": []})),
+            });
     let mut normalizer: Option<TagNormalizer> = None;
     let result = metadata_commands::run_metadata_batch(
         state,
@@ -994,9 +1019,10 @@ pub(crate) fn update_metadata(
         parsed.dry_run,
         parsed.atomic,
         true,
+        approval_retry.as_ref(),
         parsed.items,
         |item: &UpdateMetadataPrep| item.asset_id.clone(),
-        |conn, item, now_text, any_changed| {
+        |conn, item, now_text, any_changed, approval| {
             if normalizer.is_none() {
                 normalizer = Some(controlled_terms::load_normalizer(conn)?);
             }
@@ -1009,6 +1035,8 @@ pub(crate) fn update_metadata(
                 now_text,
                 request_id,
                 any_changed,
+                approval,
+                parsed.atomic,
             )
         },
         |items, success_count, failure_count| {
@@ -1024,6 +1052,22 @@ pub(crate) fn update_metadata(
                 .map_err(|error| db::internal_error("result encode", error))
         },
     );
+    let result = match result {
+        Err(mut error) if parsed.atomic && !parsed.dry_run && approval_retry.is_none() => {
+            if let Err(patch_error) = crate::approvals::patch_atomic_restricted_failures(
+                state,
+                auth,
+                crate::approvals::ACTION_UPDATE_METADATA,
+                &normalized_items,
+                request_id,
+                &mut error,
+            ) {
+                return (Err(patch_error), false);
+            }
+            Err(error)
+        }
+        other => other,
+    };
     let audit_written = result.is_ok();
     (result, audit_written)
 }
@@ -1033,7 +1077,7 @@ fn parse_update_metadata(values: &Value) -> Result<UpdateMetadataParsed, ApiErro
     let (dry_run, atomic, raw_items) = metadata_commands::parse_batch_envelope(
         values,
         METHOD,
-        &["dry_run", "atomic", "items"],
+        &["dry_run", "atomic", "approval_id", "items"],
         &[
             "asset_id",
             "expected_metadata_revision",
@@ -1042,6 +1086,14 @@ fn parse_update_metadata(values: &Value) -> Result<UpdateMetadataParsed, ApiErro
             "patch",
         ],
     )?;
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    let approval_id = metadata_commands::parse_optional_approval_id(object, dry_run)?;
+    let approval_normalized = match &approval_id {
+        Some(_) => Some(crate::approvals::normalized_update_command_params(values)?),
+        None => None,
+    };
     let mut items = Vec::with_capacity(raw_items.len());
     for raw in raw_items {
         let item = raw.as_object().ok_or_else(|| {
@@ -1081,6 +1133,7 @@ fn parse_update_metadata(values: &Value) -> Result<UpdateMetadataParsed, ApiErro
                     .with_detail("reason", "invalid_type"));
             }
         };
+        let raw_patch = item.get("patch").cloned().unwrap_or(Value::Null);
         let patch = match item.get("patch") {
             None => Err(params::invalid_params("missing field `patch`")
                 .with_detail("field", "patch")
@@ -1089,17 +1142,27 @@ fn parse_update_metadata(values: &Value) -> Result<UpdateMetadataParsed, ApiErro
                 metadata::check_self_relations(&patch, &asset_id).map(|()| patch)
             }),
         };
+        let normalized_item = crate::approvals::normalized_update_item_value(
+            &asset_id,
+            expected_revision,
+            expected_version.as_deref(),
+            mode,
+            &raw_patch,
+        );
         items.push(UpdateMetadataPrep {
             asset_id,
             expected_revision,
             expected_version,
             mode,
             patch,
+            normalized_item,
         });
     }
     Ok(UpdateMetadataParsed {
         dry_run,
         atomic,
+        approval_id,
+        approval_normalized,
         items,
     })
 }
@@ -1198,6 +1261,8 @@ fn process_update_metadata_item(
     now_text: &str,
     request_id: &str,
     any_changed: &mut bool,
+    approval: Option<&crate::approvals::ApprovalRow>,
+    defer_restricted_approval: bool,
 ) -> Result<metadata_commands::BatchItem<UpdateMetadataItemResult>, ApiError> {
     // A malformed patch is reported before the asset is looked up, so a
     // caller sees the fixable problem instead of a resource error.
@@ -1246,7 +1311,34 @@ fn process_update_metadata_item(
         .iter()
         .map(|field| (*field).to_string())
         .collect();
-    if let Err(error) = field_policy::check_field_policies(conn, &touched, auth) {
+    if approval.is_none()
+        && let Err(error) = field_policy::check_field_policies(conn, &touched, auth)
+    {
+        let mut error = error;
+        if !defer_restricted_approval {
+            let preview_fields: Vec<String> = match &item.patch {
+                Ok(parsed) => parsed
+                    .touched_fields()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                Err(_) => touched.clone(),
+            };
+            let preview =
+                crate::approvals::metadata_preview_snapshot(conn, &asset, &preview_fields)?;
+            let normalized_params = json!({ "items": [item.normalized_item.clone()] });
+            error = crate::approvals::attach_restricted_approval_tx(
+                conn,
+                auth,
+                crate::approvals::ACTION_UPDATE_METADATA,
+                &normalized_params,
+                &preview,
+                dry_run,
+                now_text,
+                request_id,
+                error,
+            )?;
+        }
         return Ok(update_failed(item, error));
     }
     let applied = match metadata::apply_patch(&asset.metadata, &patch) {
@@ -1288,6 +1380,15 @@ fn process_update_metadata_item(
     };
     let source = auth.field_source(now_text, item.expected_version.as_deref());
     let resource = format!("asset:{}", item.asset_id);
+    let mut audit_detail = json!({});
+    if let Some(approval) = approval
+        && let Some(object) = audit_detail.as_object_mut()
+    {
+        object.insert(
+            "approval_id".to_string(),
+            Value::String(approval.approval_id.clone()),
+        );
+    }
     let audit = auth.audit_record(
         now_text,
         request_id,
@@ -1295,7 +1396,7 @@ fn process_update_metadata_item(
         Some(&resource),
         "ok",
         None,
-        json!({}),
+        audit_detail,
     );
     // Dry runs write inside the transaction so later items observe this
     // item's revision and values; the caller rolls the transaction back.
@@ -1943,11 +2044,15 @@ fn lifecycle_batch_inner(
         LifecycleOp::Trash => "assets.trash",
         LifecycleOp::Restore => "assets.restore",
     };
-    let (dry_run, items) = parse_lifecycle_params(values, method, op)?;
+    let (dry_run, approval_id, items) = parse_lifecycle_params(values, method, op)?;
+    if approval_id.is_some() {
+        let _ = crate::approvals::expire_due(state)?;
+    }
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
     let hash = store::params_hash(values);
+    let is_data = matches!(auth, AuthContext::Session(_));
     let mut conn = state.db.lock();
     let tx = db::map_db("transaction begin", conn.transaction())?;
     if !dry_run
@@ -1959,21 +2064,94 @@ fn lifecycle_batch_inner(
         return Ok(replayed);
     }
 
+    let normalized_params = if op == LifecycleOp::Trash {
+        crate::approvals::normalized_trash_command_params(values)?
+    } else {
+        json!({ "items": [] })
+    };
+    let need_simulation = op == LifecycleOp::Trash && (approval_id.is_some() || is_data);
+    let simulation = if need_simulation {
+        Some(simulate_trash_preps(&tx, &items)?)
+    } else {
+        None
+    };
+    let policy = if op == LifecycleOp::Trash && is_data {
+        Some(crate::approvals::load_policy(&tx)?)
+    } else {
+        None
+    };
+    let mut approval_row = None;
+    if let Some(approval_id) = &approval_id {
+        let simulation = simulation
+            .as_ref()
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal, "trash simulation unavailable"))?;
+        approval_row = Some(crate::approvals::resolve_retry_tx(
+            &tx,
+            auth,
+            crate::approvals::ACTION_ASSETS_TRASH,
+            approval_id,
+            &normalized_params,
+            Some(&simulation.preview_snapshot),
+            now,
+            &now_text,
+        )?);
+    }
+    if op == LifecycleOp::Trash && is_data && !dry_run && approval_row.is_none() {
+        let simulation = simulation
+            .as_ref()
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal, "trash simulation unavailable"))?;
+        let policy = policy
+            .as_ref()
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal, "approval policy unavailable"))?;
+        if simulation.planned_changes > policy.bulk_delete_threshold {
+            let attachment = crate::approvals::try_create_or_reuse_tx(
+                &tx,
+                auth,
+                crate::approvals::ACTION_ASSETS_TRASH,
+                None,
+                &normalized_params,
+                &simulation.preview_snapshot,
+                request_id,
+                now,
+                &now_text,
+            );
+            let digest = crate::approvals::preview_digest(
+                crate::approvals::ACTION_ASSETS_TRASH,
+                &simulation.preview_snapshot,
+            )?;
+            let mut error = ApiError::new(
+                ErrorCode::OutOfScope,
+                "approval is required for bulk deletion",
+            )
+            .with_detail("reason", "approval_required")
+            .with_detail("policy", "bulk_delete_threshold")
+            .with_detail("threshold", policy.bulk_delete_threshold)
+            .with_detail("planned_changes", simulation.planned_changes)
+            .with_detail("preview_digest", digest);
+            attachment.augment_error(&mut error);
+            db::map_db("transaction commit", tx.commit())?;
+            drop(conn);
+            return Err(error);
+        }
+    }
+
+    let approval_id_text = approval_row.as_ref().map(|row| row.approval_id.as_str());
     let mut results = Vec::with_capacity(items.len());
     let mut success_count = 0u32;
     let mut failure_count = 0u32;
     let mut any_changed = false;
-    for item in items {
+    for item in &items {
         let result = process_lifecycle_item(
             &tx,
             auth,
-            &item,
+            item,
             op,
             dry_run,
             now,
             &now_text,
             request_id,
             &mut any_changed,
+            approval_id_text,
         )?;
         if result.ok {
             success_count += 1;
@@ -1982,20 +2160,56 @@ fn lifecycle_batch_inner(
         }
         results.push(result);
     }
-    let result = LifecycleBatchResult {
+    let mut result = LifecycleBatchResult {
         dry_run,
         items: results,
         success_count,
         failure_count,
         status: batch_status(success_count, failure_count),
+        approval_required: None,
+        approval_action: None,
+        policy: None,
+        threshold: None,
+        planned_changes: None,
+        preview_digest: None,
     };
+    if dry_run && op == LifecycleOp::Trash && is_data {
+        let simulation = simulation
+            .as_ref()
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal, "trash simulation unavailable"))?;
+        let policy = policy
+            .as_ref()
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal, "approval policy unavailable"))?;
+        if simulation.planned_changes > policy.bulk_delete_threshold {
+            result.approval_required = Some(true);
+            result.approval_action = Some(crate::approvals::ACTION_ASSETS_TRASH.to_string());
+            result.policy = Some("bulk_delete_threshold".to_string());
+            result.threshold = Some(policy.bulk_delete_threshold);
+            result.planned_changes = Some(simulation.planned_changes);
+            result.preview_digest = Some(crate::approvals::preview_digest(
+                crate::approvals::ACTION_ASSETS_TRASH,
+                &simulation.preview_snapshot,
+            )?);
+        }
+    }
     let value = serde_json::to_value(&result)
         .map_err(|error| db::internal_error("result encode", error))?;
 
     if !dry_run {
-        if any_changed || idempotency_key.is_some() {
+        if any_changed || idempotency_key.is_some() || approval_row.is_some() {
             if any_changed {
                 store::bump_index_generation(&tx)?;
+            }
+            if let Some(row) = &approval_row {
+                crate::approvals::consume_bound_retry_tx(
+                    &tx,
+                    row,
+                    &value,
+                    batch_status(success_count, failure_count),
+                    success_count,
+                    failure_count,
+                    &now_text,
+                )?;
             }
             if let Some(key) = idempotency_key {
                 store::record_idempotency(
@@ -2022,22 +2236,72 @@ fn lifecycle_batch_inner(
     Ok(value)
 }
 
+fn simulate_trash_preps(
+    conn: &Connection,
+    items: &[LifecyclePrep],
+) -> Result<crate::approvals::TrashSimulation, ApiError> {
+    let tuples: Vec<(String, Option<String>, bool)> = items
+        .iter()
+        .map(|item| {
+            (
+                item.asset_id.clone(),
+                item.expected_version.clone(),
+                item.placement.is_ok(),
+            )
+        })
+        .collect();
+    crate::approvals::simulate_trash(conn, &tuples)
+}
+
 fn parse_lifecycle_params(
     values: &Value,
     method: &str,
     op: LifecycleOp,
-) -> Result<(bool, Vec<LifecyclePrep>), ApiError> {
+) -> Result<(bool, Option<String>, Vec<LifecyclePrep>), ApiError> {
     let object = values
         .as_object()
         .ok_or_else(|| params::invalid_params("params must be an object"))?;
     for key in object.keys() {
-        if !matches!(key.as_str(), "dry_run" | "items") {
+        if !matches!(key.as_str(), "dry_run" | "items" | "approval_id") {
             return Err(params::unknown_field(key, &format!("{method} params")));
         }
     }
     let dry_run = params::optional_bool(object, "dry_run")?.unwrap_or(false);
-    let raw_items =
-        validate_batch_items(values, &["dry_run", "items"], &format!("{method} params"))?;
+    let approval_id = match object.get("approval_id") {
+        None => None,
+        Some(_) if op == LifecycleOp::Restore => {
+            return Err(
+                params::invalid_params("approval_id is not allowed for assets.restore")
+                    .with_detail("field", "approval_id")
+                    .with_detail("reason", "field_not_allowed"),
+            );
+        }
+        Some(value) => {
+            let Some(text) = value.as_str() else {
+                return Err(params::invalid_params("approval_id must be a string")
+                    .with_detail("field", "approval_id")
+                    .with_detail("reason", "invalid_type"));
+            };
+            if text.is_empty() {
+                return Err(params::invalid_params("approval_id must not be empty")
+                    .with_detail("field", "approval_id")
+                    .with_detail("reason", "invalid_value"));
+            }
+            if dry_run {
+                return Err(
+                    params::invalid_params("approval_id is not allowed with dry_run")
+                        .with_detail("field", "approval_id")
+                        .with_detail("reason", "not_allowed_with_dry_run"),
+                );
+            }
+            Some(text.to_string())
+        }
+    };
+    let raw_items = validate_batch_items(
+        values,
+        &["dry_run", "items", "approval_id"],
+        &format!("{method} params"),
+    )?;
     let mut items = Vec::with_capacity(raw_items.len());
     for raw in raw_items {
         let Some(item) = raw.as_object() else {
@@ -2077,7 +2341,7 @@ fn parse_lifecycle_params(
             placement,
         });
     }
-    Ok((dry_run, items))
+    Ok((dry_run, approval_id, items))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2091,6 +2355,7 @@ fn process_lifecycle_item(
     now_text: &str,
     request_id: &str,
     any_changed: &mut bool,
+    approval_id: Option<&str>,
 ) -> Result<LifecycleItemResult, ApiError> {
     let failed = |error: ApiError| LifecycleItemResult {
         asset_id: item.asset_id.clone(),
@@ -2174,6 +2439,15 @@ fn process_lifecycle_item(
                 ),
             )?;
             let resource = format!("asset:{}", item.asset_id);
+            let mut audit_detail = json!({ "lifecycle": "trashed", "purge_after": purge_after });
+            if let Some(approval_id) = approval_id
+                && let Some(object) = audit_detail.as_object_mut()
+            {
+                object.insert(
+                    "approval_id".to_string(),
+                    Value::String(approval_id.to_string()),
+                );
+            }
             store::insert_audit(
                 conn,
                 &auth.audit_record(
@@ -2183,7 +2457,7 @@ fn process_lifecycle_item(
                     Some(&resource),
                     "ok",
                     None,
-                    json!({ "lifecycle": "trashed", "purge_after": purge_after }),
+                    audit_detail,
                 ),
             )
             .map_err(|error| db::internal_error("audit insert", error))?;

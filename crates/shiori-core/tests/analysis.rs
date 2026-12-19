@@ -671,6 +671,7 @@ fn update_summary(writer: &mut ApiClient, asset_id: &str, rev: u64, summary: &st
     let result = writer
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![UpdateMetadataItem {
                     asset_id: asset_id.to_string(),
@@ -694,6 +695,7 @@ fn update_description(writer: &mut ApiClient, asset_id: &str, rev: u64, descript
     let result = writer
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![UpdateMetadataItem {
                     asset_id: asset_id.to_string(),
@@ -1511,6 +1513,7 @@ fn metadata_write_with_auto_text_embedding_and_default_zero_calls() {
         client
             .assets_update_metadata(
                 &UpdateMetadataParams {
+                    approval_id: None,
                     dry_run: None,
                     items: vec![UpdateMetadataItem {
                         asset_id: asset_id.to_string(),
@@ -2243,6 +2246,7 @@ fn old_delayed_text_embedding_not_counted_after_input_change() {
         client
             .assets_update_metadata(
                 &UpdateMetadataParams {
+                    approval_id: None,
                     dry_run: None,
                     items: vec![UpdateMetadataItem {
                         asset_id: asset_id.clone(),
@@ -2440,6 +2444,7 @@ fn coverage_separates_authoritative_descriptions_and_excludes_trashed() {
     let trash = admin
         .assets_trash(
             &TrashParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: assets[&SampleCode::A].clone(),
@@ -6297,6 +6302,7 @@ fn ocr_lexical_search_index_scope_versions_trash_and_sessions() {
     admin
         .assets_trash(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: asset_a.clone(),
@@ -6315,6 +6321,7 @@ fn ocr_lexical_search_index_scope_versions_trash_and_sessions() {
     admin
         .assets_restore(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: asset_a.clone(),

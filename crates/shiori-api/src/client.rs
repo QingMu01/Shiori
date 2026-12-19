@@ -804,6 +804,64 @@ impl ApiClient {
     ) -> Result<SaveAsSubmitResult, ClientError> {
         self.call_with_key("assets.save_as", params, idempotency_key)
     }
+
+    pub fn approval_request(
+        &mut self,
+        params: &ApprovalRequestParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<ApprovalView, ClientError> {
+        self.call_with_key("approval.request", params, idempotency_key)
+    }
+
+    pub fn admin_approval_policy_get(&mut self) -> Result<ApprovalPolicy, ClientError> {
+        self.call("admin.approval.policy.get", &EmptyParams::default())
+    }
+
+    pub fn admin_approval_policy_set(
+        &mut self,
+        params: &ApprovalPolicySetParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<ApprovalPolicy, ClientError> {
+        self.call_with_key("admin.approval.policy.set", params, idempotency_key)
+    }
+
+    pub fn admin_approval_list(
+        &mut self,
+        params: &ApprovalListParams,
+    ) -> Result<ApprovalListResult, ClientError> {
+        self.call("admin.approval.list", params)
+    }
+
+    pub fn admin_approval_get(
+        &mut self,
+        params: &ApprovalGetParams,
+    ) -> Result<ApprovalView, ClientError> {
+        self.call("admin.approval.get", params)
+    }
+
+    pub fn admin_approval_decide(
+        &mut self,
+        params: &ApprovalDecideParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<ApprovalView, ClientError> {
+        self.call_with_key("admin.approval.decide", params, idempotency_key)
+    }
+
+    pub fn admin_approval_execute(
+        &mut self,
+        params: &ApprovalExecuteParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<ApprovalExecuteResult, ClientError> {
+        self.call_with_key("admin.approval.execute", params, idempotency_key)
+    }
+
+    pub fn admin_approval_revoke(
+        &mut self,
+        params: &ApprovalRevokeParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<ApprovalView, ClientError> {
+        self.call_with_key("admin.approval.revoke", params, idempotency_key)
+    }
 }
 
 fn read_admin_token(runtime_dir: &Path) -> Result<String, ClientError> {

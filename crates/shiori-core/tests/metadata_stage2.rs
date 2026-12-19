@@ -316,6 +316,7 @@ fn update_patch(
     client
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![update_item(asset_id, revision, patch)],
@@ -607,6 +608,7 @@ fn metadata_update_fill_missing_protection_tags_relations_and_atomic() {
     let fill = ai
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![UpdateMetadataItem {
@@ -737,6 +739,7 @@ fn metadata_update_fill_missing_protection_tags_relations_and_atomic() {
     let errors = admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![
@@ -857,6 +860,7 @@ fn metadata_update_fill_missing_protection_tags_relations_and_atomic() {
     let before = get_asset(&mut admin, &asset2.asset_id).metadata.revision;
     let abort = expect_api_error(admin.assets_update_metadata(
         &UpdateMetadataParams {
+            approval_id: None,
             dry_run: None,
             atomic: Some(true),
             items: vec![
@@ -932,6 +936,7 @@ fn metadata_revert_and_review_lifecycle() {
     admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![update_item(
@@ -949,6 +954,7 @@ fn metadata_revert_and_review_lifecycle() {
     admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![update_item(
@@ -968,6 +974,7 @@ fn metadata_revert_and_review_lifecycle() {
     let dry = admin
         .assets_revert_metadata(
             &RevertMetadataParams {
+                approval_id: None,
                 dry_run: Some(true),
                 atomic: None,
                 items: vec![RevertMetadataItem {
@@ -988,6 +995,7 @@ fn metadata_revert_and_review_lifecycle() {
     let reverted = admin
         .assets_revert_metadata(
             &RevertMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![RevertMetadataItem {
@@ -1017,6 +1025,7 @@ fn metadata_revert_and_review_lifecycle() {
     let replay = admin
         .assets_revert_metadata(
             &RevertMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![RevertMetadataItem {
@@ -1035,6 +1044,7 @@ fn metadata_revert_and_review_lifecycle() {
     let invalid_to = admin
         .assets_revert_metadata(
             &RevertMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![RevertMetadataItem {
@@ -1055,6 +1065,7 @@ fn metadata_revert_and_review_lifecycle() {
     let invalid_field = admin
         .assets_revert_metadata(
             &RevertMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![RevertMetadataItem {
@@ -1076,6 +1087,7 @@ fn metadata_revert_and_review_lifecycle() {
     let ai_write = ai
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![update_item(
@@ -1234,6 +1246,7 @@ fn metadata_revert_and_review_lifecycle() {
     let protected = admin
         .assets_revert_metadata(
             &RevertMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![RevertMetadataItem {
@@ -1251,6 +1264,7 @@ fn metadata_revert_and_review_lifecycle() {
     let protected_ai = ai
         .assets_revert_metadata(
             &RevertMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![RevertMetadataItem {
@@ -1497,6 +1511,7 @@ fn collections_membership_revisions_filters_and_keyset_paging() {
     admin
         .assets_trash(
             &TrashParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: ids[1].clone(),
@@ -1759,6 +1774,7 @@ fn collections_membership_revisions_filters_and_keyset_paging() {
     admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![UpdateMetadataItem {
@@ -2191,6 +2207,7 @@ fn field_policies_controlled_terms_jobs_list_and_audit_read() {
         .client
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![update_item(
@@ -2436,6 +2453,7 @@ fn tag_promotion_suggestions_review_revert_and_invalidation() {
     admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![update_item(
@@ -2783,6 +2801,7 @@ fn tag_promotion_multi_batch_ownership_rollback_and_invalidation() {
     let rewritten = human
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![UpdateMetadataItem {

@@ -357,6 +357,7 @@ fn cli_metadata_collections_policies_tags_terms_audit_jobs_search_and_coverage()
     let mut data = ApiClient::connect_data(&runtime, &token).expect("data client");
     data.assets_update_metadata(
         &UpdateMetadataParams {
+            approval_id: None,
             dry_run: None,
             atomic: None,
             items: vec![UpdateMetadataItem {

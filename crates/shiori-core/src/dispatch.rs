@@ -376,7 +376,14 @@ pub fn handle_line(state: &CoreState, channel: Channel, line: &[u8]) -> Dispatch
     } else if !spec.admin_only && channel == Channel::Data {
         match auth.session() {
             Some(row) if tier_allows(row.tier, spec.required_tier) => Ok(()),
-            Some(row) => Err(capability_error(spec.required_tier, row.tier, method)),
+            Some(row) => Err(crate::approvals::capability_approval_error(
+                state,
+                &auth,
+                row,
+                spec.required_tier,
+                method,
+                &request_id,
+            )),
             None => Err(capability_error(
                 spec.required_tier,
                 shiori_api::CapabilityTier::ReadOnly,
@@ -419,6 +426,7 @@ pub fn handle_line(state: &CoreState, channel: Channel, line: &[u8]) -> Dispatch
         && !audit_written
         && !is_read_only_ordinary_method(method)
         && method != "admin.upload_session.put"
+        && method != "admin.approval.execute"
     {
         record_admin_audit(state, &auth, method, &params_value, &request_id, &result);
     }
@@ -492,6 +500,9 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "admin.tag_promotion.get"
             | "admin.tag_promotion.list"
             | "admin.controlled_terms.list"
+            | "admin.approval.policy.get"
+            | "admin.approval.list"
+            | "admin.approval.get"
     )
 }
 
@@ -522,6 +533,24 @@ fn dispatch_authenticated(
         "admin.shutdown" => {
             let result = dispatch_admin_shutdown(state, params_value);
             (result, false)
+        }
+        "approval.request" => {
+            crate::approvals::request(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.approval.policy.get" => crate::approvals::policy_get(state, params_value),
+        "admin.approval.policy.set" => {
+            crate::approvals::policy_set(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.approval.list" => crate::approvals::admin_list(state, params_value),
+        "admin.approval.get" => crate::approvals::admin_get(state, params_value),
+        "admin.approval.decide" => {
+            crate::approvals::decide(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.approval.execute" => {
+            crate::approvals::execute(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.approval.revoke" => {
+            crate::approvals::revoke(state, auth, params_value, idempotency_key, request_id)
         }
         "admin.session.issue" => sessions::issue(state, params_value, request_id),
         "admin.session.list" => sessions::list(state, params_value),

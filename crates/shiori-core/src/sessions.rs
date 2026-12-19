@@ -760,14 +760,37 @@ fn set_tier_inner(
         db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
-    let row = fetch_required_session(&tx, &session_id)?;
+    let value = set_tier_in_tx(&tx, &session_id, new_tier, request_id, now, &now_text, None)?;
+    maybe_record_idempotency(&tx, idempotency_key, METHOD, params, &value, now, &now_text)?;
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    fault::trigger("response.after_commit_before_send");
+    Ok(value)
+}
+
+/// Applies a tier change inside the caller's transaction. `approval_id` is
+/// recorded on the ordinary `admin.session.set_tier` audit row when the
+/// change came from an executed approval.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn set_tier_in_tx(
+    conn: &Connection,
+    session_id: &str,
+    new_tier: CapabilityTier,
+    request_id: &str,
+    now: i64,
+    now_text: &str,
+    approval_id: Option<&str>,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "admin.session.set_tier";
+    let row = fetch_required_session(conn, session_id)?;
     if row.revoked_at.is_some() {
         return Err(ApiError::new(ErrorCode::Conflict, "session is revoked")
             .with_detail("reason", "session_revoked"));
     }
     db::map_db(
         "session tier update",
-        tx.execute(
+        conn.execute(
             "UPDATE sessions SET tier = ?1 WHERE session_id = ?2",
             params![tier_as_str(new_tier), session_id],
         ),
@@ -777,24 +800,35 @@ fn set_tier_inner(
     let info = updated.info_at(now);
     let status_text = status_as_str(info.status);
     let resource = format!("session:{session_id}");
+    let mut detail = Map::new();
+    detail.insert(
+        "tier".to_string(),
+        Value::String(tier_as_str(new_tier).to_string()),
+    );
+    if let Some(approval_id) = approval_id {
+        detail.insert(
+            "approval_id".to_string(),
+            Value::String(approval_id.to_string()),
+        );
+    }
     store::insert_audit(
-        &tx,
+        conn,
         &audit_record(
-            &now_text,
+            now_text,
             request_id,
-            Some(&session_id),
+            Some(session_id),
             METHOD,
             Some(&resource),
             "ok",
             None,
-            serde_json::json!({ "tier": tier_as_str(new_tier) }),
+            Value::Object(detail),
         ),
     )
     .map_err(|error| db::internal_error("audit insert", error))?;
     store::insert_event(
-        &tx,
+        conn,
         "session.changed",
-        &now_text,
+        now_text,
         &serde_json::json!({
             "session_id": session_id,
             "status": status_text,
@@ -803,14 +837,7 @@ fn set_tier_inner(
     )
     .map_err(|error| db::internal_error("event insert", error))?;
     let result = SessionResult { session: info };
-    let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
-    maybe_record_idempotency(&tx, idempotency_key, METHOD, params, &value, now, &now_text)?;
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
-    drop(conn);
-    fault::trigger("response.after_commit_before_send");
-    Ok(value)
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
 }
 
 pub fn revoke(

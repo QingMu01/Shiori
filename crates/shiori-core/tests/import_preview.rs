@@ -2149,6 +2149,7 @@ fn preview_versions_trash_and_purge_semantics() {
     admin
         .assets_trash(
             &shiori_api::LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: asset_id.clone(),

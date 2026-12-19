@@ -11,8 +11,11 @@ use shiori_api::{
     AnalysisBatchPreviewResult, AnalysisBatchSubmitResult, AnalysisCoverageParams,
     AnalysisCoverageResult, AnalysisPolicy, AnalysisPolicyListResult, AnalysisProviderKind,
     AnalysisTrigger, AnalysisUsageParams, AnalysisUsageResult, AnalysisWindow, ApiClient,
-    AssetClass, AssetGetRequest, AssetView, AssetsGetParams, AuditOutcome, AuditReadParams,
-    AuditReadResult, CapabilityTier, ClientError, CollectionOperation, CollectionOperationKind,
+    ApprovalDecideParams, ApprovalDecision, ApprovalExecuteParams, ApprovalGetParams,
+    ApprovalListParams, ApprovalPolicy, ApprovalPolicySetParams, ApprovalRequestParams,
+    ApprovalRevokeParams, ApprovalStatus, ApprovalSummary, ApprovalView, AssetClass,
+    AssetGetRequest, AssetView, AssetsGetParams, AuditOutcome, AuditReadParams, AuditReadResult,
+    CapabilityTier, ClientError, CollectionOperation, CollectionOperationKind,
     CollectionsListParams, CollectionsListResult, CollectionsUpdateParams, CollectionsUpdateResult,
     ControlledTermSetParams, CreateUploadSessionParams, DeliveriesGetParams, DeliveriesListParams,
     DeliveryStatus, DeliverySummary, DeliveryView, DetectFrameStructureParams,
@@ -180,6 +183,96 @@ enum Commands {
         #[command(subcommand)]
         command: ExportCommands,
     },
+    /// Request, review, execute or revoke human approvals
+    Approval {
+        #[command(subcommand)]
+        command: ApprovalCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApprovalCommands {
+    /// Request human approval for a policy-gated action
+    Request {
+        #[arg(long)]
+        action: String,
+        /// Action params as a JSON object, or a path to a JSON file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        params: String,
+        #[arg(long)]
+        target_session: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// List approvals (admin channel)
+    List {
+        #[arg(long, value_name = "pending|approved|denied|expired|revoked|consumed")]
+        status: Option<String>,
+        #[arg(long)]
+        action: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Show one approval (admin channel)
+    Get {
+        #[arg(long)]
+        approval_id: String,
+    },
+    /// Approve or deny a pending approval (admin channel)
+    Decide {
+        #[arg(long)]
+        approval_id: String,
+        #[arg(long, value_name = "approve|deny")]
+        decision: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Execute an approved admin-executed action (admin channel)
+    Execute {
+        #[arg(long)]
+        approval_id: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Revoke a pending or approved approval (admin channel)
+    Revoke {
+        #[arg(long)]
+        approval_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Read or update approval policy (admin channel)
+    Policy {
+        #[command(subcommand)]
+        command: ApprovalPolicyCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApprovalPolicyCommands {
+    /// Show the current approval policy
+    Get,
+    /// Update approval policy fields
+    Set {
+        #[arg(long)]
+        bulk_delete_threshold: Option<u32>,
+        #[arg(long)]
+        approval_ttl_seconds: Option<u64>,
+        #[arg(long, value_name = "true|false")]
+        restricted_field_approval: Option<String>,
+        #[arg(long)]
+        max_pending_per_session: Option<u32>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -210,6 +303,9 @@ enum MetadataCommands {
         /// Abort the whole batch if any item fails
         #[arg(long)]
         atomic: bool,
+        /// Approval ID for a bound restricted-field retry
+        #[arg(long)]
+        approval_id: Option<String>,
         /// Idempotency key for the request
         #[arg(long)]
         idempotency_key: Option<String>,
@@ -237,6 +333,9 @@ enum MetadataCommands {
         /// Abort the whole batch if any item fails
         #[arg(long)]
         atomic: bool,
+        /// Approval ID for a bound restricted-field retry
+        #[arg(long)]
+        approval_id: Option<String>,
         /// Idempotency key for the request
         #[arg(long)]
         idempotency_key: Option<String>,
@@ -758,6 +857,8 @@ enum AssetCommands {
         #[arg(long)]
         expected_version: Option<String>,
         #[arg(long)]
+        approval_id: Option<String>,
+        #[arg(long)]
         dry_run: bool,
         #[arg(long)]
         idempotency_key: Option<String>,
@@ -1162,6 +1263,7 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
         Commands::Audit { command } => cmd_audit(&runtime_dir, cli.json, command),
         Commands::OutputRoot { command } => cmd_output_root(&runtime_dir, cli.json, command),
         Commands::Export { command } => cmd_export(&runtime_dir, cli.json, command),
+        Commands::Approval { command } => cmd_approval(&runtime_dir, cli.json, command),
         Commands::Search {
             query,
             filters,
@@ -1356,6 +1458,11 @@ fn client_error_message(error: ClientError) -> String {
                 "approval_id",
                 "expires_at",
                 "approval_unavailable",
+                "max_pending",
+                "policy",
+                "threshold",
+                "planned_changes",
+                "preview_digest",
             ] {
                 if let Some(value) = api.details.get(key) {
                     let rendered = match value {
@@ -3275,6 +3382,7 @@ fn cmd_metadata(
             patch,
             dry_run,
             atomic,
+            approval_id,
             idempotency_key,
         } => {
             let items = if let Some(raw) = items {
@@ -3311,6 +3419,7 @@ fn cmd_metadata(
                 }]
             };
             let params = UpdateMetadataParams {
+                approval_id,
                 dry_run: Some(dry_run),
                 atomic: Some(atomic),
                 items,
@@ -3334,6 +3443,7 @@ fn cmd_metadata(
             fields,
             dry_run,
             atomic,
+            approval_id,
             idempotency_key,
         } => {
             let items = if let Some(raw) = items {
@@ -3370,6 +3480,7 @@ fn cmd_metadata(
                 }]
             };
             let params = RevertMetadataParams {
+                approval_id,
                 dry_run: Some(dry_run),
                 atomic: Some(atomic),
                 items,
@@ -4648,6 +4759,25 @@ fn print_lifecycle_batch_human(result: &LifecycleBatchResult) {
         result.success_count,
         result.failure_count
     );
+    if result.approval_required == Some(true) {
+        let mut parts = vec!["approval_required=true".to_string()];
+        if let Some(action) = &result.approval_action {
+            parts.push(format!("approval_action={action}"));
+        }
+        if let Some(policy) = &result.policy {
+            parts.push(format!("policy={policy}"));
+        }
+        if let Some(threshold) = result.threshold {
+            parts.push(format!("threshold={threshold}"));
+        }
+        if let Some(planned) = result.planned_changes {
+            parts.push(format!("planned_changes={planned}"));
+        }
+        if let Some(digest) = &result.preview_digest {
+            parts.push(format!("preview_digest={digest}"));
+        }
+        println!("{}", parts.join(" "));
+    }
     for (index, item) in result.items.iter().enumerate() {
         let status = lifecycle_item_status_name(item.status);
         if item.ok {
@@ -4944,6 +5074,7 @@ fn cmd_asset(
             items,
             asset_id,
             expected_version,
+            approval_id,
             dry_run,
             idempotency_key,
         } => {
@@ -4976,6 +5107,7 @@ fn cmd_asset(
                 }
             };
             let params = LifecycleBatchParams {
+                approval_id,
                 dry_run: Some(dry_run),
                 items,
             };
@@ -5027,6 +5159,7 @@ fn cmd_asset(
                 }
             };
             let params = LifecycleBatchParams {
+                approval_id: None,
                 dry_run: Some(dry_run),
                 items,
             };
@@ -5554,6 +5687,331 @@ fn cmd_export(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn parse_approval_status_cli(text: &str) -> Result<ApprovalStatus, CliError> {
+    match text {
+        "pending" => Ok(ApprovalStatus::Pending),
+        "approved" => Ok(ApprovalStatus::Approved),
+        "denied" => Ok(ApprovalStatus::Denied),
+        "expired" => Ok(ApprovalStatus::Expired),
+        "revoked" => Ok(ApprovalStatus::Revoked),
+        "consumed" => Ok(ApprovalStatus::Consumed),
+        other => Err(CliError::with_code(
+            format!("invalid approval status `{other}`"),
+            2,
+        )),
+    }
+}
+
+fn parse_approval_decision_cli(text: &str) -> Result<ApprovalDecision, CliError> {
+    match text {
+        "approve" => Ok(ApprovalDecision::Approve),
+        "deny" => Ok(ApprovalDecision::Deny),
+        other => Err(CliError::with_code(
+            format!("invalid approval decision `{other}` (expected approve or deny)"),
+            2,
+        )),
+    }
+}
+
+fn parse_bool_cli(text: &str, field: &str) -> Result<bool, CliError> {
+    match text {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(CliError::with_code(
+            format!("invalid value `{other}` for {field} (expected true or false)"),
+            2,
+        )),
+    }
+}
+
+fn print_approval_summary_human(summary: &ApprovalSummary) {
+    let session = summary
+        .requester
+        .session_id
+        .as_deref()
+        .map(|id| format!(" session={id}"))
+        .unwrap_or_default();
+    println!(
+        "{}  {}  {}  requester={}:{}{}  expires={}  created={}",
+        summary.approval_id,
+        summary.action,
+        summary.status.as_str(),
+        summary.requester.kind.as_str(),
+        summary.requester.principal_id,
+        session,
+        summary.expires_at,
+        summary.created_at
+    );
+}
+
+fn print_approval_view_human(view: &ApprovalView) {
+    println!("approval_id={}", view.approval_id);
+    println!("action={}", view.action);
+    println!("status={}", view.status.as_str());
+    let session = view
+        .requester
+        .session_id
+        .as_deref()
+        .map(|id| format!(" session_id={id}"))
+        .unwrap_or_default();
+    println!(
+        "requester={}:{}{}",
+        view.requester.kind.as_str(),
+        view.requester.principal_id,
+        session
+    );
+    if let Some(target) = &view.target_session_id {
+        println!("target_session_id={target}");
+    }
+    println!(
+        "params={}",
+        serde_json::to_string(&view.params).unwrap_or_default()
+    );
+    println!("payload_digest={}", view.payload_digest);
+    println!("preview_digest={}", view.preview_digest);
+    println!("created_at={}", view.created_at);
+    println!("expires_at={}", view.expires_at);
+    if let Some(decided_at) = &view.decided_at {
+        println!("decided_at={decided_at}");
+    }
+    if let Some(decided_by) = &view.decided_by {
+        println!(
+            "decided_by={}",
+            serde_json::to_string(decided_by).unwrap_or_default()
+        );
+    }
+    if let Some(reason) = &view.decision_reason {
+        println!("decision_reason={reason}");
+    }
+    if let Some(executed_at) = &view.executed_at {
+        println!("executed_at={executed_at}");
+    }
+    if let Some(result) = &view.execution_result {
+        println!(
+            "execution_result={}",
+            serde_json::to_string(result).unwrap_or_default()
+        );
+    }
+    if let Some(error) = &view.execution_error {
+        println!(
+            "execution_error={}",
+            client_error_message(ClientError::Api(error.clone()))
+        );
+    }
+    if let Some(revoked_at) = &view.revoked_at {
+        println!("revoked_at={revoked_at}");
+    }
+    if let Some(reason) = &view.revoked_reason {
+        println!("revoked_reason={reason}");
+    }
+}
+
+fn print_approval_policy_human(policy: &ApprovalPolicy) {
+    println!("bulk_delete_threshold={}", policy.bulk_delete_threshold);
+    println!("approval_ttl_seconds={}", policy.approval_ttl_seconds);
+    println!(
+        "restricted_field_approval={}",
+        policy.restricted_field_approval
+    );
+    println!("max_pending_per_session={}", policy.max_pending_per_session);
+    println!("updated_at={}", policy.updated_at.as_deref().unwrap_or("-"));
+}
+
+fn cmd_approval(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: ApprovalCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        ApprovalCommands::Request {
+            action,
+            params,
+            target_session,
+            idempotency_key,
+        } => {
+            let params = load_json_or_file(&params, "params")?;
+            let request = ApprovalRequestParams {
+                action,
+                params,
+                target_session_id: target_session,
+            };
+            let result = client
+                .approval_request(&request, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_approval_view_human(&result);
+            }
+        }
+        ApprovalCommands::List {
+            status,
+            action,
+            session,
+            limit,
+            cursor,
+        } => {
+            let status = status
+                .as_deref()
+                .map(parse_approval_status_cli)
+                .transpose()?;
+            let result = client
+                .admin_approval_list(&ApprovalListParams {
+                    status,
+                    action,
+                    session_id: session,
+                    limit,
+                    cursor,
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else if result.approvals.is_empty() {
+                println!("No approvals");
+            } else {
+                for summary in &result.approvals {
+                    print_approval_summary_human(summary);
+                }
+                if let Some(cursor) = &result.next_cursor {
+                    println!("Next cursor: {cursor}");
+                }
+            }
+        }
+        ApprovalCommands::Get { approval_id } => {
+            let view = client
+                .admin_approval_get(&ApprovalGetParams { approval_id })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&view)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_approval_view_human(&view);
+            }
+        }
+        ApprovalCommands::Decide {
+            approval_id,
+            decision,
+            reason,
+            idempotency_key,
+        } => {
+            let decision = parse_approval_decision_cli(&decision)?;
+            let view = client
+                .admin_approval_decide(
+                    &ApprovalDecideParams {
+                        approval_id,
+                        decision,
+                        reason,
+                    },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&view)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_approval_view_human(&view);
+            }
+        }
+        ApprovalCommands::Execute {
+            approval_id,
+            idempotency_key,
+        } => {
+            let result = client
+                .admin_approval_execute(
+                    &ApprovalExecuteParams { approval_id },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!("approval_id={}", result.approval_id);
+                println!("action={}", result.action);
+                println!("status={}", result.status.as_str());
+                println!("executed_at={}", result.executed_at);
+                println!(
+                    "result={}",
+                    serde_json::to_string(&result.result).unwrap_or_default()
+                );
+            }
+        }
+        ApprovalCommands::Revoke {
+            approval_id,
+            reason,
+            idempotency_key,
+        } => {
+            let view = client
+                .admin_approval_revoke(
+                    &ApprovalRevokeParams {
+                        approval_id,
+                        reason,
+                    },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&view)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_approval_view_human(&view);
+            }
+        }
+        ApprovalCommands::Policy { command } => match command {
+            ApprovalPolicyCommands::Get => {
+                let policy = client
+                    .admin_approval_policy_get()
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&policy)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    print_approval_policy_human(&policy);
+                }
+            }
+            ApprovalPolicyCommands::Set {
+                bulk_delete_threshold,
+                approval_ttl_seconds,
+                restricted_field_approval,
+                max_pending_per_session,
+                idempotency_key,
+            } => {
+                let restricted_field_approval = restricted_field_approval
+                    .as_deref()
+                    .map(|text| parse_bool_cli(text, "restricted_field_approval"))
+                    .transpose()?;
+                let params = ApprovalPolicySetParams {
+                    bulk_delete_threshold,
+                    approval_ttl_seconds,
+                    restricted_field_approval,
+                    max_pending_per_session,
+                };
+                let policy = client
+                    .admin_approval_policy_set(&params, idempotency_key.as_deref())
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&policy)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    print_approval_policy_human(&policy);
+                }
+            }
+        },
     }
     Ok(())
 }

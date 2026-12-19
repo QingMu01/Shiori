@@ -216,6 +216,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "properties": {
                     "dry_run": { "type": "boolean" },
                     "atomic": { "type": "boolean" },
+                    "approval_id": { "type": "string" },
                     "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "items": {
                         "type": "array",
@@ -420,6 +421,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "additionalProperties": false,
                 "properties": {
                     "dry_run": { "type": "boolean" },
+                    "approval_id": { "type": "string" },
                     "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "items": {
                         "type": "array",

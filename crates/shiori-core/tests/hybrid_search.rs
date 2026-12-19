@@ -1848,6 +1848,7 @@ fn hybrid_vectors_rerank_filters_freshness_and_vector_reuse() {
     let updated = admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![UpdateMetadataItem {
                     asset_id: target.asset_id.clone(),
@@ -1922,6 +1923,7 @@ fn hybrid_vectors_rerank_filters_freshness_and_vector_reuse() {
     let trash = admin
         .assets_trash(
             &TrashParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: red.asset_id.clone(),
@@ -1953,6 +1955,7 @@ fn hybrid_vectors_rerank_filters_freshness_and_vector_reuse() {
     let restore = admin
         .assets_restore(
             &RestoreParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: red.asset_id.clone(),
@@ -4076,6 +4079,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
     let trashed = admin
         .assets_trash(
             &TrashParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: red.asset_id.clone(),
@@ -5231,6 +5235,7 @@ fn frame_level_visual_route_truncates_strictly_to_top_k() {
     let updated = admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![UpdateMetadataItem {
                     asset_id: outside.clone(),
@@ -5849,6 +5854,7 @@ fn search_rechecks_session_and_catalog_after_query_embedding() {
     let trash = admin
         .assets_trash(
             &TrashParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: assets["named_red"].asset_id.clone(),

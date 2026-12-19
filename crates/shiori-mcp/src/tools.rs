@@ -1002,6 +1002,9 @@ fn update_metadata(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput,
     if let Some(atomic) = object.get("atomic") {
         params.insert("atomic".to_string(), atomic.clone());
     }
+    if let Some(approval_id) = object.get("approval_id") {
+        params.insert("approval_id".to_string(), approval_id.clone());
+    }
     let mapped_items: Vec<Value> = items
         .iter()
         .filter_map(Value::as_object)
@@ -1608,7 +1611,26 @@ fn format_lifecycle_summary(result: &LifecycleBatchResult) -> String {
 }
 
 fn format_trash_assets_text(result: &LifecycleBatchResult) -> String {
-    let mut lines = vec![format_lifecycle_summary(result)];
+    let mut summary = format_lifecycle_summary(result);
+    if result.approval_required == Some(true) {
+        summary.push_str(" approval_required=true");
+        if let Some(action) = &result.approval_action {
+            summary.push_str(&format!(" approval_action={action}"));
+        }
+        if let Some(policy) = &result.policy {
+            summary.push_str(&format!(" policy={policy}"));
+        }
+        if let Some(threshold) = result.threshold {
+            summary.push_str(&format!(" threshold={threshold}"));
+        }
+        if let Some(planned) = result.planned_changes {
+            summary.push_str(&format!(" planned_changes={planned}"));
+        }
+        if let Some(digest) = &result.preview_digest {
+            summary.push_str(&format!(" preview_digest={digest}"));
+        }
+    }
+    let mut lines = vec![summary];
     for (index, item) in result.items.iter().enumerate() {
         if item.ok {
             let mut line = format!(

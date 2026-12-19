@@ -15,6 +15,7 @@ use serde_json::Value;
 use shiori_api::Channel;
 
 pub mod analysis;
+pub mod approvals;
 pub mod assets;
 pub mod audit_read;
 pub mod auth;

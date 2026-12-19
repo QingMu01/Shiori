@@ -1355,6 +1355,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     admin
         .assets_trash(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: asset_id.clone(),
@@ -2659,6 +2660,7 @@ fn save_as_validation_errors_and_delivery_source() {
     admin
         .assets_trash(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: a_asset.clone(),
@@ -2675,6 +2677,7 @@ fn save_as_validation_errors_and_delivery_source() {
     admin
         .assets_restore(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: a_asset.clone(),

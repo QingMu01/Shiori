@@ -2030,6 +2030,7 @@ fn lifecycle_version_index_lag_rebuild_and_read_only_side_effects() {
     admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![UpdateMetadataItem {
                     asset_id: a.asset_id.clone(),
@@ -2079,6 +2080,7 @@ fn lifecycle_version_index_lag_rebuild_and_read_only_side_effects() {
     admin
         .assets_trash(
             &TrashParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: b.asset_id.clone(),
@@ -2362,6 +2364,7 @@ fn derived_pause_backlog_replay_is_idempotent_and_generation_monotonic() {
     admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![UpdateMetadataItem {
                     asset_id: a.asset_id.clone(),
@@ -2505,6 +2508,7 @@ fn search_permissions_revoked_session_and_admin_access() {
     admin
         .assets_trash(
             &TrashParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: d.asset_id.clone(),

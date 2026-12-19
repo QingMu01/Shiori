@@ -137,6 +137,14 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.upload_session.list"
         | "admin.retention.get"
         | "admin.output_root.list" => MethodSpec::admin(false),
+        "approval.request" => MethodSpec::regular(CapabilityTier::ReadOnly, true),
+        "admin.approval.policy.get" | "admin.approval.list" | "admin.approval.get" => {
+            MethodSpec::admin(false)
+        }
+        "admin.approval.policy.set"
+        | "admin.approval.decide"
+        | "admin.approval.execute"
+        | "admin.approval.revoke" => MethodSpec::admin(true),
         "admin.session.issue" => MethodSpec::admin(false),
         "admin.session.refresh"
         | "admin.session.set_tier"

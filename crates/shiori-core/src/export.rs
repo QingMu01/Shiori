@@ -327,9 +327,10 @@ fn parse_export_params(values: &Value) -> Result<(ExportParams, ParsedSpec), Api
 }
 
 fn select_root_tx(
-    conn: &Connection,
+    conn: &mut Connection,
     auth: &AuthContext,
     requested: Option<&str>,
+    request_id: &str,
 ) -> Result<OutputRootRow, ApiError> {
     match auth {
         AuthContext::Admin => match requested {
@@ -376,11 +377,16 @@ fn select_root_tx(
                         .with_detail("reason", "output_root_not_authorized")
                 })?;
                 if !output_roots::is_granted(conn, &session.session_id, root_id)? {
-                    return Err(ApiError::new(
+                    let attachment = crate::approvals::ensure_output_grant_approval_conn(
+                        conn, auth, session, &root, request_id,
+                    );
+                    let mut error = ApiError::new(
                         ErrorCode::OutOfScope,
                         "output root is not granted to this session",
                     )
-                    .with_detail("reason", "output_root_not_granted"));
+                    .with_detail("reason", "output_root_not_granted");
+                    attachment.augment_error(&mut error);
+                    return Err(error);
                 }
                 Ok(root)
             }
@@ -534,12 +540,13 @@ fn resolve_target_path(root_canonical: &Path, relative_dir: &str) -> Result<Path
 }
 
 fn load_export_plans(
-    conn: &Connection,
+    conn: &mut Connection,
     auth: &AuthContext,
     params: &ExportParams,
     spec: &ParsedSpec,
+    request_id: &str,
 ) -> Result<(OutputRootRow, Vec<ExportItemPlan>, Option<u64>), ApiError> {
-    let root = select_root_tx(conn, auth, params.root_id.as_deref())?;
+    let root = select_root_tx(conn, auth, params.root_id.as_deref(), request_id)?;
     let mut plans = Vec::with_capacity(params.items.len());
     let mut total_outputs: u64 = 0;
     let mut total_source_bytes: u64 = 0;
@@ -800,8 +807,8 @@ fn submit_inner(
     validate_relative_dir_syntax(&relative_dir)?;
 
     let (root, plans, _total_source_bytes) = {
-        let conn = state.db.lock();
-        load_export_plans(&conn, auth, &params, &spec)?
+        let mut conn = state.db.lock();
+        load_export_plans(&mut conn, auth, &params, &spec, request_id)?
     };
     let canonical_root = check_root_on_disk(&root)?;
     let target_path = resolve_target_path(&canonical_root, &relative_dir)?;
@@ -842,11 +849,23 @@ fn submit_inner(
     if let AuthContext::Session(session) = auth
         && !output_roots::is_granted(&tx, &session.session_id, &root.root_id)?
     {
-        return Err(ApiError::new(
+        let root_for_approval = rechecked_root.clone();
+        drop(tx);
+        drop(conn);
+        let attachment = crate::approvals::ensure_output_grant_approval(
+            state,
+            auth,
+            session,
+            &root_for_approval,
+            request_id,
+        );
+        let mut error = ApiError::new(
             ErrorCode::OutOfScope,
             "output root is not granted to this session",
         )
-        .with_detail("reason", "output_root_not_granted"));
+        .with_detail("reason", "output_root_not_granted");
+        attachment.augment_error(&mut error);
+        return Err(error);
     }
     recheck_items_for_submit(&tx, &plans)?;
     let duplicate: Option<String> = db::map_db(

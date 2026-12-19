@@ -232,6 +232,189 @@ fn set_inner(
     Ok(value)
 }
 
+pub(crate) struct PurgeApplyOutcome {
+    pub value: Value,
+    pub any_changed: bool,
+}
+
+/// Applies purge items inside the caller's transaction (including dry-run
+/// simulation writes that the caller rolls back).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_purge_tx(
+    tx: &Connection,
+    auth: &AuthContext,
+    items: &[(String, Option<String>)],
+    dry_run: bool,
+    request_id: &str,
+    _now: i64,
+    now_text: &str,
+    approval_id: Option<&str>,
+) -> Result<PurgeApplyOutcome, ApiError> {
+    const METHOD: &str = "admin.retention.purge";
+    let mut results = Vec::with_capacity(items.len());
+    let mut success_count = 0u32;
+    let mut failure_count = 0u32;
+    let mut any_changed = false;
+    for (asset_id, expected_version) in items {
+        let failed = |error: ApiError| PurgeItemResult {
+            asset_id: asset_id.clone(),
+            ok: false,
+            error: Some(error),
+            applied: false,
+            changed: false,
+            status: PurgeItemStatus::Failed,
+            lifecycle: None,
+        };
+        let Some(asset) = assets::load_asset(tx, asset_id)? else {
+            failure_count += 1;
+            results.push(failed(assets::not_found_error()));
+            continue;
+        };
+        if asset.lifecycle == LifecycleState::Purged {
+            failure_count += 1;
+            results.push(failed(
+                assets::not_found_error().with_detail("reason", "asset_purged"),
+            ));
+            continue;
+        }
+        if let Some(expected) = &expected_version {
+            let current = asset.current_version_id.as_deref().unwrap_or("");
+            if expected != current {
+                failure_count += 1;
+                results.push(failed(assets::stale_version_error(
+                    tx,
+                    &asset.asset_id,
+                    current,
+                )));
+                continue;
+            }
+        }
+        if dry_run {
+            db::map_db(
+                "retention dry run purge update",
+                tx.execute(
+                    "UPDATE assets
+                     SET lifecycle = 'purged', trashed_at = NULL, trashed_at_epoch = NULL,
+                         purge_after = NULL, purge_after_epoch = NULL, updated_at = ?1
+                     WHERE asset_id = ?2 AND lifecycle IN ('active', 'trashed')",
+                    params![now_text, asset_id],
+                ),
+            )?;
+            db::map_db(
+                "retention dry run memberships delete",
+                tx.execute(
+                    "DELETE FROM collection_members WHERE asset_id = ?1",
+                    params![asset_id],
+                ),
+            )?;
+            success_count += 1;
+            results.push(PurgeItemResult {
+                asset_id: asset_id.clone(),
+                ok: true,
+                error: None,
+                applied: false,
+                changed: true,
+                status: PurgeItemStatus::WouldPurge,
+                lifecycle: Some(asset.lifecycle_info()),
+            });
+            continue;
+        }
+        let previous_lifecycle = assets::lifecycle_as_str(asset.lifecycle).to_string();
+        let previous_purge_after = asset.purge_after.clone();
+        db::map_db(
+            "retention purge update",
+            tx.execute(
+                "UPDATE assets
+                 SET lifecycle = 'purged', trashed_at = NULL, trashed_at_epoch = NULL,
+                     purge_after = NULL, purge_after_epoch = NULL, updated_at = ?1
+                 WHERE asset_id = ?2 AND lifecycle IN ('active', 'trashed')",
+                params![now_text, asset_id],
+            ),
+        )?;
+        db::map_db(
+            "retention purge memberships delete",
+            tx.execute(
+                "DELETE FROM collection_members WHERE asset_id = ?1",
+                params![asset_id],
+            ),
+        )?;
+        let mut detail = Map::new();
+        detail.insert("asset_id".to_string(), Value::String(asset_id.clone()));
+        detail.insert(
+            "previous_lifecycle".to_string(),
+            Value::String(previous_lifecycle),
+        );
+        if let Some(purge_after) = previous_purge_after {
+            detail.insert("purge_after".to_string(), Value::String(purge_after));
+        }
+        if let Some(approval_id) = approval_id {
+            detail.insert(
+                "approval_id".to_string(),
+                Value::String(approval_id.to_string()),
+            );
+        }
+        let resource = format!("asset:{asset_id}");
+        store::insert_audit(
+            tx,
+            &auth.audit_record(
+                now_text,
+                request_id,
+                METHOD,
+                Some(&resource),
+                "ok",
+                None,
+                Value::Object(detail),
+            ),
+        )
+        .map_err(|error| db::internal_error("audit insert", error))?;
+        store::insert_outbox(
+            tx,
+            "derived.lifecycle_stats",
+            &json!({ "asset_id": asset_id, "lifecycle": "purged" }),
+            now_text,
+        )
+        .map_err(|error| db::internal_error("outbox insert", error))?;
+        store::insert_event(
+            tx,
+            "asset.purged",
+            now_text,
+            &json!({ "asset_id": asset_id, "reason": "admin_purge" }),
+        )
+        .map_err(|error| db::internal_error("event insert", error))?;
+        any_changed = true;
+        success_count += 1;
+        results.push(PurgeItemResult {
+            asset_id: asset_id.clone(),
+            ok: true,
+            error: None,
+            applied: true,
+            changed: true,
+            status: PurgeItemStatus::Purged,
+            lifecycle: Some(LifecycleInfo {
+                status: LifecycleState::Purged,
+                trashed_at: None,
+                purge_after: None,
+            }),
+        });
+    }
+    let result = PurgeBatchResult {
+        dry_run,
+        items: results,
+        success_count,
+        failure_count,
+        status: if failure_count == 0 {
+            BatchStatus::Succeeded
+        } else if success_count == 0 {
+            BatchStatus::Failed
+        } else {
+            BatchStatus::Partial
+        },
+    };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("result encode", error))?;
+    Ok(PurgeApplyOutcome { value, any_changed })
+}
+
 pub(crate) fn purge(
     state: &CoreState,
     auth: &AuthContext,
@@ -308,161 +491,9 @@ fn purge_inner(
         return Ok(replayed);
     }
 
-    let mut results = Vec::with_capacity(items.len());
-    let mut success_count = 0u32;
-    let mut failure_count = 0u32;
-    let mut any_changed = false;
-    for (asset_id, expected_version) in items {
-        let failed = |error: ApiError| PurgeItemResult {
-            asset_id: asset_id.clone(),
-            ok: false,
-            error: Some(error),
-            applied: false,
-            changed: false,
-            status: PurgeItemStatus::Failed,
-            lifecycle: None,
-        };
-        let Some(asset) = assets::load_asset(&tx, &asset_id)? else {
-            failure_count += 1;
-            results.push(failed(assets::not_found_error()));
-            continue;
-        };
-        if asset.lifecycle == LifecycleState::Purged {
-            failure_count += 1;
-            results.push(failed(
-                assets::not_found_error().with_detail("reason", "asset_purged"),
-            ));
-            continue;
-        }
-        if let Some(expected) = &expected_version {
-            let current = asset.current_version_id.as_deref().unwrap_or("");
-            if expected != current {
-                failure_count += 1;
-                results.push(failed(assets::stale_version_error(
-                    &tx,
-                    &asset.asset_id,
-                    current,
-                )));
-                continue;
-            }
-        }
-        if dry_run {
-            db::map_db(
-                "retention dry run purge update",
-                tx.execute(
-                    "UPDATE assets
-                     SET lifecycle = 'purged', trashed_at = NULL, trashed_at_epoch = NULL,
-                         purge_after = NULL, purge_after_epoch = NULL, updated_at = ?1
-                     WHERE asset_id = ?2 AND lifecycle IN ('active', 'trashed')",
-                    params![now_text, asset_id],
-                ),
-            )?;
-            db::map_db(
-                "retention dry run memberships delete",
-                tx.execute(
-                    "DELETE FROM collection_members WHERE asset_id = ?1",
-                    params![asset_id],
-                ),
-            )?;
-            success_count += 1;
-            results.push(PurgeItemResult {
-                asset_id,
-                ok: true,
-                error: None,
-                applied: false,
-                changed: true,
-                status: PurgeItemStatus::WouldPurge,
-                lifecycle: Some(asset.lifecycle_info()),
-            });
-            continue;
-        }
-        let previous_lifecycle = assets::lifecycle_as_str(asset.lifecycle).to_string();
-        let previous_purge_after = asset.purge_after.clone();
-        db::map_db(
-            "retention purge update",
-            tx.execute(
-                "UPDATE assets
-                 SET lifecycle = 'purged', trashed_at = NULL, trashed_at_epoch = NULL,
-                     purge_after = NULL, purge_after_epoch = NULL, updated_at = ?1
-                 WHERE asset_id = ?2 AND lifecycle IN ('active', 'trashed')",
-                params![now_text, asset_id],
-            ),
-        )?;
-        db::map_db(
-            "retention purge memberships delete",
-            tx.execute(
-                "DELETE FROM collection_members WHERE asset_id = ?1",
-                params![asset_id],
-            ),
-        )?;
-        let mut detail = Map::new();
-        detail.insert("asset_id".to_string(), Value::String(asset_id.clone()));
-        detail.insert(
-            "previous_lifecycle".to_string(),
-            Value::String(previous_lifecycle),
-        );
-        if let Some(purge_after) = previous_purge_after {
-            detail.insert("purge_after".to_string(), Value::String(purge_after));
-        }
-        let resource = format!("asset:{asset_id}");
-        store::insert_audit(
-            &tx,
-            &auth.audit_record(
-                &now_text,
-                request_id,
-                METHOD,
-                Some(&resource),
-                "ok",
-                None,
-                Value::Object(detail),
-            ),
-        )
-        .map_err(|error| db::internal_error("audit insert", error))?;
-        store::insert_outbox(
-            &tx,
-            "derived.lifecycle_stats",
-            &json!({ "asset_id": asset_id, "lifecycle": "purged" }),
-            &now_text,
-        )
-        .map_err(|error| db::internal_error("outbox insert", error))?;
-        store::insert_event(
-            &tx,
-            "asset.purged",
-            &now_text,
-            &json!({ "asset_id": asset_id, "reason": "admin_purge" }),
-        )
-        .map_err(|error| db::internal_error("event insert", error))?;
-        any_changed = true;
-        success_count += 1;
-        results.push(PurgeItemResult {
-            asset_id,
-            ok: true,
-            error: None,
-            applied: true,
-            changed: true,
-            status: PurgeItemStatus::Purged,
-            lifecycle: Some(LifecycleInfo {
-                status: LifecycleState::Purged,
-                trashed_at: None,
-                purge_after: None,
-            }),
-        });
-    }
-    let result = PurgeBatchResult {
-        dry_run,
-        items: results,
-        success_count,
-        failure_count,
-        status: if failure_count == 0 {
-            BatchStatus::Succeeded
-        } else if success_count == 0 {
-            BatchStatus::Failed
-        } else {
-            BatchStatus::Partial
-        },
-    };
-    let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+    let outcome = apply_purge_tx(&tx, auth, &items, dry_run, request_id, now, &now_text, None)?;
+    let value = outcome.value;
+    let any_changed = outcome.any_changed;
     let wrote = !dry_run && (any_changed || idempotency_key.is_some());
     if wrote {
         if any_changed {

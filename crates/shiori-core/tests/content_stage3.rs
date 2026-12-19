@@ -388,6 +388,7 @@ fn fill_description(
     client
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: dry_run.then_some(true),
                 atomic: None,
                 items: vec![UpdateMetadataItem {
@@ -2496,6 +2497,7 @@ fn move_assets_placement_uniqueness_conflicts_and_events() {
     admin
         .assets_trash(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: first.asset_id.clone(),
@@ -2661,6 +2663,7 @@ fn lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers() {
     let trash = admin
         .assets_trash(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: asset_a.clone(),
@@ -2720,6 +2723,7 @@ fn lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers() {
     let restore = admin
         .assets_restore(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: asset_a.clone(),
@@ -2765,6 +2769,7 @@ fn lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers() {
     admin
         .assets_trash(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: asset_a.clone(),
@@ -2794,6 +2799,7 @@ fn lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers() {
     let conflict = admin
         .assets_restore(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: asset_a.clone(),
@@ -2822,6 +2828,7 @@ fn lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers() {
     let override_restore = admin
         .assets_restore(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: asset_a.clone(),
@@ -2849,6 +2856,7 @@ fn lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers() {
     let trash_with_placement = admin
         .assets_trash(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: asset_a.clone(),
@@ -2898,6 +2906,7 @@ fn lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers() {
     let purged_restore = admin
         .assets_restore(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: asset_a.clone(),
@@ -2917,6 +2926,7 @@ fn lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers() {
     let purged_trash = admin
         .assets_trash(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: asset_a.clone(),
@@ -3078,6 +3088,7 @@ fn retention_clock_expiry_shared_blob_worker_and_admin_controls() {
     let trashed = admin
         .assets_trash(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![
                     LifecycleItemRequest {
@@ -3744,6 +3755,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
     admin
         .assets_trash(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![LifecycleItemRequest {
                     asset_id: asset.asset_id.clone(),
@@ -4117,6 +4129,7 @@ fn version_change_invalidates_stale_ai_fields_and_keeps_human_values() {
     let human_write = human
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: vec![UpdateMetadataItem {
@@ -4302,6 +4315,7 @@ fn batch_dry_run_simulates_sequential_state_changes() {
     admin
         .assets_trash(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![
                     LifecycleItemRequest {
@@ -4338,6 +4352,7 @@ fn batch_dry_run_simulates_sequential_state_changes() {
     let restore_dry = admin
         .assets_restore(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: Some(true),
                 items: restore_items.clone(),
             },
@@ -4371,6 +4386,7 @@ fn batch_dry_run_simulates_sequential_state_changes() {
     let restore_formal = admin
         .assets_restore(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: restore_items,
             },
@@ -4468,6 +4484,7 @@ fn batch_dry_run_simulates_sequential_state_changes() {
     admin
         .assets_trash(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: vec![
                     LifecycleItemRequest {
@@ -4502,6 +4519,7 @@ fn batch_dry_run_simulates_sequential_state_changes() {
     let occupancy_dry = admin
         .assets_restore(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: Some(true),
                 items: occupancy_items.clone(),
             },
@@ -4527,6 +4545,7 @@ fn batch_dry_run_simulates_sequential_state_changes() {
     let occupancy_formal = admin
         .assets_restore(
             &LifecycleBatchParams {
+                approval_id: None,
                 dry_run: None,
                 items: occupancy_items,
             },
@@ -4581,6 +4600,7 @@ fn batch_dry_run_simulates_sequential_state_changes() {
     let meta_dry = admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: Some(true),
                 atomic: None,
                 items: metadata_items.clone(),
@@ -4610,6 +4630,7 @@ fn batch_dry_run_simulates_sequential_state_changes() {
     let meta_formal = admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: metadata_items,
@@ -4670,6 +4691,7 @@ fn batch_dry_run_simulates_sequential_state_changes() {
     let normal_dry = admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: Some(true),
                 atomic: None,
                 items: normal_items.clone(),
@@ -4687,6 +4709,7 @@ fn batch_dry_run_simulates_sequential_state_changes() {
     let normal_formal = admin
         .assets_update_metadata(
             &UpdateMetadataParams {
+                approval_id: None,
                 dry_run: None,
                 atomic: None,
                 items: normal_items,
