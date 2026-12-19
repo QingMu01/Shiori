@@ -1,0 +1,157 @@
+/**
+ * Event cursor poller: the single place that reads `events.read`. It advances
+ * the cursor, detects gaps and turns delivered events into per-domain
+ * "invalidation generations" that views watch to re-read their own read models.
+ */
+
+import { reactive } from "vue";
+
+import { api } from "../core/api.ts";
+import { addImpact, applyEventPage, emptyImpact, type EventImpact } from "../core/eventCursor.ts";
+import { normalizeError } from "../core/transport.ts";
+import type { ApiError, Event } from "../core/types.ts";
+
+export const POLL_INTERVAL_MS = 2000;
+export const PAGE_LIMIT = 200;
+const RING_SIZE = 300;
+const MAX_PAGES_PER_CYCLE = 50;
+
+export interface EventsState {
+  running: boolean;
+  inFlight: boolean;
+  afterSeq: number;
+  latestSeq: number;
+  oldestAvailableSeq: number;
+  hasMore: boolean;
+  /** Total invalidation generation (every gap bumps it). */
+  generation: number;
+  gapCount: number;
+  /** Per-domain invalidation generations; views re-read when theirs changes. */
+  assets: number;
+  collections: number;
+  sessions: number;
+  jobs: number;
+  polls: number;
+  lastPollAt: string | null;
+  error: ApiError | null;
+  /** Newest events for the live stream, ascending `seq`. */
+  recent: Event[];
+}
+
+function initialState(): EventsState {
+  return {
+    running: false,
+    inFlight: false,
+    afterSeq: 0,
+    latestSeq: 0,
+    oldestAvailableSeq: 0,
+    hasMore: false,
+    generation: 0,
+    gapCount: 0,
+    assets: 0,
+    collections: 0,
+    sessions: 0,
+    jobs: 0,
+    polls: 0,
+    lastPollAt: null,
+    error: null,
+    recent: [],
+  };
+}
+
+export const events = reactive<EventsState>(initialState());
+
+let timer: ReturnType<typeof setTimeout> | null = null;
+
+/** Make every read model stale; used after (re)connecting. */
+export function invalidateAll(): void {
+  events.generation += 1;
+  events.assets += 1;
+  events.collections += 1;
+  events.sessions += 1;
+  events.jobs += 1;
+}
+
+function pushRecent(delivered: Event[]): void {
+  if (delivered.length === 0) return;
+  events.recent.push(...delivered);
+  if (events.recent.length > RING_SIZE) events.recent.splice(0, events.recent.length - RING_SIZE);
+}
+
+function applyImpact(impact: EventImpact): void {
+  if (impact.assets) events.assets += 1;
+  if (impact.collections) events.collections += 1;
+  if (impact.sessions) events.sessions += 1;
+  if (impact.jobs) events.jobs += 1;
+}
+
+async function pollCycle(): Promise<void> {
+  events.inFlight = true;
+  // Impacts are coalesced per cycle so a burst of events re-reads each view once.
+  const impact = emptyImpact();
+  try {
+    for (let page = 0; page < MAX_PAGES_PER_CYCLE; page += 1) {
+      const result = await api.eventsRead({ after_seq: events.afterSeq, limit: PAGE_LIMIT });
+      const step = applyEventPage(
+        { afterSeq: events.afterSeq, generation: events.generation, gapCount: events.gapCount, pages: 1 },
+        result,
+      );
+      events.afterSeq = step.state.afterSeq;
+      events.generation = step.state.generation;
+      events.gapCount = step.state.gapCount;
+      events.latestSeq = result.latest_seq;
+      events.oldestAvailableSeq = result.oldest_available_seq;
+      events.hasMore = result.has_more;
+      addImpact(impact, step.impact);
+      pushRecent(step.events);
+      if (step.gap) impact.assets = impact.collections = impact.sessions = impact.jobs = true;
+      if (!result.has_more || step.stalled) break;
+    }
+    events.error = null;
+  } catch (error) {
+    events.error = normalizeError(error);
+  } finally {
+    events.inFlight = false;
+    events.polls += 1;
+    events.lastPollAt = new Date().toISOString();
+    applyImpact(impact);
+  }
+}
+
+function schedule(): void {
+  timer = setTimeout(async () => {
+    timer = null;
+    if (!events.running) return;
+    await pollCycle();
+    if (events.running) schedule();
+  }, POLL_INTERVAL_MS);
+}
+
+/**
+ * Start following the stream from `fromSeq` (Core's current `event_seq`).
+ * Everything read before this point is considered stale, so views reload once.
+ */
+export function startEvents(fromSeq: number): void {
+  stopEvents();
+  const fresh = initialState();
+  fresh.afterSeq = Math.max(0, fromSeq);
+  fresh.latestSeq = Math.max(0, fromSeq);
+  fresh.running = true;
+  Object.assign(events, fresh);
+  invalidateAll();
+  schedule();
+}
+
+export function stopEvents(): void {
+  events.running = false;
+  if (timer !== null) {
+    clearTimeout(timer);
+    timer = null;
+  }
+}
+
+/** Fetch the current tail position when `server.info` does not carry it. */
+export async function latestEventSeq(): Promise<number> {
+  const result = await api.eventsRead({ after_seq: 0, limit: 1 });
+  return result.latest_seq;
+}

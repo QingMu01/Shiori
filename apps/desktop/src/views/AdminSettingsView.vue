@@ -1,0 +1,57 @@
+<script setup lang="ts">
+import { computed, ref } from "vue";
+
+import SettingsAnalysis from "../components/settings/SettingsAnalysis.vue";
+import SettingsControlledTerms from "../components/settings/SettingsControlledTerms.vue";
+import SettingsFieldPolicies from "../components/settings/SettingsFieldPolicies.vue";
+import SettingsImportRoots from "../components/settings/SettingsImportRoots.vue";
+import SettingsProviders from "../components/settings/SettingsProviders.vue";
+import SettingsTagPromotion from "../components/settings/SettingsTagPromotion.vue";
+
+type Section = "analysis" | "providers" | "field_policy" | "tag_promotion" | "terms" | "roots";
+
+const SECTIONS: readonly { id: Section; label: string; hint: string }[] = [
+  { id: "analysis", label: "分析与任务策略", hint: "时区、日预算、并发上限与四类任务的触发方式、时间窗、提供方和外发授权" },
+  { id: "providers", label: "提供方", hint: "模型提供方的端点、模型、能力与费用；只涉及密钥环境变量名" },
+  { id: "field_policy", label: "字段策略", hint: "描述性字段开放或受限，以及允许写入的主体类型" },
+  { id: "tag_promotion", label: "标签晋升", hint: "自动晋升策略、晋升记录与按批次回滚" },
+  { id: "terms", label: "受控词表", hint: "规范名与别名的归一化映射" },
+  { id: "roots", label: "导入根", hint: "允许导入引用的白名单目录" },
+];
+
+const active = ref<Section>("analysis");
+const current = computed(() => SECTIONS.find((section) => section.id === active.value));
+</script>
+
+<template>
+  <div class="mx-auto flex max-w-6xl flex-col gap-4">
+    <div class="alert alert-warning alert-soft text-sm">
+      <div>
+        <div class="font-medium">受保护的管理入口</div>
+        桌面窗口通过管理员通道调用 <code class="rounded bg-base-200 px-1">admin.*</code> 方法：这里的每项修改都会写入审计，并对所有 AI 会话立即生效。
+      </div>
+    </div>
+
+    <div role="tablist" class="tabs-box tabs tabs-sm w-full">
+      <button
+        v-for="section in SECTIONS"
+        :key="section.id"
+        type="button"
+        role="tab"
+        class="tab"
+        :class="{ 'tab-active': active === section.id }"
+        @click="active = section.id"
+      >
+        {{ section.label }}
+      </button>
+    </div>
+    <div class="text-xs text-base-content/60">{{ current?.hint }}</div>
+
+    <SettingsAnalysis v-if="active === 'analysis'" />
+    <SettingsProviders v-else-if="active === 'providers'" />
+    <SettingsFieldPolicies v-else-if="active === 'field_policy'" />
+    <SettingsTagPromotion v-else-if="active === 'tag_promotion'" />
+    <SettingsControlledTerms v-else-if="active === 'terms'" />
+    <SettingsImportRoots v-else />
+  </div>
+</template>

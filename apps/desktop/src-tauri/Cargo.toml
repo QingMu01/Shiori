@@ -15,3 +15,12 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 # Keep the same major/minor as @tauri-apps/api; the Tauri CLI verifies this alignment.
 tauri = { version = "~2.12.4", features = [] }
+# Same versions the other workspace crates use; the shell only talks to Core
+# through shiori-api and never depends on shiori-core.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+shiori-api = { path = "../../../crates/shiori-api" }
+
+[target.'cfg(unix)'.dependencies]
+# Same uid lookup the CLI uses for the default runtime directory.
+libc = "0.2.191"

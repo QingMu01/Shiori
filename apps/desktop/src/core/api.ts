@@ -1,0 +1,144 @@
+/**
+ * Typed, deliberately thin wrappers over the whitelisted Core methods.
+ * Params are forwarded exactly as given: validation, permissions and conflict
+ * handling belong to Core, and the returned errors are shown as-is.
+ */
+
+import type { CoreMethod } from "./methods.ts";
+import { coreRequest, type ConnectResult, coreConnect, coreDisconnect } from "./transport.ts";
+import type {
+  AdminServerInfo,
+  AnalysisBatchParams,
+  AnalysisBatchPreviewResult,
+  AnalysisBatchSubmitResult,
+  AnalysisCoverageResult,
+  AnalysisPolicy,
+  AnalysisSettings,
+  AnalysisUsageResult,
+  AssetsGetResult,
+  AuditReadResult,
+  CollectionsListResult,
+  CollectionsUpdateResult,
+  ControlledTerm,
+  EventsReadResult,
+  FacetsListResult,
+  FieldPolicy,
+  GcResult,
+  ImportRootInfo,
+  IssueSessionResult,
+  JobsListResult,
+  JobView,
+  Params,
+  PreviewManifest,
+  PreviewReadResult,
+  ProviderInfo,
+  RevertMetadataParams,
+  ReviewMetadataParams,
+  ReviewMetadataResult,
+  SearchResult,
+  ServerInfo,
+  SessionListResult,
+  SessionResult,
+  SessionWhoAmIResult,
+  TagPromotion,
+  TagPromotionPolicy,
+  UpdateMetadataParams,
+  UpdateMetadataResult,
+} from "./types.ts";
+
+function call<T>(method: CoreMethod, params: Params = {}, idempotencyKey?: string): Promise<T> {
+  return coreRequest<T>({ method, params, idempotencyKey });
+}
+
+export const api = {
+  connect: (runtimeDir?: string): Promise<ConnectResult> => coreConnect(runtimeDir),
+  disconnect: (): Promise<void> => coreDisconnect(),
+
+  serverInfo: (): Promise<ServerInfo> => call("server.info"),
+  sessionInfo: (): Promise<SessionWhoAmIResult> => call("session.info"),
+  eventsRead: (params: Params): Promise<EventsReadResult> => call("events.read", params),
+
+  assetsGet: (params: Params): Promise<AssetsGetResult> => call("assets.get", params),
+  assetsSearch: (params: Params): Promise<SearchResult> => call("assets.search", params),
+  facetsList: (params: Params = {}): Promise<FacetsListResult> => call("facets.list", params),
+  updateMetadata: (params: UpdateMetadataParams, key?: string): Promise<UpdateMetadataResult> =>
+    call("assets.update_metadata", params, key),
+  revertMetadata: (params: RevertMetadataParams, key?: string): Promise<UpdateMetadataResult> =>
+    call("assets.revert_metadata", params, key),
+  reviewMetadata: (params: ReviewMetadataParams, key?: string): Promise<ReviewMetadataResult> =>
+    call("assets.review_metadata", params, key),
+
+  collectionsList: (params: Params = {}): Promise<CollectionsListResult> =>
+    call("collections.list", params),
+  collectionsUpdate: (params: Params, key?: string): Promise<CollectionsUpdateResult> =>
+    call("collections.update", params, key),
+
+  previewsGet: (params: Params): Promise<PreviewManifest> => call("previews.get", params),
+  previewsRead: (previewId: string): Promise<PreviewReadResult> =>
+    call("previews.read", { preview_id: previewId }),
+
+  jobsGet: (jobId: string): Promise<JobView> => call("jobs.get", { job_id: jobId }),
+  jobsList: (params: Params = {}): Promise<JobsListResult> => call("jobs.list", params),
+
+  analysisCoverage: (params: Params = {}): Promise<AnalysisCoverageResult> =>
+    call("analysis.coverage", params),
+  adminServerInfo: (): Promise<AdminServerInfo> => call("admin.server.info"),
+
+  adminSessionIssue: (params: Params): Promise<IssueSessionResult> => call("admin.session.issue", params),
+  adminSessionList: (params: Params = {}): Promise<SessionListResult> => call("admin.session.list", params),
+  adminSessionRefresh: (params: Params, key: string): Promise<SessionResult> =>
+    call("admin.session.refresh", params, key),
+  adminSessionSetTier: (params: Params, key: string): Promise<SessionResult> =>
+    call("admin.session.set_tier", params, key),
+  adminSessionRevoke: (params: Params, key: string): Promise<{ session_id: string; revoked_at: string }> =>
+    call("admin.session.revoke", params, key),
+
+  adminImportRootList: (): Promise<{ roots: ImportRootInfo[] }> => call("admin.import_root.list"),
+  adminImportRootAdd: (params: Params, key: string): Promise<{ root: ImportRootInfo }> =>
+    call("admin.import_root.add", params, key),
+  adminImportRootRemove: (params: Params, key: string): Promise<{ root_id: string; removed: boolean }> =>
+    call("admin.import_root.remove", params, key),
+
+  adminProviderList: (): Promise<{ providers: ProviderInfo[] }> => call("admin.analysis.provider.list"),
+  adminProviderSet: (params: Params, key: string): Promise<{ provider: ProviderInfo }> =>
+    call("admin.analysis.provider.set", params, key),
+  adminProviderRemove: (params: Params, key: string): Promise<{ provider_id: string; removed: boolean }> =>
+    call("admin.analysis.provider.remove", params, key),
+  adminSettingsGet: (): Promise<AnalysisSettings> => call("admin.analysis.settings.get"),
+  adminSettingsSet: (params: Params, key: string): Promise<AnalysisSettings> =>
+    call("admin.analysis.settings.set", params, key),
+  adminPolicyList: (): Promise<{ policies: AnalysisPolicy[] }> => call("admin.analysis.policy.list"),
+  adminPolicySet: (params: Params, key: string): Promise<AnalysisPolicy> =>
+    call("admin.analysis.policy.set", params, key),
+  adminBatchPreview: (params: AnalysisBatchParams): Promise<AnalysisBatchPreviewResult> =>
+    call("admin.analysis.batch.preview", params),
+  adminBatchSubmit: (params: AnalysisBatchParams, key: string): Promise<AnalysisBatchSubmitResult> =>
+    call("admin.analysis.batch.submit", params, key),
+  adminUsage: (params: Params = {}): Promise<AnalysisUsageResult> => call("admin.analysis.usage", params),
+
+  adminGc: (params: Params, key: string): Promise<GcResult> => call("admin.maintenance.gc", params, key),
+  adminPauseDerived: (key: string): Promise<{ derived_paused: boolean }> =>
+    call("admin.maintenance.pause_derived", {}, key),
+  adminResumeDerived: (key: string): Promise<{ derived_paused: boolean }> =>
+    call("admin.maintenance.resume_derived", {}, key),
+  adminPauseIndex: (key: string): Promise<{ index_paused: boolean }> =>
+    call("admin.maintenance.pause_index", {}, key),
+  adminResumeIndex: (key: string): Promise<{ index_paused: boolean }> =>
+    call("admin.maintenance.resume_index", {}, key),
+
+  adminFieldPolicyList: (): Promise<{ policies: FieldPolicy[] }> => call("admin.field_policy.list"),
+  adminFieldPolicySet: (params: Params, key: string): Promise<FieldPolicy> =>
+    call("admin.field_policy.set", params, key),
+  adminTagPromotionGet: (): Promise<TagPromotionPolicy> => call("admin.tag_promotion.get"),
+  adminTagPromotionSet: (params: Params, key: string): Promise<TagPromotionPolicy> =>
+    call("admin.tag_promotion.set", params, key),
+  adminTagPromotionList: (params: Params = {}): Promise<{ promotions: TagPromotion[] }> =>
+    call("admin.tag_promotion.list", params),
+  adminTagPromotionRevert: (params: Params, key: string): Promise<Params> =>
+    call("admin.tag_promotion.revert", params, key),
+  adminControlledTermsList: (): Promise<{ terms: ControlledTerm[] }> =>
+    call("admin.controlled_terms.list"),
+  adminControlledTermsSet: (params: Params, key: string): Promise<{ term: ControlledTerm }> =>
+    call("admin.controlled_terms.set", params, key),
+  adminAuditRead: (params: Params = {}): Promise<AuditReadResult> => call("admin.audit.read", params),
+};
