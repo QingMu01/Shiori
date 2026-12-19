@@ -11,20 +11,32 @@ use shiori_api::{
     AnalysisBatchPreviewResult, AnalysisBatchSubmitResult, AnalysisCoverageParams,
     AnalysisCoverageResult, AnalysisPolicy, AnalysisPolicyListResult, AnalysisProviderKind,
     AnalysisTrigger, AnalysisUsageParams, AnalysisUsageResult, AnalysisWindow, ApiClient,
-    AssetClass, AuditOutcome, AuditReadParams, AuditReadResult, CapabilityTier, ClientError,
-    CollectionOperation, CollectionOperationKind, CollectionsListParams, CollectionsListResult,
-    CollectionsUpdateParams, CollectionsUpdateResult, ControlledTermSetParams, FieldPolicyMode,
-    FieldPolicySetParams, GetAnalysisPolicyParams, GetFieldPolicyParams, GetJobParams,
-    ImportCommitParams, ImportCommitResult, ImportPlanResult, IssueSessionParams, JobKind,
-    JobStatus, JobView, JobsListParams, JobsListResult, MetadataUpdateMode, PreviewBackground,
-    PreviewKind, PreviewManifest, PreviewReadParams, PreviewReadResult, PreviewsGetParams,
-    PrincipalKind, PrincipalRef, RefreshSessionParams, RemoveAnalysisProviderParams,
-    RemoveImportRootParams, RevertMetadataItem, RevertMetadataParams, ReviewItemStatus,
+    AssetClass, AssetGetRequest, AssetView, AssetsGetParams, AuditOutcome, AuditReadParams,
+    AuditReadResult, CapabilityTier, ClientError, CollectionOperation, CollectionOperationKind,
+    CollectionsListParams, CollectionsListResult, CollectionsUpdateParams, CollectionsUpdateResult,
+    ControlledTermSetParams, CreateUploadSessionParams, DetectFrameStructureParams,
+    DetectFrameStructureResult, FieldPolicyMode, FieldPolicySetParams, FileSpec,
+    FrameStructureCandidateSource, FrameStructureDiff, FrameStructureMode, FrameStructureSpec,
+    FrameStructureSummary, GetAnalysisPolicyParams, GetFieldPolicyParams, GetJobParams,
+    ImportCommitParams, ImportCommitResult, ImportManifest, ImportPlanParams, ImportPlanResult,
+    ImportPreviewOptions, IssueSessionParams, JobKind, JobStatus, JobView, JobsListParams,
+    JobsListResult, LifecycleBatchParams, LifecycleBatchResult, LifecycleItemRequest,
+    LifecycleItemStatus, LifecycleState, ListUploadSessionsParams, MachineSuggestions,
+    MetadataUpdateMode, MoveAssetItem, MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult,
+    Placement, PlannedVersion, PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams,
+    PreviewReadResult, PreviewsGetParams, PrincipalKind, PrincipalRef, PurgeBatchResult,
+    PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams, RefreshSessionParams,
+    RemoveAnalysisProviderParams, RemoveImportRootParams, ReplaceContentParams,
+    ReplaceContentResult, RestoreVersionParams, RestoreVersionResult, RestoreVersionStatus,
+    RetentionPolicy, RevertMetadataItem, RevertMetadataParams, ReviewItemStatus,
     ReviewMetadataItem, ReviewMetadataParams, RevokeSessionParams, SessionListParams,
-    SessionStatus, SetAnalysisProviderParams, SetAnalysisSettingsParams, SetTierParams,
+    SessionStatus, SetAnalysisProviderParams, SetAnalysisSettingsParams, SetFrameStructureParams,
+    SetFrameStructureResult, SetFrameStructureStatus, SetRetentionPolicyParams, SetTierParams,
     TagPromotionListParams, TagPromotionListResult, TagPromotionPolicy, TagPromotionRevertParams,
     TagPromotionRevertResult, TagPromotionSetParams, TaskKind, UpdateMetadataItem,
-    UpdateMetadataParams, UpdateMetadataResult,
+    UpdateMetadataParams, UpdateMetadataResult, UploadCancelParams, UploadPutParams,
+    UploadPutResult, UploadSealParams, UploadSessionInfo, UploadSessionStatus, VersionOrigin,
+    VersionView,
 };
 
 #[derive(Parser)]
@@ -55,10 +67,25 @@ enum Commands {
         #[command(subcommand)]
         command: ImportRootCommands,
     },
-    /// Plan and commit imports from an authorized root
+    /// Plan and commit imports from an authorized root or upload session
     Import {
         #[command(subcommand)]
         command: ImportCommands,
+    },
+    /// Manage controlled upload sessions
+    Upload {
+        #[command(subcommand)]
+        command: UploadCommands,
+    },
+    /// Inspect and modify asset content, placement and lifecycle
+    Asset {
+        #[command(subcommand)]
+        command: AssetCommands,
+    },
+    /// Read or update trash retention and purge assets early
+    Retention {
+        #[command(subcommand)]
+        command: RetentionCommands,
     },
     /// Inspect background jobs
     Job {
@@ -458,10 +485,22 @@ enum ImportRootCommands {
 enum ImportCommands {
     /// Validate a manifest, render draft previews and create an import draft
     Plan {
-        #[arg(long)]
-        root_id: String,
+        #[arg(
+            long,
+            conflicts_with = "upload_id",
+            required_unless_present = "upload_id"
+        )]
+        root_id: Option<String>,
+        #[arg(long, conflicts_with = "root_id", required_unless_present = "root_id")]
+        upload_id: Option<String>,
         #[arg(long, value_name = "FILE")]
         manifest: PathBuf,
+        #[arg(long, value_name = "checkerboard|light|dark")]
+        preview_background: Option<String>,
+        #[arg(long)]
+        preview_columns: Option<u32>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
     },
     /// Commit a planned import draft as an asynchronous job
     Commit {
@@ -470,6 +509,206 @@ enum ImportCommands {
         /// Wait for the import job to reach a terminal state
         #[arg(long)]
         wait: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum UploadCommands {
+    /// Open a controlled upload session bound to an active data session
+    Create {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long, value_name = "PATH")]
+        target_placement: Option<String>,
+        #[arg(long)]
+        ttl_seconds: Option<u64>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// List upload sessions
+    List {
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long, value_name = "open|sealed|consumed|cancelled")]
+        status: Option<String>,
+    },
+    /// Upload a local file into an open upload session
+    Put {
+        #[arg(long)]
+        upload_id: String,
+        #[arg(long, value_name = "RELATIVE")]
+        path: String,
+        #[arg(long, value_name = "FILE")]
+        file: PathBuf,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Seal an upload session and hash its files
+    Seal {
+        #[arg(long)]
+        upload_id: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Cancel an upload session and remove staged files
+    Cancel {
+        #[arg(long)]
+        upload_id: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AssetCommands {
+    /// Show one asset with its current or selected version
+    Get {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        version_id: Option<String>,
+        #[arg(long)]
+        include_suggestions: bool,
+    },
+    /// Detect frame structure candidates for a source image
+    Detect {
+        #[arg(
+            long,
+            conflicts_with = "upload_id",
+            required_unless_present = "upload_id"
+        )]
+        root_id: Option<String>,
+        #[arg(long, conflicts_with = "root_id", required_unless_present = "root_id")]
+        upload_id: Option<String>,
+        #[arg(long)]
+        source: String,
+    },
+    /// Replace an asset's content and create a new version
+    ReplaceContent {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        expected_version: String,
+        #[arg(
+            long,
+            conflicts_with = "upload_id",
+            required_unless_present = "upload_id"
+        )]
+        root_id: Option<String>,
+        #[arg(long, conflicts_with = "root_id", required_unless_present = "root_id")]
+        upload_id: Option<String>,
+        #[arg(long)]
+        source: String,
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        files: Option<String>,
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        frame_structure: Option<String>,
+        #[arg(long)]
+        reuse_frame_structure: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Replace an asset version's frame structure
+    SetFrameStructure {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        expected_version: String,
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        frame_structure: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Restore an historical version as a new current version
+    RestoreVersion {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        expected_version: String,
+        #[arg(long)]
+        version_id: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Move assets to new placements
+    Move {
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        items: Option<String>,
+        #[arg(long)]
+        asset_id: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        placement: Option<String>,
+        #[arg(long)]
+        expected_version: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        expected_placement: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Move assets to the trash
+    #[command(alias = "delete")]
+    Trash {
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        items: Option<String>,
+        #[arg(long)]
+        asset_id: Option<String>,
+        #[arg(long)]
+        expected_version: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Restore assets from the trash
+    Restore {
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        items: Option<String>,
+        #[arg(long)]
+        asset_id: Option<String>,
+        #[arg(long)]
+        expected_version: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        placement: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RetentionCommands {
+    /// Show the current trash retention policy
+    Get,
+    /// Set the trash retention period in seconds
+    Set {
+        #[arg(long)]
+        trash_retention_seconds: u64,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Purge assets immediately, bypassing trash retention
+    Purge {
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        items: Option<String>,
+        #[arg(long)]
+        asset_id: Option<String>,
+        #[arg(long)]
+        expected_version: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
     },
 }
 
@@ -757,13 +996,34 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
             }
         },
         Commands::Import { command } => match command {
-            ImportCommands::Plan { root_id, manifest } => {
-                cmd_import_plan(&runtime_dir, cli.json, root_id, manifest)
-            }
-            ImportCommands::Commit { draft_id, wait } => {
-                cmd_import_commit(&runtime_dir, cli.json, draft_id, wait)
-            }
+            ImportCommands::Plan {
+                root_id,
+                upload_id,
+                manifest,
+                preview_background,
+                preview_columns,
+                idempotency_key,
+            } => cmd_import_plan(
+                &runtime_dir,
+                cli.json,
+                ImportPlanArgs {
+                    root_id,
+                    upload_id,
+                    manifest,
+                    preview_background,
+                    preview_columns,
+                    idempotency_key,
+                },
+            ),
+            ImportCommands::Commit {
+                draft_id,
+                wait,
+                idempotency_key,
+            } => cmd_import_commit(&runtime_dir, cli.json, draft_id, wait, idempotency_key),
         },
+        Commands::Upload { command } => cmd_upload(&runtime_dir, cli.json, command),
+        Commands::Asset { command } => cmd_asset(&runtime_dir, cli.json, command),
+        Commands::Retention { command } => cmd_retention(&runtime_dir, cli.json, command),
         Commands::Job { command } => match command {
             JobCommands::Get { job_id } => cmd_job_get(&runtime_dir, cli.json, job_id),
             JobCommands::List {
@@ -1563,26 +1823,56 @@ fn cmd_import_root_remove(
     Ok(())
 }
 
+struct ImportPlanArgs {
+    root_id: Option<String>,
+    upload_id: Option<String>,
+    manifest: PathBuf,
+    preview_background: Option<String>,
+    preview_columns: Option<u32>,
+    idempotency_key: Option<String>,
+}
+
 fn cmd_import_plan(
     runtime_dir: &Path,
     json_output: bool,
-    root_id: String,
-    manifest_path: PathBuf,
+    args: ImportPlanArgs,
 ) -> Result<(), CliError> {
-    let manifest_bytes = fs::read(&manifest_path).map_err(|error| {
+    let manifest_bytes = fs::read(&args.manifest).map_err(|error| {
         CliError::new(format!(
             "failed to read manifest {}: {error}",
-            manifest_path.display()
+            args.manifest.display()
         ))
     })?;
-    let manifest: Value = serde_json::from_slice(&manifest_bytes)
+    let manifest: ImportManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|error| CliError::new(format!("manifest is not valid JSON: {error}")))?;
+    let preview_background = args
+        .preview_background
+        .as_deref()
+        .map(parse_preview_background)
+        .transpose()?;
+    let preview_options = if preview_background.is_some() || args.preview_columns.is_some() {
+        Some(ImportPreviewOptions {
+            background: preview_background,
+            columns: args.preview_columns,
+        })
+    } else {
+        None
+    };
+    let (root_id, upload_id) = source_selector_parts(args.root_id, args.upload_id)?;
+    let params = ImportPlanParams {
+        root_id,
+        upload_id,
+        manifest,
+        preview_options,
+    };
+    let params_value = serde_json::to_value(&params)
+        .map_err(|error| CliError::new(format!("request encode failed: {error}")))?;
     let mut client = admin_client(runtime_dir)?;
     let value = client
         .call_value(
             "assets.import.plan",
-            json!({ "root_id": root_id, "manifest": manifest }),
-            None,
+            params_value,
+            args.idempotency_key.as_deref(),
         )
         .map_err(|error| CliError::new(client_error_message(error)))?;
     let result: ImportPlanResult = serde_json::from_value(value.clone())
@@ -1611,12 +1901,17 @@ fn cmd_import_plan(
                 }
                 if let Some(draft) = &item.draft {
                     println!(
-                        "        {} sha={} bytes={} slots={} sequences={}",
+                        "        {} sha={} bytes={} placement={} slots={} sequences={}",
                         asset_class_name(draft.asset_class),
                         draft.source_sha256,
                         draft.size_bytes,
+                        draft.placement.path,
                         draft.frame_structure_summary.slot_count,
                         draft.sequences.len()
+                    );
+                    println!(
+                        "        frame {}",
+                        frame_structure_summary_text(&draft.frame_structure_summary)
                     );
                     for preview in &draft.draft_previews {
                         println!(
@@ -1686,10 +1981,11 @@ fn cmd_import_commit(
     json_output: bool,
     draft_id: String,
     wait: bool,
+    idempotency_key: Option<String>,
 ) -> Result<(), CliError> {
     let mut client = admin_client(runtime_dir)?;
     let result: ImportCommitResult = client
-        .assets_import_commit(&ImportCommitParams { draft_id }, None)
+        .assets_import_commit(&ImportCommitParams { draft_id }, idempotency_key.as_deref())
         .map_err(|error| CliError::new(client_error_message(error)))?;
     if wait {
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -3589,6 +3885,1065 @@ fn cmd_job_list(
         }
         if let Some(cursor) = &result.next_cursor {
             println!("Next cursor: {cursor}");
+        }
+    }
+    Ok(())
+}
+
+fn source_selector_parts(
+    root_id: Option<String>,
+    upload_id: Option<String>,
+) -> Result<(Option<String>, Option<String>), CliError> {
+    match (root_id, upload_id) {
+        (Some(root_id), None) => Ok((Some(root_id), None)),
+        (None, Some(upload_id)) => Ok((None, Some(upload_id))),
+        _ => Err(CliError::with_code(
+            "exactly one of --root-id or --upload-id is required",
+            2,
+        )),
+    }
+}
+
+fn upload_session_status_name(status: UploadSessionStatus) -> &'static str {
+    match status {
+        UploadSessionStatus::Open => "open",
+        UploadSessionStatus::Sealed => "sealed",
+        UploadSessionStatus::Consumed => "consumed",
+        UploadSessionStatus::Cancelled => "cancelled",
+    }
+}
+
+fn parse_upload_session_status(text: &str) -> Result<UploadSessionStatus, CliError> {
+    match text {
+        "open" => Ok(UploadSessionStatus::Open),
+        "sealed" => Ok(UploadSessionStatus::Sealed),
+        "consumed" => Ok(UploadSessionStatus::Consumed),
+        "cancelled" => Ok(UploadSessionStatus::Cancelled),
+        other => Err(CliError::with_code(
+            format!(
+                "invalid upload session status `{other}` (expected open, sealed, consumed or cancelled)"
+            ),
+            2,
+        )),
+    }
+}
+
+fn frame_structure_candidate_source_name(source: FrameStructureCandidateSource) -> &'static str {
+    match source {
+        FrameStructureCandidateSource::AtlasDescription => "atlas_description",
+        FrameStructureCandidateSource::Detected => "detected",
+        FrameStructureCandidateSource::Single => "single",
+    }
+}
+
+fn frame_structure_mode_name(mode: FrameStructureMode) -> &'static str {
+    match mode {
+        FrameStructureMode::Single => "single",
+        FrameStructureMode::Grid => "grid",
+        FrameStructureMode::Explicit => "explicit",
+        FrameStructureMode::Files => "files",
+    }
+}
+
+fn lifecycle_state_name(state: LifecycleState) -> &'static str {
+    match state {
+        LifecycleState::Active => "active",
+        LifecycleState::Trashed => "trashed",
+        LifecycleState::Purged => "purged",
+    }
+}
+
+fn lifecycle_item_status_name(status: LifecycleItemStatus) -> &'static str {
+    match status {
+        LifecycleItemStatus::Trashed => "trashed",
+        LifecycleItemStatus::WouldTrash => "would_trash",
+        LifecycleItemStatus::Restored => "restored",
+        LifecycleItemStatus::WouldRestore => "would_restore",
+        LifecycleItemStatus::Unchanged => "unchanged",
+        LifecycleItemStatus::Failed => "failed",
+    }
+}
+
+fn move_item_status_name(status: MoveAssetItemStatus) -> &'static str {
+    match status {
+        MoveAssetItemStatus::Moved => "moved",
+        MoveAssetItemStatus::WouldMove => "would_move",
+        MoveAssetItemStatus::Unchanged => "unchanged",
+        MoveAssetItemStatus::WouldUnchanged => "would_unchanged",
+        MoveAssetItemStatus::Failed => "failed",
+    }
+}
+
+fn set_frame_structure_status_name(status: SetFrameStructureStatus) -> &'static str {
+    match status {
+        SetFrameStructureStatus::Updated => "updated",
+        SetFrameStructureStatus::WouldUpdate => "would_update",
+        SetFrameStructureStatus::Unchanged => "unchanged",
+        SetFrameStructureStatus::WouldUnchanged => "would_unchanged",
+    }
+}
+
+fn restore_version_status_name(status: RestoreVersionStatus) -> &'static str {
+    match status {
+        RestoreVersionStatus::Restored => "restored",
+        RestoreVersionStatus::WouldRestore => "would_restore",
+        RestoreVersionStatus::Unchanged => "unchanged",
+        RestoreVersionStatus::WouldUnchanged => "would_unchanged",
+    }
+}
+
+fn purge_item_status_name(status: PurgeItemStatus) -> &'static str {
+    match status {
+        PurgeItemStatus::Purged => "purged",
+        PurgeItemStatus::WouldPurge => "would_purge",
+        PurgeItemStatus::Failed => "failed",
+    }
+}
+
+fn version_origin_name(origin: VersionOrigin) -> &'static str {
+    match origin {
+        VersionOrigin::Import => "import",
+        VersionOrigin::ReplaceContent => "replace_content",
+        VersionOrigin::Restore => "restore",
+        VersionOrigin::StructureUpdate => "structure_update",
+    }
+}
+
+fn frame_structure_summary_text(summary: &FrameStructureSummary) -> String {
+    let mut parts = vec![format!(
+        "mode={} slot_count={} empty_slot_count={}",
+        frame_structure_mode_name(summary.mode),
+        summary.slot_count,
+        summary.empty_slot_count
+    )];
+    if let (Some(width), Some(height)) = (summary.cell_width, summary.cell_height) {
+        parts.push(format!("cell={width}x{height}"));
+    }
+    if let Some(count) = summary.playback_frame_count {
+        parts.push(format!("playback_frame_count={count}"));
+    }
+    if let Some(fps) = summary.fps {
+        parts.push(format!("fps={fps}"));
+    }
+    if let Some(total) = summary.total_duration_ms {
+        parts.push(format!("total_duration_ms={total}"));
+    }
+    if let Some(loop_play) = summary.loop_play {
+        parts.push(format!("loop={loop_play}"));
+    }
+    if let Some(default_sequence) = &summary.default_sequence {
+        parts.push(format!("default_sequence={default_sequence}"));
+    }
+    parts.join(" ")
+}
+
+fn frame_structure_diff_text(diff: &FrameStructureDiff) -> String {
+    let frame_keys_added = serde_json::to_string(&diff.frame_keys_added).unwrap_or_default();
+    let frame_keys_removed = serde_json::to_string(&diff.frame_keys_removed).unwrap_or_default();
+    let frames_changed = serde_json::to_string(&diff.frames_changed).unwrap_or_default();
+    let sequences_added = serde_json::to_string(&diff.sequences_added).unwrap_or_default();
+    let sequences_removed = serde_json::to_string(&diff.sequences_removed).unwrap_or_default();
+    let sequences_changed = serde_json::to_string(&diff.sequences_changed).unwrap_or_default();
+    format!(
+        "changed={} mode_changed={} grid_changed={} frame_keys_added={frame_keys_added} frame_keys_removed={frame_keys_removed} frames_changed={frames_changed} frames_reordered={} sequences_added={sequences_added} sequences_removed={sequences_removed} sequences_changed={sequences_changed}",
+        diff.changed, diff.mode_changed, diff.grid_changed, diff.frames_reordered
+    )
+}
+
+fn print_version_brief(version: &VersionView) {
+    println!(
+        "Version: {} number={} origin={}",
+        version.version_id,
+        version.version_number,
+        version_origin_name(version.origin)
+    );
+    println!(
+        "Frame: {}",
+        frame_structure_summary_text(&version.frame_structure_summary)
+    );
+}
+
+fn print_plan_human(plan: &PlannedVersion) {
+    println!(
+        "Plan: class={} files={} {}",
+        asset_class_name(plan.asset_class),
+        plan.file_refs.len(),
+        frame_structure_summary_text(&plan.frame_structure_summary)
+    );
+}
+
+fn print_asset_human(asset: &AssetView, suggestions: Option<&MachineSuggestions>) {
+    println!("Asset: {}", asset.asset_id);
+    println!("Class: {}", asset_class_name(asset.asset_class));
+    println!(
+        "Lifecycle: {}",
+        lifecycle_state_name(asset.lifecycle.status)
+    );
+    if let Some(trashed_at) = &asset.lifecycle.trashed_at {
+        println!("Trashed at: {trashed_at}");
+    }
+    if let Some(purge_after) = &asset.lifecycle.purge_after {
+        println!("Purge after: {purge_after}");
+    }
+    println!("Placement: {}", asset.placement.path);
+    println!("Current version: {}", asset.current_version_id);
+    println!("Selected version: {}", asset.selected_version_id);
+    println!("Metadata revision: {}", asset.metadata_revision);
+    print_version_brief(&asset.version);
+    println!("Files: {}", asset.version.file_refs.len());
+    if let Some(suggestions) = suggestions {
+        println!(
+            "Suggestions: {}",
+            serde_json::to_string(suggestions).unwrap_or_default()
+        );
+    }
+}
+
+fn print_upload_session_human(info: &UploadSessionInfo) {
+    println!("upload_id={}", info.upload_id);
+    println!("session_id={}", info.session_id);
+    println!("status={}", upload_session_status_name(info.status));
+    println!("target_placement={}", info.target_placement.path);
+    println!("created_at={}", info.created_at);
+    println!("expires_at={}", info.expires_at);
+    if let Some(sealed_at) = &info.sealed_at {
+        println!("sealed_at={sealed_at}");
+    }
+    if let Some(consumed_at) = &info.consumed_at {
+        println!("consumed_at={consumed_at}");
+    }
+    println!("files={}", info.files.len());
+    for file in &info.files {
+        println!(
+            "  path={} size_bytes={} sha256={}",
+            file.path,
+            file.size_bytes,
+            file.sha256.as_deref().unwrap_or("-")
+        );
+    }
+}
+
+fn encode_base64_std(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let value = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | chunk[2] as u32;
+        output.push(TABLE[((value >> 18) & 63) as usize] as char);
+        output.push(TABLE[((value >> 12) & 63) as usize] as char);
+        output.push(TABLE[((value >> 6) & 63) as usize] as char);
+        output.push(TABLE[(value & 63) as usize] as char);
+    }
+    match remainder.len() {
+        1 => {
+            let value = (remainder[0] as u32) << 16;
+            output.push(TABLE[((value >> 18) & 63) as usize] as char);
+            output.push(TABLE[((value >> 12) & 63) as usize] as char);
+            output.push('=');
+            output.push('=');
+        }
+        2 => {
+            let value = ((remainder[0] as u32) << 16) | ((remainder[1] as u32) << 8);
+            output.push(TABLE[((value >> 18) & 63) as usize] as char);
+            output.push(TABLE[((value >> 12) & 63) as usize] as char);
+            output.push(TABLE[((value >> 6) & 63) as usize] as char);
+            output.push('=');
+        }
+        _ => {}
+    }
+    output
+}
+
+fn upload_chunk_idempotency_key(base: &str, index: usize) -> String {
+    let suffix = format!("-chunk-{index}");
+    let max_prefix = 128usize.saturating_sub(suffix.chars().count());
+    let prefix: String = base.chars().take(max_prefix).collect();
+    format!("{prefix}{suffix}")
+}
+
+fn parse_files_arg(raw: &str) -> Result<Vec<FileSpec>, CliError> {
+    load_items_value(raw, "files", "files")?
+        .into_iter()
+        .map(|value| {
+            serde_json::from_value::<FileSpec>(value)
+                .map_err(|error| CliError::new(format!("invalid file spec: {error}")))
+        })
+        .collect()
+}
+
+fn parse_frame_structure_arg(raw: &str) -> Result<FrameStructureSpec, CliError> {
+    let value = load_json_or_file(raw, "frame structure")?;
+    serde_json::from_value::<FrameStructureSpec>(value)
+        .map_err(|error| CliError::new(format!("invalid frame structure: {error}")))
+}
+
+fn cmd_upload(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: UploadCommands,
+) -> Result<(), CliError> {
+    const UPLOAD_CHUNK_BYTES: usize = 2_000_000;
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        UploadCommands::Create {
+            session_id,
+            target_placement,
+            ttl_seconds,
+            idempotency_key,
+        } => {
+            let params = CreateUploadSessionParams {
+                session_id,
+                target_placement: target_placement.map(|path| Placement { path }),
+                ttl_seconds,
+            };
+            let result = client
+                .admin_upload_session_create(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_upload_session_human(&result);
+            }
+        }
+        UploadCommands::List { session_id, status } => {
+            let status = status
+                .as_deref()
+                .map(parse_upload_session_status)
+                .transpose()?;
+            let result = client
+                .admin_upload_session_list(&ListUploadSessionsParams { session_id, status })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else if result.sessions.is_empty() {
+                println!("No upload sessions");
+            } else {
+                for (index, session) in result.sessions.iter().enumerate() {
+                    if index > 0 {
+                        println!();
+                    }
+                    print_upload_session_human(session);
+                }
+            }
+        }
+        UploadCommands::Put {
+            upload_id,
+            path,
+            file,
+            idempotency_key,
+        } => {
+            let bytes = fs::read(&file).map_err(|error| {
+                CliError::new(format!(
+                    "failed to read upload file {}: {error}",
+                    file.display()
+                ))
+            })?;
+            if bytes.is_empty() {
+                return Err(CliError::new("upload file must not be empty"));
+            }
+            let mut offset = 0u64;
+            let mut last: Option<UploadPutResult> = None;
+            for (index, chunk) in bytes.chunks(UPLOAD_CHUNK_BYTES).enumerate() {
+                let chunk_key = idempotency_key
+                    .as_deref()
+                    .map(|base| upload_chunk_idempotency_key(base, index));
+                let result = client
+                    .admin_upload_session_put(
+                        &UploadPutParams {
+                            upload_id: upload_id.clone(),
+                            path: path.clone(),
+                            offset,
+                            data_base64: encode_base64_std(chunk),
+                        },
+                        chunk_key.as_deref(),
+                    )
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                offset = result.received_offset;
+                last = Some(result);
+            }
+            let Some(result) = last else {
+                return Err(CliError::new("upload file must not be empty"));
+            };
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!("upload_id={}", result.upload_id);
+                println!("path={}", result.path);
+                println!("size_bytes={}", result.size_bytes);
+                println!("received_offset={}", result.received_offset);
+            }
+        }
+        UploadCommands::Seal {
+            upload_id,
+            idempotency_key,
+        } => {
+            let result = client
+                .admin_upload_session_seal(
+                    &UploadSealParams { upload_id },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_upload_session_human(&result);
+            }
+        }
+        UploadCommands::Cancel {
+            upload_id,
+            idempotency_key,
+        } => {
+            let result = client
+                .admin_upload_session_cancel(
+                    &UploadCancelParams { upload_id },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_upload_session_human(&result);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_replace_content_human(result: &ReplaceContentResult) {
+    println!("Asset: {}", result.asset_id);
+    println!("Dry run: {}  Applied: {}", result.dry_run, result.applied);
+    println!("Previous version: {}", result.previous_version_id);
+    println!("Current version: {}", result.current_version_id);
+    if let Some(new_version_id) = &result.new_version_id {
+        println!("New version: {new_version_id}");
+    }
+    if let Some(version) = &result.version {
+        print_version_brief(version);
+    }
+    if let Some(plan) = &result.plan {
+        print_plan_human(plan);
+    }
+    for warning in &result.warnings {
+        println!("Warning {}: {}", warning.code, warning.message);
+    }
+}
+
+fn print_frame_structure_detect_human(result: &DetectFrameStructureResult) {
+    println!("Source: {}", result.source);
+    println!("Size: {}x{}", result.source_width, result.source_height);
+    println!("SHA-256: {}", result.source_sha256);
+    println!("Candidates: {}", result.candidates.len());
+    for (index, candidate) in result.candidates.iter().enumerate() {
+        println!(
+            "[{index}] id={} source_kind={} confidence={} label={}",
+            candidate.candidate_id,
+            frame_structure_candidate_source_name(candidate.source_kind),
+            candidate.confidence,
+            candidate.label
+        );
+        println!(
+            "    frame_structure={}",
+            serde_json::to_string(&candidate.frame_structure).unwrap_or_default()
+        );
+        println!(
+            "    summary: {}",
+            frame_structure_summary_text(&candidate.frame_structure_summary)
+        );
+        for warning in &candidate.warnings {
+            println!("    warning {}: {}", warning.code, warning.message);
+        }
+    }
+}
+
+fn print_set_frame_structure_human(result: &SetFrameStructureResult) {
+    println!("Asset: {}", result.asset_id);
+    println!(
+        "Dry run: {}  Applied: {}  Changed: {}",
+        result.dry_run, result.applied, result.changed
+    );
+    println!("Status: {}", set_frame_structure_status_name(result.status));
+    println!("Previous version: {}", result.previous_version_id);
+    println!("Current version: {}", result.current_version_id);
+    if let Some(new_version_id) = &result.new_version_id {
+        println!("New version: {new_version_id}");
+    }
+    if let Some(version) = &result.version {
+        print_version_brief(version);
+    }
+    if let Some(plan) = &result.plan {
+        print_plan_human(plan);
+    }
+    println!("Diff: {}", frame_structure_diff_text(&result.diff));
+    for warning in &result.warnings {
+        println!("Warning {}: {}", warning.code, warning.message);
+    }
+}
+
+fn print_restore_version_human(result: &RestoreVersionResult) {
+    println!("Asset: {}", result.asset_id);
+    println!(
+        "Dry run: {}  Applied: {}  Changed: {}",
+        result.dry_run, result.applied, result.changed
+    );
+    println!("Status: {}", restore_version_status_name(result.status));
+    println!("Previous version: {}", result.previous_version_id);
+    println!("Current version: {}", result.current_version_id);
+    println!("Restored from: {}", result.restored_from_version_id);
+    if let Some(new_version_id) = &result.new_version_id {
+        println!("New version: {new_version_id}");
+    }
+    if let Some(version) = &result.version {
+        print_version_brief(version);
+    }
+    if let Some(plan) = &result.plan {
+        print_plan_human(plan);
+    }
+    for warning in &result.warnings {
+        println!("Warning {}: {}", warning.code, warning.message);
+    }
+}
+
+fn print_move_batch_human(result: &MoveAssetsResult) {
+    println!(
+        "Status: {} (dry_run={}, success={}, failure={})",
+        result.status.as_str(),
+        result.dry_run,
+        result.success_count,
+        result.failure_count
+    );
+    for (index, item) in result.items.iter().enumerate() {
+        let status = move_item_status_name(item.status);
+        if item.ok {
+            let placement = item
+                .placement
+                .as_ref()
+                .map(|placement| placement.path.as_str())
+                .unwrap_or("-");
+            println!(
+                "[{index}] asset={} status={status} applied={} changed={} placement={placement}",
+                item.asset_id, item.applied, item.changed
+            );
+        } else {
+            let error = item
+                .error
+                .as_ref()
+                .map(|error| client_error_message(ClientError::Api(error.clone())))
+                .unwrap_or_else(|| "internal: error".to_string());
+            println!(
+                "[{index}] asset={} status={status} error={error}",
+                item.asset_id
+            );
+        }
+    }
+}
+
+fn print_lifecycle_batch_human(result: &LifecycleBatchResult) {
+    println!(
+        "Status: {} (dry_run={}, success={}, failure={})",
+        result.status.as_str(),
+        result.dry_run,
+        result.success_count,
+        result.failure_count
+    );
+    for (index, item) in result.items.iter().enumerate() {
+        let status = lifecycle_item_status_name(item.status);
+        if item.ok {
+            let mut parts = vec![
+                format!("asset={}", item.asset_id),
+                format!("status={status}"),
+                format!("applied={}", item.applied),
+                format!("changed={}", item.changed),
+            ];
+            if let Some(lifecycle) = &item.lifecycle {
+                parts.push(format!(
+                    "lifecycle={}",
+                    lifecycle_state_name(lifecycle.status)
+                ));
+            }
+            if let Some(purge_after) = item.purge_after.as_deref().or_else(|| {
+                item.lifecycle
+                    .as_ref()
+                    .and_then(|lifecycle| lifecycle.purge_after.as_deref())
+            }) {
+                parts.push(format!("purge_after={purge_after}"));
+            }
+            if let Some(placement) = &item.placement {
+                parts.push(format!("placement={}", placement.path));
+            }
+            println!("[{index}] {}", parts.join(" "));
+        } else {
+            let error = item
+                .error
+                .as_ref()
+                .map(|error| client_error_message(ClientError::Api(error.clone())))
+                .unwrap_or_else(|| "internal: error".to_string());
+            println!(
+                "[{index}] asset={} status={status} error={error}",
+                item.asset_id
+            );
+        }
+    }
+}
+
+fn print_purge_batch_human(result: &PurgeBatchResult) {
+    println!(
+        "Status: {} (dry_run={}, success={}, failure={})",
+        result.status.as_str(),
+        result.dry_run,
+        result.success_count,
+        result.failure_count
+    );
+    for (index, item) in result.items.iter().enumerate() {
+        let status = purge_item_status_name(item.status);
+        if item.ok {
+            let lifecycle = item
+                .lifecycle
+                .as_ref()
+                .map(|lifecycle| lifecycle_state_name(lifecycle.status))
+                .unwrap_or("-");
+            println!(
+                "[{index}] asset={} status={status} applied={} changed={} lifecycle={lifecycle}",
+                item.asset_id, item.applied, item.changed
+            );
+        } else {
+            let error = item
+                .error
+                .as_ref()
+                .map(|error| client_error_message(ClientError::Api(error.clone())))
+                .unwrap_or_else(|| "internal: error".to_string());
+            println!(
+                "[{index}] asset={} status={status} error={error}",
+                item.asset_id
+            );
+        }
+    }
+}
+
+fn cmd_asset(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: AssetCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        AssetCommands::Get {
+            asset_id,
+            version_id,
+            include_suggestions,
+        } => {
+            let result = client
+                .assets_get(&AssetsGetParams {
+                    items: vec![AssetGetRequest {
+                        asset_id,
+                        version_id,
+                    }],
+                    include_suggestions: include_suggestions.then_some(true),
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            let failure = result.items.iter().find(|item| !item.ok).map(|item| {
+                item.error
+                    .as_ref()
+                    .map(|error| client_error_message(ClientError::Api(error.clone())))
+                    .unwrap_or_else(|| "asset lookup failed".to_string())
+            });
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else if let Some(message) = &failure {
+                return Err(CliError::new(message.clone()));
+            } else {
+                let item = result
+                    .items
+                    .first()
+                    .ok_or_else(|| CliError::new("assets.get returned no item"))?;
+                let asset = item
+                    .asset
+                    .as_ref()
+                    .ok_or_else(|| CliError::new("assets.get returned no asset"))?;
+                print_asset_human(asset, item.suggestions.as_ref());
+            }
+            if let Some(message) = failure {
+                return Err(CliError::new(message));
+            }
+        }
+        AssetCommands::Detect {
+            root_id,
+            upload_id,
+            source,
+        } => {
+            let (root_id, upload_id) = source_selector_parts(root_id, upload_id)?;
+            let result = client
+                .assets_frame_structure_detect(&DetectFrameStructureParams {
+                    root_id,
+                    upload_id,
+                    source,
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_frame_structure_detect_human(&result);
+            }
+        }
+        AssetCommands::ReplaceContent {
+            asset_id,
+            expected_version,
+            root_id,
+            upload_id,
+            source,
+            files,
+            frame_structure,
+            reuse_frame_structure,
+            dry_run,
+            idempotency_key,
+        } => {
+            let (root_id, upload_id) = source_selector_parts(root_id, upload_id)?;
+            let files = files.as_deref().map(parse_files_arg).transpose()?;
+            let frame_structure = frame_structure
+                .as_deref()
+                .map(parse_frame_structure_arg)
+                .transpose()?;
+            let params = ReplaceContentParams {
+                asset_id,
+                expected_version,
+                root_id,
+                upload_id,
+                source,
+                files,
+                frame_structure,
+                reuse_frame_structure: reuse_frame_structure.then_some(true),
+                dry_run: Some(dry_run),
+            };
+            let result = client
+                .assets_replace_content(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_replace_content_human(&result);
+            }
+        }
+        AssetCommands::SetFrameStructure {
+            asset_id,
+            expected_version,
+            frame_structure,
+            dry_run,
+            idempotency_key,
+        } => {
+            let frame_structure = parse_frame_structure_arg(&frame_structure)?;
+            let params = SetFrameStructureParams {
+                asset_id,
+                expected_version,
+                frame_structure,
+                dry_run: Some(dry_run),
+            };
+            let result = client
+                .assets_set_frame_structure(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_set_frame_structure_human(&result);
+            }
+        }
+        AssetCommands::RestoreVersion {
+            asset_id,
+            expected_version,
+            version_id,
+            dry_run,
+            idempotency_key,
+        } => {
+            let params = RestoreVersionParams {
+                asset_id,
+                expected_version,
+                version_id,
+                dry_run: Some(dry_run),
+            };
+            let result = client
+                .assets_restore_version(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_restore_version_human(&result);
+            }
+        }
+        AssetCommands::Move {
+            items,
+            asset_id,
+            placement,
+            expected_version,
+            expected_placement,
+            dry_run,
+            idempotency_key,
+        } => {
+            let items = match items {
+                Some(raw) => {
+                    if asset_id.is_some()
+                        || placement.is_some()
+                        || expected_version.is_some()
+                        || expected_placement.is_some()
+                    {
+                        return Err(CliError::with_code(
+                            "--items cannot be combined with single-item options",
+                            2,
+                        ));
+                    }
+                    load_items_value(&raw, "items", "items")?
+                        .into_iter()
+                        .map(|value| {
+                            serde_json::from_value::<MoveAssetItem>(value).map_err(|error| {
+                                CliError::new(format!("invalid move item: {error}"))
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                None => {
+                    let asset_id = asset_id.ok_or_else(|| {
+                        CliError::with_code("--asset-id or --items is required", 2)
+                    })?;
+                    let placement = placement.ok_or_else(|| {
+                        CliError::with_code("--placement is required with --asset-id", 2)
+                    })?;
+                    vec![MoveAssetItem {
+                        asset_id,
+                        expected_version,
+                        expected_placement: expected_placement.map(|path| Placement { path }),
+                        placement: Placement { path: placement },
+                    }]
+                }
+            };
+            let params = MoveAssetsParams {
+                dry_run: Some(dry_run),
+                items,
+            };
+            let result = client
+                .assets_move(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_move_batch_human(&result);
+            }
+        }
+        AssetCommands::Trash {
+            items,
+            asset_id,
+            expected_version,
+            dry_run,
+            idempotency_key,
+        } => {
+            let items = match items {
+                Some(raw) => {
+                    if asset_id.is_some() || expected_version.is_some() {
+                        return Err(CliError::with_code(
+                            "--items cannot be combined with single-item options",
+                            2,
+                        ));
+                    }
+                    load_items_value(&raw, "items", "items")?
+                        .into_iter()
+                        .map(|value| {
+                            serde_json::from_value::<LifecycleItemRequest>(value).map_err(|error| {
+                                CliError::new(format!("invalid lifecycle item: {error}"))
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                None => {
+                    let asset_id = asset_id.ok_or_else(|| {
+                        CliError::with_code("--asset-id or --items is required", 2)
+                    })?;
+                    vec![LifecycleItemRequest {
+                        asset_id,
+                        expected_version,
+                        placement: None,
+                    }]
+                }
+            };
+            let params = LifecycleBatchParams {
+                dry_run: Some(dry_run),
+                items,
+            };
+            let result = client
+                .assets_trash(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_lifecycle_batch_human(&result);
+            }
+        }
+        AssetCommands::Restore {
+            items,
+            asset_id,
+            expected_version,
+            placement,
+            dry_run,
+            idempotency_key,
+        } => {
+            let items = match items {
+                Some(raw) => {
+                    if asset_id.is_some() || expected_version.is_some() || placement.is_some() {
+                        return Err(CliError::with_code(
+                            "--items cannot be combined with single-item options",
+                            2,
+                        ));
+                    }
+                    load_items_value(&raw, "items", "items")?
+                        .into_iter()
+                        .map(|value| {
+                            serde_json::from_value::<LifecycleItemRequest>(value).map_err(|error| {
+                                CliError::new(format!("invalid lifecycle item: {error}"))
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                None => {
+                    let asset_id = asset_id.ok_or_else(|| {
+                        CliError::with_code("--asset-id or --items is required", 2)
+                    })?;
+                    vec![LifecycleItemRequest {
+                        asset_id,
+                        expected_version,
+                        placement: placement.map(|path| Placement { path }),
+                    }]
+                }
+            };
+            let params = LifecycleBatchParams {
+                dry_run: Some(dry_run),
+                items,
+            };
+            let result = client
+                .assets_restore(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_lifecycle_batch_human(&result);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_retention_policy_human(policy: &RetentionPolicy) {
+    println!("trash_retention_seconds={}", policy.trash_retention_seconds);
+    println!("updated_at={}", policy.updated_at.as_deref().unwrap_or("-"));
+}
+
+fn cmd_retention(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: RetentionCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        RetentionCommands::Get => {
+            let policy = client
+                .admin_retention_get()
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&policy)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_retention_policy_human(&policy);
+            }
+        }
+        RetentionCommands::Set {
+            trash_retention_seconds,
+            idempotency_key,
+        } => {
+            let policy = client
+                .admin_retention_set(
+                    &SetRetentionPolicyParams {
+                        trash_retention_seconds,
+                    },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&policy)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_retention_policy_human(&policy);
+            }
+        }
+        RetentionCommands::Purge {
+            items,
+            asset_id,
+            expected_version,
+            dry_run,
+            idempotency_key,
+        } => {
+            let items = match items {
+                Some(raw) => {
+                    if asset_id.is_some() || expected_version.is_some() {
+                        return Err(CliError::with_code(
+                            "--items cannot be combined with single-item options",
+                            2,
+                        ));
+                    }
+                    load_items_value(&raw, "items", "items")?
+                        .into_iter()
+                        .map(|value| {
+                            serde_json::from_value::<PurgeRetentionItem>(value).map_err(|error| {
+                                CliError::new(format!("invalid purge item: {error}"))
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                None => {
+                    let asset_id = asset_id.ok_or_else(|| {
+                        CliError::with_code("--asset-id or --items is required", 2)
+                    })?;
+                    vec![PurgeRetentionItem {
+                        asset_id,
+                        expected_version,
+                    }]
+                }
+            };
+            let params = PurgeRetentionParams {
+                dry_run: Some(dry_run),
+                items,
+            };
+            let result = client
+                .admin_retention_purge(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_purge_batch_human(&result);
+            }
         }
     }
     Ok(())
