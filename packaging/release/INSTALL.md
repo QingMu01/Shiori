@@ -214,7 +214,7 @@ shiori --runtime-dir "$RUNTIME" approval revoke --approval-id <APPROVAL_ID> --re
 - Linux：运行 `shiori-desktop`（或桌面菜单中的 Shiori）。
 - Windows：运行 `shiori-desktop.exe`。
 
-桌面端不内嵌 Core，通过 Core API 访问数据；它可连接/管理独立 Core，并覆盖会话授权与撤销、导入与切分确认、预览、整理、审批、输出根/交付与导出/另存、备份恢复、索引重建与任务诊断。关闭桌面窗口不会停止 Core、MCP 或后台任务。若桌面端无法连接，请确认 Core 已用相同运行时目录启动并检查 `shiori core status`。
+桌面端不内嵌 Core，通过 Core API 访问管理通道；它可连接/管理独立 Core，并覆盖会话授权与撤销、导入与切分确认、预览、整理、审批、输出根/交付与导出/另存、备份恢复、索引重建与任务诊断。启动桌面后可在连接页填写库目录启动独立 Core（默认使用与 `shiori-desktop` 同目录的 `shiori-core`；调试构建可用 `SHIORI_CORE_BIN` 覆盖，日志写入运行时目录 `core.log`），连接后可在状态页停止或重启 Core；也可在终端用 `shiori core start`/`core stop` 管理同一 Core，CLI 仍可用。关闭桌面窗口不会停止 Core、MCP 或后台任务。若桌面端无法连接，可在连接页启动 Core，或确认 Core 已用相同运行时目录启动并检查 `shiori core status` 与 `<RUNTIME>/core.log`。
 
 ## 5. 签发 AI 会话与 MCP 配置
 
@@ -355,7 +355,7 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 - 权限为三档会话能力 + 字段策略 + 输出根授权 + 人工审批；不实现集合/字段级 ACL（Collection/Tag 是元数据，不参与访问控制）。
 - 会话候选集持续引用、参考帧相似检索（`find_similar`）与具体权利/合规字段为 v1 暂缓能力。
 - 桌面端使用系统 WebView（Linux WebKitGTK / Windows WebView2）；原生窗口行为、文件对话框与浅色/深色等系统主题依赖平台组件。
-- Linux 与 Windows 原生构建/冒烟、Arch 包安装验证以 `docs/release/v1.md` 的实际发布记录和 CI 运行结果为准；本地开发环境验证不代表未执行平台的最终结果。
+- Linux 与 Windows 原生构建/冒烟、Arch 包安装验证以 `docs/release/v1.md` 的实际发布记录和 CI 运行结果为准（2026-12-20 已记录本地 Linux 验收；Windows 原生、Arch 实装与 CI 实跑待验证）；本地开发环境验证不代表未执行平台的最终结果。
 
 ## 9. 故障排查
 
@@ -363,5 +363,5 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 - **CLI 退出码**：`0` 成功；`1` Core API 错误/操作失败/超时；`2` 命令行语法或配置错误；`core start/restart/upgrade` 传播 Core 启动阶段退出码。
 - **MCP 配置失败**：缺少 `SHIORI_RUNTIME_DIR`/`SHIORI_SESSION_TOKEN`、非法 `--listen`/`--allow-origin` 时 `shiori-mcp` 不进入协议循环，向 stderr 报错并以退出码 `2` 退出。
 - **HTTP 403/401/406/415**：分别检查 Host 是否为回环实际端口、`Authorization: Bearer` 是否为当前会话 token、`Accept` 是否允许 JSON 或 `text/event-stream`、`Content-Type` 是否为 `application/json`。
-- **桌面无法连接 Core**：确认 Core 已启动且运行时目录与桌面端设置一致；Core 退出不会影响已提交数据，重启后自动恢复。
+- **桌面无法连接 Core**：确认 Core 已启动且运行时目录与桌面端设置一致；可在桌面连接页使用库目录启动 Core，或使用 `shiori core start`；Core 退出不会影响已提交数据，重启后自动恢复。
 - **检索无结果**：确认资产处于 active、索引未被暂停（`maintenance pause-index`/`resume-index`）、导入任务已终态；可用 `job diagnose` 与 `maintenance rebuild-index` 检查并重建派生层。

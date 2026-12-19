@@ -6,7 +6,7 @@ Shiori 是一个面向 AI 的资产存储、理解、检索与交付系统。
 
 Shiori 把资产的事实、内容、版本与权限集中在单一 Core 进程。AI 通过 MCP 操作资产库，人类通过桌面 UI 观察、授权、校验和处理例外。大部分时间由 AI 操作，Core、MCP 和后台任务在 UI 关闭时照常工作。
 
-> 当前已完成阶段 0.1–3.3（v1 单机版）：`docs/contracts/` 维护 Core API（v0.22）与 MCP（v0.17）契约；`crates/shiori-api` 提供契约类型与客户端；`shiori-core` 提供常驻 daemon、权威存储/版本/权限/审计/outbox、导入/受控上传与预览、`single`/`grid`/`explicit`/`files` 帧模式与自动切分检测、模型分析调度/预算/覆盖、派生向量与混合检索、元数据修订/字段策略/复核回退/集合/标签晋升/受控词表、内容与生命周期/保留策略，以及输出根/受控导出与另存、人工审批、备份校验与恢复、索引重建、任务诊断和 Core 重启/升级；库格式为 schema v14。`shiori` CLI 提供生命周期、会话、导入、上传、资产内容、检索、分析、维护、元数据、审计与任务查询，以及输出根/导出/另存/审批/备份恢复/索引重建/诊断/重启升级命令；`crates/shiori-mcp` 提供独立 stdio 与鉴权回环 HTTP 两种传输的 15 个工具（6 个只读、2 个元数据写与 7 个内容写，按会话档位裁剪为 6/8/15）与预览/内容资源；桌面端为 Tauri 2 + Vue 3 界面（会话与授权、审批、活动与审计、任务与交付、导入与切分确认、整理与导出/另存、集合、分析进度、索引重建与诊断、管理设置）。检索评估见[阶段 1.3c 评估报告](docs/reports/v1-retrieval-eval.md)，安装与升级说明见[INSTALL.md](packaging/release/INSTALL.md)，发布记录与待填实测项见[发布记录](docs/release/v1.md)。阶段 4.1 及之后的完整版能力尚未实现；系统设计见[设计书](docs/DESIGN.md)，技术选型与交付计划见[实现与交付计划](docs/IMPLEMENTATION.md)。
+> 当前已完成阶段 0.1–3.3（v1 单机版）：`docs/contracts/` 维护 Core API（v0.23）与 MCP（v0.17）契约；`crates/shiori-api` 提供契约类型与客户端；`shiori-core` 提供常驻 daemon、权威存储/版本/权限/审计/outbox、导入/受控上传与预览、`single`/`grid`/`explicit`/`files` 帧模式与自动切分检测、模型分析调度/预算/覆盖、派生向量与混合检索、元数据修订/字段策略/复核回退/集合/标签晋升/受控词表、内容与生命周期/保留策略，以及输出根/受控导出与另存、人工审批、备份校验与恢复、索引重建、任务诊断和 Core 重启/升级；库格式为 schema v14。`shiori` CLI 提供生命周期、会话、导入、上传、资产内容、检索、分析、维护、元数据、审计与任务查询，以及输出根/导出/另存/审批/备份恢复/索引重建/诊断/重启升级命令；`crates/shiori-mcp` 提供独立 stdio 与鉴权回环 HTTP 两种传输的 15 个工具（6 个只读、2 个元数据写与 7 个内容写，按会话档位裁剪为 6/8/15）与预览/内容资源；桌面端为 Tauri 2 + Vue 3 界面（连接/启动/停止/重启独立 Core、会话与授权、审批、活动与审计、任务与交付、导入与切分确认、整理与导出/另存、集合、分析进度、索引重建与诊断、管理设置）。检索评估见[阶段 1.3c 评估报告](docs/reports/v1-retrieval-eval.md)，安装与升级说明见[INSTALL.md](packaging/release/INSTALL.md)，2026-12-20 本地实测验收记录见[验收与设计覆盖表](docs/handbook/04-acceptance.md)，发布验证与待填 CI/跨平台项见[发布记录](docs/release/v1.md)。阶段 4.1 及之后的完整版能力尚未实现；系统设计见[设计书](docs/DESIGN.md)，技术选型与交付计划见[实现与交付计划](docs/IMPLEMENTATION.md)。
 
 ## 设计重点
 
@@ -65,7 +65,7 @@ docs/            系统设计、实现计划、接口契约（docs/contracts/）
 | [MCP 契约](docs/contracts/mcp.md) | MCP 适配器 stdio/HTTP 行为、15 个工具 schema、工具可见性与 list_changed、资源 URI 与错误映射 |
 | [实现与交付计划](docs/IMPLEMENTATION.md) | 技术基线、各阶段依赖、试用版至完整版的交付范围 |
 | [v1 安装与使用说明](packaging/release/INSTALL.md) | 发布工件校验、安装/升级/备份恢复、MCP 配置与已知限制 |
-| [v1 发布记录](docs/release/v1.md) | 版本/契约/工件对齐、干净环境冒烟、升级恢复演练与发布检查模板（实测发布时填写） |
+| [v1 发布记录](docs/release/v1.md) | 版本/契约/工件对齐、本地 Linux 实测与归档哈希、干净环境冒烟、升级恢复演练与待填 CI/跨平台项 |
 | [阶段 1.3c 混合检索评估报告](docs/reports/v1-retrieval-eval.md) | 词法基线与混合检索在冻结查询集上的指标、阈值断言、新鲜度验收与复现命令 |
 | 实施手册 | [MVP 试用版](docs/handbook/01-mvp.md) · [v1 单机版](docs/handbook/02-v1.md) · [扩展与协作](docs/handbook/03-full.md) · [验收与设计覆盖表](docs/handbook/04-acceptance.md) |
 | [AGENTS.md](AGENTS.md) | 仓库开发约定：工程设计边界、实现与测试、注释、临时文件、Git 约定 |
@@ -78,7 +78,7 @@ docs/            系统设计、实现计划、接口契约（docs/contracts/）
 sudo apt-get install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf
 ```
 
-已完成阶段 0.1–1.2（MVP 试用版：契约文档、`shiori-api` 类型/客户端、合成样本、入库与预览、只读检索与只读 MCP）、阶段 1.3（`single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖率、画面文字 OCR、长序列语义分段与部分覆盖、派生向量与读时查询向量、混合检索与查询理解/帧级结果/评估、索引消费暂停维护；详见[评估报告](docs/reports/v1-retrieval-eval.md)）、阶段 2（元数据写工具 `update_metadata`/`update_collections`、字段策略与人工值保护、复核与回退、集合、标签晋升与回滚、受控词表、审计读取、任务列表、集合/系列过滤与缺失字段键集翻页，以及桌面端监督界面）、阶段 3.1（受控上传会话、导入预演与自动切分检测、内容替换/帧结构更新/移动/删除恢复/历史版本恢复、保留期调整与提前清除/GC、6 个 MCP 内容工具、CLI 内容/上传/保留命令，以及桌面导入与切分确认界面）、阶段 3.2（输出根与授权、受控导出/原子发布/交付记录、另存为新资产、人工审批、备份校验与恢复、索引重建、任务诊断、Core 重启升级与桌面管理界面）与阶段 3.3（MCP 回环 HTTP、版本对齐/发布打包/首搜冒烟脚本、CI 发布工件、安装说明与发布记录）；库 schema 为 v14，MCP 工具面为 15 个（6/8/15）。阶段 4.1 及之后的完整版能力尚未实现；Windows 原生运行、Arch 实机安装与最终发布实测结果以[发布记录](docs/release/v1.md)为准。
+已完成阶段 0.1–1.2（MVP 试用版：契约文档、`shiori-api` 类型/客户端、合成样本、入库与预览、只读检索与只读 MCP）、阶段 1.3（`single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖率、画面文字 OCR、长序列语义分段与部分覆盖、派生向量与读时查询向量、混合检索与查询理解/帧级结果/评估、索引消费暂停维护；详见[评估报告](docs/reports/v1-retrieval-eval.md)）、阶段 2（元数据写工具 `update_metadata`/`update_collections`、字段策略与人工值保护、复核与回退、集合、标签晋升与回滚、受控词表、审计读取、任务列表、集合/系列过滤与缺失字段键集翻页，以及桌面端监督界面）、阶段 3.1（受控上传会话、导入预演与自动切分检测、内容替换/帧结构更新/移动/删除恢复/历史版本恢复、保留期调整与提前清除/GC、6 个 MCP 内容工具、CLI 内容/上传/保留命令，以及桌面导入与切分确认界面）、阶段 3.2（输出根与授权、受控导出/原子发布/交付记录、另存为新资产、人工审批、备份校验与恢复、索引重建、任务诊断、Core 重启升级与桌面管理界面，桌面连接页可启动独立 Core、状态页可停止/重启）与阶段 3.3（MCP 回环 HTTP、版本对齐/发布打包/首搜冒烟脚本、CI 发布工件、安装说明与发布记录）；库 schema 为 v14，MCP 工具面为 15 个（6/8/15）。阶段 4.1 及之后的完整版能力尚未实现；2026-12-20 本地 Linux 实测记录已写入[验收手册](docs/handbook/04-acceptance.md)与[发布记录](docs/release/v1.md)，Windows 原生运行、Arch 实机安装、GitHub Actions 实跑与发布版桌面二进制仍待验证。
 
 ```bash
 # 启动库（默认后台运行，日志写入 <runtime>/core.log）
@@ -209,10 +209,12 @@ pnpm --dir apps/desktop tauri dev
 
 ```bash
 pnpm --dir apps/desktop install --frozen-lockfile
+pnpm --dir apps/desktop test
 pnpm --dir apps/desktop build
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo test -p shiori-desktop --locked
 pnpm --dir apps/desktop tauri build --debug --no-bundle
 node scripts/check-versions.mjs --json
 ```
@@ -222,6 +224,7 @@ node scripts/check-versions.mjs --json
 ```bash
 # 打包 Linux/Windows 工件（需先完成对应 release 构建；工件包含 RELEASE.json、SHA256SUMS 与 INSTALL.md）
 node scripts/package-release.mjs --target linux-x64 --bin-dir target/release --out-dir dist --json
+# --verify 可接归档文件或包含唯一归档的目录（目录中有多个归档时需显式指定归档文件）
 node scripts/package-release.mjs --verify dist --extract-dir /tmp/shiori-release --json
 # 在干净解压目录执行首个搜索任务冒烟（Core+CLI+stdio/HTTP MCP）
 node scripts/release-smoke.mjs --bin-dir /tmp/shiori-release --platform linux --output smoke-linux-x64.json

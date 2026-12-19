@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.11 |
-| 日期 | 2026-12-19 |
-| 依据 | [设计书 v0.15](../DESIGN.md) · [实现与交付计划 v0.16](../IMPLEMENTATION.md) |
+| 版本 | v0.12 |
+| 日期 | 2026-12-20 |
+| 依据 | [设计书 v0.15](../DESIGN.md) · [实现与交付计划 v0.17](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -112,55 +112,57 @@
 
 ## 设计覆盖表
 
-阶段列标出对应实施位置。每个阶段执行与当期能力有关的用例，后续版本沿用已有证据并复测。发布时复制此表，在每行追加实测版本、用例或报告链接、结果和待修正项。当前各行尚未逐行签收；阶段 1.3 相关条目（§4.4、§5.1、§6.7、§8.1–§8.4、§8.6–§8.8）的证据见下文[阶段 1.3 实测验收记录](#阶段-13-实测验收记录)，阶段 2 元数据、集合、监督与审计条目的证据见[阶段 2 实测验收记录](#阶段-2-实测验收记录)，阶段 3.1 的版本/帧结构/位置/生命周期/保留与 GC/导入切分/内容工具与桌面的证据见[阶段 3.1 实测验收记录](#阶段-31-实测验收记录)，阶段 3.2 的导出/另存/审批/备份恢复/运维与桌面证据见[阶段 3.2 实测验收记录](#阶段-32-实测验收记录)（自动测试入口与契约链接已列，最终实测结果待补），阶段 3.3 的回环 HTTP/发布脚本/CI 工件证据见[阶段 3.3 实测验收记录](#阶段-33-实测验收记录)（待最终发布验证），其余仍为计划中的验收任务。
+阶段列标出对应实施位置。每个阶段执行与当期能力有关的用例，后续版本沿用已有证据并复测。发布时复制此表，在每行追加实测版本、用例或报告链接、结果和待修正项。2026-12-20 的本地最终验收补齐了阶段 2/3.1 缺陷修复（6 项）与阶段 3.2/3.3 的 Linux 自动测试、端到端脚本、桌面构建和发布脚本证据（见下文各记录与[发布记录](../release/v1.md)）；阶段 1.3、2、3.1 的历史记录保留。Windows 原生构建与运行、Arch 容器 makepkg/pacman 安装冒烟、GitHub Actions 实跑、真实外部模型、原生 GUI 点击与发布版桌面二进制仍未验证，设计覆盖表未逐行签收的条目仍是计划中的验收任务。
 
 | 设计书章节 | 阶段 | 验收证据 |
 |---|---|---|
-| §1.1 定位 | 1.2、3.3 | 无桌面窗口时完成一次选材和一次写任务的会话记录 |
-| §1.2 角色与职责 | 0.2、2、3.2 | 同一资产在 AI、人类、管理员与 Worker 路径上的操作结果 |
-| §1.3 设计原则 | 0.3、3.3 | 清空派生层再重建，核对权威数据、授权、版本与视图恢复 |
-| §1.4 范围边界 | 3.3、5.1、6.3 | 各交付点的运行环境、支持格式、权限和协作场景清单 |
+| §1.1 定位 | 1.2、3.3 | 无桌面窗口时完成一次选材和一次写任务的会话记录；2026-12-20 本地 `delivery_e2e.py`/`mcp_http_matrix.py` 经 CLI 与 MCP（无窗口）完成导入、检索、元数据写、审批与导出，见[阶段 3.2 实测验收记录](#阶段-32-实测验收记录)、[阶段 3.3 实测验收记录](#阶段-33-实测验收记录) |
+| §1.2 角色与职责 | 0.2、2、3.2 | 同一资产在 AI、人类、管理员与 Worker 路径上的操作结果；阶段 3.2 本地 `delivery_e2e.py`/`auto_approval.py` 与 `export_delivery.rs`/`approvals.rs` 覆盖管理员审批、会话执行与 Worker 重建 |
+| §1.3 设计原则 | 0.3、3.3 | 清空派生层再重建，核对权威数据、授权、版本与视图恢复；阶段 3.2/3.3 本地 `ops.rs::backup_restore_roundtrip_clears_runtime_and_rebuilds`、CLI `maintenance rebuild-index` 与 `delivery_e2e.py` 的 `ops-maintenance` 验证重建后检索与预览一致 |
+| §1.4 范围边界 | 3.3、5.1、6.3 | 各交付点的运行环境、支持格式、权限和协作场景清单；本地 `check-versions`、`RELEASE.json` 校验与 `packaging/release/INSTALL.md` 已核对，Windows 原生与 Arch 实机待验证（见[发布记录](../release/v1.md)） |
 | §2 术语 | 0.1、1.1、2 | 样本对应的资产、版本、文件、帧、位置、集合与任务引用图 |
-| §3.1 进程与职责 | 0.2、3.3、6.2 | 单实例、独立重启、双平台通信、并发客户端和只读检索服务对照记录；阶段 3.2 `crates/shiori-core/tests/ops.rs` 的 Core 重启/升级与迁移用例、阶段 3.3 `crates/shiori-mcp/tests/http_transport.rs` |
-| §3.2 权威、派生与视图 | 0.3、1.1 | Worker 输出来源、任务重放和版本核对 |
-| §3.3 信任边界 | 0.2、5.1 | 进程的库目录访问限制和受控媒体渲染结果 |
-| §3.4 命令与一致性 | 0.3、2、3.1 | 事务中断、幂等重试、查询只读、事件缺口与批量结果 |
-| §3.5 可插拔处理器 | 1.1、3.2、5.2 | 同一操作替换实现、依赖缺失、缓存区分、产物校验与发布记录 |
+| §3.1 进程与职责 | 0.2、3.3、6.2 | 单实例、独立重启、双平台通信、并发客户端和只读检索服务对照记录；阶段 3.2 `crates/shiori-core/tests/ops.rs` 的 Core 重启/升级与迁移用例、阶段 3.3 `crates/shiori-mcp/tests/http_transport.rs`（9 项）与本地 `mcp_http_matrix.py`；桌面 `apps/desktop/src-tauri/src/lib.rs` 8 项 Rust 测试（含 `lifecycle_roundtrip_with_real_core_binary_when_available`）与 `ConnectionGate`/`StatusView` 验证受控启动/停止/重启独立 Core；Windows 原生运行待验证 |
+| §3.2 权威、派生与视图 | 0.3、1.1 | Worker 输出来源、任务重放和版本核对；阶段 3.2 `ops.rs::backup_restore_roundtrip_clears_runtime_and_rebuilds` 与 `delivery_e2e.py` 的 `ops-restored-core` 验证恢复清空派生后按权威重建检索/预览 |
+| §3.3 信任边界 | 0.2、5.1 | 进程的库目录访问限制和受控媒体渲染结果；桌面 Core 生命周期测试验证窗口仅经管理通道与独立进程交互，不直接打开库/Blob/索引 |
+| §3.4 命令与一致性 | 0.3、2、3.1 | 事务中断、幂等重试、查询只读、事件缺口与批量结果；阶段 3.1 后修复的 dry_run 顺序、混合导入幂等与标签晋升回归在 2026-12-20 本地 `regressions.py` 再次通过 |
+| §3.5 可插拔处理器 | 1.1、3.2、5.2 | 同一操作替换实现、依赖缺失、缓存区分、产物校验与发布记录；阶段 3.2 导出清单记录处理器/版本与工具版本（`export_delivery.rs::export_frames_source_files_manifest_limits_and_validation`） |
 | §4.1 主要实体 | 0.3、2、3.1 | 实体关系、约束、迁移及历史记录的集成测试 |
-| §4.2 Asset、Version 与 Blob | 1.1、3.1 | 同字节不同播放结构、换版、显式历史恢复和去重 |
-| §4.3 元数据模型 | 2、4.3 | 字段来源、策略、自动晋升、人工纠错与回滚记录 |
-| §4.4 派生数据与失效 | 1.3、3.1、4.2 | 旧任务晚到、换版和模型切换后的检索与展示结果 |
-| §4.5 生命周期与删除 | 3.1 | 第 7 天边界、恢复、保留策略和共享 Blob 清理结果 |
-| §4.6 库格式 | 0.2、3.2 | 迁移前备份、异地恢复、相对引用和重建结果；阶段 3.2 `crates/shiori-core/tests/ops.rs` 的 `backup_*`、`schema_v13_to_v14_migration_failure_rolls_back_and_retry_succeeds` 与 `migration_committed_catalog_with_stale_library_meta_restarts` |
+| §4.2 Asset、Version 与 Blob | 1.1、3.1 | 同字节不同播放结构、换版、显式历史恢复和去重；换版失效/人工值保留由 `content_stage3.rs::version_change_invalidates_stale_ai_fields_and_keeps_human_values` 与本地 `regressions.py` 复验 |
+| §4.3 元数据模型 | 2、4.3 | 字段来源、策略、自动晋升、人工纠错与回滚记录；阶段 3.1 修复后的同版本多批晋升归属与回滚由 `metadata_stage2.rs::tag_promotion_multi_batch_ownership_rollback_and_invalidation` 与 `regressions.py` 复验 |
+| §4.4 派生数据与失效 | 1.3、3.1、4.2 | 旧任务晚到、换版和模型切换后的检索与展示结果；阶段 1.3 证据见[阶段 1.3 实测验收记录](#阶段-13-实测验收记录)与评估报告 |
+| §4.5 生命周期与删除 | 3.1 | 第 7 天边界、恢复、保留策略和共享 Blob 清理结果；阶段 3.1 记录见[阶段 3.1 实测验收记录](#阶段-31-实测验收记录) |
+| §4.6 库格式 | 0.2、3.2 | 迁移前备份、异地恢复、相对引用和重建结果；阶段 3.2 `crates/shiori-core/tests/ops.rs` 的 `backup_*`、`fault_backup_after_rename_recovers_with_same_idempotency_key`、`fault_restore_after_rename_recovers_with_same_idempotency_key`、`pending_publication_does_not_claim_preexisting_destinations`、`backup_cleanup_preserves_foreign_staging_and_concurrent_processes`、`schema_v13_to_v14_migration_failure_rolls_back_and_retry_succeeds` 与 `migration_committed_catalog_with_stale_library_meta_restarts`；本地 `delivery_e2e.py` 的 `ops-backup-restore`/`ops-restored-core` |
 | §5.1 帧模型 | 1.1、1.3 | 四种帧模式、命名序列和逐帧时长样本 |
-| §5.2 切分示例 | 1.1、1.2 | A 和 B 的 8 个槽位与 7 或 8 个播放帧的像素核对，混用两者引用时校验失败 |
-| §5.3 入库检测 | 3.1、5.1 | 描述解析、人工指定、检测草稿和单图回退用例 |
-| §5.4 预览与帧读取 | 1.1、3.1 | 多种底色、编号、单帧、帧条与播放预览对照 |
-| §5.5 导出与另存为新资产 | 3.2、5.2 | 原子导出清单、视频采样与播放时间、独立资产及来源关系；阶段 3.2 `crates/shiori-core/tests/export_delivery.rs`、`crates/shiori-mcp/tests/export_tools.rs` 与 `crates/shiori-cli/tests/delivery.rs` |
+| §5.2 切分示例 | 1.1、1.2 | A 和 B 的 8 个槽位与 7 或 8 个播放帧的像素核对，混用两者引用时校验失败；桌面播放舞台修复后 `playbackStage.test.ts` 5 项验证裁切/回退/缩放/循环 |
+| §5.3 入库检测 | 3.1、5.1 | 描述解析、人工指定、检测草稿和单图回退用例；阶段 3.1 记录见[阶段 3.1 实测验收记录](#阶段-31-实测验收记录) |
+| §5.4 预览与帧读取 | 1.1、3.1 | 多种底色、编号、单帧、帧条与播放预览对照；阶段 3.1 记录与桌面播放舞台 5 项测试 |
+| §5.5 导出与另存为新资产 | 3.2、5.2 | 原子导出清单、视频采样与播放时间、独立资产及来源关系；阶段 3.2 `crates/shiori-core/tests/export_delivery.rs`（7 项）、`crates/shiori-mcp/tests/export_tools.rs`、`crates/shiori-cli/tests/delivery.rs`（2 项）与本地 `delivery_e2e.py` 的导出/另存检查通过（视频采样待阶段 5.2） |
 | §5.6 引用与失效 | 1.2、3.1 | 同名帧换版、旧版显式读取与过期当前引用反馈 |
 | §5.7 能力边界 | 2、3.1 | 语义标注与播放参数分别进行三档执行检查 |
 | §5.8 扩展类型 | 5.1、5.2、5.3 | 各类文件包、渲染与定位、缺失能力提示和目标运行时复验 |
-| §6.1 三档能力 | 0.2、3.3 | 全工具权限矩阵及独立管理员入口验证 |
-| §6.2 按效果裁定 | 2、3.1、3.2 | 集合与位置、标注与结构、读取与导出的成对测试 |
-| §6.3 会话与范围 | 0.2、3.2、4.3 | 默认只读、续期、撤销、输出授权和细粒度读取结果；阶段 3.2 `export_delivery.rs::output_roots_validation_grants_scope_and_cascade`、`crates/shiori-cli/tests/delivery.rs::cli_output_root_commands_scope_and_errors` |
-| §6.4 工具执行 | 1.2、3.3 | 列表变更、隐藏工具与资源读取经过 Core 校验的记录 |
-| §6.5 审批 | 3.2 | 授权内自动操作、例外审批、审批过期及换版后重查；阶段 3.2 `crates/shiori-core/tests/approvals.rs`、`crates/shiori-cli/tests/approval.rs`、`crates/shiori-mcp/tests/approval_tools.rs` 与 `apps/desktop/src/core/approval.test.ts` |
-| §6.6 审计与配额 | 0.3、3.3 | 变更差异、追加记录、会话限流、分页和截断反馈 |
+| §6.1 三档能力 | 0.2、3.3 | 全工具权限矩阵及独立管理员入口验证；阶段 3.3 `http_transport.rs::http_and_stdio_15_tool_matrix_permissions_idempotency_revocation` 与本地 `mcp_http_matrix.py` 验证 6/8/15 与撤销 |
+| §6.2 按效果裁定 | 2、3.1、3.2 | 集合与位置、标注与结构、读取与导出的成对测试；阶段 3.2 `export_delivery.rs`、`approvals.rs`、`mcp_http_matrix.py` 与 `auto_approval.py` |
+| §6.3 会话与范围 | 0.2、3.2、4.3 | 默认只读、续期、撤销、输出授权和细粒度读取结果；阶段 3.2 `export_delivery.rs::output_roots_validation_grants_scope_and_cascade`、`crates/shiori-cli/tests/delivery.rs::cli_output_root_commands_scope_and_errors` 与本地 `delivery_e2e.py` 输出根授权与保留检查 |
+| §6.4 工具执行 | 1.2、3.3 | 列表变更、隐藏工具与资源读取经过 Core 校验的记录；阶段 3.3 `http_transport.rs` 9 项、本地 `mcp_http_matrix.py` 与前端 `methods.test.ts` 白名单一致性测试（含于 87 项） |
+| §6.5 审批 | 3.2 | 授权内自动操作、例外审批、审批过期及换版后重查；阶段 3.2 `crates/shiori-core/tests/approvals.rs`（9 项，含 `approval_request_target_session_id_rules`、`approval_id_metadata_requests_reject_multiple_items`）、`crates/shiori-cli/tests/approval.rs`、`crates/shiori-mcp/tests/approval_tools.rs`、`apps/desktop/src/core/approval.test.ts`，本地 `auto_approval.py` 与 `delivery_e2e.py` 的批量审批/测试时钟过期通过 |
+| §6.6 审计与配额 | 0.3、3.3 | 变更差异、追加记录、会话限流、分页和截断反馈；阶段 3.3 `http_transport.rs::http_jsonrpc_batch_errors_and_core_rate_limit_stay_200` 与本地 `mcp_http_matrix.py` |
 | §6.7 内容安全 | 1.1、1.3、5.1 | 带指令文字的资产按内容展示，超限媒体有逐项失败结果 |
-| §7.1 工具设计 | 1.2、3.3 | 任务级工具发现、短说明、规范资源与响应大小记录 |
-| §7.2 工具面 | 1.2、2、3.3、4.1、6.1 | 15 个工具及后续相似检索、能力查询、任务取消与选库记录；阶段 3.3 `crates/shiori-mcp/tests/http_transport.rs::http_and_stdio_15_tool_matrix_permissions_idempotency_revocation` |
-| §7.3 参数与结果 | 1.2、3.3 | 预览模式、条件回显、预演、幂等与部分成功样例 |
-| §7.4 错误语义 | 0.1、3.3 | 所有错误族、可重试性和权限范围内的反馈样例；阶段 3.2/3.3 `crates/shiori-mcp/tests/http_transport.rs`、`export_tools.rs`、`approval_tools.rs` 与 `crates/shiori-cli/tests/approval.rs`/`delivery.rs`/`ops.rs` |
+| §7.1 工具设计 | 1.2、3.3 | 任务级工具发现、短说明、规范资源与响应大小记录；阶段 3.3 双传输 15 工具矩阵与本地 `mcp_http_matrix.py` |
+| §7.2 工具面 | 1.2、2、3.3、4.1、6.1 | 15 个工具及后续相似检索、能力查询、任务取消与选库记录；阶段 3.3 `crates/shiori-mcp/tests/http_transport.rs::http_and_stdio_15_tool_matrix_permissions_idempotency_revocation`、`scripts/check-versions.mjs` 与本地 `mcp_http_matrix.py` |
+| §7.3 参数与结果 | 1.2、3.3 | 预览模式、条件回显、预演、幂等与部分成功样例；阶段 3.2/3.3 `export_tools.rs`、`approval_tools.rs`、`content_tools.rs` 与本地 `delivery_e2e.py`/`regressions.py`（混合导入部分失败重放） |
+| §7.4 错误语义 | 0.1、3.3 | 所有错误族、可重试性和权限范围内的反馈样例；阶段 3.2/3.3 `http_transport.rs`、`export_tools.rs`、`approval_tools.rs`、`crates/shiori-cli/tests/approval.rs`/`delivery.rs`/`ops.rs`，本地 `mcp_http_matrix.py` 启动退出码与审批错误 |
 | §7.5 内容与上传 | 1.2、3.1、5.1 | 资源期限、受控上传、原始内容与文本范围读取 |
-| §7.6 通过 MCP 分批补标 | 2、3.3 | 缺失字段分页、预览、预演、逐项写回、冲突与重连后的剩余清单 |
+| §7.6 通过 MCP 分批补标 | 2、3.3 | 缺失字段分页、预览、预演、逐项写回、冲突与重连后的剩余清单；阶段 3.3 `http_transport.rs::http_search_pagination_missing_fields_errors_and_stale_version` 与本地 `mcp_http_matrix.py` |
 | §8.1 检索目标 | 1.2、1.3、7 | 有解选材任务的成功率、错选率、调用数和可用性判定 |
 | §8.2 检索信息 | 1.3、2、5.2 | 事实、语义、关系语境和媒体特征各自的命中样本 |
 | §8.3 入库流水线 | 1.1、1.3、5.2 | 源版本、模型、覆盖率、局部失败与重放报告 |
 | §8.4 查询与排序 | 1.3、6.1 | 各路 Top-K 前过滤、融合、重排、去重和低置信度反馈 |
 | §8.5 渐进式体验 | 1.2、4.1 | 选材记录、预览编号、资源开销与候选复用 |
-| §8.6 新鲜度与缓存 | 1.2、3.1、4.3 | 索引暂停时的换版、删除和范围变更测试 |
-| §8.7 评估 | 1.3、3.3、7 | 固定样本基线、每轮改进的对照报告和完整任务记录 |
-| §8.8 分析调度与覆盖率 | 1.3、2、4.2 | 三种触发方式、外发授权、预算和并发记录、失败重试、按当前版本统计的覆盖率 |
+| §8.6 新鲜度与缓存 | 1.2、3.1、4.3 | 索引暂停时的换版、删除和范围变更测试；阶段 3.1 `content_stage3.rs`、阶段 3.2 换版失效回归 `regressions.py` 与阶段 3.3 发布冒烟通过 |
+| §8.7 评估 | 1.3、3.3、7 | 固定样本基线、每轮改进的对照报告和完整任务记录；[评估报告](../reports/v1-retrieval-eval.md) 保留；阶段 3.3 本地发布冒烟首搜通过但不等同于真实模型评估 |
+| §8.8 分析调度与覆盖率 | 1.3、2、4.2 | 三种触发方式、外发授权、预算和并发记录、失败重试、按当前版本统计的覆盖率；阶段 1.3/2 记录与桌面部分失败重试 3 项测试 |
+
+2026-12-20 本地验收范围与结果见[阶段 3.2 实测验收记录](#阶段-32-实测验收记录)与[阶段 3.3 实测验收记录](#阶段-33-实测验收记录)；GitHub Actions、Windows 原生、Arch 容器/实机、真实外部模型与原生 GUI 点击尚未验证，相关单元格不以本地结果代替。
 
 完整交付还要逐项签收以下规划能力，记录格式、模型和部署环境的实际兼容范围。
 
@@ -334,55 +336,94 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 - **检测质量**：回归图为合成 PNG；真实复杂图集、外部引擎描述格式与真实项目的切分准确率待后续格式适配阶段扩展验证。
 - **后续交付（历史状态）**：阶段 3.1 验收时 MCP 提供 14 个工具（6 只读 + 2 元数据写 + 6 内容写）。受控导出 `export_assets`、审批、备份恢复、单机发布与安装复验已由阶段 3.2–3.3 实现（见下节）；当前 MCP 提供 15 个工具（6 只读 + 2 元数据写 + 7 内容/交付工具）。完整版见阶段 4 及以后。
 
-## 阶段 2 与 3.1 验收缺陷修复记录
+## 阶段 2 与 3.1 验收缺陷修复记录（6 项）
 
-2026-12-19 针对验收报告复现的 4 个后端问题修复并回归。库格式为 schema v13，Core API 契约 v0.20、MCP 契约 v0.15、设计书 v0.14、实现计划 v0.14。
+2026-12-19 修复验收报告复现的 4 个后端问题（库格式 schema v13，Core API 契约 v0.20、MCP 契约 v0.15、设计书 v0.14、实现计划 v0.14），以及 2 个桌面端问题（提交 `ed64b1f`：切分逐帧播放舞台与部分失败重试入口）。6 项修复在 2026-12-20 本地最终验收中随工作区全量测试与 E2E 脚本复验通过：`cargo test --workspace --locked` 307 项通过，`pnpm --dir apps/desktop test` 87 项通过，`regressions.py` 输出 `ALL_REGRESSIONS_OK`（见[阶段 3.2 实测验收记录](#阶段-32-实测验收记录)）。
 
 | 修复项 | 行为与证据 |
 |---|---|
-| 换版失效基于旧版本的 AI 描述 | `content_stage3.rs::version_change_invalidates_stale_ai_fields_and_keeps_human_values`：`set_frame_structure`（只改 FPS）、`replace_content`、`restore_version` 均清除基于旧版本的 AI 描述性字段并写新修订（`policy = "version_invalidate"`）；旧描述不再命中新版检索，覆盖率、缺失判断与 `fill_missing` 预演/补写按失效后的权威值工作，历史与审计保留；人工描述的资产级值跨版本保留 |
-| 同版本多批标签晋升归属与回滚 | `metadata_stage2.rs::tag_promotion_multi_batch_ownership_rollback_and_invalidation`：逐标签记录引入批次，同版本两批晋升可分别按任意顺序回滚、换版全部失效；显式重写接管的标签跨版本保留；单批回滚幂等、已回滚批次与未知批次行为明确；`schema_v12_migrates_to_v13_with_tag_ownership_backfill` 验证 v12→v13 迁移前备份、单事务回填与迁移后失效 |
-| 批量预演顺序一致 | `content_stage3.rs::batch_dry_run_simulates_sequential_state_changes`：`assets.move` 同路径冲突、`assets.restore` 目标/原位置占用冲突、`assets.update_metadata` 同资产同修订顺序冲突在 `dry_run` 中与正式提交逐项一致且不提交虚拟状态；正常移动/元数据/集合批次预演与正式一致 |
-| 直接导入保留预检失败 | `content_stage3.rs::upload_import_plan_commit_preview_options_and_placement`、`crates/shiori-mcp/tests/content_tools.rs::import_assets_direct_mixed_upload_preserves_precheck_failures_and_replay`、`crates/shiori-cli/tests/content.rs::cli_mixed_direct_import_preserves_precheck_failures_and_replay`：混合上传直接提交任务终态 `partial`，逐项按原索引列出 `unsupported_type` 等预检失败与成功资产，计数/进度包含全部清单项，重试同幂等键复用同一任务 |
+| 换版失效基于旧版本的 AI 描述 | `content_stage3.rs::version_change_invalidates_stale_ai_fields_and_keeps_human_values`：`set_frame_structure`（只改 FPS）、`replace_content`、`restore_version` 均清除基于旧版本的 AI 描述性字段并写新修订（`policy = "version_invalidate"`）；旧描述不再命中新版检索，覆盖率、缺失判断与 `fill_missing` 预演/补写按失效后的权威值工作，历史与审计保留；人工描述的资产级值跨版本保留。E2E `regressions.py` 的 `reg1-fps-invalidation`、`reg1-replace-invalidation`、`reg1-human-preserved` 复验通过 |
+| 同版本多批标签晋升归属与回滚 | `metadata_stage2.rs::tag_promotion_multi_batch_ownership_rollback_and_invalidation`：逐标签记录引入批次，同版本两批晋升可分别按任意顺序回滚、换版全部失效；显式重写接管的标签跨版本保留；单批回滚幂等、已回滚批次与未知批次行为明确；`schema_v12_migrates_to_v13_with_tag_ownership_backfill` 验证 v12→v13 迁移前备份、单事务回填与迁移后失效。E2E `regressions.py` 的 `reg2-version-invalidation`、`reg2-rollback`、`reg2-rewrite-protection` 通过 |
+| 批量预演顺序一致 | `content_stage3.rs::batch_dry_run_simulates_sequential_state_changes`：`assets.move` 同路径冲突、`assets.restore` 目标/原位置占用冲突、`assets.update_metadata` 同资产同修订顺序冲突在 `dry_run` 中与正式提交逐项一致且不提交虚拟状态；正常移动/元数据/集合批次预演与正式一致。E2E `regressions.py` 的 `reg3-dry-run` 通过 |
+| 直接导入保留预检失败 | `content_stage3.rs::upload_import_plan_commit_preview_options_and_placement`、`crates/shiori-mcp/tests/content_tools.rs::import_assets_direct_mixed_upload_preserves_precheck_failures_and_replay`、`crates/shiori-cli/tests/content.rs::cli_mixed_direct_import_preserves_precheck_failures_and_replay`：混合上传直接提交任务终态 `partial`，逐项按原索引列出 `unsupported_type` 等预检失败与成功资产，计数/进度包含全部清单项，重试同幂等键复用同一任务。E2E `regressions.py` 的 `reg4-mixed-upload`（`items=[[0,false,"unsupported_type"],[1,true,null]]`、`replay_same_job=true`）通过 |
+| 桌面切分逐帧播放舞台 | `apps/desktop/src/core/playbackStage.ts`、`apps/desktop/src/components/PlaybackStage.vue`、`apps/desktop/src/views/ImportView.vue`：按播放位置从帧条裁切当前帧的 `preview_rect`（不重采样源像素、保持宽高比缩放），无帧条时回退槽位图，循环序列按总时长取模，非法总时长返回 0；`apps/desktop/src/core/playbackStage.test.ts` 5 项通过（`stageCropForFrame...`、`stageSceneForPosition...`、`resolveStageFrame...`、`stage display scaling...`、`playbackProgress...`）；包含在 `pnpm --dir apps/desktop test` 87 项通过结果中；E2E 脚本 `reg5-frontend-source` 仅作源码条件断言，原生 GUI 点击未验证 |
+| 桌面部分失败分析重试入口 | `apps/desktop/src/core/analysis.ts`、`apps/desktop/src/views/AnalysisView.vue`：`hasRetryableFailures` 同时检查 `failed_assets`、`units_failed` 与 `units_unknown`，部分完成但无失败单元（仅有等待/待处理项）时不启用快速重试，提示区分“仅重试部分完成资产中的失败项”与整体失败；`apps/desktop/src/core/analysis.test.ts` 3 项通过（disabled for partial without failed units、enabled by failed assets or failed units、retry hint naming details），包含在 87 项中 |
 
 ## 阶段 3.2 实测验收记录
 
-阶段 3.2 的受控导出/另存/输出根、人工审批、备份恢复、索引重建/任务诊断、Core 重启升级与桌面管理界面已实现并提交（库 schema v14；Core API 契约 v0.22、MCP 契约 v0.17、设计书 v0.15、实现计划 v0.16）。相关契约：[Core API v0.22](../contracts/core-api.md)（§8.38–§8.44）、[MCP v0.17](../contracts/mcp.md)；自动测试文件：[`crates/shiori-core/tests/export_delivery.rs`](../../crates/shiori-core/tests/export_delivery.rs)、[`approvals.rs`](../../crates/shiori-core/tests/approvals.rs)、[`ops.rs`](../../crates/shiori-core/tests/ops.rs)、[`crates/shiori-cli/tests/delivery.rs`](../../crates/shiori-cli/tests/delivery.rs)、[`approval.rs`](../../crates/shiori-cli/tests/approval.rs)、[`ops.rs`](../../crates/shiori-cli/tests/ops.rs)、[`crates/shiori-mcp/tests/export_tools.rs`](../../crates/shiori-mcp/tests/export_tools.rs)、[`approval_tools.rs`](../../crates/shiori-mcp/tests/approval_tools.rs)。下面先列出已实现能力、自动测试入口与契约链接；本地全量测试计数、桌面点击验证、Windows 原生执行与最终发布证据待后续验收补齐，本次文档同步不预填未执行结果（发布记录见 [`docs/release/v1.md`](../release/v1.md)）。
+2026-12-20 在 `feat/v1-standalone` 分支（HEAD `a27acb4`，工作区仅验收文档更新）完成本地最终验收。使用真实临时库、独立 Core/CLI、stdio 与回环 HTTP MCP、桌面构建与本地回环确定性测试 provider；库格式 schema v14。环境：Linux 7.3.9-1-cachyos x86_64（CachyOS，12 逻辑 CPU，约 13 GiB 内存）；`rustc 1.99.1`、`cargo 1.99.1`、Node.js v24.22.3、pnpm 12.29.0。契约：[Core API v0.23](../contracts/core-api.md)、[MCP v0.17](../contracts/mcp.md)、[设计书 v0.15](../DESIGN.md)、[实现与交付计划 v0.17](../IMPLEMENTATION.md)；发布实测与归档见[发布记录](../release/v1.md)。
+
+| 命令或任务 | 实测结果 |
+|---|---|
+| `cargo fmt --all -- --check`、`git diff --check` | 通过（exit 0） |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过（exit 0） |
+| `cargo test --workspace --locked` | 307 项通过，0 failed，0 ignored：`shiori-api` 27（`contract_examples.rs`）、`shiori-cli` 18（单元 1；`analysis` 2、`approval` 1、`content` 4、`delivery` 2、`import_preview` 1、`lifecycle` 1、`metadata_admin` 1、`ops` 4、`search` 1）、`shiori-core` 216（单元 15；`analysis` 37、`approvals` 9、`content_stage3` 16、`export_delivery` 7、`frame_modes` 9、`hybrid_search` 17、`import_preview` 12、`metadata_stage2` 8、`ops` 17、`runtime` 9、`samples` 5、`search` 13、`search_1_3c_regression` 7、`semantic_long` 2、`storage` 33）、`shiori-desktop` 8、`shiori-mcp` 38（`approval_tools` 1、`content_tools` 8、`end_to_end` 2、`export_tools` 1、`http_transport` 9、`metadata_tools` 5、`stdio` 4、`tools` 8）；doc-tests 0 项。另单独运行 `shiori-core` 的 `ops` 17、`approvals` 9、`export_delivery` 7、CLI `ops` 4 与 `cargo test -p shiori-desktop --locked` 8 项，均通过 |
+| `pnpm --dir apps/desktop test` | 87 项通过，0 失败，0 跳过（Node 测试耗时约 377 ms；覆盖事件游标、元数据差异、白名单一致性、审批/交付、播放舞台、部分失败重试、Core 生命周期传输） |
+| `pnpm --dir apps/desktop build` | 通过（`vue-tsc --noEmit` 与 Vite 构建成功） |
+| `pnpm --dir apps/desktop tauri build --debug --no-bundle` | 通过，产出 `target/debug/shiori-desktop` |
+| `cargo test -p shiori-desktop --locked` | 8 项通过，含 `core_binary_is_located_next_to_desktop_or_validated_override`、`start_validates_arguments_before_spawning_core`、`stop_requires_a_connected_runtime`、`restart_without_running_core_requires_library_dir` 与真实 Core 往返 `lifecycle_roundtrip_with_real_core_binary_when_available` |
+| `PATH=/home/qingmu/code/Shiori/.scratch/final-verify/winwrap:$PATH LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu --locked -- -D warnings` | 通过（exit 0）：完整 workspace（含 `apps/desktop/src-tauri`）Windows GNU 目标静态检查通过，前次因缺少 `x86_64-w64-mingw32-windres` 阻断的问题已修复并由 shim 验证；Windows 原生构建与运行未执行 |
+| `node scripts/check-versions.mjs --json` | 通过：37 项检查，应用版本 0.1.0；Core API v0.23、MCP v0.17、设计书 v0.15、实现计划 v0.17、02-v1 v0.3、04-acceptance v0.12；schema 14；工具面 6/8/15；Tauri crate/api/cli 2.12（api 2.12.5、cli 2.12.6）与 `Cargo.lock`/`pnpm-lock.yaml` 对齐 |
+| 端到端脚本（复制到 `.scratch/final-acceptance/e2e-run/`，仅调整临时路径，旧 `.scratch/final-verify/` 脚本与样本未改） | `regressions.py` → `ALL_REGRESSIONS_OK`：`reg1` 换版失效（FPS/替换内容）与人工值保留；`reg2` 标签晋升归属/回滚/显式重写保护；`reg3` 批量 `dry_run` 顺序一致；`reg4` 混合上传直接导入保留预检失败与同任务幂等重放；`reg5` 前端重试条件/播放舞台源码断言。`auto_approval.py` → `AUTO_APPROVAL_OK`：输出根自动审批、受限字段审批、无零授权误报、绑定重试一次性消耗。`delivery_e2e.py` → `ALL_OPS_E2E_OK`：输出根、受控导出（8 文件清单）、另存（8 帧新资产）、审批批量/管理员执行/测试时钟过期、重建索引、任务诊断、Core restart/upgrade、备份校验与恢复（旧会话拒绝、新会话重建检索/预览）均通过。`mcp_http_matrix.py` → `ALL_MCP_HTTP_OK`：三档 6/8/15、`tools/list_changed`、回环 HTTP 校验/SSE/batch/撤销/启动退出码 |
+
+### 复核审计项修复与验证
+
+提交 `3033a3e` 修复复核审计项并补充回归（库 schema 仍为 v14，无迁移；Core API v0.23 记录语义澄清）：
+
+- 备份/恢复暂存保护与崩溃恢复：标记文件与进程锁清理、待记账发布恢复、预先存在目标不被占用、缺失核心表判无效、可移植路径与别名拒绝、快照 Blob 保护；`crates/shiori-core/tests/ops.rs` 的 `backup_create_verify_manifest_and_path_guards`、`backup_verify_detects_corruption`、`backup_verify_rejects_missing_required_catalog_tables`、`backup_protects_snapshot_blobs_from_purge_and_gc`、`backup_and_restore_paths_reject_portable_aliases`、`backup_cleanup_preserves_foreign_staging_and_concurrent_processes`、`fault_backup_after_rename_recovers_with_same_idempotency_key`、`fault_restore_after_rename_recovers_with_same_idempotency_key`、`pending_publication_does_not_claim_preexisting_destinations` 均通过（17 项全过）。
+- 审批 `target_session_id` 规则与绑定请求多项限制：`approvals.rs::approval_request_target_session_id_rules`、`approval_id_metadata_requests_reject_multiple_items` 通过（`approval_id` 元数据请求多项返回 `invalid_request`，`field = "items"`、`reason = "single_item_required"`）；`auto_approval.py` 与 `delivery_e2e.py` 复验通过。
+- `maintenance rebuild-index --wait` 只等待派生相关任务：`crates/shiori-cli/src/main.rs` 单元 `rebuild_wait_only_waits_for_derived_related_jobs` 与 `crates/shiori-cli/tests/ops.rs::cli_rebuild_wait_ignores_unrelated_jobs_and_times_out_on_derived_backlog` 通过；`delivery_e2e.py` 的 `ops-maintenance` 复验通过。
+- 桌面受控启动/停止/重启独立 Core（`a27acb4`）：`apps/desktop/src-tauri/src/lib.rs` 8 项 Rust 测试（含真实 Core 往返）与前端 `lifecycle.test.ts`、`transport.test.ts`、`labels.test.ts`、`methods.test.ts`（含于 87 项）通过；窗口只经管理通道调用 `admin.shutdown` 并使用同目录 `shiori-core` 启动独立进程，不直接访问数据库/Blob/索引。
 
 ### 已实现能力与证据
 
 | 能力 | 自动测试/实现证据 | 契约与文档 |
 |---|---|---|
-| 输出根与会话输出范围 | `crates/shiori-core/tests/export_delivery.rs::output_roots_validation_grants_scope_and_cascade`；`crates/shiori-cli/tests/delivery.rs::cli_output_root_commands_scope_and_errors`；桌面 `apps/desktop/src/core/methods.test.ts` | Core API v0.22 §8.4、§8.38；桌面 `SettingsOutputRoots.vue` |
-| 受控导出、原子发布与交付记录 | `crates/shiori-core/tests/export_delivery.rs`（`export_frames_source_files_manifest_limits_and_validation`、`export_crash_after_rename_recovers_delivery_and_detects_target_mismatch`、`export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version`、`deliveries_visibility_pagination_and_gc_staging_cleanup`）；`crates/shiori-mcp/tests/export_tools.rs::export_assets_tool_validation_submit_get_job_and_errors`；`crates/shiori-cli/tests/delivery.rs::cli_export_save_as_and_job_commands` | Core API v0.22 §8.39、§9.4；MCP v0.17 §3.15；桌面 `AssetExportPanel.vue`、`DeliveriesPanel.vue` |
-| 另存为新资产与派生关系 | `crates/shiori-core/tests/export_delivery.rs::save_as_scopes_metadata_derivation_blob_reuse_and_multifile`、`save_as_validation_errors_and_delivery_source`；`crates/shiori-cli/tests/delivery.rs::cli_export_save_as_and_job_commands` | Core API v0.22 §8.40；桌面 `AssetSaveAsPanel.vue`、`OrganizeView.vue` 的 derivation 展示 |
-| 人工审批、策略与绑定重试 | `crates/shiori-core/tests/approvals.rs`（7 项：`approval_request_reuse_policy_limits_and_state_machine`、`capability_rejection_creates_reusable_tier_approval_and_retry_works`、`output_root_approvals_and_export_grant_flow`、`retention_purge_and_restricted_metadata_approvals`、`bulk_trash_threshold_dry_run_review_and_bound_retry`、`approvals_lazy_expire_with_clock_restart`、`approval_execute_rejects_bound_actions_and_atomic_restricted_failure_creates_approval`）；`crates/shiori-mcp/tests/approval_tools.rs::update_metadata_and_delete_assets_approval_ids_are_forwarded`；`crates/shiori-cli/tests/approval.rs::cli_approval_policy_request_decide_execute_and_revoke`；桌面 `apps/desktop/src/core/approval.test.ts` | Core API v0.22 §8.41（含 §8.11/§8.13/§8.25 绑定重试）；MCP v0.17 §3.7、§3.13；桌面 `ApprovalsView.vue`、`SettingsApprovalPolicy.vue` |
-| 备份创建/只读校验/恢复与迁移 | `crates/shiori-core/tests/ops.rs`（`backup_create_verify_manifest_and_path_guards`、`backup_verify_detects_corruption`、`backup_protects_snapshot_blobs_from_purge_and_gc`、`backup_restore_roundtrip_clears_runtime_and_rebuilds`、`backup_restore_rejects_inconsistent_catalogs_and_allows_purged_blobs`、`backup_restore_migrates_v13_backup_and_cleans_failed_migration`、`schema_v13_to_v14_migration_failure_rolls_back_and_retry_succeeds`、`fault_backup_and_restore_staging_cleanup_and_retry`）；`crates/shiori-cli/tests/ops.rs::cli_backup_create_verify_restore_ops` | Core API v0.22 §1、§8.42；`packaging/release/INSTALL.md` §6 |
-| 索引重建、任务诊断与 Core 重启/升级 | `crates/shiori-core/tests/ops.rs::maintenance_rebuild_index_search_and_all_scope`、`jobs_diagnose_findings_limits_and_read_only`、`migration_committed_catalog_with_stale_library_meta_restarts`；`crates/shiori-cli/tests/ops.rs::cli_maintenance_rebuild_index_and_job_diagnose_ops`、`cli_core_restart_upgrade_and_failure_exit_codes` | Core API v0.22 §8.3、§8.43、§8.44；实现计划 v0.16 §1.3；桌面 `StatusView.vue` |
-| 桌面管理通道与 3.2 界面 | `apps/desktop/src/core/methods.ts` 与 `apps/desktop/src-tauri/src/lib.rs` 白名单一致；`methods.test.ts::stage 3.2/3.3 delivery, approval and operations methods are allowed`；`approval.test.ts`、`delivery.test.ts`；`ApprovalsView.vue`、`AdminSettingsView.vue`（输出根/审批策略/备份恢复）、`StatusView.vue`、`JobsView.vue`/`DeliveriesPanel.vue` | MCP v0.17 §7（`assets.save_as`、`deliveries.*`、审批、备份、索引重建属于 Core API/CLI/桌面入口，不加入工具面） |
+| 输出根与会话输出范围 | `crates/shiori-core/tests/export_delivery.rs::output_roots_validation_grants_scope_and_cascade`；`crates/shiori-cli/tests/delivery.rs::cli_output_root_commands_scope_and_errors`；`delivery_e2e.py` 输出根 CLI add/list/grant 与恢复后保留；桌面 `apps/desktop/src/core/methods.test.ts` | Core API v0.23 §8.4、§8.38；桌面 `SettingsOutputRoots.vue` |
+| 受控导出、原子发布与交付记录 | `crates/shiori-core/tests/export_delivery.rs`（7 项：`export_frames_source_files_manifest_limits_and_validation`、`export_crash_after_rename_recovers_delivery_and_detects_target_mismatch`、`export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version`、`deliveries_visibility_pagination_and_gc_staging_cleanup` 等）；`crates/shiori-mcp/tests/export_tools.rs::export_assets_tool_validation_submit_get_job_and_errors`；`crates/shiori-cli/tests/delivery.rs::cli_export_save_as_and_job_commands`；`delivery_e2e.py` 导出/重复幂等冲突/清单校验 | Core API v0.23 §8.39、§9.4；MCP v0.17 §3.15；桌面 `AssetExportPanel.vue`、`DeliveriesPanel.vue` |
+| 另存为新资产与派生关系 | `crates/shiori-core/tests/export_delivery.rs::save_as_scopes_metadata_derivation_blob_reuse_and_multifile`、`save_as_validation_errors_and_delivery_source`；`crates/shiori-cli/tests/delivery.rs::cli_export_save_as_and_job_commands`；`delivery_e2e.py` 另存序列与静态图 | Core API v0.23 §8.40；桌面 `AssetSaveAsPanel.vue`、`OrganizeView.vue` 的 derivation 展示 |
+| 人工审批、策略与绑定重试 | `crates/shiori-core/tests/approvals.rs`（9 项：`approval_request_target_session_id_rules`、`approval_request_reuse_policy_limits_and_state_machine`、`approval_id_metadata_requests_reject_multiple_items`、`capability_rejection_creates_reusable_tier_approval_and_retry_works`、`approval_execute_rejects_bound_actions_and_atomic_restricted_failure_creates_approval`、`output_root_approvals_and_export_grant_flow`、`bulk_trash_threshold_dry_run_review_and_bound_retry`、`approvals_lazy_expire_with_clock_restart`、`retention_purge_and_restricted_metadata_approvals`）；`crates/shiori-mcp/tests/approval_tools.rs::update_metadata_and_delete_assets_approval_ids_are_forwarded`；`crates/shiori-cli/tests/approval.rs::cli_approval_policy_request_decide_execute_and_revoke`；本地 `auto_approval.py` 与 `delivery_e2e.py` 批量/管理员执行/过期；桌面 `apps/desktop/src/core/approval.test.ts` | Core API v0.23 §8.41（含 §8.11/§8.13/§8.25 绑定重试）；MCP v0.17 §3.7、§3.13；桌面 `ApprovalsView.vue`、`SettingsApprovalPolicy.vue` |
+| 备份创建/只读校验/恢复与迁移 | `crates/shiori-core/tests/ops.rs`（17 项，含 `backup_create_verify_manifest_and_path_guards`、`backup_verify_detects_corruption`、`backup_verify_rejects_missing_required_catalog_tables`、`backup_protects_snapshot_blobs_from_purge_and_gc`、`backup_restore_roundtrip_clears_runtime_and_rebuilds`、`backup_restore_rejects_inconsistent_catalogs_and_allows_purged_blobs`、`backup_restore_migrates_v13_backup_and_cleans_failed_migration`、`schema_v13_to_v14_migration_failure_rolls_back_and_retry_succeeds`、`fault_backup_and_restore_staging_cleanup_and_retry`、`fault_backup_after_rename_recovers_with_same_idempotency_key`、`fault_restore_after_rename_recovers_with_same_idempotency_key`、`pending_publication_does_not_claim_preexisting_destinations`、`backup_cleanup_preserves_foreign_staging_and_concurrent_processes`、`backup_and_restore_paths_reject_portable_aliases`）；`crates/shiori-cli/tests/ops.rs::cli_backup_create_verify_restore_ops`；`delivery_e2e.py` 备份/恢复/恢复库启动 | Core API v0.23 §1、§8.42；`packaging/release/INSTALL.md` §6 |
+| 索引重建、任务诊断与 Core 重启/升级 | `crates/shiori-core/tests/ops.rs::maintenance_rebuild_index_search_and_all_scope`、`jobs_diagnose_findings_limits_and_read_only`、`migration_committed_catalog_with_stale_library_meta_restarts`；`crates/shiori-cli/tests/ops.rs::cli_maintenance_rebuild_index_and_job_diagnose_ops`、`cli_core_restart_upgrade_and_failure_exit_codes`、`cli_rebuild_wait_ignores_unrelated_jobs_and_times_out_on_derived_backlog`；`delivery_e2e.py` 的 `ops-maintenance`、`ops-restart-upgrade` | Core API v0.23 §8.3、§8.43、§8.44；实现计划 v0.17 §1.3；桌面 `StatusView.vue` |
+| 桌面管理通道、受控 Core 生命周期与 3.2 界面 | `apps/desktop/src/core/methods.ts` 与 `apps/desktop/src-tauri/src/lib.rs` 白名单一致；`methods.test.ts`、`approval.test.ts`、`delivery.test.ts`、`lifecycle.test.ts`、`transport.test.ts` 等 87 项前端测试通过；`src-tauri/src/lib.rs` 8 项 Rust 测试通过（含 `core_start`/`core_stop`/`core_restart` 与真实 Core 往返）；`pnpm --dir apps/desktop tauri build --debug --no-bundle` 通过；`ConnectionGate.vue`/`StatusView.vue` 提供启动/停止/重启独立 Core 入口 | MCP v0.17 §7（`assets.save_as`、`deliveries.*`、审批、备份、索引重建属于 Core API/CLI/桌面入口，不加入工具面）；实现计划 v0.17 §1、§1.3；`packaging/release/INSTALL.md` §4 |
+| 契约与文档同步 | Core API v0.23、MCP v0.17、设计书 v0.15、实现计划 v0.17、本记录 v0.12 | 审计语义澄清与 `target_session_id`/`approval_id` 多项限制见 Core API v0.23 变更记录；`RELEASE.json` 由 `check-versions` 同步记录各版本 |
 
-### 待最终验证项
+### 实测范围与待验证项
 
-- 本次仅同步文档与契约；阶段 3.2 的 Linux 本地全量 `cargo test`/clippy/build、桌面测试与点击验证结果待后续实测填写。
-- Windows 原生执行与 CI `release`/`release-smoke` 工件待最终发布验证；Arch 包安装与冒烟同样以最终发布记录为准。不得在未执行前标记为已验证。
+- 本次本地实测覆盖 Linux 自动测试、桌面前端与 Rust 单元测试、Tauri debug 构建、四个端到端脚本、审计修复回归与 Linux 发布归档冒烟；未在原生 Tauri 窗口内执行点击、WebView 交互或平台文件对话框测试。
+- **未验证平台/环境**：GitHub Actions 实际运行与 artifact 上传（仅静态核对 `.github/workflows/ci.yml` 与脚本一致）；Windows 原生构建与运行（仅完成 Windows GNU 目标 clippy 静态检查，本地 Windows zip 仅验证打包器/清单，不是原生工件）；Arch 容器 `makepkg` + `pacman -U` 安装及 `/usr/bin` 冒烟；发布版桌面二进制（`tauri build --no-bundle` 未在本机执行，本地归档使用 debug 桌面二进制）。
+- **模型与质量**：自动化测试与验收使用本地确定性 HTTP 测试 provider；真实外部模型的描述/标签/向量/OCR 质量、延迟、计费与出域授权未在本轮测量，不得标记为已验证。
 
 ## 阶段 3.3 实测验收记录
 
-阶段 3.3 已实现（MCP 鉴权回环 HTTP、版本对齐/发布打包/干净安装冒烟脚本、CI 发布工件任务、安装说明和发布记录模板）。相关契约：[MCP v0.17](../contracts/mcp.md)；脚本与文档：[`scripts/check-versions.mjs`](../../scripts/check-versions.mjs)、[`scripts/package-release.mjs`](../../scripts/package-release.mjs)、[`scripts/release-smoke.mjs`](../../scripts/release-smoke.mjs)、[`packaging/release/INSTALL.md`](../../packaging/release/INSTALL.md)、[`docs/release/v1.md`](../release/v1.md)；自动测试：[`crates/shiori-mcp/tests/http_transport.rs`](../../crates/shiori-mcp/tests/http_transport.rs)。下面先列出实现、自动测试入口与契约链接；CI 运行结果、工件哈希、Windows 原生与 Arch 实机安装验证待发布时填入 [`docs/release/v1.md`](../release/v1.md)。
+2026-12-20 在 `feat/v1-standalone` 分支（HEAD `a27acb4`，工作区仅验收文档更新）完成本地发布脚本与 Linux 工件验收。环境：Linux 7.3.9-1-cachyos x86_64（CachyOS）；`rustc 1.99.1`、`cargo 1.99.1`、Node.js v24.22.3、pnpm 12.29.0。契约：[MCP v0.17](../contracts/mcp.md)、[Core API v0.23](../contracts/core-api.md)；脚本与文档：[`scripts/check-versions.mjs`](../../scripts/check-versions.mjs)、[`scripts/package-release.mjs`](../../scripts/package-release.mjs)、[`scripts/release-smoke.mjs`](../../scripts/release-smoke.mjs)、[`packaging/release/INSTALL.md`](../../packaging/release/INSTALL.md)、[`docs/release/v1.md`](../release/v1.md)；自动测试：[`crates/shiori-mcp/tests/http_transport.rs`](../../crates/shiori-mcp/tests/http_transport.rs)。
+
+| 命令或任务 | 实测结果 |
+|---|---|
+| `node --check scripts/*.mjs` | 通过（4 个脚本语法检查） |
+| `node scripts/check-versions.mjs --json` | 通过：37 项检查，应用 0.1.0、契约/手册版本（Core API v0.23、MCP v0.17、实现计划 v0.17、04-acceptance v0.12）、schema 14、工具面 6/8/15、Tauri 2.12 与锁文件、成员版本 |
+| `cargo build --release --locked -p shiori-core -p shiori-cli -p shiori-mcp` | 通过（1m33s）；与 `target/debug/shiori-desktop`（debug 桌面二进制，明确标注）组合打包本地 Linux 归档 |
+| `node scripts/package-release.mjs --target linux-x64 --bin-dir .scratch/final-acceptance/bin-linux-final --out-dir .scratch/final-acceptance/dist-final --json` | 通过：`shiori-0.1.0-linux-x64.tar.gz`（55411434 bytes，SHA-256 `210f157c351100007355593c8c92f4f5822e21b9dcfddb78001399ede380e34b`），entries 12，sidecar 自校验通过 |
+| `node scripts/package-release.mjs --target windows-x64 --bin-dir .scratch/final-acceptance/bin-win-final --out-dir .scratch/final-acceptance/dist-final --json` | 通过：`shiori-0.1.0-windows-x64.zip`（55389687 bytes，SHA-256 `95fe65942da4a65b6466ec82bfa47fe14a00c1c7c51a7dca4be0a406f740b960`），entries 7；**仅验证打包器与清单**（把 Linux 二进制改名为 `.exe`，不是 Windows 原生工件，也未运行 `release-smoke --platform windows`） |
+| `node scripts/package-release.mjs --verify <归档> --extract-dir <空目录> --json` | Linux/Windows 归档均返回 `ok: true`、`sidecar_verified: true`、`checksum_files` 11/6；解压到空目录成功（Linux 12 条目，Windows 7 条目） |
+| `node scripts/package-release.mjs --verify <含唯一归档的目录> --json` | 通过；包含两个归档的目录按预期 exit 1（提示显式传入其中一个）；篡改归档按预期 exit 1；非空 extract-dir 按预期 exit 1 |
+| `node scripts/release-smoke.mjs --bin-dir .scratch/final-acceptance/extract-linux-final --platform linux --output .scratch/final-acceptance/smoke-linux-final.json` | `ok: true`，HTTP 未跳过：导入 1 成功 0 失败；首搜（`smokeprobe`）rank 1、attempts 1、modes `[lexical]`、item_count 1；`asset get` 通过；stdio MCP 6 工具且搜索命中；HTTP MCP 6 工具、错误 Host 403 `host_not_allowed`；SHA256SUMS 11 个文件通过；`RELEASE.json` 清单校验通过；耗时约 689 ms |
+| `.github/workflows/ci.yml` 静态核对 | 四个任务与脚本/文档一致：`build`（ubuntu/windows、pnpm 12.28.0、Node 24、check-versions、desktop test/build、fmt/clippy/workspace test、tauri debug）、`release`（release 三二进制 + `tauri build --no-bundle` + package-release + verify dist + upload `shiori-*`）、`release-smoke`（下载 artifact、`--verify downloaded --extract-dir extracted`、release-smoke）、`arch-package`（`archlinux:base-devel` 中 check-versions/package-arch/pacman -U/文件清单/`release-smoke --bin-dir /usr/bin`）；本地未实跑 CI，无 GitHub 运行链接 |
 
 ### 已实现能力与证据
 
 | 能力 | 自动测试/实现证据 | 契约与文档 |
 |---|---|---|
-| MCP 回环 HTTP 传输与校验 | `crates/shiori-mcp/src/http.rs`、`crates/shiori-mcp/src/main.rs`；`crates/shiori-mcp/tests/http_transport.rs`（9 项）：`http_startup_config_ready_file_shutdown_and_ipv6`、`http_request_validation_host_origin_auth_media_and_limits`、`http_jsonrpc_batch_errors_and_core_rate_limit_stay_200`、`http_sse_notifications_batch_order_and_accept_negotiation`、`http_and_stdio_15_tool_matrix_permissions_idempotency_revocation`、`http_search_pagination_missing_fields_errors_and_stale_version`、`http_resources_content_preview_errors_and_revocation`、`http_resources_content_too_large_and_ranged_content_read`、`http_shared_server_state_restart_and_concurrent_requests` | MCP v0.17 §1.2–1.4、§8；实现计划 v0.16 §1 |
-| 15 工具双传输与权限/审批矩阵 | `crates/shiori-mcp/tests/http_transport.rs`（`http_and_stdio_15_tool_matrix_permissions_idempotency_revocation` 等）；`crates/shiori-mcp/tests/export_tools.rs`、`approval_tools.rs`、`stdio.rs`、`tools.rs`；`crates/shiori-mcp/src/schema.rs` 工具定义（6/8/15） | MCP v0.17 §2.2–2.3、§3.1–3.15、§7–8；`scripts/check-versions.mjs` 工具面校验 |
-| 版本对齐、发布打包与干净安装冒烟 | `scripts/check-versions.mjs`（应用/契约/手册/schema/工具面/Tauri 对齐）；`scripts/package-release.mjs`（`--target linux-x64|windows-x64`、`--verify`、`--extract-dir`）；`scripts/release-smoke.mjs`（首搜、`asset get`、stdio 6 工具、HTTP Host 403/initialize/tools/list/search_assets，`--skip-http` 仅调试）；`scripts/package-arch.mjs`；`.github/workflows/ci.yml` 的 `build`、`release`、`release-smoke`、`arch-package` | 实现计划 v0.16 §1、§1.3；`packaging/release/INSTALL.md`；`docs/release/v1.md` |
-| 桌面构建与白名单 | `apps/desktop/src/core/methods.test.ts`（3.2/3.3 方法白名单与 Rust 桥接一致）；`approval.test.ts`、`delivery.test.ts`；`pnpm --dir apps/desktop test`、`build`、`tauri build --debug --no-bundle` 入口 | 实现计划 v0.16 §1.3；`docs/release/v1.md` §3 |
+| MCP 回环 HTTP 传输与校验 | `crates/shiori-mcp/src/http.rs`、`crates/shiori-mcp/src/main.rs`；`crates/shiori-mcp/tests/http_transport.rs`（9 项：`http_startup_config_ready_file_shutdown_and_ipv6`、`http_request_validation_host_origin_auth_media_and_limits`、`http_jsonrpc_batch_errors_and_core_rate_limit_stay_200`、`http_sse_notifications_batch_order_and_accept_negotiation`、`http_and_stdio_15_tool_matrix_permissions_idempotency_revocation`、`http_search_pagination_missing_fields_errors_and_stale_version`、`http_resources_content_preview_errors_and_revocation`、`http_resources_content_too_large_and_ranged_content_read`、`http_shared_server_state_restart_and_concurrent_requests`）；本地 `mcp_http_matrix.py` → `ALL_MCP_HTTP_OK` | MCP v0.17 §1.2–1.4、§8；实现计划 v0.17 §1 |
+| 15 工具双传输与权限/审批矩阵 | `http_transport.rs` 9 项；`crates/shiori-mcp/tests/export_tools.rs`、`approval_tools.rs`、`stdio.rs`、`tools.rs`、`content_tools.rs`（8 项）、`metadata_tools.rs`（5 项）；`crates/shiori-mcp/src/schema.rs`（6/8/15）；本地 `mcp_http_matrix.py`（三档 6/8/15、通知、HTTP batch/SSE/撤销、stdio 撤销） | MCP v0.17 §2.2–2.3、§3.1–3.15、§7–8；`scripts/check-versions.mjs` 工具面校验 |
+| 版本对齐、发布打包与干净安装冒烟 | `scripts/check-versions.mjs`（37 项通过）；`scripts/package-release.mjs`（Linux tar.gz/Windows zip 打包、`--verify`、`--extract-dir`、失败场景按预期拒绝）；`scripts/release-smoke.mjs`（Linux 解压目录首搜、`asset get`、stdio 6 工具、HTTP Host 403/initialize/tools/list/search_assets 通过）；`scripts/package-arch.mjs`；`.github/workflows/ci.yml`（静态一致，未执行） | 实现计划 v0.17 §1、§1.3；`packaging/release/INSTALL.md`；`docs/release/v1.md` |
+| 桌面构建与白名单 | `apps/desktop/src/core/methods.test.ts`（白名单与 Rust 桥接一致）、`approval.test.ts`、`delivery.test.ts`、`lifecycle.test.ts`、`transport.test.ts` 等 87 项前端测试；`apps/desktop/src-tauri/src/lib.rs` 8 项 Rust 测试；`pnpm --dir apps/desktop build` 与 `tauri build --debug --no-bundle` 通过 | 实现计划 v0.17 §1.3；`docs/release/v1.md` §3 |
 
-### 待最终验证项
+### 实测范围与待验证项
 
-- GitHub Actions 的 Linux/Windows 原生构建、release 工件打包与干净环境首搜冒烟尚未在本文填入实际运行链接与哈希；Arch 容器的安装/冒烟结果同样待填。
-- Windows 原生运行、桌面原生窗口点击和真实外部模型验证不在已确认范围；`docs/release/v1.md` 未填项保持待填，不得以本地自动化代替未执行平台的结果。
+- **未执行项**：GitHub Actions 的 Linux/Windows 原生构建、`release`/`release-smoke` 工件打包与上传、CI 日志与运行链接未生成（本轮只在本地验证脚本并静态核对 workflow）；Windows 原生构建/运行与 `release-smoke --platform windows` 未执行；Arch 容器（`archlinux:base-devel`）的 `makepkg`/`pacman -U`/`/usr/bin` 冒烟未执行；发布版 `shiori-desktop`（`tauri build --no-bundle`）未构建，本地 Linux 归档使用 `target/debug/shiori-desktop`。
+- **本地已验证**：Linux 上的 37 项版本检查、4 个脚本语法、Linux 归档与校验清单、Windows zip 打包器/清单、解压目录完整 HTTP 首搜冒烟、失败场景拒绝，以及阶段 3.2 列出的 307 项 workspace + 87 项前端 + 8 项桌面 Rust 与 4 个端到端脚本；归档哈希与大小记录在 [`docs/release/v1.md`](../release/v1.md)。
+- **不得外推**：本地 Linux 平台与实际执行的脚本结果不代表 Windows 原生、Arch 实机、CI runner、原生 GUI 点击或真实外部模型的验证结论。
 
 ## 发布检查
 
@@ -391,29 +432,36 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 ```bash
 pnpm --dir apps/desktop install --frozen-lockfile
 node scripts/check-versions.mjs --json
+pnpm --dir apps/desktop test
 pnpm --dir apps/desktop build
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo test -p shiori-desktop --locked
 pnpm --dir apps/desktop tauri build --debug --no-bundle
+node scripts/package-release.mjs --verify <归档或含唯一归档的目录> --json
+node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --output smoke-linux-x64.json
 ```
+
+2026-12-20 本地 Linux 验收已执行上述构建/测试/版本检查与 Linux 归档校验冒烟，结果见[阶段 3.2 实测验收记录](#阶段-32-实测验收记录)、[阶段 3.3 实测验收记录](#阶段-33-实测验收记录)与[发布记录](../release/v1.md)；Windows 原生与 Arch 容器待 CI/实机补全。
 
 在 Arch 或 CachyOS 的构建环境执行 `pnpm --dir apps/desktop package:arch`。在干净环境安装实际发布包，连接独立 Core，重做选材、授权和恢复流程。按交付点的能力范围归档以下记录。
 
-- [ ] 发布版本、源码提交、契约和库格式版本可对应到同一组构建产物；`RELEASE.json` 与 `SHA256SUMS` 中的版本、Tauri 依赖版本与工具面 15 个一致。
-- [ ] 本次新增的测试确实执行过，原有交付点的样本可重放，已修复问题有回归用例。
-- [ ] 设计覆盖表中的当期条目均附结果。完整版包含全部条目和各格式族独立复验记录。
-- [ ] 从前一交付点到本次发布的升级方法已经验证，迁移失败后能从备份恢复。
-- [ ] 安装与使用说明包含启动 Core、授予 AI 会话、首次选材和查看失败任务的实际操作。
+- [x] 发布版本、源码提交、契约和库格式版本可对应到同一组构建产物；`RELEASE.json` 与 `SHA256SUMS` 中的版本、Tauri 依赖版本与工具面 15 个一致。（本地 Linux 归档与打包器校验通过；Windows 原生/Arch/CI 工件待发布时复验）
+- [x] 本次新增的测试确实执行过，原有交付点的样本可重放，已修复问题有回归用例。（2026-12-20 Linux：307 项 workspace + 87 项前端 + 8 项桌面 Rust + 4 个端到端脚本；Windows 原生 runner 待 CI）
+- [ ] 设计覆盖表中的当期条目均附结果。完整版包含全部条目和各格式族独立复验记录。（阶段 3.2/3.3 本地证据已补入；Windows 原生/Arch/CI 与完整版条目未签收）
+- [x] 从前一交付点到本次发布的升级方法已经验证，迁移失败后能从备份恢复。（本地 `crates/shiori-core/tests/ops.rs` 与 `crates/shiori-cli/tests/ops.rs` 覆盖 v13→v14 迁移备份/失败回滚/重试、旧 Core 退出码 4、备份恢复与 `delivery_e2e.py`；Windows/Arch 实机升级待复验）
+- [ ] 安装与使用说明包含启动 Core、授予 AI 会话、首次选材和查看失败任务的实际操作。（`packaging/release/INSTALL.md` 已覆盖启动 Core/会话签发/导入/检索/任务诊断与桌面启动 Core；干净环境完整人工走查、桌面失败任务 UI 与 Windows/Arch 实机待发布复验）
 
 每条记录可按下表填写。临时库、截图和原始运行日志放在 `.scratch/` 下，长期报告使用脱敏数据和可重建样本。
 
 | 设计条目或任务 | 发布版本与平台 | 输入样本与配置 | 复现命令或操作 | 预期与实测 | 结果与证据位置 |
 |---|---|---|---|---|---|
-| §5.2 切分示例 | 待填 | 图集 A | 导入并查看槽位图与帧条 | 预期 8 格、7 帧，实测待填 | 待执行 |
+| §5.5 导出、另存与交付记录 | 0.1.0 / Linux 本地（CachyOS） | 合成样本 A 等（`.scratch/final-acceptance/e2e-run/`）；临时输出根与库目录 | `delivery_e2e.py`：受控导出 8 文件清单、另存 8 帧新资产、审批与过期、备份恢复新库 | 预期原子发布/清单一致、派生清空可重建、旧会话需重签；实测通过（Windows/Arch 未复验） | `.scratch/final-acceptance/delivery_e2e.out`、[发布记录](../release/v1.md) |
 
 ## 变更记录
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.12 | 2026-12-20 | 补齐本地最终验收实测记录：阶段 3.2/3.3 改为 2026-12-20 Linux 本地实测（307 项 workspace、87 项前端、8 项桌面 Rust、Tauri debug 构建、Windows GNU clippy、37 项版本检查、Linux 归档校验与完整 HTTP 首搜冒烟、4 个端到端脚本与审计修复回归）；阶段 2/3.1 缺陷修复记录补充桌面播放舞台与部分失败重试（共 6 项）并引用测试；更新设计覆盖表证据与发布检查勾选，明确 Windows 原生/Arch 实机/GitHub Actions/真实模型/原生 GUI 点击/发布版桌面二进制未验证。 |
 | v0.11 | 2026-12-19 | 同步阶段 3.2/3.3 实现状态：修正历次记录中过时的“后续交付/当前工具数”表述（标注为历史状态并指向已实现阶段）；设计覆盖表补充阶段 3.2/3.3 自动测试与文档引用；新增“阶段 3.2 实测验收记录”和“阶段 3.3 实测验收记录”小节，列明能力、测试入口与契约链接并标注最终实测/CI 工件/Windows 原生待最终验证；发布检查补充版本对齐命令。 |
