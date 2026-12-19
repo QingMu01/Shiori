@@ -31,6 +31,7 @@ pub(crate) struct GcOutcome {
     pub removed_hashes: Vec<String>,
     pub removed_bytes: u64,
     pub removed_tmp_files: u64,
+    pub removed_export_staging: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -277,6 +278,7 @@ fn gc_inner(
     let removed_hashes = outcome.removed_hashes;
     let removed_bytes = outcome.removed_bytes;
     let removed_tmp_files = outcome.removed_tmp_files;
+    let removed_export_staging = outcome.removed_export_staging;
 
     {
         let mut conn = state.db.lock();
@@ -289,6 +291,7 @@ fn gc_inner(
             removed_bytes,
             removed_tmp_files,
             removed_blob_hashes: removed_hashes,
+            removed_export_staging: (removed_export_staging > 0).then_some(removed_export_staging),
         };
         let value = serde_json::to_value(&result)
             .map_err(|error| db::internal_error("result encode", error))?;
@@ -305,6 +308,7 @@ fn gc_inner(
                     "removed_blobs": result.removed_blobs,
                     "removed_bytes": result.removed_bytes,
                     "removed_tmp_files": result.removed_tmp_files,
+                    "removed_export_staging": removed_export_staging,
                     "min_age_seconds": min_age_seconds,
                 }),
             ),
@@ -334,7 +338,7 @@ fn gc_inner(
 /// must hold `gc_command_lock` when called from `admin.maintenance.gc`.
 fn gc_physical(state: &CoreState, min_age_seconds: u64) -> Result<GcOutcome, ApiError> {
     let library_root = state.library.root().to_path_buf();
-    blob::with_gc_lock(|registry| {
+    let mut outcome = blob::with_gc_lock(|registry| {
         let referenced: HashSet<String> = {
             let conn = state.db.lock();
             let mut statement = db::map_db(
@@ -403,8 +407,11 @@ fn gc_physical(state: &CoreState, min_age_seconds: u64) -> Result<GcOutcome, Api
             removed_hashes: removed,
             removed_bytes: bytes,
             removed_tmp_files: removed_tmp,
+            removed_export_staging: 0,
         })
-    })
+    })?;
+    outcome.removed_export_staging = crate::export::cleanup_staging_for_gc(state, min_age_seconds)?;
+    Ok(outcome)
 }
 
 /// Automatic retention GC used by the background worker. Serializes with

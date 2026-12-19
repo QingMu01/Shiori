@@ -9,20 +9,20 @@ use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use shiori_api::{
-    ActorRef, ApiError, AssetClass, AssetGetItemResult, AssetGetRequest, AssetView,
-    AssetsGetResult, BatchStatus, ContentReadParams, ContentReadResult, DEFAULT_CONTENT_READ_BYTES,
-    ErrorCode, FieldSource, FileRefView, FileRole, FileSpec, FrameMapView, FrameStructureDiff,
-    FrameStructureFrameChange, FrameStructureMode, FrameStructureSequenceChange,
-    FrameStructureSpec, FrameStructureSummary, IDEMPOTENCY_RETENTION_SECONDS, LifecycleBatchResult,
-    LifecycleInfo, LifecycleItemResult, LifecycleItemStatus, LifecycleState, MAX_BATCH_ITEMS,
-    MAX_CONTENT_READ_BYTES, MachineSuggestions, MetadataChange, MetadataFields,
-    MetadataRevisionEntry, MetadataUpdateMode, MetadataView, MoveAssetItemResult,
-    MoveAssetItemStatus, MoveAssetsResult, Placement, PlannedVersion, RelationKind, RelationRef,
-    ReplaceContentResult, RestoreVersionParams, RestoreVersionResult, RestoreVersionStatus,
-    SemanticSuggestion, SequenceView, SetFrameStructureParams, SetFrameStructureResult,
-    SetFrameStructureStatus, SuggestionCoverageState, SuggestionSource, TechnicalFacts,
-    UpdateMetadataItemResult, UpdateMetadataItemStatus, UpdateMetadataResult, VersionOrigin,
-    VersionView,
+    ActorRef, ApiError, AssetClass, AssetDerivationView, AssetGetItemResult, AssetGetRequest,
+    AssetView, AssetsGetResult, BatchStatus, ContentReadParams, ContentReadResult,
+    DEFAULT_CONTENT_READ_BYTES, ErrorCode, FieldSource, FileRefView, FileRole, FileSpec,
+    FrameMapView, FrameStructureDiff, FrameStructureFrameChange, FrameStructureMode,
+    FrameStructureSequenceChange, FrameStructureSpec, FrameStructureSummary,
+    IDEMPOTENCY_RETENTION_SECONDS, LifecycleBatchResult, LifecycleInfo, LifecycleItemResult,
+    LifecycleItemStatus, LifecycleState, MAX_BATCH_ITEMS, MAX_CONTENT_READ_BYTES,
+    MachineSuggestions, MetadataChange, MetadataFields, MetadataRevisionEntry, MetadataUpdateMode,
+    MetadataView, MoveAssetItemResult, MoveAssetItemStatus, MoveAssetsResult, Placement,
+    PlannedVersion, RelationKind, RelationRef, ReplaceContentResult, RestoreVersionParams,
+    RestoreVersionResult, RestoreVersionStatus, SemanticSuggestion, SequenceView,
+    SetFrameStructureParams, SetFrameStructureResult, SetFrameStructureStatus,
+    SuggestionCoverageState, SuggestionSource, TechnicalFacts, UpdateMetadataItemResult,
+    UpdateMetadataItemStatus, UpdateMetadataResult, VersionOrigin, VersionView,
 };
 
 use crate::blob::{self, PlacedBlob};
@@ -539,6 +539,78 @@ pub(crate) fn load_metadata_view(
     })
 }
 
+#[allow(clippy::type_complexity)]
+fn load_asset_derivation(
+    conn: &Connection,
+    asset_id: &str,
+) -> Result<Option<AssetDerivationView>, ApiError> {
+    let row: Option<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<i64>,
+        String,
+    )> = db::map_db(
+        "asset derivation lookup",
+        conn.query_row(
+            "SELECT source_asset_id, source_version_id, selection_json,
+                    processor_id, processor_version, params_json,
+                    source_delivery_id, source_delivery_item_index, created_at
+             FROM asset_derivations WHERE child_asset_id = ?1",
+            params![asset_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            },
+        )
+        .optional(),
+    )?;
+    let Some((
+        source_asset_id,
+        source_version_id,
+        selection_json,
+        processor_id,
+        processor_version,
+        params_json,
+        source_delivery_id,
+        source_delivery_item_index,
+        created_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let selection: Value = serde_json::from_str(&selection_json)
+        .map_err(|error| db::internal_error("asset derivation selection decode", error))?;
+    let params: Value = serde_json::from_str(&params_json)
+        .map_err(|error| db::internal_error("asset derivation params decode", error))?;
+    Ok(Some(AssetDerivationView {
+        source_asset_id,
+        source_version_id,
+        selection,
+        processor: shiori_api::ProcessorRef {
+            id: processor_id,
+            version: processor_version,
+        },
+        params,
+        source_delivery_id,
+        source_delivery_item_index: source_delivery_item_index.map(|value| value.max(0) as u32),
+        created_at,
+    }))
+}
+
 fn load_asset_view(
     conn: &Connection,
     asset: &AssetRow,
@@ -554,6 +626,7 @@ fn load_asset_view(
         return Err(not_found_error());
     }
     let metadata = load_metadata_view(conn, asset)?;
+    let derivation = load_asset_derivation(conn, &asset.asset_id)?;
     Ok(AssetView {
         asset_id: asset.asset_id.clone(),
         asset_class: asset.asset_class,
@@ -566,6 +639,7 @@ fn load_asset_view(
         metadata_revision: asset.metadata_revision,
         metadata,
         version: version.view(),
+        derivation,
         created_at: asset.created_at.clone(),
         updated_at: asset.updated_at.clone(),
     })
@@ -3310,7 +3384,7 @@ pub(crate) fn restore_version(
     }
 }
 
-fn asset_class_for_frame_map(frame_map: &FrameMapView) -> AssetClass {
+pub(crate) fn asset_class_for_frame_map(frame_map: &FrameMapView) -> AssetClass {
     if frame_map.mode == FrameStructureMode::Single {
         AssetClass::StaticImage
     } else {

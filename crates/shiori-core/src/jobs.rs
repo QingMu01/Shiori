@@ -87,17 +87,15 @@ pub fn find_runner(kind: &str) -> Option<Arc<dyn JobRunner>> {
 }
 
 pub fn kind_as_str(kind: JobKind) -> &'static str {
-    match kind {
-        JobKind::ImportCommit => "import_commit",
-        JobKind::AnalysisBatch => "analysis_batch",
-        JobKind::Unknown => "unknown",
-    }
+    kind.as_str()
 }
 
 pub fn parse_kind(kind: &str) -> Option<JobKind> {
     match kind {
         "import_commit" => Some(JobKind::ImportCommit),
         "analysis_batch" => Some(JobKind::AnalysisBatch),
+        "export_assets" => Some(JobKind::ExportAssets),
+        "save_as" => Some(JobKind::SaveAs),
         _ => None,
     }
 }

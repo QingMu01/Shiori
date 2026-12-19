@@ -19,6 +19,7 @@ pub mod assets;
 pub mod audit_read;
 pub mod auth;
 pub mod blob;
+pub mod canonical_json;
 pub mod collections;
 pub mod controlled_terms;
 pub mod db;
@@ -27,6 +28,8 @@ pub mod detect;
 pub mod dispatch;
 pub mod endpoint;
 pub mod error;
+pub mod export;
+pub mod export_manifest;
 pub mod fault;
 pub mod field_policy;
 pub mod frames;
@@ -41,6 +44,7 @@ pub mod maintenance;
 pub mod media;
 pub mod metadata;
 pub mod metadata_commands;
+pub mod output_roots;
 pub mod params;
 pub mod placement;
 pub mod preview;
@@ -49,6 +53,7 @@ pub mod quota;
 pub mod retention;
 pub mod runtime;
 pub mod samples;
+pub mod save_as;
 pub mod search;
 pub mod server;
 pub mod sessions;
@@ -176,6 +181,8 @@ pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
     );
 
     import::register_default_runner();
+    export::register_default_runner();
+    save_as::register_default_runner();
 
     // Recover interrupted analysis work before accepting any requests so only
     // rows left by the previous process are marked unknown.

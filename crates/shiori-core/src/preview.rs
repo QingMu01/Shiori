@@ -97,7 +97,7 @@ impl SelectedFrame {
         }
     }
 
-    fn from_frame(frame: &shiori_api::FrameView, time_ms: Option<f64>) -> Self {
+    pub fn from_frame(frame: &shiori_api::FrameView, time_ms: Option<f64>) -> Self {
         Self {
             frame_key: frame.key.clone(),
             empty: frame.empty,
@@ -510,6 +510,39 @@ pub fn preview_identity(input: &PreviewIdentityInput<'_>) -> Result<PreviewIdent
     })
 }
 
+/// Renders one frame's straight-alpha RGBA8 display canvas of size `U`,
+/// using transparent pixels for confirmed empty frames (contract §9.3).
+pub fn render_frame_canvas(
+    file: &PreviewFilePixels,
+    frame: &SelectedFrame,
+) -> Result<Vec<u8>, ApiError> {
+    let display = frame.display_size();
+    if frame.empty {
+        return Ok(vec![
+            0u8;
+            (display.width as usize)
+                .saturating_mul(display.height as usize)
+                .saturating_mul(4)
+        ]);
+    }
+    if file.info.role != frame.source_file || file.info.ordinal != frame.source_file_ordinal {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "preview frame references a mismatched source file",
+        ));
+    }
+    processor::compose_frame_pixels(
+        &file.pixels.rgba,
+        file.pixels.width,
+        file.pixels.height,
+        frame.source_rect,
+        frame.rotated.unwrap_or(false),
+        frame.trim,
+        display.width,
+        display.height,
+    )
+}
+
 /// Builds the deterministic manifest (including pixel digests and
 /// fingerprints) without encoding a PNG.
 pub fn plan_preview(input: &PreviewInput<'_>) -> Result<PreviewPlan, ApiError> {
@@ -554,22 +587,7 @@ pub fn plan_preview(input: &PreviewInput<'_>) -> Result<PreviewPlan, ApiError> {
                     "preview frame references a missing source file",
                 )
             })?;
-        let display = frame.display_size();
-        // Empty frames display a transparent canvas regardless of source tiles.
-        let canvas = if frame.empty {
-            vec![0u8; (display.width as usize) * (display.height as usize) * 4]
-        } else {
-            processor::compose_frame_pixels(
-                &file.pixels.rgba,
-                file.pixels.width,
-                file.pixels.height,
-                frame.source_rect,
-                frame.rotated.unwrap_or(false),
-                frame.trim,
-                display.width,
-                display.height,
-            )?
-        };
+        let canvas = render_frame_canvas(file, frame)?;
         let pixel_sha256 = sha256_hex(&canvas);
         let fingerprint = frame_fingerprint(
             &file.info.blob_sha256,
@@ -773,6 +791,38 @@ fn find_sequence<'a>(sequences: &'a [SequenceView], name: &str) -> Option<&'a Se
     sequences.iter().find(|seq| seq.name == name)
 }
 
+/// Start time in milliseconds of the frame at `position` in a sequence,
+/// using the §9.3 formula. Returns `None` when the sequence has no timing.
+pub fn playback_time_ms(sequence: &SequenceView, position: usize) -> Option<f64> {
+    if let Some(durations) = &sequence.frame_durations_ms {
+        let sum: u64 = durations
+            .iter()
+            .take(position)
+            .map(|duration| *duration as u64)
+            .sum();
+        return Some(sum as f64);
+    }
+    let fps = sequence.fps?;
+    if fps > 0.0 {
+        Some(position as f64 * 1000.0 / fps)
+    } else {
+        Some(0.0)
+    }
+}
+
+/// Duration in milliseconds of the frame at `position` in a sequence.
+pub fn playback_duration_ms(sequence: &SequenceView, position: usize) -> Option<f64> {
+    if let Some(durations) = &sequence.frame_durations_ms {
+        return durations.get(position).map(|duration| *duration as f64);
+    }
+    let fps = sequence.fps?;
+    if fps > 0.0 {
+        Some(1000.0 / fps)
+    } else {
+        Some(0.0)
+    }
+}
+
 fn playback_frames(
     sequence: &SequenceView,
     frame_map: &FrameMapView,
@@ -785,25 +835,7 @@ fn playback_frames(
                 "sequence references an unknown frame key",
             ));
         };
-        let time_ms = if sequence.frame_durations_ms.is_some() || sequence.fps.is_some() {
-            let time = if let Some(durations) = &sequence.frame_durations_ms {
-                let mut sum = 0u64;
-                for duration in durations.iter().take(position) {
-                    sum = sum.saturating_add(*duration as u64);
-                }
-                sum as f64
-            } else {
-                let fps = sequence.fps.unwrap_or(0.0);
-                if fps > 0.0 {
-                    position as f64 * 1000.0 / fps
-                } else {
-                    0.0
-                }
-            };
-            Some(time)
-        } else {
-            None
-        };
+        let time_ms = playback_time_ms(sequence, position);
         result.push(SelectedFrame::from_frame(frame, time_ms));
     }
     Ok(result)

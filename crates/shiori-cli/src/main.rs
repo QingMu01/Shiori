@@ -7,30 +7,33 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use shiori_api::{
-    AddImportRootParams, AnalysisBatchByClassParams, AnalysisBatchParams,
+    AddImportRootParams, AddOutputRootParams, AnalysisBatchByClassParams, AnalysisBatchParams,
     AnalysisBatchPreviewResult, AnalysisBatchSubmitResult, AnalysisCoverageParams,
     AnalysisCoverageResult, AnalysisPolicy, AnalysisPolicyListResult, AnalysisProviderKind,
     AnalysisTrigger, AnalysisUsageParams, AnalysisUsageResult, AnalysisWindow, ApiClient,
     AssetClass, AssetGetRequest, AssetView, AssetsGetParams, AuditOutcome, AuditReadParams,
     AuditReadResult, CapabilityTier, ClientError, CollectionOperation, CollectionOperationKind,
     CollectionsListParams, CollectionsListResult, CollectionsUpdateParams, CollectionsUpdateResult,
-    ControlledTermSetParams, CreateUploadSessionParams, DetectFrameStructureParams,
-    DetectFrameStructureResult, FieldPolicyMode, FieldPolicySetParams, FileSpec,
-    FrameStructureCandidateSource, FrameStructureDiff, FrameStructureMode, FrameStructureSpec,
-    FrameStructureSummary, GetAnalysisPolicyParams, GetFieldPolicyParams, GetJobParams,
-    ImportCommitParams, ImportCommitResult, ImportManifest, ImportPlanParams, ImportPlanResult,
-    ImportPreviewOptions, IssueSessionParams, JobKind, JobStatus, JobView, JobsListParams,
-    JobsListResult, LifecycleBatchParams, LifecycleBatchResult, LifecycleItemRequest,
-    LifecycleItemStatus, LifecycleState, ListUploadSessionsParams, MachineSuggestions,
-    MetadataUpdateMode, MoveAssetItem, MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult,
-    Placement, PlannedVersion, PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams,
-    PreviewReadResult, PreviewsGetParams, PrincipalKind, PrincipalRef, PurgeBatchResult,
-    PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams, RefreshSessionParams,
-    RemoveAnalysisProviderParams, RemoveImportRootParams, ReplaceContentParams,
-    ReplaceContentResult, RestoreVersionParams, RestoreVersionResult, RestoreVersionStatus,
-    RetentionPolicy, RevertMetadataItem, RevertMetadataParams, ReviewItemStatus,
-    ReviewMetadataItem, ReviewMetadataParams, RevokeSessionParams, SessionListParams,
-    SessionStatus, SetAnalysisProviderParams, SetAnalysisSettingsParams, SetFrameStructureParams,
+    ControlledTermSetParams, CreateUploadSessionParams, DeliveriesGetParams, DeliveriesListParams,
+    DeliveryStatus, DeliverySummary, DeliveryView, DetectFrameStructureParams,
+    DetectFrameStructureResult, ExportSubmitResult, FieldPolicyMode, FieldPolicySetParams,
+    FileSpec, FrameStructureCandidateSource, FrameStructureDiff, FrameStructureMode,
+    FrameStructureSpec, FrameStructureSummary, GetAnalysisPolicyParams, GetFieldPolicyParams,
+    GetJobParams, ImportCommitParams, ImportCommitResult, ImportManifest, ImportPlanParams,
+    ImportPlanResult, ImportPreviewOptions, IssueSessionParams, JobKind, JobResult, JobStatus,
+    JobView, JobsListParams, JobsListResult, LifecycleBatchParams, LifecycleBatchResult,
+    LifecycleItemRequest, LifecycleItemStatus, LifecycleState, ListOutputRootsParams,
+    ListUploadSessionsParams, MachineSuggestions, MetadataUpdateMode, MoveAssetItem,
+    MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult, OutputRootInfo, OutputScopeParams,
+    OutputScopeResult, Placement, PlannedVersion, PreviewBackground, PreviewKind, PreviewManifest,
+    PreviewReadParams, PreviewReadResult, PreviewsGetParams, PrincipalKind, PrincipalRef,
+    PurgeBatchResult, PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams,
+    RefreshSessionParams, RemoveAnalysisProviderParams, RemoveImportRootParams,
+    RemoveOutputRootParams, ReplaceContentParams, ReplaceContentResult, RestoreVersionParams,
+    RestoreVersionResult, RestoreVersionStatus, RetentionPolicy, RevertMetadataItem,
+    RevertMetadataParams, ReviewItemStatus, ReviewMetadataItem, ReviewMetadataParams,
+    RevokeSessionParams, SaveAsSubmitResult, SessionListParams, SessionStatus,
+    SetAnalysisProviderParams, SetAnalysisSettingsParams, SetFrameStructureParams,
     SetFrameStructureResult, SetFrameStructureStatus, SetRetentionPolicyParams, SetTierParams,
     TagPromotionListParams, TagPromotionListResult, TagPromotionPolicy, TagPromotionRevertParams,
     TagPromotionRevertResult, TagPromotionSetParams, TaskKind, UpdateMetadataItem,
@@ -166,6 +169,16 @@ enum Commands {
     Audit {
         #[command(subcommand)]
         command: AuditCommands,
+    },
+    /// Manage authorized output roots and per-session output grants
+    OutputRoot {
+        #[command(subcommand)]
+        command: OutputRootCommands,
+    },
+    /// Submit and inspect controlled exports and deliveries
+    Export {
+        #[command(subcommand)]
+        command: ExportCommands,
     },
 }
 
@@ -482,6 +495,86 @@ enum ImportRootCommands {
 }
 
 #[derive(Subcommand)]
+enum OutputRootCommands {
+    /// Register an output root directory
+    Add {
+        #[arg(long, value_name = "DIR")]
+        path: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// List registered output roots (optionally only those granted to a session)
+    List {
+        #[arg(long)]
+        session_id: Option<String>,
+    },
+    /// Remove an output root and cascade its session grants
+    Remove {
+        #[arg(long)]
+        root_id: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Grant an output root to a session
+    Grant {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        root_id: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Revoke an output root grant from a session
+    Revoke {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        root_id: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExportCommands {
+    /// Submit an asynchronous controlled export
+    Create {
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        items: String,
+        #[arg(long)]
+        root_id: Option<String>,
+        #[arg(long)]
+        relative_dir: Option<String>,
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        spec: Option<String>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// List visible deliveries
+    List {
+        #[arg(long, value_name = "queued|running|delivered|failed")]
+        status: Option<String>,
+        #[arg(long)]
+        root_id: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Show one delivery record and optionally its manifest JSON
+    Get {
+        #[arg(long)]
+        delivery_id: String,
+        #[arg(long)]
+        include_manifest: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ImportCommands {
     /// Validate a manifest, render draft previews and create an import draft
     Plan {
@@ -684,6 +777,27 @@ enum AssetCommands {
         #[arg(long)]
         idempotency_key: Option<String>,
     },
+    /// Save selected frames or slots as a new asset
+    SaveAs {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        version_id: Option<String>,
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        selection: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        placement: Option<String>,
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        metadata: Option<String>,
+        #[arg(long)]
+        delivery_id: Option<String>,
+        #[arg(long)]
+        delivery_item_index: Option<u32>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -723,7 +837,10 @@ enum JobCommands {
     List {
         #[arg(long, value_name = "queued|running|succeeded|partial|failed|cancelled")]
         status: Option<String>,
-        #[arg(long, value_name = "import_commit|analysis_batch")]
+        #[arg(
+            long,
+            value_name = "import_commit|analysis_batch|export_assets|save_as"
+        )]
         kind: Option<String>,
         #[arg(long)]
         limit: Option<u32>,
@@ -1043,6 +1160,8 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
             cmd_controlled_terms(&runtime_dir, cli.json, command)
         }
         Commands::Audit { command } => cmd_audit(&runtime_dir, cli.json, command),
+        Commands::OutputRoot { command } => cmd_output_root(&runtime_dir, cli.json, command),
+        Commands::Export { command } => cmd_export(&runtime_dir, cli.json, command),
         Commands::Search {
             query,
             filters,
@@ -1222,11 +1341,31 @@ fn print_json(value: &Value) -> Result<(), CliError> {
 fn client_error_message(error: ClientError) -> String {
     match error {
         ClientError::Api(api) => {
-            if let Some(reason) = api.details.get("reason").and_then(Value::as_str) {
-                format!("{}: {} ({reason})", api.code, api.message)
-            } else {
-                format!("{}: {}", api.code, api.message)
+            let mut message =
+                if let Some(reason) = api.details.get("reason").and_then(Value::as_str) {
+                    format!("{}: {} ({reason})", api.code, api.message)
+                } else {
+                    format!("{}: {}", api.code, api.message)
+                };
+            // Output-root and approval details are surfaced verbatim so scripts
+            // can forward approval identifiers without parsing Core JSON.
+            for key in [
+                "available_root_ids",
+                "approval_required",
+                "approval_action",
+                "approval_id",
+                "expires_at",
+                "approval_unavailable",
+            ] {
+                if let Some(value) = api.details.get(key) {
+                    let rendered = match value {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    };
+                    message.push_str(&format!(" {key}={rendered}"));
+                }
             }
+            message
         }
         other => other.to_string(),
     }
@@ -1965,14 +2104,66 @@ fn print_job_human(job: &JobView) {
         println!("Finished: {finished}");
     }
     if let Some(result) = &job.result {
-        let text = serde_json::to_string_pretty(result).unwrap_or_default();
-        println!("Result:\n{text}");
+        match result {
+            JobResult::ExportAssets(result) => {
+                println!(
+                    "Result: export_assets delivery_id={} root_id={} target_relative_path={} manifest_sha256={} manifest_size_bytes={} success={} failure={} aborted={}",
+                    result.delivery_id,
+                    result.root_id,
+                    result.target_relative_path,
+                    result.manifest_sha256,
+                    result.manifest_size_bytes,
+                    result.success_count,
+                    result.failure_count,
+                    result.aborted
+                );
+                for item in &result.items {
+                    let mut line = format!(
+                        "  item[{}] asset_id={} version_id={} status={} output_count={} output_bytes={}",
+                        item.index,
+                        item.asset_id,
+                        item.version_id,
+                        item.status.as_str(),
+                        item.output_count,
+                        item.output_bytes
+                    );
+                    if let Some(error) = &item.error {
+                        let reason = error
+                            .details
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&error.message);
+                        line.push_str(&format!(" error={}:{}", error.code.as_str(), reason));
+                    }
+                    println!("{line}");
+                }
+            }
+            JobResult::SaveAs(result) => {
+                println!(
+                    "Result: save_as asset_id={} version_id={} asset_class={} source_asset_id={} source_version_id={} frame_count={} file_count={} created_blob_count={} total_bytes={}",
+                    result.asset_id,
+                    result.version_id,
+                    asset_class_name(result.asset_class),
+                    result.source_asset_id,
+                    result.source_version_id,
+                    result.frame_count,
+                    result.file_count,
+                    result.created_blob_count,
+                    result.total_bytes
+                );
+            }
+            _ => {
+                let text = serde_json::to_string_pretty(result).unwrap_or_default();
+                println!("Result:\n{text}");
+            }
+        }
     }
     if let Some(error) = &job.error {
-        println!(
-            "Error: {}",
-            client_error_message(ClientError::Api(error.clone()))
-        );
+        let mut line = client_error_message(ClientError::Api(error.clone()));
+        if let Some(reason) = error.details.get("reason").and_then(Value::as_str) {
+            line.push_str(&format!(" reason={reason}"));
+        }
+        println!("Error: {line}");
     }
 }
 
@@ -3837,6 +4028,8 @@ fn parse_job_kind(text: &str) -> Result<JobKind, CliError> {
     match text {
         "import_commit" => Ok(JobKind::ImportCommit),
         "analysis_batch" => Ok(JobKind::AnalysisBatch),
+        "export_assets" => Ok(JobKind::ExportAssets),
+        "save_as" => Ok(JobKind::SaveAs),
         other => Err(CliError::with_code(
             format!("invalid job kind `{other}`"),
             2,
@@ -4848,6 +5041,77 @@ fn cmd_asset(
                 print_lifecycle_batch_human(&result);
             }
         }
+        AssetCommands::SaveAs {
+            asset_id,
+            version_id,
+            selection,
+            placement,
+            metadata,
+            delivery_id,
+            delivery_item_index,
+            wait,
+            idempotency_key,
+        } => {
+            let mut params = serde_json::Map::new();
+            params.insert("asset_id".to_string(), Value::String(asset_id));
+            if let Some(version_id) = version_id {
+                params.insert("version_id".to_string(), Value::String(version_id));
+            }
+            if let Some(selection) = selection {
+                params.insert(
+                    "selection".to_string(),
+                    load_json_or_file(&selection, "selection")?,
+                );
+            }
+            if let Some(placement) = placement {
+                params.insert("placement".to_string(), json!({ "path": placement }));
+            }
+            if let Some(metadata) = metadata {
+                params.insert(
+                    "metadata".to_string(),
+                    load_json_or_file(&metadata, "metadata")?,
+                );
+            }
+            if let Some(delivery_id) = delivery_id {
+                params.insert("delivery_id".to_string(), Value::String(delivery_id));
+            }
+            if let Some(delivery_item_index) = delivery_item_index {
+                params.insert(
+                    "delivery_item_index".to_string(),
+                    json!(delivery_item_index),
+                );
+            }
+            let result: SaveAsSubmitResult = client
+                .call_with_key(
+                    "assets.save_as",
+                    &Value::Object(params),
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if wait {
+                let job = wait_for_terminal_job(&mut client, &result.job_id)?;
+                if json_output {
+                    let value = serde_json::to_value(&job)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    print_job_human(&job);
+                }
+                if job.status != JobStatus::Succeeded {
+                    return Err(CliError::new(format!(
+                        "save_as job failed: {}",
+                        result.job_id
+                    )));
+                }
+            } else if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!("job_id={}", result.job_id);
+                println!("status={}", result.status.as_str());
+            }
+        }
     }
     Ok(())
 }
@@ -4943,6 +5207,351 @@ fn cmd_retention(
                 print_json(&value)?;
             } else {
                 print_purge_batch_human(&result);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_delivery_status(text: &str) -> Result<DeliveryStatus, CliError> {
+    match text {
+        "queued" => Ok(DeliveryStatus::Queued),
+        "running" => Ok(DeliveryStatus::Running),
+        "delivered" => Ok(DeliveryStatus::Delivered),
+        "failed" => Ok(DeliveryStatus::Failed),
+        other => Err(CliError::with_code(
+            format!("invalid delivery status `{other}`"),
+            2,
+        )),
+    }
+}
+
+fn delivery_status_name(status: DeliveryStatus) -> &'static str {
+    status.as_str()
+}
+
+fn print_output_root_human(root: &OutputRootInfo) {
+    println!(
+        "root_id={} path={} label={} added_at={}",
+        root.root_id,
+        root.path,
+        root.label.as_deref().unwrap_or("-"),
+        root.added_at
+    );
+}
+
+fn print_output_scope_human(result: &OutputScopeResult) {
+    let ids = if result.output_root_ids.is_empty() {
+        "-".to_string()
+    } else {
+        result.output_root_ids.join(",")
+    };
+    println!("session_id={} output_root_ids={ids}", result.session_id);
+}
+
+fn cmd_output_root(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: OutputRootCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        OutputRootCommands::Add {
+            path,
+            label,
+            idempotency_key,
+        } => {
+            let result = client
+                .admin_output_root_add(
+                    &AddOutputRootParams { path, label },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_output_root_human(&result.root);
+            }
+        }
+        OutputRootCommands::List { session_id } => {
+            let result = client
+                .admin_output_root_list(&ListOutputRootsParams { session_id })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else if result.roots.is_empty() {
+                println!("No output roots");
+            } else {
+                for root in &result.roots {
+                    print_output_root_human(root);
+                }
+            }
+        }
+        OutputRootCommands::Remove {
+            root_id,
+            idempotency_key,
+        } => {
+            let result = client
+                .admin_output_root_remove(
+                    &RemoveOutputRootParams { root_id },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!("Removed output root: {}", result.root_id);
+            }
+        }
+        OutputRootCommands::Grant {
+            session_id,
+            root_id,
+            idempotency_key,
+        } => {
+            let result = client
+                .admin_output_root_grant(
+                    &OutputScopeParams {
+                        session_id,
+                        root_id,
+                    },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_output_scope_human(&result);
+            }
+        }
+        OutputRootCommands::Revoke {
+            session_id,
+            root_id,
+            idempotency_key,
+        } => {
+            let result = client
+                .admin_output_root_revoke(
+                    &OutputScopeParams {
+                        session_id,
+                        root_id,
+                    },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_output_scope_human(&result);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn wait_for_terminal_job(client: &mut ApiClient, job_id: &str) -> Result<JobView, CliError> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let job = client
+            .jobs_get(&GetJobParams {
+                job_id: job_id.to_string(),
+            })
+            .map_err(|error| CliError::new(client_error_message(error)))?;
+        if job.status.is_terminal() {
+            return Ok(job);
+        }
+        if Instant::now() >= deadline {
+            return Err(CliError::with_code("timed out waiting for job", 1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn print_delivery_summary(summary: &DeliverySummary) {
+    println!("delivery_id={}", summary.delivery_id);
+    println!("job_id={}", summary.job_id);
+    println!("status={}", delivery_status_name(summary.status));
+    println!("root_id={}", summary.root_id);
+    println!("target_relative_path={}", summary.target_relative_path);
+    println!(
+        "processor={}@{}",
+        summary.processor.id, summary.processor.version
+    );
+    println!(
+        "item_count={} output_count={} total_bytes={}",
+        summary.item_count, summary.output_count, summary.total_bytes
+    );
+    println!("created_at={}", summary.created_at);
+    if let Some(started_at) = &summary.started_at {
+        println!("started_at={started_at}");
+    }
+    if let Some(delivered_at) = &summary.delivered_at {
+        println!("delivered_at={delivered_at}");
+    }
+    if let Some(failed_at) = &summary.failed_at {
+        println!("failed_at={failed_at}");
+    }
+    if let Some(manifest_schema) = &summary.manifest_schema {
+        println!("manifest_schema={manifest_schema}");
+    }
+    if let Some(manifest_sha256) = &summary.manifest_sha256 {
+        println!("manifest_sha256={manifest_sha256}");
+    }
+    if let Some(manifest_size_bytes) = summary.manifest_size_bytes {
+        println!("manifest_size_bytes={manifest_size_bytes}");
+    }
+    if let Some(error) = &summary.error {
+        let reason = error
+            .details
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or(&error.message);
+        println!("error={}:{}", error.code.as_str(), reason);
+    }
+}
+
+fn cmd_export(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: ExportCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        ExportCommands::Create {
+            items,
+            root_id,
+            relative_dir,
+            spec,
+            wait,
+            idempotency_key,
+        } => {
+            let items_value = load_items_value(&items, "items", "items")?;
+            let mut params = serde_json::Map::new();
+            if let Some(root_id) = root_id {
+                params.insert("root_id".to_string(), Value::String(root_id));
+            }
+            if let Some(relative_dir) = relative_dir {
+                params.insert("relative_dir".to_string(), Value::String(relative_dir));
+            }
+            if let Some(spec) = spec {
+                params.insert("spec".to_string(), load_json_or_file(&spec, "spec")?);
+            }
+            params.insert("items".to_string(), Value::Array(items_value));
+            let result: ExportSubmitResult = client
+                .call_with_key(
+                    "assets.export",
+                    &Value::Object(params),
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if wait {
+                let job = wait_for_terminal_job(&mut client, &result.job_id)?;
+                if json_output {
+                    let value = serde_json::to_value(&job)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    print_job_human(&job);
+                }
+                if job.status != JobStatus::Succeeded {
+                    return Err(CliError::new(format!(
+                        "export job failed: {}",
+                        result.job_id
+                    )));
+                }
+            } else if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!("job_id={}", result.job_id);
+                println!("delivery_id={}", result.delivery_id);
+                println!("status={}", result.status.as_str());
+                println!("root_id={}", result.root_id);
+                println!("target_relative_path={}", result.target_relative_path);
+                println!("items={}", result.items.len());
+            }
+        }
+        ExportCommands::List {
+            status,
+            root_id,
+            limit,
+            cursor,
+        } => {
+            let status = status.as_deref().map(parse_delivery_status).transpose()?;
+            let result = client
+                .deliveries_list(&DeliveriesListParams {
+                    status,
+                    root_id,
+                    limit,
+                    cursor,
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else if result.deliveries.is_empty() {
+                println!("No deliveries");
+            } else {
+                for delivery in &result.deliveries {
+                    let mut line = format!(
+                        "{}  {}  {}  root_id={}  target_relative_path={}  items={}  outputs={}  bytes={}  created={}",
+                        delivery.delivery_id,
+                        delivery.job_id,
+                        delivery_status_name(delivery.status),
+                        delivery.root_id,
+                        delivery.target_relative_path,
+                        delivery.item_count,
+                        delivery.output_count,
+                        delivery.total_bytes,
+                        delivery.created_at
+                    );
+                    if let Some(sha) = &delivery.manifest_sha256 {
+                        line.push_str(&format!("  manifest_sha256={sha}"));
+                    }
+                    if let Some(error) = &delivery.error {
+                        let reason = error
+                            .details
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&error.message);
+                        line.push_str(&format!("  error={}:{}", error.code.as_str(), reason));
+                    }
+                    println!("{line}");
+                }
+                if let Some(cursor) = &result.next_cursor {
+                    println!("Next cursor: {cursor}");
+                }
+            }
+        }
+        ExportCommands::Get {
+            delivery_id,
+            include_manifest,
+        } => {
+            let result: DeliveryView = client
+                .deliveries_get(&DeliveriesGetParams {
+                    delivery_id,
+                    include_manifest: include_manifest.then_some(true),
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_delivery_summary(&result.delivery);
+                if let Some(manifest_json) = &result.manifest_json {
+                    println!("manifest_json={manifest_json}");
+                }
             }
         }
     }

@@ -151,6 +151,9 @@ pub struct GcResult {
     pub removed_bytes: u64,
     pub removed_tmp_files: u64,
     pub removed_blob_hashes: Vec<String>,
+    /// Export staging directories removed by this GC run; omitted when zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_export_staging: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1458,6 +1461,8 @@ pub struct GetJobParams {
 pub enum JobResult {
     ImportCommit(ImportCommitJobResult),
     AnalysisBatch(AnalysisBatchJobResult),
+    ExportAssets(ExportJobResult),
+    SaveAs(SaveAsJobResult),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2635,3 +2640,522 @@ pub struct PurgeBatchResult {
 
 pub type RetentionPurgeResult = PurgeBatchResult;
 pub type RetentionPurgeBatchResult = PurgeBatchResult;
+
+// ---------------------------------------------------------------------------
+// Output roots: admin.output_root.*
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddOutputRootParams {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputRootInfo {
+    pub root_id: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub added_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddOutputRootResult {
+    pub root: OutputRootInfo,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListOutputRootsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListOutputRootsResult {
+    pub roots: Vec<OutputRootInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveOutputRootParams {
+    pub root_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveOutputRootResult {
+    pub root_id: String,
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputScopeParams {
+    pub session_id: String,
+    pub root_id: String,
+}
+
+pub type OutputRootGrantParams = OutputScopeParams;
+pub type OutputRootRevokeParams = OutputScopeParams;
+pub type GrantOutputRootParams = OutputScopeParams;
+pub type RevokeOutputRootParams = OutputScopeParams;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputScopeResult {
+    pub session_id: String,
+    pub output_root_ids: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Controlled export and deliveries: assets.export, deliveries.list/get
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportMode {
+    Frames,
+    SourceFiles,
+}
+
+impl ExportMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExportMode::Frames => "frames",
+            ExportMode::SourceFiles => "source_files",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    Png,
+}
+
+impl ExportFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExportFormat::Png => "png",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionScope {
+    Sequence,
+    Frames,
+    All,
+}
+
+impl SelectionScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SelectionScope::Sequence => "sequence",
+            SelectionScope::Frames => "frames",
+            SelectionScope::All => "all",
+        }
+    }
+}
+
+pub type ExportSelectionScope = SelectionScope;
+pub type SaveAsSelectionScope = SelectionScope;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportSelection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SelectionScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_keys: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ExportMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<ExportFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<ExportSelection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportItemRequest {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<ExportSpec>,
+    pub items: Vec<ExportItemRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportSubmitItem {
+    pub index: u32,
+    pub asset_id: String,
+    pub version_id: String,
+    pub asset_class: AssetClass,
+    pub output_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportSubmitResult {
+    pub job_id: String,
+    pub delivery_id: String,
+    pub status: JobStatus,
+    pub root_id: String,
+    pub target_relative_path: String,
+    pub processor: ProcessorRef,
+    pub items: Vec<ExportSubmitItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportItemStatus {
+    Succeeded,
+    Failed,
+}
+
+impl ExportItemStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExportItemStatus::Succeeded => "succeeded",
+            ExportItemStatus::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportJobItemResult {
+    pub index: u32,
+    pub asset_id: String,
+    pub version_id: String,
+    pub ok: bool,
+    pub status: ExportItemStatus,
+    pub output_count: u32,
+    pub output_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportJobResult {
+    pub delivery_id: String,
+    pub root_id: String,
+    pub target_relative_path: String,
+    pub manifest_sha256: String,
+    pub manifest_size_bytes: u64,
+    pub items: Vec<ExportJobItemResult>,
+    pub success_count: u32,
+    pub failure_count: u32,
+    pub aborted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Queued,
+    Running,
+    Delivered,
+    Failed,
+}
+
+impl DeliveryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeliveryStatus::Queued => "queued",
+            DeliveryStatus::Running => "running",
+            DeliveryStatus::Delivered => "delivered",
+            DeliveryStatus::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeliverySummary {
+    pub delivery_id: String,
+    pub job_id: String,
+    pub status: DeliveryStatus,
+    pub root_id: String,
+    pub target_relative_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_size_bytes: Option<u64>,
+    pub processor: ProcessorRef,
+    pub item_count: u32,
+    pub output_count: u64,
+    pub total_bytes: u64,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveriesListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<DeliveryStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeliveriesListResult {
+    pub deliveries: Vec<DeliverySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveriesGetParams {
+    pub delivery_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_manifest: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeliveryView {
+    pub delivery: DeliverySummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_json: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Save as new asset: assets.save_as
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveAsTiming {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_durations_ms: Option<Vec<u32>>,
+    #[serde(rename = "loop")]
+    pub loop_play: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot: Option<Point>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveAsSelection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SelectionScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_keys: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<SaveAsTiming>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveAsParams {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SaveAsSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_item_index: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveAsSubmitResult {
+    pub job_id: String,
+    pub status: JobStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveAsJobResult {
+    pub asset_id: String,
+    pub version_id: String,
+    pub asset_class: AssetClass,
+    pub source_asset_id: String,
+    pub source_version_id: String,
+    pub frame_count: u32,
+    pub file_count: u32,
+    pub created_blob_count: u32,
+    pub total_bytes: u64,
+}
+
+// ---------------------------------------------------------------------------
+// ExportManifest v1 (contract §9.4)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportManifest {
+    pub schema: String,
+    pub items: Vec<ExportManifestItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportManifestItem {
+    pub index: u32,
+    pub source: ExportManifestSource,
+    pub source_files: Vec<ExportManifestSourceFile>,
+    pub frame_map: ExportManifestFrameMap,
+    pub sequences: Vec<ExportManifestSequence>,
+    pub processor: ExportManifestProcessor,
+    pub outputs: Vec<ExportManifestOutput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportManifestSource {
+    pub asset_id: String,
+    pub version_id: String,
+    pub version_number: u32,
+    pub asset_class: AssetClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_sequence: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportManifestSourceFile {
+    pub role: FileRole,
+    #[serde(default, skip_serializing_if = "crate::model::is_zero_u32")]
+    pub ordinal: u32,
+    pub name: String,
+    pub mime: String,
+    pub blob_sha256: String,
+    pub size_bytes: u64,
+    pub source_width: u32,
+    pub source_height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportManifestFrameMap {
+    pub mode: FrameStructureMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<GridSpec>,
+    pub frames: Vec<ExportManifestFrame>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportManifestFrame {
+    pub key: String,
+    pub index: u32,
+    pub source_file: FileRole,
+    #[serde(default, skip_serializing_if = "crate::model::is_zero_u32")]
+    pub source_file_ordinal: u32,
+    pub source_rect: Rect,
+    pub display_size: Size,
+    pub empty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_size: Option<Size>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot: Option<Point>,
+    pub pixel_sha256: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportManifestSequence {
+    pub name: String,
+    pub frames: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_durations_ms: Option<Vec<u32>>,
+    #[serde(rename = "loop")]
+    pub loop_play: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot: Option<Point>,
+    pub playback: Vec<ExportManifestPlayback>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportManifestPlayback {
+    pub position: u32,
+    pub frame_key: String,
+    pub frame_index: u32,
+    pub empty: bool,
+    pub time_ms: f64,
+    pub duration_ms: f64,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportManifestProcessor {
+    pub id: String,
+    pub version: String,
+    pub params: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ExportToolRef>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportToolRef {
+    pub id: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportManifestOutput {
+    pub index: u32,
+    pub path: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<ExportOutputSourceFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportOutputSourceFile {
+    pub role: FileRole,
+    #[serde(default, skip_serializing_if = "crate::model::is_zero_u32")]
+    pub ordinal: u32,
+}

@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 13;
+pub const CURRENT_SCHEMA_VERSION: u32 = 14;
 
 struct Migration {
     version: u32,
@@ -71,6 +71,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 13,
         sql: V13_SCHEMA,
+    },
+    Migration {
+        version: 14,
+        sql: V14_SCHEMA,
     },
 ];
 
@@ -874,6 +878,132 @@ SELECT p.promotion_id, p.asset_id, json_each.value, p.batch_key, p.version_id,
        p.reverted_at
 FROM tag_promotions p, json_each(p.tags_json)
 WHERE json_each.type = 'text';
+"#;
+
+const V14_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS output_roots (
+    root_id TEXT PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    label TEXT,
+    added_at TEXT NOT NULL,
+    created_by_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_output_roots_added ON output_roots(added_at ASC, root_id ASC);
+
+CREATE TABLE IF NOT EXISTS session_output_roots (
+    session_id TEXT NOT NULL,
+    root_id TEXT NOT NULL REFERENCES output_roots(root_id) ON DELETE CASCADE,
+    granted_at TEXT NOT NULL,
+    granted_by_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (session_id, root_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_output_roots_session
+    ON session_output_roots(session_id, root_id);
+CREATE INDEX IF NOT EXISTS idx_session_output_roots_root
+    ON session_output_roots(root_id);
+
+CREATE TABLE IF NOT EXISTS export_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL UNIQUE,
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('admin', 'session')),
+    owner_session_id TEXT,
+    library_visible INTEGER NOT NULL DEFAULT 0,
+    root_id TEXT NOT NULL,
+    target_relative_path TEXT NOT NULL,
+    target_path TEXT NOT NULL,
+    status TEXT NOT NULL
+        CHECK (status IN ('queued', 'running', 'delivered', 'failed')),
+    manifest_schema TEXT,
+    manifest_sha256 TEXT,
+    manifest_size_bytes INTEGER,
+    manifest_json TEXT,
+    processor_id TEXT NOT NULL,
+    processor_version TEXT NOT NULL,
+    item_count INTEGER NOT NULL DEFAULT 0 CHECK (item_count >= 0),
+    output_count INTEGER NOT NULL DEFAULT 0 CHECK (output_count >= 0),
+    total_bytes INTEGER NOT NULL DEFAULT 0 CHECK (total_bytes >= 0),
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    delivered_at TEXT,
+    failed_at TEXT,
+    error_json TEXT,
+    UNIQUE (root_id, target_relative_path)
+);
+CREATE INDEX IF NOT EXISTS idx_export_deliveries_created
+    ON export_deliveries(created_at DESC, delivery_id ASC);
+CREATE INDEX IF NOT EXISTS idx_export_deliveries_owner
+    ON export_deliveries(owner_kind, owner_session_id);
+CREATE INDEX IF NOT EXISTS idx_export_deliveries_job
+    ON export_deliveries(job_id);
+
+CREATE TABLE IF NOT EXISTS export_delivery_items (
+    delivery_id TEXT NOT NULL
+        REFERENCES export_deliveries(delivery_id) ON DELETE CASCADE,
+    item_index INTEGER NOT NULL CHECK (item_index >= 0),
+    asset_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    bind_current INTEGER NOT NULL DEFAULT 0,
+    selection_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+    output_count INTEGER NOT NULL DEFAULT 0 CHECK (output_count >= 0),
+    output_bytes INTEGER NOT NULL DEFAULT 0 CHECK (output_bytes >= 0),
+    error_json TEXT,
+    PRIMARY KEY (delivery_id, item_index)
+);
+
+CREATE TABLE IF NOT EXISTS asset_derivations (
+    child_asset_id TEXT PRIMARY KEY
+        REFERENCES assets(asset_id) ON DELETE CASCADE,
+    source_asset_id TEXT NOT NULL,
+    source_version_id TEXT NOT NULL,
+    selection_json TEXT NOT NULL,
+    processor_id TEXT NOT NULL,
+    processor_version TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    source_delivery_id TEXT,
+    source_delivery_item_index INTEGER,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_asset_derivations_source
+    ON asset_derivations(source_asset_id, source_version_id);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    approval_id TEXT PRIMARY KEY,
+    action TEXT NOT NULL,
+    requester_kind TEXT NOT NULL
+        CHECK (requester_kind IN ('ai', 'human', 'admin')),
+    requester_session_id TEXT,
+    requester_principal_id TEXT NOT NULL,
+    target_session_id TEXT,
+    params_json TEXT NOT NULL,
+    payload_digest TEXT NOT NULL,
+    preview_digest TEXT NOT NULL,
+    status TEXT NOT NULL
+        CHECK (status IN ('pending', 'approved', 'denied', 'expired', 'revoked', 'consumed')),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    expires_epoch INTEGER NOT NULL,
+    decided_at TEXT,
+    decided_by_json TEXT,
+    decision_reason TEXT,
+    executed_at TEXT,
+    execution_result_json TEXT,
+    execution_error_json TEXT,
+    revoked_at TEXT,
+    revoked_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status
+    ON approvals(status, expires_epoch);
+CREATE INDEX IF NOT EXISTS idx_approvals_requester
+    ON approvals(requester_kind, requester_session_id, requester_principal_id, action);
+CREATE INDEX IF NOT EXISTS idx_approvals_created
+    ON approvals(created_at DESC, approval_id ASC);
+
+INSERT OR IGNORE INTO settings(key, value) VALUES (
+    'approval_policy',
+    '{"bulk_delete_threshold":10,"approval_ttl_seconds":3600,"restricted_field_approval":true,"max_pending_per_session":20}'
+);
 "#;
 
 pub struct Database {

@@ -4,14 +4,14 @@
 use serde_json::{Map, Value, json};
 use shiori_api::{
     ApiError, AssetClass, AssetView, AssetsGetResult, CollectionOperationKind,
-    CollectionOperationStatus, CollectionsUpdateResult, ContentReadResult, ErrorCode, FacetField,
-    FacetsListResult, FileRole, FrameStructureDiff, FrameStructureMode, FrameStructureSummary,
-    HitReason, ImportCommitResult, ImportPlanResult, ImportWarning, JobResult, JobView,
-    LifecycleBatchResult, LifecycleItemStatus, MoveAssetItemStatus, MoveAssetsResult,
-    PlannedVersion, PreviewFrame, PreviewManifest, PreviewReadResult, ProcessingState, Rect,
-    ReplaceContentResult, SearchCard, SearchResult, SetFrameStructureResult,
-    SetFrameStructureStatus, TechnicalFacts, UpdateMetadataItemStatus, UpdateMetadataResult,
-    VersionOrigin, VersionView,
+    CollectionOperationStatus, CollectionsUpdateResult, ContentReadResult, ErrorCode,
+    ExportSubmitResult, FacetField, FacetsListResult, FileRole, FrameStructureDiff,
+    FrameStructureMode, FrameStructureSummary, HitReason, ImportCommitResult, ImportPlanResult,
+    ImportWarning, JobResult, JobView, LifecycleBatchResult, LifecycleItemStatus,
+    MoveAssetItemStatus, MoveAssetsResult, PlannedVersion, PreviewFrame, PreviewManifest,
+    PreviewReadResult, ProcessingState, Rect, ReplaceContentResult, SearchCard, SearchResult,
+    SetFrameStructureResult, SetFrameStructureStatus, TechnicalFacts, UpdateMetadataItemStatus,
+    UpdateMetadataResult, VersionOrigin, VersionView,
 };
 
 use crate::core_client::{CoreConfig, CoreError, parse_result};
@@ -77,6 +77,7 @@ pub fn execute_tool(
         "move_assets" => move_assets(config, arguments),
         "delete_assets" => delete_assets(config, arguments),
         "restore_assets" => restore_assets(config, arguments),
+        "export_assets" => export_assets(config, arguments),
         _ => Err(CoreError::Api(unknown_tool_error(name))),
     }
 }
@@ -831,10 +832,61 @@ fn get_job(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreErr
                     lines.push("  items truncated to 200".to_string());
                 }
             }
+            JobResult::ExportAssets(result) => {
+                lines.push(format!(
+                    "result: export_assets delivery_id={} root_id={} target_relative_path={} manifest_sha256={} manifest_size_bytes={} success={} failure={} aborted={}",
+                    result.delivery_id,
+                    result.root_id,
+                    result.target_relative_path,
+                    result.manifest_sha256,
+                    result.manifest_size_bytes,
+                    result.success_count,
+                    result.failure_count,
+                    result.aborted
+                ));
+                for item in &result.items {
+                    let mut line = format!(
+                        "  item[{}] {}@{} {} status={} output_count={} output_bytes={}",
+                        item.index,
+                        item.asset_id,
+                        item.version_id,
+                        if item.ok { "ok" } else { "failed" },
+                        item.status.as_str(),
+                        item.output_count,
+                        item.output_bytes
+                    );
+                    if let Some(error) = &item.error {
+                        line.push_str(&format!(
+                            " error={}: {}",
+                            error.code.as_str(),
+                            error_reason_or_message(error)
+                        ));
+                    }
+                    lines.push(line);
+                }
+            }
+            JobResult::SaveAs(result) => {
+                lines.push(format!(
+                    "result: save_as asset_id={} version_id={} asset_class={} source_asset_id={} source_version_id={} frame_count={} file_count={} created_blob_count={} total_bytes={}",
+                    result.asset_id,
+                    result.version_id,
+                    class_str(result.asset_class),
+                    result.source_asset_id,
+                    result.source_version_id,
+                    result.frame_count,
+                    result.file_count,
+                    result.created_blob_count,
+                    result.total_bytes
+                ));
+            }
         }
     }
     if let Some(error) = &job.error {
-        lines.push(format!("error: {}: {}", error.code, error.message));
+        let mut line = format!("error: {}: {}", error.code, error.message);
+        if let Some(reason) = error.details.get("reason").and_then(Value::as_str) {
+            line.push_str(&format!(" reason={reason}"));
+        }
+        lines.push(line);
     }
     Ok(ToolOutput {
         content: vec![text_block(lines.join("\n"))],
@@ -1638,6 +1690,32 @@ fn restore_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, 
     let result: LifecycleBatchResult = parse_result(raw.clone())?;
     Ok(ToolOutput {
         content: vec![text_block(format_restore_assets_text(&result))],
+        structured: raw,
+    })
+}
+
+fn export_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let object = arguments_object(arguments)?;
+    let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
+    let mut params = object.clone();
+    params.remove("idempotency_key");
+    let raw =
+        config.call_value_with_key("assets.export", Value::Object(params), idempotency_key)?;
+    let result: ExportSubmitResult = parse_result(raw.clone())?;
+    let output_count: u32 = result.items.iter().map(|item| item.output_count).sum();
+    let text = format!(
+        "phase=queued job_id={} delivery_id={} root_id={} target_relative_path={} processor={}@{} items={} output_count={}\nartifacts are not published yet; use get_job to query progress, delivery status and per-item results",
+        result.job_id,
+        result.delivery_id,
+        result.root_id,
+        result.target_relative_path,
+        result.processor.id,
+        result.processor.version,
+        result.items.len(),
+        output_count
+    );
+    Ok(ToolOutput {
+        content: vec![text_block(text)],
         structured: raw,
     })
 }

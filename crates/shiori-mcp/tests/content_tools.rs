@@ -151,13 +151,14 @@ fn grid_frame_structure(fps: f64) -> Value {
     })
 }
 
-const CONTENT_TOOL_NAMES: [&str; 6] = [
+const CONTENT_TOOL_NAMES: [&str; 7] = [
     "import_assets",
     "replace_asset_content",
     "set_frame_structure",
     "move_assets",
     "delete_assets",
     "restore_assets",
+    "export_assets",
 ];
 
 #[test]
@@ -175,7 +176,7 @@ fn content_tool_visibility_hidden_calls_and_unknown_tool() {
         CapabilityTier::FullContentWrite,
     );
 
-    for (session, expected_count) in [(&ro, 6usize), (&mw, 8), (&fw, 14)] {
+    for (session, expected_count) in [(&ro, 6usize), (&mw, 8), (&fw, 15)] {
         let mut client = McpClient::start(&fixture.runtime, &session.token);
         client.initialize_and_notify();
         let response = client.request("tools/list", json!({}));
@@ -186,7 +187,7 @@ fn content_tool_visibility_hidden_calls_and_unknown_tool() {
             let present = tools.iter().any(|tool| tool["name"] == json!(name));
             assert_eq!(
                 present,
-                expected_count == 14,
+                expected_count == 15,
                 "tool {name} presence for {expected_count} tools"
             );
         }
@@ -226,11 +227,11 @@ fn content_tool_visibility_hidden_calls_and_unknown_tool() {
     assert_eq!(error["details"]["present_tier"], json!("read_only"));
     assert_eq!(error["details"]["method"], json!("assets.trash"));
 
-    // export_assets is not implemented in this build and stays adapter-side.
-    let unknown = mw_client.tools_call("export_assets", json!({}));
+    // Adapter-unknown tool names stay adapter-side.
+    let unknown = mw_client.tools_call("totally_unknown", json!({}));
     let error = assert_tool_error(&unknown, ErrorCode::InvalidRequest);
     assert_eq!(error["details"]["reason"], json!("unknown_tool"));
-    assert_eq!(error["details"]["tool"], json!("export_assets"));
+    assert_eq!(error["details"]["tool"], json!("totally_unknown"));
 
     // Revoked sessions: mapped tools report the session error before schema
     // validation; unknown tool names remain unknown_tool without touching Core.
@@ -247,10 +248,10 @@ fn content_tool_visibility_hidden_calls_and_unknown_tool() {
     let error = assert_tool_error(&revoked_mapped, ErrorCode::Unauthenticated);
     assert_eq!(error["message"], json!("session revoked"));
     assert_eq!(error["details"]["reason"], json!("session_revoked"));
-    let revoked_unknown = mw_client.tools_call("export_assets", json!({ "bogus": true }));
+    let revoked_unknown = mw_client.tools_call("totally_unknown", json!({ "bogus": true }));
     let error = assert_tool_error(&revoked_unknown, ErrorCode::InvalidRequest);
     assert_eq!(error["details"]["reason"], json!("unknown_tool"));
-    assert_eq!(error["details"]["tool"], json!("export_assets"));
+    assert_eq!(error["details"]["tool"], json!("totally_unknown"));
 
     drop(ro_client);
     drop(mw_client);

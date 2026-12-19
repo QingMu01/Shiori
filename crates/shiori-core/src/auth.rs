@@ -99,9 +99,8 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
     let spec = match method {
         "server.info" | "session.info" | "events.read" | "assets.get" | "assets.search"
         | "facets.list" | "previews.get" | "previews.read" | "content.read" | "jobs.get"
-        | "jobs.list" | "collections.list" | "analysis.coverage" => {
-            MethodSpec::regular(CapabilityTier::ReadOnly, false)
-        }
+        | "jobs.list" | "collections.list" | "analysis.coverage" | "deliveries.list"
+        | "deliveries.get" => MethodSpec::regular(CapabilityTier::ReadOnly, false),
         "assets.update_metadata"
         | "assets.revert_metadata"
         | "assets.review_metadata"
@@ -113,7 +112,9 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "assets.restore"
         | "assets.restore_version"
         | "assets.set_frame_structure"
-        | "assets.move" => MethodSpec::regular(CapabilityTier::FullContentWrite, true),
+        | "assets.move"
+        | "assets.export"
+        | "assets.save_as" => MethodSpec::regular(CapabilityTier::FullContentWrite, true),
         "assets.frame_structure.detect" => {
             MethodSpec::regular(CapabilityTier::FullContentWrite, false)
         }
@@ -134,7 +135,8 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.controlled_terms.list"
         | "admin.audit.read"
         | "admin.upload_session.list"
-        | "admin.retention.get" => MethodSpec::admin(false),
+        | "admin.retention.get"
+        | "admin.output_root.list" => MethodSpec::admin(false),
         "admin.session.issue" => MethodSpec::admin(false),
         "admin.session.refresh"
         | "admin.session.set_tier"
@@ -160,7 +162,11 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.upload_session.seal"
         | "admin.upload_session.cancel"
         | "admin.retention.set"
-        | "admin.retention.purge" => MethodSpec::admin(true),
+        | "admin.retention.purge"
+        | "admin.output_root.add"
+        | "admin.output_root.remove"
+        | "admin.output_root.grant"
+        | "admin.output_root.revoke" => MethodSpec::admin(true),
         _ => return None,
     };
     Some(spec)

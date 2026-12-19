@@ -374,6 +374,40 @@ pub fn compose_frame_pixels(
     Ok(canvas)
 }
 
+/// Encodes a straight-alpha RGBA8 image as a deterministic PNG without
+/// ancillary chunks (IHDR/IDAT/IEND only; contract §8.39).
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, ApiError> {
+    if width == 0
+        || height == 0
+        || (width as u64).saturating_mul(height as u64) > MAX_SOURCE_PIXELS
+        || rgba.len() < (width as usize) * (height as usize) * 4
+    {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "invalid frame canvas for PNG encoding",
+        ));
+    }
+    let mut output = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut output, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|error| {
+            ApiError::new(
+                ErrorCode::Internal,
+                format!("frame PNG encode failed: {error}"),
+            )
+        })?;
+        writer.write_image_data(rgba).map_err(|error| {
+            ApiError::new(
+                ErrorCode::Internal,
+                format!("frame PNG encode failed: {error}"),
+            )
+        })?;
+    }
+    Ok(output)
+}
+
 fn render_layout_png(
     params: LayoutParams,
     request: &RenderRequest<'_>,
@@ -503,25 +537,7 @@ fn render_layout_png(
             }
         }
     }
-    let mut output = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut output, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().map_err(|error| {
-            ApiError::new(
-                ErrorCode::Internal,
-                format!("preview PNG encode failed: {error}"),
-            )
-        })?;
-        writer.write_image_data(&image).map_err(|error| {
-            ApiError::new(
-                ErrorCode::Internal,
-                format!("preview PNG encode failed: {error}"),
-            )
-        })?;
-    }
-    Ok(output)
+    encode_rgba_png(width, height, &image)
 }
 
 #[derive(Debug, Default)]

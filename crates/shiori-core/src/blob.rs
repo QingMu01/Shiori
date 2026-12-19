@@ -193,6 +193,9 @@ pub struct PlacedBlob {
     pub size_bytes: u64,
     pub technical_facts: TechnicalFacts,
     pub blob_path: PathBuf,
+    /// True when this call wrote new bytes instead of reusing an existing
+    /// identical blob.
+    pub created: bool,
     active: bool,
 }
 
@@ -316,6 +319,7 @@ impl StagedBlob {
             let mut state = lock_registry();
             *state.blob_refs.entry(self.sha256.clone()).or_insert(0) += 1;
         }
+        let mut created = false;
         let placement: Result<(), ApiError> = (|| {
             if dest.exists() {
                 match media::file_sha256(&dest) {
@@ -323,6 +327,8 @@ impl StagedBlob {
                         if existing_hash == self.sha256 && existing_size == self.size_bytes =>
                     {
                         let _ = fs::remove_file(&self.temp_path);
+                        set_file_private(&dest);
+                        sync_parent_dir(parent);
                         return Ok(());
                     }
                     _ => {
@@ -332,6 +338,7 @@ impl StagedBlob {
                     }
                 }
             }
+            created = true;
             if let Err(error) = fs::rename(&self.temp_path, &dest) {
                 // Cross-device should not happen inside one library, but a
                 // fallback copy keeps Windows replace semantics working.
@@ -372,6 +379,7 @@ impl StagedBlob {
                     size_bytes,
                     technical_facts,
                     blob_path: dest,
+                    created,
                     active: true,
                 })
             }

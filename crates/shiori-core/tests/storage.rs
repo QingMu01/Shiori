@@ -3854,7 +3854,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
 
     let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
     let info = admin.server_info().expect("server info after migration");
-    assert_eq!(info.library_schema_version, 13);
+    assert_eq!(info.library_schema_version, 14);
     assert_eq!(info.library_id, library_id);
     assert_eq!(info.index_generation, 7);
     assert!(info.derived_paused);
@@ -3875,7 +3875,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v1-to-v13-")
+            .starts_with("migration-v1-to-v14-")
     );
     let backup_meta: Value = serde_json::from_slice(
         &fs::read(backup_dir.join("library.json")).expect("backup library.json"),
@@ -3897,7 +3897,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
 
     let meta: Value =
         serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
-    assert_eq!(meta["schema_version"], json!(13));
+    assert_eq!(meta["schema_version"], json!(14));
 
     let mut data_client = ApiClient::connect_data(&runtime, &token).expect("connect legacy token");
     let who = data_client.session_info().expect("legacy session info");
@@ -3926,7 +3926,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(schema_version, 13);
+        assert_eq!(schema_version, 14);
     }
     proc.stop();
 
@@ -3937,7 +3937,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        13
+        14
     );
     let backup_count = fs::read_dir(&backups_root)
         .unwrap()
@@ -4067,7 +4067,7 @@ fn failed_migration_rolls_back_all_pending_steps_and_keeps_v1_library() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v1-to-v13-")
+            .starts_with("migration-v1-to-v14-")
     );
     let backup_db =
         Connection::open(backup_dirs[0].join("catalog.db")).expect("open backup catalog.db");
@@ -4088,7 +4088,7 @@ fn fresh_library_does_not_create_migration_backup() {
             .server_info()
             .expect("fresh library info")
             .library_schema_version,
-        13
+        14
     );
     proc.stop();
     assert!(
@@ -5145,7 +5145,7 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
         )
         .expect("drop v12 schema additions");
         db.execute(
-            "DELETE FROM schema_migrations WHERE version IN (7, 8, 9, 10, 11, 12, 13)",
+            "DELETE FROM schema_migrations WHERE version IN (7, 8, 9, 10, 11, 12, 13, 14)",
             [],
         )
         .expect("downgrade schema marker");
@@ -5161,7 +5161,7 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        13
+        14
     );
     let backups: Vec<PathBuf> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -5175,7 +5175,7 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v6-to-v13-")
+            .starts_with("migration-v6-to-v14-")
     );
 
     let asset = admin
@@ -5325,7 +5325,7 @@ fn downgrade_library_to_v9(library: &Path) {
              ALTER TABLE assets DROP COLUMN trashed_at_epoch;
              DELETE FROM settings WHERE key IN ('trash_retention_seconds', 'retention_updated_at');
              INSERT OR REPLACE INTO settings(key, value) VALUES ('search_documents_reconcile', 'false');
-             DELETE FROM schema_migrations WHERE version IN (10, 11, 12, 13);",
+             DELETE FROM schema_migrations WHERE version IN (10, 11, 12, 13, 14);",
         )
         .expect("downgrade schema to v9");
     }
@@ -5380,7 +5380,7 @@ fn schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        13
+        14
     );
     let backups: Vec<PathBuf> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -5395,7 +5395,7 @@ fn schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup() {
         .to_string_lossy()
         .to_string();
     assert!(
-        backup_name.starts_with("migration-v9-to-v13-"),
+        backup_name.starts_with("migration-v9-to-v14-"),
         "unexpected backup name {backup_name}"
     );
     let backup_meta: Value = serde_json::from_slice(
@@ -5430,7 +5430,7 @@ fn schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup() {
     }
     let meta: Value =
         serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
-    assert_eq!(meta["schema_version"], json!(13));
+    assert_eq!(meta["schema_version"], json!(14));
 
     let db = open_db(&library);
     let schema_version: i64 = db
@@ -5438,7 +5438,7 @@ fn schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(schema_version, 13);
+    assert_eq!(schema_version, 14);
     let ocr_policy: (i64, String, i64) = db
         .query_row(
             "SELECT enabled, trigger, outbound_authorized
@@ -5594,7 +5594,7 @@ fn failed_schema_v9_to_v10_migration_rolls_back_and_keeps_backup() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v9-to-v13-")
+            .starts_with("migration-v9-to-v14-")
     );
     let backup_db =
         Connection::open(backup_dirs[0].join("catalog.db")).expect("open backup catalog.db");
@@ -5617,7 +5617,7 @@ fn schema_v9_to_v10_migration_marks_search_rebuild_before_worker_runs() {
     {
         let mut db = open_db(&library);
         let version = shiori_core::db::migrate(&mut db).expect("apply v10 migration");
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         let reconcile: String = db
             .query_row(
                 "SELECT value FROM settings WHERE key = 'search_documents_reconcile'",
@@ -5644,4 +5644,148 @@ fn schema_v9_to_v10_migration_marks_search_rebuild_before_worker_runs() {
             .unwrap();
         assert_eq!(has_ocr_json, 1);
     }
+}
+
+#[test]
+fn schema_v13_migrates_to_v14_with_backup_preserved_rows_and_idempotent_restart() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let seeded = seed_sample_asset(&library, &samples_root, SampleCode::D, &single_spec());
+    let asset_count_before = {
+        let db = open_db(&library);
+        count(&db, "SELECT COUNT(*) FROM assets")
+    };
+    {
+        let db = open_db(&library);
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE IF EXISTS approvals;
+             DROP TABLE IF EXISTS asset_derivations;
+             DROP TABLE IF EXISTS export_delivery_items;
+             DROP TABLE IF EXISTS export_deliveries;
+             DROP TABLE IF EXISTS session_output_roots;
+             DROP TABLE IF EXISTS output_roots;
+             DELETE FROM settings WHERE key = 'approval_policy';
+             DELETE FROM schema_migrations WHERE version = 14;",
+        )
+        .expect("downgrade to schema v13");
+    }
+    let meta_path = library.join("library.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    meta["schema_version"] = json!(13);
+    fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    assert_eq!(
+        admin
+            .server_info()
+            .expect("server info")
+            .library_schema_version,
+        14
+    );
+    let backups: Vec<PathBuf> = fs::read_dir(library.join("backups"))
+        .expect("backups")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert!(
+        backups[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("migration-v13-to-v14-")
+    );
+    let backup_meta: Value = serde_json::from_slice(
+        &fs::read(backups[0].join("library.json")).expect("backup library.json"),
+    )
+    .unwrap();
+    assert_eq!(backup_meta["schema_version"], json!(13));
+    {
+        let backup_db = Connection::open(backups[0].join("catalog.db")).expect("backup db");
+        let version: i64 = backup_db
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 13);
+        let has_approvals: i64 = backup_db
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'approvals'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_approvals, 0);
+    }
+    let asset = admin
+        .assets_get(&AssetsGetParams {
+            items: vec![AssetGetRequest {
+                asset_id: seeded.asset_id.clone(),
+                version_id: None,
+            }],
+            include_suggestions: None,
+        })
+        .expect("assets.get")
+        .items[0]
+        .asset
+        .clone()
+        .expect("asset preserved");
+    assert_eq!(asset.current_version_id, seeded.version_id);
+    {
+        let db = open_db(&library);
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM assets"),
+            asset_count_before
+        );
+        for table in [
+            "output_roots",
+            "session_output_roots",
+            "export_deliveries",
+            "export_delivery_items",
+            "asset_derivations",
+            "approvals",
+        ] {
+            let present: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(present, 1, "table {table} must exist after v14 migration");
+        }
+        let policy: String = db
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'approval_policy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            policy,
+            "{\"bulk_delete_threshold\":10,\"approval_ttl_seconds\":3600,\"restricted_field_approval\":true,\"max_pending_per_session\":20}"
+        );
+    }
+    let meta: Value =
+        serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
+    assert_eq!(meta["schema_version"], json!(14));
+    proc.stop();
+
+    // Restarting an already current library does not create another backup.
+    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    assert_eq!(
+        admin
+            .server_info()
+            .expect("server info")
+            .library_schema_version,
+        14
+    );
+    let backup_count = fs::read_dir(library.join("backups"))
+        .expect("backups")
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .count();
+    assert_eq!(backup_count, 1);
+    proc.stop();
 }

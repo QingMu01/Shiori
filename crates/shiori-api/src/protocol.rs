@@ -31,9 +31,28 @@ pub const DEFAULT_EVENTS_LIMIT: u32 = 100;
 pub const MAX_EVENTS_LIMIT: u32 = 500;
 pub const DEFAULT_JOBS_LIST_LIMIT: u32 = 50;
 pub const MAX_JOBS_LIST_LIMIT: u32 = 200;
+pub const DEFAULT_DELIVERIES_LIST_LIMIT: u32 = 50;
+pub const MAX_DELIVERIES_LIST_LIMIT: u32 = 200;
 pub const DEFAULT_AUDIT_READ_LIMIT: u32 = 100;
 pub const MAX_AUDIT_READ_LIMIT: u32 = 500;
 pub const MAX_BATCH_ITEMS: usize = 100;
+
+/// Controlled export limits from contract §8.38–§8.39.
+pub const MAX_EXPORT_FRAMES_PER_ITEM: usize = 1024;
+pub const MAX_EXPORT_OUTPUTS: usize = 4096;
+pub const MAX_EXPORT_OUTPUT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_EXPORT_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_RELATIVE_DIR_CHARS: usize = 256;
+pub const MAX_RELATIVE_DIR_SEGMENTS: usize = 16;
+pub const MAX_RELATIVE_DIR_SEGMENT_CHARS: usize = 64;
+pub const EXPORT_MANIFEST_SCHEMA: &str = "shiori-export-manifest-v1";
+pub const EXPORT_PROCESSOR_ID: &str = "shiori-export-frames";
+pub const EXPORT_PROCESSOR_VERSION: &str = "1";
+pub const SAVE_AS_PROCESSOR_ID: &str = "shiori-save-as";
+pub const SAVE_AS_PROCESSOR_VERSION: &str = "1";
+
+/// Default approval policy written by schema v14 (used by the approval stage).
+pub const DEFAULT_APPROVAL_POLICY_JSON: &str = "{\"bulk_delete_threshold\":10,\"approval_ttl_seconds\":3600,\"restricted_field_approval\":true,\"max_pending_per_session\":20}";
 
 /// Retention windows defined by the contract.
 pub const TRASH_RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;

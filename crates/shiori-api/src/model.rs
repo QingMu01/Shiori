@@ -512,8 +512,26 @@ pub struct AssetView {
     pub metadata_revision: u64,
     pub metadata: MetadataView,
     pub version: VersionView,
+    /// Present only for assets created by `assets.save_as`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivation: Option<AssetDerivationView>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// Origin and processing specification of an asset created by `assets.save_as`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssetDerivationView {
+    pub source_asset_id: String,
+    pub source_version_id: String,
+    pub selection: Value,
+    pub processor: ProcessorRef,
+    pub params: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_delivery_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_delivery_item_index: Option<u32>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -532,10 +550,18 @@ pub enum SessionStatus {
     Revoked,
 }
 
+fn is_none_or_empty_vec(value: &Option<Vec<String>>) -> bool {
+    value.as_ref().is_none_or(Vec::is_empty)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionScope {
     pub library_id: String,
+    /// Opaque output root IDs granted to the session, ordered by output root
+    /// `added_at`, `root_id`; omitted when empty.
+    #[serde(default, skip_serializing_if = "is_none_or_empty_vec")]
+    pub output_root_ids: Option<Vec<String>>,
 }
 
 /// Reserved quota fields; all limits are optional and enforced by Core when
@@ -784,6 +810,8 @@ impl JobStatus {
 pub enum JobKind {
     ImportCommit,
     AnalysisBatch,
+    ExportAssets,
+    SaveAs,
     /// Forward-compatibility sentinel for kinds added by a newer Core.
     #[serde(other)]
     Unknown,
@@ -794,6 +822,8 @@ impl JobKind {
         match self {
             JobKind::ImportCommit => "import_commit",
             JobKind::AnalysisBatch => "analysis_batch",
+            JobKind::ExportAssets => "export_assets",
+            JobKind::SaveAs => "save_as",
             JobKind::Unknown => "unknown",
         }
     }

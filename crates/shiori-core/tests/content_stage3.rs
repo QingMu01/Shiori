@@ -3767,7 +3767,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
              ALTER TABLE assets DROP COLUMN trashed_at_epoch;
              DELETE FROM settings WHERE key IN ('trash_retention_seconds', 'retention_updated_at');
              DROP TABLE IF EXISTS tag_promotion_tags;
-             DELETE FROM schema_migrations WHERE version IN (12, 13);",
+             DELETE FROM schema_migrations WHERE version IN (12, 13, 14);",
         )
         .expect("downgrade schema to v11");
     }
@@ -3784,7 +3784,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
     );
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        13
+        14
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -3799,7 +3799,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
         .to_string_lossy()
         .to_string();
     assert!(
-        backup_name.starts_with("migration-v11-to-v13-"),
+        backup_name.starts_with("migration-v11-to-v14-"),
         "{backup_name}"
     );
     {

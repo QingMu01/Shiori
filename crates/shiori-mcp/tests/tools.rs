@@ -115,6 +115,7 @@ fn tools_list_schema_visibility_and_session_restart() {
         "move_assets",
         "delete_assets",
         "restore_assets",
+        "export_assets",
     ];
     let full_names: Vec<&str> = write_names
         .iter()
@@ -306,7 +307,7 @@ fn tools_list_schema_visibility_and_session_restart() {
         );
         let get_job = by_name("get_job");
         assert_eq!(get_job["inputSchema"]["required"], json!(["job_id"]));
-        for hidden in ["admin.session.list", "replace_content", "export_assets"] {
+        for hidden in ["admin.session.list", "replace_content"] {
             assert!(!names.contains(&hidden), "unexpected tool {hidden}");
         }
         if expected_names.len() >= 8 {
@@ -318,7 +319,7 @@ fn tools_list_schema_visibility_and_session_restart() {
                 json!(["operations"])
             );
         }
-        if expected_names.len() == 14 {
+        if expected_names.len() == 15 {
             let import_assets = by_name("import_assets");
             assert!(import_assets["inputSchema"].get("required").is_none());
             let replace = by_name("replace_asset_content");
@@ -337,6 +338,16 @@ fn tools_list_schema_visibility_and_session_restart() {
             assert_eq!(delete_assets["inputSchema"]["required"], json!(["items"]));
             let restore_assets = by_name("restore_assets");
             assert_eq!(restore_assets["inputSchema"]["required"], json!(["items"]));
+            let export_assets = by_name("export_assets");
+            assert_eq!(export_assets["inputSchema"]["required"], json!(["items"]));
+            assert_eq!(
+                export_assets["inputSchema"]["properties"]["items"]["maxItems"],
+                json!(100)
+            );
+            assert_eq!(
+                export_assets["inputSchema"]["properties"]["spec"]["properties"]["mode"]["enum"],
+                json!(["frames", "source_files"])
+            );
         }
         drop(client);
     }
@@ -1267,7 +1278,7 @@ fn list_facets_get_job_isolation_unknown_tools_and_validation() {
     assert_eq!(error["details"]["field"], json!("extra"));
 
     // Unknown/unmapped tools never call Core.
-    for tool in ["export_assets", "totally_unknown"] {
+    for tool in ["export_asset", "totally_unknown"] {
         let response = client.tools_call(tool, json!({}));
         let error = assert_tool_error(&response, ErrorCode::InvalidRequest);
         assert_eq!(error["details"]["reason"], json!("unknown_tool"));
@@ -1379,7 +1390,7 @@ fn revoked_session_precedence_and_schema_validation_without_business_call() {
     }
 
     // Unknown tool names stay adapter-side even on a revoked session.
-    for tool in ["export_assets", "totally_unknown"] {
+    for tool in ["export_asset", "totally_unknown"] {
         let response = client.tools_call(tool, json!({ "bogus": true }));
         let error = assert_tool_error(&response, ErrorCode::InvalidRequest);
         assert_eq!(error["details"]["reason"], json!("unknown_tool"));

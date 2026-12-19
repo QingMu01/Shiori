@@ -735,6 +735,75 @@ impl ApiClient {
     ) -> Result<AuditReadResult, ClientError> {
         self.call("admin.audit.read", params)
     }
+
+    pub fn admin_output_root_add(
+        &mut self,
+        params: &AddOutputRootParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<AddOutputRootResult, ClientError> {
+        self.call_with_key("admin.output_root.add", params, idempotency_key)
+    }
+
+    pub fn admin_output_root_list(
+        &mut self,
+        params: &ListOutputRootsParams,
+    ) -> Result<ListOutputRootsResult, ClientError> {
+        self.call("admin.output_root.list", params)
+    }
+
+    pub fn admin_output_root_remove(
+        &mut self,
+        params: &RemoveOutputRootParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<RemoveOutputRootResult, ClientError> {
+        self.call_with_key("admin.output_root.remove", params, idempotency_key)
+    }
+
+    pub fn admin_output_root_grant(
+        &mut self,
+        params: &OutputScopeParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<OutputScopeResult, ClientError> {
+        self.call_with_key("admin.output_root.grant", params, idempotency_key)
+    }
+
+    pub fn admin_output_root_revoke(
+        &mut self,
+        params: &OutputScopeParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<OutputScopeResult, ClientError> {
+        self.call_with_key("admin.output_root.revoke", params, idempotency_key)
+    }
+
+    pub fn assets_export(
+        &mut self,
+        params: &ExportParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<ExportSubmitResult, ClientError> {
+        self.call_with_key("assets.export", params, idempotency_key)
+    }
+
+    pub fn deliveries_list(
+        &mut self,
+        params: &DeliveriesListParams,
+    ) -> Result<DeliveriesListResult, ClientError> {
+        self.call("deliveries.list", params)
+    }
+
+    pub fn deliveries_get(
+        &mut self,
+        params: &DeliveriesGetParams,
+    ) -> Result<DeliveryView, ClientError> {
+        self.call("deliveries.get", params)
+    }
+
+    pub fn assets_save_as(
+        &mut self,
+        params: &SaveAsParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<SaveAsSubmitResult, ClientError> {
+        self.call_with_key("assets.save_as", params, idempotency_key)
+    }
 }
 
 fn read_admin_token(runtime_dir: &Path) -> Result<String, ClientError> {

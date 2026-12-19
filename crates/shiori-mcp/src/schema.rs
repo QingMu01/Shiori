@@ -468,6 +468,58 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "required": ["items"]
             }),
         },
+        ToolDef {
+            name: "export_assets",
+            description: "Submit an asynchronous controlled export of selected versions or frames to an authorized output root; returns a job and delivery id.",
+            min_tier: CapabilityTier::FullContentWrite,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "root_id": { "type": "string" },
+                    "relative_dir": { "type": "string" },
+                    "spec": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "mode": { "type": "string", "enum": ["frames", "source_files"] },
+                            "format": { "type": "string", "enum": ["png"] },
+                            "selection": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "scope": { "type": "string", "enum": ["sequence", "frames", "all"] },
+                                    "sequence": { "type": "string" },
+                                    "frame_keys": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "maxItems": 1024,
+                                        "uniqueItems": true,
+                                        "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 100,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "asset_id": { "type": "string" },
+                                "version_id": { "type": "string" }
+                            },
+                            "required": ["asset_id"]
+                        }
+                    },
+                    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
+                },
+                "required": ["items"]
+            }),
+        },
     ]
 }
 
@@ -576,6 +628,17 @@ fn validate_value(schema: &Value, value: &Value, field: &str) -> Result<(), ApiE
                         field,
                         "out_of_range",
                     ));
+                }
+                if schema.get("uniqueItems") == Some(&Value::Bool(true)) {
+                    for (index, item) in items.iter().enumerate() {
+                        if items[..index].iter().any(|previous| previous == item) {
+                            return Err(invalid(
+                                format!("argument `{field}` must contain unique items"),
+                                field,
+                                "invalid_value",
+                            ));
+                        }
+                    }
                 }
                 if let Some(item_schema) = schema.get("items") {
                     for (index, item) in items.iter().enumerate() {
@@ -967,9 +1030,11 @@ pub fn validate_tool_arguments(tool: &str, arguments: &Value) -> Result<(), ApiE
         "update_collections" => validate_update_collections(arguments),
         "import_assets" => validate_import_assets(arguments),
         "replace_asset_content" => validate_replace_asset_content(arguments),
-        "set_frame_structure" | "move_assets" | "delete_assets" | "restore_assets" => {
-            validate_idempotency_key(arguments)
-        }
+        "set_frame_structure"
+        | "move_assets"
+        | "delete_assets"
+        | "restore_assets"
+        | "export_assets" => validate_idempotency_key(arguments),
         _ => Ok(()),
     }
 }

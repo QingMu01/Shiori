@@ -23,6 +23,12 @@ pub fn spawn(state: Arc<CoreState>) -> std::io::Result<JoinHandle<()>> {
     if jobs::find_runner("import_commit").is_none() {
         crate::import::register_default_runner();
     }
+    if jobs::find_runner("export_assets").is_none() {
+        crate::export::register_default_runner();
+    }
+    if jobs::find_runner("save_as").is_none() {
+        crate::save_as::register_default_runner();
+    }
     thread::Builder::new()
         .name("shiori-worker".to_string())
         .spawn(move || run_loop(state))
@@ -52,7 +58,9 @@ fn run_loop(state: Arc<CoreState>) {
                 last_gc = Instant::now();
                 match maintenance::automatic_gc(&state, 0) {
                     Ok(outcome)
-                        if !outcome.removed_hashes.is_empty() || outcome.removed_tmp_files > 0 =>
+                        if !outcome.removed_hashes.is_empty()
+                            || outcome.removed_tmp_files > 0
+                            || outcome.removed_export_staging > 0 =>
                     {
                         did_work = true;
                     }
