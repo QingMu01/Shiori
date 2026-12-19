@@ -1291,3 +1291,131 @@ fn cli_upload_put_chunks_large_file_idempotently() {
 
     stop_core(&runtime);
 }
+
+#[test]
+fn cli_mixed_direct_import_preserves_precheck_failures_and_replay() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let library = tmp.path().join("library");
+    let runtime = tmp.path().join("runtime");
+    let samples = tmp.path().join("samples");
+    fs::create_dir_all(&samples).unwrap();
+    let png = make_png(64, 64, &vec![140u8; 64 * 64 * 4]);
+    fs::write(samples.join("idle.png"), &png).unwrap();
+    fs::write(samples.join("notes.txt"), b"fixture").unwrap();
+    let manifest_path = tmp.path().join("manifest.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec(&json!({
+            "items": [
+                { "source": "notes.txt", "frame_structure": {"mode": "single"} },
+                { "source": "idle.png", "frame_structure": {"mode": "single"} }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    start_core(&runtime, &library);
+    let session_id = issue_session(&runtime);
+    let created = run_json(
+        &runtime,
+        &[
+            "upload",
+            "create",
+            "--session-id",
+            &session_id,
+            "--target-placement",
+            "/cli/mixed",
+            "--json",
+        ],
+    );
+    let upload_id = created["upload_id"].as_str().unwrap().to_string();
+    for path in ["idle.png", "notes.txt"] {
+        run_json(
+            &runtime,
+            &[
+                "upload",
+                "put",
+                "--upload-id",
+                &upload_id,
+                "--path",
+                path,
+                "--file",
+                samples.join(path).to_str().unwrap(),
+                "--json",
+            ],
+        );
+    }
+    let sealed = run_json(
+        &runtime,
+        &["upload", "seal", "--upload-id", &upload_id, "--json"],
+    );
+    assert_eq!(sealed["status"], json!("sealed"));
+
+    let plan = run_json(
+        &runtime,
+        &[
+            "import",
+            "plan",
+            "--upload-id",
+            &upload_id,
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(plan["status"], json!("partial"));
+    assert_eq!(plan["success_count"], json!(1));
+    assert_eq!(plan["failure_count"], json!(1));
+    assert_eq!(plan["items"][0]["index"], json!(0));
+    assert_eq!(plan["items"][0]["error"]["code"], json!("unsupported_type"));
+    assert_eq!(plan["items"][1]["index"], json!(1));
+    assert_eq!(plan["items"][1]["ok"], json!(true));
+    let draft_id = plan["draft_id"].as_str().unwrap().to_string();
+
+    let commit_args = [
+        "import",
+        "commit",
+        "--draft-id",
+        &draft_id,
+        "--wait",
+        "--idempotency-key",
+        "cli-mixed-commit",
+        "--json",
+    ];
+    let job = run_json(&runtime, &commit_args);
+    assert_eq!(job["status"], json!("partial"), "job: {job}");
+    assert_eq!(job["progress"]["completed"], json!(2));
+    assert_eq!(job["progress"]["total"], json!(2));
+    let result = &job["result"]["import_commit"];
+    assert_eq!(result["draft_id"], json!(draft_id));
+    assert_eq!(result["success_count"], json!(1));
+    assert_eq!(result["failure_count"], json!(1));
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["index"], json!(0));
+    assert_eq!(items[0]["source"], json!("notes.txt"));
+    assert_eq!(items[0]["ok"], json!(false));
+    assert_eq!(items[0]["error"]["code"], json!("unsupported_type"));
+    assert_eq!(items[1]["index"], json!(1));
+    assert_eq!(items[1]["source"], json!("idle.png"));
+    assert_eq!(items[1]["ok"], json!(true));
+    let asset_id = items[1]["asset_id"].as_str().unwrap().to_string();
+    let fetched = run_json(
+        &runtime,
+        &["asset", "get", "--asset-id", &asset_id, "--json"],
+    );
+    assert_eq!(
+        fetched["items"][0]["asset"]["placement"]["path"],
+        json!("/cli/mixed")
+    );
+
+    let replayed = run_json(&runtime, &commit_args);
+    assert_eq!(replayed["job_id"], job["job_id"]);
+    assert_eq!(replayed["status"], json!("partial"));
+    assert_eq!(
+        replayed["result"]["import_commit"]["items"],
+        result["items"]
+    );
+    stop_core(&runtime);
+}

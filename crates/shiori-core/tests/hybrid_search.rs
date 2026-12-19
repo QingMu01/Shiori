@@ -5563,6 +5563,7 @@ fn schema_v8_to_v9_upgrade_backfills_v2_derived_stats_and_rebuilds_documents() {
         db.execute_batch(
             "DROP TABLE IF EXISTS upload_files;
              DROP TABLE IF EXISTS upload_sessions;
+             DROP TABLE IF EXISTS tag_promotion_tags;
              DROP TABLE IF EXISTS collection_members;
              DROP TABLE IF EXISTS collections;
              DROP TABLE IF EXISTS asset_relations;

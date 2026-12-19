@@ -70,6 +70,10 @@ pub(crate) struct MetadataCommitRequest<'a> {
     pub event_type: &'a str,
     pub event_extra: Option<Map<String, Value>>,
     pub now_text: &'a str,
+    /// Human, AI or administrator patches rewrite the whole tags field, so
+    /// existing promotion ownership becomes explicit and survives version
+    /// changes. Promotion/rollback/invalidation paths manage rows themselves.
+    pub explicit_tag_rewrite: bool,
 }
 
 pub(crate) struct MetadataCommit {
@@ -146,6 +150,13 @@ pub(crate) fn commit_metadata_change(
     }
     for field in &diff.changed_fields {
         upsert_field_source(conn, &asset.asset_id, field, &source_json)?;
+    }
+    if request.explicit_tag_rewrite && diff.changed_fields.iter().any(|field| field == "tags") {
+        crate::tag_promotion::mark_explicit_tags_rewrite_tx(
+            conn,
+            &asset.asset_id,
+            request.now_text,
+        )?;
     }
     db::map_db(
         "metadata history insert",
@@ -794,18 +805,11 @@ fn process_revert_item(
     if let Some(error) = human_value_protection(conn, &asset, &diff.changed_fields, auth)? {
         return Ok(revert_failed(item, error));
     }
-    if dry_run {
-        let metadata = assets::load_metadata_view(conn, &asset)?;
-        return Ok(revert_succeeded(
-            item,
-            UpdateMetadataItemStatus::WouldUpdate,
-            false,
-            diff.changed_fields,
-            asset.metadata_revision,
-            metadata,
-        ));
-    }
-
+    let dry_metadata = if dry_run {
+        Some(assets::load_metadata_view(conn, &asset)?)
+    } else {
+        None
+    };
     let source = auth.field_source(now_text, asset.current_version_id.as_deref());
     let resource = format!("asset:{}", asset.asset_id);
     let audit = auth.audit_record(
@@ -830,8 +834,21 @@ fn process_revert_item(
                 Value::from(item.to_revision),
             )])),
             now_text,
+            explicit_tag_rewrite: true,
         },
     )?;
+    if dry_run {
+        let metadata = dry_metadata
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal, "dry run metadata unavailable"))?;
+        return Ok(revert_succeeded(
+            item,
+            UpdateMetadataItemStatus::WouldUpdate,
+            false,
+            commit.changed_fields,
+            asset.metadata_revision,
+            metadata,
+        ));
+    }
     let mut updated = asset.clone();
     updated.metadata = diff.fields;
     updated.metadata_revision = commit.revision;
@@ -1046,16 +1063,6 @@ fn process_review_item(
         };
         return Ok(review_succeeded(item, status, false, Vec::new(), revision));
     }
-    if dry_run {
-        return Ok(review_succeeded(
-            item,
-            ReviewItemStatus::WouldReview,
-            false,
-            to_review,
-            revision,
-        ));
-    }
-
     let reviewer_id = auth
         .session()
         .map(|session| session.principal.id.clone())
@@ -1075,32 +1082,38 @@ fn process_review_item(
             &encode(&source, "field source encode")?,
         )?;
     }
-    let resource = format!("asset:{}", asset.asset_id);
-    store::insert_audit(
-        conn,
-        &auth.audit_record(
+    if !dry_run {
+        let resource = format!("asset:{}", asset.asset_id);
+        store::insert_audit(
+            conn,
+            &auth.audit_record(
+                now_text,
+                request_id,
+                "assets.review_metadata",
+                Some(&resource),
+                "ok",
+                None,
+                json!({ "fields": to_review, "metadata_revision": revision }),
+            ),
+        )
+        .map_err(|error| db::internal_error("audit insert", error))?;
+        store::insert_event(
+            conn,
+            EVENT_METADATA_REVIEWED,
             now_text,
-            request_id,
-            "assets.review_metadata",
-            Some(&resource),
-            "ok",
-            None,
-            json!({ "fields": to_review, "metadata_revision": revision }),
-        ),
-    )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    store::insert_event(
-        conn,
-        EVENT_METADATA_REVIEWED,
-        now_text,
-        &json!({ "asset_id": asset.asset_id, "fields": to_review }),
-    )
-    .map_err(|error| db::internal_error("event insert", error))?;
-    *any_changed = true;
+            &json!({ "asset_id": asset.asset_id, "fields": to_review }),
+        )
+        .map_err(|error| db::internal_error("event insert", error))?;
+        *any_changed = true;
+    }
     Ok(review_succeeded(
         item,
-        ReviewItemStatus::Reviewed,
-        true,
+        if dry_run {
+            ReviewItemStatus::WouldReview
+        } else {
+            ReviewItemStatus::Reviewed
+        },
+        !dry_run,
         to_review,
         revision,
     ))
@@ -1155,4 +1168,98 @@ pub(crate) fn review_metadata(
     );
     let audit_written = result.is_ok();
     (result, audit_written)
+}
+
+// ---------------------------------------------------------------------------
+// Version-change invalidation
+// ---------------------------------------------------------------------------
+
+/// Invalidates version-bound machine outputs when an asset gets a new
+/// version: promoted tags first, then AI-authored descriptive fields other
+/// than tags. Human/admin/import values stay asset-level. Both paths write
+/// ordinary metadata revisions inside the caller's transaction.
+pub(crate) fn invalidate_on_version_change_tx(
+    conn: &Connection,
+    asset: &AssetRow,
+    new_version_id: &str,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    crate::tag_promotion::invalidate_on_version_change_tx(conn, asset, new_version_id, now_text)?;
+    let asset = assets::load_asset(conn, &asset.asset_id)?.ok_or_else(assets::not_found_error)?;
+    let sources = load_field_sources(conn, &asset.asset_id)?;
+    let mut new_fields = asset.metadata.clone();
+    let mut invalidated_fields: Vec<String> = Vec::new();
+    for field in METADATA_FIELD_ORDER {
+        if *field == "tags" {
+            continue;
+        }
+        let Some(source) = sources.get(*field) else {
+            continue;
+        };
+        if source.kind != FieldSourceKind::Ai {
+            continue;
+        }
+        if source.based_on_version_id.as_deref() == Some(new_version_id) {
+            continue;
+        }
+        if metadata::field_missing(&asset.metadata, field) {
+            continue;
+        }
+        metadata::set_field_from_json(&mut new_fields, field, &Value::Null);
+        invalidated_fields.push((*field).to_string());
+    }
+    if invalidated_fields.is_empty() {
+        return Ok(());
+    }
+    let source = FieldSource {
+        kind: FieldSourceKind::System,
+        principal_id: None,
+        session_id: None,
+        adapter: None,
+        written_at: now_text.to_string(),
+        based_on_version_id: Some(new_version_id.to_string()),
+        review_status: Some(ReviewStatus::Accepted),
+        reviewed_at: None,
+        reviewer_id: None,
+        policy: Some("version_invalidate".to_string()),
+        promotion_batch: None,
+    };
+    let resource = format!("asset:{}", asset.asset_id);
+    let audit = store::AuditRecord {
+        at: now_text,
+        principal_kind: Some("system"),
+        principal_id: Some("core-version-invalidate"),
+        session_id: None,
+        adapter: None,
+        request_id: None,
+        command: "metadata.version_invalidate",
+        resource: Some(&resource),
+        result: "ok",
+        error_code: None,
+        detail: json!({
+            "asset_id": asset.asset_id,
+            "version_id": new_version_id,
+            "invalidated_fields": invalidated_fields,
+        }),
+    };
+    let event_extra = [
+        ("reason".to_string(), json!("version_changed")),
+        ("invalidated_fields".to_string(), json!(invalidated_fields)),
+    ]
+    .into_iter()
+    .collect();
+    commit_metadata_change(
+        conn,
+        &MetadataCommitRequest {
+            asset: &asset,
+            new_fields: &new_fields,
+            source: &source,
+            audit: Some(audit),
+            event_type: EVENT_METADATA_REVERTED,
+            event_extra: Some(event_extra),
+            now_text,
+            explicit_tag_rewrite: false,
+        },
+    )?;
+    Ok(())
 }

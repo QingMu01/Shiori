@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.8 |
+| 版本 | v0.9 |
 | 日期 | 2026-12-19 |
-| 依据 | [设计书 v0.13](../DESIGN.md) · [实现与交付计划 v0.13](../IMPLEMENTATION.md) |
+| 依据 | [设计书 v0.14](../DESIGN.md) · [实现与交付计划 v0.14](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -77,7 +77,7 @@
 | `get_job` | 1.2 | `read_only` | 进度可追踪，终态稳定，按会话隔离 |
 | `update_metadata` | 2 | `metadata_write` | 核对补标的版本与修订前提、人工值保护、幂等重试、受限字段、逐项冲突和回滚 |
 | `update_collections` | 2 | `metadata_write` | 集合增删改与成员变更可审计，内容位置和访问范围独立 |
-| `import_assets` | 3.1 | `full_content_write` | 预演与正式导入逐项对应，重试复用同一任务 |
+| `import_assets` | 3.1 | `full_content_write` | 预演与正式导入逐项对应（含预检失败项按原索引与错误保留在任务结果），重试复用同一任务 |
 | `replace_asset_content` | 3.1 | `full_content_write` | 新版本与旧帧结构继承检查可复验 |
 | `set_frame_structure` | 3.1 | `full_content_write` | 只改播放语义也生成新版本，旧帧引用可复现 |
 | `move_assets` | 3.1 | `full_content_write` | 并发移动有冲突反馈，资产身份可追踪 |
@@ -330,6 +330,17 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 - **桌面原生窗口**：Tauri debug 二进制构建通过；导入/切分与内容操作验证经开发态浏览器桥接完成，原生 WebView 点击和平台文件对话框待发布阶段复验；受控上传的文件写入通过 CLI/管理通道验证，桌面端未提供上传文件选择。
 - **检测质量**：回归图为合成 PNG；真实复杂图集、外部引擎描述格式与真实项目的切分准确率待后续格式适配阶段扩展验证。
 - **后续交付**：受控导出 `export_assets`、审批、备份恢复、单机发布与安装复验见阶段 3.2–3.3，完整版见阶段 4 及以后。当前 MCP 提供 14 个工具（6 只读 + 2 元数据写 + 6 内容写）。
+
+## 阶段 2 与 3.1 验收缺陷修复记录
+
+2026-12-19 针对验收报告复现的 4 个后端问题修复并回归。库格式为 schema v13，Core API 契约 v0.20、MCP 契约 v0.15、设计书 v0.14、实现计划 v0.14。
+
+| 修复项 | 行为与证据 |
+|---|---|
+| 换版失效基于旧版本的 AI 描述 | `content_stage3.rs::version_change_invalidates_stale_ai_fields_and_keeps_human_values`：`set_frame_structure`（只改 FPS）、`replace_content`、`restore_version` 均清除基于旧版本的 AI 描述性字段并写新修订（`policy = "version_invalidate"`）；旧描述不再命中新版检索，覆盖率、缺失判断与 `fill_missing` 预演/补写按失效后的权威值工作，历史与审计保留；人工描述的资产级值跨版本保留 |
+| 同版本多批标签晋升归属与回滚 | `metadata_stage2.rs::tag_promotion_multi_batch_ownership_rollback_and_invalidation`：逐标签记录引入批次，同版本两批晋升可分别按任意顺序回滚、换版全部失效；显式重写接管的标签跨版本保留；单批回滚幂等、已回滚批次与未知批次行为明确；`schema_v12_migrates_to_v13_with_tag_ownership_backfill` 验证 v12→v13 迁移前备份、单事务回填与迁移后失效 |
+| 批量预演顺序一致 | `content_stage3.rs::batch_dry_run_simulates_sequential_state_changes`：`assets.move` 同路径冲突、`assets.restore` 目标/原位置占用冲突、`assets.update_metadata` 同资产同修订顺序冲突在 `dry_run` 中与正式提交逐项一致且不提交虚拟状态；正常移动/元数据/集合批次预演与正式一致 |
+| 直接导入保留预检失败 | `content_stage3.rs::upload_import_plan_commit_preview_options_and_placement`、`crates/shiori-mcp/tests/content_tools.rs::import_assets_direct_mixed_upload_preserves_precheck_failures_and_replay`、`crates/shiori-cli/tests/content.rs::cli_mixed_direct_import_preserves_precheck_failures_and_replay`：混合上传直接提交任务终态 `partial`，逐项按原索引列出 `unsupported_type` 等预检失败与成功资产，计数/进度包含全部清单项，重试同幂等键复用同一任务 |
 
 ## 发布检查
 

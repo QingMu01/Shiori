@@ -377,6 +377,35 @@ fn fill_rect(rgba: &mut [u8], width: u32, x: u32, y: u32, w: u32, h: u32, color:
     }
 }
 
+fn fill_description(
+    client: &mut ApiClient,
+    asset_id: &str,
+    expected_revision: u64,
+    expected_version: &str,
+    text: &str,
+    dry_run: bool,
+) -> UpdateMetadataResult {
+    client
+        .assets_update_metadata(
+            &UpdateMetadataParams {
+                dry_run: dry_run.then_some(true),
+                atomic: None,
+                items: vec![UpdateMetadataItem {
+                    asset_id: asset_id.to_string(),
+                    expected_metadata_revision: expected_revision,
+                    expected_version: Some(expected_version.to_string()),
+                    mode: Some(MetadataUpdateMode::FillMissing),
+                    patch: MetadataPatch {
+                        description: Some(text.to_string()),
+                        ..MetadataPatch::default()
+                    },
+                }],
+            },
+            None,
+        )
+        .expect("fill description")
+}
+
 fn search_asset_ids(client: &mut ApiClient, query: &str) -> Vec<String> {
     client
         .assets_search(&SearchParams {
@@ -932,7 +961,8 @@ fn upload_import_plan_commit_preview_options_and_placement() {
     ));
     assert_eq!(bad_columns.code, ErrorCode::InvalidRequest);
 
-    // Commit the upload draft with retry; only successful items are committed.
+    // Commit the upload draft with retry; precheck failures stay in the job
+    // result at their original manifest indices alongside the imported item.
     let commit = data
         .assets_import_commit(
             &ImportCommitParams {
@@ -951,12 +981,39 @@ fn upload_import_plan_commit_preview_options_and_placement() {
         .expect("commit replay");
     assert_eq!(replay.job_id, commit.job_id);
     let job = wait_job(&mut admin, &commit.job_id);
-    assert_eq!(job.status, JobStatus::Succeeded);
+    assert_eq!(job.status, JobStatus::Partial, "job: {job:?}");
+    assert_eq!(job.progress.completed, 3);
+    assert_eq!(job.progress.total, 3);
     let result = match job.result.unwrap() {
         JobResult::ImportCommit(result) => result,
         other => panic!("unexpected {other:?}"),
     };
     assert_eq!(result.success_count, 1);
+    assert_eq!(result.failure_count, 2);
+    assert_eq!(result.items.len(), 3);
+    assert_eq!(
+        result
+            .items
+            .iter()
+            .map(|item| item.index)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert!(result.items[0].ok);
+    assert!(!result.items[1].ok);
+    assert_eq!(
+        result.items[1]
+            .error
+            .as_ref()
+            .and_then(|error| error.details.get("reason"))
+            .and_then(Value::as_str),
+        Some("placement_outside_target")
+    );
+    assert!(!result.items[2].ok);
+    assert_eq!(
+        result.items[2].error.as_ref().map(|error| error.code),
+        Some(ErrorCode::UnsupportedType)
+    );
     let asset_id = result.items[0].asset_id.clone().unwrap();
     let asset = get_asset(&mut admin, &asset_id);
     assert_eq!(asset.placement.path, "/incoming/hero/idle");
@@ -3709,7 +3766,8 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
              ALTER TABLE import_drafts DROP COLUMN source_kind;
              ALTER TABLE assets DROP COLUMN trashed_at_epoch;
              DELETE FROM settings WHERE key IN ('trash_retention_seconds', 'retention_updated_at');
-             DELETE FROM schema_migrations WHERE version = 12;",
+             DROP TABLE IF EXISTS tag_promotion_tags;
+             DELETE FROM schema_migrations WHERE version IN (12, 13);",
         )
         .expect("downgrade schema to v11");
     }
@@ -3726,7 +3784,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
     );
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        12
+        13
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -3741,7 +3799,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
         .to_string_lossy()
         .to_string();
     assert!(
-        backup_name.starts_with("migration-v11-to-v12-"),
+        backup_name.starts_with("migration-v11-to-v13-"),
         "{backup_name}"
     );
     {
@@ -3788,6 +3846,925 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
     assert_eq!(
         item.asset.unwrap().lifecycle.status,
         LifecycleState::Trashed
+    );
+    proc.stop();
+}
+
+// ---------------------------------------------------------------------------
+// version-bound AI metadata invalidation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn version_change_invalidates_stale_ai_fields_and_keeps_human_values() {
+    let workspace = make_workspace();
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let root_id = add_root(&mut admin, &workspace.samples_root);
+    let ai_session = issue_session(&mut admin, "ai-describer", CapabilityTier::MetadataWrite);
+    let mut ai = ApiClient::connect_data(&workspace.runtime, &ai_session.token).expect("ai client");
+    let human_session = admin
+        .admin_session_issue(&IssueSessionParams {
+            principal: PrincipalRef {
+                kind: PrincipalKind::Human,
+                id: "human-describer".to_string(),
+                display_name: None,
+            },
+            adapter: "cli".to_string(),
+            client_name: None,
+            tier: Some(CapabilityTier::MetadataWrite),
+            scope: None,
+            ttl_seconds: Some(3600),
+            quota: None,
+        })
+        .expect("issue human session");
+    let mut human =
+        ApiClient::connect_data(&workspace.runtime, &human_session.token).expect("human client");
+
+    let grid_plan = admin
+        .assets_import_plan(
+            &plan_params(
+                Some(root_id.clone()),
+                None,
+                vec![manifest_item(
+                    SampleCode::A.relative_path(),
+                    None,
+                    samples::sample_frame_structure(SampleCode::A),
+                )],
+                None,
+            ),
+            None,
+        )
+        .expect("plan grid");
+    let commit = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: grid_plan.draft_id,
+            },
+            None,
+        )
+        .expect("commit grid");
+    let job = wait_job(&mut admin, &commit.job_id);
+    let JobResult::ImportCommit(imported) = job.result.expect("job result") else {
+        panic!("expected import_commit");
+    };
+    let asset_id = imported.items[0].asset_id.clone().unwrap();
+    let version_id = imported.items[0].version_id.clone().unwrap();
+
+    let check_invalidated =
+        |admin: &mut ApiClient, ai: &mut ApiClient, word: &str, asset_id: &str| {
+            let detail = get_asset(admin, asset_id);
+            assert!(detail.metadata.fields.description.is_none());
+            let source = detail
+                .metadata
+                .field_sources
+                .get("description")
+                .expect("description source");
+            assert_eq!(source.policy.as_deref(), Some("version_invalidate"));
+            assert_eq!(
+                source.based_on_version_id.as_deref(),
+                Some(detail.current_version_id.as_str())
+            );
+            let history = detail.metadata.history.last().expect("history");
+            assert!(
+                history
+                    .changes
+                    .iter()
+                    .any(|change| change.field == "description" && change.after.is_null())
+            );
+            let found = settings_search(admin, Some(word));
+            assert!(
+                found.iter().all(|hit| hit != asset_id),
+                "stale hit for {word}"
+            );
+            let missing = admin
+                .assets_search(&SearchParams {
+                    filters: SearchFilters {
+                        missing_fields: Some(vec!["description".to_string()]),
+                        ..SearchFilters::default()
+                    },
+                    ..SearchParams::default()
+                })
+                .expect("missing search");
+            assert!(missing.items.iter().any(|card| card.asset_id == asset_id));
+            let coverage = admin
+                .analysis_coverage(&AnalysisCoverageParams {
+                    asset_ids: Some(vec![asset_id.to_string()]),
+                    collection_id: None,
+                })
+                .expect("coverage");
+            assert_eq!(coverage.authoritative_descriptions.covered, 0);
+            let pre = fill_description(
+                ai,
+                asset_id,
+                detail.metadata_revision,
+                &detail.current_version_id,
+                "新版可重新补写 boundword",
+                true,
+            );
+            assert!(pre.items[0].ok, "{:?}", pre.items[0].error);
+            assert_eq!(pre.items[0].status, UpdateMetadataItemStatus::WouldUpdate);
+            assert_eq!(pre.items[0].changed_fields, vec!["description"]);
+            assert!(pre.items[0].skipped_fields.is_empty());
+        };
+
+    // 1) Write on v1, then FPS-only structure update -> v2 invalidates it.
+    let v1_detail = get_asset(&mut admin, &asset_id);
+    let written = fill_description(
+        &mut ai,
+        &asset_id,
+        v1_detail.metadata_revision,
+        &version_id,
+        "旧画面描述 oldword",
+        false,
+    );
+    assert!(written.items[0].applied);
+    assert_eq!(
+        search_asset_ids(&mut admin, "oldword"),
+        vec![asset_id.clone()]
+    );
+    let detail = get_asset(&mut admin, &asset_id);
+    assert_eq!(
+        detail.metadata.field_sources["description"]
+            .based_on_version_id
+            .as_deref(),
+        Some(version_id.as_str())
+    );
+    assert_eq!(
+        detail.metadata.field_sources["description"].kind,
+        FieldSourceKind::Ai
+    );
+
+    let mut spec = samples::sample_frame_structure(SampleCode::A);
+    spec.sequences.as_mut().unwrap()[0].fps = Some(24.0);
+    let changed = admin
+        .assets_set_frame_structure(
+            &SetFrameStructureParams {
+                asset_id: asset_id.clone(),
+                expected_version: version_id.clone(),
+                frame_structure: spec,
+                dry_run: None,
+            },
+            None,
+        )
+        .expect("fps update");
+    assert_eq!(changed.status, SetFrameStructureStatus::Updated);
+    let v2 = changed.new_version_id.clone().expect("v2");
+    assert_ne!(v2, version_id);
+    check_invalidated(&mut admin, &mut ai, "oldword", &asset_id);
+    let audits = admin
+        .admin_audit_read(&AuditReadParams {
+            asset_id: Some(asset_id.clone()),
+            command: Some("metadata.version_invalidate".to_string()),
+            ..AuditReadParams::default()
+        })
+        .expect("audit");
+    assert_eq!(audits.events.len(), 1);
+
+    // Rewrite for v2, then replace content -> v3 invalidates it as well.
+    let v2_detail = get_asset(&mut admin, &asset_id);
+    let rewritten = fill_description(
+        &mut ai,
+        &asset_id,
+        v2_detail.metadata_revision,
+        &v2,
+        "第二版描述 secondword",
+        false,
+    );
+    assert!(rewritten.items[0].applied);
+    assert_eq!(
+        search_asset_ids(&mut admin, "secondword"),
+        vec![asset_id.clone()]
+    );
+    let replaced = admin
+        .assets_replace_content(
+            &ReplaceContentParams {
+                asset_id: asset_id.clone(),
+                expected_version: v2.clone(),
+                root_id: Some(root_id.clone()),
+                upload_id: None,
+                source: SampleCode::D.relative_path().to_string(),
+                files: None,
+                frame_structure: Some(single_spec()),
+                reuse_frame_structure: None,
+                dry_run: None,
+            },
+            None,
+        )
+        .expect("replace content");
+    let v3 = replaced.new_version_id.clone().expect("v3");
+    check_invalidated(&mut admin, &mut ai, "secondword", &asset_id);
+
+    // New version can be filled again; restoring an old version invalidates it.
+    let v3_detail = get_asset(&mut admin, &asset_id);
+    let rewritten = fill_description(
+        &mut ai,
+        &asset_id,
+        v3_detail.metadata_revision,
+        &v3,
+        "第三版描述 thirdword",
+        false,
+    );
+    assert!(rewritten.items[0].applied);
+    assert_eq!(
+        search_asset_ids(&mut admin, "thirdword"),
+        vec![asset_id.clone()]
+    );
+    let restored = admin
+        .assets_restore_version(
+            &RestoreVersionParams {
+                asset_id: asset_id.clone(),
+                expected_version: v3.clone(),
+                version_id: version_id.clone(),
+                dry_run: None,
+            },
+            None,
+        )
+        .expect("restore version");
+    assert_eq!(restored.status, RestoreVersionStatus::Restored);
+    check_invalidated(&mut admin, &mut ai, "thirdword", &asset_id);
+    let new_detail = get_asset(&mut admin, &asset_id);
+    let written = fill_description(
+        &mut ai,
+        &asset_id,
+        new_detail.metadata_revision,
+        &new_detail.current_version_id,
+        "恢复后新版描述 newword",
+        false,
+    );
+    assert!(written.items[0].applied);
+    assert_eq!(
+        search_asset_ids(&mut admin, "newword"),
+        vec![asset_id.clone()]
+    );
+    let coverage = admin
+        .analysis_coverage(&AnalysisCoverageParams {
+            asset_ids: Some(vec![asset_id.clone()]),
+            collection_id: None,
+        })
+        .expect("coverage after rewrite");
+    assert_eq!(coverage.authoritative_descriptions.covered, 1);
+    let audits = admin
+        .admin_audit_read(&AuditReadParams {
+            asset_id: Some(asset_id.clone()),
+            command: Some("metadata.version_invalidate".to_string()),
+            ..AuditReadParams::default()
+        })
+        .expect("audit all");
+    assert_eq!(audits.events.len(), 3);
+
+    // Human-written descriptions remain asset-level across version changes.
+    let human_asset = import_single_via_root(&mut admin, &root_id, SampleCode::D.relative_path());
+    let human_detail = get_asset(&mut admin, &human_asset.asset_id);
+    let human_write = human
+        .assets_update_metadata(
+            &UpdateMetadataParams {
+                dry_run: None,
+                atomic: None,
+                items: vec![UpdateMetadataItem {
+                    asset_id: human_asset.asset_id.clone(),
+                    expected_metadata_revision: human_detail.metadata_revision,
+                    expected_version: Some(human_detail.current_version_id.clone()),
+                    mode: Some(MetadataUpdateMode::FillMissing),
+                    patch: MetadataPatch {
+                        description: Some("人工维护 humanword".to_string()),
+                        ..MetadataPatch::default()
+                    },
+                }],
+            },
+            None,
+        )
+        .expect("human description");
+    assert!(human_write.items[0].applied);
+    let replaced = admin
+        .assets_replace_content(
+            &ReplaceContentParams {
+                asset_id: human_asset.asset_id.clone(),
+                expected_version: human_detail.current_version_id.clone(),
+                root_id: Some(root_id.clone()),
+                upload_id: None,
+                source: SampleCode::D.relative_path().to_string(),
+                files: None,
+                frame_structure: Some(single_spec()),
+                reuse_frame_structure: None,
+                dry_run: None,
+            },
+            None,
+        )
+        .expect("replace human asset");
+    assert!(replaced.applied);
+    let kept = get_asset(&mut admin, &human_asset.asset_id);
+    assert_eq!(
+        kept.metadata.fields.description.as_deref(),
+        Some("人工维护 humanword")
+    );
+    assert_eq!(
+        kept.metadata.field_sources["description"].kind,
+        FieldSourceKind::Human
+    );
+    assert_eq!(
+        search_asset_ids(&mut admin, "humanword"),
+        vec![human_asset.asset_id.clone()]
+    );
+    proc.stop();
+}
+
+fn settings_search(admin: &mut ApiClient, query: Option<&str>) -> Vec<String> {
+    admin
+        .assets_search(&SearchParams {
+            query: query.map(str::to_string),
+            ..SearchParams::default()
+        })
+        .expect("search")
+        .items
+        .into_iter()
+        .map(|item| item.asset_id)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// batch dry_run sequential conflict simulation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn batch_dry_run_simulates_sequential_state_changes() {
+    let workspace = make_workspace();
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let root_id = add_root(&mut admin, &workspace.samples_root);
+    let plan = admin
+        .assets_import_plan(
+            &plan_params(
+                Some(root_id.clone()),
+                None,
+                (0..6)
+                    .map(|_| manifest_item(SampleCode::D.relative_path(), None, single_spec()))
+                    .collect(),
+                None,
+            ),
+            None,
+        )
+        .expect("plan assets");
+    assert_eq!(plan.status, BatchStatus::Succeeded);
+    let commit = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: plan.draft_id,
+            },
+            None,
+        )
+        .expect("commit assets");
+    let job = wait_job(&mut admin, &commit.job_id);
+    let JobResult::ImportCommit(result) = job.result.expect("job result") else {
+        panic!("expected import_commit");
+    };
+    let ids: Vec<String> = result
+        .items
+        .iter()
+        .map(|item| item.asset_id.clone().unwrap())
+        .collect();
+    let (a, b, c, d, e, f) = (
+        ids[0].clone(),
+        ids[1].clone(),
+        ids[2].clone(),
+        ids[3].clone(),
+        ids[4].clone(),
+        ids[5].clone(),
+    );
+    let version_of =
+        |admin: &mut ApiClient, asset_id: &str| get_asset(admin, asset_id).current_version_id;
+
+    // Two assets moved to the same empty path: dry run and formal agree.
+    let same_path_items = vec![
+        MoveAssetItem {
+            asset_id: a.clone(),
+            expected_version: Some(version_of(&mut admin, &a)),
+            expected_placement: Some(Placement {
+                path: "/".to_string(),
+            }),
+            placement: Placement {
+                path: "/fx/same".to_string(),
+            },
+        },
+        MoveAssetItem {
+            asset_id: b.clone(),
+            expected_version: Some(version_of(&mut admin, &b)),
+            expected_placement: Some(Placement {
+                path: "/".to_string(),
+            }),
+            placement: Placement {
+                path: "/fx/same".to_string(),
+            },
+        },
+    ];
+    let move_dry = admin
+        .assets_move(
+            &MoveAssetsParams {
+                dry_run: Some(true),
+                items: same_path_items.clone(),
+            },
+            None,
+        )
+        .expect("move dry");
+    assert_eq!((move_dry.success_count, move_dry.failure_count), (1, 1));
+    assert_eq!(move_dry.items[0].status, MoveAssetItemStatus::WouldMove);
+    let error = move_dry.items[1].error.as_ref().expect("second conflict");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(
+        error.details.get("reason").and_then(Value::as_str),
+        Some("placement_conflict")
+    );
+    assert_eq!(get_asset(&mut admin, &a).placement.path, "/");
+    assert_eq!(get_asset(&mut admin, &b).placement.path, "/");
+    let move_formal = admin
+        .assets_move(
+            &MoveAssetsParams {
+                dry_run: None,
+                items: same_path_items,
+            },
+            None,
+        )
+        .expect("move formal");
+    assert_eq!(
+        (move_formal.success_count, move_formal.failure_count),
+        (1, 1)
+    );
+    assert_eq!(move_formal.items[0].status, MoveAssetItemStatus::Moved);
+    assert_eq!(
+        move_formal.items[1]
+            .error
+            .as_ref()
+            .and_then(|error| error.details.get("reason"))
+            .and_then(Value::as_str),
+        Some("placement_conflict")
+    );
+    assert_eq!(get_asset(&mut admin, &a).placement.path, "/fx/same");
+    assert_eq!(get_asset(&mut admin, &b).placement.path, "/");
+
+    // Two assets trashed then restored to the same empty path.
+    admin
+        .assets_trash(
+            &LifecycleBatchParams {
+                dry_run: None,
+                items: vec![
+                    LifecycleItemRequest {
+                        asset_id: c.clone(),
+                        expected_version: None,
+                        placement: None,
+                    },
+                    LifecycleItemRequest {
+                        asset_id: d.clone(),
+                        expected_version: None,
+                        placement: None,
+                    },
+                ],
+            },
+            None,
+        )
+        .expect("trash c and d");
+    let restore_items = vec![
+        LifecycleItemRequest {
+            asset_id: c.clone(),
+            expected_version: None,
+            placement: Some(Placement {
+                path: "/fx/restored".to_string(),
+            }),
+        },
+        LifecycleItemRequest {
+            asset_id: d.clone(),
+            expected_version: None,
+            placement: Some(Placement {
+                path: "/fx/restored".to_string(),
+            }),
+        },
+    ];
+    let restore_dry = admin
+        .assets_restore(
+            &LifecycleBatchParams {
+                dry_run: Some(true),
+                items: restore_items.clone(),
+            },
+            None,
+        )
+        .expect("restore dry");
+    assert_eq!(
+        (restore_dry.success_count, restore_dry.failure_count),
+        (1, 1)
+    );
+    assert_eq!(
+        restore_dry.items[0].status,
+        LifecycleItemStatus::WouldRestore
+    );
+    assert_eq!(
+        restore_dry.items[1]
+            .error
+            .as_ref()
+            .and_then(|error| error.details.get("reason"))
+            .and_then(Value::as_str),
+        Some("placement_conflict")
+    );
+    assert_eq!(
+        get_asset(&mut admin, &c).lifecycle.status,
+        LifecycleState::Trashed
+    );
+    assert_eq!(
+        get_asset(&mut admin, &d).lifecycle.status,
+        LifecycleState::Trashed
+    );
+    let restore_formal = admin
+        .assets_restore(
+            &LifecycleBatchParams {
+                dry_run: None,
+                items: restore_items,
+            },
+            None,
+        )
+        .expect("restore formal");
+    assert_eq!(
+        (restore_formal.success_count, restore_formal.failure_count),
+        (1, 1)
+    );
+    assert_eq!(
+        restore_formal.items[0].status,
+        LifecycleItemStatus::Restored
+    );
+    assert_eq!(
+        restore_formal.items[1]
+            .error
+            .as_ref()
+            .and_then(|error| error.details.get("reason"))
+            .and_then(Value::as_str),
+        Some("placement_conflict")
+    );
+    assert_eq!(
+        get_asset(&mut admin, &c).lifecycle.status,
+        LifecycleState::Active
+    );
+    assert_eq!(get_asset(&mut admin, &c).placement.path, "/fx/restored");
+    assert_eq!(
+        get_asset(&mut admin, &d).lifecycle.status,
+        LifecycleState::Trashed
+    );
+
+    // Non-conflicting move batch matches formal; restoring to an original path
+    // now occupied by the first restored item conflicts in dry run too.
+    let distinct_moves = vec![
+        MoveAssetItem {
+            asset_id: e.clone(),
+            expected_version: Some(version_of(&mut admin, &e)),
+            expected_placement: Some(Placement {
+                path: "/".to_string(),
+            }),
+            placement: Placement {
+                path: "/fx/orig-e".to_string(),
+            },
+        },
+        MoveAssetItem {
+            asset_id: f.clone(),
+            expected_version: Some(version_of(&mut admin, &f)),
+            expected_placement: Some(Placement {
+                path: "/".to_string(),
+            }),
+            placement: Placement {
+                path: "/fx/orig-f".to_string(),
+            },
+        },
+    ];
+    let distinct_dry = admin
+        .assets_move(
+            &MoveAssetsParams {
+                dry_run: Some(true),
+                items: distinct_moves.clone(),
+            },
+            None,
+        )
+        .expect("distinct move dry");
+    assert_eq!(
+        (distinct_dry.success_count, distinct_dry.failure_count),
+        (2, 0)
+    );
+    assert!(
+        distinct_dry
+            .items
+            .iter()
+            .all(|item| item.status == MoveAssetItemStatus::WouldMove)
+    );
+    let distinct_formal = admin
+        .assets_move(
+            &MoveAssetsParams {
+                dry_run: None,
+                items: distinct_moves,
+            },
+            None,
+        )
+        .expect("distinct move formal");
+    assert_eq!(
+        (distinct_formal.success_count, distinct_formal.failure_count),
+        (2, 0)
+    );
+    assert!(
+        distinct_formal
+            .items
+            .iter()
+            .all(|item| item.status == MoveAssetItemStatus::Moved)
+    );
+    admin
+        .assets_trash(
+            &LifecycleBatchParams {
+                dry_run: None,
+                items: vec![
+                    LifecycleItemRequest {
+                        asset_id: e.clone(),
+                        expected_version: None,
+                        placement: None,
+                    },
+                    LifecycleItemRequest {
+                        asset_id: f.clone(),
+                        expected_version: None,
+                        placement: None,
+                    },
+                ],
+            },
+            None,
+        )
+        .expect("trash e and f");
+    let occupancy_items = vec![
+        LifecycleItemRequest {
+            asset_id: e.clone(),
+            expected_version: None,
+            placement: Some(Placement {
+                path: "/fx/orig-f".to_string(),
+            }),
+        },
+        LifecycleItemRequest {
+            asset_id: f.clone(),
+            expected_version: None,
+            placement: None,
+        },
+    ];
+    let occupancy_dry = admin
+        .assets_restore(
+            &LifecycleBatchParams {
+                dry_run: Some(true),
+                items: occupancy_items.clone(),
+            },
+            None,
+        )
+        .expect("occupancy restore dry");
+    assert_eq!(
+        (occupancy_dry.success_count, occupancy_dry.failure_count),
+        (1, 1)
+    );
+    assert_eq!(
+        occupancy_dry.items[0].status,
+        LifecycleItemStatus::WouldRestore
+    );
+    assert_eq!(
+        occupancy_dry.items[1]
+            .error
+            .as_ref()
+            .and_then(|error| error.details.get("reason"))
+            .and_then(Value::as_str),
+        Some("placement_conflict")
+    );
+    let occupancy_formal = admin
+        .assets_restore(
+            &LifecycleBatchParams {
+                dry_run: None,
+                items: occupancy_items,
+            },
+            None,
+        )
+        .expect("occupancy restore formal");
+    assert_eq!(
+        (
+            occupancy_formal.success_count,
+            occupancy_formal.failure_count
+        ),
+        (1, 1)
+    );
+    assert_eq!(
+        occupancy_formal.items[0].status,
+        LifecycleItemStatus::Restored
+    );
+    assert_eq!(
+        occupancy_formal.items[1]
+            .error
+            .as_ref()
+            .and_then(|error| error.details.get("reason"))
+            .and_then(Value::as_str),
+        Some("placement_conflict")
+    );
+
+    // Same asset, same expected revision twice: the second dry-run item sees
+    // the first item's simulated revision and conflicts like the formal run.
+    let a_view = get_asset(&mut admin, &a);
+    let metadata_items = vec![
+        UpdateMetadataItem {
+            asset_id: a.clone(),
+            expected_metadata_revision: a_view.metadata_revision,
+            expected_version: Some(a_view.current_version_id.clone()),
+            mode: None,
+            patch: MetadataPatch {
+                title: Some("预演标题".to_string()),
+                ..MetadataPatch::default()
+            },
+        },
+        UpdateMetadataItem {
+            asset_id: a.clone(),
+            expected_metadata_revision: a_view.metadata_revision,
+            expected_version: Some(a_view.current_version_id.clone()),
+            mode: None,
+            patch: MetadataPatch {
+                tags_add: Some(vec!["火花".to_string()]),
+                ..MetadataPatch::default()
+            },
+        },
+    ];
+    let meta_dry = admin
+        .assets_update_metadata(
+            &UpdateMetadataParams {
+                dry_run: Some(true),
+                atomic: None,
+                items: metadata_items.clone(),
+            },
+            None,
+        )
+        .expect("metadata dry");
+    assert_eq!((meta_dry.success_count, meta_dry.failure_count), (1, 1));
+    assert_eq!(
+        meta_dry.items[0].status,
+        UpdateMetadataItemStatus::WouldUpdate
+    );
+    assert_eq!(meta_dry.items[0].changed_fields, vec!["title"]);
+    let stale = meta_dry.items[1].error.as_ref().expect("stale second item");
+    assert_eq!(stale.code, ErrorCode::StaleRevision);
+    assert_eq!(
+        stale.details["current"]["metadata_revision"],
+        json!(a_view.metadata_revision + 1)
+    );
+    assert_eq!(
+        stale.details["current"]["metadata"]["fields"]["title"],
+        json!("预演标题")
+    );
+    let unchanged = get_asset(&mut admin, &a);
+    assert_eq!(unchanged.metadata_revision, a_view.metadata_revision);
+    assert_ne!(unchanged.metadata.fields.title.as_deref(), Some("预演标题"));
+    let meta_formal = admin
+        .assets_update_metadata(
+            &UpdateMetadataParams {
+                dry_run: None,
+                atomic: None,
+                items: metadata_items,
+            },
+            None,
+        )
+        .expect("metadata formal");
+    assert_eq!(
+        (meta_formal.success_count, meta_formal.failure_count),
+        (1, 1)
+    );
+    assert_eq!(
+        meta_formal.items[0].status,
+        UpdateMetadataItemStatus::Updated
+    );
+    let stale = meta_formal.items[1]
+        .error
+        .as_ref()
+        .expect("stale second formal");
+    assert_eq!(stale.code, ErrorCode::StaleRevision);
+    assert_eq!(
+        stale.details["current"]["metadata_revision"],
+        json!(a_view.metadata_revision + 1)
+    );
+    assert_eq!(
+        stale.details["current"]["metadata"]["fields"]["title"],
+        json!("预演标题")
+    );
+    let updated = get_asset(&mut admin, &a);
+    assert_eq!(updated.metadata.fields.title.as_deref(), Some("预演标题"));
+    assert!(!updated.metadata.fields.tags.contains(&"火花".to_string()));
+
+    // Non-conflicting metadata batch matches formal.
+    let a_now = get_asset(&mut admin, &a);
+    let c_now = get_asset(&mut admin, &c);
+    let normal_items = vec![
+        UpdateMetadataItem {
+            asset_id: a.clone(),
+            expected_metadata_revision: a_now.metadata_revision,
+            expected_version: Some(a_now.current_version_id.clone()),
+            mode: None,
+            patch: MetadataPatch {
+                title: Some("正式标题A".to_string()),
+                ..MetadataPatch::default()
+            },
+        },
+        UpdateMetadataItem {
+            asset_id: c.clone(),
+            expected_metadata_revision: c_now.metadata_revision,
+            expected_version: Some(c_now.current_version_id.clone()),
+            mode: None,
+            patch: MetadataPatch {
+                title: Some("正式标题C".to_string()),
+                ..MetadataPatch::default()
+            },
+        },
+    ];
+    let normal_dry = admin
+        .assets_update_metadata(
+            &UpdateMetadataParams {
+                dry_run: Some(true),
+                atomic: None,
+                items: normal_items.clone(),
+            },
+            None,
+        )
+        .expect("normal metadata dry");
+    assert_eq!((normal_dry.success_count, normal_dry.failure_count), (2, 0));
+    assert!(
+        normal_dry
+            .items
+            .iter()
+            .all(|item| item.status == UpdateMetadataItemStatus::WouldUpdate)
+    );
+    let normal_formal = admin
+        .assets_update_metadata(
+            &UpdateMetadataParams {
+                dry_run: None,
+                atomic: None,
+                items: normal_items,
+            },
+            None,
+        )
+        .expect("normal metadata formal");
+    assert_eq!(
+        (normal_formal.success_count, normal_formal.failure_count),
+        (2, 0)
+    );
+    assert!(
+        normal_formal
+            .items
+            .iter()
+            .all(|item| item.status == UpdateMetadataItemStatus::Updated)
+    );
+
+    // Collection dry_run also reflects earlier operations in the same batch.
+    let created = admin
+        .collections_update(
+            &CollectionsUpdateParams {
+                dry_run: None,
+                atomic: None,
+                operations: vec![CollectionOperation::Create {
+                    name: "预演顺序集合".to_string(),
+                    description: None,
+                }],
+            },
+            None,
+        )
+        .expect("create collection");
+    let collection_id = created.operations[0].collection_id.clone().unwrap();
+    let operations = vec![
+        CollectionOperation::AddMembers {
+            collection_id: collection_id.clone(),
+            asset_ids: vec![a.clone()],
+        },
+        CollectionOperation::AddMembers {
+            collection_id: collection_id.clone(),
+            asset_ids: vec![a.clone()],
+        },
+    ];
+    let coll_dry = admin
+        .collections_update(
+            &CollectionsUpdateParams {
+                dry_run: Some(true),
+                atomic: None,
+                operations: operations.clone(),
+            },
+            None,
+        )
+        .expect("collections dry");
+    assert_eq!(
+        coll_dry.operations[0].status,
+        CollectionOperationStatus::WouldApply
+    );
+    assert_eq!(
+        coll_dry.operations[1].status,
+        CollectionOperationStatus::WouldUnchanged
+    );
+    let coll_formal = admin
+        .collections_update(
+            &CollectionsUpdateParams {
+                dry_run: None,
+                atomic: None,
+                operations,
+            },
+            None,
+        )
+        .expect("collections formal");
+    assert_eq!(
+        coll_formal.operations[0].status,
+        CollectionOperationStatus::Applied
+    );
+    assert_eq!(
+        coll_formal.operations[1].status,
+        CollectionOperationStatus::Unchanged
     );
     proc.stop();
 }

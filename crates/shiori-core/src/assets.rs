@@ -1207,19 +1207,11 @@ fn process_update_metadata_item(
             metadata,
         ));
     }
-    if dry_run {
-        let metadata = load_metadata_view(conn, &asset)?;
-        return Ok(update_succeeded(
-            item,
-            UpdateMetadataItemStatus::WouldUpdate,
-            false,
-            applied.changed_fields,
-            skipped_fields,
-            asset.metadata_revision,
-            metadata,
-        ));
-    }
-
+    let dry_metadata = if dry_run {
+        Some(load_metadata_view(conn, &asset)?)
+    } else {
+        None
+    };
     let source = auth.field_source(now_text, item.expected_version.as_deref());
     let resource = format!("asset:{}", item.asset_id);
     let audit = auth.audit_record(
@@ -1231,6 +1223,8 @@ fn process_update_metadata_item(
         None,
         json!({}),
     );
+    // Dry runs write inside the transaction so later items observe this
+    // item's revision and values; the caller rolls the transaction back.
     let commit = metadata_commands::commit_metadata_change(
         conn,
         &metadata_commands::MetadataCommitRequest {
@@ -1241,8 +1235,22 @@ fn process_update_metadata_item(
             event_type: metadata_commands::EVENT_METADATA_UPDATED,
             event_extra: None,
             now_text,
+            explicit_tag_rewrite: true,
         },
     )?;
+    if dry_run {
+        let metadata = dry_metadata
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal, "dry run metadata unavailable"))?;
+        return Ok(update_succeeded(
+            item,
+            UpdateMetadataItemStatus::WouldUpdate,
+            false,
+            commit.changed_fields,
+            skipped_fields,
+            asset.metadata_revision,
+            metadata,
+        ));
+    }
     let mut updated = asset.clone();
     updated.metadata = applied.fields;
     updated.metadata_revision = commit.revision;
@@ -1577,7 +1585,7 @@ fn replace_content_inner(
     // Invalidation reads the row as it is now so a revision it writes is
     // based on the new current version.
     let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
-    crate::tag_promotion::invalidate_on_version_change_tx(&tx, &asset, &version_id, &now_text)?;
+    metadata_commands::invalidate_on_version_change_tx(&tx, &asset, &version_id, &now_text)?;
     for (_, _, _, placed) in &placed_files {
         ensure_blob_row(&tx, &placed.sha256, placed.size_bytes, &now_text)?;
     }
@@ -2059,6 +2067,16 @@ fn process_lifecycle_item(
             let purge_epoch = now.saturating_add(retention as i64);
             let purge_after = format_epoch(purge_epoch);
             if dry_run {
+                db::map_db(
+                    "asset dry run trash update",
+                    conn.execute(
+                        "UPDATE assets
+                         SET lifecycle = 'trashed', trashed_at = ?1, trashed_at_epoch = ?2,
+                             purge_after = ?3, purge_after_epoch = ?4, updated_at = ?1
+                         WHERE asset_id = ?5",
+                        params![now_text, now, purge_after, purge_epoch, item.asset_id],
+                    ),
+                )?;
                 return Ok(LifecycleItemResult {
                     asset_id: item.asset_id.clone(),
                     ok: true,
@@ -2162,6 +2180,17 @@ fn process_lifecycle_item(
                 }
             }
             if dry_run {
+                db::map_db(
+                    "asset dry run restore update",
+                    conn.execute(
+                        "UPDATE assets
+                         SET lifecycle = 'active', trashed_at = NULL, trashed_at_epoch = NULL,
+                             purge_after = NULL, purge_after_epoch = NULL, placement_path = ?1,
+                             updated_at = ?2
+                         WHERE asset_id = ?3",
+                        params![target_placement.path, now_text, item.asset_id],
+                    ),
+                )?;
                 return Ok(LifecycleItemResult {
                     asset_id: item.asset_id.clone(),
                     ok: true,
@@ -2840,7 +2869,7 @@ fn set_frame_structure_inner(
         ),
     )?;
     let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
-    crate::tag_promotion::invalidate_on_version_change_tx(&tx, &asset, &version_id, &now_text)?;
+    metadata_commands::invalidate_on_version_change_tx(&tx, &asset, &version_id, &now_text)?;
     let version_view = VersionRow {
         version_id: version_id.clone(),
         asset_id: parsed.asset_id.clone(),
@@ -3146,6 +3175,13 @@ fn move_assets_inner(
             continue;
         }
         if dry_run {
+            db::map_db(
+                "asset dry run move update",
+                tx.execute(
+                    "UPDATE assets SET placement_path = ?1, updated_at = ?2 WHERE asset_id = ?3",
+                    params![target.path, now_text, item.asset_id],
+                ),
+            )?;
             success_count += 1;
             results.push(MoveAssetItemResult {
                 asset_id: item.asset_id.clone(),
@@ -3516,7 +3552,7 @@ fn restore_version_inner(
         ),
     )?;
     let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
-    crate::tag_promotion::invalidate_on_version_change_tx(&tx, &asset, &version_id, &now_text)?;
+    metadata_commands::invalidate_on_version_change_tx(&tx, &asset, &version_id, &now_text)?;
     let version_view = VersionRow {
         version_id: version_id.clone(),
         asset_id: parsed.asset_id.clone(),

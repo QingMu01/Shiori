@@ -218,8 +218,17 @@ fn draft_file_refs(files: &[DraftFileData]) -> Vec<FileRefView> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct DraftPrecheckFailureRecord {
+    pub index: u32,
+    pub source: String,
+    pub error: ApiError,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct DraftPlan {
     pub items: Vec<DraftItemRecord>,
+    #[serde(default)]
+    pub precheck_failures: Vec<DraftPrecheckFailureRecord>,
 }
 
 pub(crate) fn find_draft_item_in_plan(
@@ -1146,6 +1155,7 @@ fn plan_inner(
     };
     let mut results = Vec::with_capacity(raw.manifest.items.len());
     let mut records = Vec::new();
+    let mut precheck_failures = Vec::new();
     let mut previews = Vec::new();
     for (index, item) in raw.manifest.items.iter().enumerate() {
         let outcome = process_plan_item(
@@ -1159,6 +1169,15 @@ fn plan_inner(
         )?;
         if let Some(record) = outcome.record {
             records.push(record);
+        }
+        if !outcome.result.ok
+            && let Some(error) = outcome.result.error.clone()
+        {
+            precheck_failures.push(DraftPrecheckFailureRecord {
+                index: outcome.result.index,
+                source: outcome.result.source.clone(),
+                error,
+            });
         }
         results.extend([outcome.result]);
         previews.extend(outcome.previews);
@@ -1176,8 +1195,11 @@ fn plan_inner(
     } else {
         BatchStatus::Partial
     };
-    let plan_json = serde_json::to_string(&DraftPlan { items: records })
-        .map_err(|error| db::internal_error("draft plan encode", error))?;
+    let plan_json = serde_json::to_string(&DraftPlan {
+        items: records,
+        precheck_failures,
+    })
+    .map_err(|error| db::internal_error("draft plan encode", error))?;
     let result = ImportPlanResult {
         draft_id: draft_id.clone(),
         expires_at: expires_at.clone(),
@@ -1471,14 +1493,20 @@ fn commit_inner(
         JobOwnerKind::Session
     };
     let library_visible = owner_kind_enum == JobOwnerKind::Admin;
-    let item_inputs: Vec<JobItemInput> = plan
+    let total_items = plan.items.len() + plan.precheck_failures.len();
+    let mut item_inputs: Vec<JobItemInput> = plan
         .items
         .iter()
         .map(|record| JobItemInput {
             index: record.index,
             payload: json!({ "source": record.source }),
         })
+        .chain(plan.precheck_failures.iter().map(|failure| JobItemInput {
+            index: failure.index,
+            payload: json!({ "source": failure.source, "precheck_failed": true }),
+        }))
         .collect();
+    item_inputs.sort_by_key(|item| item.index);
     jobs::insert_job(
         &tx,
         &NewJob {
@@ -1491,7 +1519,7 @@ fn commit_inner(
                 None
             },
             library_visible,
-            total: plan.items.len() as u32,
+            total: total_items as u32,
             payload: json!({ "draft_id": parsed.draft_id }),
             created_at: now_text.clone(),
         },
@@ -1539,7 +1567,7 @@ fn commit_inner(
             json!({
                 "draft_id": parsed.draft_id,
                 "job_id": job_id,
-                "total_items": plan.items.len(),
+                "total_items": total_items,
             }),
         ),
     )
@@ -1591,6 +1619,7 @@ struct RunnerDraft {
     upload_id: Option<String>,
     owner: DraftOwnerInfo,
     items: Vec<DraftItemRecord>,
+    precheck_failures: Vec<DraftPrecheckFailureRecord>,
 }
 
 #[allow(clippy::type_complexity)]
@@ -1670,6 +1699,7 @@ fn load_runner_draft(state: &CoreState, job: &ClaimedJob) -> Result<RunnerDraft,
             adapter,
         },
         items: plan.items,
+        precheck_failures: plan.precheck_failures,
     })
 }
 
@@ -1709,17 +1739,18 @@ fn root_not_authorized_error() -> ApiError {
         .with_detail("reason", "root_not_authorized")
 }
 
-fn record_item_failure(
+fn record_failure(
     state: &CoreState,
     job_id: &str,
     draft: &RunnerDraft,
-    record: &DraftItemRecord,
+    index: u32,
+    source: &str,
     error: ApiError,
 ) -> Result<(), ApiError> {
     let now_text = now_rfc3339();
     let item_result = ImportCommitItemResult {
-        index: record.index,
-        source: record.source.clone(),
+        index,
+        source: source.to_string(),
         ok: false,
         asset_id: None,
         version_id: None,
@@ -1729,7 +1760,7 @@ fn record_item_failure(
         .map_err(|err| db::internal_error("job item encode", err))?;
     let mut conn = state.db.lock();
     let tx = db::map_db("transaction begin", conn.transaction())?;
-    jobs::mark_item_failed(&tx, job_id, record.index, &value, &now_text)?;
+    jobs::mark_item_failed(&tx, job_id, index, &value, &now_text)?;
     let resource = format!("asset_import:{}", draft.draft_id);
     store::insert_audit(
         &tx,
@@ -1747,8 +1778,8 @@ fn record_item_failure(
             detail: json!({
                 "job_id": job_id,
                 "draft_id": draft.draft_id,
-                "index": record.index,
-                "source": record.source,
+                "index": index,
+                "source": source,
                 "error_code": error.code.as_str(),
             }),
         },
@@ -1756,6 +1787,16 @@ fn record_item_failure(
     .map_err(|err| db::internal_error("audit insert", err))?;
     db::map_db("transaction commit", tx.commit())?;
     Ok(())
+}
+
+fn record_item_failure(
+    state: &CoreState,
+    job_id: &str,
+    draft: &RunnerDraft,
+    record: &DraftItemRecord,
+    error: ApiError,
+) -> Result<(), ApiError> {
+    record_failure(state, job_id, draft, record.index, &record.source, error)
 }
 
 #[derive(Debug)]
@@ -2080,6 +2121,19 @@ impl JobRunner for ImportCommitRunner {
             let conn = state.db.lock();
             jobs::completed_items(&conn, &job.job_id)?
         };
+        for failure in &draft.precheck_failures {
+            if completed.contains_key(&failure.index) {
+                continue;
+            }
+            record_failure(
+                state,
+                &job.job_id,
+                &draft,
+                failure.index,
+                &failure.source,
+                failure.error.clone(),
+            )?;
+        }
         for record in &draft.items {
             if completed.contains_key(&record.index) {
                 continue;
@@ -2096,12 +2150,19 @@ impl JobRunner for ImportCommitRunner {
             let conn = state.db.lock();
             jobs::completed_items(&conn, &job.job_id)?
         };
-        let mut items = Vec::with_capacity(draft.items.len());
+        let mut indices: Vec<u32> = draft
+            .items
+            .iter()
+            .map(|record| record.index)
+            .chain(draft.precheck_failures.iter().map(|failure| failure.index))
+            .collect();
+        indices.sort_unstable();
+        let mut items = Vec::with_capacity(indices.len());
         let mut success_count = 0u32;
         let mut failure_count = 0u32;
-        for record in &draft.items {
+        for index in indices {
             let result_value = completed
-                .get(&record.index)
+                .get(&index)
                 .and_then(|row| row.result.clone())
                 .ok_or_else(|| ApiError::new(ErrorCode::Internal, "job item result is missing"))?;
             let item: ImportCommitItemResult = serde_json::from_value(result_value)

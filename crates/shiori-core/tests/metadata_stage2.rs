@@ -427,11 +427,16 @@ fn handle_stub(mut stream: TcpStream) {
                 .collect()
         })
         .unwrap_or_default();
+    let tags: Vec<&str> = match request.get("version").and_then(Value::as_str) {
+        Some("tag-batch-1") => vec!["灰白"],
+        Some("tag-batch-2") => vec!["向上爆发"],
+        _ => vec!["向上爆发", "灰白", "未受控标签"],
+    };
     let response = match task {
         "semantic_analysis" => json!({
             "summary": "stub semantic summary",
             "description": "stub semantic description",
-            "tags": ["向上爆发", "灰白", "未受控标签"],
+            "tags": tags,
             "applicable_scenes": ["角色脚下"],
             "confidence": 0.95,
             "frames_seen": frames_seen,
@@ -459,6 +464,10 @@ fn handle_stub(mut stream: TcpStream) {
 }
 
 fn configure_semantic_provider(admin: &mut ApiClient, server: &StubServer) {
+    configure_semantic_provider_version(admin, server, "1");
+}
+
+fn configure_semantic_provider_version(admin: &mut ApiClient, server: &StubServer, version: &str) {
     admin
         .analysis_provider_set(
             &SetAnalysisProviderParams {
@@ -466,7 +475,7 @@ fn configure_semantic_provider(admin: &mut ApiClient, server: &StubServer) {
                 kind: AnalysisProviderKind::HttpJson,
                 endpoint: server.endpoint.clone(),
                 model: "stub-model".to_string(),
-                version: "1".to_string(),
+                version: version.to_string(),
                 capabilities: vec![TaskKind::SemanticAnalysis],
                 cost_cents_per_call: 1,
                 api_key_env: None,
@@ -2619,11 +2628,12 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
              DELETE FROM settings WHERE key = 'tag_promotion_policy';
              DROP TABLE IF EXISTS upload_files;
              DROP TABLE IF EXISTS upload_sessions;
+             DROP TABLE IF EXISTS tag_promotion_tags;
              ALTER TABLE import_drafts DROP COLUMN upload_id;
              ALTER TABLE import_drafts DROP COLUMN source_kind;
              ALTER TABLE assets DROP COLUMN trashed_at_epoch;
              DELETE FROM settings WHERE key IN ('trash_retention_seconds', 'retention_updated_at');
-             DELETE FROM schema_migrations WHERE version IN (11, 12);",
+             DELETE FROM schema_migrations WHERE version IN (11, 12, 13);",
         )
         .expect("downgrade schema to v10");
     }
@@ -2638,7 +2648,7 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        12
+        13
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -2652,7 +2662,7 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v10-to-v12-")
+            .starts_with("migration-v10-to-v13-")
     );
 
     let policies = admin.admin_field_policy_list().expect("policies");
@@ -2677,5 +2687,532 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
             .is_empty()
     );
 
+    proc.stop();
+}
+
+// ---------------------------------------------------------------------------
+// multi-batch tag promotion attribution, rollback and invalidation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tag_promotion_multi_batch_ownership_rollback_and_invalidation() {
+    let workspace = make_workspace();
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let root_id = add_root(&mut admin, &workspace.samples_root);
+    let stub = StubServer::start();
+    configure_semantic_provider_version(&mut admin, &stub, "tag-batch-1");
+    admin
+        .admin_tag_promotion_set(
+            &TagPromotionSetParams {
+                enabled: Some(true),
+                min_confidence: Some(0.8),
+            },
+            None,
+        )
+        .expect("promotion set");
+    let human = issue_session(
+        &mut admin,
+        &workspace.runtime,
+        PrincipalKind::Human,
+        "human-rewrite",
+        CapabilityTier::MetadataWrite,
+    );
+    let mut human = human.client;
+
+    let grid_spec = samples::sample_frame_structure(SampleCode::A);
+    let items: Vec<ImportManifestItem> = (0..5)
+        .map(|index| ImportManifestItem {
+            source: SampleCode::A.relative_path().to_string(),
+            files: None,
+            metadata: Some(MetadataFields {
+                title: Some(format!("批次素材{index}")),
+                ..MetadataFields::default()
+            }),
+            frame_structure: Some(grid_spec.clone()),
+            placement: None,
+        })
+        .collect();
+    let imported = import_items(&mut admin, &root_id, items);
+    let a = imported[0].asset_id.clone();
+    let b = imported[1].asset_id.clone();
+    let c = imported[2].asset_id.clone();
+    let d = imported[3].asset_id.clone();
+    let e = imported[4].asset_id.clone();
+
+    let submit_semantic = |admin: &mut ApiClient, asset_id: &str| -> String {
+        let result = admin
+            .analysis_batch_submit(
+                &AnalysisBatchParams {
+                    task_kind: TaskKind::SemanticAnalysis,
+                    asset_ids: Some(vec![asset_id.to_string()]),
+                    asset_class: None,
+                    collection_id: None,
+                    retry_failed: None,
+                },
+                None,
+            )
+            .expect("semantic submit");
+        let job = wait_job(admin, &result.job_id);
+        assert_eq!(job.status, JobStatus::Succeeded, "job: {job:?}");
+        result.job_id
+    };
+
+    let mut first_batch = HashMap::new();
+    let mut second_batch = HashMap::new();
+    for asset_id in [&a, &b, &c, &d, &e] {
+        let job_id = submit_semantic(&mut admin, asset_id);
+        first_batch.insert(asset_id.clone(), job_id);
+    }
+    for asset_id in [&a, &b, &c, &d, &e] {
+        let asset = get_asset(&mut admin, asset_id);
+        assert_eq!(asset.metadata.fields.tags, vec!["灰白".to_string()]);
+        let source = asset
+            .metadata
+            .field_sources
+            .get("tags")
+            .expect("tags source");
+        assert_eq!(source.policy.as_deref(), Some("tag_promotion"));
+        assert_eq!(
+            source.promotion_batch.as_deref(),
+            first_batch.get(asset_id).map(String::as_str)
+        );
+    }
+
+    // Explicit human rewrite between two batches takes over the existing tag.
+    let current_e = get_asset(&mut admin, &e);
+    let rewritten = human
+        .assets_update_metadata(
+            &UpdateMetadataParams {
+                dry_run: None,
+                atomic: None,
+                items: vec![UpdateMetadataItem {
+                    asset_id: e.clone(),
+                    expected_metadata_revision: current_e.metadata_revision,
+                    expected_version: Some(current_e.current_version_id.clone()),
+                    mode: None,
+                    patch: MetadataPatch {
+                        tags_add: Some(vec!["额外".to_string()]),
+                        ..MetadataPatch::default()
+                    },
+                }],
+            },
+            None,
+        )
+        .expect("explicit rewrite");
+    assert!(rewritten.items[0].applied);
+    let current_e = get_asset(&mut admin, &e);
+    assert_eq!(
+        current_e.metadata.fields.tags,
+        vec!["灰白".to_string(), "额外".to_string()]
+    );
+    assert_eq!(
+        current_e.metadata.field_sources["tags"].kind,
+        FieldSourceKind::Human
+    );
+    assert!(current_e.metadata.field_sources["tags"].policy.is_none());
+
+    configure_semantic_provider_version(&mut admin, &stub, "tag-batch-2");
+    for asset_id in [&a, &b, &d, &e] {
+        let job_id = submit_semantic(&mut admin, asset_id);
+        second_batch.insert(asset_id.clone(), job_id);
+    }
+    for asset_id in [&a, &b, &d] {
+        let asset = get_asset(&mut admin, asset_id);
+        assert_eq!(
+            asset.metadata.fields.tags,
+            vec!["灰白".to_string(), "向上爆发".to_string()]
+        );
+        assert_eq!(
+            asset.metadata.field_sources["tags"]
+                .promotion_batch
+                .as_deref(),
+            second_batch.get(asset_id).map(String::as_str)
+        );
+    }
+    let rewritten_e = get_asset(&mut admin, &e);
+    assert_eq!(
+        rewritten_e.metadata.fields.tags,
+        vec![
+            "灰白".to_string(),
+            "额外".to_string(),
+            "向上爆发".to_string()
+        ]
+    );
+    assert_eq!(
+        rewritten_e.metadata.field_sources["tags"].policy.as_deref(),
+        Some("tag_promotion")
+    );
+    let records_a = admin
+        .admin_tag_promotion_list(&TagPromotionListParams {
+            batch_key: None,
+            asset_id: Some(a.clone()),
+        })
+        .expect("promotion records");
+    assert_eq!(records_a.promotions.len(), 2);
+    assert_eq!(records_a.promotions[0].tags, vec!["灰白".to_string()]);
+    assert_eq!(records_a.promotions[1].tags, vec!["向上爆发".to_string()]);
+
+    // Version change invalidates every still-owned promoted tag of both
+    // batches and retires both records.
+    let asset_a = get_asset(&mut admin, &a);
+    let mut spec = grid_spec.clone();
+    spec.sequences.as_mut().unwrap()[0].fps = Some(24.0);
+    admin
+        .assets_set_frame_structure(
+            &SetFrameStructureParams {
+                asset_id: a.clone(),
+                expected_version: asset_a.current_version_id.clone(),
+                frame_structure: spec.clone(),
+                dry_run: None,
+            },
+            None,
+        )
+        .expect("fps update a");
+    let invalidated_a = get_asset(&mut admin, &a);
+    assert!(invalidated_a.metadata.fields.tags.is_empty());
+    assert_eq!(
+        invalidated_a.metadata.field_sources["tags"]
+            .policy
+            .as_deref(),
+        Some("tag_promotion_invalidate")
+    );
+    let records_a = admin
+        .admin_tag_promotion_list(&TagPromotionListParams {
+            batch_key: None,
+            asset_id: Some(a.clone()),
+        })
+        .expect("records after invalidation");
+    assert!(
+        records_a
+            .promotions
+            .iter()
+            .all(|record| record.reverted_at.is_some())
+    );
+    let by_tag = admin
+        .assets_search(&SearchParams {
+            filters: SearchFilters {
+                tags: Some(vec!["灰白".to_string()]),
+                ..SearchFilters::default()
+            },
+            ..SearchParams::default()
+        })
+        .expect("tag search");
+    assert!(by_tag.items.iter().all(|card| card.asset_id != a));
+
+    // Rollback order 1 then 2 on b removes exactly one batch's tags at a time.
+    let revert_b1 = admin
+        .admin_tag_promotion_revert(
+            &TagPromotionRevertParams {
+                batch_key: first_batch[&b].clone(),
+                dry_run: None,
+            },
+            None,
+        )
+        .expect("revert b batch 1");
+    let item = revert_b1
+        .items
+        .iter()
+        .find(|item| item.asset_id == b)
+        .expect("b item");
+    assert_eq!(item.status, TagPromotionRevertItemStatus::Reverted);
+    assert_eq!(item.removed_tags, vec!["灰白".to_string()]);
+    assert_eq!(
+        get_asset(&mut admin, &b).metadata.fields.tags,
+        vec!["向上爆发".to_string()]
+    );
+    let revert_b2 = admin
+        .admin_tag_promotion_revert(
+            &TagPromotionRevertParams {
+                batch_key: second_batch[&b].clone(),
+                dry_run: None,
+            },
+            None,
+        )
+        .expect("revert b batch 2");
+    let item = revert_b2
+        .items
+        .iter()
+        .find(|item| item.asset_id == b)
+        .expect("b item 2");
+    assert_eq!(item.status, TagPromotionRevertItemStatus::Reverted);
+    assert_eq!(item.removed_tags, vec!["向上爆发".to_string()]);
+    assert!(get_asset(&mut admin, &b).metadata.fields.tags.is_empty());
+
+    // Reverse order 2 then 1 on d.
+    let revert_d2 = admin
+        .admin_tag_promotion_revert(
+            &TagPromotionRevertParams {
+                batch_key: second_batch[&d].clone(),
+                dry_run: None,
+            },
+            None,
+        )
+        .expect("revert d batch 2");
+    let item = revert_d2
+        .items
+        .iter()
+        .find(|item| item.asset_id == d)
+        .expect("d item 2");
+    assert_eq!(item.status, TagPromotionRevertItemStatus::Reverted);
+    assert_eq!(item.removed_tags, vec!["向上爆发".to_string()]);
+    assert_eq!(
+        get_asset(&mut admin, &d).metadata.fields.tags,
+        vec!["灰白".to_string()]
+    );
+    let revert_d1 = admin
+        .admin_tag_promotion_revert(
+            &TagPromotionRevertParams {
+                batch_key: first_batch[&d].clone(),
+                dry_run: None,
+            },
+            None,
+        )
+        .expect("revert d batch 1");
+    let item = revert_d1
+        .items
+        .iter()
+        .find(|item| item.asset_id == d)
+        .expect("d item 1");
+    assert_eq!(item.status, TagPromotionRevertItemStatus::Reverted);
+    assert_eq!(item.removed_tags, vec!["灰白".to_string()]);
+    assert!(get_asset(&mut admin, &d).metadata.fields.tags.is_empty());
+
+    // Single-batch rollback is idempotent; repeating or using an unknown batch
+    // stays well defined.
+    let revert_c = admin
+        .admin_tag_promotion_revert(
+            &TagPromotionRevertParams {
+                batch_key: first_batch[&c].clone(),
+                dry_run: None,
+            },
+            Some("revert-c-single"),
+        )
+        .expect("revert c");
+    let item = revert_c
+        .items
+        .iter()
+        .find(|item| item.asset_id == c)
+        .expect("c item");
+    assert_eq!(item.status, TagPromotionRevertItemStatus::Reverted);
+    assert_eq!(item.removed_tags, vec!["灰白".to_string()]);
+    assert!(get_asset(&mut admin, &c).metadata.fields.tags.is_empty());
+    let replay_c = admin
+        .admin_tag_promotion_revert(
+            &TagPromotionRevertParams {
+                batch_key: first_batch[&c].clone(),
+                dry_run: None,
+            },
+            Some("revert-c-single"),
+        )
+        .expect("replay c");
+    assert_eq!(replay_c, revert_c);
+    let already = admin
+        .admin_tag_promotion_revert(
+            &TagPromotionRevertParams {
+                batch_key: first_batch[&c].clone(),
+                dry_run: None,
+            },
+            None,
+        )
+        .expect("already reverted");
+    assert_eq!(already.success_count, 0);
+    assert!(already.items.is_empty());
+    let unknown = expect_api_error(admin.admin_tag_promotion_revert(
+        &TagPromotionRevertParams {
+            batch_key: "no-such-batch".to_string(),
+            dry_run: None,
+        },
+        None,
+    ));
+    assert_eq!(unknown.code, ErrorCode::NotFound);
+
+    // e: tags explicitly rewritten before the second batch stay across a
+    // version change; only the second batch's still-owned tag is removed.
+    let asset_e = get_asset(&mut admin, &e);
+    admin
+        .assets_set_frame_structure(
+            &SetFrameStructureParams {
+                asset_id: e.clone(),
+                expected_version: asset_e.current_version_id.clone(),
+                frame_structure: spec,
+                dry_run: None,
+            },
+            None,
+        )
+        .expect("fps update e");
+    let invalidated_e = get_asset(&mut admin, &e);
+    assert_eq!(
+        invalidated_e.metadata.fields.tags,
+        vec!["灰白".to_string(), "额外".to_string()]
+    );
+    let records_e = admin
+        .admin_tag_promotion_list(&TagPromotionListParams {
+            batch_key: None,
+            asset_id: Some(e.clone()),
+        })
+        .expect("records e");
+    assert_eq!(records_e.promotions.len(), 2);
+    assert!(
+        records_e
+            .promotions
+            .iter()
+            .all(|record| record.reverted_at.is_some())
+    );
+
+    proc.stop();
+}
+
+// ---------------------------------------------------------------------------
+// schema v12 -> v13 migration
+// ---------------------------------------------------------------------------
+
+#[test]
+fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
+    let workspace = make_workspace();
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let root_id = add_root(&mut admin, &workspace.samples_root);
+    let imported = import_items(
+        &mut admin,
+        &root_id,
+        vec![ImportManifestItem {
+            source: SampleCode::A.relative_path().to_string(),
+            files: None,
+            metadata: Some(MetadataFields {
+                title: Some("迁移晋升素材".to_string()),
+                ..MetadataFields::default()
+            }),
+            frame_structure: Some(samples::sample_frame_structure(SampleCode::A)),
+            placement: None,
+        }],
+    );
+    let asset_id = imported[0].asset_id.clone();
+    let version_id = imported[0].version_id.clone();
+    proc.stop();
+
+    let at = "2026-12-19T10:00:00Z";
+    let source_json = json!({
+        "kind": "system",
+        "written_at": at,
+        "based_on_version_id": version_id,
+        "review_status": "unreviewed",
+        "policy": "tag_promotion",
+        "promotion_batch": "legacy-batch"
+    })
+    .to_string();
+    {
+        let db = open_db(&workspace.library);
+        db.execute(
+            "UPDATE assets SET tags_json = ?1, metadata_revision = 2 WHERE asset_id = ?2",
+            rusqlite::params![json!(["灰白"]).to_string(), asset_id],
+        )
+        .expect("seed tags");
+        db.execute(
+            "INSERT OR REPLACE INTO metadata_field_sources(asset_id, field, source_json)
+             VALUES (?1, 'tags', ?2)",
+            rusqlite::params![asset_id, source_json],
+        )
+        .expect("seed source");
+        db.execute(
+            "INSERT INTO metadata_history(asset_id, revision, at, source_json, changes_json)
+             VALUES (?1, 2, ?2, ?3, ?4)",
+            rusqlite::params![
+                asset_id,
+                at,
+                source_json,
+                json!([{"field": "tags", "before": null, "after": ["灰白"]}]).to_string()
+            ],
+        )
+        .expect("seed history");
+        db.execute(
+            "INSERT INTO tag_promotions(
+                batch_key, asset_id, version_id, from_revision, to_revision, tags_json,
+                source_json, created_at
+             ) VALUES ('legacy-batch', ?1, ?2, 1, 2, ?3, '{}', ?4)",
+            rusqlite::params![asset_id, version_id, json!(["灰白"]).to_string(), at],
+        )
+        .expect("seed promotion");
+        db.execute_batch(
+            "DROP TABLE IF EXISTS tag_promotion_tags;
+             DELETE FROM schema_migrations WHERE version = 13;",
+        )
+        .expect("downgrade schema to v12");
+    }
+    let meta_path = workspace.library.join("library.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    meta["schema_version"] = json!(12);
+    fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    assert_eq!(
+        admin.server_info().expect("info").library_schema_version,
+        13
+    );
+    let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
+        .expect("backups")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let backup_name = backups[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert!(
+        backup_name.starts_with("migration-v12-to-v13-"),
+        "{backup_name}"
+    );
+    {
+        let db = open_db(&workspace.library);
+        let ownership: Vec<(String, String, Option<String>, Option<String>)> = {
+            let mut statement = db
+                .prepare(
+                    "SELECT tag, batch_key, taken_over_at, reverted_at
+                     FROM tag_promotion_tags WHERE asset_id = ?1 ORDER BY promotion_id, tag",
+                )
+                .unwrap();
+            statement
+                .query_map(rusqlite::params![asset_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(
+            ownership,
+            vec![("灰白".to_string(), "legacy-batch".to_string(), None, None)]
+        );
+    }
+    let asset = get_asset(&mut admin, &asset_id);
+    assert_eq!(asset.metadata.fields.tags, vec!["灰白".to_string()]);
+    let mut spec = samples::sample_frame_structure(SampleCode::A);
+    spec.sequences.as_mut().unwrap()[0].fps = Some(24.0);
+    admin
+        .assets_set_frame_structure(
+            &SetFrameStructureParams {
+                asset_id: asset_id.clone(),
+                expected_version: asset.current_version_id.clone(),
+                frame_structure: spec,
+                dry_run: None,
+            },
+            None,
+        )
+        .expect("invalidate migrated promotion");
+    let after = get_asset(&mut admin, &asset_id);
+    assert!(after.metadata.fields.tags.is_empty());
+    assert_eq!(
+        after.metadata.field_sources["tags"].policy.as_deref(),
+        Some("tag_promotion_invalidate")
+    );
+    let records = admin
+        .admin_tag_promotion_list(&TagPromotionListParams {
+            batch_key: Some("legacy-batch".to_string()),
+            asset_id: Some(asset_id.clone()),
+        })
+        .expect("records");
+    assert_eq!(records.promotions.len(), 1);
+    assert!(records.promotions[0].reverted_at.is_some());
     proc.stop();
 }

@@ -1767,3 +1767,98 @@ fn malformed_content_tool_arguments_return_invalid_request() {
     drop(client);
     fixture.stop();
 }
+
+#[test]
+fn import_assets_direct_mixed_upload_preserves_precheck_failures_and_replay() {
+    let mut fixture = Fixture::setup();
+    let session = issue_session(
+        &mut fixture.admin,
+        "mcp-mixed-importer",
+        CapabilityTier::FullContentWrite,
+    );
+    let mut client = McpClient::start(&fixture.runtime, &session.token);
+    client.initialize_and_notify();
+    let sample_d = fs::read(fixture.samples.root.join("d/upward_burst.png")).expect("sample d");
+    let upload_id = create_sealed_upload(
+        &mut fixture.admin,
+        &session.session.session_id,
+        Some("/uploads/mixed"),
+        &[("info.txt", b"fixture"), ("anim.png", &sample_d)],
+    );
+    let arguments = json!({
+        "upload_id": upload_id,
+        "manifest": {
+            "items": [
+                { "source": "info.txt", "frame_structure": { "mode": "single" } },
+                { "source": "anim.png", "frame_structure": { "mode": "single" } }
+            ]
+        },
+        "idempotency_key": "mcp-mixed-direct-1"
+    });
+
+    let dry_response = client.tools_call(
+        "import_assets",
+        json!({
+            "dry_run": true,
+            "upload_id": upload_id,
+            "manifest": {
+                "items": [
+                    { "source": "info.txt", "frame_structure": { "mode": "single" } },
+                    { "source": "anim.png", "frame_structure": { "mode": "single" } }
+                ]
+            },
+            "idempotency_key": "mcp-mixed-dry-1"
+        }),
+    );
+    let dry_result = tool_ok(&dry_response);
+    let plan = &dry_result["structuredContent"]["plan"];
+    assert_eq!(plan["status"], json!("partial"));
+    assert_eq!(plan["success_count"], json!(1));
+    assert_eq!(plan["failure_count"], json!(1));
+    assert_eq!(plan["items"][0]["index"], json!(0));
+    assert_eq!(plan["items"][0]["ok"], json!(false));
+    assert_eq!(plan["items"][0]["error"]["code"], json!("unsupported_type"));
+    assert_eq!(plan["items"][1]["index"], json!(1));
+    assert_eq!(plan["items"][1]["ok"], json!(true));
+
+    let queued_response = client.tools_call("import_assets", arguments.clone());
+    let queued_result = tool_ok(&queued_response);
+    let structured = &queued_result["structuredContent"];
+    assert_eq!(structured["phase"], json!("queued"));
+    let job_id = structured["commit"]["job_id"]
+        .as_str()
+        .expect("job id")
+        .to_string();
+    let draft_id = structured["commit"]["draft_id"]
+        .as_str()
+        .expect("draft id")
+        .to_string();
+    let replay_response = client.tools_call("import_assets", arguments);
+    let replay_result = tool_ok(&replay_response);
+    assert_eq!(
+        replay_result["structuredContent"],
+        queued_result["structuredContent"]
+    );
+    let job = wait_mcp_job(&mut client, &job_id);
+    assert_eq!(job["status"], json!("partial"), "job: {job}");
+    assert_eq!(job["progress"]["completed"], json!(2));
+    assert_eq!(job["progress"]["total"], json!(2));
+    let result = &job["result"]["import_commit"];
+    assert_eq!(result["draft_id"], json!(draft_id));
+    assert_eq!(result["success_count"], json!(1));
+    assert_eq!(result["failure_count"], json!(1));
+    let items = result["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["index"], json!(0));
+    assert_eq!(items[0]["source"], json!("info.txt"));
+    assert_eq!(items[0]["ok"], json!(false));
+    assert_eq!(items[0]["error"]["code"], json!("unsupported_type"));
+    assert_eq!(items[1]["index"], json!(1));
+    assert_eq!(items[1]["source"], json!("anim.png"));
+    assert_eq!(items[1]["ok"], json!(true));
+    let asset_id = items[1]["asset_id"].as_str().expect("asset id");
+    let asset = get_asset(&mut fixture.admin, asset_id);
+    assert_eq!(asset.placement.path, "/uploads/mixed");
+    drop(client);
+    fixture.stop();
+}

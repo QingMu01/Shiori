@@ -347,6 +347,23 @@ fn purge_inner(
             }
         }
         if dry_run {
+            db::map_db(
+                "retention dry run purge update",
+                tx.execute(
+                    "UPDATE assets
+                     SET lifecycle = 'purged', trashed_at = NULL, trashed_at_epoch = NULL,
+                         purge_after = NULL, purge_after_epoch = NULL, updated_at = ?1
+                     WHERE asset_id = ?2 AND lifecycle IN ('active', 'trashed')",
+                    params![now_text, asset_id],
+                ),
+            )?;
+            db::map_db(
+                "retention dry run memberships delete",
+                tx.execute(
+                    "DELETE FROM collection_members WHERE asset_id = ?1",
+                    params![asset_id],
+                ),
+            )?;
             success_count += 1;
             results.push(PurgeItemResult {
                 asset_id,

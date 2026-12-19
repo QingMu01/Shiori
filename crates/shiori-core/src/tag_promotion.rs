@@ -421,30 +421,133 @@ fn group_records_by_asset(records: &[PromotionRecord]) -> Vec<(String, Vec<&Prom
     groups
 }
 
-/// Whether the asset's tag field is still the product of `batch_key`.
-fn tags_come_from_batch(source: Option<&FieldSource>, batch_key: &str) -> bool {
-    source.is_some_and(|source| {
-        source.policy.as_deref() == Some(POLICY_TAG_PROMOTION)
-            && source.promotion_batch.as_deref() == Some(batch_key)
-    })
+fn promotion_has_ownership_rows(conn: &Connection, promotion_id: u64) -> Result<bool, ApiError> {
+    let count: i64 = db::map_db(
+        "tag promotion ownership lookup",
+        conn.query_row(
+            "SELECT COUNT(*) FROM tag_promotion_tags WHERE promotion_id = ?1",
+            params![promotion_id as i64],
+            |row| row.get(0),
+        ),
+    )?;
+    Ok(count > 0)
 }
 
-fn tags_to_remove(asset: &AssetRow, records: &[&PromotionRecord]) -> Vec<String> {
-    let mut promoted: Vec<&str> = Vec::new();
+/// Tags of one batch that are still attributed to a promotion and have not
+/// been taken over by an explicit tags rewrite. Legacy rows written before
+/// ownership tracking existed fall back to the record tags when the tags
+/// field still carries the matching promotion source.
+fn owned_tags_for_batch(
+    conn: &Connection,
+    asset: &AssetRow,
+    records: &[&PromotionRecord],
+    batch_key: &str,
+    source: Option<&FieldSource>,
+) -> Result<Vec<String>, ApiError> {
+    let mut statement = db::map_db(
+        "tag promotion batch ownership prepare",
+        conn.prepare(
+            "SELECT tag FROM tag_promotion_tags
+             WHERE asset_id = ?1 AND batch_key = ?2
+               AND taken_over_at IS NULL AND reverted_at IS NULL
+             ORDER BY promotion_id ASC, rowid ASC",
+        ),
+    )?;
+    let rows = statement
+        .query_map(params![asset.asset_id, batch_key], |row| {
+            row.get::<_, String>(0)
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let mut owned = db::map_db("tag promotion batch ownership query", rows)?;
+    let legacy_source = source.is_some_and(|source| {
+        source.policy.as_deref() == Some(POLICY_TAG_PROMOTION)
+            && source.promotion_batch.as_deref() == Some(batch_key)
+    });
     for record in records {
-        for tag in &record.tags {
-            if !promoted.contains(&tag.as_str()) {
-                promoted.push(tag);
+        if !promotion_has_ownership_rows(conn, record.promotion_id)? && legacy_source {
+            for tag in &record.tags {
+                if !owned.contains(tag) {
+                    owned.push(tag.clone());
+                }
             }
         }
     }
-    asset
+    Ok(asset
         .metadata
         .tags
         .iter()
-        .filter(|tag| promoted.contains(&tag.as_str()))
+        .filter(|tag| owned.contains(tag))
         .cloned()
-        .collect()
+        .collect())
+}
+
+/// Tags of promotions for versions other than `new_version_id` that are
+/// still owned by a promotion (not taken over by an explicit rewrite).
+fn owned_tags_for_old_versions(
+    conn: &Connection,
+    asset: &AssetRow,
+    new_version_id: &str,
+    old_records: &[&PromotionRecord],
+    source: Option<&FieldSource>,
+) -> Result<(Vec<String>, Vec<String>), ApiError> {
+    let mut statement = db::map_db(
+        "tag promotion version ownership prepare",
+        conn.prepare(
+            "SELECT t.tag, t.batch_key FROM tag_promotion_tags t
+             JOIN tag_promotions p ON p.promotion_id = t.promotion_id
+             WHERE t.asset_id = ?1 AND t.version_id != ?2
+               AND t.taken_over_at IS NULL AND t.reverted_at IS NULL
+               AND p.reverted_at IS NULL
+             ORDER BY t.promotion_id ASC, t.rowid ASC",
+        ),
+    )?;
+    let rows = statement
+        .query_map(params![asset.asset_id, new_version_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let mut owned = db::map_db("tag promotion version ownership query", rows)?;
+    let legacy_source =
+        source.is_some_and(|source| source.policy.as_deref() == Some(POLICY_TAG_PROMOTION));
+    for record in old_records {
+        if !promotion_has_ownership_rows(conn, record.promotion_id)? && legacy_source {
+            for tag in &record.tags {
+                if !owned.iter().any(|(existing, _)| existing == tag) {
+                    owned.push((tag.clone(), record.batch_key.clone()));
+                }
+            }
+        }
+    }
+    let mut removed = Vec::new();
+    let mut batches = Vec::new();
+    for tag in &asset.metadata.tags {
+        if let Some((_, batch_key)) = owned.iter().find(|(owned_tag, _)| owned_tag == tag) {
+            removed.push(tag.clone());
+            if !batches.contains(batch_key) {
+                batches.push(batch_key.clone());
+            }
+        }
+    }
+    batches.sort();
+    Ok((removed, batches))
+}
+
+/// Marks every still-active promotion tag of the asset as explicitly owned
+/// by a non-promotion tags write.
+pub(crate) fn mark_explicit_tags_rewrite_tx(
+    conn: &Connection,
+    asset_id: &str,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    db::map_db(
+        "tag promotion explicit rewrite",
+        conn.execute(
+            "UPDATE tag_promotion_tags SET taken_over_at = ?1
+             WHERE asset_id = ?2 AND taken_over_at IS NULL AND reverted_at IS NULL",
+            params![now_text, asset_id],
+        ),
+    )?;
+    Ok(())
 }
 
 fn revert_failed(asset_id: &str, error: ApiError) -> TagPromotionRevertItemResult {
@@ -528,11 +631,8 @@ fn revert_inner(
             continue;
         };
         let sources = load_field_sources(&tx, &asset_id)?;
-        let removable = if tags_come_from_batch(sources.get("tags"), &batch_key) {
-            tags_to_remove(&asset, &asset_records)
-        } else {
-            Vec::new()
-        };
+        let removable =
+            owned_tags_for_batch(&tx, &asset, &asset_records, &batch_key, sources.get("tags"))?;
         let item = if removable.is_empty() {
             TagPromotionRevertItemResult {
                 asset_id: asset_id.clone(),
@@ -588,6 +688,7 @@ fn revert_inner(
                         .collect(),
                     ),
                     now_text: &now_text,
+                    explicit_tag_rewrite: false,
                 },
             )?;
             any_changed = true;
@@ -608,6 +709,14 @@ fn revert_inner(
                     "UPDATE tag_promotions SET reverted_at = ?1
                      WHERE batch_key = ?2 AND asset_id = ?3 AND reverted_at IS NULL",
                     params![now_text, batch_key, asset_id],
+                ),
+            )?;
+            db::map_db(
+                "tag promotion tags mark reverted",
+                tx.execute(
+                    "UPDATE tag_promotion_tags SET reverted_at = ?1
+                     WHERE asset_id = ?2 AND batch_key = ?3 AND reverted_at IS NULL",
+                    params![now_text, asset_id, batch_key],
                 ),
             )?;
         }
@@ -784,6 +893,7 @@ pub(crate) fn promote_after_semantic_tx(
                     .collect(),
             ),
             now_text,
+            explicit_tag_rewrite: false,
         },
     )?;
     let tags_json = serde_json::to_string(&additions)
@@ -813,6 +923,18 @@ pub(crate) fn promote_after_semantic_tx(
             ],
         ),
     )?;
+    let promotion_id = conn.last_insert_rowid();
+    for tag in &additions {
+        db::map_db(
+            "tag promotion tag insert",
+            conn.execute(
+                "INSERT INTO tag_promotion_tags(
+                    promotion_id, asset_id, tag, batch_key, version_id, added_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![promotion_id, asset_id, tag, batch_key, version_id, now_text],
+            ),
+        )?;
+    }
     Ok(true)
 }
 
@@ -831,17 +953,14 @@ pub(crate) fn invalidate_on_version_change_tx(
     now_text: &str,
 ) -> Result<(), ApiError> {
     let sources = load_field_sources(conn, &asset.asset_id)?;
-    let source = sources.get("tags");
-    let batch_key = source.and_then(|source| source.promotion_batch.clone());
-    let promoted_for_old_version = source.is_some_and(|source| {
-        source.policy.as_deref() == Some(POLICY_TAG_PROMOTION)
-            && source.based_on_version_id.as_deref() != Some(new_version_id)
-    });
-    let mut removed: Vec<String> = Vec::new();
-    if promoted_for_old_version && let Some(batch_key) = &batch_key {
-        let records = list_records(conn, Some(batch_key), Some(&asset.asset_id), true, None)?;
-        removed = tags_to_remove(asset, &records.iter().collect::<Vec<_>>());
-    }
+    let tag_source = sources.get("tags");
+    let records = list_records(conn, None, Some(&asset.asset_id), true, None)?;
+    let old_records: Vec<&PromotionRecord> = records
+        .iter()
+        .filter(|record| record.version_id != new_version_id)
+        .collect();
+    let (removed, batches) =
+        owned_tags_for_old_versions(conn, asset, new_version_id, &old_records, tag_source)?;
     if !removed.is_empty() {
         let mut new_fields = asset.metadata.clone();
         new_fields.tags.retain(|tag| !removed.contains(tag));
@@ -856,9 +975,29 @@ pub(crate) fn invalidate_on_version_change_tx(
             reviewed_at: None,
             reviewer_id: None,
             policy: Some(POLICY_TAG_PROMOTION_INVALIDATE.to_string()),
-            promotion_batch: batch_key.clone(),
+            promotion_batch: (batches.len() == 1).then(|| batches[0].clone()),
         };
         let resource = format!("asset:{}", asset.asset_id);
+        let mut detail = json!({
+            "asset_id": asset.asset_id,
+            "version_id": new_version_id,
+            "promotion_batches": batches,
+            "removed_tags": removed,
+        });
+        if batches.len() == 1
+            && let Some(map) = detail.as_object_mut()
+        {
+            map.insert("promotion_batch".to_string(), json!(batches[0]));
+        }
+        let mut event_extra = [
+            ("reason".to_string(), json!("version_changed")),
+            ("promotion_batches".to_string(), json!(batches)),
+        ]
+        .into_iter()
+        .collect::<serde_json::Map<String, Value>>();
+        if batches.len() == 1 {
+            event_extra.insert("promotion_batch".to_string(), json!(batches[0]));
+        }
         commit_metadata_change(
             conn,
             &MetadataCommitRequest {
@@ -870,23 +1009,12 @@ pub(crate) fn invalidate_on_version_change_tx(
                     None,
                     "metadata.tag_promotion_invalidate",
                     Some(&resource),
-                    json!({
-                        "asset_id": asset.asset_id,
-                        "version_id": new_version_id,
-                        "promotion_batch": batch_key,
-                        "removed_tags": removed,
-                    }),
+                    detail,
                 )),
                 event_type: metadata_commands::EVENT_METADATA_REVERTED,
-                event_extra: Some(
-                    [
-                        ("reason".to_string(), json!("version_changed")),
-                        ("promotion_batch".to_string(), json!(batch_key)),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
+                event_extra: Some(event_extra),
                 now_text,
+                explicit_tag_rewrite: false,
             },
         )?;
     }
@@ -894,6 +1022,14 @@ pub(crate) fn invalidate_on_version_change_tx(
         "tag promotions retire old version",
         conn.execute(
             "UPDATE tag_promotions SET reverted_at = ?1
+             WHERE asset_id = ?2 AND reverted_at IS NULL AND version_id != ?3",
+            params![now_text, asset.asset_id, new_version_id],
+        ),
+    )?;
+    db::map_db(
+        "tag promotion tags retire old version",
+        conn.execute(
+            "UPDATE tag_promotion_tags SET reverted_at = ?1
              WHERE asset_id = ?2 AND reverted_at IS NULL AND version_id != ?3",
             params![now_text, asset.asset_id, new_version_id],
         ),

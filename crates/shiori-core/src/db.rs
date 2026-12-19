@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 12;
+pub const CURRENT_SCHEMA_VERSION: u32 = 13;
 
 struct Migration {
     version: u32,
@@ -67,6 +67,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 12,
         sql: V12_SCHEMA,
+    },
+    Migration {
+        version: 13,
+        sql: V13_SCHEMA,
     },
 ];
 
@@ -829,6 +833,47 @@ CREATE TABLE IF NOT EXISTS upload_files (
 ALTER TABLE import_drafts ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'root';
 ALTER TABLE import_drafts ADD COLUMN upload_id TEXT;
 INSERT OR IGNORE INTO settings(key, value) VALUES ('trash_retention_seconds', '604800');
+"#;
+
+const V13_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS tag_promotion_tags (
+    promotion_id INTEGER NOT NULL,
+    asset_id TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    batch_key TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    taken_over_at TEXT,
+    reverted_at TEXT,
+    PRIMARY KEY (promotion_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_tag_promotion_tags_asset
+    ON tag_promotion_tags(asset_id, batch_key, reverted_at, taken_over_at);
+CREATE INDEX IF NOT EXISTS idx_tag_promotion_tags_version
+    ON tag_promotion_tags(asset_id, version_id);
+
+INSERT OR IGNORE INTO tag_promotion_tags(
+    promotion_id, asset_id, tag, batch_key, version_id, added_at, taken_over_at, reverted_at
+)
+SELECT p.promotion_id, p.asset_id, json_each.value, p.batch_key, p.version_id,
+       p.created_at,
+       CASE
+         WHEN p.reverted_at IS NOT NULL THEN NULL
+         WHEN NOT EXISTS (
+           SELECT 1 FROM metadata_field_sources s
+           WHERE s.asset_id = p.asset_id AND s.field = 'tags'
+             AND json_extract(s.source_json, '$.policy') = 'tag_promotion'
+         ) THEN COALESCE(
+           (SELECT json_extract(s.source_json, '$.written_at')
+            FROM metadata_field_sources s
+            WHERE s.asset_id = p.asset_id AND s.field = 'tags'),
+           p.created_at
+         )
+         ELSE NULL
+       END,
+       p.reverted_at
+FROM tag_promotions p, json_each(p.tags_json)
+WHERE json_each.type = 'text';
 "#;
 
 pub struct Database {

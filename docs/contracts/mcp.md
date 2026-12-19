@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.14 |
+| 版本 | v0.15 |
 | 日期 | 2026-12-19 |
 | 状态 | 接口真源（阶段 1.2、1.3a–1.3d、阶段 2 元数据写工具与阶段 3.1 内容工具定稿；工具表覆盖 6 个只读工具、2 个元数据写工具与 6 个内容工具） |
-| 设计依据 | [设计书 v0.13](../DESIGN.md) · [Core API 契约](./core-api.md) v0.19 |
+| 设计依据 | [设计书 v0.14](../DESIGN.md) · [Core API 契约](./core-api.md) v0.20 |
 | 实现位置 | `crates/shiori-mcp`（MCP 适配器，独立进程；14 个工具） |
 
 本文定义 MCP 适配器与 AI 客户端之间的协议、启动配置、`initialize`/`tools/list`/`tools/call`/`resources/list`/`resources/read` 行为、14 个工具 schema、资源 URI 与错误映射。阶段 3.2 的 `export_assets` 在单机发布前补齐，最终为 15 个工具。底层请求/响应字段以 [Core API 契约](./core-api.md) 和 `crates/shiori-api` 为准。
@@ -430,7 +430,7 @@
 ```
 
 - 映射 Core `assets.update_metadata`（条目带 `patch`）或 `assets.revert_metadata`（条目带 `revert_to`），`dry_run`、`atomic` 与 `idempotency_key` 透传。同一请求的全部条目必须是同一种动作；每个条目必须且只能带 `patch` 或 `revert_to` 之一，`mode` 只能伴随 `patch`，`fields` 只能伴随 `revert_to`，否则返回工具错误 `invalid_request`（`details.field` 指出条目字段，`details.reason = "invalid_value"`）。`idempotency_key` 只允许 `A-Za-z0-9._:-`（不符为 `invalid_request`，`details.field = "idempotency_key"`，`details.reason = "invalid_value"`）。`patch` 的内容（可写字段、类型、长度、关系种类与目标）由 Core 逐项校验并以逐项错误返回，适配器只要求它是对象。
-- `structuredContent`：Core `UpdateMetadataResult` 原样对象（`dry_run`、`atomic`、`items`、`success_count`、`failure_count`、`status`）；整体原子批次中止时为工具错误（`structuredContent.error.code = "conflict"`，`details.reason = "atomic_batch_aborted"`，`details.failures[]`）。
+- `structuredContent`：Core `UpdateMetadataResult` 原样对象（`dry_run`、`atomic`、`items`、`success_count`、`failure_count`、`status`）；整体原子批次中止时为工具错误（`structuredContent.error.code = "conflict"`，`details.reason = "atomic_batch_aborted"`，`details.failures[]`）。`dry_run = true` 的逐项结果由 Core 按请求顺序在虚拟状态上模拟并整体回滚，与随后相同前置条件的正式提交逐项对应（Core API 契约 §6.3）。
 - `content`：一个文本块。首行为汇总：`dry_run=<true|false> atomic=<true|false> status=<succeeded|partial|failed> success=<n> failure=<n>`；随后每个条目一行，按请求顺序：`[<index>] <asset_id> <status> applied=<true|false> revision=<当前或新修订>`，有变化时追加 ` changed=[field,…]`，有跳过时追加 ` skipped=[field,…]`；失败条目为 `[<index>] <asset_id> failed <code>: <reason或message>`，`stale_revision` 追加 ` current_revision=<n>`（提示重读后合并再提交），`stale_version` 追加 ` current_version=<version_id>`，`human_value_protected` 追加 ` fields=[…]`。文本只回显稳定标识与错误码，不输出字段值。
 - 用途：分批补标时先用 `search_assets`（`filters.missing_fields` + 键集游标）找到待补项，`get_assets` 读取修订号与版本，`get_previews` 查看画面，再用 `mode: "fill_missing"`、`expected_version` 与 `expected_metadata_revision` 提交；冲突条目重读后决定是否补写。
 - 错误：Core `ApiError` 映射为第 2.3 节工具错误。`read_only` 会话调用时 Core 返回 `capability_required`（第 6.3 节）。
@@ -508,9 +508,10 @@
 - 两种调用方式必须且只能选一（违反返回工具错误 `invalid_request`，`details.field`/`details.reason` 指出）：
   - **草稿提交**：`draft_id` 必填，不得同时提供 `root_id`/`upload_id`/`manifest`/`dry_run`/`preview_options`；映射 `assets.import.commit`，返回 `{"phase":"queued","commit":ImportCommitResult}`。
   - **预演/导入**：`manifest` 与 `root_id`/`upload_id` 二者之一必填（`root_id` 与 `upload_id` 互斥，缺一或多于一个为 `invalid_request`）；`dry_run` 默认 `false`。先调用 `assets.import.plan`（透传 `manifest` 与 `preview_options`，`root_id` 或 `upload_id`）；`dry_run = true` 时返回 `{"phase":"planned","plan":ImportPlanResult}`（含 `draft_id`、逐项结果/警告、草稿帧结构与预览清单）；`dry_run = false` 时再调用 `assets.import.commit {draft_id}` 并返回 `{"phase":"queued","commit":ImportCommitResult}`。`manifest` 条目字段与逐项校验由 Core 按 Core API 契约 §8.8/§9.1 执行，适配器只校验其为含 `items` 数组的对象。
-- `structuredContent`：上述 `phase` 变体（`ImportPlanResult`/`ImportCommitResult` 原样字段）；失败映射为第 2.3 节工具错误（如上传不可用 `conflict`、`not_found`、逐项错误在 plan items 内）。
-- `content`：一个文本块。`planned`：首行 `phase=planned status=<status> success=<n> failure=<n> draft_id=<id> expires_at=<ts>`；随后每个条目一行 `[<index>] <source> <ok|failed>`，成功时附 `class=<asset_class> slots=<slot_count> playback=<n> placement=<path>` 与草稿预览 ID/kind/background（供人工确认），有警告列警告码；失败附 `error: <code>: <reason或message>`。`queued`：文本块摘要 `phase=queued job_id=<id> draft_id=<id> status=queued`，提示用 `get_job` 查询进度和逐项结果。文本不包含库内路径。
-- 失败重试：同幂等键同参返回同一草稿/同一 `job_id`；同草稿不同键提交返回 `conflict`（`draft_already_committed`）；上传会话已消耗/取消/过期按 Core 错误返回。
+- `structuredContent`：上述 `phase` 变体（`ImportPlanResult`/`ImportCommitResult` 原样字段）；失败映射为第 2.3 节工具错误（如上传不可用 `conflict`、`not_found`、逐项错误在 plan items 内）。`queued` 响应形状保持不变；提交任务保留草稿中每一项预检结果，`get_job` 的 `import_commit` 结果按原始清单下标列出成功项与预检失败项（如 `unsupported_type`），`success_count`/`failure_count`、`progress.total` 与任务终态（混合时 `partial`）如实反映全部条目（Core API 契约 §8.8/§8.9）。
+- `content`：一个文本块。`planned`：首行 `phase=planned status=<status> success=<n> failure=<n> draft_id=<id> expires_at=<ts>`；随后每个条目一行 `[<index>] <source> <ok|failed>`，成功时附 `class=<asset_class> slots=<slot_count> playback=<n> placement=<path>` 与草稿预览 ID/kind/background（供人工确认），有警告列警告码；失败附 `error: <code>: <reason或message>`。`queued`：文本块摘要 `phase=queued job_id=<id> draft_id=<id> status=queued`，提示用 `get_job` 查询进度和逐项结果（`get_job` 文本逐项输出原索引、`ok`/`asset_id` 或失败错误）。文本不包含库内路径。
+- 失败重试：同幂等键同参返回同一草稿/同一 `job_id`（含终态为 `partial`/`failed` 的提交任务）；同草稿不同键提交返回 `conflict`（`draft_already_committed`）；上传会话已消耗/取消/过期按 Core 错误返回。
+- 直接提交（非 `dry_run`、无 `draft_id`）与 `dry_run` 预演对同一清单的逐项结果一致，包括预检失败项的原始索引与错误；MCP 排队响应不展开逐项结果，由 `get_job` 提供。
 
 ### 3.10 `replace_asset_content`
 
@@ -796,6 +797,7 @@
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.15 | 2026-12-19 | 同步 Core API v0.20 验收缺陷修复：`import_assets` 直接提交保留预检失败项并在 `get_job` 结果中按原始索引列出（混合时任务 `partial`、计数与进度对应全部清单项；排队响应形状不变）；`update_metadata` 的 `dry_run` 逐项模拟与正式提交一致；`import_assets`/`update_metadata`/`move_assets`/`restore_assets` 的预演顺序行为与 Core API §6.3/§8.8/§8.9/§8.29 同步。工具 schema 与档位可见性（6/8/14）无变化。 |
 | v0.14 | 2026-12-19 | 阶段 3.1 内容与生命周期：新增 `import_assets`（`dry_run` 预演/直接提交/草稿提交、导入根与一次性上传会话）、`replace_asset_content`（`root_id`/`upload_id`、`frame_structure` 或 `reuse_frame_structure` 校验）、`set_frame_structure`（预演 diff 与新版本）、`move_assets`（批量位置、冲突与 `expected_placement`）、`delete_assets`（移入回收站）与 `restore_assets`（恢复、位置冲突可指定 `placement`）；工具可见性按档位为 6/8/14（`export_assets` 待 3.2 补齐为 6/8/15）；所有内容工具经 Core 复验并支持逐项结果与幂等键。 |
 | v0.13 | 2026-12-19 | 阶段 2 元数据写工具：新增 `update_metadata`（补丁与回退、仅补缺失模式、`dry_run`/`atomic`/`idempotency_key`）与 `update_collections`（集合增删改与成员维护）；工具可见性按档位为 6/8/8（`read_only` 看不到写工具，调用由 Core 拒绝）；`notifications/tools/list_changed` 在可见集合变化时发出；`search_assets`/`list_facets` 的过滤增加 `collection_ids`、`series`、`missing_fields` 的 `relations`/`collections`，`list_facets.fields` 增加 `series`、`collection`、`completeness`；`get_assets` 返回 `relations`/`collections` 与复核状态。 |
 | v0.12 | 2026-12-19 | 同步 Core API v0.17 的完整主文件名查找、检索会话复核、快照冲突、帧卡播放编号、帧级 OCR 证据、视觉副本合并及多模态重排语义。 |

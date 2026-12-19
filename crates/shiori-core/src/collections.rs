@@ -589,6 +589,7 @@ fn update_asset_collections(
             event_type: metadata_commands::EVENT_METADATA_UPDATED,
             event_extra: None,
             now_text,
+            explicit_tag_rewrite: false,
         },
     )?;
     Ok(commit.revision)
