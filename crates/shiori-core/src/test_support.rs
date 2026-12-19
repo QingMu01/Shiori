@@ -99,6 +99,11 @@ pub fn seed_imported_asset(
             adapter: None,
             written_at: now_text.clone(),
             based_on_version_id: None,
+            review_status: None,
+            reviewed_at: None,
+            reviewer_id: None,
+            policy: None,
+            promotion_batch: None,
         };
         let file_refs = vec![FileRefView {
             role: FileRole::Primary,

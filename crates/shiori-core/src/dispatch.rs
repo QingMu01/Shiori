@@ -84,6 +84,11 @@ impl AuthContext {
                 adapter: None,
                 written_at: written_at.to_string(),
                 based_on_version_id,
+                review_status: None,
+                reviewed_at: None,
+                reviewer_id: None,
+                policy: None,
+                promotion_batch: None,
             },
             AuthContext::Session(row) => shiori_api::FieldSource {
                 kind: match row.principal.kind {
@@ -95,6 +100,11 @@ impl AuthContext {
                 adapter: Some(row.adapter.clone()),
                 written_at: written_at.to_string(),
                 based_on_version_id,
+                review_status: None,
+                reviewed_at: None,
+                reviewer_id: None,
+                policy: None,
+                promotion_batch: None,
             },
         }
     }

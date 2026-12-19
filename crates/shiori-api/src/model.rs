@@ -246,8 +246,94 @@ pub struct TechnicalFacts {
     pub is_fully_opaque: bool,
 }
 
+/// Kind of an edge to another asset. `DerivedFrom` is reserved for the
+/// save-as command and is rejected by `relations_add` until then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationKind {
+    VariantOf,
+    AlternativeTo,
+    References,
+    DerivedFrom,
+    /// Forward-compatible catch-all for newer protocol-compatible values.
+    Unknown,
+}
+
+impl RelationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RelationKind::VariantOf => "variant_of",
+            RelationKind::AlternativeTo => "alternative_to",
+            RelationKind::References => "references",
+            RelationKind::DerivedFrom => "derived_from",
+            RelationKind::Unknown => "unknown",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RelationKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "variant_of" => RelationKind::VariantOf,
+            "alternative_to" => RelationKind::AlternativeTo,
+            "references" => RelationKind::References,
+            "derived_from" => RelationKind::DerivedFrom,
+            _ => RelationKind::Unknown,
+        })
+    }
+}
+
+/// Edge from one asset to another, unique by `(kind, asset_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelationRef {
+    pub kind: RelationKind,
+    pub asset_id: String,
+}
+
+/// Review state of an authoritative field value. Values written by AI
+/// sessions or by tag promotion start `unreviewed` until a human accepts
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStatus {
+    Unreviewed,
+    Accepted,
+    /// Forward-compatible catch-all for newer protocol-compatible values.
+    Unknown,
+}
+
+impl ReviewStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReviewStatus::Unreviewed => "unreviewed",
+            ReviewStatus::Accepted => "accepted",
+            ReviewStatus::Unknown => "unknown",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ReviewStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "unreviewed" => ReviewStatus::Unreviewed,
+            "accepted" => ReviewStatus::Accepted,
+            _ => ReviewStatus::Unknown,
+        })
+    }
+}
+
 /// Authoritative descriptive metadata fields. Absent scalar fields and empty
 /// lists are both treated as "missing" for `missing_fields` filters.
+/// `collections` holds collection IDs and only changes through
+/// `collections.update`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataFields {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,6 +354,10 @@ pub struct MetadataFields {
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<RelationRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -292,6 +382,19 @@ pub struct FieldSource {
     pub written_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub based_on_version_id: Option<String>,
+    /// Omitted on rows written before review tracking existed; Core fills the
+    /// default for `kind` when loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_status: Option<ReviewStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_id: Option<String>,
+    /// Automation that produced the value (for example `tag_promotion`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion_batch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,9 +422,11 @@ pub struct MetadataView {
     pub history: Vec<MetadataRevisionEntry>,
 }
 
-/// Writable metadata patch. `tags_add` and `tags_remove` are merged against
-/// the current tag set. Any other key is captured in `unknown` so Core can
-/// report it as a per-item `invalid_request` (unknown or read-only field).
+/// Writable metadata patch. `tags_add`/`tags_remove` and
+/// `relations_add`/`relations_remove` are merged against the current sets.
+/// Any other key (including `collections`, which only `collections.update`
+/// changes) is captured in `unknown` so Core can report it as a per-item
+/// `invalid_request` (unknown or read-only field).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MetadataPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,6 +449,10 @@ pub struct MetadataPatch {
     pub tags_add: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags_remove: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relations_add: Option<Vec<RelationRef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relations_remove: Option<Vec<RelationRef>>,
     #[serde(flatten)]
     pub unknown: BTreeMap<String, Value>,
 }
@@ -675,6 +784,9 @@ impl JobStatus {
 pub enum JobKind {
     ImportCommit,
     AnalysisBatch,
+    /// Forward-compatibility sentinel for kinds added by a newer Core.
+    #[serde(other)]
+    Unknown,
 }
 
 impl JobKind {
@@ -682,6 +794,7 @@ impl JobKind {
         match self {
             JobKind::ImportCommit => "import_commit",
             JobKind::AnalysisBatch => "analysis_batch",
+            JobKind::Unknown => "unknown",
         }
     }
 }

@@ -89,6 +89,7 @@ pub fn kind_as_str(kind: JobKind) -> &'static str {
     match kind {
         JobKind::ImportCommit => "import_commit",
         JobKind::AnalysisBatch => "analysis_batch",
+        JobKind::Unknown => "unknown",
     }
 }
 

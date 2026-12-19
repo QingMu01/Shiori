@@ -440,6 +440,8 @@ fn parse_import_metadata(raw: Option<&Value>) -> Result<MetadataFields, ApiError
         avoid_scenes: list("avoid_scenes", 1024)?,
         notes: scalar("notes")?,
         tags,
+        relations: Vec::new(),
+        collections: Vec::new(),
     })
 }
 
@@ -502,6 +504,11 @@ impl DraftOwnerInfo {
             adapter: self.adapter.clone(),
             written_at: written_at.to_string(),
             based_on_version_id: None,
+            review_status: None,
+            reviewed_at: None,
+            reviewer_id: None,
+            policy: None,
+            promotion_batch: None,
         }
     }
 }

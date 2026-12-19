@@ -155,6 +155,7 @@ fn get_asset(admin: &mut ApiClient, asset_id: &str) -> shiori_api::AssetView {
                 asset_id: asset_id.to_string(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("assets.get")
         .items[0]
@@ -478,6 +479,7 @@ fn explicit_atlas_geometry_preview_and_validation() {
                 asset_id: asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("assets.get")
         .items[0]
@@ -1118,6 +1120,7 @@ fn multiple_named_sequences_and_same_sequence_filters() {
                 asset_id: asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("assets.get")
         .items[0]
@@ -1702,6 +1705,7 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
                 asset_id: timed_asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("get timed")
         .items[0]
@@ -1894,6 +1898,7 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
                 asset_id: base_asset_id.clone(),
                 version_id: Some(base_version_id),
             }],
+            include_suggestions: None,
         })
         .expect("old version get")
         .items[0]
@@ -3253,6 +3258,7 @@ fn same_frame_map_sequences_reverse_and_interleaved_are_independent() {
                 asset_id: asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("assets.get")
         .items[0]

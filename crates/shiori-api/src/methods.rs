@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorCode};
 use crate::model::*;
 
 // ---------------------------------------------------------------------------
@@ -389,6 +389,9 @@ pub struct AssetGetRequest {
 #[serde(deny_unknown_fields)]
 pub struct AssetsGetParams {
     pub items: Vec<AssetGetRequest>,
+    /// Attach the current version's machine suggestions to each item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_suggestions: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -399,6 +402,80 @@ pub struct AssetGetItemResult {
     pub error: Option<ApiError>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset: Option<AssetView>,
+    /// Present only when requested and a valid suggestion exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestions: Option<MachineSuggestions>,
+}
+
+/// Derived machine suggestions for an asset's current version. They belong
+/// to the derived layer and never count as authoritative metadata.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MachineSuggestions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<SemanticSuggestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SuggestionSource>,
+    /// Frames with a current valid OCR result; omitted when zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_frame_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SemanticSuggestion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub applicable_scenes: Vec<String>,
+    #[serde(default)]
+    pub avoid_scenes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_hints: Option<StageHints>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    pub coverage: SuggestionCoverageState,
+    #[serde(default)]
+    pub frames_seen: Vec<String>,
+}
+
+/// How much of the target frame sequence a semantic suggestion covered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestionCoverageState {
+    Full,
+    Partial,
+}
+
+/// Identity of the provider run that produced a suggestion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestionSource {
+    pub provider_id: String,
+    pub model: String,
+    pub model_version: String,
+    pub input_digest: String,
+}
+
+/// Stage selectors of a semantic suggestion.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageHints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_frame: Option<StageHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_frame: Option<StageHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_frame: Option<StageHint>,
+}
+
+/// A stage selector is a frame key or a one-based label, as returned by the
+/// provider.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StageHint {
+    FrameKey(String),
+    Label(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -413,6 +490,16 @@ pub struct AssetsGetResult {
 // assets.update_metadata
 // ---------------------------------------------------------------------------
 
+/// How a patch combines with the current authoritative values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataUpdateMode {
+    #[default]
+    Merge,
+    /// Only fill fields whose current value is missing.
+    FillMissing,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateMetadataItem {
@@ -420,6 +507,8 @@ pub struct UpdateMetadataItem {
     pub expected_metadata_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<MetadataUpdateMode>,
     pub patch: MetadataPatch,
 }
 
@@ -428,6 +517,8 @@ pub struct UpdateMetadataItem {
 pub struct UpdateMetadataParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atomic: Option<bool>,
     pub items: Vec<UpdateMetadataItem>,
 }
 
@@ -451,6 +542,10 @@ pub struct UpdateMetadataItemResult {
     pub status: UpdateMetadataItemStatus,
     #[serde(default)]
     pub changed_fields: Vec<String>,
+    /// Present only in `fill_missing` mode: patch fields left untouched
+    /// because they already had a value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_fields: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -460,10 +555,300 @@ pub struct UpdateMetadataItemResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateMetadataResult {
     pub dry_run: bool,
+    #[serde(default)]
+    pub atomic: bool,
     pub items: Vec<UpdateMetadataItemResult>,
     pub success_count: u32,
     pub failure_count: u32,
     pub status: BatchStatus,
+}
+
+// ---------------------------------------------------------------------------
+// assets.revert_metadata (reuses UpdateMetadataResult)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevertMetadataItem {
+    pub asset_id: String,
+    pub expected_metadata_revision: u64,
+    pub to_revision: u64,
+    /// Omitted to revert every descriptive field except `collections`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevertMetadataParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atomic: Option<bool>,
+    pub items: Vec<RevertMetadataItem>,
+}
+
+// ---------------------------------------------------------------------------
+// assets.review_metadata
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewMetadataItem {
+    pub asset_id: String,
+    pub expected_metadata_revision: u64,
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewMetadataParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atomic: Option<bool>,
+    pub items: Vec<ReviewMetadataItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewItemStatus {
+    Reviewed,
+    Unchanged,
+    WouldReview,
+    WouldUnchanged,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewMetadataItemResult {
+    pub asset_id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+    pub applied: bool,
+    pub status: ReviewItemStatus,
+    /// Fields actually accepted, or that a `dry_run` would accept.
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// Current revision; absent on failed items where it is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewMetadataResult {
+    pub dry_run: bool,
+    #[serde(default)]
+    pub atomic: bool,
+    pub items: Vec<ReviewMetadataItemResult>,
+    pub success_count: u32,
+    pub failure_count: u32,
+    pub status: BatchStatus,
+}
+
+// ---------------------------------------------------------------------------
+// collections.list / collections.update
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectionsListParams {
+    /// Omitted lists every collection; unknown IDs are ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionView {
+    pub collection_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub revision: u64,
+    /// Counts `active` members only.
+    pub member_count: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionsListResult {
+    pub collections: Vec<CollectionView>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionOperationKind {
+    Create,
+    Rename,
+    Delete,
+    AddMembers,
+    RemoveMembers,
+}
+
+/// One `collections.update` operation, discriminated by `op`. Serde cannot
+/// combine an internally tagged enum with `deny_unknown_fields`, so the
+/// manual `Deserialize` rejects keys foreign to the op before delegating to
+/// the derived decoding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", tag = "op", rename_all = "snake_case")]
+pub enum CollectionOperation {
+    Create {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    Rename {
+        collection_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    Delete {
+        collection_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
+    AddMembers {
+        collection_id: String,
+        asset_ids: Vec<String>,
+    },
+    RemoveMembers {
+        collection_id: String,
+        asset_ids: Vec<String>,
+    },
+}
+
+impl CollectionOperation {
+    /// The `op` tag without the payload, as echoed in each result item.
+    pub fn kind(&self) -> CollectionOperationKind {
+        match self {
+            CollectionOperation::Create { .. } => CollectionOperationKind::Create,
+            CollectionOperation::Rename { .. } => CollectionOperationKind::Rename,
+            CollectionOperation::Delete { .. } => CollectionOperationKind::Delete,
+            CollectionOperation::AddMembers { .. } => CollectionOperationKind::AddMembers,
+            CollectionOperation::RemoveMembers { .. } => CollectionOperationKind::RemoveMembers,
+        }
+    }
+
+    /// Keys accepted next to `op`; `None` for an unknown op.
+    fn accepted_keys(op: &str) -> Option<&'static [&'static str]> {
+        match op {
+            "create" => Some(&["name", "description"]),
+            "rename" => Some(&["collection_id", "expected_revision", "name", "description"]),
+            "delete" => Some(&["collection_id", "expected_revision"]),
+            "add_members" | "remove_members" => Some(&["collection_id", "asset_ids"]),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for CollectionOperation {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        CollectionOperation::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CollectionOperation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        reject_foreign_operation_keys(&value).map_err(serde::de::Error::custom)?;
+        CollectionOperation::deserialize(value).map_err(serde::de::Error::custom)
+    }
+}
+
+fn reject_foreign_operation_keys(value: &Value) -> Result<(), String> {
+    let Some(operation) = value.as_object() else {
+        return Err("collection operation must be an object".to_string());
+    };
+    let op = operation
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing field `op`".to_string())?;
+    let accepted =
+        CollectionOperation::accepted_keys(op).ok_or_else(|| format!("unknown variant `{op}`"))?;
+    for key in operation.keys().filter(|key| key.as_str() != "op") {
+        if !accepted.contains(&key.as_str()) {
+            let expected = accepted
+                .iter()
+                .map(|key| format!("`{key}`"))
+                .chain(std::iter::once("`op`".to_string()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!("unknown field `{key}`, expected one of {expected}"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionOperationStatus {
+    Applied,
+    Partial,
+    Unchanged,
+    WouldApply,
+    WouldUnchanged,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CollectionMemberFailure {
+    pub asset_id: String,
+    pub error: ApiError,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CollectionOperationResult {
+    pub index: u32,
+    pub op: CollectionOperationKind,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    pub status: CollectionOperationStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchanged: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<CollectionMemberFailure>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectionsUpdateParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atomic: Option<bool>,
+    pub operations: Vec<CollectionOperation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CollectionsUpdateResult {
+    pub dry_run: bool,
+    #[serde(default)]
+    pub atomic: bool,
+    pub status: BatchStatus,
+    pub success_count: u32,
+    pub failure_count: u32,
+    pub operations: Vec<CollectionOperationResult>,
 }
 
 // ---------------------------------------------------------------------------
@@ -622,6 +1007,12 @@ pub struct SearchFilters {
     /// Asset must carry every listed normalized tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
+    /// Asset must be a member of every listed collection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_ids: Option<Vec<String>>,
+    /// Exact match on the trimmed authoritative `series`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -856,8 +1247,13 @@ pub struct SearchCard {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Present only when the authoritative series is non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<RelationRef>,
     pub facts: SearchFacts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_sequence: Option<String>,
@@ -1051,6 +1447,48 @@ pub struct JobView {
     pub error: Option<ApiError>,
     pub owner: JobOwner,
     pub library_visible: bool,
+}
+
+// ---------------------------------------------------------------------------
+// jobs.list
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobsListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<JobStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<JobKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// `JobView` without `result`/`error`; fetch those with `jobs.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobSummary {
+    pub job_id: String,
+    pub kind: JobKind,
+    pub status: JobStatus,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    pub attempts: u32,
+    pub progress: JobProgress,
+    pub owner: JobOwner,
+    pub library_visible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobsListResult {
+    pub jobs: Vec<JobSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1255,6 +1693,12 @@ pub struct AnalysisBatchParams {
     pub task_kind: TaskKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_ids: Option<Vec<String>>,
+    /// Mutually exclusive with `asset_ids` and `collection_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_class: Option<AssetClass>,
+    /// Mutually exclusive with `asset_ids` and `asset_class`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_failed: Option<bool>,
 }
@@ -1348,6 +1792,9 @@ pub struct AnalysisBatchJobResult {
 pub struct AnalysisCoverageParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_ids: Option<Vec<String>>,
+    /// Restricts the scope to the collection's active members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1444,7 +1891,11 @@ pub struct SemanticPartialSequence {
 pub struct AnalysisCoverageResult {
     pub total_active: u64,
     pub authoritative_descriptions: CoverageFraction,
+    pub authoritative_tags: CoverageFraction,
     pub machine_suggestions: SuggestionCoverage,
+    /// Echoes the requested collection scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<String>,
     pub tasks: Vec<AnalysisTaskCoverage>,
     #[serde(default)]
     pub visual_partial_sequences: Vec<VisualPartialSequence>,
@@ -1493,4 +1944,248 @@ pub struct AnalysisUsageResult {
     pub reserved_cents: u64,
     pub remaining_cents: u64,
     pub entries: Vec<AnalysisUsageEntry>,
+}
+
+// ---------------------------------------------------------------------------
+// Admin: field policy, tag promotion, controlled terms and audit read
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldPolicyMode {
+    Open,
+    Restricted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldPolicy {
+    pub field: String,
+    pub mode: FieldPolicyMode,
+    /// Core only accepts `ai` and `human`; empty for `open`.
+    pub allowed_kinds: Vec<FieldSourceKind>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldPolicyListResult {
+    pub policies: Vec<FieldPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetFieldPolicyParams {
+    pub field: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldPolicySetParams {
+    pub field: String,
+    pub mode: FieldPolicyMode,
+    /// Omit to set an empty list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_kinds: Option<Vec<FieldSourceKind>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TagPromotionPolicy {
+    pub enabled: bool,
+    pub min_confidence: f64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TagPromotionSetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_confidence: Option<f64>,
+}
+
+/// Record of one automatic tag promotion. `batch_key` is the analysis
+/// job id, or `auto` for promotions without a job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagPromotion {
+    pub promotion_id: u64,
+    pub batch_key: String,
+    pub asset_id: String,
+    pub version_id: String,
+    pub from_revision: u64,
+    pub to_revision: u64,
+    pub tags: Vec<String>,
+    pub provider_id: String,
+    pub model: String,
+    pub model_version: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TagPromotionListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagPromotionListResult {
+    pub promotions: Vec<TagPromotion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TagPromotionRevertParams {
+    pub batch_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TagPromotionRevertItemStatus {
+    Reverted,
+    Unchanged,
+    WouldRevert,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TagPromotionRevertItemResult {
+    pub asset_id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+    pub applied: bool,
+    pub status: TagPromotionRevertItemStatus,
+    #[serde(default)]
+    pub removed_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TagPromotionRevertResult {
+    pub batch_key: String,
+    pub dry_run: bool,
+    pub items: Vec<TagPromotionRevertItemResult>,
+    pub success_count: u32,
+    pub failure_count: u32,
+    pub status: BatchStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlledTerm {
+    pub canonical: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlledTermsListResult {
+    pub terms: Vec<ControlledTerm>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlledTermSetParams {
+    pub canonical: String,
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlledTermSetResult {
+    pub term: ControlledTerm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditPrincipal {
+    pub kind: ActorKind,
+    pub id: String,
+}
+
+/// Outcome recorded for an audited command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditOutcome {
+    Ok,
+    Error,
+    /// Forward-compatible catch-all for newer protocol-compatible values.
+    Unknown,
+}
+
+impl AuditOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuditOutcome::Ok => "ok",
+            AuditOutcome::Error => "error",
+            AuditOutcome::Unknown => "unknown",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AuditOutcome {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "ok" => AuditOutcome::Ok,
+            "error" => AuditOutcome::Error,
+            _ => AuditOutcome::Unknown,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditReadParams {
+    /// Starts from the oldest record when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Matches the `asset:<id>` resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<AuditOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditEventView {
+    pub seq: u64,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<AuditPrincipal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    pub result: AuditOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ErrorCode>,
+    /// The command's own diff summary; shape depends on the command.
+    #[serde(default)]
+    pub detail: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditReadResult {
+    pub events: Vec<AuditEventView>,
+    pub next_seq: u64,
+    pub has_more: bool,
 }

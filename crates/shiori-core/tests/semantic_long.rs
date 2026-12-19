@@ -578,6 +578,8 @@ fn long_sequence_semantic_segments_budget_restart_and_search() {
         task_kind: TaskKind::SemanticAnalysis,
         asset_ids: Some(vec![asset_id.clone()]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let preview = admin.analysis_batch_preview(&scope).expect("preview");
     assert_eq!(preview.eligible_assets, 1);
@@ -936,6 +938,8 @@ fn semantic_frames_seen_validation_and_partial_coverage() {
         task_kind: TaskKind::SemanticAnalysis,
         asset_ids: Some(vec![asset_id.clone()]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
 
     // A response that saw only a subset of the manifest is valid and partial.

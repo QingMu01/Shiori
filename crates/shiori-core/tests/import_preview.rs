@@ -380,6 +380,7 @@ fn import_plan_commit_and_previews_end_to_end() {
                     version_id: None,
                 })
                 .collect(),
+            include_suggestions: None,
         })
         .expect("assets get");
     assert_eq!(assets.success_count, 4);
@@ -1801,6 +1802,7 @@ fn import_job_fault_blob_staged_then_restart_recovers() {
                 asset_id,
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("assets get after recovery");
     assert_eq!(assets.success_count, 1);
@@ -2383,6 +2385,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
                 asset_id: asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("assets.get")
         .items[0]

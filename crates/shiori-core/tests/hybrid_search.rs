@@ -845,6 +845,8 @@ fn run_analysis_batch(admin: &mut ApiClient, task_kind: TaskKind, asset_ids: &[S
                 task_kind,
                 asset_ids: Some(asset_ids.to_vec()),
                 retry_failed: Some(false),
+                asset_class: None,
+                collection_id: None,
             },
             None,
         )
@@ -1844,7 +1846,9 @@ fn hybrid_vectors_rerank_filters_freshness_and_vector_reuse() {
                         summary: Some("金色魔法能量".to_string()),
                         ..MetadataPatch::default()
                     },
+                    mode: None,
                 }],
+                atomic: None,
             },
             None,
         )
@@ -3475,6 +3479,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
                     asset_id: imported.asset_id.clone(),
                     version_id: Some(imported.version_id.clone()),
                 }],
+                include_suggestions: None,
             })
             .expect("assets.get for fixture drift check")
             .items
@@ -5217,7 +5222,9 @@ fn frame_level_visual_route_truncates_strictly_to_top_k() {
                         title: Some("向上爆发特效".to_owned()),
                         ..Default::default()
                     },
+                    mode: None,
                 }],
+                atomic: None,
             },
             None,
         )
@@ -5618,6 +5625,7 @@ fn schema_v8_to_v9_upgrade_backfills_v2_derived_stats_and_rebuilds_documents() {
                 asset_id: named.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("asset view")
         .items[0]

@@ -389,6 +389,37 @@ impl ApiClient {
         self.call_with_key("assets.update_metadata", params, idempotency_key)
     }
 
+    pub fn assets_revert_metadata(
+        &mut self,
+        params: &RevertMetadataParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<UpdateMetadataResult, ClientError> {
+        self.call_with_key("assets.revert_metadata", params, idempotency_key)
+    }
+
+    pub fn assets_review_metadata(
+        &mut self,
+        params: &ReviewMetadataParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<ReviewMetadataResult, ClientError> {
+        self.call_with_key("assets.review_metadata", params, idempotency_key)
+    }
+
+    pub fn collections_list(
+        &mut self,
+        params: &CollectionsListParams,
+    ) -> Result<CollectionsListResult, ClientError> {
+        self.call("collections.list", params)
+    }
+
+    pub fn collections_update(
+        &mut self,
+        params: &CollectionsUpdateParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<CollectionsUpdateResult, ClientError> {
+        self.call_with_key("collections.update", params, idempotency_key)
+    }
+
     pub fn assets_replace_content(
         &mut self,
         params: &ReplaceContentParams,
@@ -447,6 +478,10 @@ impl ApiClient {
 
     pub fn jobs_get(&mut self, params: &GetJobParams) -> Result<JobView, ClientError> {
         self.call("jobs.get", params)
+    }
+
+    pub fn jobs_list(&mut self, params: &JobsListParams) -> Result<JobsListResult, ClientError> {
+        self.call("jobs.list", params)
     }
 
     pub fn analysis_provider_set(
@@ -542,6 +577,73 @@ impl ApiClient {
         params: &AnalysisUsageParams,
     ) -> Result<AnalysisUsageResult, ClientError> {
         self.call("admin.analysis.usage", params)
+    }
+
+    pub fn admin_field_policy_get(
+        &mut self,
+        params: &GetFieldPolicyParams,
+    ) -> Result<FieldPolicy, ClientError> {
+        self.call("admin.field_policy.get", params)
+    }
+
+    pub fn admin_field_policy_list(&mut self) -> Result<FieldPolicyListResult, ClientError> {
+        self.call("admin.field_policy.list", &EmptyParams {})
+    }
+
+    pub fn admin_field_policy_set(
+        &mut self,
+        params: &FieldPolicySetParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<FieldPolicy, ClientError> {
+        self.call_with_key("admin.field_policy.set", params, idempotency_key)
+    }
+
+    pub fn admin_tag_promotion_get(&mut self) -> Result<TagPromotionPolicy, ClientError> {
+        self.call("admin.tag_promotion.get", &EmptyParams {})
+    }
+
+    pub fn admin_tag_promotion_set(
+        &mut self,
+        params: &TagPromotionSetParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<TagPromotionPolicy, ClientError> {
+        self.call_with_key("admin.tag_promotion.set", params, idempotency_key)
+    }
+
+    pub fn admin_tag_promotion_list(
+        &mut self,
+        params: &TagPromotionListParams,
+    ) -> Result<TagPromotionListResult, ClientError> {
+        self.call("admin.tag_promotion.list", params)
+    }
+
+    pub fn admin_tag_promotion_revert(
+        &mut self,
+        params: &TagPromotionRevertParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<TagPromotionRevertResult, ClientError> {
+        self.call_with_key("admin.tag_promotion.revert", params, idempotency_key)
+    }
+
+    pub fn admin_controlled_terms_list(
+        &mut self,
+    ) -> Result<ControlledTermsListResult, ClientError> {
+        self.call("admin.controlled_terms.list", &EmptyParams {})
+    }
+
+    pub fn admin_controlled_terms_set(
+        &mut self,
+        params: &ControlledTermSetParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<ControlledTermSetResult, ClientError> {
+        self.call_with_key("admin.controlled_terms.set", params, idempotency_key)
+    }
+
+    pub fn admin_audit_read(
+        &mut self,
+        params: &AuditReadParams,
+    ) -> Result<AuditReadResult, ClientError> {
+        self.call("admin.audit.read", params)
     }
 }
 

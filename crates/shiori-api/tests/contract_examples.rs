@@ -172,7 +172,7 @@ fn admin_session_and_server_dtos() {
         "api_version": "1",
         "server_version": "0.1.0",
         "library_id": "018f4c2a-0000-7000-8000-0000000000ff",
-        "library_schema_version": 1,
+        "library_schema_version": 11,
         "started_at": "2026-12-17T10:00:00Z",
         "index_generation": 7,
         "derived_paused": false,
@@ -189,7 +189,7 @@ fn admin_session_and_server_dtos() {
             "api_version": "1",
             "server_version": "0.1.0",
             "library_id": "018f4c2a-0000-7000-8000-0000000000ff",
-            "library_schema_version": 1,
+            "library_schema_version": 11,
             "started_at": "2026-12-17T10:00:00Z",
             "index_generation": 0,
             "derived_paused": false,
@@ -704,6 +704,7 @@ fn metadata_trash_restore_and_replace_dtos() {
 
     let update_result: UpdateMetadataResult = roundtrip(json!({
         "dry_run": false,
+        "atomic": false,
         "items": [{
             "asset_id": "018f4c2a-0000-7000-8000-000000000001",
             "ok": true,
@@ -720,6 +721,7 @@ fn metadata_trash_restore_and_replace_dtos() {
 
     let stale: UpdateMetadataResult = roundtrip(json!({
         "dry_run": false,
+        "atomic": false,
         "items": [{
             "asset_id": "018f4c2a-0000-7000-8000-000000000001",
             "ok": false,
@@ -1437,7 +1439,9 @@ fn analysis_provider_settings_policy_and_batch_dtos_roundtrip() {
     let coverage: AnalysisCoverageResult = roundtrip(json!({
         "total_active": 4,
         "authoritative_descriptions": { "covered": 1, "total": 4 },
+        "authoritative_tags": { "covered": 3, "total": 4 },
         "machine_suggestions": { "assets_with_suggestions": 2, "total": 4 },
+        "collection_id": "018f4c2a-0000-7000-8000-0000000000c1",
         "tasks": [{
             "task_kind": "visual_embedding",
             "covered_assets": 1,
@@ -1486,6 +1490,11 @@ fn analysis_provider_settings_policy_and_batch_dtos_roundtrip() {
         }]
     }));
     assert_eq!(coverage.total_active, 4);
+    assert_eq!(coverage.authoritative_tags.covered, 3);
+    assert_eq!(
+        coverage.collection_id.as_deref(),
+        Some("018f4c2a-0000-7000-8000-0000000000c1")
+    );
     assert_eq!(coverage.ocr_partial_sequences.len(), 1);
     assert_eq!(coverage.semantic_partial_sequences.len(), 1);
     assert_eq!(
@@ -1633,4 +1642,770 @@ fn unknown_enum_values_decode_forward_compatibly() {
         serde_json::to_value(known).unwrap(),
         json!({ "kind": "rerank", "field": "score", "detail": "fused=0.01" })
     );
+}
+
+// ---------------------------------------------------------------------------
+// v0.18 metadata write tools. `R22`..`R49` are the contract's JSON examples
+// copied verbatim; `contract_result` checks the whole envelope and that the
+// typed result re-encodes to the documented JSON.
+// ---------------------------------------------------------------------------
+
+fn contract_result<T>(example: &str) -> T
+where
+    T: Serialize + DeserializeOwned,
+{
+    let envelope: Value = serde_json::from_str(example).expect("example must be JSON");
+    let response: ApiResponse = roundtrip(envelope);
+    let result = response.into_result().expect("example must be a success");
+    let parsed: T =
+        serde_json::from_value(result.clone()).expect("example result must deserialize");
+    assert_eq!(
+        serde_json::to_value(&parsed).expect("typed result must serialize"),
+        result,
+        "typed result must re-encode to the documented JSON"
+    );
+    parsed
+}
+
+fn contract_error(example: &str) -> ApiError {
+    let envelope: Value = serde_json::from_str(example).expect("example must be JSON");
+    let response: ApiResponse = roundtrip(envelope);
+    response
+        .into_result()
+        .expect_err("example must be a failure")
+}
+
+const R22: &str = r#"{"protocol_version":"1","id":"r22","ok":true,"result":{"items":[{"asset_id":"018f4c2a-0000-7000-8000-000000000001","ok":true,"asset":{"asset_id":"018f4c2a-0000-7000-8000-000000000001","asset_class":"frame_sequence","lifecycle":{"status":"active"},"placement":{"path":"/"},"current_version_id":"018f4c2a-0000-7000-8000-000000000002","selected_version_id":"018f4c2a-0000-7000-8000-000000000002","metadata_revision":1,"metadata":{"revision":1,"fields":{"title":"向上爆发","summary":"灰白能量从下向上展开的序列","description":"向上爆发系列，灰白能量从底部向上展开。","tags":["向上爆发","灰白","爆发"]},"field_sources":{"title":{"kind":"import","written_at":"2026-12-17T10:00:00Z","review_status":"accepted"},"summary":{"kind":"import","written_at":"2026-12-17T10:00:00Z","review_status":"accepted"},"description":{"kind":"import","written_at":"2026-12-17T10:00:00Z","review_status":"accepted"},"tags":{"kind":"import","written_at":"2026-12-17T10:00:00Z","review_status":"accepted"}},"history":[{"revision":1,"at":"2026-12-17T10:00:00Z","source":{"kind":"import","written_at":"2026-12-17T10:00:00Z","review_status":"accepted"},"changes":[{"field":"title","before":null,"after":"向上爆发"},{"field":"tags","before":null,"after":["向上爆发","灰白","爆发"]}]}]},"version":{"version_id":"018f4c2a-0000-7000-8000-000000000002","asset_id":"018f4c2a-0000-7000-8000-000000000001","version_number":1,"origin":"import","created_at":"2026-12-17T10:00:00Z","created_by":{"kind":"human","principal_id":"local-admin"},"file_refs":[{"role":"primary","name":"upward_burst.png","mime":"image/png","blob_sha256":"04ca6e555d6d28bd91d495009749d285cbee2feec8c493b37243e36abdf3907d","size_bytes":5347}],"technical_facts":{"mime":"image/png","size_bytes":5347,"sha256":"04ca6e555d6d28bd91d495009749d285cbee2feec8c493b37243e36abdf3907d","source_width":256,"source_height":128,"has_alpha_channel":true,"total_pixel_count":32768,"transparent_pixel_count":30402,"is_fully_opaque":false},"frame_map":{"mode":"grid","grid":{"columns":4,"rows":2,"origin":[0,0],"cell":[64,64],"gap":[0,0],"order":"row_major"},"frames":[{"key":"f00","index":0,"source_file":"primary","rect":{"x":0,"y":0,"width":64,"height":64},"empty":false},{"key":"f04","index":4,"source_file":"primary","rect":{"x":0,"y":64,"width":64,"height":64},"empty":false},{"key":"f07","index":7,"source_file":"primary","rect":{"x":192,"y":64,"width":64,"height":64},"empty":true}]},"sequences":[{"name":"default","frames":["f00","f01","f02","f03","f04","f05","f06"],"fps":12.0,"loop":false}],"default_sequence":"default","frame_structure_summary":{"mode":"grid","slot_count":8,"empty_slot_count":1,"cell_width":64,"cell_height":64,"playback_frame_count":7,"fps":12.0,"loop":false,"default_sequence":"default"}},"created_at":"2026-12-17T10:00:00Z","updated_at":"2026-12-17T10:00:00Z"}}],"success_count":1,"failure_count":0,"status":"succeeded"}}"#;
+const R23: &str = r#"{"protocol_version":"1","id":"r23","ok":true,"result":{"items":[{"asset_id":"018f4c2a-0000-7000-8000-000000000099","ok":false,"error":{"code":"not_found","message":"resource not found","retryable":false,"details":{}}}],"success_count":0,"failure_count":1,"status":"failed"}}"#;
+const R24: &str = r#"{"protocol_version":"1","id":"r24","ok":true,"result":{"dry_run":true,"atomic":false,"items":[{"asset_id":"018f4c2a-0000-7000-8000-000000000001","ok":true,"applied":false,"status":"would_update","changed_fields":["title"],"metadata_revision":1}],"success_count":1,"failure_count":0,"status":"succeeded"}}"#;
+const R24B: &str = r#"{"protocol_version":"1","id":"r24b","ok":true,"result":{"dry_run":true,"atomic":false,"items":[{"asset_id":"018f4c2a-0000-7000-8000-000000000001","ok":true,"applied":false,"status":"would_update","changed_fields":["description"],"skipped_fields":["summary"],"metadata_revision":1}],"success_count":1,"failure_count":0,"status":"succeeded"}}"#;
+const R25: &str = r#"{"protocol_version":"1","id":"r25","ok":true,"result":{"dry_run":false,"atomic":false,"items":[{"asset_id":"018f4c2a-0000-7000-8000-000000000001","ok":false,"error":{"code":"stale_revision","message":"metadata revision changed","retryable":false,"details":{"current":{"metadata_revision":3,"metadata":{"revision":3,"fields":{"title":"人工标题"}}}}},"applied":false,"status":"failed","changed_fields":[]}],"success_count":0,"failure_count":1,"status":"failed"}}"#;
+const R25B: &str = r#"{"protocol_version":"1","id":"r25b","ok":true,"result":{"dry_run":false,"atomic":false,"items":[{"asset_id":"018f4c2a-0000-7000-8000-000000000001","ok":false,"error":{"code":"conflict","message":"field value written by a human cannot be overwritten by an AI session","retryable":false,"details":{"reason":"human_value_protected","fields":["description"]}},"applied":false,"status":"failed","changed_fields":[]}],"success_count":0,"failure_count":1,"status":"failed"}}"#;
+const R25C: &str = r#"{"protocol_version":"1","id":"r25c","ok":false,"error":{"code":"conflict","message":"atomic batch aborted","retryable":false,"details":{"reason":"atomic_batch_aborted","failures":[{"item_index":1,"asset_id":"018f4c2a-0000-7000-8000-000000000002","error":{"code":"out_of_scope","message":"field is restricted by policy","retryable":false,"details":{"field":"notes","reason":"field_restricted","allowed_kinds":["human"]}}},{"item_index":2,"asset_id":"018f4c2a-0000-7000-8000-000000000003","error":{"code":"stale_revision","message":"metadata revision changed","retryable":false,"details":{"current":{"metadata_revision":4,"metadata":{"revision":4,"fields":{}}}}}}]}}}"#;
+const R41B: &str = r#"{"protocol_version":"1","id":"r41b","ok":true,"result":{"jobs":[{"job_id":"018f4c2a-0000-7000-8000-0000000000bb","kind":"import_commit","status":"partial","created_at":"2026-12-17T10:01:00Z","started_at":"2026-12-17T10:01:01Z","finished_at":"2026-12-17T10:01:02Z","attempts":1,"progress":{"completed":2,"total":2},"owner":{"kind":"admin"},"library_visible":true}],"has_more":false}}"#;
+const R42: &str = r#"{"protocol_version":"1","id":"r42","ok":true,"result":{"dry_run":false,"atomic":false,"items":[{"asset_id":"018f4c2a-0000-7000-8000-000000000001","ok":true,"applied":true,"status":"updated","changed_fields":["tags"],"metadata_revision":4}],"success_count":1,"failure_count":0,"status":"succeeded"}}"#;
+const R43: &str = r#"{"protocol_version":"1","id":"r43","ok":true,"result":{"dry_run":false,"atomic":false,"items":[{"asset_id":"018f4c2a-0000-7000-8000-000000000001","ok":true,"applied":true,"status":"reviewed","fields":["description","tags"],"metadata_revision":3}],"success_count":1,"failure_count":0,"status":"succeeded"}}"#;
+const R44: &str = r#"{"protocol_version":"1","id":"r44","ok":true,"result":{"field":"notes","mode":"restricted","allowed_kinds":["human"],"updated_at":"2026-12-19T10:00:00Z"}}"#;
+const R45: &str = r#"{"protocol_version":"1","id":"r45","ok":true,"result":{"dry_run":false,"atomic":false,"status":"succeeded","success_count":2,"failure_count":0,"operations":[{"index":0,"op":"create","ok":true,"collection_id":"018f4c2a-0000-7000-8000-0000000000c1","revision":1,"status":"applied"},{"index":1,"op":"add_members","ok":true,"collection_id":"018f4c2a-0000-7000-8000-0000000000c1","revision":2,"status":"applied","added":["018f4c2a-0000-7000-8000-000000000001","018f4c2a-0000-7000-8000-000000000002"]}]}}"#;
+const R46: &str = r#"{"protocol_version":"1","id":"r46","ok":true,"result":{"dry_run":false,"atomic":false,"status":"failed","success_count":0,"failure_count":1,"operations":[{"index":0,"op":"create","ok":false,"status":"failed","error":{"code":"conflict","message":"collection name already exists","retryable":false,"details":{"reason":"collection_name_exists","current":{"collection_id":"018f4c2a-0000-7000-8000-0000000000c1","revision":1,"name":"特效"}}}}]}}"#;
+const R47: &str = r#"{"protocol_version":"1","id":"r47","ok":true,"result":{"enabled":true,"min_confidence":0.8,"updated_at":"2026-12-19T10:00:00Z"}}"#;
+const R48: &str = r#"{"protocol_version":"1","id":"r48","ok":true,"result":{"term":{"canonical":"受击反馈","aliases":["hit feedback","impact feedback"]}}}"#;
+const R49: &str = r#"{"protocol_version":"1","id":"r49","ok":true,"result":{"events":[{"seq":12,"at":"2026-12-17T10:05:00Z","principal":{"kind":"ai","id":"agent-claude"},"session_id":"018f4c2a-0000-7000-8000-0000000000aa","adapter":"mcp","request_id":"req-7","command":"assets.update_metadata","resource":"asset:018f4c2a-0000-7000-8000-000000000001","result":"ok","detail":{"previous_metadata_revision":1,"metadata_revision":2,"changed_fields":["description"]}}],"next_seq":12,"has_more":false}}"#;
+
+#[test]
+fn contract_assets_get_examples() {
+    let get: AssetsGetResult = contract_result(R22);
+    let asset = get.items[0].asset.as_ref().expect("asset");
+    assert_eq!(asset.metadata_revision, 1);
+    assert!(asset.metadata.fields.relations.is_empty());
+    assert!(asset.metadata.fields.collections.is_empty());
+    // Core normalizes rows written before review tracking, so the contract
+    // example always carries an explicit status.
+    assert_eq!(
+        asset.metadata.field_sources["title"].review_status,
+        Some(ReviewStatus::Accepted)
+    );
+    assert_eq!(
+        asset.metadata.history[0].source.review_status,
+        Some(ReviewStatus::Accepted)
+    );
+
+    let missing: AssetsGetResult = contract_result(R23);
+    assert_eq!(
+        missing.items[0].error.as_ref().map(|error| error.code),
+        Some(ErrorCode::NotFound)
+    );
+
+    let params: AssetsGetParams = roundtrip(json!({
+        "items": [{ "asset_id": "018f4c2a-0000-7000-8000-000000000001" }],
+        "include_suggestions": true
+    }));
+    assert_eq!(params.include_suggestions, Some(true));
+}
+
+#[test]
+fn machine_suggestions_dto() {
+    let get: AssetsGetResult = roundtrip(json!({
+        "items": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "ok": true,
+            "suggestions": {
+                "semantic": {
+                    "summary": "灰白能量从下向上展开",
+                    "description": "长序列分段聚合结果",
+                    "tags": ["向上爆发", "灰白"],
+                    "applicable_scenes": ["受击"],
+                    "avoid_scenes": [],
+                    "stage_hints": { "start_frame": "f00", "peak_frame": 4 },
+                    "confidence": 0.87,
+                    "coverage": "partial",
+                    "frames_seen": ["f00", "f01", "f04"]
+                },
+                "source": {
+                    "provider_id": "stub",
+                    "model": "vision-model",
+                    "model_version": "2026-01",
+                    "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                },
+                "ocr_frame_count": 3
+            }
+        }],
+        "success_count": 1,
+        "failure_count": 0,
+        "status": "succeeded"
+    }));
+    let suggestions = get.items[0].suggestions.as_ref().expect("suggestions");
+    let semantic = suggestions.semantic.as_ref().expect("semantic");
+    assert_eq!(semantic.coverage, SuggestionCoverageState::Partial);
+    assert_eq!(
+        semantic
+            .stage_hints
+            .as_ref()
+            .expect("stage hints")
+            .peak_frame,
+        Some(StageHint::Label(4))
+    );
+    assert_eq!(suggestions.ocr_frame_count, Some(3));
+    assert_eq!(
+        suggestions.source.as_ref().expect("source").model,
+        "vision-model"
+    );
+
+    // A full-coverage suggestion may omit every optional key.
+    let minimal: MachineSuggestions = roundtrip(json!({
+        "semantic": {
+            "tags": [],
+            "applicable_scenes": [],
+            "avoid_scenes": [],
+            "coverage": "full",
+            "frames_seen": ["f00"]
+        }
+    }));
+    assert_eq!(
+        minimal.semantic.expect("semantic").coverage,
+        SuggestionCoverageState::Full
+    );
+    assert!(minimal.source.is_none());
+    assert_eq!(
+        serde_json::to_value(StageHints {
+            start_frame: Some(StageHint::FrameKey("f00".to_string())),
+            peak_frame: Some(StageHint::Label(3)),
+            fade_frame: None,
+        })
+        .unwrap(),
+        json!({ "start_frame": "f00", "peak_frame": 3 })
+    );
+}
+
+#[test]
+fn relation_and_collection_fields_in_metadata() {
+    let fields: MetadataFields = roundtrip(json!({
+        "title": "向上爆发",
+        "tags": ["向上爆发"],
+        "relations": [
+            { "kind": "alternative_to", "asset_id": "018f4c2a-0000-7000-8000-000000000002" },
+            { "kind": "variant_of", "asset_id": "018f4c2a-0000-7000-8000-000000000003" }
+        ],
+        "collections": ["018f4c2a-0000-7000-8000-0000000000c1"]
+    }));
+    assert_eq!(fields.relations[1].kind, RelationKind::VariantOf);
+    assert_eq!(
+        fields.collections,
+        vec!["018f4c2a-0000-7000-8000-0000000000c1".to_string()]
+    );
+    assert_eq!(
+        serde_json::to_value(MetadataFields::default()).unwrap(),
+        json!({})
+    );
+
+    for (kind, text) in [
+        (RelationKind::VariantOf, "variant_of"),
+        (RelationKind::AlternativeTo, "alternative_to"),
+        (RelationKind::References, "references"),
+        (RelationKind::DerivedFrom, "derived_from"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(text));
+        assert_eq!(kind.as_str(), text);
+    }
+    let future: RelationRef =
+        serde_json::from_value(json!({ "kind": "future_kind", "asset_id": "a" }))
+            .expect("unknown relation kind must decode");
+    assert_eq!(future.kind, RelationKind::Unknown);
+    assert_eq!(future.kind.as_str(), "unknown");
+}
+
+#[test]
+fn field_source_review_fields() {
+    let promoted: FieldSource = roundtrip(json!({
+        "kind": "system",
+        "written_at": "2026-12-19T10:00:00Z",
+        "policy": "tag_promotion",
+        "promotion_batch": "auto",
+        "based_on_version_id": "018f4c2a-0000-7000-8000-000000000002",
+        "review_status": "unreviewed"
+    }));
+    assert_eq!(promoted.review_status, Some(ReviewStatus::Unreviewed));
+    assert_eq!(promoted.promotion_batch.as_deref(), Some("auto"));
+
+    let accepted: FieldSource = roundtrip(json!({
+        "kind": "ai",
+        "principal_id": "agent-claude",
+        "session_id": "018f4c2a-0000-7000-8000-0000000000aa",
+        "adapter": "mcp",
+        "written_at": "2026-12-19T10:00:00Z",
+        "review_status": "accepted",
+        "reviewed_at": "2026-12-19T10:05:00Z",
+        "reviewer_id": "local-admin"
+    }));
+    assert_eq!(accepted.reviewer_id.as_deref(), Some("local-admin"));
+
+    // Rows persisted before review tracking decode without the new keys and
+    // stay identical when re-encoded.
+    let legacy: FieldSource = serde_json::from_value(json!({
+        "kind": "import",
+        "written_at": "2026-12-17T10:00:00Z"
+    }))
+    .expect("legacy field source must decode");
+    assert_eq!(legacy.review_status, None);
+    assert_eq!(legacy.policy, None);
+    assert_eq!(
+        serde_json::to_value(legacy).unwrap(),
+        json!({ "kind": "import", "written_at": "2026-12-17T10:00:00Z" })
+    );
+
+    // An unrecognized status decodes to the sentinel, which re-encodes as
+    // `unknown` rather than echoing the foreign value.
+    let future: FieldSource = serde_json::from_value(json!({
+        "kind": "ai",
+        "written_at": "2026-12-19T10:00:00Z",
+        "review_status": "future_state"
+    }))
+    .expect("unknown review status must decode");
+    assert_eq!(future.review_status, Some(ReviewStatus::Unknown));
+    for (status, text) in [
+        (ReviewStatus::Unreviewed, "unreviewed"),
+        (ReviewStatus::Accepted, "accepted"),
+    ] {
+        assert_eq!(serde_json::to_value(status).unwrap(), json!(text));
+        assert_eq!(status.as_str(), text);
+    }
+}
+
+#[test]
+fn contract_update_metadata_examples() {
+    let preview: UpdateMetadataResult = contract_result(R24);
+    assert!(!preview.atomic);
+    assert_eq!(
+        preview.items[0].status,
+        UpdateMetadataItemStatus::WouldUpdate
+    );
+    assert!(preview.items[0].skipped_fields.is_empty());
+
+    let fill_missing: UpdateMetadataResult = contract_result(R24B);
+    assert_eq!(
+        fill_missing.items[0].skipped_fields,
+        vec!["summary".to_string()]
+    );
+    assert_eq!(
+        fill_missing.items[0].changed_fields,
+        vec!["description".to_string()]
+    );
+
+    let stale: UpdateMetadataResult = contract_result(R25);
+    assert_eq!(
+        stale.items[0].error.as_ref().unwrap().code,
+        ErrorCode::StaleRevision
+    );
+
+    let protected: UpdateMetadataResult = contract_result(R25B);
+    assert_eq!(
+        protected.items[0].error.as_ref().unwrap().details["fields"],
+        json!(["description"])
+    );
+
+    let aborted = contract_error(R25C);
+    assert_eq!(aborted.code, ErrorCode::Conflict);
+    assert_eq!(aborted.details["reason"], json!("atomic_batch_aborted"));
+    let failures = aborted.details["failures"].as_array().expect("failures");
+    assert_eq!(failures.len(), 2);
+    assert_eq!(failures[0]["item_index"], json!(1));
+
+    let params: UpdateMetadataParams = roundtrip(json!({
+        "dry_run": true,
+        "atomic": true,
+        "items": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "expected_metadata_revision": 1,
+            "mode": "fill_missing",
+            "patch": {
+                "title": "灰白向上爆发",
+                "tags_add": ["向上爆发"],
+                "tags_remove": ["能量"],
+                "relations_add": [{ "kind": "variant_of", "asset_id": "018f4c2a-0000-7000-8000-000000000002" }],
+                "relations_remove": [{ "kind": "references", "asset_id": "018f4c2a-0000-7000-8000-000000000003" }]
+            }
+        }]
+    }));
+    assert_eq!(params.atomic, Some(true));
+    assert_eq!(params.items[0].mode, Some(MetadataUpdateMode::FillMissing));
+    assert!(params.items[0].patch.unknown.is_empty());
+    let relation = &params.items[0].patch.relations_add.as_ref().unwrap()[0];
+    assert_eq!(relation.kind, RelationKind::VariantOf);
+    assert_eq!(
+        serde_json::to_value(MetadataUpdateMode::Merge).unwrap(),
+        json!("merge")
+    );
+    assert_eq!(MetadataUpdateMode::default(), MetadataUpdateMode::Merge);
+
+    // `collections` is not a patch field, so it stays in `unknown` for Core
+    // to reject as read-only.
+    let read_only: MetadataPatch = roundtrip(json!({
+        "collections": ["018f4c2a-0000-7000-8000-0000000000c1"]
+    }));
+    assert_eq!(read_only.unknown.len(), 1);
+    assert!(read_only.relations_add.is_none());
+}
+
+#[test]
+fn contract_revert_and_review_examples() {
+    let reverted: UpdateMetadataResult = contract_result(R42);
+    assert!(!reverted.atomic);
+    assert_eq!(reverted.items[0].status, UpdateMetadataItemStatus::Updated);
+    assert_eq!(reverted.items[0].changed_fields, vec!["tags".to_string()]);
+
+    let params: RevertMetadataParams = roundtrip(json!({
+        "dry_run": true,
+        "atomic": false,
+        "items": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "expected_metadata_revision": 4,
+            "to_revision": 2,
+            "fields": ["tags", "relations"]
+        }]
+    }));
+    assert_eq!(params.items[0].to_revision, 2);
+    assert_eq!(params.items[0].fields.as_ref().unwrap().len(), 2);
+    let everything: RevertMetadataParams = roundtrip(json!({
+        "items": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "expected_metadata_revision": 4,
+            "to_revision": 1
+        }]
+    }));
+    assert_eq!(everything.items[0].fields, None);
+
+    let reviewed: ReviewMetadataResult = contract_result(R43);
+    assert!(!reviewed.atomic);
+    assert_eq!(reviewed.items[0].status, ReviewItemStatus::Reviewed);
+    assert!(reviewed.items[0].applied);
+    assert_eq!(
+        reviewed.items[0].fields,
+        vec!["description".to_string(), "tags".to_string()]
+    );
+    assert_eq!(reviewed.items[0].metadata_revision, Some(3));
+    let review_params: ReviewMetadataParams = roundtrip(json!({
+        "dry_run": true,
+        "items": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "expected_metadata_revision": 3,
+            "fields": ["description", "tags"]
+        }]
+    }));
+    assert_eq!(review_params.items[0].fields.len(), 2);
+    assert_eq!(review_params.atomic, None);
+}
+
+#[test]
+fn contract_collections_examples() {
+    let list_params: CollectionsListParams = roundtrip(json!({
+        "collection_ids": ["018f4c2a-0000-7000-8000-0000000000c1"]
+    }));
+    assert_eq!(list_params.collection_ids.as_ref().unwrap().len(), 1);
+    let _: CollectionsListResult = roundtrip(json!({
+        "collections": [{
+            "collection_id": "018f4c2a-0000-7000-8000-0000000000c1",
+            "name": "受击反馈",
+            "description": "受击与爆发特效",
+            "revision": 2,
+            "member_count": 2,
+            "created_at": "2026-12-19T10:00:00Z",
+            "updated_at": "2026-12-19T10:00:05Z"
+        }]
+    }));
+
+    let updated: CollectionsUpdateResult = contract_result(R45);
+    assert_eq!(updated.operations.len(), 2);
+    assert_eq!(
+        updated.operations[1].op,
+        CollectionOperationKind::AddMembers
+    );
+    assert_eq!(updated.operations[1].revision, Some(2));
+    assert_eq!(updated.operations[1].added.len(), 2);
+    assert!(updated.operations[0].error.is_none());
+
+    let conflict: CollectionsUpdateResult = contract_result(R46);
+    let failed = &conflict.operations[0];
+    assert!(!failed.ok);
+    assert_eq!(failed.status, CollectionOperationStatus::Failed);
+    assert_eq!(failed.error.as_ref().unwrap().code, ErrorCode::Conflict);
+
+    let params: CollectionsUpdateParams = roundtrip(json!({
+        "dry_run": true,
+        "atomic": false,
+        "operations": [
+            { "op": "create", "name": "受击反馈", "description": "受击与爆发特效" },
+            { "op": "rename", "collection_id": "018f4c2a-0000-7000-8000-0000000000c1", "expected_revision": 1, "name": "受击" },
+            { "op": "delete", "collection_id": "018f4c2a-0000-7000-8000-0000000000c1", "expected_revision": 2 },
+            { "op": "add_members", "collection_id": "018f4c2a-0000-7000-8000-0000000000c1", "asset_ids": ["018f4c2a-0000-7000-8000-000000000001", "018f4c2a-0000-7000-8000-000000000002"] },
+            { "op": "remove_members", "collection_id": "018f4c2a-0000-7000-8000-0000000000c1", "asset_ids": ["018f4c2a-0000-7000-8000-000000000002"] }
+        ]
+    }));
+    for (kind, text) in [
+        (CollectionOperationKind::Create, "create"),
+        (CollectionOperationKind::Rename, "rename"),
+        (CollectionOperationKind::Delete, "delete"),
+        (CollectionOperationKind::AddMembers, "add_members"),
+        (CollectionOperationKind::RemoveMembers, "remove_members"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(text));
+    }
+    let kinds: Vec<CollectionOperationKind> = params
+        .operations
+        .iter()
+        .map(|operation| operation.kind())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            CollectionOperationKind::Create,
+            CollectionOperationKind::Rename,
+            CollectionOperationKind::Delete,
+            CollectionOperationKind::AddMembers,
+            CollectionOperationKind::RemoveMembers,
+        ]
+    );
+    assert!(matches!(
+        &params.operations[1],
+        CollectionOperation::Rename { name, description: None, .. } if name.as_deref() == Some("受击")
+    ));
+    assert!(matches!(
+        &params.operations[4],
+        CollectionOperation::RemoveMembers { asset_ids, .. } if asset_ids.len() == 1
+    ));
+
+    // Each op accepts only its own keys, and the op tag is a closed set.
+    for invalid in [
+        json!({ "op": "create", "name": "x", "collection_id": "018f4c2a-0000-7000-8000-0000000000c1" }),
+        json!({ "op": "delete", "collection_id": "018f4c2a-0000-7000-8000-0000000000c1", "asset_ids": [] }),
+        json!({ "op": "add_members", "collection_id": "018f4c2a-0000-7000-8000-0000000000c1" }),
+        json!({ "op": "merge", "collection_id": "018f4c2a-0000-7000-8000-0000000000c1" }),
+        json!({ "name": "no op tag" }),
+    ] {
+        assert!(
+            serde_json::from_value::<CollectionOperation>(invalid.clone()).is_err(),
+            "{invalid} must be rejected"
+        );
+    }
+
+    let partial: CollectionsUpdateResult = roundtrip(json!({
+        "dry_run": false,
+        "atomic": false,
+        "status": "partial",
+        "success_count": 1,
+        "failure_count": 0,
+        "operations": [{
+            "index": 0,
+            "op": "add_members",
+            "ok": true,
+            "collection_id": "018f4c2a-0000-7000-8000-0000000000c1",
+            "revision": 3,
+            "status": "partial",
+            "added": ["018f4c2a-0000-7000-8000-000000000001"],
+            "unchanged": ["018f4c2a-0000-7000-8000-000000000002"],
+            "failed": [{
+                "asset_id": "018f4c2a-0000-7000-8000-000000000099",
+                "error": { "code": "not_found", "message": "resource not found", "retryable": false, "details": {} }
+            }]
+        }]
+    }));
+    let operation = &partial.operations[0];
+    assert_eq!(operation.status, CollectionOperationStatus::Partial);
+    assert_eq!(operation.failed[0].error.code, ErrorCode::NotFound);
+}
+
+#[test]
+fn contract_field_policy_examples() {
+    let notes: FieldPolicy = contract_result(R44);
+    assert_eq!(notes.mode, FieldPolicyMode::Restricted);
+    assert_eq!(notes.allowed_kinds, vec![FieldSourceKind::Human]);
+    let _: FieldPolicyListResult = roundtrip(json!({
+        "policies": [
+            { "field": "title", "mode": "open", "allowed_kinds": [], "updated_at": "2026-12-19T10:00:00Z" }
+        ]
+    }));
+    let _: GetFieldPolicyParams = roundtrip(json!({ "field": "notes" }));
+    let restricted: FieldPolicySetParams = roundtrip(json!({
+        "field": "notes",
+        "mode": "restricted",
+        "allowed_kinds": ["ai", "human"]
+    }));
+    assert_eq!(restricted.allowed_kinds.as_ref().unwrap().len(), 2);
+    let open: FieldPolicySetParams = roundtrip(json!({ "field": "title", "mode": "open" }));
+    assert_eq!(open.allowed_kinds, None);
+}
+
+#[test]
+fn contract_tag_promotion_examples() {
+    let policy: TagPromotionPolicy = contract_result(R47);
+    assert!(policy.enabled);
+    assert_eq!(policy.min_confidence, 0.8);
+    let set: TagPromotionSetParams = roundtrip(json!({ "enabled": false }));
+    assert_eq!(set.min_confidence, None);
+    let list_params: TagPromotionListParams = roundtrip(json!({ "batch_key": "auto" }));
+    assert_eq!(list_params.asset_id, None);
+
+    let promotions: TagPromotionListResult = roundtrip(json!({
+        "promotions": [
+            {
+                "promotion_id": 1,
+                "batch_key": "auto",
+                "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+                "version_id": "018f4c2a-0000-7000-8000-000000000002",
+                "from_revision": 1,
+                "to_revision": 2,
+                "tags": ["受击反馈"],
+                "provider_id": "stub",
+                "model": "vision-model",
+                "model_version": "2026-01",
+                "created_at": "2026-12-19T10:00:00Z",
+                "reverted_at": "2026-12-19T11:00:00Z"
+            },
+            {
+                "promotion_id": 2,
+                "batch_key": "018f4c2a-0000-7000-8000-0000000000bb",
+                "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+                "version_id": "018f4c2a-0000-7000-8000-000000000002",
+                "from_revision": 3,
+                "to_revision": 4,
+                "tags": ["起手"],
+                "provider_id": "stub",
+                "model": "vision-model",
+                "model_version": "2026-01",
+                "created_at": "2026-12-19T12:00:00Z"
+            }
+        ]
+    }));
+    assert!(promotions.promotions[1].reverted_at.is_none());
+
+    let _: TagPromotionRevertParams = roundtrip(json!({ "batch_key": "auto", "dry_run": true }));
+    let reverted: TagPromotionRevertResult = roundtrip(json!({
+        "batch_key": "auto",
+        "dry_run": false,
+        "items": [
+            {
+                "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+                "ok": true,
+                "applied": true,
+                "status": "reverted",
+                "removed_tags": ["受击反馈"],
+                "metadata_revision": 5
+            },
+            {
+                "asset_id": "018f4c2a-0000-7000-8000-000000000002",
+                "ok": true,
+                "applied": false,
+                "status": "unchanged",
+                "removed_tags": []
+            },
+            {
+                "asset_id": "018f4c2a-0000-7000-8000-000000000003",
+                "ok": false,
+                "error": { "code": "not_found", "message": "resource not found", "retryable": false, "details": {} },
+                "applied": false,
+                "status": "failed",
+                "removed_tags": []
+            }
+        ],
+        "success_count": 2,
+        "failure_count": 1,
+        "status": "partial"
+    }));
+    assert_eq!(
+        reverted.items[0].status,
+        TagPromotionRevertItemStatus::Reverted
+    );
+    assert_eq!(
+        reverted.items[2].status,
+        TagPromotionRevertItemStatus::Failed
+    );
+    assert_eq!(
+        serde_json::to_value(TagPromotionRevertItemStatus::WouldRevert).unwrap(),
+        json!("would_revert")
+    );
+}
+
+#[test]
+fn contract_controlled_terms_examples() {
+    let set: ControlledTermSetResult = contract_result(R48);
+    assert_eq!(set.term.canonical, "受击反馈");
+    assert_eq!(
+        set.term.aliases,
+        vec!["hit feedback".to_string(), "impact feedback".to_string()]
+    );
+    let _: ControlledTermsListResult = roundtrip(json!({
+        "terms": [
+            { "canonical": "受击反馈", "aliases": [] },
+            { "canonical": "向上爆发", "aliases": ["upward burst"] }
+        ]
+    }));
+    let params: ControlledTermSetParams = roundtrip(json!({
+        "canonical": "受击反馈",
+        "aliases": ["hit feedback"]
+    }));
+    assert_eq!(params.aliases.len(), 1);
+}
+
+#[test]
+fn contract_audit_read_examples() {
+    let audit: AuditReadResult = contract_result(R49);
+    let event = &audit.events[0];
+    assert_eq!(event.principal.as_ref().unwrap().kind, ActorKind::Ai);
+    assert_eq!(event.result, AuditOutcome::Ok);
+    assert_eq!(event.detail["metadata_revision"], json!(2));
+
+    let params: AuditReadParams = roundtrip(json!({
+        "after_seq": 12,
+        "limit": 500,
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "session_id": "018f4c2a-0000-7000-8000-0000000000aa",
+        "command": "assets.update_metadata",
+        "result": "error"
+    }));
+    assert_eq!(params.result, Some(AuditOutcome::Error));
+    assert_eq!(DEFAULT_AUDIT_READ_LIMIT, 100);
+    assert_eq!(MAX_AUDIT_READ_LIMIT, 500);
+
+    let failed: AuditReadResult = serde_json::from_value(json!({
+        "events": [{
+            "seq": 13,
+            "at": "2026-12-17T10:05:01Z",
+            "principal": { "kind": "system", "id": "system" },
+            "command": "metadata.tag_promotion",
+            "resource": "asset:018f4c2a-0000-7000-8000-000000000001",
+            "result": "future_outcome",
+            "error_code": "conflict",
+            "detail": { "reason": "atomic_batch_aborted" }
+        }],
+        "next_seq": 12,
+        "has_more": false
+    }))
+    .expect("unknown audit outcome must decode");
+    assert_eq!(failed.events[0].result, AuditOutcome::Unknown);
+    assert_eq!(failed.events[0].result.as_str(), "unknown");
+    assert_eq!(failed.events[0].error_code, Some(ErrorCode::Conflict));
+    assert_eq!(
+        failed.events[0].principal.as_ref().unwrap().kind,
+        ActorKind::System
+    );
+}
+
+#[test]
+fn contract_jobs_list_examples() {
+    let jobs: JobsListResult = contract_result(R41B);
+    assert_eq!(jobs.jobs.len(), 1);
+    assert!(!jobs.has_more);
+    assert!(jobs.next_cursor.is_none());
+    assert_eq!(jobs.jobs[0].kind, JobKind::ImportCommit);
+    let summary = serde_json::to_value(&jobs.jobs[0]).unwrap();
+    assert!(summary.get("result").is_none());
+    assert!(summary.get("error").is_none());
+
+    let params: JobsListParams = roundtrip(json!({
+        "status": "running",
+        "kind": "analysis_batch",
+        "limit": 200,
+        "cursor": "opaque"
+    }));
+    assert_eq!(params.status, Some(JobStatus::Running));
+    let default: JobsListParams = serde_json::from_value(json!({})).expect("all filters optional");
+    assert_eq!(default.kind, None);
+    assert_eq!(DEFAULT_JOBS_LIST_LIMIT, 50);
+    assert_eq!(MAX_JOBS_LIST_LIMIT, 200);
+}
+
+#[test]
+fn search_and_analysis_scope_dtos() {
+    let params: SearchParams = roundtrip(json!({
+        "query": "",
+        "filters": {
+            "missing_fields": ["relations", "collections"],
+            "collection_ids": ["018f4c2a-0000-7000-8000-0000000000c1"],
+            "series": "向上爆发"
+        }
+    }));
+    assert_eq!(params.filters.series.as_deref(), Some("向上爆发"));
+    assert_eq!(params.filters.collection_ids.as_ref().unwrap().len(), 1);
+
+    let mut card: SearchCard = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "version_id": "018f4c2a-0000-7000-8000-000000000002",
+        "asset_class": "frame_sequence",
+        "title": "向上爆发",
+        "series": "向上爆发",
+        "tags": ["向上爆发"],
+        "relations": [
+            { "kind": "alternative_to", "asset_id": "018f4c2a-0000-7000-8000-000000000002" },
+            { "kind": "variant_of", "asset_id": "018f4c2a-0000-7000-8000-000000000003" }
+        ],
+        "facts": {
+            "source_width": 256,
+            "source_height": 128,
+            "cell_width": 64,
+            "cell_height": 64,
+            "frame_structure_mode": "grid",
+            "slot_count": 8,
+            "empty_slot_count": 1,
+            "has_alpha_channel": true,
+            "transparent_pixel_count": 30402,
+            "is_fully_opaque": false
+        },
+        "reasons": [],
+        "processing": { "previews": "ready", "search_index": "ready", "derived_paused": false }
+    }));
+    assert_eq!(card.series.as_deref(), Some("向上爆发"));
+    assert_eq!(card.relations.len(), 2);
+    // Cards without a series or relations omit both keys.
+    card.series = None;
+    card.relations.clear();
+    let encoded = serde_json::to_value(&card).unwrap();
+    assert!(encoded.get("series").is_none());
+    assert!(encoded.get("relations").is_none());
+
+    let by_collection: AnalysisBatchParams = roundtrip(json!({
+        "task_kind": "semantic_analysis",
+        "collection_id": "018f4c2a-0000-7000-8000-0000000000c1",
+        "retry_failed": false
+    }));
+    assert_eq!(
+        by_collection.collection_id.as_deref(),
+        Some("018f4c2a-0000-7000-8000-0000000000c1")
+    );
+    assert_eq!(by_collection.asset_class, None);
+    let _: AnalysisBatchParams =
+        roundtrip(json!({ "task_kind": "ocr", "asset_class": "static_image" }));
+    let _: AnalysisCoverageParams = roundtrip(json!({
+        "asset_ids": ["018f4c2a-0000-7000-8000-000000000001"],
+        "collection_id": "018f4c2a-0000-7000-8000-0000000000c1"
+    }));
+    let minimal: AnalysisCoverageResult = roundtrip(json!({
+        "total_active": 0,
+        "authoritative_descriptions": { "covered": 0, "total": 0 },
+        "authoritative_tags": { "covered": 0, "total": 0 },
+        "machine_suggestions": { "assets_with_suggestions": 0, "total": 0 },
+        "tasks": [],
+        "visual_partial_sequences": [],
+        "ocr_partial_sequences": [],
+        "semantic_partial_sequences": []
+    }));
+    assert_eq!(minimal.collection_id, None);
 }

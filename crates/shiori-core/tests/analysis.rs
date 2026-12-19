@@ -671,7 +671,9 @@ fn update_summary(writer: &mut ApiClient, asset_id: &str, rev: u64, summary: &st
                         summary: Some(summary.to_string()),
                         ..MetadataPatch::default()
                     },
+                    mode: None,
                 }],
+                atomic: None,
             },
             None,
         )
@@ -692,7 +694,9 @@ fn update_description(writer: &mut ApiClient, asset_id: &str, rev: u64, descript
                         description: Some(description.to_string()),
                         ..MetadataPatch::default()
                     },
+                    mode: None,
                 }],
+                atomic: None,
             },
             None,
         )
@@ -1072,6 +1076,8 @@ fn submit_batch(
         task_kind,
         asset_ids: Some(vec![asset_id.to_string()]),
         retry_failed: Some(retry_failed),
+        asset_class: None,
+        collection_id: None,
     };
     let submit = admin
         .analysis_batch_submit(&params, None)
@@ -1115,6 +1121,8 @@ fn manual_semantic_batch_and_coverage_smoke() {
             assets[&SampleCode::C].asset_id.clone(),
         ]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let preview = admin.analysis_batch_preview(&semantic).expect("preview");
     assert_eq!(preview.eligible_assets, 3);
@@ -1248,6 +1256,7 @@ fn manual_semantic_batch_and_coverage_smoke() {
                 asset_id: assets[&SampleCode::A].asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("get asset");
     let asset = got.items[0].asset.as_ref().unwrap();
@@ -1336,6 +1345,8 @@ fn visual_batch_partial_retry_and_provider_switch() {
             assets[&SampleCode::C].asset_id.clone(),
         ]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let preview = admin.analysis_batch_preview(&scope).expect("preview");
     // 7 applicable non-empty frames for each of A, B, C.
@@ -1500,7 +1511,9 @@ fn metadata_write_with_auto_text_embedding_and_default_zero_calls() {
                             summary: Some(text.to_string()),
                             ..MetadataPatch::default()
                         },
+                        mode: None,
                     }],
+                    atomic: None,
                 },
                 None,
             )
@@ -1641,6 +1654,8 @@ fn budget_concurrency_and_next_day_resume() {
             assets[&SampleCode::B].asset_id.clone(),
         ]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let batch2 = AnalysisBatchParams {
         task_kind: TaskKind::VisualEmbedding,
@@ -1649,6 +1664,8 @@ fn budget_concurrency_and_next_day_resume() {
             assets[&SampleCode::D].asset_id.clone(),
         ]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let submit1 = admin.analysis_batch_submit(&batch1, None).expect("submit1");
     let submit2 = admin.analysis_batch_submit(&batch2, None).expect("submit2");
@@ -1906,6 +1923,8 @@ fn crash_during_call_recovers_unknown_and_retry_failed() {
         task_kind: TaskKind::VisualEmbedding,
         asset_ids: Some(vec![assets[&SampleCode::D].asset_id.clone()]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let submit = admin.analysis_batch_submit(&scope, None).expect("submit");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2043,6 +2062,8 @@ fn paused_and_revoked_authorization_never_calls_provider_and_hides_secrets() {
         task_kind: TaskKind::VisualEmbedding,
         asset_ids: Some(vec![assets[&SampleCode::D].asset_id.clone()]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let preview = admin
         .analysis_batch_preview(&scope)
@@ -2222,7 +2243,9 @@ fn old_delayed_text_embedding_not_counted_after_input_change() {
                             summary: Some(summary.to_string()),
                             ..MetadataPatch::default()
                         },
+                        mode: None,
                     }],
+                    atomic: None,
                 },
                 None,
             )
@@ -2385,6 +2408,8 @@ fn coverage_separates_authoritative_descriptions_and_excludes_trashed() {
                 task_kind: TaskKind::SemanticAnalysis,
                 asset_ids: None,
                 retry_failed: Some(false),
+                asset_class: None,
+                collection_id: None,
             },
             None,
         )
@@ -2431,6 +2456,8 @@ fn coverage_separates_authoritative_descriptions_and_excludes_trashed() {
                 assets[&SampleCode::B].clone(),
             ]),
             retry_failed: Some(false),
+            asset_class: None,
+            collection_id: None,
         })
         .expect("preview");
     assert_eq!(preview.eligible_assets, 1);
@@ -2718,6 +2745,8 @@ fn provider_request_schema_auth_and_secret_and_content_leakage() {
             task_kind: TaskKind::TextEmbedding,
             asset_ids: Some(vec![asset_id.clone()]),
             retry_failed: Some(false),
+            asset_class: None,
+            collection_id: None,
         })
         .expect("preview");
     let mut response_texts = vec![
@@ -2935,6 +2964,8 @@ fn batch_submit_idempotency_records_covered_active_jobs() {
         task_kind: TaskKind::SemanticAnalysis,
         asset_ids: None,
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let first = admin
         .analysis_batch_submit(&all_scope, None)
@@ -2946,6 +2977,8 @@ fn batch_submit_idempotency_records_covered_active_jobs() {
         task_kind: TaskKind::SemanticAnalysis,
         asset_ids: Some(vec![assets[&SampleCode::D].asset_id.clone()]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let covered = admin
         .analysis_batch_submit(&subset, Some("covered-key"))
@@ -2989,6 +3022,8 @@ fn batch_submit_idempotency_records_covered_active_jobs() {
         task_kind: TaskKind::SemanticAnalysis,
         asset_ids: Some(vec![assets[&SampleCode::A].asset_id.clone()]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let conflict = expect_api_error(admin.analysis_batch_submit(&different, Some("covered-key")));
     assert_eq!(conflict.code, ErrorCode::Conflict);
@@ -3033,6 +3068,8 @@ fn batch_coverage_tracks_empty_scopes_imports_and_changed_inputs() {
         task_kind: task,
         asset_ids: None,
         retry_failed: None,
+        asset_class: None,
+        collection_id: None,
     };
     let first = admin.analysis_batch_submit(&all, None).expect("full batch");
     wait_until("first text in flight", || {
@@ -3177,6 +3214,8 @@ fn queued_units_deduplicate_across_auto_and_batch_triggers() {
         task_kind: TaskKind::TextEmbedding,
         asset_ids: Some(vec![asset_id.clone()]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let submit = admin
         .analysis_batch_submit(&params, None)
@@ -3390,6 +3429,8 @@ fn scheduled_scan_recovers_changed_input_and_respects_failed_state() {
         task_kind: TaskKind::TextEmbedding,
         asset_ids: Some(vec![asset_id.clone()]),
         retry_failed: Some(true),
+        asset_class: None,
+        collection_id: None,
     };
     let preview = admin
         .analysis_batch_preview(&retry_params)
@@ -3475,6 +3516,8 @@ fn delayed_visual_result_is_stale_after_provider_switch() {
         task_kind: TaskKind::VisualEmbedding,
         asset_ids: Some(vec![asset_id.clone()]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let submit = admin
         .analysis_batch_submit(&params, None)
@@ -3559,6 +3602,8 @@ fn delayed_visual_result_is_stale_after_provider_switch() {
         task_kind: TaskKind::VisualEmbedding,
         asset_ids: Some(vec![asset_id.clone()]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let again = admin
         .analysis_batch_submit(&retry_params, None)
@@ -3732,6 +3777,8 @@ fn waiting_job_item_syncs_when_condition_restored_before_terminal() {
             assets[&SampleCode::D].asset_id.clone(),
         ]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let submit = admin.analysis_batch_submit(&params, None).expect("submit");
     wait_until("one running and one budget-waiting unit", || {
@@ -3850,6 +3897,8 @@ fn job_with_remaining_waiting_item_finalizes_and_stays_immutable() {
             assets[&SampleCode::D].asset_id.clone(),
         ]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let submit = admin.analysis_batch_submit(&params, None).expect("submit");
     let job = wait_job(&mut admin, &submit.job_id);
@@ -3933,6 +3982,8 @@ fn concurrency_slots_are_global_across_local_day_change() {
             assets[&SampleCode::D].asset_id.clone(),
         ]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let submit = admin.analysis_batch_submit(&params, None).expect("submit");
     wait_until("first call reserved in day one", || {
@@ -4111,6 +4162,8 @@ fn dispatch_recheck_applies_provider_and_budget_changes_before_http() {
                 task_kind: TaskKind::TextEmbedding,
                 asset_ids: Some(vec![d_id.clone()]),
                 retry_failed: Some(false),
+                asset_class: None,
+                collection_id: None,
             },
             None,
         )
@@ -4191,6 +4244,8 @@ fn dispatch_recheck_applies_provider_and_budget_changes_before_http() {
                 task_kind: TaskKind::TextEmbedding,
                 asset_ids: Some(vec![a_id.clone()]),
                 retry_failed: Some(false),
+                asset_class: None,
+                collection_id: None,
             },
             None,
         )
@@ -4306,6 +4361,8 @@ fn dispatch_recheck_enforces_lowered_max_concurrency() {
                     assets[&SampleCode::D].asset_id.clone(),
                 ]),
                 retry_failed: Some(false),
+                asset_class: None,
+                collection_id: None,
             },
             None,
         )
@@ -4432,6 +4489,8 @@ fn http_total_deadline_and_graceful_shutdown_settlement() {
         task_kind: TaskKind::TextEmbedding,
         asset_ids: Some(vec![asset2]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let submit = admin2
         .analysis_batch_submit(&params, None)
@@ -4500,6 +4559,8 @@ fn scheduler_spawn_failure_rolls_back_and_worker_panic_settles() {
         task_kind: TaskKind::TextEmbedding,
         asset_ids: Some(vec![asset_id.clone()]),
         retry_failed: Some(false),
+        asset_class: None,
+        collection_id: None,
     };
     let submit = admin
         .analysis_batch_submit(&params, None)
@@ -4654,6 +4715,8 @@ fn retry_failed_with_changed_digest_creates_new_unit() {
         task_kind: TaskKind::TextEmbedding,
         asset_ids: Some(vec![asset_id.clone()]),
         retry_failed: Some(true),
+        asset_class: None,
+        collection_id: None,
     };
     let preview = admin
         .analysis_batch_preview(&retry_params)
@@ -5361,6 +5424,8 @@ fn ocr_batch_protocol_storage_and_coverage() {
             task_kind: TaskKind::Ocr,
             asset_ids: Some(vec![asset_a.clone()]),
             retry_failed: Some(false),
+            asset_class: None,
+            collection_id: None,
         })
         .expect("default preview");
     assert_eq!(default_preview.eligible_assets, 1);
@@ -5389,6 +5454,8 @@ fn ocr_batch_protocol_storage_and_coverage() {
             task_kind: TaskKind::Ocr,
             asset_ids: Some(vec![asset_a.clone()]),
             retry_failed: Some(false),
+            asset_class: None,
+            collection_id: None,
         })
         .expect("unauthorized preview");
     assert_eq!(unauthorized_preview.restricted_units, 7);
@@ -5410,6 +5477,8 @@ fn ocr_batch_protocol_storage_and_coverage() {
             task_kind: TaskKind::Ocr,
             asset_ids: Some(vec![asset_a.clone(), asset_d.clone()]),
             retry_failed: Some(false),
+            asset_class: None,
+            collection_id: None,
         })
         .expect("preview");
     assert_eq!(preview.eligible_assets, 2);
@@ -5424,6 +5493,8 @@ fn ocr_batch_protocol_storage_and_coverage() {
                 task_kind: TaskKind::Ocr,
                 asset_ids: Some(vec![asset_a.clone()]),
                 retry_failed: Some(false),
+                asset_class: None,
+                collection_id: None,
             },
             None,
         )
@@ -5507,6 +5578,7 @@ fn ocr_batch_protocol_storage_and_coverage() {
                 asset_id: asset_a.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("get asset");
     let asset = got.items[0].asset.as_ref().unwrap();
@@ -5762,6 +5834,8 @@ fn ocr_budget_usage_audit_and_outbound_log() {
                 task_kind: TaskKind::Ocr,
                 asset_ids: Some(vec![asset_id.clone()]),
                 retry_failed: Some(false),
+                asset_class: None,
+                collection_id: None,
             },
             None,
         )
@@ -6030,6 +6104,8 @@ fn ocr_text_embedding_input_and_visual_vector_reuse() {
             task_kind: TaskKind::VisualEmbedding,
             asset_ids: Some(vec![asset_id.clone()]),
             retry_failed: Some(false),
+            asset_class: None,
+            collection_id: None,
         })
         .expect("visual preview after OCR");
     assert_eq!(visual_preview.reusable_units, 1);
@@ -6039,6 +6115,8 @@ fn ocr_text_embedding_input_and_visual_vector_reuse() {
             task_kind: TaskKind::TextEmbedding,
             asset_ids: Some(vec![asset_id.clone()]),
             retry_failed: Some(false),
+            asset_class: None,
+            collection_id: None,
         })
         .expect("text preview after OCR");
     assert_eq!(text_preview.reusable_units, 1);

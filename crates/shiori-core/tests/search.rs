@@ -2037,7 +2037,9 @@ fn lifecycle_version_index_lag_rebuild_and_read_only_side_effects() {
                         tags_add: Some(vec!["新标签".to_string()]),
                         ..MetadataPatch::default()
                     },
+                    mode: None,
                 }],
+                atomic: None,
             },
             None,
         )
@@ -2097,6 +2099,7 @@ fn lifecycle_version_index_lag_rebuild_and_read_only_side_effects() {
                 asset_id: b.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("get B after purge");
     assert!(!b_view.items[0].ok);
@@ -2355,7 +2358,9 @@ fn derived_pause_backlog_replay_is_idempotent_and_generation_monotonic() {
                         title: Some("暂停更新".to_string()),
                         ..MetadataPatch::default()
                     },
+                    mode: None,
                 }],
+                atomic: None,
             },
             None,
         )

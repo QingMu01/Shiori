@@ -2794,6 +2794,8 @@ fn merge_filters(explicit: SearchFilters, parsed: SearchFilters) -> SearchFilter
         loop_play: explicit.loop_play.or(parsed.loop_play),
         missing_fields: explicit.missing_fields.or(parsed.missing_fields),
         tags: explicit.tags.or(parsed.tags),
+        collection_ids: explicit.collection_ids.or(parsed.collection_ids),
+        series: explicit.series.or(parsed.series),
     }
 }
 
@@ -4577,7 +4579,9 @@ fn build_asset_card(
         asset_class: candidate.asset_class,
         title: candidate.metadata.title.clone(),
         summary: candidate.metadata.summary.clone(),
+        series: None,
         tags: candidate.metadata.tags.clone(),
+        relations: Vec::new(),
         facts,
         matched_sequence,
         matched_frame_key,
@@ -4618,7 +4622,9 @@ fn build_frame_card(
         asset_class: candidate.asset_class,
         title: candidate.metadata.title.clone(),
         summary: candidate.metadata.summary.clone(),
+        series: None,
         tags: candidate.metadata.tags.clone(),
+        relations: Vec::new(),
         facts,
         matched_sequence: matched_sequence.clone(),
         matched_frame_key: Some(frame.frame_key.clone()),

@@ -3041,6 +3041,8 @@ fn parse_batch_params(conn: &Connection, values: &Value) -> Result<AnalysisBatch
         AnalysisBatchParams {
             task_kind: by_class.task_kind,
             asset_ids: Some(ids),
+            asset_class: None,
+            collection_id: None,
             retry_failed: by_class.retry_failed,
         }
     } else {
@@ -3977,11 +3979,16 @@ pub(crate) fn coverage(state: &CoreState, values: &Value) -> (Result<Value, ApiE
                 covered: description_covered,
                 total: total_active,
             },
+            authoritative_tags: CoverageFraction {
+                covered: 0,
+                total: total_active,
+            },
             machine_suggestions: SuggestionCoverage {
                 assets_with_suggestions: suggestions_covered,
                 total: total_active,
             },
             tasks,
+            collection_id: None,
             visual_partial_sequences,
             ocr_partial_sequences,
             semantic_partial_sequences,
@@ -8601,6 +8608,11 @@ mod tests {
             adapter: None,
             written_at: now_text.to_string(),
             based_on_version_id: None,
+            review_status: None,
+            reviewed_at: None,
+            reviewer_id: None,
+            policy: None,
+            promotion_batch: None,
         };
         assets::insert_initial_asset(
             conn,

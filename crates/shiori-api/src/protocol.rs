@@ -29,6 +29,10 @@ pub const DEFAULT_SEARCH_LIMIT: u32 = 10;
 pub const MAX_SEARCH_LIMIT: u32 = 50;
 pub const DEFAULT_EVENTS_LIMIT: u32 = 100;
 pub const MAX_EVENTS_LIMIT: u32 = 500;
+pub const DEFAULT_JOBS_LIST_LIMIT: u32 = 50;
+pub const MAX_JOBS_LIST_LIMIT: u32 = 200;
+pub const DEFAULT_AUDIT_READ_LIMIT: u32 = 100;
+pub const MAX_AUDIT_READ_LIMIT: u32 = 500;
 pub const MAX_BATCH_ITEMS: usize = 100;
 
 /// Retention windows defined by the contract.

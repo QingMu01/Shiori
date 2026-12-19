@@ -1916,6 +1916,8 @@ fn cmd_analysis(
                 client.analysis_batch_preview(&AnalysisBatchParams {
                     task_kind,
                     asset_ids: (!asset_ids.is_empty()).then_some(asset_ids),
+                    asset_class: None,
+                    collection_id: None,
                     retry_failed: Some(retry_failed),
                 })
             }
@@ -1969,6 +1971,8 @@ fn cmd_analysis(
                     &AnalysisBatchParams {
                         task_kind,
                         asset_ids: (!asset_ids.is_empty()).then_some(asset_ids),
+                        asset_class: None,
+                        collection_id: None,
                         retry_failed: Some(retry_failed),
                     },
                     idempotency_key.as_deref(),
@@ -2023,6 +2027,7 @@ fn cmd_analysis(
                 } else {
                     Some(asset_ids)
                 },
+                collection_id: None,
             };
             let result: AnalysisCoverageResult = client
                 .analysis_coverage(&params)

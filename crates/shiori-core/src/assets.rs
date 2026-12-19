@@ -242,6 +242,8 @@ pub fn load_asset(conn: &Connection, asset_id: &str) -> Result<Option<AssetRow>,
             avoid_scenes: parse_list(avoid_scenes_json)?,
             notes,
             tags: parse_list(tags_json)?,
+            relations: Vec::new(),
+            collections: Vec::new(),
         },
         created_at,
         updated_at,
@@ -674,6 +676,7 @@ fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                         ok: true,
                         error: None,
                         asset: Some(asset),
+                        suggestions: None,
                     });
                 }
                 Err(error) => {
@@ -683,6 +686,7 @@ fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                         ok: false,
                         error: Some(error),
                         asset: None,
+                        suggestions: None,
                     });
                 }
             }
@@ -773,6 +777,7 @@ fn update_metadata_inner(
 
     let result = UpdateMetadataResult {
         dry_run,
+        atomic: false,
         items: results,
         success_count,
         failure_count,
@@ -900,6 +905,7 @@ fn process_update_metadata_item(
         applied: false,
         status: UpdateMetadataItemStatus::Failed,
         changed_fields: Vec::new(),
+        skipped_fields: Vec::new(),
         metadata_revision: None,
         metadata: None,
     };
@@ -942,6 +948,7 @@ fn process_update_metadata_item(
             applied: false,
             status,
             changed_fields: Vec::new(),
+            skipped_fields: Vec::new(),
             metadata_revision: Some(asset.metadata_revision),
             metadata: Some(metadata),
         });
@@ -955,6 +962,7 @@ fn process_update_metadata_item(
             applied: false,
             status: UpdateMetadataItemStatus::WouldUpdate,
             changed_fields: applied.changed_fields,
+            skipped_fields: Vec::new(),
             metadata_revision: Some(asset.metadata_revision),
             metadata: Some(metadata),
         });
@@ -1074,6 +1082,7 @@ fn process_update_metadata_item(
         applied: true,
         status: UpdateMetadataItemStatus::Updated,
         changed_fields: applied.changed_fields,
+        skipped_fields: Vec::new(),
         metadata_revision: Some(new_revision),
         metadata: Some(metadata),
     })

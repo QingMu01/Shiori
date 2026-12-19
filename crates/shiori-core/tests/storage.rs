@@ -521,6 +521,7 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .unwrap()
         .items[0]
@@ -728,6 +729,7 @@ fn metadata_updates_batches_history_permissions_and_validation() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("initial get")
         .items[0]
@@ -771,7 +773,9 @@ fn metadata_updates_batches_history_permissions_and_validation() {
                         title: Some("新标题".to_string()),
                         ..MetadataPatch::default()
                     },
+                    mode: None,
                 }],
+                atomic: None,
             },
             Some("meta-dry-key"),
         )
@@ -816,7 +820,9 @@ fn metadata_updates_batches_history_permissions_and_validation() {
                     expected_metadata_revision: 1,
                     expected_version: Some(seeded.version_id.clone()),
                     patch,
+                    mode: None,
                 }],
+                atomic: None,
             },
             Some("meta-key"),
         )
@@ -894,7 +900,9 @@ fn metadata_updates_batches_history_permissions_and_validation() {
                         "tags_remove": ["爆发"],
                     }))
                     .unwrap(),
+                    mode: None,
                 }],
+                atomic: None,
             },
             Some("meta-key"),
         )
@@ -917,7 +925,9 @@ fn metadata_updates_batches_history_permissions_and_validation() {
                     expected_version: Some(seeded.version_id.clone()),
                     patch: serde_json::from_value(json!({"title":"新标题","tags_add":["新"]}))
                         .unwrap(),
+                    mode: None,
                 }],
+                atomic: None,
             },
             Some("meta-unchanged-key"),
         )
@@ -963,7 +973,9 @@ fn metadata_updates_batches_history_permissions_and_validation() {
                     expected_version: Some(seeded.version_id.clone()),
                     patch: serde_json::from_value(json!({"title":"新标题","tags_add":["新"]}))
                         .unwrap(),
+                    mode: None,
                 }],
+                atomic: None,
             },
             Some("meta-unchanged-key"),
         )
@@ -1051,7 +1063,9 @@ fn metadata_updates_batches_history_permissions_and_validation() {
                     expected_metadata_revision: 3,
                     expected_version: None,
                     patch: serde_json::from_value(json!({"notes": "OK"})).unwrap(),
+                    mode: None,
                 }],
+                atomic: None,
             },
             None,
         )
@@ -1069,7 +1083,9 @@ fn metadata_updates_batches_history_permissions_and_validation() {
                     expected_metadata_revision: 3,
                     expected_version: None,
                     patch: serde_json::from_value(json!({"notes": "OK"})).unwrap(),
+                    mode: None,
                 }],
+                atomic: None,
             },
             None,
         )
@@ -1114,6 +1130,7 @@ fn metadata_updates_batches_history_permissions_and_validation() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: Some(seeded.version_id.clone()),
             }],
+            include_suggestions: None,
         })
         .expect("old version get")
         .items[0]
@@ -1238,6 +1255,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .unwrap()
         .items[0]
@@ -1421,6 +1439,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
                     asset_id: id.clone(),
                     version_id: None,
                 }],
+                include_suggestions: None,
             })
             .unwrap();
         assert_eq!(
@@ -1694,6 +1713,7 @@ fn derived_pause_and_resume_gate_outbox_consumer() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .unwrap();
     assert_eq!(
@@ -1880,6 +1900,7 @@ fn replace_content_dry_run_warnings_and_permissions() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .unwrap()
         .items[0]
@@ -1898,6 +1919,7 @@ fn replace_content_dry_run_warnings_and_permissions() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: Some(seeded.version_id.clone()),
             }],
+            include_suggestions: None,
         })
         .unwrap()
         .items[0]
@@ -2179,6 +2201,7 @@ fn concurrent_replace_conflicts_and_versions_preserve_history() {
                     version_id: None,
                 },
             ],
+            include_suggestions: None,
         })
         .expect("get versions");
     assert_eq!(views.success_count, 3);
@@ -2206,6 +2229,7 @@ fn concurrent_replace_conflicts_and_versions_preserve_history() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: Some(other.version_id),
             }],
+            include_suggestions: None,
         })
         .unwrap();
     assert_eq!(
@@ -2214,7 +2238,10 @@ fn concurrent_replace_conflicts_and_versions_preserve_history() {
     );
 
     // Empty and oversized batches are request-level errors.
-    let empty = expect_api_error(admin.assets_get(&AssetsGetParams { items: vec![] }));
+    let empty = expect_api_error(admin.assets_get(&AssetsGetParams {
+        items: vec![],
+        include_suggestions: None,
+    }));
     assert_eq!(empty.code, ErrorCode::InvalidRequest);
     assert_eq!(
         empty.details.get("reason").and_then(Value::as_str),
@@ -2227,7 +2254,10 @@ fn concurrent_replace_conflicts_and_versions_preserve_history() {
         };
         101
     ];
-    let large = expect_api_error(admin.assets_get(&AssetsGetParams { items: too_many }));
+    let large = expect_api_error(admin.assets_get(&AssetsGetParams {
+        items: too_many,
+        include_suggestions: None,
+    }));
     assert_eq!(
         large.details.get("reason").and_then(Value::as_str),
         Some("batch_too_large")
@@ -2410,6 +2440,7 @@ fn fault_import_after_blob_staged_before_tx_leaves_orphan_for_gc() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("get after restart");
     let asset = view.items[0].asset.as_ref().expect("asset");
@@ -2692,6 +2723,7 @@ fn fault_tx_after_authority_writes_before_commit_rolls_back_everything() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("get after restart");
     let asset = view.items[0].asset.as_ref().unwrap();
@@ -2966,6 +2998,7 @@ fn fault_derived_after_output_write_before_ack_replays_single_output() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .unwrap();
     assert_eq!(
@@ -3037,6 +3070,7 @@ fn slow_derived_task_does_not_block_queries_or_short_commands() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("concurrent asset query");
     let query_elapsed = query_started.elapsed();
@@ -3519,6 +3553,7 @@ fn gc_keeps_blobs_referenced_by_active_assets_and_collects_after_purge() {
                 asset_id: first.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .unwrap();
     assert_eq!(
@@ -3531,6 +3566,7 @@ fn gc_keeps_blobs_referenced_by_active_assets_and_collects_after_purge() {
                 asset_id: second.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .unwrap();
     assert!(second_get.items[0].ok);
@@ -4094,6 +4130,7 @@ fn worker_retention_purge_auto_gc_and_open_draft_cleanup() {
                 asset_id: purged_asset.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .unwrap();
     assert_eq!(
@@ -4109,6 +4146,7 @@ fn worker_retention_purge_auto_gc_and_open_draft_cleanup() {
                 asset_id: kept_asset.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .unwrap();
     assert!(kept_get.items[0].ok);
@@ -4263,6 +4301,7 @@ fn session_quota_rate_batch_and_content_limits() {
                 version_id: None,
             },
         ],
+        include_suggestions: None,
     }));
     assert_eq!(two_asset_get.code, ErrorCode::RateLimited);
     assert_eq!(
@@ -4282,6 +4321,7 @@ fn session_quota_rate_batch_and_content_limits() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("single-item batch allowed");
     let two_metadata = expect_api_error(batch_client.call_value(
@@ -4418,6 +4458,7 @@ fn quota_rejections_do_not_consume_request_rate_counters() {
                 version_id: None,
             },
         ],
+        include_suggestions: None,
     }));
     assert_eq!(batch_rejected.code, ErrorCode::RateLimited);
     assert_eq!(
@@ -5052,6 +5093,7 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
                 asset_id: seeded.asset_id.clone(),
                 version_id: None,
             }],
+            include_suggestions: None,
         })
         .expect("assets.get")
         .items[0]

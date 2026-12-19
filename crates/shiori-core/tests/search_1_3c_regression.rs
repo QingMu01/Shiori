@@ -1288,6 +1288,8 @@ fn visual_route_is_restricted_to_matched_sequence_frames() {
                 task_kind: TaskKind::VisualEmbedding,
                 asset_ids: Some(ids),
                 retry_failed: Some(false),
+                asset_class: None,
+                collection_id: None,
             },
             None,
         )
