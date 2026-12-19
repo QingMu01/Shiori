@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 
+import AssetContentActions from "../components/AssetContentActions.vue";
 import AssetPreviewPanel from "../components/AssetPreviewPanel.vue";
 import AssetSearchForm from "../components/AssetSearchForm.vue";
 import Badge from "../components/Badge.vue";
@@ -10,6 +11,7 @@ import FieldTable from "../components/FieldTable.vue";
 import HistoryPanel from "../components/HistoryPanel.vue";
 import JsonDetails from "../components/JsonDetails.vue";
 import MetadataEditor from "../components/MetadataEditor.vue";
+import RestoreAssetPanel from "../components/RestoreAssetPanel.vue";
 import SuggestionsPanel from "../components/SuggestionsPanel.vue";
 import Thumbnail from "../components/Thumbnail.vue";
 import { useLoader } from "../composables/useLoader.ts";
@@ -204,6 +206,16 @@ watch(
   },
 );
 
+function onContentChanged(): void {
+  void reloadAsset();
+  void refreshSearch();
+}
+
+function onAssetRestored(assetId: string): void {
+  void refreshSearch();
+  if (selectedId.value === assetId) void reloadAsset();
+}
+
 async function reviewField(field: string): Promise<void> {
   const current = asset.value;
   if (!current) return;
@@ -270,6 +282,7 @@ const LIFECYCLE_TONE = { active: "success", trashed: "warning", purged: "error" 
         <div class="text-xs text-base-content/60">
           可用语法：<code class="rounded bg-base-200 px-1">7帧 12fps 循环</code>、<code class="rounded bg-base-200 px-1">64x64</code>、<code class="rounded bg-base-200 px-1">tag:受击</code>。显式过滤优先于查询解析。
         </div>
+        <RestoreAssetPanel @changed="onAssetRestored" />
       </div>
     </aside>
 
@@ -353,6 +366,8 @@ const LIFECYCLE_TONE = { active: "success", trashed: "warning", purged: "error" 
                 资产不在活跃状态：元数据写入会被 Core 拒绝，只能查看。
               </div>
             </div>
+
+            <AssetContentActions :asset="asset" @changed="onContentChanged" />
 
             <AssetPreviewPanel :asset="asset" />
 

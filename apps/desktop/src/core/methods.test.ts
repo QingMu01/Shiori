@@ -25,18 +25,40 @@ test("the dev bridge shares the single whitelist instead of its own copy", () =>
   assert.match(viteConfig, /CORE_METHODS/);
 });
 
-test("later-stage and destructive methods stay out of the whitelist", () => {
-  const forbidden = [
-    "admin.shutdown",
+test("stage 3.1 content and retention methods are allowed", () => {
+  const allowed = [
     "assets.import.plan",
     "assets.import.commit",
+    "assets.frame_structure.detect",
     "assets.replace_content",
+    "assets.set_frame_structure",
+    "assets.move",
     "assets.trash",
     "assets.restore",
+    "assets.restore_version",
+    "admin.retention.get",
+    "admin.retention.set",
+    "admin.retention.purge",
+  ];
+  for (const method of allowed) {
+    assert.equal(isCoreMethod(method), true, method);
+  }
+  assert.equal(isCoreMethod("admin.audit.read"), true);
+  assert.equal(isCoreMethod("assets.update_metadata"), true);
+});
+
+test("shutdown, later-stage export and unexposed upload methods stay out of the whitelist", () => {
+  const forbidden = [
+    "admin.shutdown",
+    "export_assets",
+    "assets.export",
+    "admin.upload_session.create",
+    "admin.upload_session.list",
+    "admin.upload_session.put",
+    "admin.upload_session.seal",
+    "admin.upload_session.cancel",
   ];
   for (const method of forbidden) {
     assert.equal(isCoreMethod(method), false, method);
   }
-  assert.equal(isCoreMethod("admin.audit.read"), true);
-  assert.equal(isCoreMethod("assets.update_metadata"), true);
 });

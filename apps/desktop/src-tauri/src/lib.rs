@@ -16,10 +16,9 @@ use tauri::State;
 use tauri::async_runtime::spawn_blocking;
 
 /// Methods the WebView may relay, mirrored by `src/core/methods.ts` (a unit
-/// test keeps both lists identical). Shutdown, import, lifecycle and the
-/// later-stage content commands are deliberately absent: this list is the
-/// boundary between the window and Core, so it is checked here rather than in
-/// UI code.
+/// test keeps both lists identical). Shutdown, export and later-stage delivery
+/// commands are deliberately absent: this list is the boundary between the
+/// window and Core, so it is checked here rather than in UI code.
 const ALLOWED_METHODS: &[&str] = &[
     "server.info",
     "session.info",
@@ -73,6 +72,18 @@ const ALLOWED_METHODS: &[&str] = &[
     "admin.controlled_terms.list",
     "admin.controlled_terms.set",
     "admin.audit.read",
+    "assets.import.plan",
+    "assets.import.commit",
+    "assets.frame_structure.detect",
+    "assets.replace_content",
+    "assets.set_frame_structure",
+    "assets.move",
+    "assets.trash",
+    "assets.restore",
+    "assets.restore_version",
+    "admin.retention.get",
+    "admin.retention.set",
+    "admin.retention.purge",
 ];
 
 /// The only state the shell keeps: which runtime directory the window is

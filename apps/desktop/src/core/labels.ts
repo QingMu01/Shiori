@@ -22,6 +22,15 @@ export const FIELD_LABELS: LabelMap = {
   tags: "标签",
   relations: "资产关系",
   collections: "所属集合",
+  "placement.path": "位置路径",
+  frame_structure: "帧结构",
+  grid: "网格",
+  frames: "帧列表",
+  sequences: "播放序列",
+  rect: "帧矩形",
+  fps: "FPS",
+  frame_durations_ms: "逐帧时长",
+  trash_retention_seconds: "回收站保留秒数",
 };
 
 export const TIER_LABELS: LabelMap = {
@@ -120,6 +129,28 @@ export const FRAME_MODE_LABELS: LabelMap = {
   files: "多文件",
 };
 
+export const DETECT_SOURCE_LABELS: LabelMap = {
+  atlas_description: "图集描述",
+  detected: "自动检测",
+  single: "单图回退",
+};
+
+export const GRID_ORDER_LABELS: LabelMap = {
+  row_major: "行优先",
+  column_major: "列优先",
+};
+
+export const WARNING_LABELS: LabelMap = {
+  timing_assumed: "播放计时为默认值",
+  grid_margin_unused: "网格未覆盖全部边距",
+  empty_slot_not_in_sequence: "空槽未被序列引用",
+  sequence_includes_empty_frame: "序列包含空帧",
+};
+
+export function warningLabel(code: string | undefined): string {
+  return code ? label(WARNING_LABELS, code) || code : "";
+}
+
 export const LIFECYCLE_LABELS: LabelMap = {
   active: "活跃",
   trashed: "回收站",
@@ -154,6 +185,14 @@ export const UPDATE_STATUS_LABELS: LabelMap = {
   applied: "已应用",
   reverted: "已回退",
   would_revert: "将回退",
+  moved: "已移动",
+  would_move: "将移动",
+  trashed: "已移入回收站",
+  would_trash: "将移入回收站",
+  restored: "已恢复",
+  would_restore: "将恢复",
+  purged: "已清除",
+  would_purge: "将清除",
 };
 
 export const UNIT_STATUS_LABELS: LabelMap = {
@@ -187,6 +226,7 @@ export const EVENT_LABELS: LabelMap = {
   "asset.metadata_updated": "元数据更新",
   "asset.metadata_reverted": "元数据回退",
   "asset.metadata_reviewed": "元数据复核",
+  "asset.moved": "位置变更",
   "asset.trashed": "移入回收站",
   "asset.restored": "从回收站恢复",
   "asset.purged": "物理清除",
@@ -248,6 +288,47 @@ const REASON_LABELS: LabelMap = {
   version_changed: "版本已变化",
   result_unknown: "结果未知",
   input_unavailable: "输入不可用",
+  asset_purged: "资产已被物理清除",
+  invalid_placement_path: "位置路径不合法",
+  placement_conflict: "目标位置已被其他活跃资产占用",
+  placement_changed: "位置已发生变化",
+  field_not_allowed: "当前操作不允许该字段",
+  grid_out_of_bounds: "网格槽位超出源图边界",
+  not_allowed_in_single: "单图模式不能提供网格、帧列表或序列",
+  not_allowed_in_grid: "网格模式不能提供显式帧列表",
+  not_allowed_in_explicit: "显式帧模式不能提供网格或空槽键",
+  not_allowed_in_files: "多文件模式不能提供网格或空槽键",
+  empty_frames: "帧列表不能为空",
+  unknown_frame_key: "引用了不存在的帧键",
+  duplicate_empty_key: "空槽键重复",
+  empty_frame_key: "帧键不能为空",
+  duplicate_frame_key: "帧键重复",
+  missing_frame_rect: "显式帧缺少矩形",
+  invalid_frame_rect: "帧矩形不合法",
+  frame_out_of_bounds: "帧矩形超出源文件边界",
+  unknown_source_file: "引用了不存在的源文件角色或序号",
+  invalid_source_size: "源尺寸不合法",
+  invalid_trim: "裁边矩形不合法",
+  trim_size_mismatch: "裁边尺寸与帧内容尺寸不一致",
+  trim_out_of_bounds: "裁边超出未裁边帧范围",
+  source_size_too_small: "源尺寸小于帧内容尺寸",
+  pivot_out_of_bounds: "pivot 超出未裁边帧范围",
+  invalid_fps: "FPS 不合法",
+  timing_required: "序列必须提供 FPS 或逐帧时长之一",
+  timing_conflict: "序列不能同时提供 FPS 与逐帧时长",
+  frame_durations_length_mismatch: "逐帧时长数量与序列帧数不一致",
+  invalid_frame_duration: "逐帧时长必须大于 0",
+  source_outside_root: "源文件不在授权导入根内",
+  root_not_authorized: "导入根已不再授权",
+  draft_empty: "草稿为空，没有可提交的条目",
+  upload_not_sealed: "上传会话尚未封存",
+  upload_consumed: "上传会话已被使用",
+  upload_expired: "上传会话已过期",
+  upload_not_open: "上传会话不在可写状态",
+  upload_offset_mismatch: "上传分块偏移不匹配",
+  upload_file_too_large: "上传文件超过大小上限",
+  upload_limit_exceeded: "上传会话超过文件数量或总大小上限",
+  upload_empty: "上传会话没有文件",
 };
 
 export function reasonLabel(reason: string | undefined): string {
@@ -308,6 +389,9 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
             : "请确认目标属于当前库且在允许的范围内。",
       };
     case "not_found":
+      if (reason === "asset_purged") {
+        return { title: "资产已被物理清除。", nextStep: "已清除的资产不能恢复或修改。" };
+      }
       return {
         title: `目标不存在或不可见${detailString(error, "target_asset_id") ? "（关系指向的资产不存在）" : ""}。`,
         nextStep: "资源可能已被清除，或 ID 不属于当前库。",
@@ -337,6 +421,12 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
       }
       if (reason === "derived_paused") {
         return { title: "派生处理已暂停，预览尚未生成。", nextStep: "在“状态”页恢复派生处理后重试。" };
+      }
+      if (reason === "placement_conflict") {
+        return { title: "目标位置已被其他活跃资产占用。", nextStep: "请换一个路径，或先移动占用该位置的资产后重试。" };
+      }
+      if (reason === "placement_changed") {
+        return { title: "位置已被其他操作修改。", nextStep: "请刷新资产后基于当前位置重新提交移动或恢复。" };
       }
       return {
         title: `状态冲突${reason ? `：${reasonLabel(reason)}` : ""}。`,

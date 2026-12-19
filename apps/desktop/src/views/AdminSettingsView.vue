@@ -6,9 +6,10 @@ import SettingsControlledTerms from "../components/settings/SettingsControlledTe
 import SettingsFieldPolicies from "../components/settings/SettingsFieldPolicies.vue";
 import SettingsImportRoots from "../components/settings/SettingsImportRoots.vue";
 import SettingsProviders from "../components/settings/SettingsProviders.vue";
+import SettingsRetention from "../components/settings/SettingsRetention.vue";
 import SettingsTagPromotion from "../components/settings/SettingsTagPromotion.vue";
 
-type Section = "analysis" | "providers" | "field_policy" | "tag_promotion" | "terms" | "roots";
+type Section = "analysis" | "providers" | "field_policy" | "tag_promotion" | "terms" | "roots" | "retention";
 
 const SECTIONS: readonly { id: Section; label: string; hint: string }[] = [
   { id: "analysis", label: "分析与任务策略", hint: "时区、日预算、并发上限与四类任务的触发方式、时间窗、提供方和外发授权" },
@@ -17,6 +18,7 @@ const SECTIONS: readonly { id: Section; label: string; hint: string }[] = [
   { id: "tag_promotion", label: "标签晋升", hint: "自动晋升策略、晋升记录与按批次回滚" },
   { id: "terms", label: "受控词表", hint: "规范名与别名的归一化映射" },
   { id: "roots", label: "导入根", hint: "允许导入引用的白名单目录" },
+  { id: "retention", label: "保留策略", hint: "回收站保留期限、到期重算与按 ID 提前物理清除" },
 ];
 
 const active = ref<Section>("analysis");
@@ -52,6 +54,7 @@ const current = computed(() => SECTIONS.find((section) => section.id === active.
     <SettingsFieldPolicies v-else-if="active === 'field_policy'" />
     <SettingsTagPromotion v-else-if="active === 'tag_promotion'" />
     <SettingsControlledTerms v-else-if="active === 'terms'" />
-    <SettingsImportRoots v-else />
+    <SettingsImportRoots v-else-if="active === 'roots'" />
+    <SettingsRetention v-else />
   </div>
 </template>

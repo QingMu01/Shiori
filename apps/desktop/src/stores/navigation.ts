@@ -9,6 +9,7 @@ export type ViewId =
   | "sessions"
   | "activity"
   | "jobs"
+  | "import"
   | "organize"
   | "collections"
   | "analysis"
@@ -25,6 +26,7 @@ export const VIEWS: readonly ViewDefinition[] = [
   { id: "sessions", label: "会话与授权", hint: "签发、续期、调整档位与撤销会话" },
   { id: "activity", label: "活动与审计", hint: "实时事件流与完整审计" },
   { id: "jobs", label: "任务", hint: "导入与分析批次的进度及逐项结果" },
+  { id: "import", label: "导入与切分", hint: "选择导入根、自动检测帧结构、预演确认与提交导入" },
   { id: "organize", label: "整理", hint: "搜索、预览、编辑元数据、复核与回退" },
   { id: "collections", label: "集合", hint: "虚拟集合与成员管理" },
   { id: "analysis", label: "分析进度", hint: "覆盖率、批次预演与用量" },

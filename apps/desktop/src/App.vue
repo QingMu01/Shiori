@@ -10,6 +10,7 @@ import StatusView from "./views/StatusView.vue";
 import SessionsView from "./views/SessionsView.vue";
 import ActivityView from "./views/ActivityView.vue";
 import JobsView from "./views/JobsView.vue";
+import ImportView from "./views/ImportView.vue";
 import OrganizeView from "./views/OrganizeView.vue";
 import CollectionsView from "./views/CollectionsView.vue";
 import AnalysisView from "./views/AnalysisView.vue";
@@ -24,6 +25,7 @@ const VIEW_COMPONENTS: Record<ViewId, Component> = {
   sessions: SessionsView,
   activity: ActivityView,
   jobs: JobsView,
+  import: ImportView,
   organize: OrganizeView,
   collections: CollectionsView,
   analysis: AnalysisView,

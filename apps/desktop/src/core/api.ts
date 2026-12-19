@@ -20,18 +20,35 @@ import type {
   CollectionsListResult,
   CollectionsUpdateResult,
   ControlledTerm,
+  DetectFrameStructureParams,
+  DetectFrameStructureResult,
   EventsReadResult,
   FacetsListResult,
   FieldPolicy,
   GcResult,
+  ImportCommitParams,
+  ImportCommitResult,
+  ImportPlanParams,
+  ImportPlanResult,
   ImportRootInfo,
   IssueSessionResult,
   JobsListResult,
   JobView,
+  LifecycleBatchParams,
+  LifecycleBatchResult,
+  MoveAssetsParams,
+  MoveAssetsResult,
   Params,
   PreviewManifest,
   PreviewReadResult,
   ProviderInfo,
+  PurgeBatchResult,
+  ReplaceContentParams,
+  ReplaceContentResult,
+  RetentionPolicy,
+  RetentionPurgeParams,
+  RestoreVersionParams,
+  RestoreVersionResult,
   RevertMetadataParams,
   ReviewMetadataParams,
   ReviewMetadataResult,
@@ -40,6 +57,8 @@ import type {
   SessionListResult,
   SessionResult,
   SessionWhoAmIResult,
+  SetFrameStructureParams,
+  SetFrameStructureResult,
   TagPromotion,
   TagPromotionPolicy,
   UpdateMetadataParams,
@@ -76,6 +95,25 @@ export const api = {
   previewsGet: (params: Params): Promise<PreviewManifest> => call("previews.get", params),
   previewsRead: (previewId: string): Promise<PreviewReadResult> =>
     call("previews.read", { preview_id: previewId }),
+
+  assetsImportPlan: (params: ImportPlanParams, key?: string): Promise<ImportPlanResult> =>
+    call("assets.import.plan", params, key),
+  assetsImportCommit: (params: ImportCommitParams, key?: string): Promise<ImportCommitResult> =>
+    call("assets.import.commit", params, key),
+  detectFrameStructure: (params: DetectFrameStructureParams): Promise<DetectFrameStructureResult> =>
+    call("assets.frame_structure.detect", params),
+  replaceContent: (params: ReplaceContentParams, key?: string): Promise<ReplaceContentResult> =>
+    call("assets.replace_content", params, key),
+  setFrameStructure: (params: SetFrameStructureParams, key?: string): Promise<SetFrameStructureResult> =>
+    call("assets.set_frame_structure", params, key),
+  assetsMove: (params: MoveAssetsParams, key?: string): Promise<MoveAssetsResult> =>
+    call("assets.move", params, key),
+  assetsTrash: (params: LifecycleBatchParams, key?: string): Promise<LifecycleBatchResult> =>
+    call("assets.trash", params, key),
+  assetsRestore: (params: LifecycleBatchParams, key?: string): Promise<LifecycleBatchResult> =>
+    call("assets.restore", params, key),
+  restoreVersion: (params: RestoreVersionParams, key?: string): Promise<RestoreVersionResult> =>
+    call("assets.restore_version", params, key),
 
   jobsGet: (jobId: string): Promise<JobView> => call("jobs.get", { job_id: jobId }),
   jobsList: (params: Params = {}): Promise<JobsListResult> => call("jobs.list", params),
@@ -141,4 +179,10 @@ export const api = {
   adminControlledTermsSet: (params: Params, key: string): Promise<{ term: ControlledTerm }> =>
     call("admin.controlled_terms.set", params, key),
   adminAuditRead: (params: Params = {}): Promise<AuditReadResult> => call("admin.audit.read", params),
+
+  adminRetentionGet: (): Promise<RetentionPolicy> => call("admin.retention.get"),
+  adminRetentionSet: (params: Params, key?: string): Promise<RetentionPolicy> =>
+    call("admin.retention.set", params, key),
+  adminRetentionPurge: (params: RetentionPurgeParams, key?: string): Promise<PurgeBatchResult> =>
+    call("admin.retention.purge", params, key),
 };

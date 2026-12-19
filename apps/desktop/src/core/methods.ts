@@ -56,6 +56,18 @@ export const CORE_METHODS = [
   "admin.controlled_terms.list",
   "admin.controlled_terms.set",
   "admin.audit.read",
+  "assets.import.plan",
+  "assets.import.commit",
+  "assets.frame_structure.detect",
+  "assets.replace_content",
+  "assets.set_frame_structure",
+  "assets.move",
+  "assets.trash",
+  "assets.restore",
+  "assets.restore_version",
+  "admin.retention.get",
+  "admin.retention.set",
+  "admin.retention.purge",
 ] as const;
 
 export type CoreMethod = (typeof CORE_METHODS)[number];
