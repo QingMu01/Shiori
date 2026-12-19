@@ -172,7 +172,7 @@ fn admin_session_and_server_dtos() {
         "api_version": "1",
         "server_version": "0.1.0",
         "library_id": "018f4c2a-0000-7000-8000-0000000000ff",
-        "library_schema_version": 11,
+        "library_schema_version": 12,
         "started_at": "2026-12-17T10:00:00Z",
         "index_generation": 7,
         "derived_paused": false,
@@ -189,7 +189,7 @@ fn admin_session_and_server_dtos() {
             "api_version": "1",
             "server_version": "0.1.0",
             "library_id": "018f4c2a-0000-7000-8000-0000000000ff",
-            "library_schema_version": 11,
+            "library_schema_version": 12,
             "started_at": "2026-12-17T10:00:00Z",
             "index_generation": 0,
             "derived_paused": false,
@@ -485,6 +485,7 @@ fn import_plan_and_job_dtos() {
                     "summary": "灰白能量从下向上展开的序列",
                     "tags": ["向上爆发", "灰白", "爆发"]
                 },
+                "placement": { "path": "/" },
                 "draft_previews": [{
                     "preview_id": "dpv_0123456789abcdef0123456789abcdef",
                     "kind": "slot_overlay",
@@ -2408,4 +2409,315 @@ fn search_and_analysis_scope_dtos() {
         "semantic_partial_sequences": []
     }));
     assert_eq!(minimal.collection_id, None);
+}
+
+#[test]
+fn content_lifecycle_stage3_dtos_roundtrip() {
+    let detect_params: DetectFrameStructureParams = roundtrip(json!({
+        "root_id": "018f4c2a-0000-7000-8000-0000000000aa",
+        "source": "atlas/upward_burst.png"
+    }));
+    assert!(detect_params.upload_id.is_none());
+    let detect_result: DetectFrameStructureResult = roundtrip(json!({
+        "source": "atlas/upward_burst.png",
+        "source_width": 256,
+        "source_height": 128,
+        "source_sha256": "04ca6e555d6d28bd91d495009749d285cbee2feec8c493b37243e36abdf3907d",
+        "candidates": [{
+            "candidate_id": "description",
+            "source_kind": "atlas_description",
+            "label": "atlas description",
+            "confidence": 0.95,
+            "frame_structure": {
+                "mode": "explicit",
+                "frames": [{ "key": "f00", "rect": { "x": 0, "y": 0, "width": 64, "height": 64 } }],
+                "sequences": [{ "name": "default", "frames": ["f00"], "fps": 12.0, "loop": false }]
+            },
+            "frame_structure_summary": {
+                "mode": "explicit",
+                "slot_count": 1,
+                "empty_slot_count": 0,
+                "cell_width": 64,
+                "cell_height": 64,
+                "playback_frame_count": 1,
+                "fps": 12.0,
+                "loop": false,
+                "total_duration_ms": 83.33333333333333,
+                "default_sequence": "default"
+            },
+            "warnings": []
+        }, {
+            "candidate_id": "detected-1",
+            "source_kind": "detected",
+            "label": "alpha projection 4x2",
+            "confidence": 0.86,
+            "frame_structure": {
+                "mode": "grid",
+                "grid": { "columns": 4, "rows": 2, "origin": [0, 0], "cell": [64, 64], "gap": [0, 0], "order": "row_major" },
+                "empty_keys": ["f07"],
+                "sequences": [{ "name": "default", "frames": ["f00", "f01", "f02", "f03", "f04", "f05", "f06"], "fps": 12.0, "loop": false }]
+            },
+            "frame_structure_summary": {
+                "mode": "grid",
+                "slot_count": 8,
+                "empty_slot_count": 1,
+                "cell_width": 64,
+                "cell_height": 64,
+                "playback_frame_count": 7,
+                "fps": 12.0,
+                "loop": false,
+                "total_duration_ms": 583.3333333333334,
+                "default_sequence": "default"
+            },
+            "warnings": [{ "code": "timing_assumed", "message": "timing defaults to 12 FPS and non-looping; adjust before import", "details": {} }]
+        }, {
+            "candidate_id": "single",
+            "source_kind": "single",
+            "label": "single image",
+            "confidence": 0.1,
+            "frame_structure": { "mode": "single" },
+            "frame_structure_summary": { "mode": "single", "slot_count": 1, "empty_slot_count": 0, "cell_width": 256, "cell_height": 128 },
+            "warnings": []
+        }]
+    }));
+    assert_eq!(
+        detect_result.candidates[1].source_kind,
+        FrameStructureCandidateSource::Detected
+    );
+
+    let set_params: SetFrameStructureParams = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "expected_version": "018f4c2a-0000-7000-8000-000000000002",
+        "frame_structure": { "mode": "single" },
+        "dry_run": true
+    }));
+    assert_eq!(set_params.dry_run, Some(true));
+    let set_result: SetFrameStructureResult = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "dry_run": true,
+        "applied": false,
+        "changed": true,
+        "status": "would_update",
+        "previous_version_id": "018f4c2a-0000-7000-8000-000000000002",
+        "current_version_id": "018f4c2a-0000-7000-8000-000000000002",
+        "plan": {
+            "asset_class": "frame_sequence",
+            "technical_facts": {
+                "mime": "image/png",
+                "size_bytes": 1234,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "source_width": 256,
+                "source_height": 128,
+                "has_alpha_channel": true,
+                "total_pixel_count": 32768,
+                "transparent_pixel_count": 20000,
+                "is_fully_opaque": false
+            },
+            "frame_map": { "mode": "grid", "frames": [] },
+            "sequences": [],
+            "frame_structure_summary": { "mode": "grid", "slot_count": 8, "empty_slot_count": 1 }
+        },
+        "diff": {
+            "changed": true,
+            "mode_changed": false,
+            "grid_changed": false,
+            "frame_keys_added": [],
+            "frame_keys_removed": [],
+            "frames_changed": [{ "frame_key": "f00", "fields": ["rect"] }],
+            "frames_reordered": false,
+            "sequences_added": [],
+            "sequences_removed": [],
+            "sequences_changed": [{ "name": "default", "fields": ["fps"] }]
+        },
+        "warnings": []
+    }));
+    assert_eq!(set_result.status, SetFrameStructureStatus::WouldUpdate);
+
+    let move_params: MoveAssetsParams = roundtrip(json!({
+        "dry_run": true,
+        "items": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "expected_version": "018f4c2a-0000-7000-8000-000000000002",
+            "expected_placement": { "path": "/" },
+            "placement": { "path": "/characters/hero/idle" }
+        }]
+    }));
+    assert_eq!(move_params.items[0].placement.path, "/characters/hero/idle");
+    let move_result: MoveAssetsResult = roundtrip(json!({
+        "dry_run": true,
+        "items": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "ok": true,
+            "applied": false,
+            "changed": true,
+            "status": "would_move",
+            "placement": { "path": "/characters/hero/idle" }
+        }],
+        "success_count": 1,
+        "failure_count": 0,
+        "status": "succeeded"
+    }));
+    assert_eq!(move_result.items[0].status, MoveAssetItemStatus::WouldMove);
+
+    let restore_version_params: RestoreVersionParams = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "expected_version": "018f4c2a-0000-7000-8000-000000000003",
+        "version_id": "018f4c2a-0000-7000-8000-000000000002",
+        "dry_run": false
+    }));
+    assert_eq!(
+        restore_version_params.version_id,
+        "018f4c2a-0000-7000-8000-000000000002"
+    );
+    let restore_version_result: RestoreVersionResult = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "dry_run": true,
+        "applied": false,
+        "changed": true,
+        "status": "would_restore",
+        "previous_version_id": "018f4c2a-0000-7000-8000-000000000003",
+        "current_version_id": "018f4c2a-0000-7000-8000-000000000003",
+        "plan": {
+            "asset_class": "static_image",
+            "technical_facts": {
+                "mime": "image/png",
+                "size_bytes": 1234,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "source_width": 64,
+                "source_height": 64,
+                "has_alpha_channel": true,
+                "total_pixel_count": 4096,
+                "transparent_pixel_count": 0,
+                "is_fully_opaque": true
+            },
+            "frame_map": { "mode": "single", "frames": [] },
+            "sequences": [],
+            "frame_structure_summary": { "mode": "single", "slot_count": 1, "empty_slot_count": 0 }
+        },
+        "restored_from_version_id": "018f4c2a-0000-7000-8000-000000000002",
+        "warnings": []
+    }));
+    assert_eq!(
+        restore_version_result.status,
+        RestoreVersionStatus::WouldRestore
+    );
+
+    let create_params: CreateUploadSessionParams = roundtrip(json!({
+        "session_id": "018f4c2a-0000-7000-8000-0000000000aa",
+        "target_placement": { "path": "/incoming" },
+        "ttl_seconds": 3600
+    }));
+    assert_eq!(create_params.ttl_seconds, Some(3600));
+    let session_info: CreateUploadSessionResult = roundtrip(json!({
+        "upload_id": "018f4c2a-0000-7000-8000-0000000000ab",
+        "session_id": "018f4c2a-0000-7000-8000-0000000000aa",
+        "target_placement": { "path": "/incoming" },
+        "status": "open",
+        "created_at": "2026-12-17T10:00:00Z",
+        "expires_at": "2026-12-17T11:00:00Z",
+        "files": []
+    }));
+    assert_eq!(session_info.status, UploadSessionStatus::Open);
+    let _: UploadSealResult = roundtrip(json!({
+        "upload_id": "018f4c2a-0000-7000-8000-0000000000ab",
+        "session_id": "018f4c2a-0000-7000-8000-0000000000aa",
+        "target_placement": { "path": "/incoming" },
+        "status": "sealed",
+        "created_at": "2026-12-17T10:00:00Z",
+        "expires_at": "2026-12-17T11:00:00Z",
+        "sealed_at": "2026-12-17T10:05:00Z",
+        "files": [{ "path": "upward_burst.png", "size_bytes": 8249, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }]
+    }));
+    let _: UploadCancelResult = roundtrip(json!({
+        "upload_id": "018f4c2a-0000-7000-8000-0000000000ab",
+        "session_id": "018f4c2a-0000-7000-8000-0000000000aa",
+        "target_placement": { "path": "/incoming" },
+        "status": "cancelled",
+        "created_at": "2026-12-17T10:00:00Z",
+        "expires_at": "2026-12-17T11:00:00Z",
+        "files": []
+    }));
+    let _: ListUploadSessionsParams = roundtrip(json!({
+        "session_id": "018f4c2a-0000-7000-8000-0000000000aa",
+        "status": "sealed"
+    }));
+    let _: ListUploadSessionsResult = roundtrip(json!({ "sessions": [] }));
+    let _: UploadPutParams = roundtrip(json!({
+        "upload_id": "018f4c2a-0000-7000-8000-0000000000ab",
+        "path": "upward_burst.png",
+        "offset": 0,
+        "data_base64": "AAAA"
+    }));
+    let put_result: UploadPutResult = roundtrip(json!({
+        "upload_id": "018f4c2a-0000-7000-8000-0000000000ab",
+        "path": "upward_burst.png",
+        "size_bytes": 16,
+        "received_offset": 16
+    }));
+    assert_eq!(put_result.size_bytes, 16);
+    let _: UploadSealParams =
+        roundtrip(json!({ "upload_id": "018f4c2a-0000-7000-8000-0000000000ab" }));
+    let _: UploadCancelParams =
+        roundtrip(json!({ "upload_id": "018f4c2a-0000-7000-8000-0000000000ab" }));
+
+    let retention: RetentionPolicy = roundtrip(json!({ "trash_retention_seconds": 604800 }));
+    assert_eq!(retention.trash_retention_seconds, 604800);
+    let retention_updated: RetentionPolicy = roundtrip(json!({
+        "trash_retention_seconds": 3600,
+        "updated_at": "2026-12-17T10:00:00Z"
+    }));
+    assert!(retention_updated.updated_at.is_some());
+    let _: SetRetentionPolicyParams = roundtrip(json!({ "trash_retention_seconds": 0 }));
+    let _: PurgeRetentionParams = roundtrip(json!({
+        "dry_run": true,
+        "items": [{ "asset_id": "018f4c2a-0000-7000-8000-000000000001", "expected_version": "018f4c2a-0000-7000-8000-000000000002" }]
+    }));
+    let purge: PurgeBatchResult = roundtrip(json!({
+        "dry_run": false,
+        "items": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "ok": true,
+            "applied": true,
+            "changed": true,
+            "status": "purged",
+            "lifecycle": { "status": "purged" }
+        }],
+        "success_count": 1,
+        "failure_count": 0,
+        "status": "succeeded"
+    }));
+    assert_eq!(purge.items[0].status, PurgeItemStatus::Purged);
+
+    let preview_options: ImportPreviewOptions = roundtrip(json!({
+        "background": "dark",
+        "columns": 8
+    }));
+    assert_eq!(preview_options.columns, Some(8));
+    let plan_params: ImportPlanParams = roundtrip(json!({
+        "upload_id": "018f4c2a-0000-7000-8000-0000000000ab",
+        "manifest": { "items": [{ "source": "upward_burst.png", "placement": { "path": "/incoming/hero" } }] },
+        "preview_options": { "background": "light", "columns": 4 }
+    }));
+    assert!(plan_params.root_id.is_none());
+    assert_eq!(
+        plan_params.manifest.items[0]
+            .placement
+            .as_ref()
+            .unwrap()
+            .path,
+        "/incoming/hero"
+    );
+    let _: ReplaceContentParams = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "expected_version": "018f4c2a-0000-7000-8000-000000000002",
+        "upload_id": "018f4c2a-0000-7000-8000-0000000000ab",
+        "source": "upward_burst.png",
+        "reuse_frame_structure": true
+    }));
+    let _: LifecycleBatchParams = roundtrip(json!({
+        "items": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "placement": { "path": "/restored" }
+        }]
+    }));
 }

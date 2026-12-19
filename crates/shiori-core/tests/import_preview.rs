@@ -229,8 +229,10 @@ fn import_plan_commit_and_previews_end_to_end() {
 
     let manifest = samples::sample_manifest();
     let plan_params = ImportPlanParams {
-        root_id: root_id.clone(),
+        root_id: Some(root_id.clone()),
         manifest: manifest.clone(),
+        upload_id: None,
+        preview_options: None,
     };
     let plan = admin
         .assets_import_plan(&plan_params, Some("plan-key-1"))
@@ -285,8 +287,10 @@ fn import_plan_commit_and_previews_end_to_end() {
     other_manifest.items.truncate(1);
     let conflict = expect_api_error(admin.assets_import_plan(
         &ImportPlanParams {
-            root_id: root_id.clone(),
+            root_id: Some(root_id.clone()),
             manifest: other_manifest,
+            upload_id: None,
+            preview_options: None,
         },
         Some("plan-key-1"),
     ));
@@ -669,8 +673,10 @@ fn import_permissions_draft_isolation_and_validation() {
     };
     let denied = expect_api_error(ro.assets_import_plan(
         &ImportPlanParams {
-            root_id: root_id.clone(),
+            root_id: Some(root_id.clone()),
             manifest: manifest.clone(),
+            upload_id: None,
+            preview_options: None,
         },
         None,
     ));
@@ -679,8 +685,10 @@ fn import_permissions_draft_isolation_and_validation() {
     let plan = a
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: manifest.clone(),
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -748,8 +756,10 @@ fn import_permissions_draft_isolation_and_validation() {
     let failed_plan = a
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: missing_item,
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -775,8 +785,10 @@ fn import_permissions_draft_isolation_and_validation() {
     let exp_plan = a
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: manifest.clone(),
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -836,8 +848,10 @@ fn import_permissions_draft_isolation_and_validation() {
     );
     let unknown_root = expect_api_error(admin.assets_import_plan(
         &ImportPlanParams {
-            root_id: uuid::Uuid::new_v4().to_string(),
+            root_id: Some(uuid::Uuid::new_v4().to_string()),
             manifest: manifest.clone(),
+            upload_id: None,
+            preview_options: None,
         },
         None,
     ));
@@ -853,8 +867,10 @@ fn import_permissions_draft_isolation_and_validation() {
     let plan_safety = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: ImportManifest { items },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -891,10 +907,12 @@ fn import_permissions_draft_isolation_and_validation() {
     let plan_meta = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: ImportManifest {
                     items: vec![meta_item],
                 },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -932,8 +950,10 @@ fn import_commit_source_changes_partial_jobs_and_root_removal() {
     let plan_a = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_a.clone(),
+                root_id: Some(root_a.clone()),
                 manifest: manifest.clone(),
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -990,8 +1010,10 @@ fn import_commit_source_changes_partial_jobs_and_root_removal() {
     let plan_removed = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_a.clone(),
+                root_id: Some(root_a.clone()),
                 manifest,
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -1039,8 +1061,10 @@ fn import_commit_source_changes_partial_jobs_and_root_removal() {
     let plan_missing = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root2.clone(),
+                root_id: Some(root2.clone()),
                 manifest: one,
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -1074,7 +1098,15 @@ fn preview_draft_replay_and_derived_pause_resume() {
     let root_id = add_root(&mut admin, &samples_root);
     let manifest = samples::sample_manifest();
     let plan = admin
-        .assets_import_plan(&ImportPlanParams { root_id, manifest }, None)
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id: Some(root_id),
+                manifest,
+                upload_id: None,
+                preview_options: None,
+            },
+            None,
+        )
         .expect("plan");
     let dpv = plan.items[0].draft.as_ref().unwrap().draft_previews[0]
         .preview_id
@@ -1195,8 +1227,10 @@ fn pluggable_processor_switch_and_unavailable() {
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: manifest.clone(),
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -1352,8 +1386,10 @@ fn import_plan_frame_structure_and_metadata_validation() {
         admin
             .assets_import_plan(
                 &ImportPlanParams {
-                    root_id: root_id.clone(),
+                    root_id: Some(root_id.clone()),
                     manifest: ImportManifest { items },
+                    upload_id: None,
+                    preview_options: None,
                 },
                 None,
             )
@@ -1415,6 +1451,7 @@ fn import_plan_frame_structure_and_metadata_validation() {
             }]),
         }),
         files: None,
+        placement: None,
     };
     let result = plan_items(&mut admin, vec![margin_item]);
     assert!(result.items[0].ok, "{:?}", result.items[0].error);
@@ -1740,8 +1777,10 @@ fn import_job_fault_blob_staged_then_restart_recovers() {
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest,
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -1851,7 +1890,15 @@ fn preview_outbox_fault_replay_produces_single_output() {
         items: vec![samples::sample_manifest_item(SampleCode::D)],
     };
     let plan = admin
-        .assets_import_plan(&ImportPlanParams { root_id, manifest }, None)
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id: Some(root_id),
+                manifest,
+                upload_id: None,
+                preview_options: None,
+            },
+            None,
+        )
         .expect("plan");
     let commit = admin
         .assets_import_commit(
@@ -2008,8 +2055,10 @@ fn preview_versions_trash_and_purge_semantics() {
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest,
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -2046,11 +2095,13 @@ fn preview_versions_trash_and_purge_semantics() {
             &shiori_api::ReplaceContentParams {
                 asset_id: asset_id.clone(),
                 expected_version: version1.clone(),
-                root_id,
+                root_id: Some(root_id),
                 source: "d/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
                 files: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )
@@ -2102,6 +2153,7 @@ fn preview_versions_trash_and_purge_semantics() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -2165,10 +2217,12 @@ fn poison_derived_outbox_does_not_block_later_entries_or_index_rebuild() {
     let plan_a = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: ImportManifest {
                     items: vec![samples::sample_manifest_item(SampleCode::A)],
                 },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -2217,10 +2271,12 @@ fn poison_derived_outbox_does_not_block_later_entries_or_index_rebuild() {
     let plan_d = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id,
+                root_id: Some(root_id),
                 manifest: ImportManifest {
                     items: vec![samples::sample_manifest_item(SampleCode::D)],
                 },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -2358,8 +2414,10 @@ fn non_default_named_sequence_previews_and_cache_keys() {
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id,
+                root_id: Some(root_id),
                 manifest: ImportManifest { items: vec![item] },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -2700,7 +2758,15 @@ fn legacy_preview_manifest_defaults_and_read_compatibility() {
         items: vec![samples::sample_manifest_item(SampleCode::A)],
     };
     let plan = admin
-        .assets_import_plan(&ImportPlanParams { root_id, manifest }, None)
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id: Some(root_id),
+                manifest,
+                upload_id: None,
+                preview_options: None,
+            },
+            None,
+        )
         .expect("plan");
     let draft_preview = plan.items[0]
         .draft

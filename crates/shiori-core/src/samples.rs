@@ -183,6 +183,7 @@ pub fn sample_manifest_item(code: SampleCode) -> ImportManifestItem {
         source: code.relative_path().to_string(),
         files: None,
         metadata: Some(sample_metadata(code)),
+        placement: None,
         frame_structure: Some(sample_frame_structure(code)),
     }
 }

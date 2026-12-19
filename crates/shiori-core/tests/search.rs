@@ -256,8 +256,10 @@ fn import_manifest(
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.to_string(),
+                root_id: Some(root_id.to_string()),
                 manifest,
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -991,6 +993,7 @@ fn hard_filters_matrix_unknown_facts_and_missing_fields() {
             ]),
         }),
         files: None,
+        placement: None,
     };
     let missing = ImportManifestItem {
         source: "d/upward_burst.png".to_string(),
@@ -1006,6 +1009,7 @@ fn hard_filters_matrix_unknown_facts_and_missing_fields() {
             frames: None,
         }),
         files: None,
+        placement: None,
     };
     let (_, extra_assets) = import_manifest(
         &mut admin,
@@ -1833,6 +1837,7 @@ fn facets_sequence_fields_follow_matched_sequence() {
             ]),
         }),
         files: None,
+        placement: None,
     };
     let (_, assets) = import_manifest(&mut admin, &root_id, ImportManifest { items: vec![item] });
     wait_index_ready(&workspace.library, 1);
@@ -2056,11 +2061,13 @@ fn lifecycle_version_index_lag_rebuild_and_read_only_side_effects() {
             &ReplaceContentParams {
                 asset_id: c.asset_id.clone(),
                 expected_version: c.version_id.clone(),
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 source: "d/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
                 files: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )
@@ -2076,6 +2083,7 @@ fn lifecycle_version_index_lag_rebuild_and_read_only_side_effects() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: b.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -2501,6 +2509,7 @@ fn search_permissions_revoked_session_and_admin_access() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: d.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -2723,6 +2732,7 @@ fn swapped_source_and_cell_dimensions_with_unknown_cell_exclusion() {
                 pivot: None,
             }]),
         }),
+        placement: None,
     };
     let mixed_item = ImportManifestItem {
         source: "swap/wide.png".to_string(),
@@ -2778,6 +2788,7 @@ fn swapped_source_and_cell_dimensions_with_unknown_cell_exclusion() {
                 pivot: None,
             }]),
         }),
+        placement: None,
     };
     let manifest = ImportManifest {
         items: vec![
@@ -3074,6 +3085,7 @@ fn explicit_and_files_modes_match_positive_hard_filters() {
                 pivot: None,
             }]),
         }),
+        placement: None,
     };
     let files_item = ImportManifestItem {
         source: "modes/files_a.png".to_string(),
@@ -3123,6 +3135,7 @@ fn explicit_and_files_modes_match_positive_hard_filters() {
                 pivot: None,
             }]),
         }),
+        placement: None,
     };
     let manifest = ImportManifest {
         items: vec![

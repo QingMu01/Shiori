@@ -23,6 +23,7 @@ pub mod collections;
 pub mod controlled_terms;
 pub mod db;
 pub mod derived;
+pub mod detect;
 pub mod dispatch;
 pub mod endpoint;
 pub mod error;
@@ -41,9 +42,11 @@ pub mod media;
 pub mod metadata;
 pub mod metadata_commands;
 pub mod params;
+pub mod placement;
 pub mod preview;
 pub mod processor;
 pub mod quota;
+pub mod retention;
 pub mod runtime;
 pub mod samples;
 pub mod search;
@@ -56,6 +59,7 @@ pub mod tag_promotion;
 #[doc(hidden)]
 pub mod test_support;
 pub mod time;
+pub mod upload;
 pub mod worker;
 
 use crate::error::{StartupError, StartupErrorKind};

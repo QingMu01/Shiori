@@ -8731,6 +8731,7 @@ mod tests {
             asset_id,
             version_id,
             AssetClass::FrameSequence,
+            "/",
             &MetadataFields::default(),
             now_text,
             &created_by,

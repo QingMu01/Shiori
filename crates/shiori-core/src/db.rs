@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 11;
+pub const CURRENT_SCHEMA_VERSION: u32 = 12;
 
 struct Migration {
     version: u32,
@@ -63,6 +63,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 11,
         sql: V11_SCHEMA,
+    },
+    Migration {
+        version: 12,
+        sql: V12_SCHEMA,
     },
 ];
 
@@ -787,6 +791,44 @@ CREATE TABLE IF NOT EXISTS tag_promotions (
 CREATE INDEX IF NOT EXISTS idx_tag_promotions_batch ON tag_promotions(batch_key, reverted_at);
 CREATE INDEX IF NOT EXISTS idx_tag_promotions_asset ON tag_promotions(asset_id, reverted_at);
 INSERT OR REPLACE INTO settings(key, value) VALUES ('tag_promotion_policy', '{"enabled":false,"min_confidence":0.8,"updated_at":"2026-12-19T00:00:00Z"}');
+"#;
+
+const V12_SCHEMA: &str = r#"
+ALTER TABLE assets ADD COLUMN trashed_at_epoch INTEGER;
+UPDATE assets
+SET trashed_at_epoch = CAST(strftime('%s', trashed_at) AS INTEGER)
+WHERE trashed_at IS NOT NULL AND trashed_at_epoch IS NULL;
+
+CREATE TABLE IF NOT EXISTS upload_sessions (
+    upload_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    target_placement TEXT NOT NULL DEFAULT '/',
+    status TEXT NOT NULL CHECK (status IN ('open', 'sealed', 'consumed', 'cancelled')),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    expires_epoch INTEGER NOT NULL,
+    sealed_at TEXT,
+    consumed_at TEXT,
+    consumed_job_id TEXT,
+    cancelled_at TEXT,
+    created_by_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_created ON upload_sessions(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_session ON upload_sessions(session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_status ON upload_sessions(status);
+
+CREATE TABLE IF NOT EXISTS upload_files (
+    upload_id TEXT NOT NULL REFERENCES upload_sessions(upload_id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    sha256 TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (upload_id, path)
+);
+
+ALTER TABLE import_drafts ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'root';
+ALTER TABLE import_drafts ADD COLUMN upload_id TEXT;
+INSERT OR IGNORE INTO settings(key, value) VALUES ('trash_retention_seconds', '604800');
 "#;
 
 pub struct Database {

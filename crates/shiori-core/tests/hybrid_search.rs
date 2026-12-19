@@ -878,11 +878,20 @@ fn import_asset_specs(
                 files: None,
                 metadata: Some(spec.metadata.clone()),
                 frame_structure: Some(spec.frame_structure.clone()),
+                placement: None,
             })
             .collect(),
     };
     let plan = admin
-        .assets_import_plan(&ImportPlanParams { root_id, manifest }, None)
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id: Some(root_id),
+                manifest,
+                upload_id: None,
+                preview_options: None,
+            },
+            None,
+        )
         .expect("plan import");
     assert_eq!(plan.failure_count, 0, "plan failed: {:?}", plan.items);
     let job_id = admin
@@ -1547,11 +1556,13 @@ fn hybrid_derived_features_and_semantic_derived_search() {
             &ReplaceContentParams {
                 asset_id: neutral.asset_id.clone(),
                 expected_version: neutral.version_id.clone(),
-                root_id,
+                root_id: Some(root_id),
                 source: "neutral/n01.png".to_string(),
                 files: None,
                 frame_structure: Some(replace_structure),
                 dry_run: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )
@@ -1915,6 +1926,7 @@ fn hybrid_vectors_rerank_filters_freshness_and_vector_reuse() {
                 items: vec![LifecycleItemRequest {
                     asset_id: red.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -1945,6 +1957,7 @@ fn hybrid_vectors_rerank_filters_freshness_and_vector_reuse() {
                 items: vec![LifecycleItemRequest {
                     asset_id: red.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -1980,11 +1993,13 @@ fn hybrid_vectors_rerank_filters_freshness_and_vector_reuse() {
             &ReplaceContentParams {
                 asset_id: target.asset_id.clone(),
                 expected_version: target.version_id.clone(),
-                root_id,
+                root_id: Some(root_id),
                 source: "neutral/n01.png".to_string(),
                 files: None,
                 frame_structure: Some(sequence_structure(7, 12.0, false, false)),
                 dry_run: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )
@@ -3872,11 +3887,13 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
             &ReplaceContentParams {
                 asset_id: series.asset_id.clone(),
                 expected_version: series.version_id.clone(),
-                root_id,
+                root_id: Some(root_id),
                 source: "named/starlight.png".to_string(),
                 files: None,
                 frame_structure: Some(sequence_structure(4, 12.0, false, false)),
                 dry_run: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )
@@ -4063,6 +4080,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
                 items: vec![LifecycleItemRequest {
                     asset_id: red.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -5542,6 +5560,20 @@ fn schema_v8_to_v9_upgrade_backfills_v2_derived_stats_and_rebuilds_documents() {
             .expect("drop v10 column");
         db.execute("ALTER TABLE search_documents DROP COLUMN semantic_json", [])
             .expect("drop v9 column");
+        db.execute_batch(
+            "DROP TABLE IF EXISTS upload_files;
+             DROP TABLE IF EXISTS upload_sessions;
+             DROP TABLE IF EXISTS collection_members;
+             DROP TABLE IF EXISTS collections;
+             DROP TABLE IF EXISTS asset_relations;
+             DROP TABLE IF EXISTS tag_promotions;
+             DROP TABLE IF EXISTS field_policies;
+             ALTER TABLE import_drafts DROP COLUMN upload_id;
+             ALTER TABLE import_drafts DROP COLUMN source_kind;
+             ALTER TABLE assets DROP COLUMN trashed_at_epoch;
+             DELETE FROM settings WHERE key IN ('trash_retention_policy', 'tag_promotion_policy', 'trash_retention_seconds', 'retention_updated_at');",
+        )
+        .expect("drop post-v8 schema additions");
         db.execute("DELETE FROM schema_migrations WHERE version >= 9", [])
             .expect("downgrade schema marker");
     }
@@ -5820,6 +5852,7 @@ fn search_rechecks_session_and_catalog_after_query_embedding() {
                 items: vec![LifecycleItemRequest {
                     asset_id: assets["named_red"].asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,

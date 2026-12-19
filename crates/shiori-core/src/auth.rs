@@ -110,7 +110,13 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "assets.import.commit"
         | "assets.replace_content"
         | "assets.trash"
-        | "assets.restore" => MethodSpec::regular(CapabilityTier::FullContentWrite, true),
+        | "assets.restore"
+        | "assets.restore_version"
+        | "assets.set_frame_structure"
+        | "assets.move" => MethodSpec::regular(CapabilityTier::FullContentWrite, true),
+        "assets.frame_structure.detect" => {
+            MethodSpec::regular(CapabilityTier::FullContentWrite, false)
+        }
         "admin.server.info"
         | "admin.shutdown"
         | "admin.session.list"
@@ -126,7 +132,9 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.tag_promotion.get"
         | "admin.tag_promotion.list"
         | "admin.controlled_terms.list"
-        | "admin.audit.read" => MethodSpec::admin(false),
+        | "admin.audit.read"
+        | "admin.upload_session.list"
+        | "admin.retention.get" => MethodSpec::admin(false),
         "admin.session.issue" => MethodSpec::admin(false),
         "admin.session.refresh"
         | "admin.session.set_tier"
@@ -146,7 +154,13 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.field_policy.set"
         | "admin.tag_promotion.set"
         | "admin.tag_promotion.revert"
-        | "admin.controlled_terms.set" => MethodSpec::admin(true),
+        | "admin.controlled_terms.set"
+        | "admin.upload_session.create"
+        | "admin.upload_session.put"
+        | "admin.upload_session.seal"
+        | "admin.upload_session.cancel"
+        | "admin.retention.set"
+        | "admin.retention.purge" => MethodSpec::admin(true),
         _ => return None,
     };
     Some(spec)

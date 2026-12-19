@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use shiori_api::{
-    ApiError, AssetClass, ErrorCode, FileRole, FrameMapView, FrameOrder, FrameStructureMode,
-    FrameStructureSpec, FrameStructureSummary, FrameView, GridSpec, ImportWarning, Rect,
-    SequenceSpec, SequenceView,
+    ApiError, AssetClass, ErrorCode, FileRole, FrameMapView, FrameOrder, FrameSpec,
+    FrameStructureMode, FrameStructureSpec, FrameStructureSummary, FrameView, GridSpec,
+    ImportWarning, Rect, SequenceSpec, SequenceView,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +50,93 @@ fn mode_str(mode: FrameStructureMode) -> &'static str {
         FrameStructureMode::Grid => "grid",
         FrameStructureMode::Explicit => "explicit",
         FrameStructureMode::Files => "files",
+    }
+}
+
+/// Rebuilds a `FrameStructureSpec` from a normalized FrameMap and Sequence
+/// list so `assets.replace_content` can validate and reuse an existing
+/// structure against replacement files unchanged.
+pub fn frame_structure_from_normalized(
+    frame_map: &FrameMapView,
+    sequences: &[SequenceView],
+) -> Result<FrameStructureSpec, ApiError> {
+    let sequence_specs = || -> Vec<SequenceSpec> {
+        sequences
+            .iter()
+            .map(|sequence| SequenceSpec {
+                name: sequence.name.clone(),
+                frames: sequence.frames.clone(),
+                fps: sequence.fps,
+                frame_durations_ms: sequence.frame_durations_ms.clone(),
+                loop_play: sequence.loop_play,
+                pivot: sequence.pivot,
+            })
+            .collect()
+    };
+    match frame_map.mode {
+        FrameStructureMode::Single => Ok(FrameStructureSpec {
+            mode: FrameStructureMode::Single,
+            grid: None,
+            empty_keys: None,
+            frames: None,
+            sequences: None,
+        }),
+        FrameStructureMode::Grid => {
+            let Some(grid) = frame_map.grid.clone() else {
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    "stored grid frame map is missing its grid description",
+                ));
+            };
+            let empty_keys: Vec<String> = frame_map
+                .frames
+                .iter()
+                .filter(|frame| frame.empty)
+                .map(|frame| frame.key.clone())
+                .collect();
+            Ok(FrameStructureSpec {
+                mode: FrameStructureMode::Grid,
+                grid: Some(grid),
+                empty_keys: if empty_keys.is_empty() {
+                    None
+                } else {
+                    Some(empty_keys)
+                },
+                frames: None,
+                sequences: if sequences.is_empty() {
+                    None
+                } else {
+                    Some(sequence_specs())
+                },
+            })
+        }
+        FrameStructureMode::Explicit | FrameStructureMode::Files => Ok(FrameStructureSpec {
+            mode: frame_map.mode,
+            grid: None,
+            empty_keys: None,
+            frames: Some(
+                frame_map
+                    .frames
+                    .iter()
+                    .map(|frame| FrameSpec {
+                        key: frame.key.clone(),
+                        source_file: Some(frame.source_file),
+                        source_file_ordinal: if frame.source_file_ordinal == 0 {
+                            None
+                        } else {
+                            Some(frame.source_file_ordinal)
+                        },
+                        rect: Some(frame.rect),
+                        rotated: frame.rotated,
+                        trim: frame.trim,
+                        source_size: frame.source_size,
+                        pivot: frame.pivot,
+                        empty: frame.empty.then_some(true),
+                    })
+                    .collect(),
+            ),
+            sequences: Some(sequence_specs()),
+        }),
     }
 }
 
@@ -258,6 +345,7 @@ fn normalize_grid(
             )
             .with_detail("reason", "grid_out_of_bounds")
             .with_detail("slot_index", index)
+            .with_detail("source_file_ordinal", 0)
             .with_detail("frame_key", frame_key)
             .with_detail("column", column as u64)
             .with_detail("row", row as u64)

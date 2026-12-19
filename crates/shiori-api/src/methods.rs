@@ -216,6 +216,10 @@ pub struct ImportManifestItem {
     pub files: Option<Vec<FileSpec>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<MetadataFields>,
+    /// Logical library placement path; omitted entries default to `/` for
+    /// root imports or the upload session's target placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_structure: Option<FrameStructureSpec>,
 }
@@ -276,11 +280,26 @@ pub struct SequenceSpec {
     pub pivot: Option<Point>,
 }
 
+/// Draft preview background and grid-column options from contract §8.8.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPreviewOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<PreviewBackground>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportPlanParams {
-    pub root_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
     pub manifest: ImportManifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_options: Option<ImportPreviewOptions>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +332,7 @@ pub struct ImportDraftItem {
     pub sequences: Vec<SequenceView>,
     pub frame_structure_summary: FrameStructureSummary,
     pub metadata: MetadataFields,
+    pub placement: Placement,
     pub draft_previews: Vec<PreviewManifest>,
 }
 
@@ -860,12 +880,17 @@ pub struct CollectionsUpdateResult {
 pub struct ReplaceContentParams {
     pub asset_id: String,
     pub expected_version: String,
-    pub root_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<FileSpec>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_structure: Option<FrameStructureSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_frame_structure: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
 }
@@ -910,6 +935,9 @@ pub struct LifecycleItemRequest {
     pub asset_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<String>,
+    /// Only allowed on `assets.restore`: optional target placement override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -947,6 +975,9 @@ pub struct LifecycleItemResult {
     pub lifecycle: Option<LifecycleInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purge_after: Option<String>,
+    /// Resulting placement after a successful restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2189,3 +2220,418 @@ pub struct AuditReadResult {
     pub next_seq: u64,
     pub has_more: bool,
 }
+
+// ---------------------------------------------------------------------------
+// assets.frame_structure.detect
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameStructureCandidateSource {
+    AtlasDescription,
+    Detected,
+    Single,
+}
+
+pub type DetectCandidateSourceKind = FrameStructureCandidateSource;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetectFrameStructureParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DetectFrameStructureCandidate {
+    pub candidate_id: String,
+    pub source_kind: FrameStructureCandidateSource,
+    pub label: String,
+    pub confidence: f64,
+    pub frame_structure: FrameStructureSpec,
+    pub frame_structure_summary: FrameStructureSummary,
+    pub warnings: Vec<ImportWarning>,
+}
+
+pub type DetectedFrameStructureCandidate = DetectFrameStructureCandidate;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DetectFrameStructureResult {
+    pub source: String,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub source_sha256: String,
+    pub candidates: Vec<DetectFrameStructureCandidate>,
+}
+
+// ---------------------------------------------------------------------------
+// assets.set_frame_structure
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetFrameStructureParams {
+    pub asset_id: String,
+    pub expected_version: String,
+    pub frame_structure: FrameStructureSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetFrameStructureStatus {
+    Updated,
+    WouldUpdate,
+    Unchanged,
+    WouldUnchanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameStructureFrameChange {
+    pub frame_key: String,
+    #[serde(default)]
+    pub fields: Vec<String>,
+}
+
+pub type FrameDiffEntry = FrameStructureFrameChange;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameStructureSequenceChange {
+    pub name: String,
+    #[serde(default)]
+    pub fields: Vec<String>,
+}
+
+pub type SequenceDiffEntry = FrameStructureSequenceChange;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameStructureDiff {
+    pub changed: bool,
+    pub mode_changed: bool,
+    pub grid_changed: bool,
+    #[serde(default)]
+    pub frame_keys_added: Vec<String>,
+    #[serde(default)]
+    pub frame_keys_removed: Vec<String>,
+    #[serde(default)]
+    pub frames_changed: Vec<FrameStructureFrameChange>,
+    pub frames_reordered: bool,
+    #[serde(default)]
+    pub sequences_added: Vec<String>,
+    #[serde(default)]
+    pub sequences_removed: Vec<String>,
+    #[serde(default)]
+    pub sequences_changed: Vec<FrameStructureSequenceChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetFrameStructureResult {
+    pub asset_id: String,
+    pub dry_run: bool,
+    pub applied: bool,
+    pub changed: bool,
+    pub status: SetFrameStructureStatus,
+    pub previous_version_id: String,
+    pub current_version_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<VersionView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlannedVersion>,
+    pub diff: FrameStructureDiff,
+    #[serde(default)]
+    pub warnings: Vec<ImportWarning>,
+}
+
+// ---------------------------------------------------------------------------
+// assets.move
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveAssetItem {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_placement: Option<Placement>,
+    pub placement: Placement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveAssetsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    pub items: Vec<MoveAssetItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveAssetItemStatus {
+    Moved,
+    WouldMove,
+    Unchanged,
+    WouldUnchanged,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoveAssetItemResult {
+    pub asset_id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+    pub applied: bool,
+    pub changed: bool,
+    pub status: MoveAssetItemStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoveAssetsResult {
+    pub dry_run: bool,
+    pub items: Vec<MoveAssetItemResult>,
+    pub success_count: u32,
+    pub failure_count: u32,
+    pub status: BatchStatus,
+}
+
+// ---------------------------------------------------------------------------
+// assets.restore_version
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreVersionParams {
+    pub asset_id: String,
+    pub expected_version: String,
+    pub version_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreVersionStatus {
+    Restored,
+    WouldRestore,
+    Unchanged,
+    WouldUnchanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestoreVersionResult {
+    pub asset_id: String,
+    pub dry_run: bool,
+    pub applied: bool,
+    pub changed: bool,
+    pub status: RestoreVersionStatus,
+    pub previous_version_id: String,
+    pub current_version_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<VersionView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlannedVersion>,
+    pub restored_from_version_id: String,
+    #[serde(default)]
+    pub warnings: Vec<ImportWarning>,
+}
+
+// ---------------------------------------------------------------------------
+// admin.upload_session.*
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadSessionStatus {
+    Open,
+    Sealed,
+    Consumed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadFileInfo {
+    pub path: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadSessionInfo {
+    pub upload_id: String,
+    pub session_id: String,
+    pub target_placement: Placement,
+    pub status: UploadSessionStatus,
+    pub created_at: String,
+    pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at: Option<String>,
+    #[serde(default)]
+    pub files: Vec<UploadFileInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateUploadSessionParams {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_placement: Option<Placement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+}
+
+pub type CreateUploadSessionResult = UploadSessionInfo;
+pub type UploadSessionCreateParams = CreateUploadSessionParams;
+pub type UploadSessionCreateResult = CreateUploadSessionResult;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListUploadSessionsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<UploadSessionStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListUploadSessionsResult {
+    pub sessions: Vec<UploadSessionInfo>,
+}
+
+pub type UploadSessionListParams = ListUploadSessionsParams;
+pub type UploadSessionListResult = ListUploadSessionsResult;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadPutParams {
+    pub upload_id: String,
+    pub path: String,
+    pub offset: u64,
+    pub data_base64: String,
+}
+
+pub type PutUploadFileParams = UploadPutParams;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadPutResult {
+    pub upload_id: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub received_offset: u64,
+}
+
+pub type UploadSessionPutParams = UploadPutParams;
+pub type UploadSessionPutResult = UploadPutResult;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadSealParams {
+    pub upload_id: String,
+}
+
+pub type SealUploadSessionParams = UploadSealParams;
+pub type UploadSessionSealParams = UploadSealParams;
+pub type UploadSealResult = UploadSessionInfo;
+pub type UploadSessionSealResult = UploadSessionInfo;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadCancelParams {
+    pub upload_id: String,
+}
+
+pub type CancelUploadSessionParams = UploadCancelParams;
+pub type UploadSessionCancelParams = UploadCancelParams;
+pub type UploadCancelResult = UploadSessionInfo;
+pub type UploadSessionCancelResult = UploadSessionInfo;
+
+// ---------------------------------------------------------------------------
+// admin.retention.*
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPolicy {
+    pub trash_retention_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetRetentionPolicyParams {
+    pub trash_retention_seconds: u64,
+}
+
+pub type SetRetentionParams = SetRetentionPolicyParams;
+pub type RetentionSetParams = SetRetentionPolicyParams;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PurgeRetentionItem {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<String>,
+}
+
+pub type PurgeItemRequest = PurgeRetentionItem;
+pub type RetentionPurgeItem = PurgeRetentionItem;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PurgeRetentionParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    pub items: Vec<PurgeRetentionItem>,
+}
+
+pub type PurgeBatchParams = PurgeRetentionParams;
+pub type RetentionPurgeParams = PurgeRetentionParams;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PurgeItemStatus {
+    Purged,
+    WouldPurge,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PurgeItemResult {
+    pub asset_id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+    pub applied: bool,
+    pub changed: bool,
+    pub status: PurgeItemStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<LifecycleInfo>,
+}
+
+pub type RetentionPurgeItemResult = PurgeItemResult;
+pub type PurgeItem = PurgeItemResult;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PurgeBatchResult {
+    pub dry_run: bool,
+    pub items: Vec<PurgeItemResult>,
+    pub success_count: u32,
+    pub failure_count: u32,
+    pub status: BatchStatus,
+}
+
+pub type RetentionPurgeResult = PurgeBatchResult;
+pub type RetentionPurgeBatchResult = PurgeBatchResult;

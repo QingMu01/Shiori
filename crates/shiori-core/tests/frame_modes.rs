@@ -337,6 +337,7 @@ fn manifest_item(
             ..MetadataFields::default()
         }),
         frame_structure: Some(frame_structure),
+        placement: None,
     }
 }
 
@@ -414,10 +415,12 @@ fn explicit_atlas_geometry_preview_and_validation() {
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: ImportManifest {
                     items: vec![manifest_item("atlas.png", None, spec)],
                 },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -996,8 +999,10 @@ fn explicit_atlas_geometry_preview_and_validation() {
     let errors = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id,
+                root_id: Some(root_id),
                 manifest: ImportManifest { items },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -1088,12 +1093,15 @@ fn multiple_named_sequences_and_same_sequence_filters() {
             ..MetadataFields::default()
         }),
         frame_structure: Some(spec),
+        placement: None,
     };
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: ImportManifest { items: vec![item] },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -1296,10 +1304,12 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: ImportManifest {
                     items: vec![sequence_item, atlas_item],
                 },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -1598,7 +1608,7 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
     let invalid_plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id,
+                root_id: Some(root_id),
                 manifest: ImportManifest {
                     items: vec![manifest_item(
                         "atlas/page1.png",
@@ -1620,6 +1630,8 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
                         ),
                     )],
                 },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -1663,10 +1675,12 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: ImportManifest {
                     items: vec![manifest_item("a/upward_burst.png", None, grid_spec)],
                 },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -1762,10 +1776,12 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
     let base_plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: ImportManifest {
                     items: vec![base_item],
                 },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -1804,7 +1820,7 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
     let replace_params = ReplaceContentParams {
         asset_id: base_asset_id.clone(),
         expected_version: base_version_id.clone(),
-        root_id: root_id.clone(),
+        root_id: Some(root_id.clone()),
         source: "seq/0.png".to_string(),
         files: Some(vec![FileSpec {
             role: FileRole::Attachment,
@@ -1813,6 +1829,8 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
         }]),
         frame_structure: Some(replace_structure.clone()),
         dry_run: Some(true),
+        upload_id: None,
+        reuse_frame_structure: None,
     };
     let dry = admin
         .assets_replace_content(&replace_params, None)
@@ -1912,7 +1930,7 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
         &ReplaceContentParams {
             asset_id: base_asset_id,
             expected_version: new_version_id,
-            root_id,
+            root_id: Some(root_id),
             source: "seq/0.png".to_string(),
             files: Some(vec![FileSpec {
                 role: FileRole::Primary,
@@ -1921,6 +1939,8 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
             }]),
             frame_structure: Some(replace_structure),
             dry_run: Some(true),
+            upload_id: None,
+            reuse_frame_structure: None,
         },
         None,
     ));
@@ -1972,10 +1992,12 @@ fn hold_duplicate_empty_frame_playback_and_search_semantics() {
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: ImportManifest {
                     items: vec![manifest_item("hold/source.png", None, spec)],
                 },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -2597,8 +2619,10 @@ fn validation_error_branches_include_exact_reasons_and_details() {
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id,
+                root_id: Some(root_id),
                 manifest: ImportManifest { items },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -2820,8 +2844,10 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 manifest: ImportManifest { items: vec![item] },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -3083,11 +3109,13 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
     let mut replace_params = ReplaceContentParams {
         asset_id: asset_id.clone(),
         expected_version: version_id.clone(),
-        root_id: root_id.clone(),
+        root_id: Some(root_id.clone()),
         source: "rep/0.png".to_string(),
         files: Some(rep_files),
         frame_structure: Some(replace_structure),
         dry_run: Some(true),
+        upload_id: None,
+        reuse_frame_structure: None,
     };
     let dry = admin
         .assets_replace_content(&replace_params, None)
@@ -3227,12 +3255,15 @@ fn same_frame_map_sequences_reverse_and_interleaved_are_independent() {
             ..MetadataFields::default()
         }),
         frame_structure: Some(spec),
+        placement: None,
     };
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id,
+                root_id: Some(root_id),
                 manifest: ImportManifest { items: vec![item] },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )

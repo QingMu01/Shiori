@@ -648,11 +648,13 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
             &shiori_api::ReplaceContentParams {
                 asset_id: seeded.asset_id.clone(),
                 expected_version: seeded.version_id.clone(),
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
                 files: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )
@@ -682,6 +684,7 @@ fn content_read_supports_chunks_versions_roles_trash_and_bounds() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -1102,6 +1105,7 @@ fn metadata_updates_batches_history_permissions_and_validation() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: second.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -1165,6 +1169,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
                     expected_version: Some(seeded.version_id.clone()),
+                    placement: None,
                 }],
             },
             None,
@@ -1190,6 +1195,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
                     expected_version: Some(seeded.version_id.clone()),
+                    placement: None,
                 }],
             },
             Some("trash-key"),
@@ -1213,6 +1219,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
                     expected_version: Some(seeded.version_id.clone()),
+                    placement: None,
                 }],
             },
             Some("trash-key"),
@@ -1228,6 +1235,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -1289,6 +1297,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -1311,6 +1320,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
                     expected_version: Some(seeded.version_id.clone()),
+                    placement: None,
                 }],
             },
             None,
@@ -1332,6 +1342,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -1351,10 +1362,12 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
                     shiori_api::LifecycleItemRequest {
                         asset_id: seeded.asset_id.clone(),
                         expected_version: Some(uuid::Uuid::new_v4().to_string()),
+                        placement: None,
                     },
                     shiori_api::LifecycleItemRequest {
                         asset_id: second.asset_id.clone(),
                         expected_version: Some(second.version_id.clone()),
+                        placement: None,
                     },
                 ],
             },
@@ -1387,6 +1400,7 @@ fn lifecycle_retention_gc_and_orphan_cleanup() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -1666,11 +1680,13 @@ fn derived_pause_and_resume_gate_outbox_consumer() {
             &shiori_api::ReplaceContentParams {
                 asset_id: seeded.asset_id.clone(),
                 expected_version: seeded.version_id.clone(),
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
                 files: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )
@@ -1778,11 +1794,13 @@ fn replace_content_dry_run_warnings_and_permissions() {
     let base_params = shiori_api::ReplaceContentParams {
         asset_id: seeded.asset_id.clone(),
         expected_version: seeded.version_id.clone(),
-        root_id: root_id.clone(),
+        root_id: Some(root_id.clone()),
         source: "a/upward_burst.png".to_string(),
         frame_structure: None,
         dry_run: None,
         files: None,
+        upload_id: None,
+        reuse_frame_structure: None,
     };
     let denied_ro = expect_api_error(ro_client.assets_replace_content(&base_params, None));
     assert_eq!(denied_ro.code, ErrorCode::CapabilityRequired);
@@ -1800,6 +1818,8 @@ fn replace_content_dry_run_warnings_and_permissions() {
     let grid_params = shiori_api::ReplaceContentParams {
         frame_structure: Some(samples::sample_frame_structure(SampleCode::A)),
         dry_run: Some(true),
+        upload_id: None,
+        reuse_frame_structure: None,
         ..base_params.clone()
     };
     let dry = fw_client
@@ -1854,6 +1874,8 @@ fn replace_content_dry_run_warnings_and_permissions() {
         .assets_replace_content(
             &shiori_api::ReplaceContentParams {
                 dry_run: None,
+                upload_id: None,
+                reuse_frame_structure: None,
                 ..grid_params.clone()
             },
             Some("rc-dry-key"),
@@ -1886,6 +1908,8 @@ fn replace_content_dry_run_warnings_and_permissions() {
         .assets_replace_content(
             &shiori_api::ReplaceContentParams {
                 dry_run: None,
+                upload_id: None,
+                reuse_frame_structure: None,
                 ..grid_params.clone()
             },
             Some("rc-dry-key"),
@@ -1933,6 +1957,8 @@ fn replace_content_dry_run_warnings_and_permissions() {
     let stale = expect_api_error(fw_client.assets_replace_content(
         &shiori_api::ReplaceContentParams {
             expected_version: seeded.version_id.clone(),
+            upload_id: None,
+            reuse_frame_structure: None,
             ..base_params.clone()
         },
         None,
@@ -1986,11 +2012,15 @@ fn replace_content_dry_run_warnings_and_permissions() {
 
     let current_params = shiori_api::ReplaceContentParams {
         expected_version: new_version_id.clone(),
+        upload_id: None,
+        reuse_frame_structure: None,
         ..base_params.clone()
     };
     let missing = expect_api_error(fw_client.assets_replace_content(
         &shiori_api::ReplaceContentParams {
             source: "a/does_not_exist.png".to_string(),
+            upload_id: None,
+            reuse_frame_structure: None,
             ..current_params.clone()
         },
         None,
@@ -2000,6 +2030,8 @@ fn replace_content_dry_run_warnings_and_permissions() {
         let rejected = expect_api_error(fw_client.assets_replace_content(
             &shiori_api::ReplaceContentParams {
                 source: bad_source.to_string(),
+                upload_id: None,
+                reuse_frame_structure: None,
                 ..current_params.clone()
             },
             None,
@@ -2016,6 +2048,8 @@ fn replace_content_dry_run_warnings_and_permissions() {
         let escape = expect_api_error(fw_client.assets_replace_content(
             &shiori_api::ReplaceContentParams {
                 source: "escape.png".to_string(),
+                upload_id: None,
+                reuse_frame_structure: None,
                 ..current_params.clone()
             },
             None,
@@ -2028,7 +2062,9 @@ fn replace_content_dry_run_warnings_and_permissions() {
     }
     let bad_root = expect_api_error(fw_client.assets_replace_content(
         &shiori_api::ReplaceContentParams {
-            root_id: uuid::Uuid::new_v4().to_string(),
+            root_id: Some(uuid::Uuid::new_v4().to_string()),
+            upload_id: None,
+            reuse_frame_structure: None,
             ..current_params.clone()
         },
         None,
@@ -2040,6 +2076,8 @@ fn replace_content_dry_run_warnings_and_permissions() {
         &shiori_api::ReplaceContentParams {
             source: "b/upward_burst.png".to_string(),
             dry_run: None,
+            upload_id: None,
+            reuse_frame_structure: None,
             ..base_params.clone()
         },
         Some("rc-dry-key"),
@@ -2058,6 +2096,7 @@ fn replace_content_dry_run_warnings_and_permissions() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -2066,6 +2105,8 @@ fn replace_content_dry_run_warnings_and_permissions() {
     let inactive = expect_api_error(fw_client.assets_replace_content(
         &shiori_api::ReplaceContentParams {
             expected_version: new_version_id.clone(),
+            upload_id: None,
+            reuse_frame_structure: None,
             ..base_params.clone()
         },
         None,
@@ -2096,11 +2137,13 @@ fn concurrent_replace_conflicts_and_versions_preserve_history() {
     let params = shiori_api::ReplaceContentParams {
         asset_id: seeded.asset_id.clone(),
         expected_version: seeded.version_id.clone(),
-        root_id: root_id.clone(),
+        root_id: Some(root_id.clone()),
         source: "a/upward_burst.png".to_string(),
         frame_structure: None,
         dry_run: None,
         files: None,
+        upload_id: None,
+        reuse_frame_structure: None,
     };
     let results = std::thread::scope(|scope| {
         let handles: Vec<_> = [s1.token.clone(), s2.token.clone()]
@@ -2145,6 +2188,8 @@ fn concurrent_replace_conflicts_and_versions_preserve_history() {
         .assets_replace_content(
             &shiori_api::ReplaceContentParams {
                 expected_version: new_version.clone(),
+                upload_id: None,
+                reuse_frame_structure: None,
                 ..params.clone()
             },
             None,
@@ -2170,6 +2215,8 @@ fn concurrent_replace_conflicts_and_versions_preserve_history() {
             &shiori_api::ReplaceContentParams {
                 expected_version: third_version.clone(),
                 frame_structure: Some(samples::sample_frame_structure(SampleCode::A)),
+                upload_id: None,
+                reuse_frame_structure: None,
                 ..params.clone()
             },
             None,
@@ -2307,11 +2354,13 @@ fn idempotency_scopes_expiry_and_dry_run_consumption() {
     let replace_params = shiori_api::ReplaceContentParams {
         asset_id: seeded.asset_id.clone(),
         expected_version: seeded.version_id.clone(),
-        root_id: root_id.clone(),
+        root_id: Some(root_id.clone()),
         source: "a/upward_burst.png".to_string(),
         frame_structure: None,
         dry_run: None,
         files: None,
+        upload_id: None,
+        reuse_frame_structure: None,
     };
     let replaced = fw_client
         .assets_replace_content(&replace_params, Some("expire-key"))
@@ -2339,6 +2388,7 @@ fn idempotency_scopes_expiry_and_dry_run_consumption() {
         items: vec![shiori_api::LifecycleItemRequest {
             asset_id: seeded.asset_id.clone(),
             expected_version: None,
+            placement: None,
         }],
     };
     let trashed = fw_client
@@ -2355,6 +2405,7 @@ fn idempotency_scopes_expiry_and_dry_run_consumption() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             Some("restore-idem"),
@@ -2367,6 +2418,7 @@ fn idempotency_scopes_expiry_and_dry_run_consumption() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: seeded.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             Some("restore-idem"),
@@ -2415,11 +2467,13 @@ fn fault_import_after_blob_staged_before_tx_leaves_orphan_for_gc() {
         &shiori_api::ReplaceContentParams {
             asset_id: seeded.asset_id.clone(),
             expected_version: seeded.version_id.clone(),
-            root_id,
+            root_id: Some(root_id),
             source: "a/upward_burst.png".to_string(),
             frame_structure: None,
             dry_run: None,
             files: None,
+            upload_id: None,
+            reuse_frame_structure: None,
         },
         Some("blob-fault"),
     );
@@ -2499,11 +2553,13 @@ fn running_staging_tmp_file_survives_admin_gc() {
     let params = shiori_api::ReplaceContentParams {
         asset_id: seeded.asset_id.clone(),
         expected_version: seeded.version_id.clone(),
-        root_id,
+        root_id: Some(root_id),
         source: "a/upward_burst.png".to_string(),
         frame_structure: None,
         dry_run: None,
         files: None,
+        upload_id: None,
+        reuse_frame_structure: None,
     };
     let handle = std::thread::spawn(move || {
         let mut client = ApiClient::connect_admin(&runtime_for_thread).expect("admin connection");
@@ -2576,11 +2632,13 @@ fn placed_uncommitted_blob_survives_admin_and_automatic_gc() {
     let params = shiori_api::ReplaceContentParams {
         asset_id: seeded.asset_id.clone(),
         expected_version: seeded.version_id.clone(),
-        root_id,
+        root_id: Some(root_id),
         source: "a/upward_burst.png".to_string(),
         frame_structure: None,
         dry_run: None,
         files: None,
+        upload_id: None,
+        reuse_frame_structure: None,
     };
     let handle = std::thread::spawn(move || {
         let mut client = ApiClient::connect_admin(&runtime_for_thread).expect("admin connection");
@@ -2655,11 +2713,13 @@ fn fault_tx_after_authority_writes_before_commit_rolls_back_everything() {
         &shiori_api::ReplaceContentParams {
             asset_id: seeded.asset_id.clone(),
             expected_version: seeded.version_id.clone(),
-            root_id: root_id.clone(),
+            root_id: Some(root_id.clone()),
             source: "a/upward_burst.png".to_string(),
             frame_structure: None,
             dry_run: None,
             files: None,
+            upload_id: None,
+            reuse_frame_structure: None,
         },
         Some("tx-fault"),
     );
@@ -2735,11 +2795,13 @@ fn fault_tx_after_authority_writes_before_commit_rolls_back_everything() {
             &shiori_api::ReplaceContentParams {
                 asset_id: seeded.asset_id.clone(),
                 expected_version: seeded.version_id.clone(),
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
                 files: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             Some("tx-fault"),
         )
@@ -2774,11 +2836,13 @@ fn fault_response_after_commit_before_send_replays_same_version() {
     let params = shiori_api::ReplaceContentParams {
         asset_id: seeded.asset_id.clone(),
         expected_version: seeded.version_id.clone(),
-        root_id,
+        root_id: Some(root_id),
         source: "a/upward_burst.png".to_string(),
         frame_structure: None,
         dry_run: None,
         files: None,
+        upload_id: None,
+        reuse_frame_structure: None,
     };
     let _ = admin.assets_replace_content(&params, Some("resp-key"));
     let status = proc
@@ -2862,6 +2926,8 @@ fn fault_response_after_commit_before_send_replays_same_version() {
     let different_params = expect_api_error(admin2.assets_replace_content(
         &shiori_api::ReplaceContentParams {
             source: "b/upward_burst.png".to_string(),
+            upload_id: None,
+            reuse_frame_structure: None,
             ..params.clone()
         },
         Some("resp-key"),
@@ -2922,11 +2988,13 @@ fn fault_derived_after_output_write_before_ack_replays_single_output() {
             &shiori_api::ReplaceContentParams {
                 asset_id: seeded.asset_id.clone(),
                 expected_version: seeded.version_id.clone(),
-                root_id,
+                root_id: Some(root_id),
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
                 files: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )
@@ -3049,11 +3117,13 @@ fn slow_derived_task_does_not_block_queries_or_short_commands() {
             &shiori_api::ReplaceContentParams {
                 asset_id: seeded.asset_id.clone(),
                 expected_version: seeded.version_id.clone(),
-                root_id,
+                root_id: Some(root_id),
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
                 files: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )
@@ -3523,6 +3593,7 @@ fn gc_keeps_blobs_referenced_by_active_assets_and_collects_after_purge() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: first.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -3579,6 +3650,7 @@ fn gc_keeps_blobs_referenced_by_active_assets_and_collects_after_purge() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: second.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -3601,11 +3673,13 @@ fn gc_keeps_blobs_referenced_by_active_assets_and_collects_after_purge() {
             &shiori_api::ReplaceContentParams {
                 asset_id: third.asset_id.clone(),
                 expected_version: third.version_id.clone(),
-                root_id,
+                root_id: Some(root_id),
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
                 files: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )
@@ -3618,6 +3692,7 @@ fn gc_keeps_blobs_referenced_by_active_assets_and_collects_after_purge() {
                 items: vec![shiori_api::LifecycleItemRequest {
                     asset_id: third.asset_id.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -3779,7 +3854,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
 
     let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
     let info = admin.server_info().expect("server info after migration");
-    assert_eq!(info.library_schema_version, 11);
+    assert_eq!(info.library_schema_version, 12);
     assert_eq!(info.library_id, library_id);
     assert_eq!(info.index_generation, 7);
     assert!(info.derived_paused);
@@ -3800,7 +3875,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v1-to-v11-")
+            .starts_with("migration-v1-to-v12-")
     );
     let backup_meta: Value = serde_json::from_slice(
         &fs::read(backup_dir.join("library.json")).expect("backup library.json"),
@@ -3822,7 +3897,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
 
     let meta: Value =
         serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
-    assert_eq!(meta["schema_version"], json!(11));
+    assert_eq!(meta["schema_version"], json!(12));
 
     let mut data_client = ApiClient::connect_data(&runtime, &token).expect("connect legacy token");
     let who = data_client.session_info().expect("legacy session info");
@@ -3851,7 +3926,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(schema_version, 11);
+        assert_eq!(schema_version, 12);
     }
     proc.stop();
 
@@ -3862,7 +3937,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        11
+        12
     );
     let backup_count = fs::read_dir(&backups_root)
         .unwrap()
@@ -3992,7 +4067,7 @@ fn failed_migration_rolls_back_all_pending_steps_and_keeps_v1_library() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v1-to-v11-")
+            .starts_with("migration-v1-to-v12-")
     );
     let backup_db =
         Connection::open(backup_dirs[0].join("catalog.db")).expect("open backup catalog.db");
@@ -4013,7 +4088,7 @@ fn fresh_library_does_not_create_migration_backup() {
             .server_info()
             .expect("fresh library info")
             .library_schema_version,
-        11
+        12
     );
     proc.stop();
     assert!(
@@ -4043,10 +4118,12 @@ fn worker_retention_purge_auto_gc_and_open_draft_cleanup() {
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id,
+                root_id: Some(root_id),
                 manifest: ImportManifest {
                     items: vec![samples::sample_manifest_item(SampleCode::D)],
                 },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -4089,10 +4166,12 @@ fn worker_retention_purge_auto_gc_and_open_draft_cleanup() {
                     shiori_api::LifecycleItemRequest {
                         asset_id: purged_asset.asset_id.clone(),
                         expected_version: None,
+                        placement: None,
                     },
                     shiori_api::LifecycleItemRequest {
                         asset_id: kept_asset.asset_id.clone(),
                         expected_version: None,
+                        placement: None,
                     },
                 ],
             },
@@ -4777,11 +4856,13 @@ fn replace_content_generates_default_preview_while_old_version_stays_readable() 
             &shiori_api::ReplaceContentParams {
                 asset_id: seeded.asset_id.clone(),
                 expected_version: seeded.version_id.clone(),
-                root_id,
+                root_id: Some(root_id),
                 source: "a/upward_burst.png".to_string(),
                 frame_structure: None,
                 dry_run: None,
                 files: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )
@@ -5053,8 +5134,17 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
             .expect("drop v10 ocr_json");
         db.execute("ALTER TABLE search_documents DROP COLUMN semantic_json", [])
             .expect("drop v9 semantic_json");
+        db.execute_batch(
+            "DROP TABLE IF EXISTS upload_files;
+             DROP TABLE IF EXISTS upload_sessions;
+             ALTER TABLE import_drafts DROP COLUMN upload_id;
+             ALTER TABLE import_drafts DROP COLUMN source_kind;
+             ALTER TABLE assets DROP COLUMN trashed_at_epoch;
+             DELETE FROM settings WHERE key IN ('trash_retention_seconds', 'retention_updated_at');",
+        )
+        .expect("drop v12 schema additions");
         db.execute(
-            "DELETE FROM schema_migrations WHERE version IN (7, 8, 9, 10, 11)",
+            "DELETE FROM schema_migrations WHERE version IN (7, 8, 9, 10, 11, 12)",
             [],
         )
         .expect("downgrade schema marker");
@@ -5070,7 +5160,7 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        11
+        12
     );
     let backups: Vec<PathBuf> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -5084,7 +5174,7 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v6-to-v11-")
+            .starts_with("migration-v6-to-v12-")
     );
 
     let asset = admin
@@ -5226,8 +5316,14 @@ fn downgrade_library_to_v9(library: &Path) {
              DROP TABLE IF EXISTS tag_promotions;
              DROP TABLE IF EXISTS field_policies;
              DELETE FROM settings WHERE key = 'tag_promotion_policy';
+             DROP TABLE IF EXISTS upload_files;
+             DROP TABLE IF EXISTS upload_sessions;
+             ALTER TABLE import_drafts DROP COLUMN upload_id;
+             ALTER TABLE import_drafts DROP COLUMN source_kind;
+             ALTER TABLE assets DROP COLUMN trashed_at_epoch;
+             DELETE FROM settings WHERE key IN ('trash_retention_seconds', 'retention_updated_at');
              INSERT OR REPLACE INTO settings(key, value) VALUES ('search_documents_reconcile', 'false');
-             DELETE FROM schema_migrations WHERE version IN (10, 11);",
+             DELETE FROM schema_migrations WHERE version IN (10, 11, 12);",
         )
         .expect("downgrade schema to v9");
     }
@@ -5282,7 +5378,7 @@ fn schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        11
+        12
     );
     let backups: Vec<PathBuf> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -5297,7 +5393,7 @@ fn schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup() {
         .to_string_lossy()
         .to_string();
     assert!(
-        backup_name.starts_with("migration-v9-to-v11-"),
+        backup_name.starts_with("migration-v9-to-v12-"),
         "unexpected backup name {backup_name}"
     );
     let backup_meta: Value = serde_json::from_slice(
@@ -5332,7 +5428,7 @@ fn schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup() {
     }
     let meta: Value =
         serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
-    assert_eq!(meta["schema_version"], json!(11));
+    assert_eq!(meta["schema_version"], json!(12));
 
     let db = open_db(&library);
     let schema_version: i64 = db
@@ -5340,7 +5436,7 @@ fn schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(schema_version, 11);
+    assert_eq!(schema_version, 12);
     let ocr_policy: (i64, String, i64) = db
         .query_row(
             "SELECT enabled, trigger, outbound_authorized
@@ -5496,7 +5592,7 @@ fn failed_schema_v9_to_v10_migration_rolls_back_and_keeps_backup() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v9-to-v11-")
+            .starts_with("migration-v9-to-v12-")
     );
     let backup_db =
         Connection::open(backup_dirs[0].join("catalog.db")).expect("open backup catalog.db");
@@ -5519,7 +5615,7 @@ fn schema_v9_to_v10_migration_marks_search_rebuild_before_worker_runs() {
     {
         let mut db = open_db(&library);
         let version = shiori_core::db::migrate(&mut db).expect("apply v10 migration");
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         let reconcile: String = db
             .query_row(
                 "SELECT value FROM settings WHERE key = 'search_documents_reconcile'",

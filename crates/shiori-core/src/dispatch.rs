@@ -415,7 +415,11 @@ pub fn handle_line(state: &CoreState, channel: Channel, line: &[u8]) -> Dispatch
         }
     };
 
-    if channel == Channel::Admin && !audit_written && !is_read_only_ordinary_method(method) {
+    if channel == Channel::Admin
+        && !audit_written
+        && !is_read_only_ordinary_method(method)
+        && method != "admin.upload_session.put"
+    {
         record_admin_audit(state, &auth, method, &params_value, &request_id, &result);
     }
 
@@ -471,6 +475,9 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "jobs.list"
             | "collections.list"
             | "analysis.coverage"
+            | "assets.frame_structure.detect"
+            | "admin.upload_session.list"
+            | "admin.retention.get"
             | "admin.analysis.provider.list"
             | "admin.analysis.settings.get"
             | "admin.analysis.policy.get"
@@ -640,6 +647,40 @@ fn dispatch_authenticated(
             request_id,
             crate::assets::LifecycleOp::Restore,
         ),
+        "assets.set_frame_structure" => crate::assets::set_frame_structure(
+            state,
+            auth,
+            params_value,
+            idempotency_key,
+            request_id,
+        ),
+        "assets.frame_structure.detect" => crate::detect::detect(state, auth, params_value),
+        "assets.move" => {
+            crate::assets::move_assets(state, auth, params_value, idempotency_key, request_id)
+        }
+        "assets.restore_version" => {
+            crate::assets::restore_version(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.upload_session.create" => {
+            crate::upload::create(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.upload_session.list" => crate::upload::list(state, params_value),
+        "admin.upload_session.put" => {
+            crate::upload::put(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.upload_session.seal" => {
+            crate::upload::seal(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.upload_session.cancel" => {
+            crate::upload::cancel(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.retention.get" => crate::retention::get(state, params_value),
+        "admin.retention.set" => {
+            crate::retention::set(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.retention.purge" => {
+            crate::retention::purge(state, auth, params_value, idempotency_key, request_id)
+        }
         "content.read" => crate::assets::content_read(state, params_value),
         "jobs.get" => crate::jobs::get(state, auth, params_value),
         "admin.analysis.provider.set" => {

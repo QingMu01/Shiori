@@ -411,8 +411,10 @@ fn import_manifest(
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id,
+                root_id: Some(root_id),
                 manifest: ImportManifest { items },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -917,6 +919,7 @@ fn semantic_frames_seen_validation_and_partial_coverage() {
             files: None,
             metadata: Some(samples::sample_metadata(SampleCode::A)),
             frame_structure: Some(samples::sample_frame_structure(SampleCode::A)),
+            placement: None,
         }],
     );
     let (asset_id, version_id) = imported

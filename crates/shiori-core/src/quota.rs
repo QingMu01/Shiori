@@ -90,7 +90,9 @@ pub fn enforce_batch_quota(
         | "assets.revert_metadata"
         | "assets.review_metadata"
         | "assets.trash"
-        | "assets.restore" => params.get("items").and_then(Value::as_array),
+        | "assets.restore"
+        | "assets.move"
+        | "admin.retention.purge" => params.get("items").and_then(Value::as_array),
         "collections.update" => params.get("operations").and_then(Value::as_array),
         _ => None,
     };

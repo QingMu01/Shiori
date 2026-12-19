@@ -180,8 +180,10 @@ fn import_items(
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id,
+                root_id: Some(root_id),
                 manifest: ImportManifest { items },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -740,6 +742,7 @@ fn combined_source_and_cell_dimensions_parse_in_any_order() {
                 files: None,
                 metadata: Some(metadata(Some("spriteitem match"), None, None, &[])),
                 frame_structure: Some(grid_structure(2, 2, [64, 64])),
+                placement: None,
             },
             ImportManifestItem {
                 source: "dims/source_mismatch.png".to_string(),
@@ -751,12 +754,14 @@ fn combined_source_and_cell_dimensions_parse_in_any_order() {
                     &[],
                 )),
                 frame_structure: Some(grid_structure(4, 2, [64, 64])),
+                placement: None,
             },
             ImportManifestItem {
                 source: "dims/cell_mismatch.png".to_string(),
                 files: None,
                 metadata: Some(metadata(Some("spriteitem cell mismatch"), None, None, &[])),
                 frame_structure: Some(grid_structure(4, 4, [32, 32])),
+                placement: None,
             },
         ],
     );
@@ -887,6 +892,7 @@ fn low_confidence_suggestions_are_evidence_based_and_keep_hard_constraints() {
                     &["low"],
                 )),
                 frame_structure: Some(single_structure()),
+                placement: None,
             },
             ImportManifestItem {
                 source: "high/item.png".to_string(),
@@ -898,6 +904,7 @@ fn low_confidence_suggestions_are_evidence_based_and_keep_hard_constraints() {
                     &["high"],
                 )),
                 frame_structure: Some(single_structure()),
+                placement: None,
             },
         ],
     );
@@ -1256,6 +1263,7 @@ fn visual_route_is_restricted_to_matched_sequence_frames() {
                         ("e1", 256, 0),
                     ],
                 )),
+                placement: None,
             },
             ImportManifestItem {
                 source: "multi/two.png".to_string(),
@@ -1277,6 +1285,7 @@ fn visual_route_is_restricted_to_matched_sequence_frames() {
                         ("y1", 256, 0),
                     ],
                 )),
+                placement: None,
             },
         ],
     );

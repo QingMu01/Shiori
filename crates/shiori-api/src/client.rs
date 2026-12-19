@@ -444,6 +444,96 @@ impl ApiClient {
         self.call_with_key("assets.restore", params, idempotency_key)
     }
 
+    pub fn assets_set_frame_structure(
+        &mut self,
+        params: &SetFrameStructureParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<SetFrameStructureResult, ClientError> {
+        self.call_with_key("assets.set_frame_structure", params, idempotency_key)
+    }
+
+    pub fn assets_frame_structure_detect(
+        &mut self,
+        params: &DetectFrameStructureParams,
+    ) -> Result<DetectFrameStructureResult, ClientError> {
+        self.call("assets.frame_structure.detect", params)
+    }
+
+    pub fn assets_move(
+        &mut self,
+        params: &MoveAssetsParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<MoveAssetsResult, ClientError> {
+        self.call_with_key("assets.move", params, idempotency_key)
+    }
+
+    pub fn assets_restore_version(
+        &mut self,
+        params: &RestoreVersionParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<RestoreVersionResult, ClientError> {
+        self.call_with_key("assets.restore_version", params, idempotency_key)
+    }
+
+    pub fn admin_upload_session_create(
+        &mut self,
+        params: &CreateUploadSessionParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<CreateUploadSessionResult, ClientError> {
+        self.call_with_key("admin.upload_session.create", params, idempotency_key)
+    }
+
+    pub fn admin_upload_session_list(
+        &mut self,
+        params: &ListUploadSessionsParams,
+    ) -> Result<ListUploadSessionsResult, ClientError> {
+        self.call("admin.upload_session.list", params)
+    }
+
+    pub fn admin_upload_session_put(
+        &mut self,
+        params: &UploadPutParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<UploadPutResult, ClientError> {
+        self.call_with_key("admin.upload_session.put", params, idempotency_key)
+    }
+
+    pub fn admin_upload_session_seal(
+        &mut self,
+        params: &UploadSealParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<UploadSealResult, ClientError> {
+        self.call_with_key("admin.upload_session.seal", params, idempotency_key)
+    }
+
+    pub fn admin_upload_session_cancel(
+        &mut self,
+        params: &UploadCancelParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<UploadCancelResult, ClientError> {
+        self.call_with_key("admin.upload_session.cancel", params, idempotency_key)
+    }
+
+    pub fn admin_retention_get(&mut self) -> Result<RetentionPolicy, ClientError> {
+        self.call("admin.retention.get", &EmptyParams {})
+    }
+
+    pub fn admin_retention_set(
+        &mut self,
+        params: &SetRetentionPolicyParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<RetentionPolicy, ClientError> {
+        self.call_with_key("admin.retention.set", params, idempotency_key)
+    }
+
+    pub fn admin_retention_purge(
+        &mut self,
+        params: &PurgeRetentionParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<PurgeBatchResult, ClientError> {
+        self.call_with_key("admin.retention.purge", params, idempotency_key)
+    }
+
     pub fn assets_search(&mut self, params: &SearchParams) -> Result<SearchResult, ClientError> {
         self.call("assets.search", params)
     }

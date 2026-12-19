@@ -122,6 +122,7 @@ pub fn seed_imported_asset(
                 &asset_id,
                 &version_id,
                 normalized.asset_class,
+                "/",
                 spec.metadata,
                 &now_text,
                 &created_by,

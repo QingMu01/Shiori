@@ -225,8 +225,10 @@ fn import_items(
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.to_string(),
+                root_id: Some(root_id.to_string()),
                 manifest: ImportManifest { items },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -273,6 +275,7 @@ fn import_static(
             files: None,
             metadata: Some(metadata),
             frame_structure: Some(single_structure()),
+            placement: None,
         }],
     );
     items.remove(0)
@@ -1489,6 +1492,7 @@ fn collections_membership_revisions_filters_and_keyset_paging() {
                 items: vec![LifecycleItemRequest {
                     asset_id: ids[1].clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -2028,15 +2032,18 @@ fn field_policies_controlled_terms_jobs_list_and_audit_read() {
         let plan = admin
             .assets_import_plan(
                 &ImportPlanParams {
-                    root_id: root_id.clone(),
+                    root_id: Some(root_id.clone()),
                     manifest: ImportManifest {
                         items: vec![ImportManifestItem {
                             source: SampleCode::D.relative_path().to_string(),
                             files: None,
                             metadata: Some(MetadataFields::default()),
                             frame_structure: Some(single_structure()),
+                            placement: None,
                         }],
                     },
+                    upload_id: None,
+                    preview_options: None,
                 },
                 None,
             )
@@ -2057,15 +2064,18 @@ fn field_policies_controlled_terms_jobs_list_and_audit_read() {
             .client
             .assets_import_plan(
                 &ImportPlanParams {
-                    root_id: root_id.clone(),
+                    root_id: Some(root_id.clone()),
                     manifest: ImportManifest {
                         items: vec![ImportManifestItem {
                             source: SampleCode::A.relative_path().to_string(),
                             files: None,
                             metadata: Some(MetadataFields::default()),
                             frame_structure: Some(single_structure()),
+                            placement: None,
                         }],
                     },
+                    upload_id: None,
+                    preview_options: None,
                 },
                 None,
             )
@@ -2445,11 +2455,13 @@ fn tag_promotion_suggestions_review_revert_and_invalidation() {
             &ReplaceContentParams {
                 asset_id: asset.asset_id.clone(),
                 expected_version: asset.version_id.clone(),
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 source: SampleCode::D.relative_path().to_string(),
                 files: None,
                 frame_structure: None,
                 dry_run: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )
@@ -2459,11 +2471,13 @@ fn tag_promotion_suggestions_review_revert_and_invalidation() {
             &ReplaceContentParams {
                 asset_id: asset2.asset_id.clone(),
                 expected_version: asset2.version_id.clone(),
-                root_id: root_id.clone(),
+                root_id: Some(root_id.clone()),
                 source: SampleCode::A.relative_path().to_string(),
                 files: None,
                 frame_structure: None,
                 dry_run: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )
@@ -2603,7 +2617,13 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
              DROP TABLE IF EXISTS tag_promotions;
              DROP TABLE IF EXISTS field_policies;
              DELETE FROM settings WHERE key = 'tag_promotion_policy';
-             DELETE FROM schema_migrations WHERE version = 11;",
+             DROP TABLE IF EXISTS upload_files;
+             DROP TABLE IF EXISTS upload_sessions;
+             ALTER TABLE import_drafts DROP COLUMN upload_id;
+             ALTER TABLE import_drafts DROP COLUMN source_kind;
+             ALTER TABLE assets DROP COLUMN trashed_at_epoch;
+             DELETE FROM settings WHERE key IN ('trash_retention_seconds', 'retention_updated_at');
+             DELETE FROM schema_migrations WHERE version IN (11, 12);",
         )
         .expect("downgrade schema to v10");
     }
@@ -2618,7 +2638,7 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        11
+        12
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -2632,7 +2652,7 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v10-to-v11-")
+            .starts_with("migration-v10-to-v12-")
     );
 
     let policies = admin.admin_field_policy_list().expect("policies");

@@ -37,11 +37,26 @@ pub const MAX_BATCH_ITEMS: usize = 100;
 
 /// Retention windows defined by the contract.
 pub const TRASH_RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
+pub const MIN_TRASH_RETENTION_SECONDS: u64 = 0;
+pub const MAX_TRASH_RETENTION_SECONDS: u64 = 365 * 24 * 60 * 60;
 pub const IDEMPOTENCY_RETENTION_SECONDS: u64 = 24 * 60 * 60;
 pub const IMPORT_DRAFT_RETENTION_SECONDS: u64 = 60 * 60;
 pub const DEFAULT_SESSION_TTL_SECONDS: u64 = 24 * 60 * 60;
 pub const MIN_SESSION_TTL_SECONDS: u64 = 60;
 pub const MAX_SESSION_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+/// Controlled upload-session limits from contract §8.36.
+pub const DEFAULT_UPLOAD_SESSION_TTL_SECONDS: u64 = 60 * 60;
+pub const MIN_UPLOAD_SESSION_TTL_SECONDS: u64 = 60;
+pub const MAX_UPLOAD_SESSION_TTL_SECONDS: u64 = 24 * 60 * 60;
+pub const MAX_UPLOAD_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_UPLOAD_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_UPLOAD_FILES_PER_SESSION: usize = 100;
+pub const MAX_UPLOAD_SESSION_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Preview layout limits shared by `previews.get` and draft preview options.
+pub const MIN_PREVIEW_COLUMNS: u32 = 1;
+pub const MAX_PREVIEW_COLUMNS: u32 = 16;
 
 /// Empty parameter/result object serialized as `{}`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

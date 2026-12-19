@@ -13,8 +13,9 @@ use shiori_api::{
     FieldSourceKind, FileRefView, FileRole, FileSpec, FrameMapView, FrameStructureMode,
     FrameStructureSpec, FrameStructureSummary, IDEMPOTENCY_RETENTION_SECONDS,
     ImportCommitItemResult, ImportCommitJobResult, ImportCommitParams, ImportCommitResult,
-    ImportDraftItem, ImportPlanItemResult, ImportPlanResult, JobKind, JobOwnerKind, JobStatus,
-    MAX_BATCH_ITEMS, MetadataFields, SequenceView, TechnicalFacts,
+    ImportDraftItem, ImportPlanItemResult, ImportPlanResult, ImportPreviewOptions, JobKind,
+    JobOwnerKind, JobStatus, MAX_BATCH_ITEMS, MAX_PREVIEW_COLUMNS, MIN_PREVIEW_COLUMNS,
+    MetadataFields, Placement, PreviewBackground, SequenceView, TechnicalFacts,
 };
 
 use crate::assets;
@@ -28,11 +29,13 @@ use crate::jobs::{self, ClaimedJob, JobItemInput, JobRunner, NewJob};
 use crate::media;
 use crate::metadata::TagNormalizer;
 use crate::params;
+use crate::placement;
 use crate::preview::{self, DraftKey, PreviewFileInfo, PreviewFilePixels, PreviewInput};
 use crate::processor;
 use crate::state::CoreState;
 use crate::store;
 use crate::time::{format_epoch, now_epoch, now_rfc3339};
+use crate::upload;
 
 pub const DRAFT_RETENTION_SECONDS: i64 = 3600;
 
@@ -64,6 +67,12 @@ pub(crate) struct DraftItemRecord {
     pub default_sequence: Option<String>,
     pub frame_structure_summary: FrameStructureSummary,
     pub metadata: MetadataFields,
+    #[serde(default = "default_placement")]
+    pub placement: Placement,
+}
+
+fn default_placement() -> Placement {
+    Placement::default()
 }
 
 #[derive(Debug, Clone)]
@@ -228,8 +237,13 @@ pub(crate) fn find_draft_item_in_plan(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawImportPlanParams {
-    root_id: String,
+    #[serde(default)]
+    root_id: Option<String>,
+    #[serde(default)]
+    upload_id: Option<String>,
     manifest: RawManifest,
+    #[serde(default)]
+    preview_options: Option<ImportPreviewOptions>,
 }
 
 #[derive(Deserialize)]
@@ -247,7 +261,119 @@ struct RawManifestItem {
     #[serde(default)]
     metadata: Option<Value>,
     #[serde(default)]
+    placement: Option<Value>,
+    #[serde(default)]
     frame_structure: Option<FrameStructureSpec>,
+}
+
+/// Resolved controlled source root for import planning, replacement and
+/// frame-structure detection.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceContext {
+    root_path: String,
+    upload: Option<upload::ResolvedUpload>,
+}
+
+impl SourceContext {
+    pub fn root(_root_id: String, root_path: String) -> Self {
+        Self {
+            root_path,
+            upload: None,
+        }
+    }
+
+    pub fn upload(resolved: upload::ResolvedUpload) -> Self {
+        Self {
+            root_path: String::new(),
+            upload: Some(resolved),
+        }
+    }
+
+    pub fn default_placement(&self) -> Placement {
+        match &self.upload {
+            Some(upload) => upload.target_placement.clone(),
+            None => Placement::default(),
+        }
+    }
+
+    pub fn upload_target_placement(&self) -> Option<&Placement> {
+        self.upload.as_ref().map(|upload| &upload.target_placement)
+    }
+
+    pub fn expected_upload_file(&self, source: &str) -> Option<(&str, u64)> {
+        let upload = self.upload.as_ref()?;
+        upload
+            .files
+            .iter()
+            .find(|file| file.path == source)
+            .and_then(|file| file.sha256.as_deref().map(|sha| (sha, file.size_bytes)))
+    }
+
+    pub fn resolve(&self, state: &CoreState, source: &str) -> Result<PathBuf, ApiError> {
+        if let Some(upload) = &self.upload {
+            upload::validate_source_relative_path(source)?;
+            if !upload.files.iter().any(|file| file.path == source) {
+                return Err(not_found());
+            }
+            upload::resolve_upload_source_path(&upload.base_dir, source)
+        } else {
+            resolve_import_source_for_import(state, Path::new(&self.root_path), source)
+        }
+    }
+
+    pub fn check_upload_content(
+        &self,
+        source: &str,
+        sha256: &str,
+        size_bytes: u64,
+        role: FileRole,
+        ordinal: u32,
+    ) -> Result<(), ApiError> {
+        let Some((expected_sha, expected_size)) = self.expected_upload_file(source) else {
+            return Ok(());
+        };
+        if expected_sha != sha256 || expected_size != size_bytes {
+            return Err(conflict_source_changed_with_role(
+                source,
+                Some(sha256),
+                Some(size_bytes),
+                role,
+                ordinal,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verifies sealed upload bytes before decoding so changed non-PNG content
+    /// still reports `conflict`/`source_changed`.
+    pub fn verify_existing_file(
+        &self,
+        path: &Path,
+        source: &str,
+        role: FileRole,
+        ordinal: u32,
+    ) -> Result<(), ApiError> {
+        let Some((expected_sha, expected_size)) = self.expected_upload_file(source) else {
+            return Ok(());
+        };
+        match media::file_sha256(path) {
+            Ok((sha256, size_bytes)) if sha256 == expected_sha && size_bytes == expected_size => {
+                Ok(())
+            }
+            Ok((sha256, size_bytes)) => Err(conflict_source_changed_with_role(
+                source,
+                Some(&sha256),
+                Some(size_bytes),
+                role,
+                ordinal,
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(not_found()),
+            Err(_) => Err(ApiError::new(
+                ErrorCode::Internal,
+                "failed to read source file",
+            )),
+        }
+    }
 }
 
 fn not_found() -> ApiError {
@@ -538,12 +664,19 @@ struct PlanItemOutcome {
     previews: Vec<PendingDraftPreview>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DraftPreviewOptions {
+    background: PreviewBackground,
+    columns: Option<u32>,
+}
+
 fn build_draft_previews(
     state: &CoreState,
     draft_id: &str,
     item_index: u32,
     record: &DraftItemRecord,
     files: &[PreviewFilePixels],
+    options: &DraftPreviewOptions,
 ) -> Result<Vec<(shiori_api::PreviewManifest, PendingDraftPreview)>, ApiError> {
     let mut written = Vec::new();
     let outcome =
@@ -571,7 +704,7 @@ fn build_draft_previews(
                         shiori_api::PreviewKind::SlotOverlay,
                         None,
                         None,
-                        None,
+                        options.columns,
                     )?;
                     selections.push((shiori_api::PreviewKind::SlotOverlay, overlay));
                     if !record.sequences.is_empty() {
@@ -595,7 +728,7 @@ fn build_draft_previews(
                     asset_id: asset_id.clone(),
                     version_id: "draft".to_string(),
                     kind,
-                    background: shiori_api::PreviewBackground::Checkerboard,
+                    background: options.background,
                     sequence: selection.sequence,
                     manifest_sequence: selection.manifest_sequence,
                     frames: selection.frames,
@@ -639,9 +772,10 @@ fn process_plan_item(
     state: &CoreState,
     draft_id: &str,
     index: u32,
-    root_path: &Path,
+    context: &SourceContext,
     item: &RawManifestItem,
     tag_normalizer: &TagNormalizer,
+    preview_options: &DraftPreviewOptions,
 ) -> Result<PlanItemOutcome, ApiError> {
     let fail = |error: ApiError| PlanItemOutcome {
         result: ImportPlanItemResult {
@@ -655,19 +789,64 @@ fn process_plan_item(
         record: None,
         previews: Vec::new(),
     };
+    let placement = match &item.placement {
+        None => context.default_placement(),
+        Some(raw) => match placement::parse_placement_value(raw) {
+            Ok(placement) => placement,
+            Err(error) => return Ok(fail(error)),
+        },
+    };
+    if let Some(target) = context.upload_target_placement()
+        && !placement::placement_within_target(&placement.path, &target.path)
+    {
+        return Ok(fail(
+            ApiError::new(
+                ErrorCode::OutOfScope,
+                "placement is outside the upload target placement",
+            )
+            .with_detail("field", "placement.path")
+            .with_detail("reason", "placement_outside_target"),
+        ));
+    }
+    if !placement::is_root(&placement.path) {
+        let conflict = {
+            let conn = state.db.lock();
+            placement::find_active_placement_owner(&conn, &placement.path, None)?
+        };
+        if let Some(owner) = conflict {
+            return Ok(fail(placement::placement_conflict_error(
+                &owner,
+                &placement.path,
+            )));
+        }
+    }
     let validated_files = match validate_file_specs(item.files.as_deref()) {
         Ok(files) => files,
         Err(error) => return Ok(fail(error)),
     };
-    let source_path = match resolve_import_source_for_import(state, root_path, &item.source) {
+    let source_path = match context.resolve(state, &item.source) {
         Ok(path) => path,
         Err(error) => return Ok(fail(error)),
     };
+    if let Err(error) =
+        context.verify_existing_file(&source_path, &item.source, FileRole::Primary, 0)
+    {
+        return Ok(fail(error));
+    }
     let file_name = basename_or_default(&item.source);
     let decoded = match media::read_and_decode_source(&source_path) {
         Ok(decoded) => decoded,
         Err(error) => return Ok(fail(error)),
     };
+    if let Err(error) = context.check_upload_content(
+        &item.source,
+        &decoded.sha256,
+        decoded.size_bytes,
+        FileRole::Primary,
+        0,
+    ) {
+        return Ok(fail(error));
+    }
     let primary_facts = decoded.technical_facts();
     let mut files = Vec::with_capacity(1 + validated_files.len());
     files.push(DraftFileData {
@@ -679,7 +858,7 @@ fn process_plan_item(
         technical_facts: primary_facts.clone(),
     });
     for spec in validated_files {
-        let file_path = match resolve_import_source_for_import(state, root_path, &spec.source) {
+        let file_path = match context.resolve(state, &spec.source) {
             Ok(path) => path,
             Err(error) => {
                 return Ok(fail(with_file_context(
@@ -690,6 +869,16 @@ fn process_plan_item(
                 )));
             }
         };
+        if let Err(error) =
+            context.verify_existing_file(&file_path, &spec.source, spec.role, spec.ordinal)
+        {
+            return Ok(fail(with_file_context(
+                error,
+                &spec.source,
+                spec.role,
+                spec.ordinal,
+            )));
+        }
         let decoded = match media::read_and_decode_source(&file_path) {
             Ok(decoded) => decoded,
             Err(error) => {
@@ -701,6 +890,15 @@ fn process_plan_item(
                 )));
             }
         };
+        if let Err(error) = context.check_upload_content(
+            &spec.source,
+            &decoded.sha256,
+            decoded.size_bytes,
+            spec.role,
+            spec.ordinal,
+        ) {
+            return Ok(fail(error));
+        }
         let facts = decoded.technical_facts();
         files.push(DraftFileData {
             role: spec.role,
@@ -767,9 +965,16 @@ fn process_plan_item(
         default_sequence: normalized.default_sequence.clone(),
         frame_structure_summary: normalized.summary.clone(),
         metadata: metadata.clone(),
+        placement: placement.clone(),
     };
-    let built_previews = match build_draft_previews(state, draft_id, index, &record, &preview_files)
-    {
+    let built_previews = match build_draft_previews(
+        state,
+        draft_id,
+        index,
+        &record,
+        &preview_files,
+        preview_options,
+    ) {
         Ok(previews) => previews,
         Err(error) => return Ok(fail(error)),
     };
@@ -789,6 +994,7 @@ fn process_plan_item(
         sequences: normalized.sequences,
         frame_structure_summary: normalized.summary,
         metadata,
+        placement,
         draft_previews: manifests,
     };
     Ok(PlanItemOutcome {
@@ -851,12 +1057,54 @@ fn plan_inner(
                 .with_detail("max_items", MAX_BATCH_ITEMS),
         );
     }
+    let (source_kind, root_id, upload_id) = match (&raw.root_id, &raw.upload_id) {
+        (Some(root_id), None) => ("root".to_string(), root_id.clone(), None),
+        (None, Some(upload_id)) => ("upload".to_string(), String::new(), Some(upload_id.clone())),
+        (Some(_), Some(_)) => {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "root_id and upload_id are mutually exclusive",
+            )
+            .with_detail("field", "upload_id")
+            .with_detail("reason", "conflicting_source"));
+        }
+        (None, None) => {
+            return Err(
+                params::invalid_params("exactly one of root_id or upload_id is required")
+                    .with_detail("field", "root_id")
+                    .with_detail("reason", "missing_field"),
+            );
+        }
+    };
+    let preview_options = match &raw.preview_options {
+        Some(options) => {
+            if let Some(columns) = options.columns
+                && !(MIN_PREVIEW_COLUMNS..=MAX_PREVIEW_COLUMNS).contains(&columns)
+            {
+                return Err(params::invalid_params("columns must be between 1 and 16")
+                    .with_detail("field", "preview_options.columns")
+                    .with_detail("reason", "out_of_range")
+                    .with_detail("min", MIN_PREVIEW_COLUMNS)
+                    .with_detail("max", MAX_PREVIEW_COLUMNS));
+            }
+            DraftPreviewOptions {
+                background: options
+                    .background
+                    .unwrap_or(PreviewBackground::Checkerboard),
+                columns: options.columns,
+            }
+        }
+        None => DraftPreviewOptions {
+            background: PreviewBackground::Checkerboard,
+            columns: None,
+        },
+    };
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
     let hash = store::params_hash(values);
 
-    let root_path = {
+    let source_context = {
         let mut conn = state.db.lock();
         let tx = db::map_db("transaction begin", conn.transaction())?;
         if let Some(key) = idempotency_key
@@ -866,9 +1114,25 @@ fn plan_inner(
             db::map_db("transaction commit", tx.commit())?;
             return Ok((replayed, false));
         }
-        let root = import_roots::find_root(&tx, &raw.root_id)?.ok_or_else(not_found)?;
+        let context = match &upload_id {
+            Some(upload_id) => {
+                let resolved = upload::resolve_for_use(
+                    &tx,
+                    state.library.root(),
+                    upload_id,
+                    auth,
+                    now,
+                    &now_text,
+                )?;
+                SourceContext::upload(resolved)
+            }
+            None => {
+                let root = import_roots::find_root(&tx, &root_id)?.ok_or_else(not_found)?;
+                SourceContext::root(root_id.clone(), root.path)
+            }
+        };
         db::map_db("transaction commit", tx.commit())?;
-        root.path
+        context
     };
 
     let draft_id = uuid::Uuid::new_v4().to_string();
@@ -888,9 +1152,10 @@ fn plan_inner(
             state,
             &draft_id,
             index as u32,
-            Path::new(&root_path),
+            &source_context,
             item,
             &tag_normalizer,
+            &preview_options,
         )?;
         if let Some(record) = outcome.record {
             records.push(record);
@@ -945,8 +1210,9 @@ fn plan_inner(
                 "INSERT INTO import_drafts(
                     draft_id, owner_kind, owner_session_id, principal_kind, principal_id,
                     adapter, root_id, plan_json, created_at, expires_at, expires_epoch,
-                    status, committed_job_id, committed_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', NULL, NULL)",
+                    status, committed_job_id, committed_at, source_kind, upload_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', NULL, NULL,
+                           ?12, ?13)",
                 params![
                     draft_id,
                     owner.owner_kind,
@@ -954,11 +1220,13 @@ fn plan_inner(
                     owner.principal_kind,
                     owner.principal_id,
                     owner.adapter,
-                    raw.root_id,
+                    root_id,
                     plan_json,
                     now_text,
                     expires_at,
                     expires_epoch,
+                    source_kind,
+                    upload_id,
                 ],
             ),
         )?;
@@ -994,7 +1262,13 @@ fn plan_inner(
                 None,
                 json!({
                     "draft_id": draft_id,
-                    "root_id": raw.root_id,
+                    "root_id": root_id,
+                    "upload_id": upload_id,
+                    "source_kind": source_kind,
+                    "preview_options": {
+                        "background": preview::background_as_str(preview_options.background),
+                        "columns": preview_options.columns,
+                    },
                     "success_count": success_count,
                     "failure_count": failure_count,
                 }),
@@ -1099,12 +1373,14 @@ fn commit_inner(
         String,
         Option<String>,
         String,
+        String,
+        Option<String>,
     )> = db::map_db(
         "import draft lookup",
         tx.query_row(
             "SELECT owner_kind, owner_session_id, principal_kind, principal_id, adapter,
                     root_id, plan_json, expires_epoch, expires_at, status, committed_job_id,
-                    created_at
+                    created_at, source_kind, upload_id
              FROM import_drafts WHERE draft_id = ?1",
             params![parsed.draft_id],
             |row| {
@@ -1121,6 +1397,8 @@ fn commit_inner(
                     row.get(9)?,
                     row.get(10)?,
                     row.get(11)?,
+                    row.get(12)?,
+                    row.get(13)?,
                 ))
             },
         )
@@ -1139,6 +1417,8 @@ fn commit_inner(
         status,
         committed_job_id,
         _created_at,
+        source_kind,
+        upload_id,
     )) = row
     else {
         return Err(not_found());
@@ -1165,6 +1445,25 @@ fn commit_inner(
         )
         .with_detail("reason", "draft_empty"));
     }
+    let upload_to_consume = if source_kind == "upload" {
+        let Some(upload_id) = upload_id.clone() else {
+            return Err(
+                ApiError::new(ErrorCode::Conflict, "upload session is unavailable")
+                    .with_detail("reason", "upload_unavailable"),
+            );
+        };
+        if upload::resolve_for_use(&tx, state.library.root(), &upload_id, auth, now, &now_text)
+            .is_err()
+        {
+            return Err(
+                ApiError::new(ErrorCode::Conflict, "upload session is unavailable")
+                    .with_detail("reason", "upload_unavailable"),
+            );
+        }
+        Some(upload_id)
+    } else {
+        None
+    };
     let job_id = jobs::new_job_id();
     let owner_kind_enum = if owner_kind == "admin" {
         JobOwnerKind::Admin
@@ -1224,6 +1523,9 @@ fn commit_inner(
             params![job_id, now_text, parsed.draft_id],
         ),
     )?;
+    if let Some(upload_id) = &upload_to_consume {
+        upload::consume_in_tx(&tx, upload_id, Some(&job_id), &now_text)?;
+    }
     let resource = format!("draft:{}", parsed.draft_id);
     store::insert_audit(
         &tx,
@@ -1285,6 +1587,8 @@ pub fn register_default_runner() {
 struct RunnerDraft {
     draft_id: String,
     root_id: String,
+    source_kind: String,
+    upload_id: Option<String>,
     owner: DraftOwnerInfo,
     items: Vec<DraftItemRecord>,
 }
@@ -1307,11 +1611,13 @@ fn load_runner_draft(state: &CoreState, job: &ClaimedJob) -> Result<RunnerDraft,
         Option<String>,
         String,
         String,
+        String,
+        Option<String>,
     )> = db::map_db(
         "runner draft lookup",
         conn.query_row(
             "SELECT root_id, owner_kind, owner_session_id, principal_kind, principal_id,
-                    adapter, plan_json, status
+                    adapter, plan_json, status, source_kind, upload_id
              FROM import_drafts WHERE draft_id = ?1",
             params![draft_id],
             |row| {
@@ -1324,6 +1630,8 @@ fn load_runner_draft(state: &CoreState, job: &ClaimedJob) -> Result<RunnerDraft,
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
                 ))
             },
         )
@@ -1338,6 +1646,8 @@ fn load_runner_draft(state: &CoreState, job: &ClaimedJob) -> Result<RunnerDraft,
         adapter,
         plan_json,
         _status,
+        source_kind,
+        upload_id,
     )) = row
     else {
         return Err(ApiError::new(
@@ -1350,6 +1660,8 @@ fn load_runner_draft(state: &CoreState, job: &ClaimedJob) -> Result<RunnerDraft,
     Ok(RunnerDraft {
         draft_id,
         root_id,
+        source_kind,
+        upload_id,
         owner: DraftOwnerInfo {
             owner_kind,
             owner_session_id,
@@ -1380,7 +1692,7 @@ fn conflict_source_changed(
     error
 }
 
-fn conflict_source_changed_with_role(
+pub(crate) fn conflict_source_changed_with_role(
     source: &str,
     actual_sha256: Option<&str>,
     actual_size: Option<u64>,
@@ -1468,24 +1780,60 @@ struct StagedCommitFile {
     placed: blob::PlacedBlob,
 }
 
+enum RunnerSource {
+    Root { root_path: String },
+    Upload { base_dir: PathBuf },
+}
+
+impl RunnerSource {
+    fn resolve(&self, state: &CoreState, source: &str) -> Result<PathBuf, ApiError> {
+        match self {
+            RunnerSource::Root { root_path } => {
+                resolve_import_source_for_import(state, Path::new(root_path), source)
+            }
+            RunnerSource::Upload { base_dir } => {
+                upload::validate_source_relative_path(source)?;
+                upload::resolve_upload_source_path(base_dir, source)
+            }
+        }
+    }
+}
+
+fn runner_source(state: &CoreState, draft: &RunnerDraft) -> Result<RunnerSource, ItemFailure> {
+    if draft.source_kind == "upload" {
+        let Some(upload_id) = draft.upload_id.as_deref() else {
+            return Err(ItemFailure::Transient(ApiError::new(
+                ErrorCode::Internal,
+                "upload draft is missing upload_id",
+            )));
+        };
+        Ok(RunnerSource::Upload {
+            base_dir: upload::upload_dir_path(state.library.root(), upload_id),
+        })
+    } else {
+        let root_path: Option<String> = {
+            let conn = state.db.lock();
+            import_roots::find_root(&conn, &draft.root_id)
+                .map_err(ItemFailure::Transient)?
+                .map(|root| root.path)
+        };
+        let Some(root_path) = root_path else {
+            return Err(ItemFailure::Deterministic(root_not_authorized_error()));
+        };
+        if !Path::new(&root_path).is_dir() {
+            return Err(ItemFailure::Deterministic(root_not_authorized_error()));
+        }
+        Ok(RunnerSource::Root { root_path })
+    }
+}
+
 fn commit_item(
     state: &CoreState,
     job: &ClaimedJob,
     draft: &RunnerDraft,
     record: &DraftItemRecord,
 ) -> Result<(), ItemFailure> {
-    let root_path: Option<String> = {
-        let conn = state.db.lock();
-        import_roots::find_root(&conn, &draft.root_id)
-            .map_err(ItemFailure::Transient)?
-            .map(|root| root.path)
-    };
-    let Some(root_path) = root_path else {
-        return Err(ItemFailure::Deterministic(root_not_authorized_error()));
-    };
-    if !Path::new(&root_path).is_dir() {
-        return Err(ItemFailure::Deterministic(root_not_authorized_error()));
-    }
+    let source = runner_source(state, draft)?;
     let mut planned = Vec::with_capacity(1 + record.extra_files.len());
     planned.push(CommitSourceFile {
         role: FileRole::Primary,
@@ -1507,18 +1855,17 @@ fn commit_item(
     }
     let mut resolved = Vec::with_capacity(planned.len());
     for file in planned {
-        let source_path =
-            match resolve_import_source_for_import(state, Path::new(&root_path), &file.source) {
-                Ok(path) => path,
-                Err(error) => {
-                    return Err(ItemFailure::Deterministic(with_file_context(
-                        error,
-                        &file.source,
-                        file.role,
-                        file.ordinal,
-                    )));
-                }
-            };
+        let source_path = match source.resolve(state, &file.source) {
+            Ok(path) => path,
+            Err(error) => {
+                return Err(ItemFailure::Deterministic(with_file_context(
+                    error,
+                    &file.source,
+                    file.role,
+                    file.ordinal,
+                )));
+            }
+        };
         match media::file_sha256(&source_path) {
             Ok((actual_sha, actual_size)) => {
                 if actual_sha != file.source_sha256 || actual_size != file.size_bytes {
@@ -1628,11 +1975,23 @@ fn commit_item(
             db::map_db("transaction commit", tx.commit())?;
             return Ok(Value::Null);
         }
+        // Recheck at commit time so concurrent moves or another item in the
+        // same batch cannot create a second active holder at the same path.
+        if !placement::is_root(&record.placement.path)
+            && let Some(owner) =
+                placement::find_active_placement_owner(&tx, &record.placement.path, None)?
+        {
+            return Err(placement::placement_conflict_error(
+                &owner,
+                &record.placement.path,
+            ));
+        }
         assets::insert_initial_asset(
             &tx,
             &asset_id,
             &version_id,
             record.asset_class,
+            &record.placement.path,
             &record.metadata,
             &now_text,
             &created_by,
@@ -1666,6 +2025,7 @@ fn commit_item(
                     "version_id": version_id,
                     "index": record.index,
                     "source": record.source,
+                    "placement": record.placement.path,
                 }),
             },
         )

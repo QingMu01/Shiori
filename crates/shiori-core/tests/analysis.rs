@@ -524,11 +524,20 @@ fn import_codes(
                 files: None,
                 metadata: Some(samples::sample_metadata(*code)),
                 frame_structure: Some(samples::sample_frame_structure(*code)),
+                placement: None,
             })
             .collect(),
     };
     let plan = admin
-        .assets_import_plan(&ImportPlanParams { root_id, manifest }, None)
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id: Some(root_id),
+                manifest,
+                upload_id: None,
+                preview_options: None,
+            },
+            None,
+        )
         .expect("plan");
     let commit = admin
         .assets_import_commit(
@@ -2345,13 +2354,16 @@ fn coverage_separates_authoritative_descriptions_and_excludes_trashed() {
             files: None,
             metadata: Some(metadata),
             frame_structure: Some(samples::sample_frame_structure(code)),
+            placement: None,
         });
     }
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id,
+                root_id: Some(root_id),
                 manifest: ImportManifest { items },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -2432,6 +2444,7 @@ fn coverage_separates_authoritative_descriptions_and_excludes_trashed() {
                 items: vec![LifecycleItemRequest {
                     asset_id: assets[&SampleCode::A].clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -2522,13 +2535,16 @@ fn auto_policies_only_process_new_assets_not_existing_backlog() {
         files: None,
         metadata: Some(samples::sample_metadata(SampleCode::A)),
         frame_structure: Some(samples::sample_frame_structure(SampleCode::A)),
+        placement: None,
     };
     item.metadata.as_mut().unwrap().title = Some("new auto asset".to_string());
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id,
+                root_id: Some(root_id),
                 manifest: ImportManifest { items: vec![item] },
+                upload_id: None,
+                preview_options: None,
             },
             None,
         )
@@ -6285,6 +6301,7 @@ fn ocr_lexical_search_index_scope_versions_trash_and_sessions() {
                 items: vec![LifecycleItemRequest {
                     asset_id: asset_a.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -6302,6 +6319,7 @@ fn ocr_lexical_search_index_scope_versions_trash_and_sessions() {
                 items: vec![LifecycleItemRequest {
                     asset_id: asset_a.clone(),
                     expected_version: None,
+                    placement: None,
                 }],
             },
             None,
@@ -6364,11 +6382,13 @@ fn ocr_lexical_search_index_scope_versions_trash_and_sessions() {
             &ReplaceContentParams {
                 asset_id: asset_a.clone(),
                 expected_version: version_a.clone(),
-                root_id,
+                root_id: Some(root_id),
                 source: SampleCode::A.relative_path().to_string(),
                 files: None,
                 frame_structure: Some(samples::sample_frame_structure(SampleCode::A)),
                 dry_run: None,
+                upload_id: None,
+                reuse_frame_structure: None,
             },
             None,
         )

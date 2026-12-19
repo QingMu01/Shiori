@@ -522,10 +522,17 @@ pub(crate) fn purge_expired_with(
         store::bump_index_generation(&tx)?;
     }
     let draft_preview_paths = crate::import::purge_expired_drafts_tx(&tx, now, now_text)?;
+    let purged_uploads = crate::upload::purge_uploads_tx(&tx, now, now_text)?;
     db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     if !draft_preview_paths.is_empty() {
         crate::import::remove_draft_preview_files(state.library.root(), &draft_preview_paths);
+    }
+    if let Err(error) = crate::upload::cleanup_upload_dirs(state, &purged_uploads) {
+        crate::log::error(
+            "upload_cleanup_failed",
+            &[("detail", serde_json::Value::String(error.to_string()))],
+        );
     }
     Ok(expired.len())
 }

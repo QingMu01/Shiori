@@ -1339,6 +1339,8 @@ struct DraftPreviewLookup {
     draft_id: String,
     item_index: u32,
     root_id: String,
+    source_kind: String,
+    upload_id: Option<String>,
     plan_json: String,
 }
 
@@ -1363,12 +1365,15 @@ fn read_draft(
             String,
             String,
             String,
+            String,
+            Option<String>,
         )> = db::map_db(
             "draft preview lookup",
             conn.query_row(
                 "SELECT dp.draft_id, dp.item_index, dp.manifest_json, dp.relative_path,
                         d.owner_kind, d.owner_session_id, d.expires_epoch, d.status,
-                        d.plan_json, d.root_id, d.draft_id, d.expires_at
+                        d.plan_json, d.root_id, d.draft_id, d.expires_at,
+                        d.source_kind, d.upload_id
                  FROM draft_previews dp JOIN import_drafts d ON d.draft_id = dp.draft_id
                  WHERE dp.preview_id = ?1",
                 params![preview_id],
@@ -1386,6 +1391,8 @@ fn read_draft(
                         row.get(9)?,
                         row.get(10)?,
                         row.get(11)?,
+                        row.get(12)?,
+                        row.get(13)?,
                     ))
                 },
             )
@@ -1404,6 +1411,8 @@ fn read_draft(
             root_id,
             _,
             expires_at,
+            source_kind,
+            upload_id,
         )) = row
         else {
             return Err(not_found());
@@ -1436,6 +1445,8 @@ fn read_draft(
             draft_id,
             item_index: item_index.max(0) as u32,
             root_id,
+            source_kind,
+            upload_id,
             plan_json,
         }
     };
@@ -1453,9 +1464,24 @@ fn read_draft(
     }
     let (root_path, planned) = {
         let conn = state.db.lock();
-        let root = crate::import_roots::find_root(&conn, &lookup.root_id)?.ok_or_else(not_found)?;
+        let root_path = if lookup.source_kind == "upload" {
+            String::new()
+        } else {
+            let root =
+                crate::import_roots::find_root(&conn, &lookup.root_id)?.ok_or_else(not_found)?;
+            root.path
+        };
         let planned = crate::import::find_draft_item_in_plan(&lookup.plan_json, lookup.item_index)?;
-        (root.path, planned)
+        (root_path, planned)
+    };
+    let upload_base = if lookup.source_kind == "upload" {
+        let upload_id = lookup.upload_id.as_deref().ok_or_else(not_found)?;
+        Some(crate::upload::upload_dir_path(
+            state.library.root(),
+            upload_id,
+        ))
+    } else {
+        None
     };
     let mut source_files: Vec<(FileRole, u32, String, String)> = Vec::new();
     source_files.push((
@@ -1474,8 +1500,14 @@ fn read_draft(
     }
     let mut files = Vec::with_capacity(source_files.len());
     for (role, ordinal, source, expected_sha) in source_files {
-        let canonical =
-            crate::import::resolve_import_source_for_import(state, Path::new(&root_path), &source)?;
+        let canonical = match &upload_base {
+            Some(base) => crate::upload::resolve_upload_source_path(base, &source)?,
+            None => crate::import::resolve_import_source_for_import(
+                state,
+                Path::new(&root_path),
+                &source,
+            )?,
+        };
         let decoded = media::read_and_decode_source(&canonical)?;
         if decoded.sha256 != expected_sha {
             return Err(not_found());
