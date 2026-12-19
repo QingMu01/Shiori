@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.7 |
+| 版本 | v0.8 |
 | 日期 | 2026-12-19 |
-| 依据 | [设计书 v0.12](../DESIGN.md) · [实现与交付计划 v0.12](../IMPLEMENTATION.md) |
+| 依据 | [设计书 v0.13](../DESIGN.md) · [实现与交付计划 v0.13](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -109,7 +109,7 @@
 
 ## 设计覆盖表
 
-阶段列标出对应实施位置。每个阶段执行与当期能力有关的用例，后续版本沿用已有证据并复测。发布时复制此表，在每行追加实测版本、用例或报告链接、结果和待修正项。当前各行尚未逐行签收；阶段 1.3 相关条目（§4.4、§5.1、§6.7、§8.1–§8.4、§8.6–§8.8）的证据见下文[阶段 1.3 实测验收记录](#阶段-13-实测验收记录)，阶段 2 元数据、集合、监督与审计条目的证据见[阶段 2 实测验收记录](#阶段-2-实测验收记录)，其余仍为计划中的验收任务。
+阶段列标出对应实施位置。每个阶段执行与当期能力有关的用例，后续版本沿用已有证据并复测。发布时复制此表，在每行追加实测版本、用例或报告链接、结果和待修正项。当前各行尚未逐行签收；阶段 1.3 相关条目（§4.4、§5.1、§6.7、§8.1–§8.4、§8.6–§8.8）的证据见下文[阶段 1.3 实测验收记录](#阶段-13-实测验收记录)，阶段 2 元数据、集合、监督与审计条目的证据见[阶段 2 实测验收记录](#阶段-2-实测验收记录)，阶段 3.1 的版本/帧结构/位置/生命周期/保留与 GC/导入切分/内容工具与桌面的证据见[阶段 3.1 实测验收记录](#阶段-31-实测验收记录)，其余仍为计划中的验收任务。
 
 | 设计书章节 | 阶段 | 验收证据 |
 |---|---|---|
@@ -295,6 +295,41 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 - **桌面原生窗口**：Tauri debug 二进制构建通过；点击验证经由开发态浏览器桥接同一 Core 管理通道完成，原生窗口内的 WebView 点击与平台文件对话框待后续发布阶段复验。
 - **模型质量**：标签晋升与机器建议验证使用本地确定性 stub 提供方；真实模型的描述质量、晋升阈值与成本未在本记录测量。
 - **后续交付**：内容写工具、导出、审批、备份恢复、单机发布见阶段 3.1–3.3，完整版见阶段 4 及以后。当前 MCP 提供 8 个工具（6 只读 + 2 元数据写）。
+
+## 阶段 3.1 实测验收记录
+
+2026-12-19 在 `feat/v1-standalone` 分支工作区用真实临时库、独立 Core、CLI、stdio MCP、桌面端开发态浏览器桥接与合成 PNG 验证。库格式为 schema v12（新增受控上传会话与 `trashed_at_epoch`），Core API 契约 v0.19、MCP 契约 v0.14、设计书 v0.13。
+
+| 命令或任务 | 实测结果 |
+|---|---|
+| `cargo fmt --all -- --check`、`git diff --check` | 通过 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过 |
+| `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo clippy --target x86_64-pc-windows-gnu -p shiori-api -p shiori-core -p shiori-cli -p shiori-mcp --all-targets --locked -- -D warnings` | 四个非桌面 crate 的 Windows GNU 目标静态检查通过 |
+| `cargo test --workspace --locked` | 236 项通过，失败与忽略均为 0：`shiori-api` 27、`shiori-core` 174（含 `content_stage3` 14）、`shiori-cli` 9（含 `content` 3）、`shiori-mcp` 26（含 `content_tools` 7）；`content_stage3` 覆盖上传/导入预演、切分检测、替换与帧结构版本、位置冲突、暂停索引下的删除/恢复、保留期/GC 共享 Blob、历史版本恢复与 v11→v12 迁移 |
+| `pnpm --dir apps/desktop test` | 46 项通过（新增帧结构表单/空槽/帧 JSON/播放时间轴、导入清单与预览选项、白名单与权限测试） |
+| `pnpm --dir apps/desktop build`、`pnpm --dir apps/desktop tauri build --debug --no-bundle` | 前端类型检查与 Vite 构建通过；Tauri debug 二进制构建成功（`target/debug/shiori-desktop`） |
+| 桌面端真实 Core 点击验证（开发态浏览器桥接） | 启动独立 Core（schema 12）并授权合成样本根；打开“导入与切分”视图，选择根与源文件，手动修正网格为 4×2 / 32×32 / `empty_keys=[f07]` / 7 帧 12 FPS 序列，切换深色背景重新预演：得到槽位图 168×120（8 槽含空槽 f07）与帧条 288×64（7 帧），两张草稿预览图像实际加载尺寸一致；播放控件显示总时长 583 ms 与当前帧；提交导入后任务成功 1/1 并返回新资产 ID。自动检测对稀疏不透明合成图的回退为 `single` 候选，与契约回退一致 |
+| 桌面端实测范围 | 点击验证经 Vite 开发态回环桥接同一 Core 管理通道完成，未在原生 Tauri 窗口内执行点击；原生窗口构建通过。Windows 原生运行未执行 |
+
+### 已实现能力与关键证据
+
+| 能力 | 证据 | 实测/说明 |
+|---|---|---|
+| 受控上传会话与导入预演 | `crates/shiori-core/tests/content_stage3.rs` 的 `upload_session_create_put_seal_cancel_list_and_errors`、`upload_import_plan_commit_preview_options_and_placement`、`upload_expiry_cleanup_and_cancel_staging`；`crates/shiori-mcp/tests/content_tools.rs::import_assets_plan_commit_draft_and_upload_flows`；`crates/shiori-cli/tests/content.rs`；Core API v0.19 §8.8–8.9、§8.36 | 绑定会话与目标位置、分块追加/偏移冲突/遍历拒绝/封存哈希/取消或过期清理、导入预演底色与列数、混合格式逐项结果、上传一次性消耗、幂等重试返回同一任务；提交阶段再次检查位置冲突（`import_commit_rechecks_placement_conflicts_between_batch_items`） |
+| 切分检测与切分确认界面 | `crates/shiori-core/src/detect.rs`；`content_stage3.rs` 的 `detect_sample_a_alpha_grid_and_single_fallback`、`detect_atlas_description_and_synthetic_grids`、`detect_via_upload_session_and_atlas_rotated_trimmed`、`detect_uneven_margins_non_divisible_rows_hold_and_premultiplied`；`apps/desktop/src/views/ImportView.vue`、`DraftPreviewPanel.vue`、`core/frameStructure.test.ts`、`core/import.test.ts` | 同级图集描述（Aseprite/TexturePacker JSON）优先，透明投影/间隙/周期性候选（Sample A 得 4×2 origin [0,0] cell [64,64] gap [0,0] `f07` 空槽）与 `single` 回退；回归图覆盖不等边距、不可整除、方向行、末尾保持帧、预乘 Alpha；界面支持模式/网格/显式帧/序列修正、三种底色重新预演、帧号/边界/空槽/旋转/裁边/pivot/像素摘要表与播放模拟 |
+| 替换内容与帧结构版本 | `content_stage3.rs::replace_content_upload_and_reuse_frame_structure`、`set_frame_structure_diff_versions_acceptance_and_tag_invalidation`；`content_tools.rs` 对应两项；Core API v0.19 §8.12、§8.33、§8.35 | 替换支持导入根与上传来源、`dry_run`、`reuse_frame_structure` 逐帧校验、旧版本预览仍按版本读取；只改 FPS 也生成 `structure_update` 新版本并复用同一 Blob；两会话场景：第二会话改帧结构后第一会话以旧 `expected_version` 写入返回 `stale_version` 与当前版本，历史版本帧仍可读取；`restore_version` 创建新的 `restore` 版本且原历史保留 |
+| 位置移动与生命周期 | `content_stage3.rs::move_assets_placement_uniqueness_conflicts_and_events`、`lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers`；`content_tools.rs` 的移动与删除/恢复测试 | 非根路径唯一、根可共享、嵌套路径隐式存在、`expected_placement` 冲突、批量部分结果、事件 `asset.moved` 与审计；暂停索引消费后移入回收站立即从检索消失，旧预览仍按 ID 可读；恢复检查位置冲突并支持指定新位置，已清除条目返回 `not_found`/`asset_purged` |
+| 回收站保留期与 GC | `crates/shiori-core/src/retention.rs`、`maintenance.rs`；`content_stage3.rs::retention_clock_expiry_shared_blob_worker_and_admin_controls`、`schema_v11_migrates_to_v12_with_backup_and_backfill` | 可控时钟覆盖删除后第 6 天保留、第 7 天到期由保留任务清除、到期后重启清除；共享 Blob 在 A 清除后 B 仍可读、最后引用释放且满足条件后才回收；管理员调整期限重算截止时间、相同值幂等、提前清除活跃/已清除资产、审计与事件；v11→v12 备份迁移与字段回填 |
+| MCP 内容工具与档位矩阵 | `crates/shiori-mcp/src/schema.rs`、`tools.rs`；`tests/content_tools.rs`（7 项）；MCP 契约 v0.14 §2.2–2.3、§3.9–3.14 | 14 个工具按档位可见为 6/8/14；`import_assets`（预演/直接提交/草稿提交/上传）、`replace_asset_content`、`set_frame_structure`、`move_assets`、`delete_assets`、`restore_assets` 的参数校验、逐项结果、幂等、冲突与撤销会话优先级；旧列表隐藏工具调用仍由 Core 拒绝 |
+| CLI 内容与管理命令 | `crates/shiori-cli/src/main.rs`；`tests/content.rs`（3 项） | `upload create/list/put/seal/cancel`（分块与派生幂等键）、`import plan --upload-id/--preview-background/--preview-columns`、`asset get/detect/replace-content/set-frame-structure/restore-version/move/trash/restore`、`retention get/set/purge`，JSON 与稳定 snake_case 文本输出走真实临时 Core |
+| 契约与文档同步 | Core API v0.19、MCP v0.14、设计书 v0.13、实现计划 v0.13、本记录 v0.8 | 新增 schema v12、上传会话、保留策略、检测/帧结构/位置/版本恢复与 6 个 MCP 工具契约，并同步实现、测试与状态说明 |
+
+### 实测范围与待验证项
+
+- **跨平台**：Linux 工作区测试、clippy、桌面前端构建与 Tauri debug 构建通过；Windows 原生执行未进行，仅完成四个非桌面 crate 的 Windows GNU 目标静态检查。
+- **桌面原生窗口**：Tauri debug 二进制构建通过；导入/切分与内容操作验证经开发态浏览器桥接完成，原生 WebView 点击和平台文件对话框待发布阶段复验；受控上传的文件写入通过 CLI/管理通道验证，桌面端未提供上传文件选择。
+- **检测质量**：回归图为合成 PNG；真实复杂图集、外部引擎描述格式与真实项目的切分准确率待后续格式适配阶段扩展验证。
+- **后续交付**：受控导出 `export_assets`、审批、备份恢复、单机发布与安装复验见阶段 3.2–3.3，完整版见阶段 4 及以后。当前 MCP 提供 14 个工具（6 只读 + 2 元数据写 + 6 内容写）。
 
 ## 发布检查
 

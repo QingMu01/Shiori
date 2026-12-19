@@ -2,7 +2,7 @@
 
 Shiori 是面向 AI 的本地资产库：Core 持有唯一权威，AI 通过 MCP 操作资产库，人类通过 UI 观察、授权和例外处理。实现使用 Rust 与 Tauri 2，目标平台为 Linux 和 Windows。
 
-当前已交付阶段 0.1–1.2（MVP 试用版）、阶段 1.3 与阶段 2（元数据与监督）：阶段 0.1–0.3 的契约文档、`shiori-api`、合成样本与 Core 权威存储/版本/权限/会话/任务/审计/事件/幂等/outbox，阶段 1.1 的入库与预览，阶段 1.2 的只读检索与独立 `shiori-mcp` 适配器，阶段 1.3 的 `single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖率、画面文字 OCR 与长序列语义分段/部分覆盖、索引消费暂停与分析派发解耦的维护开关、派生向量存储/读时查询向量与混合检索，以及阶段 2 的元数据写工具（`update_metadata`/`update_collections`）、字段策略、人工值保护、复核与回退、集合、标签归一化与自动晋升/换版失效/按批回滚、受控词表、审计读取、任务列表、检索集合/系列过滤与缺失字段键集翻页/扩展 facet、分析批次与覆盖率集合范围，和 Tauri 2 + Vue 3 桌面监督界面均已实现；`shiori` CLI 提供 Core 生命周期、会话、导入根、导入、预览、检索、分析、维护、元数据、集合、字段策略、标签晋升、受控词表、审计与任务查询命令。阶段 3.1 及之后的内容写工具、交付运维、发布与完整版能力尚未实现，与文末“当前实现状态”一致。开始工作前先阅读：
+当前已交付阶段 0.1–1.2（MVP 试用版）、阶段 1.3、阶段 2（元数据与监督）与阶段 3.1（内容与生命周期）：阶段 0.1–0.3 的契约文档、`shiori-api`、合成样本与 Core 权威存储/版本/权限/会话/任务/审计/事件/幂等/outbox，阶段 1.1 的入库与预览，阶段 1.2 的只读检索与独立 `shiori-mcp` 适配器，阶段 1.3 的 `single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖率、画面文字 OCR 与长序列语义分段/部分覆盖、索引消费暂停与分析派发解耦的维护开关、派生向量存储/读时查询向量与混合检索，以及阶段 2 的元数据写工具（`update_metadata`/`update_collections`）、字段策略、人工值保护、复核与回退、集合、标签归一化与自动晋升/换版失效/按批回滚、受控词表、审计读取、任务列表、检索集合/系列过滤与缺失字段键集翻页/扩展 facet、分析批次与覆盖率集合范围，阶段 3.1 的受控上传会话、导入预演/切分确认与自动帧结构检测、替换内容与帧结构版本更新、位置移动、删除/恢复、历史版本恢复、可调整回收站保留期与提前清除/GC、6 个 MCP 内容写工具、CLI 内容/上传/保留命令和桌面导入切分界面，以及 Tauri 2 + Vue 3 桌面界面均已实现；`shiori` CLI 提供 Core 生命周期、会话、导入根、导入、上传、预览、检索、分析、维护、资产内容、保留策略、元数据、集合、字段策略、标签晋升、受控词表、审计与任务查询命令。阶段 3.2 及之后的交付运维、发布与完整版能力尚未实现，与文末“当前实现状态”一致。开始工作前先阅读：
 
 - [docs/DESIGN.md](docs/DESIGN.md)：系统设计基准。
 - [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)：技术基线、第一版交付范围、暂缓能力、实施顺序与验收条件。
@@ -17,8 +17,8 @@ Cargo.lock
 crates/
   shiori-api/       Core API 契约类型、协议信封与同步客户端（不依赖 Core）
   shiori-core/      Core 库（shiori_core）与 shiori-core 常驻进程；含库/运行目录、会话、权限、事件、导入与预览、分析调度、混合检索与样本模块
-  shiori-cli/       CLI 可执行文件 shiori（Core 生命周期、会话、导入根、导入与预览、检索、分析、维护、元数据、集合、策略、受控词表、审计与任务查询）
-  shiori-mcp/       MCP 适配器可执行文件 shiori-mcp（stdio，6 个只读工具、2 个元数据写工具与资源读取）
+  shiori-cli/       CLI 可执行文件 shiori（Core 生命周期、会话、导入根、导入、上传、资产内容、保留策略、预览、检索、分析、维护、元数据、集合、策略、受控词表、审计与任务查询）
+  shiori-mcp/       MCP 适配器可执行文件 shiori-mcp（stdio，6 个只读工具、2 个元数据写工具、6 个内容写工具与资源读取）
 apps/desktop/
   src/              Vue 3 + TypeScript + Vite + Tailwind CSS 4 + daisyUI 5 前端
   src-tauri/        Tauri 2 应用（根 Cargo workspace 成员）
@@ -173,7 +173,14 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 - 元数据写工具与策略：`assets.update_metadata` 的 `fill_missing`/`atomic`/人工值保护/关系/标签归一化、`assets.revert_metadata`、`assets.review_metadata`、库级字段策略与审计读取、受控词表、标签自动晋升（含换版失效与按批回滚）、`jobs.list`。
 - 集合与检索：`collections.list`/`collections.update`（成员变化推进资产元数据修订）、检索集合/系列过滤与缺失字段键集翻页、`facets.list` 的 series/collection/completeness、分析批次与覆盖率集合范围，搜索结果卡片携带 `series`/`relations`。
 - MCP 与 CLI：`shiori-mcp` 暴露 8 个工具（6 个只读 + `update_metadata`/`update_collections`，按会话档位裁剪并发送 `tools/list_changed`）；CLI 增加 `metadata`、`collection`、`field-policy`、`tag-promotion`、`controlled-terms`、`audit`、`job list` 等命令。
-- 桌面端：Tauri 2 桥接（管理通道方法白名单）与 Vue 3 监督界面（会话与授权、活动与审计、任务、整理/预览/元数据编辑/复核/回退、集合、分析进度、管理设置）。v1 的 MCP 内容写/导出工具与单机发布尚未实现，后续按 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) 推进。
+- 桌面端：Tauri 2 桥接（管理通道方法白名单）与 Vue 3 监督界面（会话与授权、活动与审计、任务、整理/预览/元数据编辑/复核/回退、集合、分析进度、管理设置）。
+
+阶段 3.1 已实现（内容与生命周期，库 schema v12）：
+
+- 内容写工具与 Core 方法：`assets.replace_content`、`assets.set_frame_structure`（预演差异与新 `structure_update` 版本）、`assets.move`（位置唯一性与 `expected_placement`）、`assets.trash`/`assets.restore`（位置冲突与可选恢复位置）、`assets.restore_version`（历史版本恢复为新 `restore` 版本）；`assets.frame_structure.detect`（同级图集描述 + 透明投影/间隙/周期候选 + `single` 回退）。
+- 受控上传与保留：`admin.upload_session.create/list/put/seal/cancel`（绑定会话/目标的一次性分块上传与清理）、`admin.retention.get/set/purge`（可调整回收站保留期、重算截止时间、管理员提前清除与 GC 审计）；导入预演支持 `upload_id`、条目 `placement` 与预览底色/列数。
+- MCP 与 CLI：`shiori-mcp` 暴露 14 个工具（6 只读 + 2 元数据写 + 6 内容写，按档位为 6/8/14）；CLI 增加 `upload`、`asset get/detect/replace-content/set-frame-structure/restore-version/move/trash/restore` 与 `retention get/set/purge`。
+- 桌面端：新增“导入与切分”视图（自动检测候选、可修正帧结构/序列、棋盘格/浅色/深色草稿预览、槽位/帧条与播放模拟、提交导入任务），整理页支持移动、移入回收站、按 ID 恢复与历史版本恢复，管理设置增加保留策略与提前清除。阶段 3.2 的受控导出、审批、备份恢复与单机发布尚未实现，后续按 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) 推进。
 
 ## Git 约定
 
