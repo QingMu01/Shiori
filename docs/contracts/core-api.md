@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.15 |
+| 版本 | v0.16 |
 | 日期 | 2026-12-18 |
-| 状态 | 接口真源（阶段 0.1–1.2、1.3a 帧模式、1.3b 模型分析调度、1.3c 混合检索与 1.3d 画面文字 OCR 定稿，含 1.3b 长序列语义分段与可靠性修订） |
+| 状态 | 接口真源（阶段 0.1–1.2、1.3a 帧模式、1.3b 模型分析调度、1.3c 混合检索与 1.3d 画面文字 OCR 定稿，含 1.3b 长序列语义分段、可靠性修订与阶段 3.2 导出清单 v1 契约） |
 | 协议版本 | `1` |
-| 设计依据 | [设计书 v0.9](../DESIGN.md) · [实现与交付计划 v0.9](../IMPLEMENTATION.md) |
+| 设计依据 | [设计书 v0.10](../DESIGN.md) · [实现与交付计划 v0.9](../IMPLEMENTATION.md) |
 | 对应类型 | `crates/shiori-api` |
 
 本文定义 Core daemon 的本地传输、通道鉴权、方法、错误、存储语义、合成样本和预览/指纹规则。接口字段、错误码和信封以本文为准；实现、测试与 `crates/shiori-api` 的 DTO 必须与本文同步。设计行为以设计书为准，交付范围以实现计划为准。
@@ -1238,10 +1238,110 @@ A–D 导入 manifest 片段（完整可解析 JSON 见 `crates/shiori-api/tests
 - 缓存键包含处理器标识与版本，切换处理器或升级版本产生不同缓存条目；缓存条目位于 `derived/`，可随派生层清空重建。相同输入重建得到相同 `preview_id`、清单与 PNG 字节（同一处理器版本）。
 - 预览清单/PNG 的授权每次读取都重新校验，不复用缓存绕过权限或生命周期（`purged` 不可读）。已提交帧可从多个 FileRef 读取：`previews.read` 与派生预览按清单中的 `(source_file, source_file_ordinal)` 加载对应文件 Blob；缺失 `source_file_ordinal` 按 0 处理。
 
+### 9.4 导出清单契约（`ExportManifest` v1）
+
+本节定义阶段 3.2 受控直接导出所发布的导出清单格式；`export_assets` 的方法参数、输出根授权、任务结果与另存为新资产命令在阶段 3.2 的方法契约中补充。清单是交付内容的确定性描述，不随导出时间、会话、目标绝对路径或任务 ID 变化；这些环境信息保存在库内交付记录与审计中。清单只描述已导出的内容，不构成访问凭证。
+
+```ts
+type ExportManifest = {
+  schema: "shiori-export-manifest-v1";
+  items: ExportManifestItem[];          // 1..n，顺序与导出任务项一致
+};
+
+type ExportManifestItem = {
+  index: u32;                           // 0 起始，等于 items 数组下标
+  source: {
+    asset_id: string;
+    version_id: string;                 // 不可变版本引用
+    version_number: u64;
+    asset_class: string;
+    default_sequence?: string;          // 与版本摘要一致；无序列时省略
+  };
+  source_files: [{
+    role: FileRole;
+    ordinal?: u32;                      // 0 时省略，语义同 §9.1
+    name: string;
+    mime: string;
+    blob_sha256: string;
+    size_bytes: u64;
+    source_width: u32;
+    source_height: u32;
+  }];                                   // 完整版本 FileRef，顺序同版本 file_refs
+  frame_map: {
+    mode: "single" | "grid" | "explicit" | "files";
+    grid?: GridSpec;                    // 与 §9.1 相同；仅 grid 存在
+    frames: [{
+      key: string;
+      index: u32;                       // FrameMap 槽位索引，0 起始
+      source_file: FileRole;
+      source_file_ordinal?: u32;        // 0 时省略
+      source_rect: Rect;                // 源文件坐标，旋转前
+      display_size: Size;               // 未裁边显示尺寸 U（§9.1）
+      empty: boolean;
+      rotated?: true;                   // 仅归一化后为 true 时出现
+      trim?: Rect;
+      source_size?: Size;
+      pivot?: Point;
+      pixel_sha256: string;             // §9.3 帧画布摘要（空帧为全透明画布）
+      fingerprint: string;              // §9.3 指纹，无序列上下文（同 frame 预览）
+    }];                                  // 完整 FrameMap，含空槽，按 index 排列
+  };
+  sequences: [{
+    name: string;
+    frames: string[];                   // 完整播放帧键顺序，允许重复与空帧
+    fps?: number;                       // 与 frame_durations_ms 二选一
+    frame_durations_ms?: u32[];
+    loop: boolean;
+    pivot?: Point;
+    playback: [{
+      position: u32;                    // 0 起始播放位置
+      frame_key: string;
+      frame_index: u32;                 // 对应 FrameMap 帧的 index
+      empty: boolean;
+      time_ms: number;                  // 帧起始毫秒，公式同 §9.3
+      duration_ms: number;              // 该帧播放时长；FPS 序列为 1000/fps
+      fingerprint: string;              // §9.3 指纹，使用本序列上下文
+    }];                                  // 与 frames 一一对应，按 position 排列
+  }];                                   // 完整 Sequence 列表，按版本定义顺序
+  processor: {
+    id: string;
+    version: string;
+    params: object;                     // 归一化处理参数；不含凭证与绝对输出根
+    tools?: [{ id: string; version: string }]; // 实际使用的外部工具；按 id、version 排序去重
+  };
+  outputs: [{
+    index: u32;                         // 0 起始，输出顺序
+    path: string;                       // 相对清单所在目录的 `/` 分隔路径
+    mime: string;
+    size_bytes: u64;
+    sha256: string;                     // 实际导出产物字节的 SHA-256
+    source_file?: { role: FileRole; ordinal?: u32 };
+    frame_key?: string;                 // 帧派生产物对应的帧键
+    sequence?: string;                  // 产物对应特定播放位置时填写
+    position?: u32;
+  }];
+};
+```
+
+- **来源与顺序**：`source_files` 完整列出该版本的全部 FileRef，顺序与版本 `file_refs` 一致（`primary` 在前，其余按请求顺序），`ordinal` 为 0 时省略；多文件导出按 `source_file` 与 `ordinal` 区分来源文件。`frame_map.frames` 与 `sequences` 完整反映导出时的不可变版本结构，不因导出规格省略空槽、重复帧键或非目标序列；`frame_map.frames[].index` 必须为连续的 `0..n-1`，`key` 唯一，`source_file`/`source_file_ordinal` 必须指向 `source_files` 中的文件。
+- **帧几何与摘要**：`source_rect`、`rotated`、`trim`、`source_size`、`pivot`、`empty` 与 §9.1/§9.3 语义一致；`display_size` 为未裁边显示尺寸 `U`（`source_size` 优先，否则按 `rotated` 处理后的 `source_rect` 尺寸）；`pixel_sha256` 按 §9.3 的帧画布规则计算。`frames[].fingerprint` 使用 §9.3 指纹公式且序列字段为 `-`（与 `frame` 预览一致）；`sequences[].playback[].fingerprint` 使用该序列名称、完整播放列表、计时与循环计算（与对应 `contact_sheet`/`filmstrip` 预览的该帧指纹一致）。
+- **播放语义**：`sequences[].frames` 为完整播放顺序，包含重复帧和空帧；`fps` 与 `frame_durations_ms` 必须且只能提供其一。`playback` 与 `frames` 一一对应：`position` 为连续 `0..len-1`；FPS 序列 `duration_ms = 1000.0/fps`、`time_ms = position * 1000.0/fps`；逐帧时长序列 `duration_ms = frame_durations_ms[position]`、`time_ms` 为此前位置时长之和。空帧保留在序列中并占用相同时长。
+- **处理器与参数**：`processor.id`、`processor.version` 为非空字符串；`params` 为规范化 JSON 对象（对象键按字母序、无多余空白、UTF-8），记录可复现的处理规格且不得包含凭证、绝对输出根或环境路径；处理器调用外部工具时 `tools` 记录实际使用的工具标识与版本。Worker 返回的候选清单、处理器信息和产物必须经 Core 按任务输入与权威版本快照核对后由 Core 确定最终清单；Worker 提供的清单不是权威来源。
+- **输出文件**：`outputs` 按 `index` 连续 `0..m-1` 排列，表示实际交付的文件；`path` 相对清单目录，规则同导入 `source`（`/` 分隔、禁止绝对路径/`..`/盘符/NUL，规范化后位于清单目录内），同一清单内所有 `path` 必须唯一。`size_bytes` 与 `sha256` 是该文件实际字节的大小与哈希；直接复制的文件与 `source_files[].blob_sha256` 一致，转换产物记录产物自身哈希。帧派生产物提供 `frame_key`，对应特定序列播放位置时同时提供 `sequence` 与 `position`，且必须引用本项已有的帧/播放位置；`source_file` 表示来源文件（可直接复制或作为帧的来源文件），可与 `frame_key` 同时出现；每个产物最多关联一个来源文件和一个帧播放位置。
+- **清单文件、摘要与发布**：清单文件字节必须是上述对象的规范化 JSON（UTF-8、对象键按 UTF-8 字节序升序、无多余空白、无末尾换行；数组保持所列顺序；数字为有限 IEEE-754 值的最短往返十进制表示，整数值不带小数部分），`manifest_sha256 = sha256(清单文件字节)`。清单自身不内嵌 `manifest_sha256`；摘要由导出任务结果和库内交付记录返回。Core 在目标文件系统暂存并逐项核对产物存在性、大小、哈希、路径与来源引用，复核授权、生命周期与版本前提后原子发布；清单在全部产物核验通过后发布（作为完成标记），中断或重试时目标目录不留下部分清单，残留暂存由任务恢复/GC 清理。核对失败不发布，保留可查询失败原因。
+- **兼容性**：`schema` 必须为 `"shiori-export-manifest-v1"`；消费者可忽略本版本未识别的可选字段，不得删除或改变既有必填字段语义。后续资产类型（如视频片段转序列帧）按设计书 §5.5 以可选字段追加其专有来源信息（如逐帧目标采样时刻与实际源帧时间戳），不改变 v1 既有字段；破坏性格式变化使用新的 `schema` 值（如 `shiori-export-manifest-v2`）。阶段 3.2 的导出方法契约必须引用本节，且至少覆盖直接导出的清单发布与另存为新资产时保留来源版本引用。
+
+成功示例（节选字段均完整；两个输出按顺序列出；`frames` 仅示意 2 帧）：
+
+```json
+{"schema":"shiori-export-manifest-v1","items":[{"index":0,"source":{"asset_id":"018f4c2a-0000-7000-8000-000000000001","version_id":"018f4c2a-0000-7000-8000-000000000002","version_number":1,"asset_class":"frame_sequence","default_sequence":"default"},"source_files":[{"role":"primary","name":"upward_burst.png","mime":"image/png","blob_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","size_bytes":8249,"source_width":128,"source_height":64}],"frame_map":{"mode":"grid","frames":[{"key":"f00","index":0,"source_file":"primary","source_rect":{"x":0,"y":0,"width":64,"height":64},"display_size":{"width":64,"height":64},"empty":false,"pixel_sha256":"3751c7e441920b2493577accf18663e50a994901f3e788f43b99644008bb6c52","fingerprint":"fp1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},{"key":"f01","index":1,"source_file":"primary","source_rect":{"x":64,"y":0,"width":64,"height":64},"display_size":{"width":64,"height":64},"empty":false,"pixel_sha256":"3751c7e441920b2493577accf18663e50a994901f3e788f43b99644008bb6c52","fingerprint":"fp1_1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]},"sequences":[{"name":"default","frames":["f00","f01"],"fps":12,"loop":false,"playback":[{"position":0,"frame_key":"f00","frame_index":0,"empty":false,"time_ms":0,"duration_ms":83.33333333333333,"fingerprint":"fp1_2123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},{"position":1,"frame_key":"f01","frame_index":1,"empty":false,"time_ms":83.33333333333333,"duration_ms":83.33333333333333,"fingerprint":"fp1_3123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}],"processor":{"id":"shiori-export-frames","version":"1","params":{"format":"png","frame_geometry":true},"tools":[{"id":"libpng","version":"1.6.43"}]},"outputs":[{"index":0,"path":"frames/f00.png","mime":"image/png","size_bytes":1234,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","source_file":{"role":"primary"},"frame_key":"f00","sequence":"default","position":0},{"index":1,"path":"frames/f01.png","mime":"image/png","size_bytes":1235,"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source_file":{"role":"primary"},"frame_key":"f01","sequence":"default","position":1}]}]}
+```
+
 ## 10. 变更记录
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.16 | 2026-12-18 | 提前固定阶段 3.2 导出清单契约（§9.4 `ExportManifest` v1）：版本化 `schema`、批量 `items[]`、来源资产/版本引用、完整 `source_files`（`role`/`ordinal`/哈希/尺寸与顺序）、规范化 FrameMap（源矩形、裁边、旋转、逻辑尺寸、pivot、空帧、`pixel_sha256`、无序列上下文指纹）、Sequence 播放顺序/重复帧/空帧/FPS 或逐帧时长/`playback` 起始时间与序列上下文指纹、处理器及版本/参数/实际外部工具版本、输出文件顺序/相对路径/大小/产物哈希及其来源引用；规定规范化 JSON 字节与 `manifest_sha256`、Core 核验后先发布产物再以清单作为完成标记的原子发布流程、交付记录与清单的职责分离、v1 兼容扩展规则。阶段 3.2 实现导出方法时引用本节。 |
 | v0.15 | 2026-12-18 | 阶段 1.3b 长序列语义分析修复：`semantic_analysis` 增加预览布局/像素/64 项/响应上限约束的确定性分段计划（代表帧优先段 + 顺序补足段，分段键 `seg:{index:04}`，单段保持原资产级协议），每段为独立工作单元按实际 provider 调用计费/并发/预算/审计/出域日志并支持代表帧优先调度、重启/预算恢复/重试补充分段复用；provider 输入新增 `segment:{index,count,kind,frame_indices,total_frames}`，`frames_seen` 校验为非空、≤64、无重复、无控制字符且属于本请求 manifest 的子集，非法响应 `provider_invalid_schema`；派生结果记录 `frames_seen` 与目标序列 `coverage_intervals`，多段结果确定性聚合供检索/文本向量使用并保留来源身份；`analysis.coverage` 增加 `semantic_partial_sequences` 并修正语义任务仅在全部分段/目标帧完成时计完整覆盖；`RetrievalCoverage` 增加 `semantic_partial` 与部分覆盖检索说明；schema 无变化，仍为 v10；CLI 文本输出与契约示例/测试同步。 |
 | v0.14 | 2026-12-18 | 阶段 1.3d 画面文字 OCR：新增 `ocr` 任务种类、provider 能力、默认禁用 manual 策略、按适用帧的 OCR 工作单元与输入摘要、严格校验的帧图像请求与区域/置信度/`frames_seen` 响应协议；OCR 结果按帧写入 `analysis_results` 并保留帧键与区域坐标；词法索引新增 `search_documents.ocr_json` 与可定位 OCR 命中理由 `ocr:<frame_key>@<x>,<y>,<width>,<height>`；`text_embedding` 输入与摘要包含带定位 OCR 区域并在 OCR 结果成功/变化后触发文本向量更新，视觉向量不受影响；`analysis.coverage` 增加 `ocr` 任务统计与 `ocr_partial_sequences`；schema v10 扩展分析表 CHECK 约束、补入默认 OCR 策略并增加 `search_documents.ocr_json`；CLI、契约示例与迁移测试同步。 |
 | v0.13 | 2026-12-18 | 阶段 1.3b 可靠性修订：新增 `admin.maintenance.pause_index`/`resume_index` 与 `IndexMaintenanceResult`（`index_paused` 持久化设置，缺省 false，无需 schema 迁移），将索引/outbox 消费暂停与完整派生/分析派发暂停解耦（`server.info.derived_paused` 仍为完整暂停；`search.processing.derived_paused` 反映派生消费暂停合并状态）；排队单元时间窗改为按当前策略 `trigger` 判定并在 `policy.set` 立即重算既有 `queued` 单元（`auto`/`manual`/`scheduled` 切换不再永久 `outside_schedule` 或绕过时间窗，`manual` 批次在 `scheduled` 策略下同样等待窗口）；`analysis_units.trigger` 仅记录入队来源；启动分析恢复提前到接受请求前同步完成；provider HTTP 解析增加整数溢出/越界/截断防护并保持 `provider_unreachable`/`provider_response_too_large` 稳定错误，读时 `query_embedding` 增加 panic 降级防护；CLI 文本输出使用 snake_case 稳定枚举名并展示策略时间窗与用量失败原因。 |
