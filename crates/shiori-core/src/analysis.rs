@@ -16,17 +16,18 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use shiori_api::{
-    AnalysisBatchCounts, AnalysisBatchExcluded, AnalysisBatchJobResult, AnalysisBatchParams,
-    AnalysisBatchPreviewResult, AnalysisBatchSubmitResult, AnalysisBatchUnitOutcome,
-    AnalysisCoverageParams, AnalysisCoverageResult, AnalysisPolicy, AnalysisPolicyListResult,
-    AnalysisProviderInfo, AnalysisProviderKind, AnalysisSettings, AnalysisTaskCoverage,
-    AnalysisTrigger, AnalysisUnitError, AnalysisUsageEntry, AnalysisUsageParams,
-    AnalysisUsageResult, AnalysisWindow, ApiError, CoverageFraction, ErrorCode, FileRole,
-    GetAnalysisPolicyParams, IDEMPOTENCY_RETENTION_SECONDS, JobKind, JobOwnerKind, JobResult,
-    JobStatus, ListAnalysisProvidersResult, OcrPartialSequence, PreviewBackground, PreviewKind,
-    Rect, RemoveAnalysisProviderParams, RemoveAnalysisProviderResult, SemanticCoverageInterval,
-    SemanticPartialSequence, SetAnalysisProviderParams, SetAnalysisProviderResult,
-    SetAnalysisSettingsParams, SuggestionCoverage, TaskKind, VisualPartialSequence,
+    AnalysisBatchByClassParams, AnalysisBatchCounts, AnalysisBatchExcluded, AnalysisBatchJobResult,
+    AnalysisBatchParams, AnalysisBatchPreviewResult, AnalysisBatchSubmitResult,
+    AnalysisBatchUnitOutcome, AnalysisCoverageParams, AnalysisCoverageResult, AnalysisPolicy,
+    AnalysisPolicyListResult, AnalysisProviderInfo, AnalysisProviderKind, AnalysisSettings,
+    AnalysisTaskCoverage, AnalysisTrigger, AnalysisUnitError, AnalysisUsageEntry,
+    AnalysisUsageParams, AnalysisUsageResult, AnalysisWindow, ApiError, CoverageFraction,
+    ErrorCode, FileRole, GetAnalysisPolicyParams, IDEMPOTENCY_RETENTION_SECONDS, JobKind,
+    JobOwnerKind, JobResult, JobStatus, ListAnalysisProvidersResult, OcrPartialSequence,
+    PreviewBackground, PreviewKind, Rect, RemoveAnalysisProviderParams,
+    RemoveAnalysisProviderResult, SemanticCoverageInterval, SemanticPartialSequence,
+    SetAnalysisProviderParams, SetAnalysisProviderResult, SetAnalysisSettingsParams,
+    SuggestionCoverage, TaskKind, VisualPartialSequence,
 };
 
 use crate::assets::{self, AssetRow, VersionRow};
@@ -479,11 +480,11 @@ fn parse_set_provider(values: &Value) -> Result<SetAnalysisProviderParams, ApiEr
     }
     let mut seen = Vec::new();
     for capability in &parsed.capabilities {
-        if !is_configurable_task(*capability) {
+        if !is_configurable_task(*capability) && *capability != TaskKind::MultimodalRerank {
             return Err(invalid(
                 "capabilities",
                 "invalid_value",
-                "capabilities must be semantic_analysis, text_embedding, visual_embedding or ocr",
+                "unsupported provider capability",
             ));
         }
         if seen.contains(capability) {
@@ -494,6 +495,13 @@ fn parse_set_provider(values: &Value) -> Result<SetAnalysisProviderParams, ApiEr
             ));
         }
         seen.push(*capability);
+    }
+    if seen.contains(&TaskKind::MultimodalRerank) && !seen.contains(&TaskKind::VisualEmbedding) {
+        return Err(invalid(
+            "capabilities",
+            "invalid_value",
+            "multimodal_rerank requires visual_embedding",
+        ));
     }
     if let Some(env_name) = &parsed.api_key_env {
         validate_env_name(env_name)?;
@@ -963,6 +971,7 @@ fn parse_usage_task_kind(value: &str) -> Option<TaskKind> {
     }
     Some(match value {
         "query_embedding" => TaskKind::QueryEmbedding,
+        "multimodal_rerank" => TaskKind::MultimodalRerank,
         _ => TaskKind::Unknown,
     })
 }
@@ -2042,15 +2051,36 @@ fn load_semantic_segment_results(
     Ok(results)
 }
 
+fn semantic_hint_key<'a>(
+    hint: &Value,
+    segment: &'a SemanticSegment,
+    frames_seen: &[String],
+) -> Option<&'a str> {
+    // Labels restart at one on each sheet. An explicit frame key takes precedence.
+    let frame = match hint {
+        Value::String(text) => segment
+            .frames
+            .iter()
+            .find(|frame| frame.frame_key == *text)
+            .or_else(|| {
+                segment
+                    .frames
+                    .get(text.parse::<usize>().ok()?.checked_sub(1)?)
+            })?,
+        Value::Number(number) => {
+            let label = usize::try_from(number.as_u64()?).ok()?;
+            segment.frames.get(label.checked_sub(1)?)?
+        }
+        _ => return None,
+    };
+    (!frame.empty && frames_seen.contains(&frame.frame_key)).then_some(frame.frame_key.as_str())
+}
+
 fn aggregate_semantic_results(
     plan: &SemanticPlan,
     results: &[SemanticStoredResult],
 ) -> Option<(Value, SemanticCoverageSummary)> {
-    let values: Vec<&Value> = results
-        .iter()
-        .filter_map(|entry| entry.as_ref().map(|(value, _)| value))
-        .collect();
-    if values.is_empty() {
+    if results.iter().all(Option::is_none) {
         return None;
     }
     let summary = semantic_coverage_summary(plan, results);
@@ -2073,7 +2103,10 @@ fn aggregate_semantic_results(
     let mut seen_avoid: HashSet<String> = HashSet::new();
     let mut seen_summary: HashSet<String> = HashSet::new();
     let mut seen_description: HashSet<String> = HashSet::new();
-    for value in values {
+    for (segment, result) in plan.segments.iter().zip(results) {
+        let Some((value, frames_seen)) = result else {
+            continue;
+        };
         if let Some(text) = value.get("summary").and_then(Value::as_str) {
             push_unique(&mut summaries, &mut seen_summary, text);
         }
@@ -2102,12 +2135,10 @@ fn aggregate_semantic_results(
                 if !matches!(key.as_str(), "start_frame" | "peak_frame" | "fade_frame") {
                     continue;
                 }
-                let valid = matches!(
-                    hint,
-                    Value::String(text) if !text.is_empty()
-                ) || hint.as_u64().is_some();
-                if valid && !stage_hints.contains_key(key) {
-                    stage_hints.insert(key.clone(), hint.clone());
+                if !stage_hints.contains_key(key)
+                    && let Some(frame_key) = semantic_hint_key(hint, segment, frames_seen)
+                {
+                    stage_hints.insert(key.clone(), Value::String(frame_key.to_owned()));
                 }
             }
         }
@@ -2243,10 +2274,12 @@ fn semantic_asset_coverage(
     Ok(Some(semantic_coverage_summary(&plan, &results)))
 }
 
+pub(crate) type ProviderIdentity = (String, String, String);
+
 pub(crate) fn effective_provider_identity(
     conn: &Connection,
     task: TaskKind,
-) -> Result<Option<(String, String, String)>, ApiError> {
+) -> Result<Option<ProviderIdentity>, ApiError> {
     let provider = resolve_effective_provider(conn, task)?;
     Ok(provider.provider().map(|row| {
         (
@@ -2255,6 +2288,13 @@ pub(crate) fn effective_provider_identity(
             row.version.clone(),
         )
     }))
+}
+
+pub(crate) fn rerank_enabled(conn: &Connection) -> Result<bool, ApiError> {
+    let visual = resolve_effective_provider(conn, TaskKind::VisualEmbedding)?;
+    Ok(visual
+        .provider()
+        .is_some_and(|row| row.supports(TaskKind::MultimodalRerank)))
 }
 
 /// Returns the effective provider readiness for retrieval notes:
@@ -2485,7 +2525,7 @@ pub(crate) fn current_ocr_entries(
     Ok(entries)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct UnitSpec {
     pub task_kind: TaskKind,
     pub asset_id: String,
@@ -2607,7 +2647,7 @@ fn asset_unit_specs(
             }
             Ok(specs)
         }
-        TaskKind::QueryEmbedding | TaskKind::Unknown => Ok(Vec::new()),
+        TaskKind::QueryEmbedding | TaskKind::MultimodalRerank | TaskKind::Unknown => Ok(Vec::new()),
     }
 }
 
@@ -2982,13 +3022,30 @@ fn upsert_queued_for_spec(
 // Batch preview / submit
 // ---------------------------------------------------------------------------
 
-fn parse_batch_params(values: &Value) -> Result<AnalysisBatchParams, ApiError> {
+fn parse_batch_params(conn: &Connection, values: &Value) -> Result<AnalysisBatchParams, ApiError> {
     params::check_known_keys(
         values,
-        &["task_kind", "asset_ids", "retry_failed"],
+        &["task_kind", "asset_ids", "asset_class", "retry_failed"],
         "analysis batch params",
     )?;
-    let parsed: AnalysisBatchParams = params::deserialize(values)?;
+    let parsed = if values.get("asset_class").is_some() {
+        if values.get("asset_ids").is_some() {
+            return Err(invalid(
+                "asset_class",
+                "conflict",
+                "asset_class and asset_ids are mutually exclusive",
+            ));
+        }
+        let by_class: AnalysisBatchByClassParams = params::deserialize(values)?;
+        let ids = active_asset_ids(conn, Some(by_class.asset_class))?;
+        AnalysisBatchParams {
+            task_kind: by_class.task_kind,
+            asset_ids: Some(ids),
+            retry_failed: by_class.retry_failed,
+        }
+    } else {
+        params::deserialize(values)?
+    };
     if !is_configurable_task(parsed.task_kind) {
         return Err(invalid(
             "task_kind",
@@ -2999,6 +3056,25 @@ fn parse_batch_params(values: &Value) -> Result<AnalysisBatchParams, ApiError> {
     Ok(parsed)
 }
 
+fn active_asset_ids(
+    conn: &Connection,
+    class: Option<shiori_api::AssetClass>,
+) -> Result<Vec<String>, ApiError> {
+    let mut statement = db::map_db(
+        "analysis scope prepare",
+        conn.prepare(
+            "SELECT asset_id FROM assets
+             WHERE lifecycle = 'active' AND current_version_id IS NOT NULL
+               AND (?1 IS NULL OR asset_class = ?1)
+             ORDER BY asset_id ASC",
+        ),
+    )?;
+    let ids = statement
+        .query_map([class.map(assets::asset_class_as_str)], |row| row.get(0))
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    db::map_db("analysis scope query", ids)
+}
+
 fn resolve_batch_scope(
     conn: &Connection,
     asset_ids: Option<&[String]>,
@@ -3007,20 +3083,7 @@ fn resolve_batch_scope(
     let mut scope = Vec::new();
     match asset_ids {
         None => {
-            let mut statement = db::map_db(
-                "analysis scope prepare",
-                conn.prepare(
-                    "SELECT asset_id FROM assets
-                     WHERE lifecycle = 'active' AND current_version_id IS NOT NULL
-                     ORDER BY asset_id ASC",
-                ),
-            )?;
-            let ids = statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-            let ids = db::map_db("analysis scope query", ids)?;
-            drop(statement);
-            for asset_id in ids {
+            for asset_id in active_asset_ids(conn, None)? {
                 if let Some(found) = load_active_asset_version(conn, &asset_id)? {
                     scope.push(found);
                 }
@@ -3106,15 +3169,13 @@ fn reason_priority(reason: &str) -> u8 {
 }
 
 struct BatchCandidate {
-    #[allow(dead_code)]
-    scope: ScopeAsset,
     spec: UnitSpec,
     wait_reason: Option<String>,
     retry_unit: Option<i64>,
 }
 
 struct BatchSelection {
-    eligible_assets: u64,
+    asset_ids: Vec<String>,
     reusable_units: u64,
     pending_units: u64,
     restricted_units: u64,
@@ -3134,7 +3195,7 @@ fn select_batch(
     let task = params.task_kind;
     let retry_failed = params.retry_failed.unwrap_or(false);
     let (scope, excluded) = resolve_batch_scope(conn, params.asset_ids.as_deref())?;
-    let mut eligible_assets = 0u64;
+    let mut asset_ids = Vec::new();
     let mut reusable = 0u64;
     let mut pending = 0u64;
     let mut restricted = 0u64;
@@ -3151,7 +3212,7 @@ fn select_batch(
         if specs.is_empty() {
             continue;
         }
-        eligible_assets += 1;
+        asset_ids.push(scope_asset.asset.asset_id);
         for spec in specs {
             let valid = match provider.provider() {
                 Some(provider_row) if provider.state == ProviderState::Ready => {
@@ -3196,7 +3257,6 @@ fn select_batch(
                     None
                 };
             candidates.push(BatchCandidate {
-                scope: scope_asset.clone_for_candidate(),
                 spec,
                 wait_reason: wait_reason_for_candidate,
                 retry_unit,
@@ -3216,7 +3276,7 @@ fn select_batch(
         wait_reason = None;
     }
     Ok(BatchSelection {
-        eligible_assets,
+        asset_ids,
         reusable_units: reusable,
         pending_units: pending,
         restricted_units: restricted,
@@ -3227,28 +3287,17 @@ fn select_batch(
     })
 }
 
-impl ScopeAsset {
-    fn clone_for_candidate(&self) -> Self {
-        Self {
-            asset: self.asset.clone(),
-            version: self.version.clone(),
-        }
-    }
-}
-
 pub(crate) fn batch_preview(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        let params_parsed = parse_batch_params(values)?;
         let conn = state.db.lock();
-        let settings = load_settings(&conn)?;
-        let _ = settings;
+        let params_parsed = parse_batch_params(&conn, values)?;
         let paused = derived::analysis_paused_conn(&conn)?;
         let policy = load_policy(&conn, params_parsed.task_kind)?;
         let provider = resolve_effective_provider(&conn, params_parsed.task_kind)?;
         let selection = select_batch(&conn, &params_parsed, paused, &policy, &provider)?;
         let result = AnalysisBatchPreviewResult {
             task_kind: params_parsed.task_kind,
-            eligible_assets: selection.eligible_assets,
+            eligible_assets: selection.asset_ids.len() as u64,
             pending_units: selection.pending_units,
             reusable_units: selection.reusable_units,
             restricted_units: selection.restricted_units,
@@ -3262,27 +3311,66 @@ pub(crate) fn batch_preview(state: &CoreState, values: &Value) -> (Result<Value,
     (result, false)
 }
 
-fn normalized_request_ids(asset_ids: Option<&[String]>) -> Option<Vec<String>> {
-    asset_ids.map(|ids| {
-        let mut sorted: Vec<String> = ids.to_vec();
-        sorted.sort();
-        sorted.dedup();
-        sorted
-    })
+fn request_covered(active_ids: &Value, requested_ids: &[String]) -> bool {
+    let Some(ids) = active_ids.as_array() else {
+        // Older full-library jobs omitted the ID list. Verify their actual units below.
+        return active_ids.is_null() && !requested_ids.is_empty();
+    };
+    if requested_ids.is_empty() {
+        return ids.is_empty();
+    }
+    let active: HashSet<_> = ids.iter().filter_map(Value::as_str).collect();
+    requested_ids.iter().all(|id| active.contains(id.as_str()))
 }
 
-fn request_covered(active_ids: &Option<Vec<String>>, requested_ids: &Option<Vec<String>>) -> bool {
-    match (active_ids, requested_ids) {
-        (None, _) => true,
-        (Some(active), Some(requested)) => requested.iter().all(|id| active.contains(id)),
-        (Some(_), None) => false,
+fn job_covers_units(
+    conn: &Connection,
+    job_id: &str,
+    task_kind: TaskKind,
+    candidates: &[BatchCandidate],
+) -> Result<bool, ApiError> {
+    if candidates.is_empty() {
+        return Ok(true);
     }
+    // A running job can refer to an older version, text digest or model for the same asset.
+    let mut missing: HashSet<_> = candidates.iter().map(|candidate| &candidate.spec).collect();
+    let mut statement = db::map_db(
+        "analysis job units prepare",
+        conn.prepare(
+            "SELECT u.asset_id, u.version_id, u.frame_key, u.input_digest,
+                    u.provider_id, u.model, u.model_version
+             FROM job_items i JOIN analysis_units u ON u.unit_id = i.unit_id
+             WHERE i.job_id = ?1 AND u.task_kind = ?2",
+        ),
+    )?;
+    let rows = db::map_db(
+        "analysis job units",
+        statement.query_map(params![job_id, task_kind.as_str()], |row| {
+            Ok(UnitSpec {
+                task_kind,
+                asset_id: row.get(0)?,
+                version_id: row.get(1)?,
+                frame_key: row.get(2)?,
+                input_digest: row.get(3)?,
+                provider_id: row.get(4)?,
+                model: row.get(5)?,
+                model_version: row.get(6)?,
+            })
+        }),
+    )?;
+    for row in rows {
+        missing.remove(&db::map_db("analysis job unit", row)?);
+        if missing.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn find_covering_active_job(
     conn: &Connection,
     params: &AnalysisBatchParams,
-    requested_ids: &Option<Vec<String>>,
+    selection: &BatchSelection,
 ) -> Result<Option<Value>, ApiError> {
     let retry_failed = params.retry_failed.unwrap_or(false);
     let mut statement = db::map_db(
@@ -3300,7 +3388,7 @@ fn find_covering_active_job(
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
     let rows = db::map_db("active analysis jobs", rows)?;
     drop(statement);
-    for (_job_id, payload_text) in rows {
+    for (job_id, payload_text) in rows {
         let Ok(payload) = serde_json::from_str::<Value>(&payload_text) else {
             continue;
         };
@@ -3317,25 +3405,8 @@ fn find_covering_active_job(
         if !task_matches || !retry_matches {
             continue;
         }
-        let active_ids = payload.get("asset_ids").and_then(|value| {
-            if value.is_null() {
-                None
-            } else {
-                value.as_array().map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
-            }
-        });
-        let active_scope = if payload.get("asset_ids").map(Value::is_null).unwrap_or(true) {
-            None
-        } else {
-            active_ids
-        };
-        if request_covered(&active_scope, requested_ids)
+        if request_covered(&payload["asset_ids"], &selection.asset_ids)
+            && job_covers_units(conn, &job_id, params.task_kind, &selection.candidates)?
             && let Some(submit_result) = payload.get("submit_result")
         {
             return Ok(Some(submit_result.clone()));
@@ -3365,8 +3436,6 @@ fn batch_submit_inner(
     request_id: &str,
 ) -> Result<(Value, bool), ApiError> {
     const METHOD: &str = "admin.analysis.batch.submit";
-    let params_parsed = parse_batch_params(values)?;
-    let requested_ids = normalized_request_ids(params_parsed.asset_ids.as_deref());
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
@@ -3379,7 +3448,12 @@ fn batch_submit_inner(
         db::map_db("transaction commit", tx.commit())?;
         return Ok((replayed, false));
     }
-    if let Some(covered) = find_covering_active_job(&tx, &params_parsed, &requested_ids)? {
+    let params_parsed = parse_batch_params(&tx, values)?;
+    let paused = derived::analysis_paused_conn(&tx)?;
+    let policy = load_policy(&tx, params_parsed.task_kind)?;
+    let provider = resolve_effective_provider(&tx, params_parsed.task_kind)?;
+    let selection = select_batch(&tx, &params_parsed, paused, &policy, &provider)?;
+    if let Some(covered) = find_covering_active_job(&tx, &params_parsed, &selection)? {
         if let Some(key) = idempotency_key {
             store::record_idempotency(
                 &tx,
@@ -3395,10 +3469,6 @@ fn batch_submit_inner(
         db::map_db("transaction commit", tx.commit())?;
         return Ok((covered, false));
     }
-    let paused = derived::analysis_paused_conn(&tx)?;
-    let policy = load_policy(&tx, params_parsed.task_kind)?;
-    let provider = resolve_effective_provider(&tx, params_parsed.task_kind)?;
-    let selection = select_batch(&tx, &params_parsed, paused, &policy, &provider)?;
     let unit_count = selection.pending_units + selection.restricted_units;
     let reused_count = selection.reusable_units;
     let job_id = jobs::new_job_id();
@@ -3492,7 +3562,7 @@ fn batch_submit_inner(
     }
     let job_payload = json!({
         "task_kind": params_parsed.task_kind,
-        "asset_ids": requested_ids,
+        "asset_ids": selection.asset_ids,
         "retry_failed": params_parsed.retry_failed.unwrap_or(false),
         "reused_count": reused_count,
         "estimated_cost_cents": selection.estimated_cost_cents,
@@ -4131,7 +4201,7 @@ fn current_unit_digest(
                 Ok(Some(visual_digest_for(version, &frame, &identity)?))
             }
         }
-        TaskKind::QueryEmbedding | TaskKind::Unknown => Ok(None),
+        TaskKind::QueryEmbedding | TaskKind::MultimodalRerank | TaskKind::Unknown => Ok(None),
     }
 }
 
@@ -5491,10 +5561,12 @@ fn prepare_request(
                 build_visual_input(state, &version, &reservation.frame_key, &identity)
             }
         }
-        TaskKind::QueryEmbedding | TaskKind::Unknown => Err(PrepError::NoCall(unit_error(
-            "input_unavailable",
-            "query embeddings are not background analysis units",
-        ))),
+        TaskKind::QueryEmbedding | TaskKind::MultimodalRerank | TaskKind::Unknown => {
+            Err(PrepError::NoCall(unit_error(
+                "input_unavailable",
+                "query embeddings are not background analysis units",
+            )))
+        }
     }
 }
 
@@ -7273,13 +7345,14 @@ fn settle_call(
 }
 
 // ---------------------------------------------------------------------------
-// Read-time query embeddings (search route support)
+// Read-time search provider calls
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QueryModality {
     Text,
     Visual,
+    Multimodal,
 }
 
 impl QueryModality {
@@ -7287,53 +7360,70 @@ impl QueryModality {
         match self {
             QueryModality::Text => "text",
             QueryModality::Visual => "visual",
+            QueryModality::Multimodal => "multimodal",
+        }
+    }
+
+    fn task(self) -> TaskKind {
+        match self {
+            Self::Text | Self::Visual => TaskKind::QueryEmbedding,
+            Self::Multimodal => TaskKind::MultimodalRerank,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text vector query embedding",
+            Self::Visual => "visual vector query embedding",
+            Self::Multimodal => "multimodal rerank",
         }
     }
 
     fn policy_task(self) -> TaskKind {
         match self {
             QueryModality::Text => TaskKind::TextEmbedding,
-            QueryModality::Visual => TaskKind::VisualEmbedding,
+            QueryModality::Visual | QueryModality::Multimodal => TaskKind::VisualEmbedding,
         }
     }
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct QueryEmbeddingOutcome {
-    pub vector: Option<Vec<f32>>,
+pub(crate) struct QueryOutcome {
+    pub values: Option<Vec<f32>>,
     pub note: Option<String>,
 }
 
-impl QueryEmbeddingOutcome {
+impl QueryOutcome {
     fn ok(vector: Vec<f32>) -> Self {
         Self {
-            vector: Some(vector),
+            values: Some(vector),
             note: None,
         }
     }
 
-    fn unavailable(modality: QueryModality, reason: &str) -> Self {
+    pub(crate) fn unavailable(modality: QueryModality, reason: &str) -> Self {
         Self {
-            vector: None,
-            note: Some(format!(
-                "{} vector query embedding unavailable: {reason}",
-                modality.as_str()
-            )),
+            values: None,
+            note: Some(format!("{} unavailable: {reason}", modality.label())),
         }
     }
 
     fn failed(modality: QueryModality, reason: &str) -> Self {
         Self {
-            vector: None,
-            note: Some(format!(
-                "{} vector query embedding failed: {reason}",
-                modality.as_str()
-            )),
+            values: None,
+            note: Some(format!("{} failed: {reason}", modality.label())),
         }
     }
 }
 
+pub(crate) struct RerankFrame<'a> {
+    pub version: &'a VersionRow,
+    pub metadata_revision: u64,
+    pub key: &'a str,
+}
+
 struct QueryReservation {
+    frame_refs: Vec<Value>,
     entry_id: i64,
     modality: QueryModality,
     input_digest: String,
@@ -7370,27 +7460,41 @@ fn query_input_digest(
     provider_id: &str,
     model: &str,
     model_version: &str,
+    frames: &[Value],
 ) -> String {
-    let payload = json!({
-        "task_kind": "query_embedding",
+    let mut payload = json!({
+        "task_kind": modality.task(),
         "modality": modality.as_str(),
         "text": text,
         "provider_id": provider_id,
         "model": model,
         "model_version": model_version,
     });
+    if !frames.is_empty() {
+        payload["frame_digests"] = Value::Array(
+            frames
+                .iter()
+                .map(|frame| frame["input_digest"].clone())
+                .collect(),
+        );
+    }
     sha256_hex(store::canonical_json(&payload))
 }
 
-fn reserve_query_embedding(
+fn reserve_query_call(
     state: &CoreState,
     modality: QueryModality,
     query_text: &str,
+    expected_provider: &ProviderIdentity,
+    session_id: Option<&str>,
+    targets: &[RerankFrame<'_>],
+    frames: &[Value],
 ) -> Result<QueryReserveOutcome, ApiError> {
     let now = now_epoch();
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
     let tx = db::map_db("transaction begin", conn.transaction())?;
+    crate::dispatch::recheck_session(&tx, state.library_id(), session_id)?;
     let settings = load_settings(&tx)?;
     let offset = parse_timezone_offset(&settings.timezone)?;
     let (day, _) = local_date_and_minutes(now, offset);
@@ -7414,6 +7518,27 @@ fn reserve_query_embedding(
             None => return Ok(QueryReserveOutcome::Unavailable("provider_missing")),
         },
     };
+    if &provider_state.identity() != expected_provider {
+        return Ok(QueryReserveOutcome::Unavailable("provider_changed"));
+    }
+    if modality == QueryModality::Multimodal && !provider.supports(TaskKind::MultimodalRerank) {
+        return Ok(QueryReserveOutcome::Unavailable("rerank_disabled"));
+    }
+    let mut frame_refs = Vec::with_capacity(targets.len());
+    for target in targets {
+        let version = target.version;
+        let current = assets::load_asset(&tx, &version.asset_id)?;
+        if !current.is_some_and(|asset| {
+            asset.lifecycle == shiori_api::LifecycleState::Active
+                && asset.current_version_id.as_ref() == Some(&version.version_id)
+                && asset.metadata_revision == target.metadata_revision
+        }) {
+            return Ok(QueryReserveOutcome::Unavailable("input_changed"));
+        }
+        frame_refs.push(json!({
+            "asset_id": version.asset_id, "version_id": version.version_id, "frame_key": target.key,
+        }));
+    }
     let active_slots = active_reservation_count(&tx)?;
     if active_slots >= settings.max_concurrency as u64 {
         return Ok(QueryReserveOutcome::Unavailable("concurrency_limit"));
@@ -7428,6 +7553,7 @@ fn reserve_query_embedding(
         &provider.provider_id,
         &provider.model,
         &provider.version,
+        frames,
     );
     db::map_db(
         "query embedding usage reserve",
@@ -7436,7 +7562,7 @@ fn reserve_query_embedding(
                 day, job_id, unit_id, task_kind, asset_id, version_id, frame_key,
                 provider_id, model, model_version, input_digest, cost_cents,
                 status, created_at, settled_at, failure_reason
-             ) VALUES (?1, NULL, NULL, 'query_embedding', NULL, NULL, NULL,
+             ) VALUES (?1, NULL, NULL, ?8, NULL, NULL, NULL,
                        ?2, ?3, ?4, ?5, ?6, 'reserved', ?7, NULL, NULL)",
             params![
                 day,
@@ -7446,6 +7572,7 @@ fn reserve_query_embedding(
                 input_digest,
                 provider.cost_cents_per_call.min(i64::MAX as u64) as i64,
                 now_text,
+                modality.task().as_str(),
             ],
         ),
     )?;
@@ -7456,13 +7583,14 @@ fn reserve_query_embedding(
     db::map_db("transaction commit", tx.commit())?;
     Ok(QueryReserveOutcome::Reserved(Box::new(QueryReservation {
         entry_id,
+        frame_refs,
         modality,
         input_digest,
         provider,
     })))
 }
 
-fn settle_query_embedding(
+fn settle_query_call(
     state: &CoreState,
     reservation: &QueryReservation,
     outcome: QueryCallOutcome,
@@ -7540,7 +7668,7 @@ fn settle_query_embedding(
                     provider_id, model, model_version, input_digest, endpoint,
                     http_status, outcome, error_reason, duration_ms,
                     request_bytes, response_bytes
-                 ) VALUES (?1, NULL, NULL, 'query_embedding', '', '', '', ?2, ?3, ?4,
+                 ) VALUES (?1, NULL, NULL, ?13, '', '', '', ?2, ?3, ?4,
                            ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     now_text,
@@ -7555,6 +7683,7 @@ fn settle_query_embedding(
                     duration_ms.min(i64::MAX as u64) as i64,
                     request_bytes.min(i64::MAX as u64) as i64,
                     response_bytes.min(i64::MAX as u64) as i64,
+                    reservation.modality.task().as_str(),
                 ],
             ),
         )?;
@@ -7562,7 +7691,7 @@ fn settle_query_embedding(
     let mut detail = Map::new();
     detail.insert(
         "task_kind".to_string(),
-        Value::String("query_embedding".to_string()),
+        Value::String(reservation.modality.task().as_str().to_string()),
     );
     detail.insert(
         "modality".to_string(),
@@ -7612,6 +7741,12 @@ fn settle_query_embedding(
     detail.insert("duration_ms".to_string(), Value::from(duration_ms));
     detail.insert("request_bytes".to_string(), Value::from(request_bytes));
     detail.insert("response_bytes".to_string(), Value::from(response_bytes));
+    if !reservation.frame_refs.is_empty() {
+        detail.insert(
+            "frames".to_owned(),
+            Value::Array(reservation.frame_refs.clone()),
+        );
+    }
     let resource = format!("query:{}", reservation.input_digest);
     store::insert_audit(
         &tx,
@@ -7634,22 +7769,67 @@ fn settle_query_embedding(
     Ok(vector)
 }
 
-fn query_embedding_inner(
+fn query_response_values(value: &Value, frame_count: usize) -> Option<Vec<f32>> {
+    if frame_count == 0 {
+        return match validate_embedding_response(value).ok()? {
+            ValidatedOutput::Embedding(vector) => Some(vector),
+            _ => None,
+        };
+    }
+    let scores = value.get("scores")?.as_array()?;
+    if scores.len() != frame_count {
+        return None;
+    }
+    scores
+        .iter()
+        .map(|item| {
+            let score = item.as_f64()?;
+            (0.0..=1.0).contains(&score).then_some(score as f32)
+        })
+        .collect()
+}
+
+fn query_provider_inner(
     state: &CoreState,
     modality: QueryModality,
     query_text: &str,
-) -> Result<QueryEmbeddingOutcome, ApiError> {
-    let reservation = match reserve_query_embedding(state, modality, query_text)? {
+    expected_provider: &ProviderIdentity,
+    session_id: Option<&str>,
+    targets: &[RerankFrame<'_>],
+) -> Result<QueryOutcome, ApiError> {
+    // Decode outside the catalog transaction, before reserving any paid call.
+    let mut frames = Vec::with_capacity(targets.len());
+    let mut encoded_bytes = 0;
+    for target in targets {
+        let Ok(input) = build_visual_input(state, target.version, target.key, expected_provider)
+        else {
+            return Ok(QueryOutcome::unavailable(modality, "input_unavailable"));
+        };
+        encoded_bytes += input.body["image_base64"].as_str().map_or(0, str::len);
+        if encoded_bytes > 4 * 1024 * 1024 {
+            return Ok(QueryOutcome::unavailable(modality, "input_too_large"));
+        }
+        frames.push(input.body);
+    }
+    let reservation = match reserve_query_call(
+        state,
+        modality,
+        query_text,
+        expected_provider,
+        session_id,
+        targets,
+        &frames,
+    )? {
         QueryReserveOutcome::Reserved(reservation) => *reservation,
         QueryReserveOutcome::Unavailable(reason) => {
-            return Ok(QueryEmbeddingOutcome::unavailable(modality, reason));
+            return Ok(QueryOutcome::unavailable(modality, reason));
         }
     };
     let authorization = match &reservation.provider.api_key_env {
         Some(env_name) => match std::env::var(env_name) {
             Ok(value) if !value.is_empty() => Some(value),
             _ => {
-                settle_query_embedding(
+                settle_query_call(
                     state,
                     &reservation,
                     QueryCallOutcome::Failed {
@@ -7662,13 +7842,13 @@ fn query_embedding_inner(
                         attempted: false,
                     },
                 )?;
-                return Ok(QueryEmbeddingOutcome::failed(modality, "api_key_missing"));
+                return Ok(QueryOutcome::failed(modality, "api_key_missing"));
             }
         },
         None => None,
     };
-    let request_body = json!({
-        "task_kind": "query_embedding",
+    let mut request_body = json!({
+        "task_kind": modality.task(),
         "model": reservation.provider.model,
         "version": reservation.provider.version,
         "unit": {
@@ -7682,10 +7862,13 @@ fn query_embedding_inner(
             "input_digest": reservation.input_digest,
         },
     });
+    if !frames.is_empty() {
+        request_body["input"]["frames"] = Value::Array(frames);
+    }
     let body_bytes = match serde_json::to_vec(&request_body) {
         Ok(bytes) => bytes,
         Err(_) => {
-            settle_query_embedding(
+            settle_query_call(
                 state,
                 &reservation,
                 QueryCallOutcome::Failed {
@@ -7698,7 +7881,7 @@ fn query_embedding_inner(
                     attempted: false,
                 },
             )?;
-            return Ok(QueryEmbeddingOutcome::failed(modality, "input_unavailable"));
+            return Ok(QueryOutcome::failed(modality, "input_unavailable"));
         }
     };
     let request_bytes = body_bytes.len() as u64;
@@ -7765,24 +7948,15 @@ fn query_embedding_inner(
                         response_bytes,
                         attempted: true,
                     },
-                    Ok(value) => match validate_embedding_response(&value) {
-                        Ok(ValidatedOutput::Embedding(vector)) => QueryCallOutcome::Success {
+                    Ok(value) => match query_response_values(&value, targets.len()) {
+                        Some(vector) => QueryCallOutcome::Success {
                             vector,
                             http_status: response.status,
                             duration_ms,
                             request_bytes,
                             response_bytes,
                         },
-                        Ok(_) => QueryCallOutcome::Failed {
-                            reason: "provider_invalid_schema",
-                            consume_budget: true,
-                            http_status: Some(response.status),
-                            duration_ms,
-                            request_bytes,
-                            response_bytes,
-                            attempted: true,
-                        },
-                        Err(_) => QueryCallOutcome::Failed {
+                        None => QueryCallOutcome::Failed {
                             reason: "provider_invalid_schema",
                             consume_budget: true,
                             http_status: Some(response.status),
@@ -7800,29 +7974,37 @@ fn query_embedding_inner(
         QueryCallOutcome::Success { .. } => None,
         QueryCallOutcome::Failed { reason, .. } => Some(*reason),
     };
-    let vector = settle_query_embedding(state, &reservation, outcome)?;
+    let vector = settle_query_call(state, &reservation, outcome)?;
     match vector {
-        Some(vector) => Ok(QueryEmbeddingOutcome::ok(vector)),
-        None => Ok(QueryEmbeddingOutcome::failed(
+        Some(vector) => Ok(QueryOutcome::ok(vector)),
+        None => Ok(QueryOutcome::failed(
             modality,
             reason_for_note.unwrap_or("unknown"),
         )),
     }
 }
 
-/// Requests a read-time query embedding using the configured task provider and
-/// the shared library budget/concurrency limits. Never fails search: every
-/// unavailable or failed call degrades to a retrieval note instead.
-pub(crate) fn query_embedding(
+/// A provider failure must leave the other retrieval routes usable.
+pub(crate) fn query_provider(
     state: &CoreState,
     modality: QueryModality,
     query_text: &str,
-) -> QueryEmbeddingOutcome {
+    expected_provider: &ProviderIdentity,
+    session_id: Option<&str>,
+    targets: &[RerankFrame<'_>],
+) -> QueryOutcome {
     match catch_unwind(AssertUnwindSafe(|| {
-        query_embedding_inner(state, modality, query_text)
+        query_provider_inner(
+            state,
+            modality,
+            query_text,
+            expected_provider,
+            session_id,
+            targets,
+        )
     })) {
         Ok(Ok(outcome)) => outcome,
-        Ok(Err(_)) | Err(_) => QueryEmbeddingOutcome::unavailable(modality, "internal"),
+        Ok(Err(_)) | Err(_) => QueryOutcome::unavailable(modality, "internal"),
     }
 }
 

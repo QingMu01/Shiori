@@ -1067,6 +1067,8 @@ pub enum TaskKind {
     /// Usage-ledger-only variant for read-time query embeddings; not a
     /// configured provider capability or policy task.
     QueryEmbedding,
+    /// Optional read-time capability of a visual provider.
+    MultimodalRerank,
     /// Forward-compatible catch-all for newer protocol-compatible values.
     Unknown,
 }
@@ -1079,6 +1081,7 @@ impl TaskKind {
             TaskKind::VisualEmbedding => "visual_embedding",
             TaskKind::Ocr => "ocr",
             TaskKind::QueryEmbedding => "query_embedding",
+            TaskKind::MultimodalRerank => "multimodal_rerank",
             TaskKind::Unknown => "unknown",
         }
     }
@@ -1096,6 +1099,7 @@ impl<'de> Deserialize<'de> for TaskKind {
             "visual_embedding" => TaskKind::VisualEmbedding,
             "ocr" => TaskKind::Ocr,
             "query_embedding" => TaskKind::QueryEmbedding,
+            "multimodal_rerank" => TaskKind::MultimodalRerank,
             _ => TaskKind::Unknown,
         })
     }
@@ -1251,6 +1255,15 @@ pub struct AnalysisBatchParams {
     pub task_kind: TaskKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_failed: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisBatchByClassParams {
+    pub task_kind: TaskKind,
+    pub asset_class: AssetClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_failed: Option<bool>,
 }

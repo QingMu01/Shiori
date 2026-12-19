@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.11 |
-| 日期 | 2026-12-18 |
+| 版本 | v0.12 |
+| 日期 | 2026-12-19 |
 | 状态 | 接口真源（阶段 1.2、1.3a 帧模式、1.3b 分析任务结果与维护开关、1.3c 混合检索与 1.3d OCR 结果定稿；工具表覆盖 MVP 6 个只读工具） |
-| 设计依据 | [设计书 v0.9](../DESIGN.md) · [Core API 契约](./core-api.md) |
+| 设计依据 | [设计书 v0.11](../DESIGN.md) · [Core API 契约](./core-api.md) |
 | 实现位置 | `crates/shiori-mcp`（只读 MCP 适配器，独立进程） |
 
 本文定义 MCP 适配器与 AI 客户端之间的协议、启动配置、`initialize`/`tools/list`/`tools/call`/`resources/list`/`resources/read` 行为、6 个工具 schema、资源 URI 与错误映射。底层请求/响应字段以 [Core API 契约](./core-api.md) 和 `crates/shiori-api` 为准。
@@ -204,7 +204,7 @@
 }
 ```
 
-参数直接映射 Core `SearchParams`（`query`、`filters`、`limit`、`cursor`、`result_level`、`preview`）。语义见 Core API 契约 8.14：确定性查询解析与显式覆盖、未知事实不满足显式条件、生命周期/范围/硬过滤先于每路 Top-K、语义建议可检索但过期忽略、文本/视觉向量路径与失败降级、融合/重排、`result_level = "asset"` 资产分组与 `result_level = "frame"` 帧级卡片、游标绑定 `result_level`。卡片 `processing.derived_paused` 与 Core 一致，反映完整派生暂停与索引消费暂停（`admin.maintenance.pause_derived`/`pause_index`）的合并状态。
+参数直接映射 Core `SearchParams`（`query`、`filters`、`limit`、`cursor`、`result_level`、`preview`）。语义见 Core API 契约 8.14：确定性查询解析与显式覆盖、未知事实不满足显式条件、生命周期/范围/硬过滤先于每路 Top-K、语义建议可检索但过期忽略、文本/视觉向量路径与失败降级、融合/重排、`result_level = "asset"` 资产分组与 `result_level = "frame"` 帧级卡片、游标绑定 `result_level`。整条查询命中可见资产的完整主文件名时，Core 只在本地按完整名称做词法查找，同名项优先，显式筛选条件仍生效。资产级视觉结果分页前合并近似副本，帧卡仅列本帧 OCR 证据。`frame_index` 保留 FrameMap 槽位，`frame_label` 对应联络表或帧条中首次出现的编号。管理员显式启用多模态重排时，卡片可包含 `rerank` 的 `multimodal_rerank` 评分理由。透传检索期间会话失效与连续快照冲突错误。有查询词的检索翻页时若已返回卡片顺序或身份变化，收到 `invalid_cursor` 后从首页重查。卡片 `processing.derived_paused` 与 Core 一致，反映完整派生暂停与索引消费暂停（`admin.maintenance.pause_derived`/`pause_index`）的合并状态。
 
 - `structuredContent`：Core `SearchResult` 原样对象（`interpretation`、`items`、`index_generation`、`retrieval`、`has_more`、`next_cursor`、`truncated`、`truncation_reasons`、`suggestions`）；`retrieval.coverage` 保留 Core API v0.15 的可选 `semantic_partial`（值为 0 时省略）及索引/语义部分覆盖说明。
 - `content` 块顺序：
@@ -487,6 +487,7 @@ MVP 构建若尚未实现该工具的映射，则对未知工具名返回工具�
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.12 | 2026-12-19 | 同步 Core API v0.17 的完整主文件名查找、检索会话复核、快照冲突、帧卡播放编号、帧级 OCR 证据、视觉副本合并及多模态重排语义。 |
 | v0.11 | 2026-12-18 | 同步 Core API v0.15：明确 `search_assets` 卡片 `processing.derived_paused` 反映完整派生暂停与索引消费暂停（`pause_derived`/`pause_index`）的合并状态；`structuredContent` 透传可选 `semantic_partial` 与语义/OCR 部分覆盖说明；文本摘要块仍输出六项覆盖计数，OCR 词法命中保留带帧/区域定位的理由字段；预览缓存缺失且任一暂停生效时仍映射 `conflict`/`derived_paused`。工具面与错误码无变化。 |
 | v0.10 | 2026-12-18 | 同步 Core API v0.12：`search_assets` 文本摘要块明确并完整输出六项覆盖计数（新增 `semantic_indexed` 与 `derived_features_indexed`）；命中理由/检索方式等枚举已知值统一 snake_case，未知枚举值按兼容策略安全输出 `unknown`；同步单字中文/软意图查询、游标预校验、帧级 Top-K/空帧策略契约。 |
 | v0.9 | 2026-12-17 | 同步 Core API v0.11：`search_assets` 增加可选 `result_level`（`asset`/`frame`，默认 `asset`）；文本卡块支持帧级卡片标识（`result_level`/`frame_key`/`sequence`/`frame_index`/`frame_label`/`time_ms`）、新增命中理由类型（`derived`/`text_vector`/`visual_vector`/`rerank`）、查询理解字段与 `retrieval` 覆盖/说明/建议；资源链接与编号预览映射保持兼容。 |

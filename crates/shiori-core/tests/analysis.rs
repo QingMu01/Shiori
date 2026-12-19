@@ -1158,8 +1158,36 @@ fn manual_semantic_batch_and_coverage_smoke() {
     assert_eq!(preview.estimated_cost_cents, 6);
     assert_eq!(preview.wait_reason, None);
 
+    let sequences = AnalysisBatchByClassParams {
+        task_kind: TaskKind::SemanticAnalysis,
+        asset_class: AssetClass::FrameSequence,
+        retry_failed: Some(false),
+    };
+    let by_class = admin
+        .analysis_batch_preview_by_class(&sequences)
+        .expect("class preview");
+    assert_eq!(by_class, preview);
+    let stills = AnalysisBatchByClassParams {
+        asset_class: AssetClass::StaticImage,
+        ..sequences
+    };
+    assert_eq!(
+        admin
+            .analysis_batch_preview_by_class(&stills)
+            .expect("still preview")
+            .eligible_assets,
+        1
+    );
+    let invalid = expect_api_error(admin.call_value(
+        "admin.analysis.batch.submit",
+        json!({"task_kind": "semantic_analysis", "asset_ids": [], "asset_class": "frame_sequence"}),
+        None,
+    ));
+    assert_eq!(invalid.code, ErrorCode::InvalidRequest);
+    assert_eq!(invalid.details["field"], "asset_class");
+    assert_eq!(server.call_count(), 0);
     let submit1 = admin
-        .analysis_batch_submit(&semantic, None)
+        .analysis_batch_submit_by_class(&sequences, Some("by-class"))
         .expect("submit1");
     let submit2 = admin
         .analysis_batch_submit(&semantic, None)
@@ -1174,6 +1202,19 @@ fn manual_semantic_batch_and_coverage_smoke() {
     };
     assert_eq!(result.counts.total, 3);
     assert_eq!(result.counts.succeeded, 3);
+    assert_eq!(
+        admin
+            .analysis_batch_submit_by_class(&sequences, Some("by-class"))
+            .expect("class replay"),
+        submit1
+    );
+    assert_eq!(
+        admin
+            .analysis_batch_preview_by_class(&sequences)
+            .expect("class reuse")
+            .reusable_units,
+        3
+    );
     assert_eq!(server.call_count(), 3);
     let calls = server.calls();
     assert!(
@@ -2955,6 +2996,98 @@ fn batch_submit_idempotency_records_covered_active_jobs() {
         conflict.details.get("reason").and_then(Value::as_str),
         Some("idempotency_key_reused_with_different_params")
     );
+    proc.stop();
+}
+
+#[test]
+fn batch_coverage_tracks_empty_scopes_imports_and_changed_inputs() {
+    let (tmp, library, runtime, log, samples_root) = make_workspace();
+    let second_root = tmp.path().join("more-samples");
+    samples::write_sample_tree(&second_root).expect("second import root");
+    let server = StubServer::start();
+    server.config.lock().unwrap().delay_ms = 1200;
+    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let assets = import_codes(&mut admin, &samples_root, &[SampleCode::A]);
+    let task = TaskKind::TextEmbedding;
+    configure_provider(&mut admin, &server, 1, vec![task]);
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: None,
+                daily_budget_cents: Some(100),
+                max_concurrency: Some(1),
+            },
+            None,
+        )
+        .expect("budget");
+    set_policy(
+        &mut admin,
+        task,
+        AnalysisTrigger::Manual,
+        None,
+        Some("stub"),
+        true,
+    );
+    let mut writer = issue_writer(&mut admin, &runtime);
+    let all = AnalysisBatchParams {
+        task_kind: task,
+        asset_ids: None,
+        retry_failed: None,
+    };
+    let first = admin.analysis_batch_submit(&all, None).expect("full batch");
+    wait_until("first text in flight", || {
+        (server.calls().len() == 1).then_some(())
+    });
+    server.config.lock().unwrap().delay_ms = 0;
+
+    let stills = AnalysisBatchByClassParams {
+        task_kind: task,
+        asset_class: AssetClass::StaticImage,
+        retry_failed: None,
+    };
+    let empty = admin
+        .analysis_batch_submit_by_class(&stills, Some("empty"))
+        .expect("empty class");
+    assert_eq!(empty.unit_count, 0);
+    assert_eq!(empty.estimated_cost_cents, 0);
+    assert_ne!(empty.job_id, first.job_id);
+
+    import_codes(&mut admin, &second_root, &[SampleCode::D]);
+    let added = admin
+        .analysis_batch_submit_by_class(&stills, None)
+        .expect("newly imported still");
+    assert_eq!(added.unit_count, 1);
+    assert_ne!(added.job_id, first.job_id);
+    assert_eq!(
+        admin
+            .analysis_batch_submit_by_class(&stills, Some("empty"))
+            .expect("replay"),
+        empty
+    );
+
+    update_summary(&mut writer, &assets[&SampleCode::A].asset_id, 1, "new text");
+    let sequences = AnalysisBatchByClassParams {
+        asset_class: AssetClass::FrameSequence,
+        ..stills
+    };
+    let changed = admin
+        .analysis_batch_submit_by_class(&sequences, None)
+        .expect("changed text");
+    assert_ne!(changed.job_id, first.job_id);
+    assert_eq!(changed.unit_count, 1);
+    for job in [empty, added, changed] {
+        let finished = wait_job(&mut admin, &job.job_id);
+        assert_eq!(finished.status, JobStatus::Succeeded, "{finished:?}");
+        assert_eq!(batch_result(&finished).counts.succeeded, job.unit_count);
+    }
+    assert_eq!(
+        admin
+            .analysis_batch_preview(&all)
+            .expect("reuse")
+            .reusable_units,
+        2
+    );
+    assert_eq!(server.call_count(), 3);
     proc.stop();
 }
 
@@ -5986,6 +6119,27 @@ fn ocr_lexical_search_index_scope_versions_trash_and_sessions() {
     assert_eq!(reason.field, "ocr:f02@0,0,8,8");
     assert!(reason.detail.contains("ocr f02"), "{reason:?}");
     assert_eq!(card.processing.search_index, ProcessingState::Ready);
+
+    let frames = admin
+        .assets_search(&SearchParams {
+            query: Some("f02".into()),
+            result_level: Some(SearchResultLevel::Frame),
+            ..Default::default()
+        })
+        .expect("find the frame containing the text");
+    let keys: Vec<_> = frames
+        .items
+        .iter()
+        .map(|card| card.frame_key.as_deref())
+        .collect();
+    assert_eq!(keys, [Some("f02")]);
+    assert_eq!(frames.items[0].version_id, version_a);
+    assert!(
+        frames.items[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.field == "ocr:f02@0,0,8,8")
+    );
 
     // Paused index: clearing the derived index still searches current OCR.
     admin

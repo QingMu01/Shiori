@@ -515,6 +515,21 @@ impl ApiClient {
         self.call_with_key("admin.analysis.batch.submit", params, idempotency_key)
     }
 
+    pub fn analysis_batch_preview_by_class(
+        &mut self,
+        params: &AnalysisBatchByClassParams,
+    ) -> Result<AnalysisBatchPreviewResult, ClientError> {
+        self.call("admin.analysis.batch.preview", params)
+    }
+
+    pub fn analysis_batch_submit_by_class(
+        &mut self,
+        params: &AnalysisBatchByClassParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<AnalysisBatchSubmitResult, ClientError> {
+        self.call_with_key("admin.analysis.batch.submit", params, idempotency_key)
+    }
+
     pub fn analysis_coverage(
         &mut self,
         params: &AnalysisCoverageParams,

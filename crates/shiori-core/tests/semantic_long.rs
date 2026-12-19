@@ -258,6 +258,11 @@ fn handle_stub_connection(
                             .collect()
                     })
                     .unwrap_or_default();
+                // A local label on a later sheet must refer to the frame on that sheet.
+                let peak = frame_keys
+                    .iter()
+                    .position(|key| key == "f128")
+                    .map_or(999, |index| index + 1);
                 json!({
                     "summary": "银白能量上升",
                     "description": "银白能量由下向上展开",
@@ -265,7 +270,7 @@ fn handle_stub_connection(
                     "applicable_scenes": ["角色脚下"],
                     "stage_hints": {
                         "start_frame": "f000",
-                        "peak_frame": "f128",
+                        "peak_frame": peak,
                         "fade_frame": "f255"
                     },
                     "confidence": 0.8,

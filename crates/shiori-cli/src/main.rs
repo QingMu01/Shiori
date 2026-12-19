@@ -7,16 +7,16 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use shiori_api::{
-    AddImportRootParams, AnalysisBatchParams, AnalysisBatchPreviewResult,
-    AnalysisBatchSubmitResult, AnalysisCoverageParams, AnalysisCoverageResult, AnalysisPolicy,
-    AnalysisPolicyListResult, AnalysisProviderKind, AnalysisTrigger, AnalysisUsageParams,
-    AnalysisUsageResult, AnalysisWindow, ApiClient, AssetClass, CapabilityTier, ClientError,
-    GetAnalysisPolicyParams, GetJobParams, ImportCommitParams, ImportCommitResult,
-    ImportPlanResult, IssueSessionParams, JobView, PreviewBackground, PreviewKind, PreviewManifest,
-    PreviewReadParams, PreviewReadResult, PreviewsGetParams, PrincipalKind, PrincipalRef,
-    RefreshSessionParams, RemoveAnalysisProviderParams, RemoveImportRootParams,
-    RevokeSessionParams, SessionListParams, SessionStatus, SetAnalysisProviderParams,
-    SetAnalysisSettingsParams, SetTierParams, TaskKind,
+    AddImportRootParams, AnalysisBatchByClassParams, AnalysisBatchParams,
+    AnalysisBatchPreviewResult, AnalysisBatchSubmitResult, AnalysisCoverageParams,
+    AnalysisCoverageResult, AnalysisPolicy, AnalysisPolicyListResult, AnalysisProviderKind,
+    AnalysisTrigger, AnalysisUsageParams, AnalysisUsageResult, AnalysisWindow, ApiClient,
+    AssetClass, CapabilityTier, ClientError, GetAnalysisPolicyParams, GetJobParams,
+    ImportCommitParams, ImportCommitResult, ImportPlanResult, IssueSessionParams, JobView,
+    PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams, PreviewReadResult,
+    PreviewsGetParams, PrincipalKind, PrincipalRef, RefreshSessionParams,
+    RemoveAnalysisProviderParams, RemoveImportRootParams, RevokeSessionParams, SessionListParams,
+    SessionStatus, SetAnalysisProviderParams, SetAnalysisSettingsParams, SetTierParams, TaskKind,
 };
 
 #[derive(Parser)]
@@ -228,6 +228,8 @@ enum AnalysisCommands {
         task_kind: String,
         #[arg(long = "asset-id", value_delimiter = ',')]
         asset_ids: Vec<String>,
+        #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence")]
+        asset_class: Option<AssetClass>,
         #[arg(long)]
         retry_failed: bool,
     },
@@ -240,6 +242,8 @@ enum AnalysisCommands {
         task_kind: String,
         #[arg(long = "asset-id", value_delimiter = ',')]
         asset_ids: Vec<String>,
+        #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence")]
+        asset_class: Option<AssetClass>,
         #[arg(long)]
         retry_failed: bool,
         #[arg(long)]
@@ -273,6 +277,7 @@ enum AnalysisProviderCommands {
         model: String,
         #[arg(long)]
         version: String,
+        /// Comma-separated tasks. Add multimodal_rerank to visual_embedding to score search frames.
         #[arg(long, value_delimiter = ',')]
         capabilities: Vec<String>,
         #[arg(long)]
@@ -1542,6 +1547,14 @@ fn cmd_preview_read(
     Ok(())
 }
 
+fn parse_batch_class(value: &str) -> Result<AssetClass, String> {
+    match value {
+        "frame_sequence" => Ok(AssetClass::FrameSequence),
+        "static_image" => Ok(AssetClass::StaticImage),
+        _ => Err("expected static_image or frame_sequence".to_owned()),
+    }
+}
+
 fn parse_task_kind_arg(value: &str) -> Result<TaskKind, CliError> {
     match value {
         "semantic_analysis" => Ok(TaskKind::SemanticAnalysis),
@@ -1694,7 +1707,10 @@ fn cmd_analysis(
             } => {
                 let capabilities = capabilities
                     .iter()
-                    .map(|value| parse_task_kind_arg(value))
+                    .map(|value| match value.as_str() {
+                        "multimodal_rerank" => Ok(TaskKind::MultimodalRerank),
+                        _ => parse_task_kind_arg(value),
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let params = SetAnalysisProviderParams {
                     provider_id,
@@ -1886,20 +1902,24 @@ fn cmd_analysis(
         AnalysisCommands::Preview {
             task_kind,
             asset_ids,
+            asset_class,
             retry_failed,
         } => {
-            let params = AnalysisBatchParams {
-                task_kind: parse_task_kind_arg(&task_kind)?,
-                asset_ids: if asset_ids.is_empty() {
-                    None
-                } else {
-                    Some(asset_ids)
-                },
-                retry_failed: Some(retry_failed),
-            };
-            let result: AnalysisBatchPreviewResult = client
-                .analysis_batch_preview(&params)
-                .map_err(|error| CliError::new(client_error_message(error)))?;
+            let task_kind = parse_task_kind_arg(&task_kind)?;
+            let result: AnalysisBatchPreviewResult = if let Some(asset_class) = asset_class {
+                client.analysis_batch_preview_by_class(&AnalysisBatchByClassParams {
+                    task_kind,
+                    asset_class,
+                    retry_failed: Some(retry_failed),
+                })
+            } else {
+                client.analysis_batch_preview(&AnalysisBatchParams {
+                    task_kind,
+                    asset_ids: (!asset_ids.is_empty()).then_some(asset_ids),
+                    retry_failed: Some(retry_failed),
+                })
+            }
+            .map_err(|error| CliError::new(client_error_message(error)))?;
             if json_output {
                 let value = serde_json::to_value(&result)
                     .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
@@ -1929,22 +1949,32 @@ fn cmd_analysis(
         AnalysisCommands::Submit {
             task_kind,
             asset_ids,
+            asset_class,
             retry_failed,
             wait,
             idempotency_key,
         } => {
-            let params = AnalysisBatchParams {
-                task_kind: parse_task_kind_arg(&task_kind)?,
-                asset_ids: if asset_ids.is_empty() {
-                    None
-                } else {
-                    Some(asset_ids)
-                },
-                retry_failed: Some(retry_failed),
-            };
-            let result: AnalysisBatchSubmitResult = client
-                .analysis_batch_submit(&params, idempotency_key.as_deref())
-                .map_err(|error| CliError::new(client_error_message(error)))?;
+            let task_kind = parse_task_kind_arg(&task_kind)?;
+            let result: AnalysisBatchSubmitResult = if let Some(asset_class) = asset_class {
+                client.analysis_batch_submit_by_class(
+                    &AnalysisBatchByClassParams {
+                        task_kind,
+                        asset_class,
+                        retry_failed: Some(retry_failed),
+                    },
+                    idempotency_key.as_deref(),
+                )
+            } else {
+                client.analysis_batch_submit(
+                    &AnalysisBatchParams {
+                        task_kind,
+                        asset_ids: (!asset_ids.is_empty()).then_some(asset_ids),
+                        retry_failed: Some(retry_failed),
+                    },
+                    idempotency_key.as_deref(),
+                )
+            }
+            .map_err(|error| CliError::new(client_error_message(error)))?;
             if wait {
                 let deadline = Instant::now() + Duration::from_secs(60);
                 loop {

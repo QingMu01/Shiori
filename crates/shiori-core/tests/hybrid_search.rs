@@ -133,6 +133,8 @@ struct StubConfig {
     fail_limit: usize,
     delay_ms: u64,
     semantic_summary: Option<String>,
+    query_barrier: Option<Arc<std::sync::Barrier>>,
+    rerank_scores: Option<Value>,
 }
 
 struct StubServer {
@@ -434,6 +436,30 @@ fn validate_stub_request(task_kind: &str, request: &Value) -> Result<(), String>
                 return Err("visual_embedding input.frame required".to_string());
             }
         }
+        "multimodal_rerank" => {
+            let frames = request["input"]["frames"]
+                .as_array()
+                .ok_or("missing rerank frames")?;
+            if !(2..=5).contains(&frames.len())
+                || unit["modality"] != "multimodal"
+                || input["modality"] != "multimodal"
+                || !input["text"].is_string()
+            {
+                return Err("invalid rerank input".into());
+            }
+            for frame in frames {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(frame["image_base64"].as_str().ok_or("missing image")?)
+                    .map_err(|_| "base64")?;
+                if decode_png_rgba(&bytes).is_none()
+                    || !frame["frame_key"].is_string()
+                    || !frame["version_id"].is_string()
+                    || !frame["input_digest"].is_string()
+                {
+                    return Err("invalid rerank frame".into());
+                }
+            }
+        }
         "query_embedding" => {
             if unit.get("unit_kind").and_then(Value::as_str) != Some("query") {
                 return Err("query_embedding unit_kind must be query".to_string());
@@ -543,6 +569,12 @@ fn handle_stub_connection(mut stream: TcpStream, config: &Arc<Mutex<StubConfig>>
         let mut state = config.lock().unwrap();
         state.active = state.active.saturating_sub(1);
     }
+    if task_kind == "query_embedding" {
+        let pending = config.lock().unwrap().query_barrier.take();
+        if let Some(barrier) = pending {
+            barrier.wait();
+        }
+    }
     let validation = validate_stub_request(&task_kind, &request);
     let (status, response) = if fail_now {
         (500, json!({ "error": "stub failure" }))
@@ -607,6 +639,31 @@ fn handle_stub_connection(mut stream: TcpStream, config: &Arc<Mutex<StubConfig>>
                     .map(|value| json!((value * 1000.0).round() / 1000.0))
                     .collect();
                 (200, json!({ "embedding": embedding }))
+            }
+            "multimodal_rerank" => {
+                let scores = config
+                    .lock()
+                    .unwrap()
+                    .rerank_scores
+                    .clone()
+                    .unwrap_or_else(|| {
+                        let text = request["input"]["text"].as_str().unwrap_or_default();
+                        let query = semantic_vector_from_text(text);
+                        let mut scores = Vec::new();
+                        for item in request["input"]["frames"].as_array().expect("frames") {
+                            let bytes = base64::engine::general_purpose::STANDARD
+                                .decode(item["image_base64"].as_str().unwrap())
+                                .unwrap();
+                            let frame = visual_vector_from_png(&bytes);
+                            let dot: f32 = query.iter().zip(&frame).map(|(x, y)| x * y).sum();
+                            let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                            scores.push(
+                                (dot / (norm(&frame) * norm(&query)).max(0.001)).clamp(0.0, 1.0),
+                            );
+                        }
+                        json!(scores)
+                    });
+                (200, json!({"scores": scores}))
             }
             "query_embedding" => {
                 let text = request["input"]["text"].as_str().unwrap_or("");
@@ -702,6 +759,16 @@ fn db_conn(library: &Path) -> Connection {
     conn.busy_timeout(Duration::from_secs(5))
         .expect("busy timeout");
     conn
+}
+
+fn outbox_drained(library: &Path) -> bool {
+    db_conn(library)
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM outbox WHERE acknowledged_at IS NULL)",
+            [],
+            |row| row.get(0),
+        )
+        .expect("outbox state")
 }
 
 fn db_count(library: &Path, table: &str) -> i64 {
@@ -3048,6 +3115,13 @@ fn evaluate_queries(
             *metrics.mode_query_counts.entry(mode.clone()).or_insert(0) += 1;
         }
         for card in &result.items {
+            if card.asset_class == AssetClass::StaticImage {
+                assert!(
+                    card.reasons.iter().all(|reason| reason.field != "stage"),
+                    "static image got a playback stage for {id}: {:?}",
+                    card.reasons
+                );
+            }
             let metadata = metadata_by_asset
                 .get(&card.asset_id)
                 .unwrap_or(&assets["n_gray_up_bottom"].metadata);
@@ -3063,6 +3137,13 @@ fn evaluate_queries(
             }
         }
         let keys = eval_card_keys(&result, &key_by_asset);
+        if id == "exact_zh_title" {
+            assert_eq!(
+                keys.first(),
+                acceptable.first(),
+                "exact title ranking in {label}"
+            );
+        }
         metrics.queries.push(EvalQueryResult {
             id: id.to_string(),
             keys: keys.clone(),
@@ -3070,6 +3151,12 @@ fn evaluate_queries(
             modes_used: modes_used.clone(),
         });
         if std::env::var_os("SHIORI_EVAL_VERBOSE").is_some() {
+            for (key, card) in keys.iter().zip(&result.items) {
+                println!(
+                    "eval_evidence {label} {id} {key} {}",
+                    format_reason_evidence(&card.reasons).join(" | ")
+                );
+            }
             println!(
                 "eval_verbose {} {} top={:?} acceptable={:?} latency_ms={:.3} modes={:?}",
                 label,
@@ -3464,8 +3551,9 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
             .assets_search(&SearchParams::default())
             .expect("evaluation coverage search");
         (result.retrieval.coverage.derived_features_indexed >= specs.len() as u64
-            && result.retrieval.coverage.lexical_indexed >= specs.len() as u64)
-            .then_some(())
+            && result.retrieval.coverage.lexical_indexed >= specs.len() as u64
+            && outbox_drained(&workspace.library))
+        .then_some(())
     });
     let current_versions: HashMap<String, String> = assets
         .values()
@@ -3573,10 +3661,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
         "text-only (1) plus text+visual (2) per ranking query"
     );
 
-    // Round 4: full hybrid/rerank. The current Core API has no switch to
-    // disable fusion or rerank while keeping vector routes, so this re-runs
-    // the same full configuration to verify deterministic reproducibility and
-    // measure latency of the full path.
+    // A repeat at the same generation catches unstable ordering before the model comparison.
     let hybrid = evaluate_queries(
         &mut data,
         "hybrid_rerank",
@@ -3585,8 +3670,10 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
         &assets,
         &current_versions,
     );
-    let evaluation_query_calls = server.calls_with_task("query_embedding");
-    assert_eq!(evaluation_query_calls, ranking_query_count * 5);
+    assert_eq!(
+        server.calls_with_task("query_embedding"),
+        ranking_query_count * 5
+    );
     assert_eq!(text_visual.queries.len(), hybrid.queries.len());
     for (left, right) in text_visual.queries.iter().zip(&hybrid.queries) {
         assert_eq!(left.id, right.id);
@@ -3600,6 +3687,62 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
     assert_eq!(round3(text_visual.recall_at_5), round3(hybrid.recall_at_5));
     assert_eq!(round3(text_visual.mrr), round3(hybrid.mrr));
     assert_eq!(round3(text_visual.ndcg_at_5), round3(hybrid.ndcg_at_5));
+
+    // The same model and indexed inputs isolate the effect of the optional shortlist call.
+    assert_eq!(server.calls_with_task("multimodal_rerank"), 0);
+    configure_provider(
+        &mut admin,
+        &server,
+        1,
+        vec![
+            TaskKind::TextEmbedding,
+            TaskKind::VisualEmbedding,
+            TaskKind::MultimodalRerank,
+        ],
+    );
+    let multimodal = evaluate_queries(
+        &mut data,
+        "multimodal",
+        &queries,
+        &specs,
+        &assets,
+        &current_versions,
+    );
+    let rerank_calls = server.calls_with_task("multimodal_rerank");
+    let evaluation_query_calls = server.calls_with_task("query_embedding");
+    assert_eq!(evaluation_query_calls, ranking_query_count * 7);
+    assert_eq!(rerank_calls, 11);
+    assert_eq!(multimodal.hard_constraint_violations, 0);
+    assert_eq!(multimodal.leakage, 0);
+    assert_eq!(multimodal.known_item_top5_hit_rate, 1.0);
+    assert_eq!(multimodal.exploratory_top5_usable_rate, 1.0);
+    assert_eq!(multimodal.solved_empty_results, 0);
+    assert_eq!(multimodal.recall_at_5, 1.0);
+    assert!(multimodal.mrr >= 0.95, "multimodal MRR {}", multimodal.mrr);
+    assert!(
+        multimodal.ndcg_at_5 >= 0.95,
+        "multimodal nDCG {}",
+        multimodal.ndcg_at_5
+    );
+    let usage = admin
+        .analysis_usage(&AnalysisUsageParams::default())
+        .expect("evaluation usage");
+    assert_eq!(
+        usage
+            .entries
+            .iter()
+            .filter(|entry| entry.task_kind == TaskKind::MultimodalRerank
+                && entry.status == "succeeded")
+            .count(),
+        rerank_calls
+    );
+    println!("retrieval_eval multimodal_rerank_calls={rerank_calls}");
+    configure_provider(
+        &mut admin,
+        &server,
+        1,
+        vec![TaskKind::TextEmbedding, TaskKind::VisualEmbedding],
+    );
 
     // Freshness / leakage probe with index consumption paused while analysis
     // and query embedding reads remain available.
@@ -4281,7 +4424,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
     println!(
         "retrieval_eval freshness_checks index_pause=replace,trash,facets,preview_refs,preview_read,content_read,cursor,card_numbering,set_tier,revoke,resume generation_before={generation_before_pause} generation_after={generation_after_resume} leakage={freshness_leakage}"
     );
-    for metrics in [&baseline, &text_vector, &text_visual, &hybrid] {
+    for metrics in [&baseline, &text_vector, &text_visual, &hybrid, &multimodal] {
         let (p50_ms, p95_ms) = latency_percentiles(&metrics.latencies_ms);
         let coverage = metrics.coverage.as_ref().expect("evaluation coverage");
         println!(
@@ -4380,7 +4523,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
         baseline.no_result_correct, baseline.no_result_total,
         "baseline no-result queries must return no candidates"
     );
-    for metrics in [&baseline, &text_vector, &text_visual, &hybrid] {
+    for metrics in [&baseline, &text_vector, &text_visual, &hybrid, &multimodal] {
         assert_eq!(metrics.no_result_false_returns, 0);
         assert_eq!(metrics.hard_constraint_violations, 0);
         assert_eq!(metrics.leakage, 0);
@@ -4412,18 +4555,8 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
     assert_eq!(round3(baseline.ndcg_at_5), 0.515);
     assert_eq!(round3(text_vector.recall_at_5), 0.487);
     assert_eq!(round3(text_vector.top5_hit_rate), 0.615);
-    // Equal-score candidates tie-break by the generated asset UUID, so the
-    // exact-query rank of named_upward can be 1 or 2 on a fresh test instance.
-    assert!(
-        (0.577..=0.615).contains(&round3(text_vector.mrr)),
-        "text_vector mrr out of observed range: {}",
-        text_vector.mrr
-    );
-    assert!(
-        (0.487..=0.515).contains(&round3(text_vector.ndcg_at_5)),
-        "text_vector ndcg out of observed range: {}",
-        text_vector.ndcg_at_5
-    );
+    assert_eq!(round3(text_vector.mrr), 0.615);
+    assert_eq!(round3(text_vector.ndcg_at_5), 0.515);
     assert_eq!(round3(text_visual.recall_at_5), 1.000);
     assert_eq!(round3(text_visual.top5_hit_rate), 1.000);
     assert!(
@@ -4467,8 +4600,8 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
     );
     assert!(hybrid.mrr > baseline.mrr);
     assert!(hybrid.ndcg_at_5 > baseline.ndcg_at_5);
-    assert_eq!(evaluation_query_calls, 65);
-    assert_eq!(total_query_calls, 73);
+    assert_eq!(evaluation_query_calls, 91);
+    assert_eq!(total_query_calls, 99);
     proc.stop();
 }
 
@@ -4515,8 +4648,9 @@ fn hybrid_preview_modes_share_card_order_and_numbering() {
             .assets_search(&SearchParams::default())
             .expect("preview modes coverage search");
         (result.retrieval.coverage.derived_features_indexed >= specs.len() as u64
-            && result.retrieval.coverage.lexical_indexed >= specs.len() as u64)
-            .then_some(())
+            && result.retrieval.coverage.lexical_indexed >= specs.len() as u64
+            && outbox_drained(&workspace.library))
+        .then_some(())
     });
 
     let card_order = |result: &SearchResult| -> Vec<(String, String)> {
@@ -5066,6 +5200,61 @@ fn frame_level_visual_route_truncates_strictly_to_top_k() {
     let distinct: std::collections::HashSet<&String> =
         collected.iter().map(|(asset_id, _)| asset_id).collect();
     assert_eq!(distinct.len(), 20);
+
+    // Equal similarities put the largest ID outside visual Top-K. Its lexical
+    // hit must not acquire that excluded frame's similarity bonus.
+    let outside = ids.iter().max().expect("21st ID");
+    assert!(!distinct.contains(outside));
+    let updated = admin
+        .assets_update_metadata(
+            &UpdateMetadataParams {
+                dry_run: None,
+                items: vec![UpdateMetadataItem {
+                    asset_id: outside.clone(),
+                    expected_version: None,
+                    expected_metadata_revision: 1,
+                    patch: MetadataPatch {
+                        title: Some("向上爆发特效".to_owned()),
+                        ..Default::default()
+                    },
+                }],
+            },
+            None,
+        )
+        .expect("title update");
+    assert_eq!(updated.items[0].status, UpdateMetadataItemStatus::Updated);
+    let result = search_with(
+        &mut admin,
+        Some("向上爆发特效"),
+        SearchFilters::default(),
+        Some(5),
+        None,
+        None,
+    )
+    .expect("asset Top-K");
+    let lexical_only = result
+        .items
+        .iter()
+        .find(|card| card.asset_id == *outside)
+        .expect("lexical card");
+    assert!(
+        lexical_only
+            .reasons
+            .iter()
+            .any(|reason| reason.field == "title")
+    );
+    assert!(
+        lexical_only
+            .reasons
+            .iter()
+            .all(|reason| reason.kind != HitReasonKind::VisualVector)
+    );
+    let score = lexical_only
+        .reasons
+        .iter()
+        .find(|reason| reason.field == "score")
+        .expect("rerank score");
+    assert!(score.detail.contains("evidence=0.1900"), "{score:?}");
     proc.stop();
 }
 
@@ -5545,5 +5734,460 @@ fn dimension_mismatch_notes_are_emitted_even_with_vector_hits() {
         "notes: {:?}",
         result.retrieval.notes
     );
+    proc.stop();
+}
+
+#[test]
+fn search_rechecks_session_and_catalog_after_query_embedding() {
+    let workspace = make_workspace();
+    let server = StubServer::start();
+    let specs: Vec<_> = corpus_specs(&workspace.root)
+        .into_iter()
+        .filter(|spec| matches!(spec.key, "named_upward" | "named_red"))
+        .collect();
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let assets = import_asset_specs(&mut admin, &workspace.root, &specs);
+    set_settings(&mut admin, 100, 2);
+    configure_provider(&mut admin, &server, 1, vec![TaskKind::TextEmbedding]);
+    set_policy(
+        &mut admin,
+        TaskKind::TextEmbedding,
+        true,
+        true,
+        Some("stub"),
+    );
+    let ids: Vec<_> = assets.values().map(|item| item.asset_id.clone()).collect();
+    assert_eq!(
+        run_analysis_batch(&mut admin, TaskKind::TextEmbedding, &ids).status,
+        JobStatus::Succeeded
+    );
+    wait_vector_coverage(&mut admin, 2, 0);
+    admin
+        .admin_maintenance_pause_index(None)
+        .expect("pause index");
+
+    let issued = admin
+        .admin_session_issue(&IssueSessionParams {
+            principal: PrincipalRef {
+                kind: PrincipalKind::Ai,
+                id: "reader".into(),
+                display_name: None,
+            },
+            adapter: "mcp".into(),
+            client_name: None,
+            tier: Some(CapabilityTier::ReadOnly),
+            scope: None,
+            ttl_seconds: Some(3600),
+            quota: None,
+        })
+        .expect("reader");
+    let start_search = |query: &'static str| {
+        let mut reader =
+            ApiClient::connect_data(&workspace.runtime, issued.token.clone()).expect("reader");
+        let pending = Arc::new(std::sync::Barrier::new(2));
+        server.config.lock().unwrap().query_barrier = Some(Arc::clone(&pending));
+        let handle = std::thread::spawn(move || {
+            reader.assets_search(&SearchParams {
+                query: Some(query.into()),
+                ..Default::default()
+            })
+        });
+        wait_until("query reached provider", || {
+            server
+                .config
+                .lock()
+                .unwrap()
+                .query_barrier
+                .is_none()
+                .then_some(())
+        });
+        (pending, handle)
+    };
+
+    let (pending, search) = start_search("赤红下坠");
+    let trash = admin
+        .assets_trash(
+            &TrashParams {
+                dry_run: None,
+                items: vec![LifecycleItemRequest {
+                    asset_id: assets["named_red"].asset_id.clone(),
+                    expected_version: None,
+                }],
+            },
+            None,
+        )
+        .expect("trash");
+    pending.wait();
+    assert_eq!(trash.status, BatchStatus::Succeeded);
+    let result = search.join().unwrap().expect("search after deletion");
+    assert!(
+        result
+            .items
+            .iter()
+            .all(|card| card.asset_id != assets["named_red"].asset_id)
+    );
+    assert_eq!(result.retrieval.coverage.total_active, 1);
+    assert_eq!(server.calls_with_task("query_embedding"), 1);
+
+    let (pending, search) = start_search("向上爆发");
+    admin
+        .admin_session_revoke(
+            &RevokeSessionParams {
+                session_id: issued.session.session_id.clone(),
+            },
+            None,
+        )
+        .expect("revoke");
+    pending.wait();
+    let error = expect_api_error(search.join().unwrap());
+    assert_eq!(error.code, ErrorCode::Unauthenticated);
+    assert_eq!(error.details["reason"], "session_revoked");
+    assert_eq!(server.calls_with_task("query_embedding"), 2);
+    proc.stop();
+}
+
+#[test]
+fn full_filename_lookup_preserves_spelling_filters_and_budget() {
+    let workspace = make_workspace();
+    let server = StubServer::start();
+    let mut specs = Vec::new();
+    for mut spec in corpus_specs(&workspace.root) {
+        let path = match spec.key {
+            "named_upward" => "named/upward_burst.png",
+            "n_gray_up_24fps" => "neutral/UPWARD_BURST.PNG",
+            "n_blue_up" => "neutral/opaque 30fps peak.png",
+            "n_red_up" => {
+                spec.metadata.title = Some("upward_burst.png".into());
+                "neutral/upward-burst.png"
+            }
+            _ => continue,
+        };
+        if spec.relative_path != path {
+            fs::rename(
+                workspace.root.join(&spec.relative_path),
+                workspace.root.join(path),
+            )
+            .unwrap();
+            spec.relative_path = path.into();
+        }
+        specs.push(spec);
+    }
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let assets = import_asset_specs(&mut admin, &workspace.root, &specs);
+    let ids: Vec<_> = assets
+        .values()
+        .map(|asset| asset.asset_id.clone())
+        .collect();
+    set_settings(&mut admin, 100, 2);
+    configure_provider(
+        &mut admin,
+        &server,
+        1,
+        vec![
+            TaskKind::TextEmbedding,
+            TaskKind::VisualEmbedding,
+            TaskKind::MultimodalRerank,
+        ],
+    );
+    for task in [TaskKind::TextEmbedding, TaskKind::VisualEmbedding] {
+        set_policy(&mut admin, task, true, true, Some("stub"));
+        assert_eq!(
+            run_analysis_batch(&mut admin, task, &ids).status,
+            JobStatus::Succeeded
+        );
+    }
+    wait_vector_coverage(&mut admin, 4, 4);
+    let mut params = SearchParams {
+        query: Some("  upward_burst.png  ".into()),
+        limit: Some(1),
+        ..Default::default()
+    };
+    for key in ["named_upward", "n_gray_up_24fps", "n_red_up"] {
+        let page = admin.assets_search(&params).unwrap();
+        assert_eq!(page.items[0].asset_id, assets[key].asset_id);
+        assert_eq!(page.retrieval.modes_used, [RetrievalMode::Lexical]);
+        assert!(page.items[0].reasons.iter().any(|r| r.field == "filename"));
+        params.cursor = page.next_cursor;
+    }
+    assert!(params.cursor.is_none());
+    params.query = Some("UPWARD_BURST.PNG".into());
+    params.result_level = Some(SearchResultLevel::Frame);
+    let frame = admin.assets_search(&params).unwrap();
+    assert_eq!(frame.items[0].asset_id, assets["n_gray_up_24fps"].asset_id);
+    params.filters.fps = Some(12.0);
+    let filtered = admin.assets_search(&params).unwrap();
+    assert_eq!(filtered.items[0].asset_id, assets["named_upward"].asset_id);
+    params.query = Some("opaque 30fps peak.png".into());
+    let literal = admin.assets_search(&params).unwrap();
+    assert_eq!(literal.items[0].asset_id, assets["n_blue_up"].asset_id);
+    assert_eq!(literal.interpretation.terms, ["opaque 30fps peak.png"]);
+    assert_eq!(literal.interpretation.effective_filters, params.filters);
+    assert!(literal.interpretation.soft_intents.is_empty());
+    assert_eq!(server.calls_with_task("query_embedding"), 0);
+    assert_eq!(server.calls_with_task("multimodal_rerank"), 0);
+    params.query = Some("upward burst 12fps".into());
+    admin.assets_search(&params).unwrap();
+    assert_eq!(server.calls_with_task("query_embedding"), 2);
+    proc.stop();
+}
+
+#[test]
+fn visual_duplicates_collapse_before_paging_and_preserve_playback_variants() {
+    let workspace = make_workspace();
+    let server = StubServer::start();
+    let mut specs: Vec<_> = corpus_specs(&workspace.root)
+        .into_iter()
+        .filter(|spec| {
+            matches!(
+                spec.key,
+                "n_gray_up_bottom" | "n_gray_up_24fps" | "n_gray_up_8f_loop" | "n_gray_up_top"
+            )
+        })
+        .collect();
+    let mut copy = specs[0].clone();
+    copy.key = "near_copy";
+    copy.relative_path = "neutral/copy.png".into();
+    write_sequence_png(
+        &workspace.root,
+        &copy.relative_path,
+        7,
+        [234, 234, 234],
+        1,
+        false,
+        false,
+    );
+    specs.push(copy);
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let assets = import_asset_specs(&mut admin, &workspace.root, &specs);
+    set_settings(&mut admin, 100, 3);
+    configure_provider(&mut admin, &server, 1, vec![TaskKind::VisualEmbedding]);
+    set_policy(
+        &mut admin,
+        TaskKind::VisualEmbedding,
+        true,
+        true,
+        Some("stub"),
+    );
+    let ids: Vec<_> = assets.values().map(|item| item.asset_id.clone()).collect();
+    assert_eq!(
+        run_analysis_batch(&mut admin, TaskKind::VisualEmbedding, &ids).status,
+        JobStatus::Succeeded
+    );
+    wait_vector_coverage(&mut admin, 0, 5);
+    for item in assets.values() {
+        wait_derived_features(&workspace.library, &item.version_id);
+    }
+    let all = admin.assets_search(&SearchParams::default()).unwrap();
+    assert_eq!(all.items.len(), 5);
+    let mut cursor = None;
+    let mut cards = Vec::new();
+    loop {
+        let page = search_with(
+            &mut admin,
+            Some("适合角色脚下的灰白色向上爆发特效"),
+            missing_metadata_filter(),
+            Some(2),
+            cursor,
+            None,
+        )
+        .expect("visual page");
+        cards.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(cards.len(), 4);
+    let representative = cards
+        .iter()
+        .find(|card| {
+            card.reasons
+                .iter()
+                .any(|reason| reason.field == "near_duplicates")
+        })
+        .expect("collapsed copy");
+    assert!(
+        [
+            &assets["near_copy"].asset_id,
+            &assets["n_gray_up_bottom"].asset_id
+        ]
+        .contains(&&representative.asset_id)
+    );
+    for key in ["n_gray_up_24fps", "n_gray_up_8f_loop", "n_gray_up_top"] {
+        assert!(
+            cards
+                .iter()
+                .any(|card| card.asset_id == assets[key].asset_id)
+        );
+    }
+    proc.stop();
+}
+
+#[test]
+fn multimodal_rerank_checks_shortlist_budget_and_output() {
+    let workspace = make_workspace();
+    let server = StubServer::start();
+    let specs: Vec<_> = corpus_specs(&workspace.root)
+        .into_iter()
+        .filter(|spec| {
+            matches!(
+                spec.key,
+                "n_gray_up_bottom" | "n_gray_up_top" | "n_gray_up_24fps" | "n_gray_up_8f_loop"
+            )
+        })
+        .collect();
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let assets = import_asset_specs(&mut admin, &workspace.root, &specs);
+    let target = &assets["n_gray_up_bottom"];
+    let top = &assets["n_gray_up_top"];
+    let ids: Vec<_> = assets.values().map(|item| item.asset_id.clone()).collect();
+    set_settings(&mut admin, 100, 2);
+    configure_provider(&mut admin, &server, 1, vec![TaskKind::VisualEmbedding]);
+    set_policy(
+        &mut admin,
+        TaskKind::VisualEmbedding,
+        true,
+        true,
+        Some("stub"),
+    );
+    assert_eq!(
+        run_analysis_batch(&mut admin, TaskKind::VisualEmbedding, &ids).status,
+        JobStatus::Succeeded
+    );
+    wait_vector_coverage(&mut admin, 0, 4);
+    for item in assets.values() {
+        wait_derived_features(&workspace.library, &item.version_id);
+    }
+
+    let query = "适合角色脚下的灰白色向上爆发特效 7帧 12 FPS 单次播放 峰值";
+    let search = |client: &mut ApiClient| {
+        search_with(
+            client,
+            Some(query),
+            missing_metadata_filter(),
+            Some(2),
+            None,
+            None,
+        )
+        .expect("shortlist")
+    };
+    let initial = search(&mut admin);
+    assert_eq!(initial.items.len(), 2);
+    assert_eq!(initial.items[0].asset_id, target.asset_id);
+    assert_eq!(initial.items[0].version_id, target.version_id);
+    assert_eq!(initial.items[0].matched_frame_key.as_deref(), Some("f03"));
+    assert_eq!(initial.items[0].facts.playback_frame_count, Some(7));
+    assert_eq!(initial.items[0].facts.fps, Some(12.0));
+    assert_eq!(initial.items[0].facts.loop_play, Some(false));
+    assert_eq!(server.calls_with_task("multimodal_rerank"), 0);
+
+    configure_provider(
+        &mut admin,
+        &server,
+        1,
+        vec![TaskKind::VisualEmbedding, TaskKind::MultimodalRerank],
+    );
+    server.config.lock().unwrap().rerank_scores = Some(json!([0.0, 1.0]));
+    let reordered = search(&mut admin);
+    assert_eq!(reordered.items[0].asset_id, top.asset_id);
+    assert!(
+        reordered.items[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.field == "multimodal_rerank")
+    );
+    let call = server
+        .calls()
+        .into_iter()
+        .find(|call| call["task_kind"] == "multimodal_rerank")
+        .unwrap();
+    let frames = call["input"]["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["version_id"], target.version_id);
+    assert_eq!(frames[1]["version_id"], top.version_id);
+    assert!(frames.iter().all(|frame| frame["frame_key"] == "f03"));
+    let audit: String = db_conn(&workspace.library)
+        .query_row(
+            "SELECT detail_json FROM audit_events WHERE resource = ?1",
+            [format!(
+                "query:{}",
+                call["unit"]["input_digest"].as_str().unwrap()
+            )],
+            |row| row.get(0),
+        )
+        .expect("audited shortlist");
+    assert!(audit.contains(&target.version_id) && audit.contains(&top.version_id));
+    assert!(!audit.contains("角色脚下") && !audit.contains("image_base64"));
+
+    for bad in [json!([0.1]), json!([2.0, 0.0]), json!([0.5, "bad"])] {
+        server.config.lock().unwrap().rerank_scores = Some(bad);
+        let fallback = search(&mut admin);
+        assert_eq!(fallback.items[0].asset_id, target.asset_id);
+        assert!(
+            fallback
+                .retrieval
+                .notes
+                .iter()
+                .any(|note| note.contains("provider_invalid_schema"))
+        );
+    }
+    let usage = admin
+        .analysis_usage(&AnalysisUsageParams::default())
+        .expect("usage");
+    let rerank_entries: Vec<_> = usage
+        .entries
+        .iter()
+        .filter(|entry| entry.task_kind == TaskKind::MultimodalRerank)
+        .collect();
+    assert_eq!(rerank_entries.len(), 4);
+    assert_eq!(rerank_entries[0].status, "succeeded");
+    assert!(
+        rerank_entries[1..]
+            .iter()
+            .all(|entry| entry.status == "failed")
+    );
+    assert_eq!(usage.reserved_cents, 0);
+    set_settings(&mut admin, usage.spent_cents + 1, 2);
+    let fallback = search(&mut admin);
+    assert_eq!(fallback.items[0].asset_id, target.asset_id);
+    assert!(
+        fallback
+            .retrieval
+            .notes
+            .iter()
+            .any(|note| note.contains("multimodal rerank unavailable: budget_exhausted"))
+    );
+    assert_eq!(server.calls_with_task("multimodal_rerank"), 4);
+    set_settings(&mut admin, 100, 2);
+    let page = |client: &mut ApiClient, cursor| {
+        search_with(
+            client,
+            Some(query),
+            missing_metadata_filter(),
+            Some(1),
+            cursor,
+            None,
+        )
+    };
+    server.config.lock().unwrap().rerank_scores = Some(json!([0.0, 1.0]));
+    let first = page(&mut admin, None).expect("first page");
+    assert_eq!(first.items[0].asset_id, top.asset_id);
+    let next = first.next_cursor.expect("second page cursor");
+    let second = page(&mut admin, Some(next.clone())).expect("stable ranking");
+    assert_eq!(second.items[0].asset_id, target.asset_id);
+    server.config.lock().unwrap().rerank_scores = Some(json!([1.0, 0.0]));
+    let stale = expect_api_error(page(&mut admin, Some(next)));
+    assert_eq!(stale.details["reason"], "invalid_cursor");
+    let calls = server.calls_with_task("multimodal_rerank");
+    set_policy(
+        &mut admin,
+        TaskKind::VisualEmbedding,
+        true,
+        false,
+        Some("stub"),
+    );
+    let unauthorized = search(&mut admin);
+    assert!(unauthorized.items.is_empty());
+    assert_eq!(server.calls_with_task("multimodal_rerank"), calls);
     proc.stop();
 }

@@ -424,7 +424,7 @@ fn cli_analysis_provider_settings_policy_preview_submit_coverage_usage() {
             "--version",
             "1",
             "--capabilities",
-            "semantic_analysis,text_embedding,visual_embedding,ocr",
+            "semantic_analysis,text_embedding,visual_embedding,ocr,multimodal_rerank",
             "--cost-cents-per-call",
             "2",
             "--json",
@@ -530,7 +530,9 @@ fn cli_analysis_provider_settings_policy_preview_submit_coverage_usage() {
     assert!(text.status.success());
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(
-        text.contains("capabilities=semantic_analysis,text_embedding,visual_embedding,ocr"),
+        text.contains(
+            "capabilities=semantic_analysis,text_embedding,visual_embedding,ocr,multimodal_rerank"
+        ),
         "provider list must use snaked capabilities: {text}"
     );
     let text = run_shiori(&runtime, &["analysis", "policy", "list"]);
@@ -776,10 +778,20 @@ fn cli_semantic_partial_coverage_text_output() {
             "--json",
         ],
     );
-    let asset_id = commit["result"]["import_commit"]["items"][0]["asset_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    assert_eq!(commit["status"], "succeeded");
+    let empty = run_json(
+        &runtime,
+        &[
+            "analysis",
+            "preview",
+            "--task-kind",
+            "semantic_analysis",
+            "--asset-class",
+            "static_image",
+            "--json",
+        ],
+    );
+    assert_eq!(empty["eligible_assets"], 0);
     run_json(
         &runtime,
         &[
@@ -838,8 +850,8 @@ fn cli_semantic_partial_coverage_text_output() {
             "submit",
             "--task-kind",
             "semantic_analysis",
-            "--asset-id",
-            &asset_id,
+            "--asset-class",
+            "frame_sequence",
             "--wait",
             "--json",
         ],

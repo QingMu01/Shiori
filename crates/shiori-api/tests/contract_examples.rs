@@ -1351,6 +1351,11 @@ fn analysis_provider_settings_policy_and_batch_dtos_roundtrip() {
     let _: AnalysisPolicyListResult = roundtrip(json!({ "policies": [] }));
     let _: GetAnalysisPolicyParams = roundtrip(json!({ "task_kind": "ocr" }));
 
+    let _: AnalysisBatchByClassParams = roundtrip(json!({
+        "task_kind": "visual_embedding",
+        "asset_class": "frame_sequence",
+        "retry_failed": false
+    }));
     let _: AnalysisBatchParams = roundtrip(json!({
         "task_kind": "semantic_analysis",
         "asset_ids": ["018f4c2a-0000-7000-8000-000000000001"],
@@ -1581,6 +1586,7 @@ fn unknown_enum_values_decode_forward_compatibly() {
         (TaskKind::VisualEmbedding, "visual_embedding"),
         (TaskKind::Ocr, "ocr"),
         (TaskKind::QueryEmbedding, "query_embedding"),
+        (TaskKind::MultimodalRerank, "multimodal_rerank"),
     ] {
         assert_eq!(serde_json::to_value(kind).unwrap(), json!(text));
         assert_eq!(kind.as_str(), text);

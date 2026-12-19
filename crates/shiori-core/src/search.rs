@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use shiori_api::{
     AliasMatch, ApiError, AssetClass, DEFAULT_SEARCH_LIMIT, ErrorCode, FacetField, FacetValue,
@@ -27,7 +26,7 @@ use crate::analysis;
 use crate::assets::{self, VersionRow};
 use crate::auth::sha256_hex;
 use crate::db;
-use crate::derived;
+use crate::derived::{self, DerivedFeatures};
 use crate::params;
 use crate::preview::{self, PreviewIdentityInput, PreviewInput};
 use crate::processor;
@@ -107,61 +106,12 @@ struct LexicalDoc {
     ocr: Vec<analysis::OcrTextEntry>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-struct StageFrames {
-    #[serde(default)]
-    start_frame: Option<String>,
-    #[serde(default)]
-    peak_frame: Option<String>,
-    #[serde(default)]
-    fade_frame: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-struct FrameDerivedFeatures {
-    #[serde(default)]
-    frame_key: String,
-    #[serde(default)]
-    transparent_ratio: f64,
-    #[serde(default)]
-    brightness: f64,
-    #[serde(default)]
-    dominant_colors: Vec<String>,
-    #[serde(default)]
-    contour_ratio: f64,
-    #[serde(default)]
-    visible_pixels: u32,
-    #[serde(default)]
-    subject_bbox: Option<shiori_api::Rect>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-struct DerivedFeatures {
-    #[serde(default)]
-    transparency_ratio: f64,
-    #[serde(default)]
-    brightness: f64,
-    #[serde(default)]
-    dominant_colors: Vec<String>,
-    #[serde(default)]
-    contour_ratio: f64,
-    #[serde(default)]
-    motion_direction: String,
-    #[serde(default)]
-    representative_frame: Option<String>,
-    #[serde(default)]
-    subject_bbox: Option<shiori_api::Rect>,
-    #[serde(default)]
-    stage_frames: StageFrames,
-    #[serde(default)]
-    frames: Vec<FrameDerivedFeatures>,
-}
-
 #[derive(Debug, Clone)]
 struct Candidate {
     asset_id: String,
     asset_class: AssetClass,
     metadata: MetadataFields,
+    metadata_revision: u64,
     version: VersionRow,
     doc: LexicalDoc,
     search_index_state: ProcessingState,
@@ -169,6 +119,44 @@ struct Candidate {
     derived: Option<DerivedFeatures>,
     text_vector: Option<Vec<f32>>,
     visual_vectors: Vec<(String, Vec<f32>)>,
+}
+
+#[derive(PartialEq)]
+struct SearchProviders {
+    text: Option<analysis::ProviderIdentity>,
+    visual: Option<analysis::ProviderIdentity>,
+    semantic: Option<analysis::ProviderIdentity>,
+    ocr: Option<analysis::ProviderIdentity>,
+    rerank: bool,
+}
+
+impl SearchProviders {
+    fn load(conn: &Connection) -> Result<Self, ApiError> {
+        Ok(Self {
+            text: analysis::effective_provider_identity(conn, TaskKind::TextEmbedding)?,
+            visual: analysis::effective_provider_identity(conn, TaskKind::VisualEmbedding)?,
+            semantic: analysis::effective_provider_identity(conn, TaskKind::SemanticAnalysis)?,
+            ocr: analysis::effective_provider_identity(conn, TaskKind::Ocr)?,
+            rerank: analysis::rerank_enabled(conn)?,
+        })
+    }
+}
+
+type ActiveRevision = (String, String, u64);
+
+fn active_revisions(conn: &Connection) -> Result<Vec<ActiveRevision>, ApiError> {
+    let mut statement = db::map_db(
+        "active asset revisions prepare",
+        conn.prepare(
+            "SELECT asset_id, current_version_id, metadata_revision FROM assets
+             WHERE lifecycle = 'active' AND current_version_id IS NOT NULL
+             ORDER BY asset_id ASC",
+        ),
+    )?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    db::map_db("active asset revisions query", rows)
 }
 
 struct Snapshot {
@@ -183,8 +171,8 @@ struct Snapshot {
     derived_features_indexed: u64,
     text_vector_indexed: u64,
     visual_vector_indexed: u64,
-    text_provider_configured: bool,
-    visual_provider_configured: bool,
+    providers: SearchProviders,
+    revisions: Vec<ActiveRevision>,
     text_provider_state: &'static str,
     visual_provider_state: &'static str,
 }
@@ -453,8 +441,7 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
     let index_generation = store::get_setting(conn, "index_generation")?
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
-    let text_identity = analysis::effective_provider_identity(conn, TaskKind::TextEmbedding)?;
-    let visual_identity = analysis::effective_provider_identity(conn, TaskKind::VisualEmbedding)?;
+    let providers = SearchProviders::load(conn)?;
     let text_provider_state = analysis::embedding_provider_state(conn, TaskKind::TextEmbedding)?;
     let visual_provider_state =
         analysis::embedding_provider_state(conn, TaskKind::VisualEmbedding)?;
@@ -544,30 +531,16 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         );
     }
 
-    let asset_ids: Vec<String> = {
-        let mut statement = db::map_db(
-            "active asset ids prepare",
-            conn.prepare(
-                "SELECT asset_id FROM assets
-                 WHERE lifecycle = 'active' AND current_version_id IS NOT NULL
-                 ORDER BY asset_id ASC",
-            ),
-        )?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("active asset ids query", rows)?
-    };
-
-    let mut candidates = Vec::with_capacity(asset_ids.len());
+    let revisions = active_revisions(conn)?;
+    let mut candidates = Vec::with_capacity(revisions.len());
     let mut lexical_indexed = 0u64;
     let mut semantic_indexed = 0u64;
     let mut semantic_partial = 0u64;
     let mut derived_features_indexed = 0u64;
     let mut text_vector_indexed = 0u64;
     let mut visual_vector_indexed = 0u64;
-    for asset_id in asset_ids {
-        let Some(asset) = assets::load_asset(conn, &asset_id)? else {
+    for (asset_id, _, _) in &revisions {
+        let Some(asset) = assets::load_asset(conn, asset_id)? else {
             continue;
         };
         if asset.lifecycle != LifecycleState::Active {
@@ -581,20 +554,20 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         };
         let filename = primary_filename(&version);
         let authoritative_doc = build_lexical_doc(filename, &asset.metadata, &aliases);
-        let semantic = analysis::current_semantic_evidence(conn, &asset_id, &version)?;
+        let semantic = analysis::current_semantic_evidence(conn, asset_id, &version)?;
         if let Some(evidence) = &semantic {
             semantic_indexed += 1;
             if !evidence.coverage_complete {
                 semantic_partial += 1;
             }
         }
-        let ocr_entries = analysis::current_ocr_entries(conn, &asset_id, &version)?;
+        let ocr_entries = analysis::current_ocr_entries(conn, asset_id, &version)?;
         let expected_aliases_json = serde_json::to_string(&authoritative_doc.aliases)
             .map_err(|error| db::internal_error("search aliases encode", error))?;
         let expected_semantic_json = semantic_doc_json(semantic.as_ref())?;
         let expected_ocr_json = ocr_doc_json(&ocr_entries)?;
         let mut fresh_index = false;
-        let base_doc = match index_docs.get(&asset_id) {
+        let base_doc = match index_docs.get(asset_id) {
             Some(indexed)
                 if indexed.version_id == version.version_id
                     && indexed.metadata_revision == asset.metadata_revision
@@ -624,7 +597,7 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         }
         let search_index_state = if fresh_index {
             ProcessingState::Ready
-        } else if index_docs.contains_key(&asset_id) || derived_paused {
+        } else if index_docs.contains_key(asset_id) || derived_paused {
             ProcessingState::Pending
         } else {
             ProcessingState::Missing
@@ -633,12 +606,12 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         if derived_features.is_some() {
             derived_features_indexed += 1;
         }
-        let text_vector = if let Some(identity) = &text_identity {
+        let text_vector = if let Some(identity) = &providers.text {
             let digest = analysis::text_digest_for(conn, &asset, &version)?;
             load_current_vector(
                 conn,
                 "text_embedding",
-                &asset_id,
+                asset_id,
                 &version.version_id,
                 "",
                 &digest,
@@ -651,13 +624,13 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
             text_vector_indexed += 1;
         }
         let mut visual_vectors = Vec::new();
-        if let Some(identity) = &visual_identity {
+        if let Some(identity) = &providers.visual {
             for frame in analysis::applicable_frames(&version) {
                 let digest = analysis::visual_digest_for(&version, &frame, identity)?;
                 if let Some(vector) = load_current_vector(
                     conn,
                     "visual_embedding",
-                    &asset_id,
+                    asset_id,
                     &version.version_id,
                     &frame.key,
                     &digest,
@@ -671,9 +644,10 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
             visual_vector_indexed += 1;
         }
         candidates.push(Candidate {
-            asset_id,
+            asset_id: asset_id.clone(),
             asset_class: asset.asset_class,
             metadata: asset.metadata,
+            metadata_revision: asset.metadata_revision,
             version,
             doc,
             search_index_state,
@@ -696,8 +670,8 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         derived_features_indexed,
         text_vector_indexed,
         visual_vector_indexed,
-        text_provider_configured: text_identity.is_some(),
-        visual_provider_configured: visual_identity.is_some(),
+        providers,
+        revisions,
         text_provider_state,
         visual_provider_state,
     })
@@ -1355,15 +1329,31 @@ fn build_query_units(
     units
 }
 
+#[derive(Default)]
+struct OcrHit {
+    score: i64,
+    reasons: Vec<HitReason>,
+}
+
+#[derive(Default)]
+struct LexicalHit {
+    score: i64,
+    shared_score: i64,
+    shared_reasons: Vec<HitReason>,
+    ocr_reasons: Vec<HitReason>,
+    ocr_by_frame: HashMap<String, OcrHit>,
+    best_ocr_frame: Option<String>,
+}
+
 fn evaluate_lexical(
     candidate: &Candidate,
     query_phrase: &str,
     terms: &[String],
     groups: &[AliasGroup],
-) -> (i64, Vec<HitReason>) {
+) -> LexicalHit {
     let units = build_query_units(Some(query_phrase), terms, groups);
     if units.is_empty() {
-        return (0, Vec::new());
+        return LexicalHit::default();
     }
     let doc = &candidate.doc;
     let tags_text = normalize_text(&format!("{} {}", doc.tags.join(" "), doc.aliases.join(" ")));
@@ -1454,7 +1444,7 @@ fn evaluate_lexical(
         }
     }
     if score <= 0 {
-        return (0, Vec::new());
+        return LexicalHit::default();
     }
     let mut reasons = Vec::new();
     for (index, (field_name, _, _, kind)) in fields.iter().enumerate() {
@@ -1468,6 +1458,12 @@ fn evaluate_lexical(
             });
         }
     }
+    let mut hit = LexicalHit {
+        score,
+        shared_score: score - ocr_scores.iter().sum::<i64>(),
+        shared_reasons: reasons,
+        ..Default::default()
+    };
     let mut ocr_order: Vec<usize> = (0..doc.ocr.len())
         .filter(|index| !ocr_matched[*index].is_empty())
         .collect();
@@ -1490,11 +1486,16 @@ fn evaluate_lexical(
                     .cmp(&doc.ocr[*right].region.height)
             })
     });
-    for ocr_index in ocr_order.into_iter().take(32) {
+    for ocr_index in ocr_order {
         let needles = &ocr_matched[ocr_index];
         let entry = &doc.ocr[ocr_index];
         let region = entry.region;
-        reasons.push(HitReason {
+        let frame = hit.ocr_by_frame.entry(entry.frame_key.clone()).or_default();
+        frame.score += ocr_scores[ocr_index];
+        if frame.reasons.len() >= 32 {
+            continue;
+        }
+        let reason = HitReason {
             kind: HitReasonKind::Lexical,
             field: format!(
                 "ocr:{}@{},{},{},{}",
@@ -1509,16 +1510,25 @@ fn evaluate_lexical(
                 region.height,
                 needles.join(", ")
             ),
-        });
+        };
+        if hit.ocr_reasons.len() < 32 {
+            hit.ocr_reasons.push(reason.clone());
+        }
+        frame.reasons.push(reason);
     }
-    (score, reasons)
+    hit.best_ocr_frame = hit
+        .ocr_by_frame
+        .iter()
+        .max_by(|(key_a, a), (key_b, b)| a.score.cmp(&b.score).then_with(|| key_b.cmp(key_a)))
+        .map(|(key, _)| key.clone());
+    hit
 }
 
 // ---------------------------------------------------------------------------
 // Deterministic query understanding
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Understanding {
     terms: Vec<String>,
     explicit_filters: SearchFilters,
@@ -2794,15 +2804,9 @@ fn understand_query(
 ) -> Understanding {
     let Some(raw) = query.filter(|value| !value.trim().is_empty()) else {
         return Understanding {
-            terms: Vec::new(),
             explicit_filters: explicit.clone(),
-            parsed_constraints: SearchFilters::default(),
             effective_filters: explicit.clone(),
-            soft_intents: Vec::new(),
-            alias_matches: Vec::new(),
-            frame_stage: None,
-            frame_direction: None,
-            semantic_query: None,
+            ..Default::default()
         };
     };
     let mut parser = QueryParser::new(raw);
@@ -3206,6 +3210,12 @@ fn parse_search_params(values: &Value) -> Result<ParsedSearch, ApiError> {
 // Cursor
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct SearchCursor {
+    offset: u64,
+    prefix: Option<String>,
+}
+
 fn cursor_payload(
     query: &Option<String>,
     filters: &SearchFilters,
@@ -3240,7 +3250,7 @@ fn decode_cursor(
     filters: &SearchFilters,
     limit: u32,
     result_level: SearchResultLevel,
-) -> Result<u64, ApiError> {
+) -> Result<SearchCursor, ApiError> {
     let invalid_cursor = || invalid("invalid cursor", "cursor", "invalid_cursor");
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(cursor.as_bytes())
@@ -3290,10 +3300,20 @@ fn decode_cursor(
     if !query_matches || !filters_match || !limit_matches || !result_level_matches {
         return Err(invalid_cursor());
     }
-    fields
+    let offset = fields
         .get("o")
         .and_then(Value::as_u64)
-        .ok_or_else(invalid_cursor)
+        .ok_or_else(invalid_cursor)?;
+    let prefix = match fields.get("p") {
+        None => None,
+        Some(Value::String(value))
+            if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            Some(value.clone())
+        }
+        _ => return Err(invalid_cursor()),
+    };
+    Ok(SearchCursor { offset, prefix })
 }
 
 // ---------------------------------------------------------------------------
@@ -3641,9 +3661,54 @@ fn apply_search_previews(
 // ---------------------------------------------------------------------------
 
 pub fn search(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
-    match search_inner(state, values) {
-        Ok(value) => (Ok(value), false),
-        Err(error) => (Err(error), false),
+    search_for_session(state, values, None)
+}
+
+pub(crate) fn search_for_session(
+    state: &CoreState,
+    values: &Value,
+    session_id: Option<&str>,
+) -> (Result<Value, ApiError>, bool) {
+    (search_inner(state, values, session_id), false)
+}
+
+struct CachedEmbedding {
+    provider: analysis::ProviderIdentity,
+    query: String,
+    outcome: analysis::QueryOutcome,
+}
+
+#[derive(Default)]
+struct SearchCalls<'a> {
+    session_id: Option<&'a str>,
+    text: Option<CachedEmbedding>,
+    visual: Option<CachedEmbedding>,
+    rerank_attempted: bool,
+}
+
+impl CachedEmbedding {
+    // A retry may change the candidate set, but it must not bill a second call
+    // or compare a query vector against a different model's vector space.
+    fn get(
+        slot: &mut Option<Self>,
+        state: &CoreState,
+        modality: analysis::QueryModality,
+        provider: &Option<analysis::ProviderIdentity>,
+        query: &str,
+        session_id: Option<&str>,
+    ) -> analysis::QueryOutcome {
+        let Some(provider) = provider else {
+            return analysis::QueryOutcome::unavailable(modality, "provider_missing");
+        };
+        let cached = slot.get_or_insert_with(|| CachedEmbedding {
+            provider: provider.clone(),
+            query: query.to_owned(),
+            outcome: analysis::query_provider(state, modality, query, provider, session_id, &[]),
+        });
+        if &cached.provider != provider || cached.query != query {
+            return analysis::QueryOutcome::unavailable(modality, "query_input_changed");
+        }
+        cached.outcome.clone()
     }
 }
 
@@ -3756,6 +3821,92 @@ fn cosine_similarity(left: &[f32], right: &[f32]) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
+fn near_duplicate(left: &Candidate, right: &Candidate) -> bool {
+    if left.asset_class != right.asset_class
+        || left.metadata != right.metadata
+        || left.doc.ocr != right.doc.ocr
+        || left.version.default_sequence != right.version.default_sequence
+        || left.version.sequences != right.version.sequences
+        || left.version.frame_map != right.version.frame_map
+    {
+        return false;
+    }
+    let (Some(a), Some(b)) = (&left.derived, &right.derived) else {
+        return false;
+    };
+    // Both the feature manifest and the visual vectors follow FrameMap order.
+    // A partial index cannot establish that the remaining frames are alike.
+    let count = left
+        .version
+        .frame_map
+        .frames
+        .iter()
+        .filter(|frame| !frame.empty)
+        .count();
+    if count == 0
+        || [
+            a.frames.len(),
+            b.frames.len(),
+            left.visual_vectors.len(),
+            right.visual_vectors.len(),
+        ]
+        .iter()
+        .any(|&len| len != count)
+    {
+        return false;
+    }
+    let same_geometry = a.frames.iter().zip(&b.frames).all(|(a, b)| {
+        a.frame_key == b.frame_key
+            && a.visible_pixels == b.visible_pixels
+            && a.subject_bbox == b.subject_bbox
+            && a.dominant_colors == b.dominant_colors
+            && (a.brightness - b.brightness).abs() <= 0.01
+            && (a.contour_ratio - b.contour_ratio).abs() <= 0.01
+    });
+    same_geometry
+        && left
+            .visual_vectors
+            .iter()
+            .zip(&right.visual_vectors)
+            .all(|((key_a, a), (key_b, b))| {
+                key_a == key_b && cosine_similarity(a, b).is_some_and(|value| value >= 0.999)
+            })
+}
+
+fn collapse_visual_duplicates(
+    ranked: &mut Vec<ScoredAsset>,
+    candidates: &[Candidate],
+    visual_ranks: &HashMap<usize, usize>,
+) {
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    ranked.retain(|hit| {
+        let index = hit.candidate_index;
+        if !visual_ranks.contains_key(&index) {
+            return true;
+        }
+        if let Some((_, count)) = groups
+            .iter_mut()
+            .find(|(other, _)| near_duplicate(&candidates[*other], &candidates[index]))
+        {
+            *count += 1;
+            return false;
+        }
+        groups.push((index, 0));
+        true
+    });
+    for (index, count) in groups {
+        if count > 0
+            && let Some(hit) = ranked.iter_mut().find(|hit| hit.candidate_index == index)
+        {
+            hit.reasons.push(hit_reason(
+                HitReasonKind::Derived,
+                "near_duplicates",
+                format!("merged {count} visually similar copies with matching playback"),
+            ));
+        }
+    }
+}
+
 fn frame_lookup<'a>(version: &'a VersionRow, frame_key: &str) -> Option<&'a FrameView> {
     version
         .frame_map
@@ -3838,7 +3989,7 @@ fn candidate_frames(
                 sequence: Some(sequence.name.clone()),
                 order: position,
                 frame_index: frame.index,
-                frame_label: frame.index + 1,
+                frame_label: position as u32 + 1,
                 time_ms: sequence_time_ms(sequence, position),
                 height: frame.frame_size().height,
             });
@@ -3862,49 +4013,28 @@ fn candidate_frames(
     frames
 }
 
-fn resolve_stage_value(value: &Value, version: &VersionRow) -> Option<String> {
-    match value {
-        Value::String(text) => {
-            if frame_lookup(version, text).is_some() {
-                return Some(text.clone());
-            }
-            text.parse::<u32>().ok().and_then(|label| {
-                version
-                    .frame_map
-                    .frames
-                    .iter()
-                    .find(|frame| frame.index + 1 == label)
-                    .map(|frame| frame.key.clone())
-            })
-        }
-        Value::Number(number) => {
-            let label = number.as_u64()? as u32;
-            version
-                .frame_map
-                .frames
-                .iter()
-                .find(|frame| frame.index + 1 == label)
-                .map(|frame| frame.key.clone())
-        }
-        _ => None,
+fn semantic_stage_frame(
+    candidate: &Candidate,
+    stage: &str,
+    sequence: Option<&str>,
+) -> Option<String> {
+    if sequence.is_some() && sequence != candidate.version.default_sequence.as_deref() {
+        return None;
     }
-}
-
-fn semantic_stage_frame(candidate: &Candidate, stage: &str) -> Option<String> {
     let key = match stage {
         "start" => "start_frame",
         "peak" => "peak_frame",
         "fade" => "fade_frame",
         _ => return None,
     };
-    let value = candidate
+    candidate
         .semantic
         .as_ref()?
         .suggestion
         .get("stage_hints")?
         .get(key)?
-        .clone();
-    resolve_stage_value(&value, &candidate.version)
+        .as_str()
+        .map(str::to_owned)
 }
 
 fn derived_stage_frame(candidate: &Candidate, stage: &str) -> Option<String> {
@@ -3923,7 +4053,10 @@ fn resolve_stage_target(
     stage: &str,
     frames: &[SequenceFrameInfo],
 ) -> Option<(String, &'static str)> {
-    if let Some(key) = semantic_stage_frame(candidate, stage)
+    if candidate.asset_class == AssetClass::StaticImage {
+        return None;
+    }
+    if let Some(key) = semantic_stage_frame(candidate, stage, frames.first()?.sequence.as_deref())
         && frames.iter().any(|frame| frame.frame_key == key)
     {
         return Some((key, "semantic_hint"));
@@ -3932,9 +4065,6 @@ fn resolve_stage_target(
         && frames.iter().any(|frame| frame.frame_key == key)
     {
         return Some((key, "derived"));
-    }
-    if frames.is_empty() {
-        return None;
     }
     let key = match stage {
         "start" => frames.first()?.frame_key.clone(),
@@ -4027,22 +4157,23 @@ fn semantic_text(doc: &LexicalDoc) -> String {
     ))
 }
 
-fn ocr_text(doc: &LexicalDoc) -> String {
+fn ocr_text(doc: &LexicalDoc, frame_key: Option<&str>) -> String {
     normalize_text(
         &doc.ocr
             .iter()
+            .filter(|entry| frame_key.is_none_or(|key| entry.frame_key == key))
             .map(|entry| entry.text.as_str())
             .collect::<Vec<_>>()
             .join(" "),
     )
 }
 
-fn combined_text(doc: &LexicalDoc) -> String {
+fn combined_text(doc: &LexicalDoc, frame_key: Option<&str>) -> String {
     format!(
         "{} {} {}",
         authoritative_text(doc),
         semantic_text(doc),
-        ocr_text(doc)
+        ocr_text(doc, frame_key)
     )
 }
 
@@ -4077,12 +4208,13 @@ fn intent_evidence(
     colors: &[String],
     bbox: Option<shiori_api::Rect>,
     frame_height: Option<u32>,
+    frame_key: Option<&str>,
 ) -> (f64, Vec<HitReason>) {
     let mut score = 0.0f64;
     let mut reasons = Vec::new();
     let auth_text = authoritative_text(&candidate.doc);
     let sem_text = semantic_text(&candidate.doc);
-    let all_text = combined_text(&candidate.doc);
+    let all_text = combined_text(&candidate.doc, frame_key);
     let motion = candidate
         .derived
         .as_ref()
@@ -4204,6 +4336,7 @@ fn intent_evidence(
 fn soft_intent_route_reasons(
     candidate: &Candidate,
     understanding: &Understanding,
+    sequence: Option<&str>,
 ) -> Vec<HitReason> {
     let mut reasons = Vec::new();
     let mut colors: Vec<String> = candidate
@@ -4212,7 +4345,11 @@ fn soft_intent_route_reasons(
         .map(|derived| derived.dominant_colors.clone())
         .unwrap_or_default();
     if let Some(derived) = &candidate.derived {
+        let allowed = candidate_frame_key_set(candidate, sequence);
         for frame in &derived.frames {
+            if !allowed.contains(&frame.frame_key) {
+                continue;
+            }
             for color in &frame.dominant_colors {
                 if !colors.contains(color) {
                     colors.push(color.clone());
@@ -4227,7 +4364,7 @@ fn soft_intent_route_reasons(
         .unwrap_or("");
     let auth_text = authoritative_text(&candidate.doc);
     let sem_text = semantic_text(&candidate.doc);
-    let all_text = combined_text(&candidate.doc);
+    let all_text = combined_text(&candidate.doc, None);
     for intent in &understanding.soft_intents {
         match intent.kind.as_str() {
             "color" => {
@@ -4293,8 +4430,9 @@ fn soft_intent_route_reasons(
                 }
             }
             "stage" => {
-                let has_stage = derived_stage_frame(candidate, &intent.value).is_some()
-                    || semantic_stage_frame(candidate, &intent.value).is_some();
+                let has_stage = candidate.asset_class == AssetClass::FrameSequence
+                    && (derived_stage_frame(candidate, &intent.value).is_some()
+                        || semantic_stage_frame(candidate, &intent.value, sequence).is_some());
                 if has_stage {
                     reasons.push(hit_reason(
                         HitReasonKind::Frame,
@@ -4315,7 +4453,7 @@ fn clamp_evidence(score: f64) -> f64 {
 
 fn build_understanding_notes(snapshot: &Snapshot, understanding: &Understanding) -> Vec<String> {
     let mut notes = Vec::new();
-    if !snapshot.text_provider_configured && !snapshot.visual_provider_configured {
+    if snapshot.providers.text.is_none() && snapshot.providers.visual.is_none() {
         if snapshot.text_provider_state == "disabled"
             || snapshot.visual_provider_state == "disabled"
         {
@@ -4402,7 +4540,7 @@ fn build_understanding_notes(snapshot: &Snapshot, understanding: &Understanding)
             ),
         );
     }
-    if snapshot.text_provider_configured
+    if snapshot.providers.text.is_some()
         && snapshot.text_vector_indexed == 0
         && !understanding.terms.is_empty()
     {
@@ -4411,7 +4549,7 @@ fn build_understanding_notes(snapshot: &Snapshot, understanding: &Understanding)
             "no valid text vectors for the current provider and inputs",
         );
     }
-    if snapshot.visual_provider_configured
+    if snapshot.providers.visual.is_some()
         && snapshot.visual_vector_indexed == 0
         && !understanding.terms.is_empty()
     {
@@ -4505,13 +4643,76 @@ fn build_frame_card(
     }
 }
 
-fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
+const RERANK_LIMIT: usize = 5;
+// Keep the optional model bonus below one first-place RRF contribution.
+const MULTIMODAL_WEIGHT: f64 = 0.006;
+
+struct ShortlistEntry<'a> {
+    candidate: &'a Candidate,
+    frame_key: &'a str,
+    score: &'a mut f64,
+    reasons: &'a mut Vec<HitReason>,
+}
+
+fn rerank_shortlist(
+    state: &CoreState,
+    provider: &analysis::ProviderIdentity,
+    calls: &mut SearchCalls<'_>,
+    query: &str,
+    shortlist: Vec<ShortlistEntry<'_>>,
+    notes: &mut Vec<String>,
+) {
+    if shortlist.len() < 2 {
+        return;
+    }
+    if calls.rerank_attempted {
+        push_unique(notes, "multimodal rerank unavailable: snapshot_changed");
+        return;
+    }
+    let frames: Vec<_> = shortlist
+        .iter()
+        .map(|item| analysis::RerankFrame {
+            version: &item.candidate.version,
+            metadata_revision: item.candidate.metadata_revision,
+            key: item.frame_key,
+        })
+        .collect();
+    calls.rerank_attempted = true;
+    let outcome = analysis::query_provider(
+        state,
+        analysis::QueryModality::Multimodal,
+        query,
+        provider,
+        calls.session_id,
+        &frames,
+    );
+    if let Some(note) = outcome.note {
+        push_unique(notes, &note);
+    }
+    if let Some(scores) = outcome.values {
+        for (item, relevance) in shortlist.into_iter().zip(scores) {
+            *item.score += MULTIMODAL_WEIGHT * f64::from(relevance);
+            item.reasons.push(hit_reason(
+                HitReasonKind::Rerank,
+                "multimodal_rerank",
+                format!(
+                    "frame {} relevance={relevance:.6} final={:.6}",
+                    item.frame_key, item.score
+                ),
+            ));
+        }
+    }
+}
+
+fn search_inner(
+    state: &CoreState,
+    values: &Value,
+    session_id: Option<&str>,
+) -> Result<Value, ApiError> {
     let parsed = parse_search_params(values)?;
-    // Validate cursor framing and bindings before loading a snapshot or
-    // issuing any paid query embedding; only the offset bound needs the
-    // candidate count.
-    let cursor_offset = match &parsed.cursor {
-        None => 0u64,
+    // Reject malformed or mismatched cursors before any paid provider calls.
+    let cursor = match &parsed.cursor {
+        None => SearchCursor::default(),
         Some(cursor) => decode_cursor(
             state.library_id(),
             cursor,
@@ -4521,23 +4722,84 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             parsed.result_level,
         )?,
     };
-    let snapshot = {
-        let conn = state.db.lock();
-        load_snapshot(&conn)?
+    let mut calls = SearchCalls {
+        session_id,
+        ..Default::default()
     };
+    for _ in 0..3 {
+        let mut snapshot = {
+            let conn = state.db.lock();
+            crate::dispatch::recheck_session(&conn, state.library_id(), session_id)?;
+            load_snapshot(&conn)?
+        };
+        let result = search_snapshot(state, &parsed, &cursor, &mut snapshot, &mut calls);
+        // Model calls and preview rendering run with the catalog unlocked.
+        let conn = state.db.lock();
+        crate::dispatch::recheck_session(&conn, state.library_id(), session_id)?;
+        if snapshot.revisions == active_revisions(&conn)?
+            && snapshot.providers == SearchProviders::load(&conn)?
+        {
+            return result;
+        }
+    }
+    Err(
+        ApiError::new(ErrorCode::Conflict, "catalog changed during search")
+            .with_detail("reason", "search_snapshot_changed"),
+    )
+}
+
+fn search_snapshot(
+    state: &CoreState,
+    parsed: &ParsedSearch,
+    cursor: &SearchCursor,
+    snapshot: &mut Snapshot,
+    calls: &mut SearchCalls<'_>,
+) -> Result<Value, ApiError> {
     let aliases = snapshot.aliases.clone();
     let derived_paused = snapshot.derived_paused;
     let total_active = snapshot.total_active;
     let index_generation = snapshot.index_generation;
     let result_level = parsed.result_level;
-    let understanding = understand_query(parsed.query.as_deref(), &parsed.filters, &aliases);
+    // A known filename can itself contain constraints like "30fps" or "opaque".
+    let literal_filename = parsed.query.as_deref().map(str::trim).filter(|name| {
+        name.rsplit_once('.')
+            .is_some_and(|(_, ext)| !ext.is_empty())
+            && snapshot
+                .candidates
+                .iter()
+                .any(|candidate| candidate.doc.filename.eq_ignore_ascii_case(name))
+    });
+    let understanding = match literal_filename {
+        Some(name) => Understanding {
+            terms: vec![name.to_owned()],
+            explicit_filters: parsed.filters.clone(),
+            effective_filters: parsed.filters.clone(),
+            ..Default::default()
+        },
+        None => understand_query(parsed.query.as_deref(), &parsed.filters, &aliases),
+    };
     let effective_filters = understanding.effective_filters.clone();
-    let mut notes = build_understanding_notes(&snapshot, &understanding);
+    let mut notes = build_understanding_notes(snapshot, &understanding);
 
     let mut filtered: Vec<FilterMatch> = Vec::new();
-    for (index, candidate) in snapshot.candidates.iter().enumerate() {
+    for (index, candidate) in snapshot.candidates.iter_mut().enumerate() {
         let outcome = evaluate_filters(candidate, &effective_filters);
         if outcome.matched {
+            if let Some(name) = outcome.matched_sequence.as_deref()
+                && Some(name) != candidate.version.default_sequence.as_deref()
+                && let Some(sequence) = sequence_by_name(&candidate.version, name)
+                && let Some(derived) = &mut candidate.derived
+            {
+                derived.select_sequence(Some(&sequence.frames));
+            }
+            if !candidate.doc.ocr.is_empty() {
+                let allowed =
+                    candidate_frame_key_set(candidate, outcome.matched_sequence.as_deref());
+                candidate
+                    .doc
+                    .ocr
+                    .retain(|entry| allowed.contains(&entry.frame_key));
+            }
             filtered.push(FilterMatch {
                 candidate_index: index,
                 matched_sequence: outcome.matched_sequence,
@@ -4553,35 +4815,34 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
 
     // Lexical route (includes current valid semantic-derived text).
     let mut lex_ranks: HashMap<usize, usize> = HashMap::new();
-    let mut lex_scores: HashMap<usize, i64> = HashMap::new();
-    let mut lex_reasons: HashMap<usize, Vec<HitReason>> = HashMap::new();
+    let mut lex_hits = HashMap::new();
     if lexical_attempt {
         let query_phrase = query_text.as_str();
-        let mut hits: Vec<(usize, i64, Vec<HitReason>)> = Vec::new();
+        let mut hits = Vec::new();
         for filter in &filtered {
             let candidate = &snapshot.candidates[filter.candidate_index];
-            let (score, reasons) =
-                evaluate_lexical(candidate, query_phrase, &understanding.terms, &aliases);
-            if score > 0 {
-                hits.push((filter.candidate_index, score, reasons));
+            let hit = evaluate_lexical(candidate, query_phrase, &understanding.terms, &aliases);
+            if hit.score > 0 {
+                hits.push((filter.candidate_index, hit));
             }
         }
-        hits.sort_by(|left, right| {
-            right.1.cmp(&left.1).then_with(|| {
-                snapshot.candidates[left.0]
-                    .asset_id
-                    .cmp(&snapshot.candidates[right.0].asset_id)
-            })
+        hits.sort_by_key(|(index, hit)| {
+            let candidate = &snapshot.candidates[*index];
+            let spelling = literal_filename.map(|name| {
+                let filename = &candidate.doc.filename;
+                (filename == name, filename.eq_ignore_ascii_case(name))
+            });
+            (
+                std::cmp::Reverse((spelling, hit.score)),
+                &candidate.asset_id,
+            )
         });
         if hits.len() > route_top_k {
             route_truncated = true;
         }
-        for (position, (candidate_index, score, reasons)) in
-            hits.into_iter().take(route_top_k).enumerate()
-        {
+        for (position, (candidate_index, hit)) in hits.into_iter().take(route_top_k).enumerate() {
             lex_ranks.insert(candidate_index, position + 1);
-            lex_scores.insert(candidate_index, score);
-            lex_reasons.insert(candidate_index, reasons);
+            lex_hits.insert(candidate_index, hit);
         }
     }
 
@@ -4597,11 +4858,18 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             .is_some()
     });
     if !query_text.is_empty() && text_candidate_exists {
-        let outcome = analysis::query_embedding(state, analysis::QueryModality::Text, &query_text);
+        let outcome = CachedEmbedding::get(
+            &mut calls.text,
+            state,
+            analysis::QueryModality::Text,
+            &snapshot.providers.text,
+            &query_text,
+            calls.session_id,
+        );
         if let Some(note) = outcome.note {
             push_unique(&mut notes, &note);
         }
-        if let Some(query_vector) = outcome.vector {
+        if let Some(query_vector) = outcome.values {
             let mut hits = Vec::new();
             let mut dimension_mismatch = false;
             for filter in &filtered {
@@ -4675,12 +4943,18 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             .any(|(frame_key, _)| allowed.contains(frame_key))
     });
     if !query_text.is_empty() && visual_candidate_exists {
-        let outcome =
-            analysis::query_embedding(state, analysis::QueryModality::Visual, &query_text);
+        let outcome = CachedEmbedding::get(
+            &mut calls.visual,
+            state,
+            analysis::QueryModality::Visual,
+            &snapshot.providers.visual,
+            &query_text,
+            calls.session_id,
+        );
         if let Some(note) = outcome.note {
             push_unique(&mut notes, &note);
         }
-        if let Some(query_vector) = outcome.vector {
+        if let Some(query_vector) = outcome.values {
             let mut frame_hits: Vec<(usize, String, f64)> = Vec::new();
             let mut dimension_mismatch = false;
             for filter in &filtered {
@@ -4737,38 +5011,18 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     visual_frame_sims.insert((candidate_index, frame_key), similarity);
                 }
             } else {
-                for (candidate_index, frame_key, similarity) in &frame_hits {
-                    let replace = visual_asset_best
-                        .get(candidate_index)
-                        .map(|(current_key, current_sim)| {
-                            similarity > current_sim
-                                || (similarity == current_sim && frame_key < current_key)
-                        })
-                        .unwrap_or(true);
-                    if replace {
-                        visual_asset_best
-                            .insert(*candidate_index, (frame_key.clone(), *similarity));
-                    }
-                }
-                let mut asset_hits: Vec<(usize, String, f64)> = visual_asset_best
-                    .iter()
-                    .map(|(index, (key, similarity))| (*index, key.clone(), *similarity))
-                    .collect();
-                asset_hits.sort_by(|left, right| {
-                    right.2.total_cmp(&left.2).then_with(|| {
-                        snapshot.candidates[left.0]
-                            .asset_id
-                            .cmp(&snapshot.candidates[right.0].asset_id)
-                    })
-                });
-                if asset_hits.len() > route_top_k {
+                // The global order already puts each asset's best frame first.
+                let mut ranked_assets = HashSet::new();
+                frame_hits.retain(|(index, _, _)| ranked_assets.insert(*index));
+                if frame_hits.len() > route_top_k {
                     route_truncated = true;
                 }
                 for (position, (candidate_index, frame_key, similarity)) in
-                    asset_hits.into_iter().take(route_top_k).enumerate()
+                    frame_hits.into_iter().take(route_top_k).enumerate()
                 {
                     visual_used = true;
                     visual_asset_ranks.insert(candidate_index, position + 1);
+                    visual_asset_best.insert(candidate_index, (frame_key.clone(), similarity));
                     visual_asset_reasons.insert(
                         candidate_index,
                         hit_reason(
@@ -4780,10 +5034,6 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                             ),
                         ),
                     );
-                }
-                // Asset-level cards still record best-frame similarity evidence.
-                for (candidate_index, (frame_key, similarity)) in &visual_asset_best {
-                    visual_frame_sims.insert((*candidate_index, frame_key.clone()), *similarity);
                 }
             }
         }
@@ -4813,7 +5063,11 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             if has_route {
                 continue;
             }
-            let reasons = soft_intent_route_reasons(&snapshot.candidates[index], &understanding);
+            let reasons = soft_intent_route_reasons(
+                &snapshot.candidates[index],
+                &understanding,
+                filter.matched_sequence.as_deref(),
+            );
             if !reasons.is_empty() {
                 soft_routes.insert(index, reasons);
             }
@@ -4825,7 +5079,8 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             .semantic
             .is_some()
     });
-    let rerank_active = (!understanding.terms.is_empty() || !understanding.soft_intents.is_empty())
+    let rerank_active = literal_filename.is_none()
+        && (!understanding.terms.is_empty() || !understanding.soft_intents.is_empty())
         && (text_used
             || visual_used
             || result_level == SearchResultLevel::Frame
@@ -4876,7 +5131,12 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                         .map(|seq| seq.name.clone())
                 })
             });
-            let mut reasons = lex_reasons.get(&index).cloned().unwrap_or_default();
+            let lexical = lex_hits.get(&index);
+            let mut reasons = Vec::new();
+            if let Some(hit) = lexical {
+                reasons.extend_from_slice(&hit.shared_reasons);
+                reasons.extend_from_slice(&hit.ocr_reasons);
+            }
             if let Some(reason) = text_reasons.get(&index) {
                 reasons.push(reason.clone());
             }
@@ -4894,18 +5154,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             let best_visual_frame = visual_asset_best
                 .get(&index)
                 .map(|(frame_key, _)| frame_key.clone());
-            let ocr_matched_frame = lex_reasons
-                .get(&index)
-                .and_then(|reasons| {
-                    reasons.iter().find_map(|reason| {
-                        reason
-                            .field
-                            .strip_prefix("ocr:")
-                            .and_then(|rest| rest.split('@').next())
-                            .map(str::to_string)
-                    })
-                })
-                .filter(|key| frames.iter().any(|frame| &frame.frame_key == key));
+            let ocr_matched_frame = lexical.and_then(|hit| hit.best_ocr_frame.clone());
             let chosen_frame = if let Some((frame_key, source)) = &stage_target {
                 reasons.push(hit_reason(
                     HitReasonKind::Frame,
@@ -4918,9 +5167,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     ),
                 ));
                 Some(frame_key.clone())
-            } else if let Some(frame_key) = best_visual_frame {
-                Some(frame_key)
-            } else if let Some(frame_key) = ocr_matched_frame {
+            } else if let Some(frame_key) = ocr_matched_frame.or(best_visual_frame) {
                 Some(frame_key)
             } else if let Some(representative) = candidate
                 .derived
@@ -4990,6 +5237,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     frame_colors,
                     position_bbox,
                     position_height,
+                    None,
                 );
                 reasons.extend(intent_reasons);
                 let mut evidence = score
@@ -5001,8 +5249,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                 if let Some(similarity) = text_sims.get(&index) {
                     evidence += 0.20 * ((similarity + 1.0) / 2.0);
                 }
-                if let Some((frame_key, similarity)) = visual_asset_best.get(&index) {
-                    let _ = frame_key;
+                if let Some((_, similarity)) = visual_asset_best.get(&index) {
                     evidence += 0.20 * ((similarity + 1.0) / 2.0);
                 }
                 if let Some(frame) = derived_frame {
@@ -5042,7 +5289,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                 ));
             }
             reasons.extend(filter.filter_reasons.clone());
-            let lexical_score = lex_scores.get(&index).copied().unwrap_or(0);
+            let lexical_score = lexical.map_or(0, |hit| hit.score);
             let vector_similarity = match (
                 text_sims.get(&index).copied(),
                 visual_asset_best
@@ -5075,17 +5322,24 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                 right
                     .final_score
                     .total_cmp(&left.final_score)
+                    .then_with(|| right.lexical_score.cmp(&left.lexical_score))
                     .then_with(|| {
                         snapshot.candidates[left.candidate_index]
                             .asset_id
                             .cmp(&snapshot.candidates[right.candidate_index].asset_id)
                     })
             });
+            if visual_used {
+                collapse_visual_duplicates(
+                    &mut scored_assets,
+                    &snapshot.candidates,
+                    &visual_asset_ranks,
+                );
+            }
         }
     }
 
     let mut scored_frames: Vec<ScoredFrame> = Vec::new();
-    let mut frame_rank_positions: HashMap<(usize, String), usize> = HashMap::new();
     if result_level == SearchResultLevel::Frame {
         for filter in &filtered {
             let index = filter.candidate_index;
@@ -5095,8 +5349,12 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                 .frame_stage
                 .as_deref()
                 .and_then(|stage| resolve_stage_target(candidate, stage, &frames));
+            let lexical = lex_hits.get(&index);
             for frame in &frames {
-                let has_route = lex_ranks.contains_key(&index)
+                let ocr = lexical.and_then(|hit| hit.ocr_by_frame.get(&frame.frame_key));
+                let lexical_score =
+                    lexical.map_or(0, |hit| hit.shared_score) + ocr.map_or(0, |hit| hit.score);
+                let has_route = lexical_score > 0
                     || text_ranks.contains_key(&index)
                     || visual_frame_ranks.contains_key(&(index, frame.frame_key.clone()))
                     || soft_routes.contains_key(&index);
@@ -5104,7 +5362,9 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     continue;
                 }
                 let mut fused = 0.0f64;
-                if let Some(rank) = lex_ranks.get(&index) {
+                if lexical_score > 0
+                    && let Some(rank) = lex_ranks.get(&index)
+                {
                     fused += 1.0 / (RRF_K + *rank as f64);
                 }
                 if let Some(rank) = text_ranks.get(&index) {
@@ -5113,7 +5373,13 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                 if let Some(rank) = visual_frame_ranks.get(&(index, frame.frame_key.clone())) {
                     fused += 1.0 / (RRF_K + *rank as f64);
                 }
-                let mut reasons = lex_reasons.get(&index).cloned().unwrap_or_default();
+                let mut reasons = Vec::new();
+                if let Some(hit) = lexical {
+                    reasons.extend_from_slice(&hit.shared_reasons);
+                }
+                if let Some(hit) = ocr {
+                    reasons.extend_from_slice(&hit.reasons);
+                }
                 if let Some(reason) = text_reasons.get(&index) {
                     reasons.push(reason.clone());
                 }
@@ -5158,8 +5424,15 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                         colors,
                         bbox,
                         Some(frame.height),
+                        Some(&frame.frame_key),
                     );
                     reasons.extend(intent_reasons);
+                    if let Some(hit) = ocr
+                        && let Some(best) = lexical
+                            .and_then(|lex| lex.ocr_by_frame.get(lex.best_ocr_frame.as_ref()?))
+                    {
+                        evidence += 0.15 * hit.score as f64 / best.score as f64;
+                    }
                     if let Some((target_key, source)) = &stage_target {
                         if &frame.frame_key == target_key {
                             let stage = understanding.frame_stage.as_deref().unwrap_or("");
@@ -5231,7 +5504,6 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     ));
                 }
                 reasons.extend(filter.filter_reasons.clone());
-                frame_rank_positions.insert((index, frame.frame_key.clone()), frame.order);
                 let vector_similarity = match (text_sims.get(&index).copied(), visual_sim) {
                     (Some(left), Some(right)) => Some(left.max(right)),
                     (left, right) => left.or(right),
@@ -5242,7 +5514,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     final_score,
                     fused_score: fused,
                     evidence_score: evidence_base,
-                    lexical_score: lex_scores.get(&index).copied().unwrap_or(0),
+                    lexical_score,
                     vector_similarity,
                     reasons,
                 });
@@ -5253,6 +5525,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             right
                 .final_score
                 .total_cmp(&left.final_score)
+                .then_with(|| right.lexical_score.cmp(&left.lexical_score))
                 .then_with(|| {
                     snapshot.candidates[left.candidate_index]
                         .asset_id
@@ -5266,9 +5539,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
         for scored in scored_frames {
             let key = (scored.candidate_index, scored.frame.sequence.clone());
             let positions = kept_positions.entry(key).or_default();
-            let position = *frame_rank_positions
-                .get(&(scored.candidate_index, scored.frame.frame_key.clone()))
-                .unwrap_or(&scored.frame.order);
+            let position = scored.frame.order;
             if positions
                 .iter()
                 .any(|existing| existing.abs_diff(position) <= 1)
@@ -5279,6 +5550,57 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             kept.push(scored);
         }
         scored_frames = kept;
+    }
+
+    if visual_used
+        && snapshot.providers.rerank
+        && let Some(provider) = &snapshot.providers.visual
+    {
+        let shortlist = if result_level == SearchResultLevel::Asset {
+            scored_assets
+                .iter_mut()
+                .take(RERANK_LIMIT)
+                .filter_map(|hit| {
+                    let candidate = &snapshot.candidates[hit.candidate_index];
+                    let key = hit.matched_frame_key.as_deref()?;
+                    if !visual_asset_ranks.contains_key(&hit.candidate_index)
+                        || !candidate
+                            .visual_vectors
+                            .iter()
+                            .any(|(frame, _)| frame == key)
+                    {
+                        return None;
+                    }
+                    Some(ShortlistEntry {
+                        candidate,
+                        frame_key: key,
+                        score: &mut hit.final_score,
+                        reasons: &mut hit.reasons,
+                    })
+                })
+                .collect()
+        } else {
+            scored_frames
+                .iter_mut()
+                .take(RERANK_LIMIT)
+                .filter(|hit| {
+                    visual_frame_ranks
+                        .contains_key(&(hit.candidate_index, hit.frame.frame_key.clone()))
+                })
+                .map(|hit| ShortlistEntry {
+                    candidate: &snapshot.candidates[hit.candidate_index],
+                    frame_key: &hit.frame.frame_key,
+                    score: &mut hit.final_score,
+                    reasons: &mut hit.reasons,
+                })
+                .collect()
+        };
+        rerank_shortlist(state, provider, calls, &query_text, shortlist, &mut notes);
+        // Stable sorting keeps the deterministic tie order of the first pass.
+        let asset_count = scored_assets.len().min(RERANK_LIMIT);
+        let frame_count = scored_frames.len().min(RERANK_LIMIT);
+        scored_assets[..asset_count].sort_by(|a, b| b.final_score.total_cmp(&a.final_score));
+        scored_frames[..frame_count].sort_by(|a, b| b.final_score.total_cmp(&a.final_score));
     }
 
     let top_confidence = if result_level == SearchResultLevel::Frame {
@@ -5302,21 +5624,47 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
     } else {
         scored_assets.len()
     };
-    let offset = cursor_offset;
+    let offset = cursor.offset;
     if offset > total_matches as u64 || (offset == total_matches as u64 && offset > 0) {
         return Err(invalid("invalid cursor", "cursor", "invalid_cursor"));
     }
+    // A change in model scores or a budget fallback can move a previous hit
+    // onto the next page even at the same index generation.
+    let prefix_digest = |count| {
+        let mut prefix = Vec::with_capacity(count);
+        for hit in scored_assets.iter().take(count) {
+            let version = &snapshot.candidates[hit.candidate_index].version;
+            prefix.push((&version.version_id, None));
+        }
+        for hit in scored_frames.iter().take(count) {
+            let version = &snapshot.candidates[hit.candidate_index].version;
+            prefix.push((&version.version_id, Some(&hit.frame.frame_key)));
+        }
+        sha256_hex(store::canonical_json(&json!(prefix)))
+    };
     let start = offset as usize;
+    if let Some(expected) = &cursor.prefix
+        && *expected != prefix_digest(start)
+    {
+        return Err(invalid(
+            "search ranking changed",
+            "cursor",
+            "invalid_cursor",
+        ));
+    }
     let end = (start + parsed.limit as usize).min(total_matches);
     let has_more = end < total_matches;
     let next_cursor = if has_more {
-        let payload = cursor_payload(
+        let mut payload = cursor_payload(
             &parsed.query,
             &parsed.filters,
             parsed.limit,
             result_level,
             end as u64,
         );
+        if query_supplied {
+            payload["p"] = Value::String(prefix_digest(end));
+        }
         Some(encode_cursor(state.library_id(), &payload))
     } else {
         None
@@ -5347,12 +5695,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                 scored.reasons.clone(),
                 derived_paused,
             ));
-            top_lexical_score = top_lexical_score.max(
-                lex_scores
-                    .get(&scored.candidate_index)
-                    .copied()
-                    .unwrap_or(0),
-            );
+            top_lexical_score = top_lexical_score.max(scored.lexical_score);
         }
     }
 
@@ -5378,13 +5721,9 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
         inline_omitted = apply.inline_requested && apply.inline_omitted;
     }
 
-    let mut final_generation = index_generation;
     {
         let conn = state.db.lock();
         let paused_now = derived::derived_paused_conn(&conn)?;
-        final_generation = store::get_setting(&conn, "index_generation")?
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(final_generation);
         for work in &mut cards {
             let candidate = &snapshot.candidates[work.candidate_index];
             let previews = derived::preview_processing_state(&conn, &candidate.version.version_id)?;
@@ -5450,7 +5789,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
     let result = SearchResult {
         interpretation,
         items: cards.into_iter().map(|work| work.card).collect(),
-        index_generation: final_generation,
+        index_generation,
         retrieval,
         has_more,
         next_cursor,

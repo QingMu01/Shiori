@@ -559,7 +559,11 @@ fn dispatch_authenticated(
         "previews.get" => crate::preview::get(state, params_value),
         "previews.read" => crate::preview::read(state, auth, params_value),
         "assets.get" => crate::assets::get(state, params_value),
-        "assets.search" => crate::search::search(state, params_value),
+        "assets.search" => crate::search::search_for_session(
+            state,
+            params_value,
+            auth.session().map(|session| session.session_id.as_str()),
+        ),
         "facets.list" => crate::search::facets(state, params_value),
         "assets.update_metadata" => {
             crate::assets::update_metadata(state, auth, params_value, idempotency_key, request_id)
@@ -815,21 +819,46 @@ fn authenticate(
                 audit_auth_failure(state, channel, method, request_id, &error, None);
                 return Err(error);
             };
-            if row.revoked_at.is_some() {
-                let error = ApiError::new(ErrorCode::Unauthenticated, "session revoked")
-                    .with_detail("reason", "session_revoked");
-                audit_auth_failure(state, channel, method, request_id, &error, Some(&row));
-                return Err(error);
-            }
-            if row.expires_epoch <= now_epoch() {
-                let error = ApiError::new(ErrorCode::Unauthenticated, "session expired")
-                    .with_detail("reason", "session_expired");
+            if let Err(error) = validate_session(&row) {
                 audit_auth_failure(state, channel, method, request_id, &error, Some(&row));
                 return Err(error);
             }
             Ok(AuthContext::Session(Box::new(row)))
         }
     }
+}
+
+fn validate_session(row: &SessionRow) -> Result<(), ApiError> {
+    if row.revoked_at.is_some() {
+        return Err(ApiError::new(ErrorCode::Unauthenticated, "session revoked")
+            .with_detail("reason", "session_revoked"));
+    }
+    if row.expires_epoch <= now_epoch() {
+        return Err(ApiError::new(ErrorCode::Unauthenticated, "session expired")
+            .with_detail("reason", "session_expired"));
+    }
+    Ok(())
+}
+
+pub(crate) fn recheck_session(
+    conn: &rusqlite::Connection,
+    library_id: &str,
+    session_id: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(id) = session_id else { return Ok(()) };
+    let row = sessions::find_session_by_id(conn, id)?.ok_or_else(|| {
+        ApiError::new(ErrorCode::Unauthenticated, "invalid token")
+            .with_detail("reason", "invalid_token")
+    })?;
+    validate_session(&row)?;
+    if row.scope_library_id != library_id {
+        return Err(ApiError::new(
+            ErrorCode::OutOfScope,
+            "session scope does not include this library",
+        )
+        .with_detail("reason", "scope_mismatch"));
+    }
+    Ok(())
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {

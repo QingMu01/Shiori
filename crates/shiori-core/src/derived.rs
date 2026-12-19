@@ -9,6 +9,7 @@ use std::fs;
 use std::path::Path;
 
 use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shiori_api::{
     ApiError, FrameStructureMode, PreviewBackground, PreviewKind, ProcessingState, Rect,
@@ -554,33 +555,40 @@ fn round4(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
 }
 
-struct FrameFeatureMetrics {
-    frame_key: String,
-    transparent_ratio: f64,
-    brightness: f64,
-    dominant_colors: Vec<String>,
-    contour_ratio: f64,
-    visible_pixels: u32,
-    subject_bbox: Option<Rect>,
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub(crate) struct StageFrames {
+    pub(crate) start_frame: Option<String>,
+    pub(crate) peak_frame: Option<String>,
+    pub(crate) fade_frame: Option<String>,
 }
 
-impl FrameFeatureMetrics {
-    fn to_json(&self) -> Value {
-        let mut value = json!({
-            "frame_key": self.frame_key,
-            "transparent_ratio": self.transparent_ratio,
-            "brightness": self.brightness,
-            "dominant_colors": self.dominant_colors,
-            "contour_ratio": self.contour_ratio,
-            "visible_pixels": self.visible_pixels,
-        });
-        if let Some(bbox) = self.subject_bbox
-            && let Some(object) = value.as_object_mut()
-        {
-            object.insert("subject_bbox".to_string(), json!(bbox));
-        }
-        value
-    }
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub(crate) struct FrameFeatureMetrics {
+    pub(crate) frame_key: String,
+    pub(crate) transparent_ratio: f64,
+    pub(crate) brightness: f64,
+    pub(crate) dominant_colors: Vec<String>,
+    pub(crate) contour_ratio: f64,
+    pub(crate) visible_pixels: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) subject_bbox: Option<Rect>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub(crate) struct DerivedFeatures {
+    pub(crate) transparency_ratio: f64,
+    pub(crate) brightness: f64,
+    pub(crate) dominant_colors: Vec<String>,
+    pub(crate) contour_ratio: f64,
+    pub(crate) motion_direction: String,
+    pub(crate) representative_frame: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) subject_bbox: Option<Rect>,
+    pub(crate) stage_frames: StageFrames,
+    pub(crate) frames: Vec<FrameFeatureMetrics>,
 }
 
 fn classify_color(r: u8, g: u8, b: u8) -> &'static str {
@@ -745,11 +753,9 @@ fn compute_derived_features(
     version: &crate::assets::VersionRow,
 ) -> Option<Value> {
     let files = preview::load_version_preview_files(state.library.root(), version).ok()?;
-    let mut metrics_by_key: std::collections::BTreeMap<String, FrameFeatureMetrics> =
-        std::collections::BTreeMap::new();
-    let mut frame_order = Vec::new();
+    let mut frames = Vec::new();
     for frame in &version.frame_map.frames {
-        if frame.empty || metrics_by_key.contains_key(&frame.key) {
+        if frame.empty {
             continue;
         }
         let file = files.iter().find(|file| {
@@ -768,129 +774,116 @@ fn compute_derived_features(
         )
         .ok()?;
         let metrics = frame_feature_metrics(&frame.key, &canvas, display.width, display.height);
-        metrics_by_key.insert(frame.key.clone(), metrics);
-        frame_order.push(frame.key.clone());
+        frames.push(metrics);
     }
     let sequence = version
         .default_sequence
         .as_deref()
         .and_then(|name| version.sequences.iter().find(|seq| seq.name == name))
         .or_else(|| version.sequences.first());
-    let mut ordered_keys: Vec<String> = Vec::new();
-    if let Some(sequence) = sequence {
-        for key in &sequence.frames {
-            if metrics_by_key.contains_key(key) && !ordered_keys.contains(key) {
-                ordered_keys.push(key.clone());
-            }
-        }
-    }
-    if ordered_keys.is_empty() {
-        ordered_keys = frame_order
-            .iter()
-            .filter(|key| metrics_by_key.contains_key(*key))
-            .cloned()
-            .collect();
-    }
-    let aggregate_keys = if ordered_keys.is_empty() {
-        &frame_order
-    } else {
-        &ordered_keys
+    let mut derived = DerivedFeatures {
+        frames,
+        ..Default::default()
     };
-    let mut transparency_sum = 0.0f64;
-    let mut brightness_sum = 0.0f64;
-    let mut contour_sum = 0.0f64;
-    let mut aggregate_colors: std::collections::BTreeMap<String, u32> =
-        std::collections::BTreeMap::new();
-    let mut representative: Option<String> = None;
-    let mut representative_visible = 0u32;
-    for key in aggregate_keys {
-        let Some(metrics) = metrics_by_key.get(key) else {
-            continue;
+    derived.select_sequence(sequence.map(|seq| seq.frames.as_slice()));
+    serde_json::to_value(derived).ok()
+}
+
+impl DerivedFeatures {
+    // Alternate sequences can share every slot while reversing the motion and stage order.
+    pub(crate) fn select_sequence(&mut self, playback: Option<&[String]>) {
+        let ordered: Vec<_> = match playback {
+            Some(keys) => {
+                let by_key: std::collections::HashMap<_, _> = self
+                    .frames
+                    .iter()
+                    .map(|frame| (&frame.frame_key, frame))
+                    .collect();
+                keys.iter()
+                    .filter_map(|key| by_key.get(key).copied())
+                    .collect()
+            }
+            None => self.frames.iter().collect(),
         };
-        transparency_sum += metrics.transparent_ratio;
-        brightness_sum += metrics.brightness;
-        contour_sum += metrics.contour_ratio;
-        for color in &metrics.dominant_colors {
-            *aggregate_colors.entry(color.clone()).or_insert(0) += 1;
-        }
-        if metrics.visible_pixels > representative_visible {
-            representative_visible = metrics.visible_pixels;
-            representative = Some(key.clone());
-        }
-    }
-    let count = aggregate_keys.len().max(1) as f64;
-    let mut colors: Vec<(String, u32)> = aggregate_colors.into_iter().collect();
-    colors.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-    let dominant_colors: Vec<String> = colors.into_iter().take(3).map(|(name, _)| name).collect();
-    let motion_direction = {
-        let mut first: Option<(f64, f64)> = None;
-        let mut last: Option<(f64, f64)> = None;
-        for key in aggregate_keys {
-            let Some(metrics) = metrics_by_key.get(key) else {
+        let mut seen = HashSet::new();
+        let mut transparency_sum = 0.0f64;
+        let mut brightness_sum = 0.0f64;
+        let mut contour_sum = 0.0f64;
+        let mut aggregate_colors: std::collections::BTreeMap<String, u32> =
+            std::collections::BTreeMap::new();
+        let mut representative: Option<String> = None;
+        let mut representative_visible = 0u32;
+        for metrics in &ordered {
+            if !seen.insert(&metrics.frame_key) {
                 continue;
-            };
-            let Some(bbox) = metrics.subject_bbox else {
-                continue;
-            };
-            let cx = bbox.x as f64 + bbox.width as f64 / 2.0;
-            let cy = bbox.y as f64 + bbox.height as f64 / 2.0;
-            if first.is_none() {
-                first = Some((cx, cy));
             }
-            last = Some((cx, cy));
+            transparency_sum += metrics.transparent_ratio;
+            brightness_sum += metrics.brightness;
+            contour_sum += metrics.contour_ratio;
+            for color in &metrics.dominant_colors {
+                *aggregate_colors.entry(color.clone()).or_insert(0) += 1;
+            }
+            if metrics.visible_pixels > representative_visible {
+                representative_visible = metrics.visible_pixels;
+                representative = Some(metrics.frame_key.clone());
+            }
         }
-        match (first, last) {
-            (Some((fx, fy)), Some((lx, ly))) => {
-                let dx = lx - fx;
-                let dy = ly - fy;
-                if dx.abs() < 0.5 && dy.abs() < 0.5 {
-                    "none".to_string()
-                } else if dy.abs() >= dx.abs() {
-                    if dy < 0.0 {
-                        "up".to_string()
-                    } else {
-                        "down".to_string()
-                    }
-                } else if dx > 0.0 {
-                    "right".to_string()
-                } else {
-                    "left".to_string()
+        let count = seen.len().max(1) as f64;
+        let mut colors: Vec<(String, u32)> = aggregate_colors.into_iter().collect();
+        colors.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        let dominant_colors: Vec<String> =
+            colors.into_iter().take(3).map(|(name, _)| name).collect();
+        let motion_direction = {
+            let mut first: Option<(f64, f64)> = None;
+            let mut last: Option<(f64, f64)> = None;
+            for metrics in &ordered {
+                let Some(bbox) = metrics.subject_bbox else {
+                    continue;
+                };
+                let cx = bbox.x as f64 + bbox.width as f64 / 2.0;
+                let cy = bbox.y as f64 + bbox.height as f64 / 2.0;
+                if first.is_none() {
+                    first = Some((cx, cy));
                 }
+                last = Some((cx, cy));
             }
-            _ => "none".to_string(),
-        }
-    };
-    let subject_bbox = representative
-        .as_ref()
-        .and_then(|key| metrics_by_key.get(key))
-        .and_then(|metrics| metrics.subject_bbox);
-    let frames_json: Vec<Value> = frame_order
-        .iter()
-        .filter_map(|key| metrics_by_key.get(key))
-        .map(FrameFeatureMetrics::to_json)
-        .collect();
-    let start_frame = aggregate_keys.first().cloned();
-    let fade_frame = aggregate_keys.last().cloned();
-    let mut derived = json!({
-        "transparency_ratio": round4(transparency_sum / count),
-        "brightness": round4(brightness_sum / count),
-        "dominant_colors": dominant_colors,
-        "contour_ratio": round4(contour_sum / count),
-        "motion_direction": motion_direction,
-        "stage_frames": {
-            "start_frame": start_frame,
-            "peak_frame": representative,
-            "fade_frame": fade_frame,
-        },
-        "frames": frames_json,
-    });
-    if let Some(object) = derived.as_object_mut() {
-        if let Some(bbox) = subject_bbox {
-            object.insert("subject_bbox".to_string(), json!(bbox));
-        }
-        object.insert("representative_frame".to_string(), json!(representative));
+            match (first, last) {
+                (Some((fx, fy)), Some((lx, ly))) => {
+                    let dx = lx - fx;
+                    let dy = ly - fy;
+                    if dx.abs() < 0.5 && dy.abs() < 0.5 {
+                        "none".to_string()
+                    } else if dy.abs() >= dx.abs() {
+                        if dy < 0.0 {
+                            "up".to_string()
+                        } else {
+                            "down".to_string()
+                        }
+                    } else if dx > 0.0 {
+                        "right".to_string()
+                    } else {
+                        "left".to_string()
+                    }
+                }
+                _ => "none".to_string(),
+            }
+        };
+        self.transparency_ratio = round4(transparency_sum / count);
+        self.brightness = round4(brightness_sum / count);
+        self.contour_ratio = round4(contour_sum / count);
+        self.dominant_colors = dominant_colors;
+        self.motion_direction = motion_direction;
+        self.subject_bbox = ordered
+            .iter()
+            .find(|frame| Some(&frame.frame_key) == representative.as_ref())
+            .and_then(|frame| frame.subject_bbox);
+        self.stage_frames = StageFrames {
+            start_frame: ordered.first().map(|frame| frame.frame_key.clone()),
+            peak_frame: representative.clone(),
+            fade_frame: ordered.last().map(|frame| frame.frame_key.clone()),
+        };
+        self.representative_frame = representative;
     }
-    Some(derived)
 }
 
 #[allow(clippy::type_complexity)]

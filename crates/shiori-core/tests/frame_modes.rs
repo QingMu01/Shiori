@@ -3432,14 +3432,20 @@ fn same_frame_map_sequences_reverse_and_interleaved_are_independent() {
                 },
                 limit: Some(50),
                 cursor: None,
-                preview: None,
+                preview: Some(shiori_api::SearchPreviewRequest {
+                    kind: PreviewKind::Filmstrip,
+                    background: Some(PreviewBackground::Dark),
+                    inline: Some(true),
+                    columns: None,
+                }),
                 result_level: Some(shiori_api::SearchResultLevel::Frame),
             })
             .expect("reverse frame search");
-        if reverse_search
-            .items
-            .iter()
-            .any(|card| card.asset_id == asset_id)
+        if reverse_search.retrieval.coverage.derived_features_indexed == 1
+            && reverse_search
+                .items
+                .iter()
+                .any(|card| card.asset_id == asset_id)
         {
             assert_eq!(reverse_search.items.len(), 4, "{reverse_search:?}");
             let expected_keys = ["f06", "f04", "f02", "f00"];
@@ -3461,6 +3467,11 @@ fn same_frame_map_sequences_reverse_and_interleaved_are_independent() {
                     expected_keys[position]
                 );
                 assert_eq!(card.frame_index, Some(expected_indices[position]));
+                let preview = &card.inline_preview.as_ref().expect("inline").preview;
+                assert_eq!(preview.preview_id, reverse_filmstrip.preview_id);
+                let frame = &preview.frames[2 * position];
+                assert_eq!(card.frame_key.as_ref(), Some(&frame.frame_key));
+                assert_eq!(card.frame_label, Some(frame.label));
             }
             break;
         }
@@ -3493,6 +3504,33 @@ fn same_frame_map_sequences_reverse_and_interleaved_are_independent() {
         assert_eq!(card.frame_key.as_deref(), Some(expected_keys[position]));
         assert_eq!(card.time_ms, Some(expected_times[position]));
         assert_eq!(card.frame_index, Some(expected_indices[position]));
+        assert_eq!(
+            card.frame_label,
+            Some(default_filmstrip.frames[2 * position].label)
+        );
+    }
+
+    for (query, expected) in [("序列方向测试 起始", "f06"), ("序列方向测试 消散", "f00")]
+    {
+        let search = admin
+            .assets_search(&SearchParams {
+                query: Some(query.to_string()),
+                filters: SearchFilters {
+                    loop_play: Some(true),
+                    ..SearchFilters::default()
+                },
+                ..SearchParams::default()
+            })
+            .expect("stage search");
+        let card = &search.items[0];
+        assert_eq!(card.matched_sequence.as_deref(), Some("reverse"));
+        assert_eq!(card.matched_frame_key.as_deref(), Some(expected));
+        assert!(
+            card.reasons
+                .iter()
+                .any(|reason| reason.field == "derived.features"
+                    && reason.detail.contains("motion_direction=down"))
+        );
     }
 
     proc.stop();
