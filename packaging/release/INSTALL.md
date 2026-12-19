@@ -180,12 +180,41 @@ shiori --runtime-dir "$RUNTIME" --json job list
 
 `search` 返回稳定 `asset_id`/`version_id`、命中理由、检索覆盖与预览引用；默认只返回当前活跃资产。删除、权限变化与换版会立即影响当前查询结果。
 
+### 受控输出、导出、另存与审批
+
+输出根是库外受管目录，必须由管理员登记并授权给会话后才能导出；导出写入目标根的新相对目录，采用全有或全无原子发布并生成版本化 `manifest.json` 与交付记录。`export create` 的 `--items` 接受内联 JSON 或 JSON 文件路径。
+
+```bash
+mkdir -p "$HOME/Shiori/output"
+shiori --runtime-dir "$RUNTIME" output-root add --path "$HOME/Shiori/output" --label project --json
+shiori --runtime-dir "$RUNTIME" output-root grant --session-id <SESSION_ID> --root-id <ROOT_ID> --json
+
+# 受控导出：提交异步任务，--wait 等待终态；列表/详情不打印输出根绝对路径
+shiori --runtime-dir "$RUNTIME" export create --root-id <ROOT_ID> --relative-dir burst \
+  --items '[{"asset_id":"<ASSET_ID>"}]' --wait --json
+shiori --runtime-dir "$RUNTIME" export list --status delivered --json
+shiori --runtime-dir "$RUNTIME" export get --delivery-id <DELIVERY_ID> --include-manifest --json
+
+# 另存为新资产（保留来源版本与 derived_from 关系）
+shiori --runtime-dir "$RUNTIME" asset save-as --asset-id <ASSET_ID> --wait --json
+```
+
+`output-root add/list/remove/grant/revoke` 均走管理员通道（`list --session-id` 可过滤某会话已授权根）。审批用于提档、输出范围变更、受限字段、超阈值批量删除及管理员输出根/提前清除等策略门控；`approval list/get/decide/execute/revoke` 与 `approval policy get/set` 仅管理员通道，数据会话提交请求后在批准并执行（管理员执行类动作）或批准后携带 `approval_id` 重试（受限字段/批量删除）时生效：
+
+```bash
+shiori --runtime-dir "$RUNTIME" approval policy get --json
+shiori --runtime-dir "$RUNTIME" approval list --status pending --json
+shiori --runtime-dir "$RUNTIME" approval decide --approval-id <APPROVAL_ID> --decision approve --json
+shiori --runtime-dir "$RUNTIME" approval execute --approval-id <APPROVAL_ID> --json
+shiori --runtime-dir "$RUNTIME" approval revoke --approval-id <APPROVAL_ID> --reason "superseded" --json
+```
+
 ### 桌面端
 
 - Linux：运行 `shiori-desktop`（或桌面菜单中的 Shiori）。
 - Windows：运行 `shiori-desktop.exe`。
 
-桌面端不内嵌 Core，通过 Core API 访问数据；它可连接/管理独立 Core，并覆盖会话授权与撤销、导入与切分确认、预览、整理、审批、输出根/交付、备份恢复与发布版本信息。关闭桌面窗口不会停止 Core、MCP 或后台任务。若桌面端无法连接，请确认 Core 已用相同运行时目录启动并检查 `shiori core status`。
+桌面端不内嵌 Core，通过 Core API 访问数据；它可连接/管理独立 Core，并覆盖会话授权与撤销、导入与切分确认、预览、整理、审批、输出根/交付与导出/另存、备份恢复、索引重建与任务诊断。关闭桌面窗口不会停止 Core、MCP 或后台任务。若桌面端无法连接，请确认 Core 已用相同运行时目录启动并检查 `shiori core status`。
 
 ## 5. 签发 AI 会话与 MCP 配置
 
@@ -263,7 +292,7 @@ SHIORI_SESSION_TOKEN="shiori_..." shiori-mcp http \
 
 ## 6. 升级、迁移与备份恢复
 
-> 下列 `core restart`、`core upgrade`、`backup`、`approval`、`maintenance rebuild-index`、`job diagnose` 入口按实现计划 §1.3 与 Core API 契约 §8.38–§8.44 约定；具体参数以所安装构建的 `shiori --help` / `shiori <命令> --help` 为准。阶段 3.2/3.3 的完整命令集在对应版本中提供；若 `--help` 未列出某命令，说明该构建尚未包含对应契约功能。
+> 下列 `core restart`、`core upgrade`、`backup`、`approval`、`maintenance rebuild-index`、`job diagnose`、`output-root`、`export`、`asset save-as` 入口均已包含在当前构建中；具体参数以 `shiori --help` / `shiori <命令> --help` 为准。`backup create` 的 `--destination` 支持兼容别名 `--dest`；`backup restore` 的 `--backup-path`/`--target-path`/`--expected-snapshot-sha256` 分别支持 `--from`/`--to`/`--expected-sha256` 别名。
 
 ### 升级步骤（推荐）
 
@@ -278,11 +307,11 @@ SHIORI_SESSION_TOKEN="shiori_..." shiori-mcp http \
 4. **启动并自动迁移**：重新运行 `core start`（或直接使用 `core upgrade` / `core restart`，见下）。Core 取得库锁后，如检测到旧 schema，会先将 `catalog.db` 与 `library.json` 备份到 `<LIBRARY>/backups/migration-v{from}-to-v{to}-{timestamp}/`，备份落盘后在单一 SQLite 事务中执行全部向前迁移并更新 `schema_migrations` 与 `library.json`。迁移失败会整体回滚并保留迁移备份。
 5. **验证**：`shiori --runtime-dir <RUNTIME> core status` 查看版本与 `library_schema_version`；`shiori --runtime-dir <RUNTIME> search <查询>`、打开关键素材预览；如派生物需重建：
    ```bash
-   shiori --runtime-dir <RUNTIME> maintenance rebuild-index --scope all --wait
-   shiori --runtime-dir <RUNTIME> job diagnose
+   shiori --runtime-dir <RUNTIME> maintenance rebuild-index --scope all --wait [--timeout-seconds 60]
+   shiori --runtime-dir <RUNTIME> job diagnose [--job-id ID] [--stale-after-seconds 300] [--limit 50] --json
    ```
 
-`core restart` 会通过旧 Core 的 `admin.server.info` 读取库与运行时路径，调用 `admin.shutdown` 等待端点消失，再用同一 `shiori-core`（`SHIORI_CORE_BIN` 或同目录）以相同参数启动并等待就绪。`core upgrade` 使用 `--core-bin <新 shiori-core 路径>`（或 `SHIORI_CORE_BIN`/同目录）替代新二进制，先停旧 Core 再由新 Core 启动迁移并等待就绪；成功输出版本/schema 与迁移备份目录，失败输出新 Core 退出码和最近迁移备份目录并返回对应非零退出码，不自动回滚。两者都不依赖 systemd。
+`core restart [--library <LIBRARY>] [--timeout-seconds 10]` 会通过旧 Core 的 `admin.server.info` 读取库与运行时路径，调用 `admin.shutdown` 等待端点消失，再用同一 `shiori-core`（`SHIORI_CORE_BIN` 或同目录）以相同参数启动并等待就绪。`core upgrade --core-bin <新 shiori-core 路径> [--library <LIBRARY>] [--timeout-seconds 10]` 使用 `--core-bin`（或 `SHIORI_CORE_BIN`/同目录）替代新二进制，先停旧 Core 再由新 Core 启动迁移并等待就绪；成功输出版本/schema 与迁移备份目录，失败输出新 Core 退出码和最近迁移备份目录并返回对应非零退出码，不自动回滚。两者都不依赖 systemd。
 
 ### 迁移中断与高版本 schema
 
@@ -311,7 +340,7 @@ shiori --runtime-dir <NEW_RUNTIME> maintenance rebuild-index --scope all --wait
 shiori --runtime-dir <NEW_RUNTIME> job diagnose
 ```
 
-需要确认备份完整性时，`backup verify` 只读校验清单、哈希、Blob 与引用完整性。恢复后的索引、预览与向量等派生数据由权威状态重建；切换模型或处理器只需重建派生层，不改写权威版本与元数据。
+需要确认备份完整性时，`backup verify` 只读校验清单、哈希、Blob 与引用完整性；`backup restore` 的 `--backup-path`/`--target-path`/`--expected-snapshot-sha256` 支持 `--from`/`--to`/`--expected-sha256` 兼容别名。恢复后的索引、预览与向量等派生数据由权威状态重建；切换模型或处理器只需重建派生层，不改写权威版本与元数据。
 
 ## 7. 模型与分析
 

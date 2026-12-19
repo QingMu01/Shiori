@@ -2,12 +2,12 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.15 |
+| 版本 | v0.16 |
 | 日期 | 2026-12-19 |
 | 状态 | 从工程骨架到完整交付的实施计划 |
 | 设计依据 | [设计书](./DESIGN.md) v0.15 |
 
-当前已完成阶段 0.1–1.2（MVP 试用版）、阶段 1.3（v1 单机版第一阶段：帧模式、模型分析调度/预算/覆盖率、画面文字 OCR、长序列语义分段与混合检索）、阶段 2（元数据写工具、字段策略、复核与回退、集合、标签晋升、审计读取、任务列表与桌面监督界面）与阶段 3.1（内容与生命周期：受控上传会话、导入预演/切分确认、帧结构检测与新版、替换内容、位置移动、删除/恢复、历史版本恢复、可调整回收站保留与提前清除、GC；6 个 MCP 内容工具、CLI 内容命令与桌面导入/切分界面）；阶段 3.2 及之后的交付运维、单机发布与完整版能力尚待实施。阶段 3.2/3.3 的接口与运维契约已在 Core API v0.21、MCP v0.16 与设计书 v0.15 定稿（库 schema v14 待实现），实现代理应按契约编码、测试和验收。按下表选择交付目标，从第 3 节查找具体步骤。
+当前已完成阶段 0.1–1.2（MVP 试用版）、阶段 1.3（v1 单机版第一阶段：帧模式、模型分析调度/预算/覆盖率、画面文字 OCR、长序列语义分段与混合检索）、阶段 2（元数据写工具、字段策略、复核与回退、集合、标签晋升、审计读取、任务列表与桌面监督界面）、阶段 3.1（内容与生命周期：受控上传会话、导入预演/切分确认、帧结构检测与新版、替换内容、位置移动、删除/恢复、历史版本恢复、可调整回收站保留与提前清除、GC；6 个 MCP 内容工具、CLI 内容命令与桌面导入/切分界面）、阶段 3.2（交付与运维：输出根与授权、受控导出/原子发布/交付记录、另存为新资产、人工审批、备份校验与恢复、索引重建、任务诊断、Core 重启/升级与桌面管理界面）与阶段 3.3（单机发布：MCP 鉴权回环 HTTP、版本对齐/发布打包/冒烟脚本、CI 发布工件与安装说明）；阶段 4.1 及之后的完整版能力尚未实现。当前接口与运维契约见 Core API v0.22、MCP v0.17 与设计书 v0.15，库 schema 为 v14。阶段 3.2/3.3 的能力清单、测试入口与契约链接见[阶段 3.2 实测验收记录](./handbook/04-acceptance.md#阶段-32-实测验收记录)与[阶段 3.3 实测验收记录](./handbook/04-acceptance.md#阶段-33-实测验收记录)（最终实测结果与发布证据待后续验收补齐）。按下表选择交付目标，从第 3 节查找具体步骤。
 
 | 交付点 | 用户此时能完成的事 | 实施手册 |
 |---|---|---|
@@ -25,7 +25,7 @@
 - **UI**：Tauri 2 桌面应用，作为独立渲染层通过 Core API 访问数据。Tauri 应用可以启动独立的 Core 进程，但不内嵌 Core；UI 退出不终止 Core 和 MCP。
 - **本地通信**：Linux 使用 UDS 或回环 HTTP，Windows 使用命名管道或回环 HTTP；HTTP 始终要求鉴权并校验 Host/Origin。MCP 默认 stdio，另由 `shiori-mcp http --runtime-dir DIR --listen IP:PORT [--allow-origin ORIGIN]... [--ready-file FILE]` 提供鉴权回环 HTTP（仅字面量回环 IP、token 仅环境变量、Host/Origin/Content-Type/Accept/4 MiB 校验、JSON-RPC 单对象或 batch≤32、SSE 服务器通知、无 GET/DELETE 会话端点；代码在 `crates/shiori-mcp/src/main.rs` 与独立 HTTP 模块中复用同一 `Server` 逻辑/状态）。契约与测试矩阵见 [MCP 契约](./contracts/mcp.md) §1、§8。
 - **平台与构建**：支持 Linux 和 Windows。`.github/workflows/ci.yml` 使用 GitHub Actions 的 Linux、Windows 原生 runner 矩阵，安装 pnpm、Node.js、Rust 和 Linux Tauri 依赖，构建前端、运行 Cargo 格式检查/静态检查/测试，并执行 `tauri build --debug --no-bundle` 验证桌面应用；独立的 `arch-package` job 在 `archlinux:base-devel` 容器中运行 makepkg，产出 `.pkg.tar.zst` 并上传 artifact。Linux 使用 WebKitGTK，Windows 使用 WebView2。
-- **发布工件与冒烟**：CI 的 Linux、Windows 原生任务在 `release` 配置产出可执行工件：`shiori-core`、`shiori`、`shiori-mcp`、桌面应用 `shiori-desktop`、安装说明、`RELEASE.json` 与 `SHA256SUMS`；Linux 打包为 `tar.gz`，Windows 打包为 `zip`；`arch-package` 产出并安装验证 `.pkg.tar.zst`。在干净 Linux 与 Windows 环境安装后冒烟执行首个搜索任务（启动 Core、CLI 导入样本、stdio 与 HTTP MCP 搜索/预览/读取），归档命令、输出与 SHA-256 校验结果。`RELEASE.json` 记录应用版本、契约版本（Core API/MCP）、库 schema 版本、Tauri crate 与 JS 依赖版本、工具面 15 个及构建平台/提交；发布前核对应用版本、Tauri major/minor、`Cargo.lock`/`pnpm-lock.yaml` 与契约版本对齐。
+- **发布工件与冒烟**：`scripts/check-versions.mjs` 校验应用版本（Cargo workspace、`package.json`、`tauri.conf.json`、`PKGBUILD`）、契约与手册文头、库 schema、MCP 工具面（6/8/15）及 Tauri major/minor 与 `Cargo.lock`/`pnpm-lock.yaml` 对齐；`scripts/package-release.mjs` 打包 Linux `tar.gz` 与 Windows `zip` 工件（`shiori-core`、`shiori`、`shiori-mcp`、`shiori-desktop`、`INSTALL.md`、`RELEASE.json`、`SHA256SUMS`；Linux 另含桌面入口与图标）并支持 `--verify`/`--extract-dir`；`scripts/release-smoke.mjs` 在干净目录执行首个搜索任务冒烟（启动 Core、CLI 导入样本、`asset get`、stdio 与回环 HTTP MCP 搜索/预览读取，含错误 Host 403）并输出 JSON 摘要。CI 的 `release`/`release-smoke` 任务在 Linux、Windows 原生 runner 上配置生成并冒烟工件，`arch-package` 在 Arch 容器构建、安装并验证 `.pkg.tar.zst`；实际运行结果与签名记录见 `docs/release/v1.md`（未执行的平台或模型不标记为已验证）。`RELEASE.json` 记录应用版本、提交、契约与手册版本、库 schema 版本、工具面 15 个、Tauri crate 与 JS 依赖版本、工件哈希、升级说明与已验证模型组合。安装与操作说明维护在 `packaging/release/INSTALL.md`。
 - **模型供应**：模型通过可插拔的 provider 接口接入；第一版使用外部模型，后续可替换或混用本地模型。模型提供方、模型名和版本写入派生记录；切换模型只重建派生索引。外部调用记录出域日志和审计。
 - **分析调度**由 Core 根据 outbox 和持久化任务记录执行。基础处理独立完成。各类模型任务分别配置触发方式，共用库级分析预算和并发上限。UI 与 CLI 通过 Core API 读取进度、预演和提交批次。[设计书 §8.8](./DESIGN.md#88-分析调度与覆盖率)
 - **权威数据库**：SQLite（WAL）存储权威目录；Core 是唯一写者，事务包含元数据、审计和 outbox。
@@ -53,24 +53,26 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 
 ### 1.3 CLI 运维与发布命令约定
 
-`shiori` 的运行时目录由全局 `--runtime-dir` 或 `SHIORI_RUNTIME_DIR` 指定，`--json` 输出结构化 JSON；文本输出使用稳定 snake_case 枚举名，不打印 token、秘密或未授权内容。阶段 3.2/3.3 增加以下入口（参数细节与 Core 方法字段见 [Core API 契约](./contracts/core-api.md) §8.38–§8.44）：
+`shiori` 的运行时目录由全局 `--runtime-dir` 或 `SHIORI_RUNTIME_DIR` 指定，`--json` 输出结构化 JSON；文本输出使用稳定 snake_case 枚举名，不打印 token、秘密或未授权内容。阶段 3.2/3.3 已实现以下入口（参数细节与 Core 方法字段见 [Core API 契约](./contracts/core-api.md) v0.22 §8.38–§8.44）：
 
 | 命令 | 对应 Core 方法与行为 |
 |---|---|
-| `shiori output-root add --path DIR [--label TEXT]` / `list [--session-id ID]` / `remove --root-id ID` / `grant --session-id ID --root-id ID` / `revoke --session-id ID --root-id ID` | `admin.output_root.*`；输出根与授权管理，路径冲突/不可写/重叠等返回稳定错误；需管理员通道 |
+| `shiori output-root add --path DIR [--label TEXT] [--idempotency-key KEY]` / `list [--session-id ID]` / `remove --root-id ID [--idempotency-key KEY]` / `grant --session-id ID --root-id ID [--idempotency-key KEY]` / `revoke --session-id ID --root-id ID [--idempotency-key KEY]` | `admin.output_root.*`；输出根与授权管理，路径冲突/不可写/重叠等返回稳定错误；需管理员通道 |
 | `shiori export create --items <JSON_OR_FILE> [--root-id ID] [--relative-dir PATH] [--spec <JSON_OR_FILE>] [--wait] [--idempotency-key KEY]` | `assets.export`（经 data 通道按当前会话或 admin）；`--wait` 轮询 `jobs.get` 直至终态并打印 `ExportJobResult` 摘要；输出根授权/审批字段原样展示 |
-| `shiori export list [--status ...] [--root-id ID] [--limit N] [--cursor C]` / `get --delivery-id ID [--include-manifest]` | `deliveries.list` / `deliveries.get`；只展示交付摘要/可选清单字符串，不打印 `target_path` |
+| `shiori export list [--status queued\|running\|delivered\|failed] [--root-id ID] [--limit N] [--cursor C]` / `get --delivery-id ID [--include-manifest]` | `deliveries.list` / `deliveries.get`；只展示交付摘要/可选清单字符串，不打印 `target_path` |
 | `shiori asset save-as --asset-id ID [--version-id VID] [--selection <JSON_OR_FILE>] [--placement PATH] [--metadata <JSON_OR_FILE>] [--delivery-id ID --delivery-item-index N] [--wait] [--idempotency-key KEY]` | `assets.save_as`；`--wait` 直至任务终态并返回 `SaveAsJobResult`；`selection`/`metadata` 接受内联 JSON 或文件 |
-| `shiori approval request --action ACTION --params <JSON_OR_FILE> [--target-session ID]` / `list [--status ...] [--action ...] [--session ID] [--limit N] [--cursor C]` / `get --approval-id ID` / `decide --approval-id ID --decision approve\|deny [--reason TEXT]` / `execute --approval-id ID [--idempotency-key KEY]` / `revoke --approval-id ID [--reason TEXT]` / `policy get` / `policy set [--bulk-delete-threshold N] [--approval-ttl-seconds N] [--restricted-field-approval true\|false] [--max-pending-per-session N] [--idempotency-key KEY]` | `approval.request`（data 会话按动作权限）与 `admin.approval.*`（仅管理员通道）；`request` 输出审批 ID/状态/期限，`execute` 输出 `ApprovalExecuteResult`；数据会话读取审批列表/详情需管理员通道 |
-| `shiori backup create --destination DIR [--idempotency-key KEY]` / `verify --path DIR` / `restore --backup-path DIR --target-path DIR [--expected-snapshot-sha256 HEX] [--idempotency-key KEY]` | `admin.backup.create/verify/restore`；restore 输出 `RestoreResult` 与是否需要重签会话/重建派生；不自动切换当前 Core 的库 |
-| `shiori maintenance rebuild-index [--scope all\|search] [--wait] [--idempotency-key KEY]` | `admin.maintenance.rebuild_index`；`--wait` 轮询 `admin.jobs.diagnose` 直到 outbox 清空、`search_documents_reconcile = false` 且无排队/进行中的派生任务（默认超时 60 秒） |
+| `shiori approval request --action ACTION --params <JSON_OR_FILE> [--target-session ID] [--idempotency-key KEY]` / `list [--status ...] [--action ...] [--session ID] [--limit N] [--cursor C]` / `get --approval-id ID` / `decide --approval-id ID --decision approve\|deny [--reason TEXT] [--idempotency-key KEY]` / `execute --approval-id ID [--idempotency-key KEY]` / `revoke --approval-id ID [--reason TEXT] [--idempotency-key KEY]` / `policy get` / `policy set [--bulk-delete-threshold N] [--approval-ttl-seconds N] [--restricted-field-approval true\|false] [--max-pending-per-session N] [--idempotency-key KEY]` | `approval.request`（data 会话按动作权限）与 `admin.approval.*`（仅管理员通道）；`request` 输出审批 ID/状态/期限，`execute` 输出 `ApprovalExecuteResult`；数据会话读取审批列表/详情需管理员通道 |
+| `shiori backup create --destination DIR [--idempotency-key KEY]`（别名 `--dest`）/ `verify --path DIR` / `restore --backup-path DIR --target-path DIR [--expected-snapshot-sha256 HEX] [--idempotency-key KEY]`（别名 `--from`、`--to`、`--expected-sha256`） | `admin.backup.create/verify/restore`；restore 输出 `RestoreResult` 与是否需要重签会话/重建派生；不自动切换当前 Core 的库 |
+| `shiori maintenance rebuild-index [--scope all\|search] [--wait] [--timeout-seconds N] [--idempotency-key KEY]` | `admin.maintenance.rebuild_index`；`--wait` 轮询 `admin.jobs.diagnose` 直到 outbox 清空、`search_documents_reconcile = false` 且无排队/进行中的派生任务（默认超时 60 秒） |
 | `shiori job diagnose [--job-id ID] [--stale-after-seconds N] [--limit N]` | `admin.jobs.diagnose`；只读输出队列、outbox、reconcile、已注册任务类型、任务诊断与 findings |
-| `shiori core restart` | 读取当前 Core 的 `admin.server.info` 取得库路径与运行时目录；调用 `admin.shutdown` 等待端点消失后用同一 `shiori-core`（`SHIORI_CORE_BIN` 或同目录）以相同 `--library`/`--runtime-dir` 启动并等待就绪（默认 10 秒）；Core 未运行时退出码 1；重启期间不依赖 systemd |
-| `shiori core upgrade [--core-bin PATH]` | 新二进制取 `--core-bin`、`SHIORI_CORE_BIN` 或同目录 `shiori-core`；先按 restart 的方式停止旧 Core，再由新 Core 启动完成迁移前备份与向前迁移；等待就绪（默认 10 秒）；成功输出版本/schema 与迁移备份目录（如适用），失败输出新 Core 退出码与 `<library>/backups/` 下最近迁移备份目录并返回对应非零退出码。不自动回滚；不依赖 systemd |
+| `shiori core restart [--library DIR] [--timeout-seconds N]` | 读取当前 Core 的 `admin.server.info` 取得库路径与运行时目录；调用 `admin.shutdown` 等待端点消失后用同一 `shiori-core`（`SHIORI_CORE_BIN` 或同目录）以相同 `--library`/`--runtime-dir` 启动并等待就绪（默认 10 秒）；Core 未运行时退出码 1；重启期间不依赖 systemd |
+| `shiori core upgrade [--library DIR] [--core-bin PATH] [--timeout-seconds N]` | 新二进制取 `--core-bin`、`SHIORI_CORE_BIN` 或同目录 `shiori-core`；先按 restart 的方式停止旧 Core，再由新 Core 启动完成迁移前备份与向前迁移；等待就绪（默认 10 秒）；成功输出版本/schema 与迁移备份目录（如适用），失败输出新 Core 退出码与 `<library>/backups/` 下最近迁移备份目录并返回对应非零退出码。不自动回滚；不依赖 systemd |
+
+- **发布与版本校验脚本**：`node scripts/check-versions.mjs [--json]` 校验应用版本、契约与手册文头、schema 与工具面/Tauri 依赖对齐；`node scripts/package-release.mjs --target linux-x64|windows-x64 ...` 产出 `RELEASE.json`/`SHA256SUMS`/sidecar 并支持 `--verify`/`--extract-dir`；`node scripts/release-smoke.mjs --bin-dir DIR --platform linux|windows` 执行干净安装首搜冒烟（正式发布不得跳过 HTTP）；`scripts/package-arch.mjs` 负责 Arch 打包。安装/升级步骤在 `packaging/release/INSTALL.md`，发布记录与待填实测项在 `docs/release/v1.md`。
 
 - **退出码**：`0` 成功；`1` Core API 错误、操作失败、Core 未运行/等待超时或运行期错误；`2` 命令行语法/配置/参数错误（clap 错误、非法 `--listen`/`--allow-origin`、MCP 配置缺失等）；`shiori core start`/`restart`/`upgrade` 在 Core 子进程启动阶段失败时传播 Core 的启动退出码（`shiori-core`：`1` 内部错误、`2` 非法参数、`3` 已有实例、`4` 不支持的库 schema、`5` 权限、`6` 运行时/I/O）。已有 `core start`/`status`/`stop` 行为保持不变。
 - **迁移中断与旧 Core**：Core 启动在取得库锁后先备份权威数据库与 `library.json`，再在单一 SQLite 事务中执行全部待执行向前迁移；任一步失败整体回滚并保留备份。迁移过程中被中断后再次启动：旧 schema 未提交则重新生成备份并重试；若已在中断前提交则按 `schema_migrations` 前进并更新 `library.json`。旧 Core 打开高于自身支持的 schema 时以退出码 `4` 拒绝启动，不迁移也不写入；测试与验收需保留该行为。
-- **桌面端与发布**：桌面管理通道白名单需同步新增输出根、交付、审批、备份恢复、重建索引与诊断方法（`apps/desktop/src/core/methods.ts` 与 `src-tauri/src/lib.rs` 保持一致），前端增加审批页、输出根/交付展示、备份恢复与发布版本信息；发布工件与版本对齐见 §1“发布工件与冒烟”。
+- **桌面端与发布**：桌面管理通道白名单已同步新增输出根、交付、审批、备份恢复、重建索引与诊断方法（`apps/desktop/src/core/methods.ts` 与 `src-tauri/src/lib.rs` 保持一致），前端已增加审批页、输出根/审批策略/备份恢复设置、交付列表与导出/另存面板、索引重建与任务诊断；发布工件与版本对齐见 §1“发布工件与冒烟”及 `packaging/release/INSTALL.md`/`docs/release/v1.md`。
 
 ## 2. 第一版交付范围
 
@@ -83,12 +85,12 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 - 版本化帧结构、序列、带编号预览和切分确认；
 - 语义分析与画面文字 OCR 默认手动触发（OCR 默认禁用）。文本向量和视觉向量各自启用并授权后默认自动维护。四类任务都支持自动、手动和定时批量处理。手动批次支持按资产类型或 ID 清单预演和提交。UI 与 CLI 展示覆盖率、用量和待处理原因。
 - 文本/向量/视觉混合检索、帧级检索、视觉近似副本合并、可选多模态短名单重排、渐进式预览和评估集。
-- Tauri 2 UI 覆盖授权/撤销、活动与审计、导入与切分确认、预览、例外处理、审批、输出根/交付展示、备份恢复与发布信息；
+- Tauri 2 UI 覆盖授权/撤销、活动与审计、导入与切分确认、预览、例外处理、审批、输出根/审批策略/备份恢复设置、交付列表/导出/另存、索引重建与任务诊断；
 - 通过 GitHub Actions 产出 Linux、Windows 原生 release 工件（Core/CLI/MCP/桌面可执行文件、安装说明、`RELEASE.json`、`SHA256SUMS`；Linux `tar.gz`/Windows `zip`）、Arch Linux 的 `.pkg.tar.zst` 包，并在干净环境安装后执行首个搜索任务（Core+CLI+stdio/HTTP MCP）冒烟与归档。
 
 ## 3. 实施顺序
 
-每一行的前置列指向必须先具备的能力。试用版沿 0.1 至 1.2 顺序实施。v1 后可以并行推进检索、媒体与部署，阶段 7 合并验收全部成果。当前 0.1–2 与 3.1 已实现（阶段 1.3 验收记录见[验收与设计覆盖表](./handbook/04-acceptance.md#阶段-13-实测验收记录)，阶段 2 记录见[阶段 2 实测验收记录](./handbook/04-acceptance.md#阶段-2-实测验收记录)，阶段 3.1 记录见[阶段 3.1 实测验收记录](./handbook/04-acceptance.md#阶段-31-实测验收记录)，检索评估见[评估报告](./reports/v1-retrieval-eval.md)）；阶段 3.2 及之后尚未实施（3.2/3.3 契约已定稿，待按 Core API v0.21/MCP v0.16 实施与验收）。
+每一行的前置列指向必须先具备的能力。试用版沿 0.1 至 1.2 顺序实施。v1 后可以并行推进检索、媒体与部署，阶段 7 合并验收全部成果。当前 0.1–3.3 已实现（库 schema v14；阶段 1.3 记录见[验收与设计覆盖表](./handbook/04-acceptance.md#阶段-13-实测验收记录)，阶段 2 见[阶段 2 实测验收记录](./handbook/04-acceptance.md#阶段-2-实测验收记录)，阶段 3.1 见[阶段 3.1 实测验收记录](./handbook/04-acceptance.md#阶段-31-实测验收记录)，阶段 3.2 见[阶段 3.2 实测验收记录](./handbook/04-acceptance.md#阶段-32-实测验收记录)，阶段 3.3 见[阶段 3.3 实测验收记录](./handbook/04-acceptance.md#阶段-33-实测验收记录)，检索评估见[评估报告](./reports/v1-retrieval-eval.md)）；阶段 4.1 及之后尚未实施。阶段 3.2/3.3 记录已列出能力与自动测试入口，最终实测结果与发布证据待后续验收填写。
 
 | 阶段 | 前置 | 可复验的交付结果 | 实施步骤 |
 |---|---|---|---|
@@ -100,8 +102,8 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 | 1.3 | 1.2 | 完成全部首版帧模式和混合检索，通过 CLI 验证三种分析策略、预算与历史素材补算，实测多语言召回 | [混合检索](./handbook/02-v1.md#13-混合检索) |
 | 2 | 1.3 | 2 个元数据工具支持并发整理、字段策略和撤销。AI 可分批补标，桌面端可查看覆盖率和操作来源 | [元数据与监督](./handbook/02-v1.md#2-元数据与监督) |
 | 3.1 | 2 | 6 个内容工具覆盖导入、替换、帧结构、移动、删除和恢复 | [内容与生命周期](./handbook/02-v1.md#31-内容与生命周期) |
-| 3.2 | 3.1 | 受控导出补齐第 15 个工具，完成审批、拆分、备份和恢复演练 | [交付与运维](./handbook/02-v1.md#32-交付与运维) |
-| 3.3 | 3.2 | **v1** 可从试用库升级，Linux、Windows、Arch 交付物可安装复验 | [单机发布](./handbook/02-v1.md#33-单机发布) |
+| 3.2 | 3.1 | （已实现）受控导出补齐第 15 个工具，完成审批、拆分、备份和恢复演练 | [交付与运维](./handbook/02-v1.md#32-交付与运维) |
+| 3.3 | 3.2 | （已实现）**v1** 可从试用库升级，Linux、Windows、Arch 交付物可安装复验 | [单机发布](./handbook/02-v1.md#33-单机发布) |
 | 4.1 | 3.3 | 会话候选集、参考帧相似检索、任务取消与能力查询可用 | [连续选材](./handbook/03-full.md#41-连续选材) |
 | 4.2 | 3.3 | 本地、外部和混合模型能切换，权威数据及版本引用可复用 | [模型切换](./handbook/03-full.md#42-模型切换) |
 | 4.3 | 3.3 | 权利字段可审计，独立访问控制覆盖资源与字段的读取范围 | [权利与读取范围](./handbook/03-full.md#43-权利与读取范围) |
@@ -159,5 +161,6 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.16 | 2026-12-19 | 同步阶段 3.2/3.3 实现完成状态：顶部状态更新为 0.1–3.3 已实现（库 schema v14，Core API v0.22、MCP v0.17），§3 增加阶段 3.2/3.3 验收记录链接与状态备注；§1 发布工件与冒烟补充 `scripts/check-versions.mjs`、`package-release.mjs`、`release-smoke.mjs`、`INSTALL.md` 与 `docs/release/v1.md`；§1.3 CLI 运维命令按实际参数补充兼容别名（`--dest`、`--from`、`--to`、`--expected-sha256`）、幂等键、`--timeout-seconds`、`core restart/upgrade` 选项与发布脚本入口；桌面端管理能力按实际界面更新。 |
 | v0.15 | 2026-12-19 | 阶段 3.2/3.3 契约与发布约定：技术基线补充 MCP 回环 HTTP、release 工件与干净环境冒烟（Linux tar.gz/Windows zip、`RELEASE.json`、`SHA256SUMS`、Arch `.pkg.tar.zst`）、版本对齐、备份恢复与迁移中断/旧 Core 退出码 4；新增 §1.3 CLI 运维命令约定（输出根、导出/交付、另存、审批、备份恢复、索引重建、任务诊断、core restart/upgrade 与退出码）；交付范围补充审批、受控导出/另存、备份恢复、HTTP MCP 与发布工件；状态同步为 3.2/3.3 契约已定稿、待实现。 |
 | v0.14 | 2026-12-19 | 同步阶段 2/3.1 验收修复与状态说明（库 schema v13、Core API v0.20、MCP v0.15）。 |

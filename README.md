@@ -6,7 +6,7 @@ Shiori 是一个面向 AI 的资产存储、理解、检索与交付系统。
 
 Shiori 把资产的事实、内容、版本与权限集中在单一 Core 进程。AI 通过 MCP 操作资产库，人类通过桌面 UI 观察、授权、校验和处理例外。大部分时间由 AI 操作，Core、MCP 和后台任务在 UI 关闭时照常工作。
 
-> 当前已完成阶段 0.1–1.2（MVP 试用版）、阶段 1.3、阶段 2（元数据与监督）与阶段 3.1（内容与生命周期）：`docs/contracts/` 冻结 Core API（v0.19）与 MCP（v0.14）契约，`crates/shiori-api` 提供契约类型与客户端；`shiori-core` 提供常驻 daemon、权威存储/版本/权限/审计/outbox、导入/受控上传与预览、`single`/`grid`/`explicit`/`files` 帧模式与自动切分检测、模型分析调度/预算/覆盖（`semantic_analysis`、`text_embedding`、`visual_embedding`、`ocr` 与长序列语义分段/部分覆盖）、派生向量存储与读时查询向量、混合检索（查询理解、别名/软意图、词法/文本向量/视觉向量、帧级结果、视觉近似副本合并、确定性融合与可选多模态重排、集合/系列过滤、缺失字段键集翻页与扩展 facet）、元数据修订/字段策略/人工值保护/复核/回退、资产关系、标签归一化与自动晋升（含换版失效与按批回滚）、受控词表、集合、审计读取、`jobs.list`，以及内容与生命周期（`replace_content`、`set_frame_structure`、`frame_structure.detect`、`move`、`trash`/`restore`、`restore_version`、可调整回收站保留期与提前清除/GC）；库格式为 schema v12。`shiori` CLI 提供 Core/会话/导入根/导入/上传/预览/检索/分析/维护/资产内容/保留策略/元数据/集合/字段策略/标签晋升/受控词表/审计/任务查询命令，`crates/shiori-mcp` 提供独立 stdio MCP 适配器（6 个只读工具、2 个元数据写工具与 6 个内容写工具，共 14 个，按会话档位裁剪为 6/8/14）与预览/内容资源；桌面端为 Tauri 2 + Vue 3 界面（会话与授权、活动与审计、任务、导入与切分确认、整理、集合、分析进度、管理设置）。检索评估见[阶段 1.3c 评估报告](docs/reports/v1-retrieval-eval.md)。阶段 3.2 及之后的交付运维、单机发布与完整版能力尚未实现；系统设计见[设计书](docs/DESIGN.md)，技术选型与交付计划见[实现与交付计划](docs/IMPLEMENTATION.md)。
+> 当前已完成阶段 0.1–3.3（v1 单机版）：`docs/contracts/` 维护 Core API（v0.22）与 MCP（v0.17）契约；`crates/shiori-api` 提供契约类型与客户端；`shiori-core` 提供常驻 daemon、权威存储/版本/权限/审计/outbox、导入/受控上传与预览、`single`/`grid`/`explicit`/`files` 帧模式与自动切分检测、模型分析调度/预算/覆盖、派生向量与混合检索、元数据修订/字段策略/复核回退/集合/标签晋升/受控词表、内容与生命周期/保留策略，以及输出根/受控导出与另存、人工审批、备份校验与恢复、索引重建、任务诊断和 Core 重启/升级；库格式为 schema v14。`shiori` CLI 提供生命周期、会话、导入、上传、资产内容、检索、分析、维护、元数据、审计与任务查询，以及输出根/导出/另存/审批/备份恢复/索引重建/诊断/重启升级命令；`crates/shiori-mcp` 提供独立 stdio 与鉴权回环 HTTP 两种传输的 15 个工具（6 个只读、2 个元数据写与 7 个内容写，按会话档位裁剪为 6/8/15）与预览/内容资源；桌面端为 Tauri 2 + Vue 3 界面（会话与授权、审批、活动与审计、任务与交付、导入与切分确认、整理与导出/另存、集合、分析进度、索引重建与诊断、管理设置）。检索评估见[阶段 1.3c 评估报告](docs/reports/v1-retrieval-eval.md)，安装与升级说明见[INSTALL.md](packaging/release/INSTALL.md)，发布记录与待填实测项见[发布记录](docs/release/v1.md)。阶段 4.1 及之后的完整版能力尚未实现；系统设计见[设计书](docs/DESIGN.md)，技术选型与交付计划见[实现与交付计划](docs/IMPLEMENTATION.md)。
 
 ## 设计重点
 
@@ -40,15 +40,16 @@ AI 客户端 ──MCP──> MCP 适配器 ─┐
 ```text
 crates/
   shiori-api/    Core API 契约类型、协议信封与同步客户端
-  shiori-core/   Core 库与 shiori-core 常驻进程（库/运行目录、会话、权限、事件、样本、导入/上传/切分检测、分析调度、混合检索、内容与生命周期、保留策略、元数据/集合/策略/审计）
-  shiori-cli/    CLI 可执行文件 shiori（Core 生命周期、会话、导入根、导入、上传、资产内容、保留策略、预览、检索、分析、维护、元数据、集合与管理设置）
-  shiori-mcp/    MCP 适配器可执行文件 shiori-mcp（6 个只读工具、2 个元数据写工具、6 个内容写工具与 content/preview 资源）
+  shiori-core/   Core 库与 shiori-core 常驻进程（库/运行目录、会话、权限、事件、样本、导入/上传/切分检测、分析调度、混合检索、内容与生命周期、保留策略、元数据/集合/策略/审计、输出根/导出/另存/审批/备份恢复/索引维护与诊断）
+  shiori-cli/    CLI 可执行文件 shiori（Core 生命周期/重启/升级、会话、导入根、导入、上传、资产内容、保留策略、预览、检索、分析、维护、元数据、集合、策略、审计、输出根、导出、审批、备份与任务诊断）
+  shiori-mcp/    MCP 适配器可执行文件 shiori-mcp（stdio 与鉴权回环 HTTP；6 个只读工具、2 个元数据写工具、7 个内容写工具与 content/preview 资源）
 apps/desktop/    Tauri 2 + Vue 3 + TypeScript + Vite + Tailwind CSS + daisyUI 监督界面（pnpm）
 brand/           Shiori 书签图标、手写字标与组合预览
 packaging/arch/  Arch Linux / CachyOS 的 PKGBUILD 与桌面文件
-scripts/         仓库辅助脚本（Arch 打包入口等）
-docs/            系统设计、实现计划、接口契约（docs/contracts/）与评估报告（docs/reports/）
-.github/         CI 工作流
+packaging/release/ 安装与使用说明（INSTALL.md）
+scripts/         仓库辅助脚本（check-versions.mjs、package-arch.mjs、package-release.mjs、release-smoke.mjs）
+docs/            系统设计、实现计划、接口契约（docs/contracts/）、验收手册（docs/handbook/）、发布记录（docs/release/）与评估报告（docs/reports/）
+.github/         CI 工作流（Linux/Windows 构建、发布工件与冒烟、Arch 打包）
 ```
 
 ## 当前范围
@@ -61,8 +62,10 @@ docs/            系统设计、实现计划、接口契约（docs/contracts/）
 |---|---|
 | [docs/DESIGN.md](docs/DESIGN.md) | 系统设计基准：定位、架构、数据模型、帧与序列、三档能力、MCP 接口、检索与 AI 体验 |
 | [Core API 契约](docs/contracts/core-api.md) | Core 本地传输、鉴权、方法、错误码、存储/幂等语义、合成样本与预览指纹 |
-| [MCP 契约](docs/contracts/mcp.md) | MCP 适配器 stdio 行为、8 个工具 schema、工具可见性与 list_changed、资源 URI 与错误映射 |
+| [MCP 契约](docs/contracts/mcp.md) | MCP 适配器 stdio/HTTP 行为、15 个工具 schema、工具可见性与 list_changed、资源 URI 与错误映射 |
 | [实现与交付计划](docs/IMPLEMENTATION.md) | 技术基线、各阶段依赖、试用版至完整版的交付范围 |
+| [v1 安装与使用说明](packaging/release/INSTALL.md) | 发布工件校验、安装/升级/备份恢复、MCP 配置与已知限制 |
+| [v1 发布记录](docs/release/v1.md) | 版本/契约/工件对齐、干净环境冒烟、升级恢复演练与发布检查模板（实测发布时填写） |
 | [阶段 1.3c 混合检索评估报告](docs/reports/v1-retrieval-eval.md) | 词法基线与混合检索在冻结查询集上的指标、阈值断言、新鲜度验收与复现命令 |
 | 实施手册 | [MVP 试用版](docs/handbook/01-mvp.md) · [v1 单机版](docs/handbook/02-v1.md) · [扩展与协作](docs/handbook/03-full.md) · [验收与设计覆盖表](docs/handbook/04-acceptance.md) |
 | [AGENTS.md](AGENTS.md) | 仓库开发约定：工程设计边界、实现与测试、注释、临时文件、Git 约定 |
@@ -75,7 +78,7 @@ docs/            系统设计、实现计划、接口契约（docs/contracts/）
 sudo apt-get install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf
 ```
 
-已完成阶段 0.1–1.2（MVP 试用版：契约文档、`shiori-api` 类型/客户端、合成样本、入库与预览、只读检索与只读 MCP）、阶段 1.3（`single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖率、画面文字 OCR、长序列语义分段与部分覆盖、派生向量与读时查询向量、混合检索与查询理解/帧级结果/评估、索引消费暂停维护；详见[评估报告](docs/reports/v1-retrieval-eval.md)）、阶段 2（元数据写工具 `update_metadata`/`update_collections`、字段策略与人工值保护、复核与回退、集合、标签晋升与回滚、受控词表、审计读取、任务列表、集合/系列过滤与缺失字段键集翻页，以及桌面端监督界面）与阶段 3.1（受控上传会话、导入预演与自动切分检测、内容替换/帧结构更新/移动/删除恢复/历史版本恢复、保留期调整与提前清除/GC、MCP 14 个工具、CLI 内容/上传/保留命令，以及桌面导入与切分确认界面）。阶段 3.2 及之后的交付能力尚未实现。
+已完成阶段 0.1–1.2（MVP 试用版：契约文档、`shiori-api` 类型/客户端、合成样本、入库与预览、只读检索与只读 MCP）、阶段 1.3（`single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖率、画面文字 OCR、长序列语义分段与部分覆盖、派生向量与读时查询向量、混合检索与查询理解/帧级结果/评估、索引消费暂停维护；详见[评估报告](docs/reports/v1-retrieval-eval.md)）、阶段 2（元数据写工具 `update_metadata`/`update_collections`、字段策略与人工值保护、复核与回退、集合、标签晋升与回滚、受控词表、审计读取、任务列表、集合/系列过滤与缺失字段键集翻页，以及桌面端监督界面）、阶段 3.1（受控上传会话、导入预演与自动切分检测、内容替换/帧结构更新/移动/删除恢复/历史版本恢复、保留期调整与提前清除/GC、6 个 MCP 内容工具、CLI 内容/上传/保留命令，以及桌面导入与切分确认界面）、阶段 3.2（输出根与授权、受控导出/原子发布/交付记录、另存为新资产、人工审批、备份校验与恢复、索引重建、任务诊断、Core 重启升级与桌面管理界面）与阶段 3.3（MCP 回环 HTTP、版本对齐/发布打包/首搜冒烟脚本、CI 发布工件、安装说明与发布记录）；库 schema 为 v14，MCP 工具面为 15 个（6/8/15）。阶段 4.1 及之后的完整版能力尚未实现；Windows 原生运行、Arch 实机安装与最终发布实测结果以[发布记录](docs/release/v1.md)为准。
 
 ```bash
 # 启动库（默认后台运行，日志写入 <runtime>/core.log）
@@ -130,6 +133,39 @@ cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime retention set \
 cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime retention purge \
   --asset-id <asset-id> --dry-run --json
 
+# 输出根、受控导出、另存与人工审批（输出根与授权由管理员登记；导出/另存经管理通道示例）
+mkdir -p /tmp/shiori-output
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime output-root add \
+  --path /tmp/shiori-output --label demo --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime output-root grant \
+  --session-id <session-id> --root-id <root-id> --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime export create \
+  --root-id <root-id> --relative-dir burst \
+  --items '[{"asset_id":"<asset-id>"}]' --wait --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime export list --status delivered --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime asset save-as \
+  --asset-id <asset-id> --wait --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime approval policy get --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime approval list --status pending --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime approval decide \
+  --approval-id <approval-id> --decision approve --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime approval execute \
+  --approval-id <approval-id> --json
+
+# 备份、恢复、索引重建、任务诊断与 Core 重启/升级
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime backup create \
+  --destination /tmp/shiori-backup --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime backup verify \
+  --path /tmp/shiori-backup --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime backup restore \
+  --backup-path /tmp/shiori-backup --target-path /tmp/shiori-restored --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime maintenance rebuild-index \
+  --scope all --wait
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime job diagnose --json
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime core restart
+cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime core upgrade \
+  --core-bin <new-shiori-core-path>
+
 # 分析：配置模型 provider/预算/策略，批量提交与查看覆盖和用量
 cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime analysis provider set \
   --provider-id demo --endpoint http://127.0.0.1:8080 --model demo-model --version 1 \
@@ -154,10 +190,15 @@ cargo run -p shiori-cli -- --runtime-dir /tmp/shiori-runtime core stop
 # 前台直接运行 Core daemon
 cargo run -p shiori-core -- --library /tmp/shiori-library --runtime-dir /tmp/shiori-runtime
 
-# 用会话启动独立 stdio MCP 适配器：两项环境变量必需；read_only 会话暴露 6 个只读工具，metadata_write 暴露 8 个，full_content_write 暴露 14 个（含 update_metadata、update_collections 与 6 个内容写工具）与 content/preview 资源
+# 用会话启动独立 stdio MCP 适配器：两项环境变量必需；read_only 会话暴露 6 个只读工具，metadata_write 暴露 8 个，full_content_write 暴露 15 个（含 update_metadata、update_collections 与 7 个内容/交付工具，含 export_assets）与 content/preview 资源
 SHIORI_RUNTIME_DIR=/tmp/shiori-runtime \
 SHIORI_SESSION_TOKEN=<session-token> \
 cargo run -p shiori-mcp
+
+# 鉴权回环 HTTP MCP（仅字面量回环地址；token 只从环境变量读取）
+SHIORI_SESSION_TOKEN=<session-token> \
+cargo run -p shiori-mcp -- http --runtime-dir /tmp/shiori-runtime \
+  --listen 127.0.0.1:0 --allow-origin http://localhost:1420 --ready-file /tmp/shiori-runtime/mcp-ready.json
 
 # 安装前端依赖并启动 Tauri 窗口
 pnpm --dir apps/desktop install
@@ -173,7 +214,20 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 pnpm --dir apps/desktop tauri build --debug --no-bundle
+node scripts/check-versions.mjs --json
 ```
+
+发布工件与校验（需要 Node.js 24；实际发布结果记录在[发布记录](docs/release/v1.md)）：
+
+```bash
+# 打包 Linux/Windows 工件（需先完成对应 release 构建；工件包含 RELEASE.json、SHA256SUMS 与 INSTALL.md）
+node scripts/package-release.mjs --target linux-x64 --bin-dir target/release --out-dir dist --json
+node scripts/package-release.mjs --verify dist --extract-dir /tmp/shiori-release --json
+# 在干净解压目录执行首个搜索任务冒烟（Core+CLI+stdio/HTTP MCP）
+node scripts/release-smoke.mjs --bin-dir /tmp/shiori-release --platform linux --output smoke-linux-x64.json
+```
+
+安装、升级、备份恢复与 MCP 配置见 [packaging/release/INSTALL.md](packaging/release/INSTALL.md)；CI 的 Linux/Windows 原生 `release`/`release-smoke` 与 Arch 容器任务定义在 [.github/workflows/ci.yml](.github/workflows/ci.yml)。
 
 ## Arch / CachyOS 打包
 

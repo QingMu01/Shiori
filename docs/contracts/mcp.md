@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.16 |
+| 版本 | v0.17 |
 | 日期 | 2026-12-19 |
-| 状态 | 接口真源（阶段 1.2、1.3a–1.3d、阶段 2、阶段 3.1 与阶段 3.2 `export_assets`、回环 HTTP 定稿；工具表覆盖 6 个只读工具、2 个元数据写工具与 7 个内容工具，共 15 个） |
-| 设计依据 | [设计书 v0.15](../DESIGN.md) · [Core API 契约](./core-api.md) v0.21 |
+| 状态 | 接口真源（阶段 1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 `export_assets` 与阶段 3.3 回环 HTTP 均已实现，底层 Core API 库 schema v14；工具表覆盖 6 个只读工具、2 个元数据写工具与 7 个内容工具，共 15 个） |
+| 设计依据 | [设计书 v0.15](../DESIGN.md) · [Core API 契约](./core-api.md) v0.22 |
 | 实现位置 | `crates/shiori-mcp`（MCP 适配器，独立进程；15 个工具） |
 
 本文定义 MCP 适配器与 AI 客户端之间的协议、启动配置、本机 stdio 与鉴权回环 HTTP 传输、`initialize`/`tools/list`/`tools/call`/`resources/list`/`resources/read` 行为、15 个工具 schema、资源 URI 与错误映射。底层请求/响应字段以 [Core API 契约](./core-api.md) 和 `crates/shiori-api` 为准。
@@ -921,6 +921,7 @@
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.17 | 2026-12-19 | 同步实现状态为阶段 3.2/3.3 已实现（15 个工具、`shiori-mcp http` 回环 HTTP、审批字段透传与发布集成），引用 Core API v0.22；工具 schema、参数与错误语义无变化。 |
 | v0.16 | 2026-12-19 | 阶段 3.2/3.3 契约：新增第 15 个工具 `export_assets`（映射 `assets.export`，schema/`ExportSubmitResult` 文本摘要/`get_job` 的 `export_assets` 摘要；工具可见性 6/8/15）；`update_metadata` 与 `delete_assets` 增加可选 `approval_id`（受限字段与批量删除审批绑定重试，旧客户端兼容），删除审批提示/工具错误透传；`initialize` 指令更新；新增本机鉴权回环 HTTP 传输（`shiori-mcp http`、仅字面量回环 IP、token 仅环境变量、ready-file、Host/Origin/鉴权/`Content-Type`/`Accept`/4 MiB 校验、单对象/batch≤32、202/JSON/SSE 响应规则、无 GET/DELETE 端点），stdio 保持兼容并共享 Server 状态；新增 §8 HTTP 矩阵测试要求；补充资源读取/限流/隐藏工具在 HTTP 下的行为。 |
 | v0.15 | 2026-12-19 | 同步 Core API v0.20 验收缺陷修复：`import_assets` 直接提交保留预检失败项并在 `get_job` 结果中按原始索引列出（混合时任务 `partial`、计数与进度对应全部清单项；排队响应形状不变）；`update_metadata` 的 `dry_run` 逐项模拟与正式提交一致；`import_assets`/`update_metadata`/`move_assets`/`restore_assets` 的预演顺序行为与 Core API §6.3/§8.8/§8.9/§8.29 同步。工具 schema 与档位可见性（6/8/14）无变化。 |
 | v0.14 | 2026-12-19 | 阶段 3.1 内容与生命周期：新增 `import_assets`（`dry_run` 预演/直接提交/草稿提交、导入根与一次性上传会话）、`replace_asset_content`（`root_id`/`upload_id`、`frame_structure` 或 `reuse_frame_structure` 校验）、`set_frame_structure`（预演 diff 与新版本）、`move_assets`（批量位置、冲突与 `expected_placement`）、`delete_assets`（移入回收站）与 `restore_assets`（恢复、位置冲突可指定 `placement`）；工具可见性按档位为 6/8/14（`export_assets` 待 3.2 补齐为 6/8/15）；所有内容工具经 Core 复验并支持逐项结果与幂等键。 |

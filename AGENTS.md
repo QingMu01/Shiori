@@ -2,7 +2,7 @@
 
 Shiori 是面向 AI 的本地资产库：Core 持有唯一权威，AI 通过 MCP 操作资产库，人类通过 UI 观察、授权和例外处理。实现使用 Rust 与 Tauri 2，目标平台为 Linux 和 Windows。
 
-当前已交付阶段 0.1–1.2（MVP 试用版）、阶段 1.3、阶段 2（元数据与监督）与阶段 3.1（内容与生命周期）：阶段 0.1–0.3 的契约文档、`shiori-api`、合成样本与 Core 权威存储/版本/权限/会话/任务/审计/事件/幂等/outbox，阶段 1.1 的入库与预览，阶段 1.2 的只读检索与独立 `shiori-mcp` 适配器，阶段 1.3 的 `single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖率、画面文字 OCR 与长序列语义分段/部分覆盖、索引消费暂停与分析派发解耦的维护开关、派生向量存储/读时查询向量与混合检索，以及阶段 2 的元数据写工具（`update_metadata`/`update_collections`）、字段策略、人工值保护、复核与回退、集合、标签归一化与自动晋升/换版失效/按批回滚、受控词表、审计读取、任务列表、检索集合/系列过滤与缺失字段键集翻页/扩展 facet、分析批次与覆盖率集合范围，阶段 3.1 的受控上传会话、导入预演/切分确认与自动帧结构检测、替换内容与帧结构版本更新、位置移动、删除/恢复、历史版本恢复、可调整回收站保留期与提前清除/GC、6 个 MCP 内容写工具、CLI 内容/上传/保留命令和桌面导入切分界面，以及 Tauri 2 + Vue 3 桌面界面均已实现；`shiori` CLI 提供 Core 生命周期、会话、导入根、导入、上传、预览、检索、分析、维护、资产内容、保留策略、元数据、集合、字段策略、标签晋升、受控词表、审计与任务查询命令。阶段 3.2 及之后的交付运维、发布与完整版能力尚未实现，与文末“当前实现状态”一致。开始工作前先阅读：
+当前已交付阶段 0.1–3.3（v1 单机版实现）：阶段 0.1–0.3 的契约文档、`shiori-api`、合成样本与 Core 权威存储/版本/权限/会话/任务/审计/事件/幂等/outbox，阶段 1.1 的入库与预览，阶段 1.2 的只读检索与独立 `shiori-mcp` 适配器，阶段 1.3 的 `single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖率、画面文字 OCR 与长序列语义分段/部分覆盖、索引消费暂停与分析派发解耦的维护开关、派生向量存储/读时查询向量与混合检索，阶段 2 的元数据写工具（`update_metadata`/`update_collections`）、字段策略、人工值保护、复核与回退、集合、标签归一化与自动晋升/换版失效/按批回滚、受控词表、审计读取、任务列表、检索集合/系列过滤与缺失字段键集翻页/扩展 facet、分析批次与覆盖率集合范围，阶段 3.1 的受控上传会话、导入预演/切分确认与自动帧结构检测、替换内容与帧结构版本更新、位置移动、删除/恢复、历史版本恢复、可调整回收站保留期与提前清除/GC、6 个 MCP 内容写工具、CLI 内容/上传/保留命令和桌面导入切分界面，阶段 3.2 的输出根与会话输出范围、受控导出/交付记录/原子发布、另存为新资产、人工审批与策略门控/绑定重试、备份创建/校验/恢复到新库路径、索引重建、任务诊断、Core 重启/升级，以及阶段 3.3 的 MCP 鉴权回环 HTTP、版本对齐/发布打包/干净安装首搜冒烟脚本、CI 发布工件、安装说明和发布记录均已实现；库 schema 为 v14，`shiori-mcp` 暴露 15 个工具（6 个只读、2 个元数据写与 7 个内容写，按档位可见 6/8/15）并支持 stdio 与回环 HTTP，`shiori` CLI 提供 Core 生命周期/重启/升级、会话、导入根、导入、上传、预览、检索、分析、维护、资产内容、保留策略、元数据、集合、字段策略、标签晋升、受控词表、审计、任务查询、输出根、导出/交付、另存、审批、备份与任务诊断命令，桌面端为 Tauri 2 + Vue 3 监督界面。阶段 4.1 及之后的完整版能力尚未实现，与文末“当前实现状态”一致。开始工作前先阅读：
 
 - [docs/DESIGN.md](docs/DESIGN.md)：系统设计基准。
 - [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)：技术基线、第一版交付范围、暂缓能力、实施顺序与验收条件。
@@ -16,16 +16,17 @@ Cargo.toml
 Cargo.lock
 crates/
   shiori-api/       Core API 契约类型、协议信封与同步客户端（不依赖 Core）
-  shiori-core/      Core 库（shiori_core）与 shiori-core 常驻进程；含库/运行目录、会话、权限、事件、导入与预览、分析调度、混合检索与样本模块
-  shiori-cli/       CLI 可执行文件 shiori（Core 生命周期、会话、导入根、导入、上传、资产内容、保留策略、预览、检索、分析、维护、元数据、集合、策略、受控词表、审计与任务查询）
-  shiori-mcp/       MCP 适配器可执行文件 shiori-mcp（stdio，6 个只读工具、2 个元数据写工具、6 个内容写工具与资源读取）
+  shiori-core/      Core 库（shiori_core）与 shiori-core 常驻进程；含库/运行目录、会话、权限、事件、导入与预览、分析调度、混合检索、内容与生命周期、输出根/导出/另存、审批、备份恢复、索引维护/诊断与样本模块
+  shiori-cli/       CLI 可执行文件 shiori（Core 生命周期/重启/升级、会话、导入根、导入、上传、资产内容、保留策略、预览、检索、分析、维护、元数据、集合、策略、受控词表、审计、任务查询、输出根、导出、审批与备份）
+  shiori-mcp/       MCP 适配器可执行文件 shiori-mcp（stdio 与鉴权回环 HTTP，6 个只读工具、2 个元数据写工具、7 个内容写工具与资源读取）
 apps/desktop/
   src/              Vue 3 + TypeScript + Vite + Tailwind CSS 4 + daisyUI 5 前端
   src-tauri/        Tauri 2 应用（根 Cargo workspace 成员）
   package.json
   pnpm-lock.yaml
 packaging/arch/     Arch Linux / CachyOS 的 PKGBUILD 与桌面文件
-scripts/            仓库辅助脚本（Arch 打包入口等）
+packaging/release/  发布安装与使用说明（INSTALL.md）
+scripts/            仓库辅助脚本（check-versions.mjs、package-arch.mjs、package-release.mjs、release-smoke.mjs）
 .github/workflows/ci.yml
 docs/
   DESIGN.md
@@ -38,6 +39,8 @@ docs/
     02-v1.md
     03-full.md
     04-acceptance.md
+  release/
+    v1.md
   reports/
     v1-retrieval-eval.md
 ```
@@ -78,6 +81,7 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 - Asset 身份稳定；Version 不可变；Blob 按 SHA-256 内容寻址且不可变。
 - 源文件、FrameMap、Sequence 或播放语义的任何变化都产生新 Version，即使 Blob 相同；元数据变化只递增元数据修订历史。
 - 删除默认进入回收站；回收站保留 7 天，到期由保留策略任务物理清除；物理内容只在无引用、保留期满足且事务确认后由 GC 清除。
+- 备份是带规范化清单的自包含目录（一致 SQLite 快照、`library.json` 与未清除资产引用的 Blob），备份期间保护快照引用不被 GC/物理清除；恢复只写入全新目标库路径、不替换运行中的库，保留库 ID 与权威内容，撤销旧会话需重签、清空幂等与派生数据并把未完成任务/交付标为失败；启动时先备份后单事务向前迁移，高于支持的 schema 退出码 `4`。
 - 元数据只有一套权威模型。Core 从内容计算的技术事实、权限、生命周期、审计不能被 `metadata_write` 修改。
 - 机器分析结果先进入派生层；标题、摘要等主描述字段由显式写入产生；低风险标签可按可配置策略自动晋升，并记录来源、可回滚。
 - 字段级写入策略独立于三档能力；访问控制不依赖普通元数据。第一版不实现集合/字段级 ACL。
@@ -96,7 +100,9 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 - Collection 和 Tag 是元数据，不参与访问控制。Placement 属于内容位置，修改需要内容能力。
 - 每次 MCP 调用都在 Core 中校验档位、范围、资源状态和字段策略；`tools/list` 过滤只影响上下文。
 - MCP 只提供任务级工具，不提供 shell、SQL、任意文件路径或管理员能力。工具参数有类型和 schema，错误带稳定错误码。
-- 导入只接受受控上传会话或白名单根目录；导出只写会话中由人类授权的输出根。
+- 导入只接受受控上传会话或白名单根目录；导出只写会话中由人类授权的输出根，并采用全有或全无原子发布与版本化交付记录。
+- 超出授权或策略阈值的操作（提档、输出范围变更、受限字段写入、超阈值批量删除、管理员输出根调整与提前清除）经人工审批；AI 不能批准，审批绑定主体、参数、目标与预览摘要及有效期，执行前复核并一次性消耗。
+- MCP 同时提供本机 stdio 与鉴权回环 HTTP；HTTP 只绑定字面量回环地址并校验 Host/Origin/Bearer token 与媒体类型，不提供远程访问或 GET/DELETE 会话端点。
 - 首版工具面见设计书第 7 节；增删工具、改变参数或错误语义前先更新设计书和契约。
 - 第一版暂缓：会话候选集、参考帧相似检索（`find_similar`）、具体权利/合规字段。未更新设计书和实现计划前，不要将这些能力加入 v1。
 
@@ -135,6 +141,8 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
   ```
 
   `PKGBUILD` 的 `pkgver` 以 `apps/desktop/package.json` 为准，版本变化后由该脚本同步。
+
+- 发布与版本校验使用 Node 24 脚本（不依赖外部 tar/zip 包）：`node scripts/check-versions.mjs --json` 对齐应用版本、契约/手册文头、库 schema、MCP 工具面与 Tauri 依赖 major/minor；`scripts/package-release.mjs` 打包/校验/解包 Linux `tar.gz` 与 Windows `zip` 工件；`scripts/release-smoke.mjs` 在干净目录执行首个搜索任务冒烟（含 stdio 与回环 HTTP MCP）。发布记录模板在 `docs/release/v1.md`，安装说明在 `packaging/release/INSTALL.md`；未执行的平台或模型不得标记为已验证。
 
 - Core 写命令必须实现幂等和必要的版本前置检查；批量操作支持 `dry_run` 和逐项结果；长任务返回 job id。
 - 多行写、审计和 outbox 同事务；SQL 使用参数绑定。不要在持有数据库事务或全局锁时做解码、转码、模型调用或外部进程调用。
@@ -179,8 +187,21 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 
 - 内容写工具与 Core 方法：`assets.replace_content`、`assets.set_frame_structure`（预演差异与新 `structure_update` 版本）、`assets.move`（位置唯一性与 `expected_placement`）、`assets.trash`/`assets.restore`（位置冲突与可选恢复位置）、`assets.restore_version`（历史版本恢复为新 `restore` 版本）；`assets.frame_structure.detect`（同级图集描述 + 透明投影/间隙/周期候选 + `single` 回退）。
 - 受控上传与保留：`admin.upload_session.create/list/put/seal/cancel`（绑定会话/目标的一次性分块上传与清理）、`admin.retention.get/set/purge`（可调整回收站保留期、重算截止时间、管理员提前清除与 GC 审计）；导入预演支持 `upload_id`、条目 `placement` 与预览底色/列数。
-- MCP 与 CLI：`shiori-mcp` 暴露 14 个工具（6 只读 + 2 元数据写 + 6 内容写，按档位为 6/8/14）；CLI 增加 `upload`、`asset get/detect/replace-content/set-frame-structure/restore-version/move/trash/restore` 与 `retention get/set/purge`。
-- 桌面端：新增“导入与切分”视图（自动检测候选、可修正帧结构/序列、棋盘格/浅色/深色草稿预览、槽位/帧条与播放模拟、提交导入任务），整理页支持移动、移入回收站、按 ID 恢复与历史版本恢复，管理设置增加保留策略与提前清除。阶段 3.2 的受控导出、审批、备份恢复与单机发布尚未实现，后续按 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) 推进。
+- MCP 与 CLI：阶段 3.1 时 `shiori-mcp` 暴露 14 个工具（6 只读 + 2 元数据写 + 6 内容写，按档位为 6/8/14；阶段 3.2/3.3 已扩展为 15 个，见下）；CLI 增加 `upload`、`asset get/detect/replace-content/set-frame-structure/restore-version/move/trash/restore` 与 `retention get/set/purge`。
+- 桌面端：新增“导入与切分”视图（自动检测候选、可修正帧结构/序列、棋盘格/浅色/深色草稿预览、槽位/帧条与播放模拟、提交导入任务），整理页支持移动、移入回收站、按 ID 恢复与历史版本恢复，管理设置增加保留策略与提前清除。
+
+阶段 3.2 已实现（交付与运维，库 schema v14）：
+
+- 输出根与导出：`admin.output_root.*`（登记/列表/移除/授权/撤销、路径与重叠校验、会话输出范围）、`assets.export`（异步任务、输出根授权、全有或全无暂存与原子发布、`shiori-export-frames` v1、版本化 `ExportManifest`、崩溃恢复、`deliveries.list/get` 交付记录、GC 清理导出暂存）；`assets.save_as`（按序列/帧/全部另存为新资产，来源版本/派生记录/`derived_from` 关系与 Blob 复用）。
+- 审批与策略：`approval.request` 与 `admin.approval.*`（策略、动作与 `preview_snapshot`/摘要、请求复用与待审上限、状态机/惰性过期、批准/拒绝/执行/撤销、提档/输出范围/受限字段/批量删除/管理员清除集成、绑定请求的 `approval_id` 重试与一次性消耗）。
+- 备份、恢复与运维：`admin.backup.create/verify/restore`（自包含备份清单、快照 Blob 保护、只读校验、恢复到新目标路径、低 schema 向前迁移、撤销会话、清派生/草稿/上传会话、失败未完成任务与交付、恢复审计与重建标记）、`admin.maintenance.rebuild_index`（`all`/`search` scope）、`admin.jobs.diagnose`（队列/outbox/reconcile/findings）、`shiori core restart`/`core upgrade`（停止旧 Core、启动新二进制、迁移备份与就绪等待、失败输出退出码与最近迁移备份）。
+- CLI 与桌面端：CLI 增加 `output-root`、`export`、`asset save-as`、`approval`、`backup`、`maintenance rebuild-index`、`job diagnose`、`core restart/upgrade`（含备份兼容别名）；桌面新增审批页、输出根/审批策略/备份恢复设置、交付列表、导出/另存面板、索引重建与任务诊断；管理通道方法白名单同步。
+
+阶段 3.3 已实现（单机发布）：
+
+- MCP 回环 HTTP：`shiori-mcp http --runtime-dir DIR --listen IP:PORT [--allow-origin ORIGIN]... [--ready-file FILE]`；仅字面量回环 IP、token 仅环境变量、Host/Origin/Authorization/`Content-Type`/`Accept`/4 MiB 校验、JSON-RPC 单对象或 batch≤32、SSE 通知、无 GET/DELETE 端，与 stdio 共享同一工具面与 Server 状态（15 个工具，档位 6/8/15）。
+- 发布脚本与文档：`scripts/check-versions.mjs` 校验版本/契约/schema/工具面/Tauri 对齐；`scripts/package-release.mjs` 构建 `tar.gz`/`zip` 工件（`RELEASE.json`、`SHA256SUMS`、`INSTALL.md`、桌面资源）并 `--verify`/`--extract-dir`；`scripts/release-smoke.mjs` 执行干净安装首搜冒烟（stdio 与 HTTP MCP）；CI 配置 Linux/Windows 原生 `release`/`release-smoke` 矩阵与 Arch 容器打包/安装冒烟，并上传工件；`packaging/release/INSTALL.md` 与 `docs/release/v1.md` 记录安装、升级、恢复与待填发布验收。
+- 当前限制：Windows 原生运行、Arch 实机安装与最终发布实测结果以 `docs/release/v1.md` 为准（待发布验收填写，未执行前不标记为已验证）；阶段 4.1 及以后完整版能力尚未实现。
 
 ## Git 约定
 
