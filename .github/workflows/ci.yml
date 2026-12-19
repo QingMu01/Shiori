@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -13,6 +14,7 @@ jobs:
   build:
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -48,6 +50,12 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm --dir apps/desktop install --frozen-lockfile
 
+      - name: Check versions
+        run: node scripts/check-versions.mjs
+
+      - name: Test frontend
+        run: pnpm --dir apps/desktop test
+
       - name: Build frontend
         run: pnpm --dir apps/desktop build
 
@@ -63,16 +71,131 @@ jobs:
       - name: Build desktop app
         run: pnpm --dir apps/desktop tauri build --debug --no-bundle
 
-  arch-package:
-    name: Arch package
-    runs-on: ubuntu-latest
+  release:
+    name: Release artifacts (${{ matrix.target }})
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x64
+          - os: windows-latest
+            target: windows-x64
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.28.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf
+
+      - name: Install frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Check versions
+        run: node scripts/check-versions.mjs
+
+      - name: Build frontend
+        run: pnpm --dir apps/desktop build
+
+      - name: Build Core, CLI and MCP (release)
+        run: cargo build --release --locked -p shiori-core -p shiori-cli -p shiori-mcp
+
+      - name: Build desktop app (release)
+        run: pnpm --dir apps/desktop tauri build --no-bundle
+
+      - name: Package release archive
+        run: node scripts/package-release.mjs --target ${{ matrix.target }} --bin-dir target/release --out-dir dist --commit ${{ github.sha }}
+
+      - name: Verify release archive
+        run: node scripts/package-release.mjs --verify dist --json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shiori-${{ matrix.target }}
+          path: dist/shiori-*
+          if-no-files-found: error
+          retention-days: 14
+
+  release-smoke:
+    name: Release smoke (${{ matrix.target }})
+    needs: release
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x64
+            platform: linux
+          - os: windows-latest
+            target: windows-x64
+            platform: windows
 
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.ref }}
 
-      - name: Build .pkg.tar.zst in Arch container
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shiori-${{ matrix.target }}
+          path: downloaded
+
+      - name: Verify archive and extract to clean directory
+        run: node scripts/package-release.mjs --verify downloaded --extract-dir extracted
+
+      - name: Run clean-install smoke
+        run: node scripts/release-smoke.mjs --bin-dir extracted --platform ${{ matrix.platform }} --output smoke-${{ matrix.target }}.json
+
+      - name: Upload smoke summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ matrix.target }}
+          path: smoke-${{ matrix.target }}.json
+          if-no-files-found: error
+          retention-days: 14
+
+  arch-package:
+    name: Arch package
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+
+      - name: Build, install and smoke-test .pkg.tar.zst in Arch container
         run: |
           mkdir -p artifacts
           docker run --rm \
@@ -82,16 +205,29 @@ jobs:
               set -euxo pipefail
               pacman -Syu --noconfirm
               pacman -S --noconfirm --needed \
-                rust nodejs pnpm pkgconf webkit2gtk-4.1 gtk3 librsvg ca-certificates
+                rust nodejs pnpm pkgconf webkit2gtk-4.1 gtk3 librsvg ca-certificates \
+                glibc gcc-libs glib2 gdk-pixbuf2 cairo dbus libsoup3
               useradd -m builder
               cp -a /src /build
               chown -R builder:builder /build
-              su - builder -c "cd /build && node scripts/package-arch.mjs"
-              install -m 0644 /build/target/release/bundle/arch/*.pkg.tar.zst /out/
+              su - builder -c "cd /build && node scripts/check-versions.mjs && node scripts/package-arch.mjs"
+              PACKAGE=$(ls /build/target/release/bundle/arch/*.pkg.tar.zst | head -n 1)
+              pacman -U --noconfirm "$PACKAGE"
+              pacman -Ql shiori | tee /out/arch-filelist.txt
+              test -x /usr/bin/shiori
+              test -x /usr/bin/shiori-core
+              test -x /usr/bin/shiori-mcp
+              test -x /usr/bin/shiori-desktop
+              test -f /usr/share/applications/shiori.desktop
+              find /usr/share/icons/hicolor -path "*/apps/shiori.png" | grep .
+              cp "$PACKAGE" /out/
+              (cd /out && sha256sum "$(basename "$PACKAGE")" > "$(basename "$PACKAGE").sha256")
+              node /build/scripts/release-smoke.mjs --bin-dir /usr/bin --platform linux --timeout-seconds 120 --output /out/arch-smoke.json
             '
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: shiori-arch-package
-          path: artifacts/*.pkg.tar.zst
+          path: artifacts/*
           if-no-files-found: error

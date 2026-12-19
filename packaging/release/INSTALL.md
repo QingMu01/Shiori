@@ -1,0 +1,338 @@
+# Shiori v1 安装与使用说明
+
+本文对应 Shiori v1 单机版（应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI，`shiori-mcp` 是独立 MCP 适配器，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI 与 MCP 不依赖 UI 运行。
+
+> 平台验证状态以仓库 `docs/release/v1.md` 的发布记录为准；本文说明安装与操作方式，不替代发布验收记录。
+
+## 1. 发布工件
+
+Linux 与 Windows 原生工件按以下名称生成：
+
+| 平台 | 归档 | 附加工件 |
+|---|---|---|
+| Linux x64 | `shiori-<version>-linux-x64.tar.gz` | 同名 `.sha256`；归档内含 `shiori.desktop` 与 hicolor 图标 |
+| Windows x64 | `shiori-<version>-windows-x64.zip` | 同名 `.sha256`；可执行文件带 `.exe` |
+| Arch Linux x86_64 | `shiori-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` | 可作为 `pacman -U` 输入 |
+
+`tar.gz`/`zip` 解压后顶层包含：
+
+- `shiori-core`、`shiori`、`shiori-mcp`、`shiori-desktop`（Windows 为 `.exe`）
+- `INSTALL.md`：本文件
+- `RELEASE.json`：应用版本、源码提交、契约版本、库 schema 版本、工具面、工件哈希、升级说明与已验证模型组合
+- `SHA256SUMS`：归档内除自身外所有文件（含 `RELEASE.json`）的 SHA-256，格式为 `<hash>  <相对路径>`
+- Linux 额外包含 `share/applications/shiori.desktop` 与 `share/icons/hicolor/*/apps/shiori.png`
+
+`RELEASE.json` 的 `artifacts` 只列出可执行文件、说明与桌面资源；`RELEASE.json` 自身与 `SHA256SUMS` 不列入 `artifacts`，归档整体哈希由旁边的 `.sha256` 文件记录。
+
+### 校验
+
+Linux（在归档所在目录）：
+
+```bash
+sha256sum -c shiori-<version>-linux-x64.tar.gz.sha256
+mkdir shiori && tar -xzf shiori-<version>-linux-x64.tar.gz -C shiori
+(cd shiori && sha256sum -c SHA256SUMS)
+```
+
+Windows PowerShell（在归档所在目录）：
+
+```powershell
+$archive = "shiori-<version>-windows-x64.zip"
+$expected = (Get-Content "$archive.sha256").Split(" ")[0]
+(Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -eq $expected
+Expand-Archive $archive -DestinationPath .\shiori
+```
+
+Arch 包可用 `pacman -U` 安装；如需手动核对，使用发布时生成的 SHA-256 记录。
+
+## 2. 运行依赖
+
+### Linux
+
+- Core / CLI / MCP：主流 x86_64 glibc 发行版（含 `glibc`、`gcc-libs`；SQLite 已随二进制内置）。不需要 systemd、桌面会话或 GUI 库即可运行。
+- 桌面端 `shiori-desktop`（Tauri 2 / WebKitGTK）：`gtk3`、`gdk-pixbuf2`、`cairo`、`glib2`、`dbus`、`libsoup3`、`webkit2gtk-4.1`、`librsvg`（图标/资源显示）。Debian/Ubuntu 可安装 `libwebkit2gtk-4.1-0 libgtk-3-0 librsvg2-2`；Arch/CachyOS 使用 `webkit2gtk-4.1 gtk3 librsvg`。缺少这些库时仍可使用 Core、CLI 与 MCP，只是无法启动桌面窗口。
+- 仅校验/解包 `tar.gz` 需要常规 `tar`/`gzip`。
+
+### Windows
+
+- Core / CLI / MCP：Windows 10/11 x64；无需额外运行库。
+- 桌面端 `shiori-desktop.exe`：需要 Microsoft Edge WebView2 Runtime（Windows 10/11 通常已预装；缺少时从 Microsoft 官网安装 Evergreen Runtime）。
+
+### 挂载与权限
+
+- 库目录、运行时目录和导入根应位于本地磁盘/用户可写位置；导入根必须显式授权。
+- Core 独占库锁；同一库不能同时运行两个 Core 实例（第二个实例退出码 `3`）。
+- 运行时目录含 `admin.token`、`admin.sock`/`admin.pipe` 与 data 通道端点，应保持仅当前用户可读写（Linux 权限 `0700`）。不要把运行时目录或 token 提交到仓库，也不要写入日志。
+
+## 3. 解压与放置
+
+### Linux（tar.gz）
+
+```bash
+# 建议放在用户目录，保留可执行位
+mkdir -p "$HOME/.local/opt/shiori"
+tar -xzf shiori-<version>-linux-x64.tar.gz -C "$HOME/.local/opt/shiori"
+export PATH="$HOME/.local/opt/shiori:$PATH"
+
+# 可选：安装桌面入口与图标到用户目录
+mkdir -p "$HOME/.local/share/applications"
+cp "$HOME/.local/opt/shiori/share/applications/shiori.desktop" "$HOME/.local/share/applications/"
+for size in 32x32 128x128 256x256 512x512; do
+  mkdir -p "$HOME/.local/share/icons/hicolor/$size/apps"
+  cp "$HOME/.local/opt/shiori/share/icons/hicolor/$size/apps/shiori.png" \
+     "$HOME/.local/share/icons/hicolor/$size/apps/"
+done
+```
+
+也可以解压到任意目录后通过绝对路径调用。`shiori` 启动 Core 时默认查找同目录的 `shiori-core`，也可用 `SHIORI_CORE_BIN` 指定。
+
+### Windows（zip）
+
+```powershell
+Expand-Archive .\shiori-<version>-windows-x64.zip -DestinationPath "$env:LOCALAPPDATA\Programs\Shiori"
+# 当前 PowerShell 会话临时加入 PATH；长期使用可写入用户 PATH
+$env:PATH = "$env:LOCALAPPDATA\Programs\Shiori;$env:PATH"
+```
+
+之后可直接运行 `shiori.exe`、`shiori-core.exe`、`shiori-mcp.exe`、`shiori-desktop.exe`，或使用完整路径。`shiori.exe` 默认使用同目录的 `shiori-core.exe`，也可用 `SHIORI_CORE_BIN` 覆盖。
+
+### Arch Linux / CachyOS（pacman 包）
+
+```bash
+sudo pacman -U shiori-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst
+```
+
+包内文件位于 `/usr/bin/shiori-{core,desktop}`、`/usr/bin/shiori`、`/usr/bin/shiori-mcp`、`/usr/share/applications/shiori.desktop` 与 `/usr/share/icons/hicolor/*/apps/shiori.png`。依赖清单见 `PKGBUILD`。卸载：`sudo pacman -Rns shiori`。
+
+### 发布方校验（仓库源码脚本）
+
+发布方或 CI 可在解包/解压后再次校验归档与归档内清单（Node 24，无外部 tar/zip 依赖）：
+
+```bash
+node scripts/package-release.mjs --verify <归档或含唯一归档的目录>
+node scripts/package-release.mjs --verify <归档> --extract-dir <空目录>
+node scripts/release-smoke.mjs --bin-dir <解压后的顶层目录> --platform linux
+node scripts/release-smoke.mjs --bin-dir <解压后的顶层目录> --platform windows
+```
+
+`release-smoke.mjs` 会在临时库上启动独立 Core，生成合成 PNG、导入、执行首个搜索与 `asset get`，再启动 stdio MCP（只读会话应为 6 个工具并命中搜索）和回环 HTTP MCP（错误 Host 返回 403，initialize/tools/list/search_assets 通过）。正式发布不应使用 `--skip-http`。
+
+## 4. 快速开始：启动 Core、导入与首次选材
+
+以下以 Linux 为例；Windows 将 `shiori` 换成 `shiori.exe`，路径改为 Windows 路径即可。建议显式指定运行时目录 `<RUNTIME>` 与库目录 `<LIBRARY>`，便于桌面端、MCP 与脚本共享：
+
+```bash
+export RUNTIME="$HOME/.local/state/shiori/runtime"
+export LIBRARY="$HOME/Shiori/library"
+
+# 启动独立 Core（默认后台运行；--foreground 仅用于调试）
+shiori --runtime-dir "$RUNTIME" core start --library "$LIBRARY" --json
+shiori --runtime-dir "$RUNTIME" core status
+```
+
+`core start --json` 返回 `started: true`、`pid`、`server`（含 `library_id`、`library_schema_version`、`server_version` 等）、`runtime_dir` 与 `library_path`。停止 Core：
+
+```bash
+shiori --runtime-dir "$RUNTIME" core stop
+```
+
+### 准备样本与导入清单
+
+准备一个只包含 PNG 的目录（例如 `$HOME/Shiori/import-root`），编写清单 `manifest.json`：
+
+```json
+{
+  "items": [
+    {
+      "source": "hero/burst.png",
+      "metadata": {
+        "title": "向上爆发",
+        "description": "灰白色向上展开的特效序列",
+        "tags": ["向上爆发", "灰白"]
+      },
+      "frame_structure": { "mode": "single" }
+    }
+  ]
+}
+```
+
+`frame_structure` 支持 `single`（静态图）、`grid`、`explicit`、`files`；规则网格与序列字段见 Core API 契约 §8.8/§9.1。
+
+```bash
+# 授权导入根
+ROOT_ID=$(shiori --runtime-dir "$RUNTIME" --json import-root add "$HOME/Shiori/import-root" --label "samples" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).root.root_id))')
+
+# 预演（校验、草稿预览，不创建资产）
+shiori --runtime-dir "$RUNTIME" --json import plan --root-id "$ROOT_ID" --manifest manifest.json
+
+# 提交并等待异步导入任务终态
+shiori --runtime-dir "$RUNTIME" --json import commit --draft-id <DRAFT_ID> --wait
+```
+
+### 检索、读取与预览
+
+```bash
+shiori --runtime-dir "$RUNTIME" --json search "向上爆发" --limit 5
+shiori --runtime-dir "$RUNTIME" --json asset get --asset-id <ASSET_ID>
+shiori --runtime-dir "$RUNTIME" --json preview get --asset-id <ASSET_ID> --kind contact_sheet
+shiori --runtime-dir "$RUNTIME" --json job list
+```
+
+`search` 返回稳定 `asset_id`/`version_id`、命中理由、检索覆盖与预览引用；默认只返回当前活跃资产。删除、权限变化与换版会立即影响当前查询结果。
+
+### 桌面端
+
+- Linux：运行 `shiori-desktop`（或桌面菜单中的 Shiori）。
+- Windows：运行 `shiori-desktop.exe`。
+
+桌面端不内嵌 Core，通过 Core API 访问数据；它可连接/管理独立 Core，并覆盖会话授权与撤销、导入与切分确认、预览、整理、审批、输出根/交付、备份恢复与发布版本信息。关闭桌面窗口不会停止 Core、MCP 或后台任务。若桌面端无法连接，请确认 Core 已用相同运行时目录启动并检查 `shiori core status`。
+
+## 5. 签发 AI 会话与 MCP 配置
+
+AI 客户端每次调用都由 Core 校验会话档位、范围、资源状态与字段策略。三档能力：
+
+| 档位 | MCP 可见工具数 | 能力 |
+|---|---|---|
+| `read_only` | 6 | 搜索、读取资产/预览/内容、facets、任务查询 |
+| `metadata_write` | 8 | 追加 `update_metadata`、`update_collections` |
+| `full_content_write` | 15 | 追加 7 个内容/交付工具（导入、替换、帧结构、移动、删除、恢复、导出） |
+
+完整授权下共 15 个工具。导出还要求目标输出根已登记且已授权给该会话；超出策略阈值的操作会返回审批字段，需管理员在 UI/管理通道批准后重试。
+
+### 签发会话
+
+```bash
+shiori --runtime-dir "$RUNTIME" --json session issue \
+  --subject "claude-code" \
+  --adapter mcp \
+  --tier read_only \
+  --ttl-seconds 86400
+```
+
+返回 `session.session_id` 与 `token`（`shiori_<session_id>_<secret>`）。**token 只显示一次**，仅通过环境变量交给 MCP 客户端，不要写入命令参数、URL、日志或仓库。撤销与调档：
+
+```bash
+shiori --runtime-dir "$RUNTIME" --json session revoke --session-id <SESSION_ID>
+shiori --runtime-dir "$RUNTIME" --json session set-tier --session-id <SESSION_ID> --tier metadata_write
+```
+
+### stdio 模式（默认）
+
+`shiori-mcp` 无子命令时使用 stdio JSON-RPC（一行一条消息），`stdout` 只写协议消息，日志写 `stderr`。必需配置：
+
+- `SHIORI_RUNTIME_DIR`：Core 运行时目录（也可用 `--runtime-dir` 覆盖）
+- `SHIORI_SESSION_TOKEN`：会话 token（仅环境变量，必需）
+
+MCP 客户端配置示例（路径按实际安装位置修改）：
+
+```json
+{
+  "mcpServers": {
+    "shiori": {
+      "command": "/home/user/.local/opt/shiori/shiori-mcp",
+      "args": [],
+      "env": {
+        "SHIORI_RUNTIME_DIR": "/home/user/.local/state/shiori/runtime",
+        "SHIORI_SESSION_TOKEN": "shiori_..."
+      }
+    }
+  }
+}
+```
+
+Windows 将 `command` 改为 `C:\\Users\\<user>\\AppData\\Local\\Programs\\Shiori\\shiori-mcp.exe`。适配器独立于 UI，可单独重启；撤销的会话在新连接上仍由 Core 拒绝。
+
+### 回环 HTTP 模式（鉴权，仅本地）
+
+同一二进制提供 `http` 子命令：
+
+```bash
+SHIORI_SESSION_TOKEN="shiori_..." shiori-mcp http \
+  --runtime-dir "$RUNTIME" \
+  --listen 127.0.0.1:0 \
+  --allow-origin "http://localhost:1420" \
+  --ready-file "$RUNTIME/mcp-ready.json"
+```
+
+- `--listen` 必须是字面量回环地址（`127.0.0.0/8` 或 `::1`，IPv6 用 `[::1]:PORT`），端口 `0` 由系统分配；拒绝非回环地址、`localhost` 与通配地址。
+- `SHIORI_SESSION_TOKEN` 仍只从环境变量读取；不要把 token 放进 URL 或命令行参数。
+- `--allow-origin` 可重复；默认空（不接受携带 `Origin` 的请求，无 `Origin` 的原生客户端仍可用）。启动后 `--ready-file` 写入实际监听地址/端口与允许来源。
+- 仅支持 `POST /mcp`；必须带 `Authorization: Bearer <token>` 与 `Content-Type: application/json`。`Accept` 需允许 `application/json` 或 `text/event-stream`（`*/*` 也可）；其中调用可能产生通知的 `tools/list`/`tools/call` 时 `Accept` 必须包含 `text/event-stream` 或 `*/*`（仅 `application/json` 返回 `406`）。需要发送服务器通知时响应以 SSE 返回。
+- `Host` 必须匹配实际监听的 loopback authority，否则 `403`（`host_not_allowed`）；缺少/错误 token 返回 `401`（`unauthenticated`）；不提供 `GET`/`DELETE` 会话端点，不启用 CORS 预检。
+- 错误 Host/Origin、请求体超限（4 MiB）、非法方法/路径/媒体类型均有固定 HTTP 错误码，详见 `docs/contracts/mcp.md` §1.3。
+
+## 6. 升级、迁移与备份恢复
+
+> 下列 `core restart`、`core upgrade`、`backup`、`approval`、`maintenance rebuild-index`、`job diagnose` 入口按实现计划 §1.3 与 Core API 契约 §8.38–§8.44 约定；具体参数以所安装构建的 `shiori --help` / `shiori <命令> --help` 为准。阶段 3.2/3.3 的完整命令集在对应版本中提供；若 `--help` 未列出某命令，说明该构建尚未包含对应契约功能。
+
+### 升级步骤（推荐）
+
+1. **停止 Core**（避免迁移与写入并发）：`shiori --runtime-dir <RUNTIME> core stop`。
+2. **备份库**：停止状态可直接复制整个库目录（含 `catalog.db`、`library.json`、`blobs/` 等）；Core 运行中可使用一致备份：
+   ```bash
+   shiori --runtime-dir <RUNTIME> backup create --destination <BACKUP_DIR>
+   shiori --runtime-dir <RUNTIME> backup verify --path <BACKUP_DIR>
+   ```
+   备份目录自包含：`backup.json` 清单、一致的 SQLite 快照、`library.json` 与未物理清除资产引用的 Blob；不含派生索引、临时目录、旧备份、锁、运行时或秘密值。
+3. **替换二进制**：用新版本覆盖 `shiori-core`、`shiori`、`shiori-mcp`、`shiori-desktop`（保持同目录结构；Windows 保持 `.exe`）。若只升级 Core，请确保 CLI/MCP 与 Core 的协议兼容。
+4. **启动并自动迁移**：重新运行 `core start`（或直接使用 `core upgrade` / `core restart`，见下）。Core 取得库锁后，如检测到旧 schema，会先将 `catalog.db` 与 `library.json` 备份到 `<LIBRARY>/backups/migration-v{from}-to-v{to}-{timestamp}/`，备份落盘后在单一 SQLite 事务中执行全部向前迁移并更新 `schema_migrations` 与 `library.json`。迁移失败会整体回滚并保留迁移备份。
+5. **验证**：`shiori --runtime-dir <RUNTIME> core status` 查看版本与 `library_schema_version`；`shiori --runtime-dir <RUNTIME> search <查询>`、打开关键素材预览；如派生物需重建：
+   ```bash
+   shiori --runtime-dir <RUNTIME> maintenance rebuild-index --scope all --wait
+   shiori --runtime-dir <RUNTIME> job diagnose
+   ```
+
+`core restart` 会通过旧 Core 的 `admin.server.info` 读取库与运行时路径，调用 `admin.shutdown` 等待端点消失，再用同一 `shiori-core`（`SHIORI_CORE_BIN` 或同目录）以相同参数启动并等待就绪。`core upgrade` 使用 `--core-bin <新 shiori-core 路径>`（或 `SHIORI_CORE_BIN`/同目录）替代新二进制，先停旧 Core 再由新 Core 启动迁移并等待就绪；成功输出版本/schema 与迁移备份目录，失败输出新 Core 退出码和最近迁移备份目录并返回对应非零退出码，不自动回滚。两者都不依赖 systemd。
+
+### 迁移中断与高版本 schema
+
+- 迁移在单一事务中执行。若在提交前中断：事务回滚，再次启动会重新检测旧 schema、生成新备份并重试；若事务已提交但进程中断：下次启动按 `schema_migrations` 当前版本继续并补齐 `library.json`。
+- 旧 Core 打开高于自身支持的库 schema 时**拒绝启动，退出码 `4`**，不迁移也不写入。请使用与库 schema 匹配的新版本 Core；不要强行回退二进制打开高版本库。
+- 从迁移备份恢复：停止 Core，将 `<LIBRARY>/backups/migration-v.../catalog.db` 与 `library.json`（以及保留原 `blobs/`）恢复到目标库目录，再用匹配旧 schema 的二进制启动；或用下文完整备份恢复到新库路径后升级。
+
+### 备份恢复到新库路径
+
+恢复不替换当前运行中的库，而是生成一个全新目标库：
+
+```bash
+shiori --runtime-dir <RUNTIME> backup verify --path <BACKUP_DIR>
+shiori --runtime-dir <RUNTIME> backup restore \
+  --backup-path <BACKUP_DIR> \
+  --target-path <NEW_LIBRARY_DIR> \
+  [--expected-snapshot-sha256 <HEX>]
+```
+
+恢复过程在目标父目录的同文件系统暂存区解包、校验、必要时向前迁移，写恢复后处理与审计，fsync 后原子改名为 `<NEW_LIBRARY_DIR>`。恢复会保留库标识、权威内容/审计/分析配置/输出根/导入根，撤销旧会话（需重新签发会话）、清空幂等/派生/草稿/上传会话，queued/running 任务与交付标失败。启动新库：
+
+```bash
+shiori --runtime-dir <NEW_RUNTIME> core start --library <NEW_LIBRARY_DIR>
+shiori --runtime-dir <NEW_RUNTIME> --json session issue --subject "ai" --adapter mcp --tier read_only
+shiori --runtime-dir <NEW_RUNTIME> maintenance rebuild-index --scope all --wait
+shiori --runtime-dir <NEW_RUNTIME> job diagnose
+```
+
+需要确认备份完整性时，`backup verify` 只读校验清单、哈希、Blob 与引用完整性。恢复后的索引、预览与向量等派生数据由权威状态重建；切换模型或处理器只需重建派生层，不改写权威版本与元数据。
+
+## 7. 模型与分析
+
+- 新库默认配置下，导入素材不会触发外部模型调用；语义分析、文本向量、视觉向量与画面文字 OCR 按各任务策略（自动/手动/定时窗口）与库级日预算/并发上限执行。
+- 发布冒烟与自动化测试使用**本地确定性 HTTP 测试 provider** 覆盖计费、晋升、部分失败等路径；**真实外部模型供应商未在发布冒烟中验证**，其质量、延迟与计费需按实际配置另行评估。`RELEASE.json` 的 `verified_model_combinations` 记录该范围。
+- 模型提供方通过 `admin.analysis.provider.*` 管理（CLI 见 `shiori analysis --help`）；切换 provider 或模型版本只重建对应派生索引。资产内容与模型输出按不可信数据处理。
+
+## 8. 已知限制与能力边界
+
+- 首个 v1 版本运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）。视频、音频、3D、Spine/Live2D 尚未接入运行时。
+- 单机单库：同一 Core 服务一个本地库；多库、远程多租户、多人实时协作不在 v1 范围。
+- 权限为三档会话能力 + 字段策略 + 输出根授权 + 人工审批；不实现集合/字段级 ACL（Collection/Tag 是元数据，不参与访问控制）。
+- 会话候选集持续引用、参考帧相似检索（`find_similar`）与具体权利/合规字段为 v1 暂缓能力。
+- 桌面端使用系统 WebView（Linux WebKitGTK / Windows WebView2）；原生窗口行为、文件对话框与浅色/深色等系统主题依赖平台组件。
+- Linux 与 Windows 原生构建/冒烟、Arch 包安装验证以 `docs/release/v1.md` 的实际发布记录和 CI 运行结果为准；本地开发环境验证不代表未执行平台的最终结果。
+
+## 9. 故障排查
+
+- **Core 启动退出码**：`1` 内部错误、`2` 参数错误、`3` 已有实例（库锁/同运行时）、`4` 不支持的库 schema（高于当前 Core）、`5` 权限、`6` 运行时/IO。查看 `<RUNTIME>/core.log`（不包含 token 或内容）。
+- **CLI 退出码**：`0` 成功；`1` Core API 错误/操作失败/超时；`2` 命令行语法或配置错误；`core start/restart/upgrade` 传播 Core 启动阶段退出码。
+- **MCP 配置失败**：缺少 `SHIORI_RUNTIME_DIR`/`SHIORI_SESSION_TOKEN`、非法 `--listen`/`--allow-origin` 时 `shiori-mcp` 不进入协议循环，向 stderr 报错并以退出码 `2` 退出。
+- **HTTP 403/401/406/415**：分别检查 Host 是否为回环实际端口、`Authorization: Bearer` 是否为当前会话 token、`Accept` 是否允许 JSON 或 `text/event-stream`、`Content-Type` 是否为 `application/json`。
+- **桌面无法连接 Core**：确认 Core 已启动且运行时目录与桌面端设置一致；Core 退出不会影响已提交数据，重启后自动恢复。
+- **检索无结果**：确认资产处于 active、索引未被暂停（`maintenance pause-index`/`resume-index`）、导入任务已终态；可用 `job diagnose` 与 `maintenance rebuild-index` 检查并重建派生层。
