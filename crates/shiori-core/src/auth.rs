@@ -125,6 +125,8 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.maintenance.gc"
         | "admin.maintenance.pause_derived"
         | "admin.maintenance.resume_derived"
+        | "admin.maintenance.pause_index"
+        | "admin.maintenance.resume_index"
         | "admin.analysis.provider.set"
         | "admin.analysis.provider.remove"
         | "admin.analysis.settings.set"
@@ -246,6 +248,8 @@ mod tests {
             "admin.maintenance.gc",
             "admin.maintenance.pause_derived",
             "admin.maintenance.resume_derived",
+            "admin.maintenance.pause_index",
+            "admin.maintenance.resume_index",
             "admin.analysis.provider.set",
             "admin.analysis.provider.list",
             "admin.analysis.provider.remove",

@@ -10,6 +10,7 @@ use rusqlite::{Connection, params};
 use serde_json::Value;
 use shiori_api::{
     ApiError, DerivedMaintenanceResult, GcParams, GcResult, IDEMPOTENCY_RETENTION_SECONDS,
+    IndexMaintenanceResult,
 };
 
 use crate::blob;
@@ -32,6 +33,56 @@ pub(crate) struct GcOutcome {
     pub removed_tmp_files: u64,
 }
 
+#[derive(Clone, Copy)]
+enum MaintenanceSwitch {
+    Derived,
+    Index,
+}
+
+impl MaintenanceSwitch {
+    fn setting_key(self) -> &'static str {
+        match self {
+            MaintenanceSwitch::Derived => "derived_paused",
+            MaintenanceSwitch::Index => "index_paused",
+        }
+    }
+
+    fn method(self, paused: bool) -> &'static str {
+        match (self, paused) {
+            (MaintenanceSwitch::Derived, true) => "admin.maintenance.pause_derived",
+            (MaintenanceSwitch::Derived, false) => "admin.maintenance.resume_derived",
+            (MaintenanceSwitch::Index, true) => "admin.maintenance.pause_index",
+            (MaintenanceSwitch::Index, false) => "admin.maintenance.resume_index",
+        }
+    }
+
+    fn resource(self) -> &'static str {
+        match self {
+            MaintenanceSwitch::Derived => "maintenance:derived",
+            MaintenanceSwitch::Index => "maintenance:index",
+        }
+    }
+
+    fn result(self, paused: bool) -> Result<Value, ApiError> {
+        match self {
+            MaintenanceSwitch::Derived => {
+                let result = DerivedMaintenanceResult {
+                    derived_paused: paused,
+                };
+                serde_json::to_value(&result)
+                    .map_err(|error| db::internal_error("result encode", error))
+            }
+            MaintenanceSwitch::Index => {
+                let result = IndexMaintenanceResult {
+                    index_paused: paused,
+                };
+                serde_json::to_value(&result)
+                    .map_err(|error| db::internal_error("result encode", error))
+            }
+        }
+    }
+}
+
 pub(crate) fn pause_or_resume(
     state: &CoreState,
     auth: &AuthContext,
@@ -40,25 +91,69 @@ pub(crate) fn pause_or_resume(
     idempotency_key: Option<&str>,
     request_id: &str,
 ) -> (Result<Value, ApiError>, bool) {
-    match pause_or_resume_inner(state, auth, paused, values, idempotency_key, request_id) {
-        Ok(value) => (Ok(value), true),
-        Err(error) => (Err(error), false),
-    }
+    pause_or_resume_switch(
+        state,
+        auth,
+        MaintenanceSwitch::Derived,
+        paused,
+        values,
+        idempotency_key,
+        request_id,
+    )
 }
 
-fn pause_or_resume_inner(
+pub(crate) fn pause_or_resume_index(
     state: &CoreState,
     auth: &AuthContext,
     paused: bool,
     values: &Value,
     idempotency_key: Option<&str>,
     request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    pause_or_resume_switch(
+        state,
+        auth,
+        MaintenanceSwitch::Index,
+        paused,
+        values,
+        idempotency_key,
+        request_id,
+    )
+}
+
+fn pause_or_resume_switch(
+    state: &CoreState,
+    auth: &AuthContext,
+    switch: MaintenanceSwitch,
+    paused: bool,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match pause_or_resume_switch_inner(
+        state,
+        auth,
+        switch,
+        paused,
+        values,
+        idempotency_key,
+        request_id,
+    ) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn pause_or_resume_switch_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    switch: MaintenanceSwitch,
+    paused: bool,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
 ) -> Result<Value, ApiError> {
-    let method = if paused {
-        "admin.maintenance.pause_derived"
-    } else {
-        "admin.maintenance.resume_derived"
-    };
+    let method = switch.method(paused);
     params::check_known_keys(values, &[], "maintenance params")?;
     let now = now_epoch();
     let now_text = now_rfc3339();
@@ -72,26 +167,29 @@ fn pause_or_resume_inner(
         db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
-    store::set_setting(&tx, "derived_paused", if paused { "true" } else { "false" })?;
-    let resource = "maintenance:derived";
+    store::set_setting(
+        &tx,
+        switch.setting_key(),
+        if paused { "true" } else { "false" },
+    )?;
+    let detail = match switch {
+        MaintenanceSwitch::Derived => serde_json::json!({ "derived_paused": paused }),
+        MaintenanceSwitch::Index => serde_json::json!({ "index_paused": paused }),
+    };
     store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
             request_id,
             method,
-            Some(resource),
+            Some(switch.resource()),
             "ok",
             None,
-            serde_json::json!({ "derived_paused": paused }),
+            detail,
         ),
     )
     .map_err(|error| db::internal_error("audit insert", error))?;
-    let result = DerivedMaintenanceResult {
-        derived_paused: paused,
-    };
-    let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+    let value = switch.result(paused)?;
     if let Some(key) = idempotency_key {
         store::record_idempotency(
             &tx,
@@ -107,7 +205,9 @@ fn pause_or_resume_inner(
     fault::trigger("tx.after_authority_writes_before_commit");
     db::map_db("transaction commit", tx.commit())?;
     drop(conn);
-    crate::analysis::mark_analysis_dirty();
+    if matches!(switch, MaintenanceSwitch::Derived) {
+        crate::analysis::mark_analysis_dirty();
+    }
     fault::trigger("response.after_commit_before_send");
     Ok(value)
 }

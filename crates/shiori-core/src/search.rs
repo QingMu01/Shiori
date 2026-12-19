@@ -43,6 +43,9 @@ const ROUTE_TOP_K_MIN: usize = 20;
 const ROUTE_TOP_K_MAX: usize = 200;
 const MAX_INLINE_PREVIEW_BASE64_BYTES: usize = 16 * 1024 * 1024;
 const LOW_CONFIDENCE_SCORE: i64 = 500;
+const LOW_CONFIDENCE_FUSED_SCORE: f64 = 0.025;
+const LOW_CONFIDENCE_EVIDENCE_SCORE: f64 = 0.30;
+const LOW_CONFIDENCE_VECTOR_SIMILARITY: f64 = 0.35;
 const MISSING_FIELD_NAMES: &[&str] = &[
     "title",
     "summary",
@@ -89,7 +92,7 @@ impl AliasGroup {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct LexicalDoc {
     filename: String,
     title: String,
@@ -101,6 +104,7 @@ struct LexicalDoc {
     semantic_description: String,
     semantic_tags: Vec<String>,
     semantic_scenes: Vec<String>,
+    ocr: Vec<analysis::OcrTextEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -175,6 +179,7 @@ struct Snapshot {
     total_active: u64,
     lexical_indexed: u64,
     semantic_indexed: u64,
+    semantic_partial: u64,
     derived_features_indexed: u64,
     text_vector_indexed: u64,
     visual_vector_indexed: u64,
@@ -190,6 +195,7 @@ struct IndexedSearchDoc {
     doc: LexicalDoc,
     aliases_json: String,
     semantic_json: String,
+    ocr_json: String,
 }
 
 fn canonical_json_opt(raw: &str) -> String {
@@ -263,7 +269,33 @@ fn build_lexical_doc(
         semantic_description: String::new(),
         semantic_tags: Vec::new(),
         semantic_scenes: Vec::new(),
+        ocr: Vec::new(),
     }
+}
+
+fn apply_ocr_to_doc(mut doc: LexicalDoc, ocr: &[analysis::OcrTextEntry]) -> LexicalDoc {
+    doc.ocr = ocr.to_vec();
+    doc
+}
+
+fn ocr_doc_json(entries: &[analysis::OcrTextEntry]) -> Result<String, ApiError> {
+    let payload: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            let mut object = json!({
+                "frame_key": entry.frame_key,
+                "region": entry.region,
+                "text": entry.text,
+            });
+            if let Some(confidence) = entry.confidence
+                && let Some(target) = object.as_object_mut()
+            {
+                target.insert("confidence".to_string(), json!(confidence));
+            }
+            object
+        })
+        .collect();
+    Ok(store::canonical_json(&Value::Array(payload)))
 }
 
 fn apply_semantic_to_doc(
@@ -438,12 +470,13 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         String,
         String,
         String,
+        String,
     )> = {
         let mut statement = db::map_db(
             "search documents prepare",
             conn.prepare(
                 "SELECT asset_id, version_id, metadata_revision, filename, title, summary,
-                        description, tags_json, aliases_json, semantic_json
+                        description, tags_json, aliases_json, semantic_json, ocr_json
                  FROM search_documents ORDER BY asset_id ASC",
             ),
         )?;
@@ -460,6 +493,7 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
                     row.get(7)?,
                     row.get(8)?,
                     row.get(9)?,
+                    row.get(10)?,
                 ))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
@@ -478,6 +512,7 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         tags_json,
         aliases_json,
         semantic_json,
+        ocr_json,
     ) in index_rows
     {
         let tags: Vec<String> = serde_json::from_str(&tags_json)
@@ -500,9 +535,11 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
                     semantic_description: String::new(),
                     semantic_tags: Vec::new(),
                     semantic_scenes: Vec::new(),
+                    ocr: Vec::new(),
                 },
                 aliases_json,
                 semantic_json,
+                ocr_json,
             },
         );
     }
@@ -525,6 +562,7 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
     let mut candidates = Vec::with_capacity(asset_ids.len());
     let mut lexical_indexed = 0u64;
     let mut semantic_indexed = 0u64;
+    let mut semantic_partial = 0u64;
     let mut derived_features_indexed = 0u64;
     let mut text_vector_indexed = 0u64;
     let mut visual_vector_indexed = 0u64;
@@ -544,12 +582,17 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         let filename = primary_filename(&version);
         let authoritative_doc = build_lexical_doc(filename, &asset.metadata, &aliases);
         let semantic = analysis::current_semantic_evidence(conn, &asset_id, &version)?;
-        if semantic.is_some() {
+        if let Some(evidence) = &semantic {
             semantic_indexed += 1;
+            if !evidence.coverage_complete {
+                semantic_partial += 1;
+            }
         }
+        let ocr_entries = analysis::current_ocr_entries(conn, &asset_id, &version)?;
         let expected_aliases_json = serde_json::to_string(&authoritative_doc.aliases)
             .map_err(|error| db::internal_error("search aliases encode", error))?;
         let expected_semantic_json = semantic_doc_json(semantic.as_ref())?;
+        let expected_ocr_json = ocr_doc_json(&ocr_entries)?;
         let mut fresh_index = false;
         let base_doc = match index_docs.get(&asset_id) {
             Some(indexed)
@@ -563,14 +606,19 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
                     && canonical_json_opt(&indexed.aliases_json)
                         == canonical_json_opt(&expected_aliases_json)
                     && canonical_json_opt(&indexed.semantic_json)
-                        == canonical_json_opt(&expected_semantic_json) =>
+                        == canonical_json_opt(&expected_semantic_json)
+                    && canonical_json_opt(&indexed.ocr_json)
+                        == canonical_json_opt(&expected_ocr_json) =>
             {
                 fresh_index = true;
                 indexed.doc.clone()
             }
             _ => authoritative_doc.clone(),
         };
-        let doc = apply_semantic_to_doc(base_doc, semantic.as_ref());
+        let doc = apply_ocr_to_doc(
+            apply_semantic_to_doc(base_doc, semantic.as_ref()),
+            &ocr_entries,
+        );
         if fresh_index {
             lexical_indexed += 1;
         }
@@ -644,6 +692,7 @@ fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         total_active,
         lexical_indexed,
         semantic_indexed,
+        semantic_partial,
         derived_features_indexed,
         text_vector_indexed,
         visual_vector_indexed,
@@ -1370,6 +1419,8 @@ fn evaluate_lexical(
         ),
     ];
     let mut matched: Vec<Option<Vec<String>>> = vec![None; fields.len()];
+    let mut ocr_matched: Vec<Vec<String>> = vec![Vec::new(); doc.ocr.len()];
+    let mut ocr_scores: Vec<i64> = vec![0; doc.ocr.len()];
     let mut score: i64 = 0;
     for unit in &units {
         for (index, (_, field_text, weight, _)) in fields.iter().enumerate() {
@@ -1382,6 +1433,22 @@ fn evaluate_lexical(
                     if !entry.contains(&unit.needle) && entry.len() < 3 {
                         entry.push(unit.needle.clone());
                     }
+                }
+            }
+        }
+        for (ocr_index, entry) in doc.ocr.iter().enumerate() {
+            let field_text = normalize_text(&entry.text);
+            if field_text.is_empty() {
+                continue;
+            }
+            if field_text.contains(&unit.needle) {
+                let occurrences = field_text.matches(&unit.needle).count() as i64;
+                let entry_score = 7 * unit.factor + occurrences.min(4) * 7 * 10;
+                score += entry_score;
+                ocr_scores[ocr_index] += entry_score;
+                let entry = &mut ocr_matched[ocr_index];
+                if !entry.contains(&unit.needle) && entry.len() < 3 {
+                    entry.push(unit.needle.clone());
                 }
             }
         }
@@ -1400,6 +1467,49 @@ fn evaluate_lexical(
                 detail: format!("{} matches {}", field_name, needles.join(", ")),
             });
         }
+    }
+    let mut ocr_order: Vec<usize> = (0..doc.ocr.len())
+        .filter(|index| !ocr_matched[*index].is_empty())
+        .collect();
+    ocr_order.sort_by(|left, right| {
+        ocr_scores[*right]
+            .cmp(&ocr_scores[*left])
+            .then_with(|| doc.ocr[*left].frame_key.cmp(&doc.ocr[*right].frame_key))
+            .then_with(|| doc.ocr[*left].region.y.cmp(&doc.ocr[*right].region.y))
+            .then_with(|| doc.ocr[*left].region.x.cmp(&doc.ocr[*right].region.x))
+            .then_with(|| {
+                doc.ocr[*left]
+                    .region
+                    .width
+                    .cmp(&doc.ocr[*right].region.width)
+            })
+            .then_with(|| {
+                doc.ocr[*left]
+                    .region
+                    .height
+                    .cmp(&doc.ocr[*right].region.height)
+            })
+    });
+    for ocr_index in ocr_order.into_iter().take(32) {
+        let needles = &ocr_matched[ocr_index];
+        let entry = &doc.ocr[ocr_index];
+        let region = entry.region;
+        reasons.push(HitReason {
+            kind: HitReasonKind::Lexical,
+            field: format!(
+                "ocr:{}@{},{},{},{}",
+                entry.frame_key, region.x, region.y, region.width, region.height
+            ),
+            detail: format!(
+                "ocr frame {} region ({},{},{},{}) matches {}",
+                entry.frame_key,
+                region.x,
+                region.y,
+                region.width,
+                region.height,
+                needles.join(", ")
+            ),
+        });
     }
     (score, reasons)
 }
@@ -1432,12 +1542,59 @@ fn char_slice(chars: &[char], start: usize, end: usize) -> String {
 }
 
 fn is_ascii_word_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric()
+    ch.is_ascii_alphanumeric() || ch == '_'
 }
 
 fn phrase_chars(phrase: &str) -> Vec<char> {
     phrase.chars().flat_map(|ch| ch.to_lowercase()).collect()
 }
+
+const DIMENSION_CELL_KEYWORDS: &[&str] = &[
+    "单帧尺寸",
+    "单帧大小",
+    "每帧尺寸",
+    "每帧大小",
+    "单格尺寸",
+    "单格大小",
+    "帧尺寸",
+    "帧大小",
+    "frame_size",
+    "cell size",
+    "frame size",
+    "单帧",
+    "单格",
+    "单元",
+    "每帧",
+    "cell",
+    "格子",
+    "帧宽",
+    "帧高",
+];
+const DIMENSION_SOURCE_KEYWORDS: &[&str] = &[
+    "source dimensions",
+    "source dimension",
+    "source resolution",
+    "source size",
+    "image dimensions",
+    "image dimension",
+    "image size",
+    "原图分辨率",
+    "原图尺寸",
+    "原图大小",
+    "源图尺寸",
+    "源图大小",
+    "画布尺寸",
+    "原分辨率",
+    "源分辨率",
+    "图片尺寸",
+    "图片大小",
+    "source",
+    "原图",
+    "源图",
+    "原尺寸",
+    "源尺寸",
+    "分辨率",
+];
 
 impl QueryParser {
     fn new(query: &str) -> Self {
@@ -1469,6 +1626,65 @@ impl QueryParser {
 
     fn range_unmasked(&self, start: usize, end: usize) -> bool {
         start < end && end <= self.len() && !self.masked[start..end].iter().any(|flag| *flag)
+    }
+
+    /// ASCII constraint keywords must stand on word boundaries so words like
+    /// `profiles`, `grids` or `explicitly` are not partially consumed. Numeric
+    /// unit keywords (e.g. `12fps`) may attach to a preceding ASCII digit.
+    fn phrase_boundary_ok(
+        &self,
+        phrase: &str,
+        start: usize,
+        end: usize,
+        allow_digit_before: bool,
+    ) -> bool {
+        if !phrase.is_ascii() {
+            return true;
+        }
+        let before_ok = if start == 0 {
+            true
+        } else {
+            let previous = self.chars[start - 1];
+            !is_ascii_word_char(previous) || (allow_digit_before && previous.is_ascii_digit())
+        };
+        let after_ok = end >= self.len() || !is_ascii_word_char(self.chars[end]);
+        before_ok && after_ok
+    }
+
+    fn collect_phrase_spans(&self, phrases: &[&str]) -> Vec<(usize, usize)> {
+        let mut phrases = phrases.to_vec();
+        phrases.sort_by(|left, right| {
+            right
+                .chars()
+                .count()
+                .cmp(&left.chars().count())
+                .then_with(|| left.cmp(right))
+        });
+        let mut spans = Vec::new();
+        let mut i = 0;
+        while i < self.len() {
+            if self.masked[i] {
+                i += 1;
+                continue;
+            }
+            let mut matched_end = None;
+            for phrase in &phrases {
+                if let Some(end) = self.match_at(i, phrase)
+                    && self.range_unmasked(i, end)
+                    && self.phrase_boundary_ok(phrase, i, end, false)
+                {
+                    matched_end = Some(end);
+                    break;
+                }
+            }
+            if let Some(end) = matched_end {
+                spans.push((i, end));
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        spans
     }
 
     fn mark(&mut self, start: usize, end: usize) {
@@ -1546,6 +1762,14 @@ impl QueryParser {
         forward_first: bool,
         handler: impl Fn(&mut Self, f64, usize, usize) -> bool,
     ) {
+        let mut phrases = phrases.to_vec();
+        phrases.sort_by(|left, right| {
+            right
+                .chars()
+                .count()
+                .cmp(&left.chars().count())
+                .then_with(|| left.cmp(right))
+        });
         let mut i = 0;
         while i < self.len() {
             if self.masked[i] {
@@ -1553,9 +1777,10 @@ impl QueryParser {
                 continue;
             }
             let mut matched: Option<(usize, &str)> = None;
-            for phrase in phrases {
+            for phrase in &phrases {
                 if let Some(end) = self.match_at(i, phrase)
                     && self.range_unmasked(i, end)
+                    && self.phrase_boundary_ok(phrase, i, end, true)
                 {
                     matched = Some((end, *phrase));
                     break;
@@ -1590,6 +1815,40 @@ impl QueryParser {
         }
     }
 
+    fn dimension_pair_end(&self, start: usize) -> Option<usize> {
+        if start >= self.len() || self.masked[start] || !self.chars[start].is_ascii_digit() {
+            return None;
+        }
+        let mut cursor = start;
+        while cursor < self.len() && self.chars[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        let first: u32 = char_slice(&self.chars, start, cursor).parse().ok()?;
+        let mut probe = cursor;
+        while probe < self.len() && matches!(self.chars[probe], ' ' | '\t') {
+            probe += 1;
+        }
+        if probe >= self.len() || !matches!(self.chars[probe], 'x' | '×') {
+            return None;
+        }
+        probe += 1;
+        while probe < self.len() && matches!(self.chars[probe], ' ' | '\t') {
+            probe += 1;
+        }
+        let second_start = probe;
+        while probe < self.len() && self.chars[probe].is_ascii_digit() {
+            probe += 1;
+        }
+        if probe == second_start {
+            return None;
+        }
+        let second: u32 = char_slice(&self.chars, second_start, probe).parse().ok()?;
+        if first == 0 || second == 0 {
+            return None;
+        }
+        Some(probe)
+    }
+
     fn parse_tags(&mut self) {
         let prefixes = ["标签：", "标签:", "标签=", "tag:", "tag="];
         let mut i = 0;
@@ -1600,7 +1859,12 @@ impl QueryParser {
             }
             let mut matched = None;
             for prefix in prefixes {
-                if let Some(end) = self.match_at(i, prefix) {
+                if prefix.is_ascii() && i > 0 && is_ascii_word_char(self.chars[i - 1]) {
+                    continue;
+                }
+                if let Some(end) = self.match_at(i, prefix)
+                    && self.range_unmasked(i, end)
+                {
                     matched = Some(end);
                     break;
                 }
@@ -1616,14 +1880,29 @@ impl QueryParser {
                 if value_end > value_start {
                     let tag = char_slice(&self.chars, value_start, value_end);
                     let tag = tag.trim().to_string();
+                    let is_dimension_keyword = DIMENSION_CELL_KEYWORDS.contains(&tag.as_str())
+                        || DIMENSION_SOURCE_KEYWORDS.contains(&tag.as_str());
                     if !tag.is_empty() {
                         let tags = self.constraints.tags.get_or_insert_with(Vec::new);
                         if !tags.iter().any(|existing| existing == &tag) {
                             tags.push(tag);
                         }
                     }
-                    self.mark(i, value_end);
-                    i = value_end;
+                    let mut mask_end = value_end;
+                    // A dimension-keyword tag followed by a WxH pair is a
+                    // single opaque tag phrase after CJK/Latin spacing; keep
+                    // the pair masked so the tag cannot leak a constraint.
+                    if is_dimension_keyword {
+                        let mut cursor = mask_end;
+                        while cursor < self.len() && matches!(self.chars[cursor], ' ' | '\t') {
+                            cursor += 1;
+                        }
+                        if let Some(pair_end) = self.dimension_pair_end(cursor) {
+                            mask_end = pair_end;
+                        }
+                    }
+                    self.mark(i, mask_end);
+                    i = mask_end;
                 } else {
                     i += 1;
                 }
@@ -1634,6 +1913,13 @@ impl QueryParser {
     }
 
     fn parse_dimensions(&mut self) {
+        #[derive(Clone, Copy)]
+        enum DimensionKeywordKind {
+            Cell,
+            Source,
+        }
+
+        let mut pairs: Vec<(usize, usize, u32, u32)> = Vec::new();
         let mut i = 0;
         while i < self.len() {
             if self.masked[i] || !self.chars[i].is_ascii_digit() {
@@ -1678,67 +1964,186 @@ impl QueryParser {
                 i = cursor;
                 continue;
             }
-            let start = i;
-            let end = cursor;
-            let before_start = start.saturating_sub(24);
-            let after_end = (end + 16).min(self.len());
-            let context = char_slice(&self.chars, before_start, after_end);
-            let cell_keywords = [
-                "cell",
-                "单帧",
-                "帧尺寸",
-                "单格",
-                "单元",
-                "每帧",
-                "frame size",
-                "格子",
-                "帧宽",
-            ];
-            let source_keywords = [
-                "source",
-                "原图",
-                "源图",
-                "原尺寸",
-                "source size",
-                "image size",
-                "图片尺寸",
-                "分辨率",
-            ];
-            let cell_match = cell_keywords
-                .iter()
-                .filter_map(|word| context.find(word).map(|pos| (*word, pos)))
-                .min_by_key(|(_, pos)| *pos);
-            let source_match = source_keywords
-                .iter()
-                .filter_map(|word| context.find(word).map(|pos| (*word, pos)))
-                .min_by_key(|(_, pos)| *pos);
-            let use_cell = match (cell_match, source_match) {
-                (Some((word, _)), Some((_, src_pos))) => {
-                    let cell_pos = context.find(word).unwrap_or(usize::MAX);
-                    cell_pos <= src_pos
-                }
-                (Some(_), None) => true,
-                _ => false,
+            pairs.push((i, cursor, first_value, second_value));
+            i = cursor;
+        }
+        if pairs.is_empty() {
+            return;
+        }
+
+        let mut keywords: Vec<(usize, usize, DimensionKeywordKind)> = Vec::new();
+        for (start, end) in self.collect_phrase_spans(DIMENSION_CELL_KEYWORDS) {
+            keywords.push((start, end, DimensionKeywordKind::Cell));
+        }
+        for (start, end) in self.collect_phrase_spans(DIMENSION_SOURCE_KEYWORDS) {
+            keywords.push((start, end, DimensionKeywordKind::Source));
+        }
+
+        // Every recognized keyword names a dimension role, so mask all of them
+        // even when a pair already took another role.
+        for &(keyword_start, keyword_end, _) in &keywords {
+            self.mark(keyword_start, keyword_end);
+        }
+
+        // Match roles to pairs one-to-one globally: cover as many roles as
+        // possible, then minimize the total keyword-to-pair gap, and prefer
+        // prefix labels on ties so `64x64 单帧尺寸 128x128` does not swap roles.
+        #[derive(Clone, Copy)]
+        struct Edge {
+            gap: usize,
+            prefix: bool,
+            keyword_start: usize,
+        }
+
+        let mut cell_edges: Vec<Option<Edge>> = vec![None; pairs.len()];
+        let mut source_edges: Vec<Option<Edge>> = vec![None; pairs.len()];
+        for &(keyword_start, keyword_end, kind) in &keywords {
+            let edges = if matches!(kind, DimensionKeywordKind::Cell) {
+                &mut cell_edges
+            } else {
+                &mut source_edges
             };
-            if use_cell {
-                if self.constraints.cell_size.is_none() {
-                    self.constraints.cell_size = Some(shiori_api::Size {
-                        width: first_value,
-                        height: second_value,
-                    });
+            for (pair_index, &(pair_start, pair_end, _, _)) in pairs.iter().enumerate() {
+                let (gap, prefix) = if keyword_end <= pair_start {
+                    (pair_start - keyword_end, true)
+                } else if pair_end <= keyword_start {
+                    (keyword_start - pair_end, false)
+                } else {
+                    (0, false)
+                };
+                let edge = Edge {
+                    gap,
+                    prefix,
+                    keyword_start,
+                };
+                let replace = match edges[pair_index] {
+                    None => true,
+                    Some(best) => {
+                        (gap, !prefix, keyword_start) < (best.gap, !best.prefix, best.keyword_start)
+                    }
+                };
+                if replace {
+                    edges[pair_index] = Some(edge);
                 }
-            } else if self.constraints.width.is_none() && self.constraints.height.is_none() {
-                self.constraints.width = Some(first_value);
-                self.constraints.height = Some(second_value);
             }
+        }
+
+        // Only the best few pairs per role are needed: the two roles must
+        // differ, so at most one of a role's candidates can be blocked.
+        let ranked_choices = |edges: &[Option<Edge>]| -> Vec<Option<usize>> {
+            let mut ranked: Vec<(usize, Edge)> = edges
+                .iter()
+                .enumerate()
+                .filter_map(|(index, edge)| edge.map(|edge| (index, edge)))
+                .collect();
+            ranked
+                .sort_by_key(|&(index, edge)| (edge.gap, !edge.prefix, edge.keyword_start, index));
+            ranked.truncate(3);
+            let mut choices = vec![None];
+            choices.extend(ranked.into_iter().map(|(index, _)| Some(index)));
+            choices
+        };
+        let cell_choices = ranked_choices(&cell_edges);
+        let source_choices = ranked_choices(&source_edges);
+
+        #[derive(Clone, Copy)]
+        struct ChoiceScore {
+            assigned: usize,
+            total_gap: usize,
+            suffix_count: usize,
+            keyword_start_sum: usize,
+            pair_sum: usize,
+            cell_pair: Option<usize>,
+            source_pair: Option<usize>,
+        }
+
+        impl ChoiceScore {
+            fn better_than(&self, other: &Self) -> bool {
+                if self.assigned != other.assigned {
+                    return self.assigned > other.assigned;
+                }
+                if self.total_gap != other.total_gap {
+                    return self.total_gap < other.total_gap;
+                }
+                if self.suffix_count != other.suffix_count {
+                    return self.suffix_count < other.suffix_count;
+                }
+                if self.keyword_start_sum != other.keyword_start_sum {
+                    return self.keyword_start_sum < other.keyword_start_sum;
+                }
+                if self.pair_sum != other.pair_sum {
+                    return self.pair_sum < other.pair_sum;
+                }
+                if self.cell_pair != other.cell_pair {
+                    return self.cell_pair < other.cell_pair;
+                }
+                self.source_pair < other.source_pair
+            }
+        }
+
+        let mut best_score: Option<ChoiceScore> = None;
+        let mut best_choice: (Option<usize>, Option<usize>) = (None, None);
+        for &cell_pair in &cell_choices {
+            for &source_pair in &source_choices {
+                if cell_pair.is_some() && cell_pair == source_pair {
+                    continue;
+                }
+                let mut score = ChoiceScore {
+                    assigned: 0,
+                    total_gap: 0,
+                    suffix_count: 0,
+                    keyword_start_sum: 0,
+                    pair_sum: 0,
+                    cell_pair,
+                    source_pair,
+                };
+                for (choice, edges) in [(cell_pair, &cell_edges), (source_pair, &source_edges)] {
+                    let Some(pair_index) = choice else {
+                        continue;
+                    };
+                    let Some(edge) = edges[pair_index] else {
+                        continue;
+                    };
+                    score.assigned += 1;
+                    score.total_gap += edge.gap;
+                    if !edge.prefix {
+                        score.suffix_count += 1;
+                    }
+                    score.keyword_start_sum += edge.keyword_start;
+                    score.pair_sum += pair_index;
+                }
+                let better = match best_score {
+                    None => true,
+                    Some(current) => score.better_than(&current),
+                };
+                if better {
+                    best_score = Some(score);
+                    best_choice = (cell_pair, source_pair);
+                }
+            }
+        }
+
+        let cell_pair = best_choice.0;
+        // Unassigned pairs only supply the default source when no source role
+        // was selected; they must never race an explicit source pair.
+        let source_pair = best_choice
+            .1
+            .or_else(|| (0..pairs.len()).find(|&index| Some(index) != cell_pair));
+        if let Some(index) = source_pair {
+            let (_, _, width, height) = pairs[index];
+            if self.constraints.width.is_none() && self.constraints.height.is_none() {
+                self.constraints.width = Some(width);
+                self.constraints.height = Some(height);
+            }
+        }
+        if let Some(index) = cell_pair {
+            let (_, _, width, height) = pairs[index];
+            if self.constraints.cell_size.is_none() {
+                self.constraints.cell_size = Some(shiori_api::Size { width, height });
+            }
+        }
+        for &(start, end, _, _) in &pairs {
             self.mark(start, end);
-            if let Some((word, _)) = if use_cell { cell_match } else { source_match }
-                && let Some(offset) = context.find(word)
-            {
-                let abs_start = before_start + offset;
-                self.mark(abs_start, abs_start + word.chars().count());
-            }
-            i = end;
         }
     }
 
@@ -1760,6 +2165,7 @@ impl QueryParser {
             ] {
                 if let Some(end) = self.match_at(i, phrase)
                     && self.range_unmasked(i, end)
+                    && self.phrase_boundary_ok(phrase, i, end, false)
                 {
                     matched = Some((end, is_width));
                     break;
@@ -1809,6 +2215,7 @@ impl QueryParser {
             for (phrase, flag) in &table {
                 if let Some(end) = self.match_at(i, phrase)
                     && self.range_unmasked(i, end)
+                    && self.phrase_boundary_ok(phrase, i, end, false)
                 {
                     matched = Some((end, *flag));
                     break;
@@ -1898,6 +2305,7 @@ impl QueryParser {
             for (phrase, mode, class) in &table {
                 if let Some(end) = self.match_at(i, phrase)
                     && self.range_unmasked(i, end)
+                    && self.phrase_boundary_ok(phrase, i, end, false)
                 {
                     matched = Some((end, *mode, *class));
                     break;
@@ -2399,6 +2807,9 @@ fn understand_query(
     };
     let mut parser = QueryParser::new(raw);
     let parsed_constraints = {
+        // Tag fragments are opaque values; mask them before any constraint,
+        // term or soft-intent parser can interpret their text.
+        parser.parse_tags();
         parser.parse_dimensions();
         parser.parse_width_height_keywords();
         parser.parse_number_keyword(
@@ -2491,6 +2902,7 @@ fn understand_query(
                 ("不重复", false),
                 ("单次播放", false),
                 ("播放一次", false),
+                ("一次播放", false),
                 ("单次", false),
                 ("一次", false),
                 ("循环播放", true),
@@ -2527,7 +2939,6 @@ fn understand_query(
             },
         );
         parser.parse_mode_and_class();
-        parser.parse_tags();
         parser.constraints.clone()
     };
     let residual = parser.residual();
@@ -3256,7 +3667,10 @@ struct SequenceFrameInfo {
 struct ScoredAsset {
     candidate_index: usize,
     final_score: f64,
+    fused_score: f64,
+    evidence_score: f64,
     lexical_score: i64,
+    vector_similarity: Option<f64>,
     matched_sequence: Option<String>,
     matched_frame_key: Option<String>,
     reasons: Vec<HitReason>,
@@ -3266,7 +3680,33 @@ struct ScoredFrame {
     candidate_index: usize,
     frame: SequenceFrameInfo,
     final_score: f64,
+    fused_score: f64,
+    evidence_score: f64,
+    lexical_score: i64,
+    vector_similarity: Option<f64>,
     reasons: Vec<HitReason>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResultConfidence {
+    fused: f64,
+    evidence: f64,
+    lexical: i64,
+    vector_similarity: Option<f64>,
+}
+
+impl ResultConfidence {
+    /// Low confidence only when no signal (lexical, vector, evidence or
+    /// multi-route fusion) clears its stable threshold.
+    fn is_low(&self) -> bool {
+        let lexical_strong = self.lexical >= LOW_CONFIDENCE_SCORE;
+        let fused_strong = self.fused >= LOW_CONFIDENCE_FUSED_SCORE;
+        let evidence_strong = self.evidence >= LOW_CONFIDENCE_EVIDENCE_SCORE;
+        let vector_strong = self
+            .vector_similarity
+            .is_some_and(|similarity| similarity >= LOW_CONFIDENCE_VECTOR_SIMILARITY);
+        !(lexical_strong || fused_strong || evidence_strong || vector_strong)
+    }
 }
 
 fn hit_reason(
@@ -3354,6 +3794,16 @@ fn sequence_time_ms(sequence: &SequenceView, position: usize) -> Option<f64> {
 /// Frame-level search candidates: non-empty frames from the matched/default
 /// sequence (or all non-empty FrameMap slots). Empty slots remain part of
 /// FrameMap/Sequence/preview identity but are excluded from frame retrieval.
+fn candidate_frame_key_set(
+    candidate: &Candidate,
+    matched_sequence: Option<&str>,
+) -> HashSet<String> {
+    candidate_frames(candidate, matched_sequence)
+        .into_iter()
+        .map(|frame| frame.frame_key)
+        .collect()
+}
+
 fn candidate_frames(
     candidate: &Candidate,
     matched_sequence: Option<&str>,
@@ -3577,8 +4027,23 @@ fn semantic_text(doc: &LexicalDoc) -> String {
     ))
 }
 
+fn ocr_text(doc: &LexicalDoc) -> String {
+    normalize_text(
+        &doc.ocr
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 fn combined_text(doc: &LexicalDoc) -> String {
-    format!("{} {}", authoritative_text(doc), semantic_text(doc))
+    format!(
+        "{} {} {}",
+        authoritative_text(doc),
+        semantic_text(doc),
+        ocr_text(doc)
+    )
 }
 
 fn derived_feature_reason(candidate: &Candidate) -> Option<HitReason> {
@@ -3889,6 +4354,15 @@ fn build_understanding_notes(snapshot: &Snapshot, understanding: &Understanding)
             );
         }
     }
+    if snapshot.semantic_partial > 0 {
+        push_unique(
+            &mut notes,
+            &format!(
+                "semantic analysis coverage is partial for {} active asset(s)",
+                snapshot.semantic_partial
+            ),
+        );
+    }
     if snapshot.semantic_indexed > 0 && snapshot.semantic_indexed < snapshot.total_active {
         push_unique(
             &mut notes,
@@ -4190,9 +4664,15 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
     let mut visual_frame_sims: HashMap<(usize, String), f64> = HashMap::new();
     let mut visual_used = false;
     let visual_candidate_exists = filtered.iter().any(|filter| {
-        !snapshot.candidates[filter.candidate_index]
+        let candidate = &snapshot.candidates[filter.candidate_index];
+        if candidate.visual_vectors.is_empty() {
+            return false;
+        }
+        let allowed = candidate_frame_key_set(candidate, filter.matched_sequence.as_deref());
+        candidate
             .visual_vectors
-            .is_empty()
+            .iter()
+            .any(|(frame_key, _)| allowed.contains(frame_key))
     });
     if !query_text.is_empty() && visual_candidate_exists {
         let outcome =
@@ -4205,7 +4685,15 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             let mut dimension_mismatch = false;
             for filter in &filtered {
                 let candidate = &snapshot.candidates[filter.candidate_index];
+                if candidate.visual_vectors.is_empty() {
+                    continue;
+                }
+                let allowed =
+                    candidate_frame_key_set(candidate, filter.matched_sequence.as_deref());
                 for (frame_key, vector) in &candidate.visual_vectors {
+                    if !allowed.contains(frame_key) {
+                        continue;
+                    }
                     if vector.len() != query_vector.len() {
                         dimension_mismatch = true;
                         continue;
@@ -4406,6 +4894,18 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             let best_visual_frame = visual_asset_best
                 .get(&index)
                 .map(|(frame_key, _)| frame_key.clone());
+            let ocr_matched_frame = lex_reasons
+                .get(&index)
+                .and_then(|reasons| {
+                    reasons.iter().find_map(|reason| {
+                        reason
+                            .field
+                            .strip_prefix("ocr:")
+                            .and_then(|rest| rest.split('@').next())
+                            .map(str::to_string)
+                    })
+                })
+                .filter(|key| frames.iter().any(|frame| &frame.frame_key == key));
             let chosen_frame = if let Some((frame_key, source)) = &stage_target {
                 reasons.push(hit_reason(
                     HitReasonKind::Frame,
@@ -4420,10 +4920,17 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                 Some(frame_key.clone())
             } else if let Some(frame_key) = best_visual_frame {
                 Some(frame_key)
-            } else if let Some(representative) = &candidate
+            } else if let Some(frame_key) = ocr_matched_frame {
+                Some(frame_key)
+            } else if let Some(representative) = candidate
                 .derived
                 .as_ref()
-                .and_then(|d| d.representative_frame.clone())
+                .and_then(|d| d.representative_frame.as_ref())
+                .filter(|representative| {
+                    frames
+                        .iter()
+                        .any(|frame| frame.frame_key.as_str() == representative.as_str())
+                })
             {
                 if rerank_active {
                     reasons.push(hit_reason(
@@ -4536,10 +5043,22 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             }
             reasons.extend(filter.filter_reasons.clone());
             let lexical_score = lex_scores.get(&index).copied().unwrap_or(0);
+            let vector_similarity = match (
+                text_sims.get(&index).copied(),
+                visual_asset_best
+                    .get(&index)
+                    .map(|(_, similarity)| *similarity),
+            ) {
+                (Some(left), Some(right)) => Some(left.max(right)),
+                (left, right) => left.or(right),
+            };
             scored_assets.push(ScoredAsset {
                 candidate_index: index,
                 final_score,
+                fused_score: fused,
+                evidence_score: evidence_base,
                 lexical_score,
+                vector_similarity,
                 matched_sequence,
                 matched_frame_key: chosen_frame,
                 reasons,
@@ -4713,10 +5232,18 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                 }
                 reasons.extend(filter.filter_reasons.clone());
                 frame_rank_positions.insert((index, frame.frame_key.clone()), frame.order);
+                let vector_similarity = match (text_sims.get(&index).copied(), visual_sim) {
+                    (Some(left), Some(right)) => Some(left.max(right)),
+                    (left, right) => left.or(right),
+                };
                 scored_frames.push(ScoredFrame {
                     candidate_index: index,
                     frame: frame.clone(),
                     final_score,
+                    fused_score: fused,
+                    evidence_score: evidence_base,
+                    lexical_score: lex_scores.get(&index).copied().unwrap_or(0),
+                    vector_similarity,
                     reasons,
                 });
             }
@@ -4753,6 +5280,22 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
         }
         scored_frames = kept;
     }
+
+    let top_confidence = if result_level == SearchResultLevel::Frame {
+        scored_frames.first().map(|scored| ResultConfidence {
+            fused: scored.fused_score,
+            evidence: scored.evidence_score,
+            lexical: scored.lexical_score,
+            vector_similarity: scored.vector_similarity,
+        })
+    } else {
+        scored_assets.first().map(|scored| ResultConfidence {
+            fused: scored.fused_score,
+            evidence: scored.evidence_score,
+            lexical: scored.lexical_score,
+            vector_similarity: scored.vector_similarity,
+        })
+    };
 
     let total_matches = if result_level == SearchResultLevel::Frame {
         scored_frames.len()
@@ -4887,6 +5430,7 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             total_active,
             lexical_indexed: snapshot.lexical_indexed,
             semantic_indexed: snapshot.semantic_indexed,
+            semantic_partial: snapshot.semantic_partial,
             derived_features_indexed: snapshot.derived_features_indexed,
             text_vector_indexed: snapshot.text_vector_indexed,
             visual_vector_indexed: snapshot.visual_vector_indexed,
@@ -4895,7 +5439,12 @@ fn search_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
     };
 
     let items_empty = cards.is_empty();
-    let suggestions = build_suggestions(&understanding, items_empty, top_lexical_score);
+    let suggestions = build_suggestions(
+        &understanding,
+        items_empty,
+        top_lexical_score,
+        top_confidence,
+    );
 
     let truncated = has_more || inline_omitted || route_truncated;
     let result = SearchResult {
@@ -4920,6 +5469,7 @@ fn build_suggestions(
     understanding: &Understanding,
     items_empty: bool,
     top_lexical_score: i64,
+    confidence: Option<ResultConfidence>,
 ) -> Vec<String> {
     let mut suggestions = Vec::new();
     let has_terms = !understanding.terms.is_empty();
@@ -4948,9 +5498,23 @@ fn build_suggestions(
         if suggestions.is_empty() {
             suggestions.push("Add descriptive keywords or tags.".to_string());
         }
-    } else if has_terms && top_lexical_score < LOW_CONFIDENCE_SCORE {
-        suggestions
-            .push("Add terms from an asset title or tags to improve match confidence.".to_string());
+    } else if confidence.is_none_or(|confidence| confidence.is_low()) {
+        if has_terms && top_lexical_score < LOW_CONFIDENCE_SCORE {
+            suggestions.push(
+                "Add terms from an asset title or tags to improve match confidence.".to_string(),
+            );
+        }
+        if !understanding.soft_intents.is_empty() {
+            let intents: Vec<String> = understanding
+                .soft_intents
+                .iter()
+                .map(|intent| format!("{}={}", intent.kind, intent.value))
+                .collect();
+            suggestions.push(format!(
+                "Try relaxing soft intents ({}) with broader terms or synonyms; parsed constraints, explicit filters and access scope remain unchanged.",
+                intents.join(", ")
+            ));
+        }
     }
     suggestions
 }
@@ -5229,6 +5793,8 @@ fn upsert_search_document_from_authority(
     let doc = build_lexical_doc(filename, &asset.metadata, groups);
     let semantic = analysis::current_semantic_evidence(conn, asset_id, &version)?;
     let semantic_json = semantic_doc_json(semantic.as_ref())?;
+    let ocr_entries = analysis::current_ocr_entries(conn, asset_id, &version)?;
+    let ocr_json = ocr_doc_json(&ocr_entries)?;
     let tags_json = serde_json::to_string(&doc.tags)
         .map_err(|error| db::internal_error("search tags encode", error))?;
     let aliases_json = serde_json::to_string(&doc.aliases)
@@ -5238,8 +5804,8 @@ fn upsert_search_document_from_authority(
         conn.execute(
             "INSERT INTO search_documents(
                 asset_id, version_id, metadata_revision, filename, title, summary,
-                description, tags_json, aliases_json, indexed_at, semantic_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                description, tags_json, aliases_json, indexed_at, semantic_json, ocr_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(asset_id) DO UPDATE SET
                 version_id = excluded.version_id,
                 metadata_revision = excluded.metadata_revision,
@@ -5250,7 +5816,8 @@ fn upsert_search_document_from_authority(
                 tags_json = excluded.tags_json,
                 aliases_json = excluded.aliases_json,
                 indexed_at = excluded.indexed_at,
-                semantic_json = excluded.semantic_json",
+                semantic_json = excluded.semantic_json,
+                ocr_json = excluded.ocr_json",
             params![
                 asset_id,
                 version.version_id,
@@ -5263,6 +5830,7 @@ fn upsert_search_document_from_authority(
                 aliases_json,
                 now_text,
                 semantic_json,
+                ocr_json,
             ],
         ),
     )?;
@@ -5329,12 +5897,13 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
         String,
         String,
         String,
+        String,
     )> = {
         let mut statement = db::map_db(
             "search index drift documents prepare",
             conn.prepare(
                 "SELECT asset_id, version_id, metadata_revision, filename, title, summary,
-                        description, tags_json, aliases_json, semantic_json
+                        description, tags_json, aliases_json, semantic_json, ocr_json
                  FROM search_documents ORDER BY asset_id ASC",
             ),
         )?;
@@ -5351,6 +5920,7 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
                     row.get(7)?,
                     row.get(8)?,
                     row.get(9)?,
+                    row.get(10)?,
                 ))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
@@ -5367,6 +5937,7 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
         tags_json,
         aliases_json,
         semantic_json,
+        ocr_json,
     ) in stored
     {
         let Some(asset) = assets::load_asset(conn, &asset_id)? else {
@@ -5383,6 +5954,8 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
         let expected_doc = build_lexical_doc(primary_filename(&version), &asset.metadata, &groups);
         let semantic = analysis::current_semantic_evidence(conn, &asset_id, &version)?;
         let expected_semantic_json = semantic_doc_json(semantic.as_ref())?;
+        let ocr_entries = analysis::current_ocr_entries(conn, &asset_id, &version)?;
+        let expected_ocr_json = ocr_doc_json(&ocr_entries)?;
         let drift = metadata_revision.max(0) as u64 != asset.metadata_revision
             || filename != expected_doc.filename
             || title != expected_doc.title
@@ -5390,7 +5963,8 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
             || description != expected_doc.description
             || canonical_json_opt(&tags_json) != canonical_list_json(&expected_doc.tags)
             || canonical_json_opt(&aliases_json) != canonical_list_json(&expected_doc.aliases)
-            || canonical_json_opt(&semantic_json) != canonical_json_opt(&expected_semantic_json);
+            || canonical_json_opt(&semantic_json) != canonical_json_opt(&expected_semantic_json)
+            || canonical_json_opt(&ocr_json) != canonical_json_opt(&expected_ocr_json);
         if drift {
             return Ok(true);
         }

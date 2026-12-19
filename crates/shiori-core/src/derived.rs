@@ -233,10 +233,27 @@ pub fn derived_paused(state: &CoreState) -> Result<bool, ApiError> {
     derived_paused_conn(&conn)
 }
 
-pub fn derived_paused_conn(conn: &rusqlite::Connection) -> Result<bool, ApiError> {
-    Ok(store::get_setting(conn, "derived_paused")?
+fn setting_true(conn: &rusqlite::Connection, key: &str) -> Result<bool, ApiError> {
+    Ok(store::get_setting(conn, key)?
         .map(|value| value == "true")
         .unwrap_or(false))
+}
+
+/// Whether derived consumption (outbox, search index rebuild, preview
+/// generation) is paused, either by the full derived pause or by the
+/// index-only pause.
+pub fn derived_paused_conn(conn: &rusqlite::Connection) -> Result<bool, ApiError> {
+    Ok(setting_true(conn, "derived_paused")? || setting_true(conn, "index_paused")?)
+}
+
+/// Whether analysis provider dispatch is paused. Only the full derived pause
+/// blocks analysis; the index-only pause leaves provider calls running.
+pub fn analysis_paused_conn(conn: &rusqlite::Connection) -> Result<bool, ApiError> {
+    setting_true(conn, "derived_paused")
+}
+
+pub fn index_paused_conn(conn: &rusqlite::Connection) -> Result<bool, ApiError> {
+    setting_true(conn, "index_paused")
 }
 
 /// Enqueues `derived.version_stats` for active current versions whose stats

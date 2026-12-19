@@ -166,6 +166,19 @@ pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
     );
 
     import::register_default_runner();
+
+    // Recover interrupted analysis work before accepting any requests so only
+    // rows left by the previous process are marked unknown.
+    if let Err(error) = analysis::recover_analysis(&state) {
+        log::error(
+            "analysis_recovery_failed",
+            &[
+                ("error_code", Value::String(error.code.as_str().to_string())),
+                ("detail", Value::String(error.to_string())),
+            ],
+        );
+    }
+
     let worker_handle = match worker::spawn(state.clone()) {
         Ok(handle) => Some(handle),
         Err(error) => {

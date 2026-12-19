@@ -332,6 +332,28 @@ impl ApiClient {
         )
     }
 
+    pub fn admin_maintenance_pause_index(
+        &mut self,
+        idempotency_key: Option<&str>,
+    ) -> Result<IndexMaintenanceResult, ClientError> {
+        self.call_with_key(
+            "admin.maintenance.pause_index",
+            &EmptyParams {},
+            idempotency_key,
+        )
+    }
+
+    pub fn admin_maintenance_resume_index(
+        &mut self,
+        idempotency_key: Option<&str>,
+    ) -> Result<IndexMaintenanceResult, ClientError> {
+        self.call_with_key(
+            "admin.maintenance.resume_index",
+            &EmptyParams {},
+            idempotency_key,
+        )
+    }
+
     pub fn events_read(
         &mut self,
         params: &EventsReadParams,

@@ -217,6 +217,46 @@ fn cli_import_plan_preview_commit_job_e2e() {
         .to_string();
     assert!(draft_preview.starts_with("dpv_"));
 
+    let plan_text = run_shiori(
+        &runtime,
+        &[
+            "import",
+            "plan",
+            "--root-id",
+            &root_id,
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        plan_text.status.success(),
+        "plan text failed: {}",
+        String::from_utf8_lossy(&plan_text.stderr)
+    );
+    let plan_text = String::from_utf8_lossy(&plan_text.stdout);
+    assert!(
+        plan_text.contains("Status: succeeded"),
+        "plan text: {plan_text}"
+    );
+    assert!(
+        plan_text.contains("frame_sequence sha="),
+        "plan text: {plan_text}"
+    );
+    assert!(
+        plan_text.contains("kind=slot_overlay"),
+        "plan text: {plan_text}"
+    );
+    assert!(
+        plan_text.contains("kind=filmstrip"),
+        "plan text: {plan_text}"
+    );
+    assert!(
+        !plan_text.contains("FrameSequence"),
+        "plan text: {plan_text}"
+    );
+    assert!(!plan_text.contains("SlotOverlay"), "plan text: {plan_text}");
+    assert!(!plan_text.contains("Filmstrip"), "plan text: {plan_text}");
+
     let draft_png_path = tmp.path().join("draft_preview.png");
     let read_out = run_shiori(
         &runtime,
@@ -233,6 +273,19 @@ fn cli_import_plan_preview_commit_job_e2e() {
         read_out.status.success(),
         "preview read failed: {}",
         String::from_utf8_lossy(&read_out.stderr)
+    );
+    let read_text = String::from_utf8_lossy(&read_out.stdout);
+    assert!(
+        read_text.contains("Background: checkerboard"),
+        "preview read text: {read_text}"
+    );
+    assert!(
+        read_text.contains("Kind: slot_overlay"),
+        "preview read text: {read_text}"
+    );
+    assert!(
+        !read_text.contains("Checkerboard") && !read_text.contains("SlotOverlay"),
+        "preview read text: {read_text}"
     );
     let draft_bytes = fs::read(&draft_png_path).unwrap();
     let (dw, dh) = png_dimensions(&draft_bytes);
@@ -287,8 +340,38 @@ fn cli_import_plan_preview_commit_job_e2e() {
     let (fw, fh) = png_dimensions(&film_bytes);
     assert_eq!((fw, fh), (512, 96));
 
+    let film_text = run_shiori(
+        &runtime,
+        &[
+            "preview",
+            "get",
+            "--asset-id",
+            &asset_id,
+            "--kind",
+            "filmstrip",
+        ],
+    );
+    assert!(
+        film_text.status.success(),
+        "preview text failed: {}",
+        String::from_utf8_lossy(&film_text.stderr)
+    );
+    let film_text = String::from_utf8_lossy(&film_text.stdout);
+    assert!(
+        film_text.contains("Kind: filmstrip"),
+        "preview text: {film_text}"
+    );
+    assert!(
+        film_text.contains("Background: checkerboard"),
+        "preview text: {film_text}"
+    );
+    assert!(
+        !film_text.contains("Checkerboard") && !film_text.contains("Filmstrip"),
+        "preview text: {film_text}"
+    );
+
     let status = parse_json(&run_shiori(&runtime, &["core", "status", "--json"]));
-    assert_eq!(status["server"]["library_schema_version"], json!(9));
+    assert_eq!(status["server"]["library_schema_version"], json!(10));
 
     // Error paths return non-zero exit status.
     let bad_plan = run_shiori(

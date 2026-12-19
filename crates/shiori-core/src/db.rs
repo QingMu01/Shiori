@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+pub const CURRENT_SCHEMA_VERSION: u32 = 10;
 
 struct Migration {
     version: u32,
@@ -55,6 +55,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 9,
         sql: V9_SCHEMA,
+    },
+    Migration {
+        version: 10,
+        sql: V10_SCHEMA,
     },
 ];
 
@@ -615,6 +619,110 @@ INSERT OR REPLACE INTO controlled_terms(canonical, aliases_json) VALUES
     ('峰值', '["peak","max"]'),
     ('消散', '["fade","dissipate","disappear"]'),
     ('能量', '["energy"]');
+"#;
+
+const V10_SCHEMA: &str = r#"
+CREATE TABLE analysis_policies_v10 (
+    task_kind TEXT PRIMARY KEY
+        CHECK (task_kind IN ('semantic_analysis', 'text_embedding', 'visual_embedding', 'ocr')),
+    enabled INTEGER NOT NULL,
+    trigger TEXT NOT NULL CHECK (trigger IN ('auto', 'manual', 'scheduled')),
+    windows_json TEXT,
+    provider_id TEXT,
+    outbound_authorized INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+INSERT INTO analysis_policies_v10(
+    task_kind, enabled, trigger, windows_json, provider_id, outbound_authorized, updated_at
+)
+SELECT task_kind, enabled, trigger, windows_json, provider_id, outbound_authorized, updated_at
+FROM analysis_policies;
+INSERT OR IGNORE INTO analysis_policies_v10(
+    task_kind, enabled, trigger, windows_json, provider_id, outbound_authorized, updated_at
+) VALUES ('ocr', 0, 'manual', NULL, NULL, 0, '2026-12-18T00:00:00Z');
+DROP TABLE analysis_policies;
+ALTER TABLE analysis_policies_v10 RENAME TO analysis_policies;
+
+CREATE TABLE analysis_units_v10 (
+    unit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_kind TEXT NOT NULL
+        CHECK (task_kind IN ('semantic_analysis', 'text_embedding', 'visual_embedding', 'ocr')),
+    asset_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    frame_key TEXT NOT NULL DEFAULT '',
+    input_digest TEXT NOT NULL,
+    trigger TEXT NOT NULL CHECK (trigger IN ('auto', 'manual', 'scheduled')),
+    status TEXT NOT NULL
+        CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'unknown', 'skipped')),
+    wait_reason TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error_json TEXT,
+    provider_id TEXT,
+    model TEXT,
+    model_version TEXT,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+);
+INSERT INTO analysis_units_v10(
+    unit_id, task_kind, asset_id, version_id, frame_key, input_digest,
+    trigger, status, wait_reason, attempts, error_json,
+    provider_id, model, model_version, job_id,
+    created_at, updated_at, started_at, finished_at
+)
+SELECT unit_id, task_kind, asset_id, version_id, frame_key, input_digest,
+       trigger, status, wait_reason, attempts, error_json,
+       provider_id, model, model_version, job_id,
+       created_at, updated_at, started_at, finished_at
+FROM analysis_units;
+DROP TABLE analysis_units;
+ALTER TABLE analysis_units_v10 RENAME TO analysis_units;
+CREATE INDEX idx_analysis_units_status ON analysis_units(status, wait_reason);
+CREATE INDEX idx_analysis_units_asset ON analysis_units(asset_id, version_id);
+CREATE INDEX idx_analysis_units_job ON analysis_units(job_id);
+CREATE INDEX idx_analysis_units_target ON analysis_units(task_kind, asset_id, version_id, frame_key, unit_id);
+CREATE UNIQUE INDEX idx_analysis_units_active_target
+    ON analysis_units(
+        task_kind, asset_id, version_id, frame_key, input_digest,
+        COALESCE(provider_id, ''), COALESCE(model, ''), COALESCE(model_version, '')
+    )
+    WHERE status IN ('queued', 'running');
+CREATE UNIQUE INDEX idx_analysis_units_queued_scope
+    ON analysis_units(task_kind, asset_id, version_id, frame_key)
+    WHERE status = 'queued';
+
+CREATE TABLE analysis_results_v10 (
+    task_kind TEXT NOT NULL CHECK (task_kind IN ('semantic_analysis', 'ocr')),
+    asset_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    frame_key TEXT NOT NULL DEFAULT '',
+    input_digest TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (
+        task_kind, asset_id, version_id, frame_key,
+        input_digest, provider_id, model, model_version
+    )
+);
+INSERT INTO analysis_results_v10(
+    task_kind, asset_id, version_id, frame_key, input_digest,
+    provider_id, model, model_version, result_json, created_at
+)
+SELECT task_kind, asset_id, version_id, frame_key, input_digest,
+       provider_id, model, model_version, result_json, created_at
+FROM analysis_results;
+DROP TABLE analysis_results;
+ALTER TABLE analysis_results_v10 RENAME TO analysis_results;
+CREATE INDEX idx_analysis_results_version ON analysis_results(asset_id, version_id);
+CREATE INDEX idx_analysis_results_digest ON analysis_results(asset_id, version_id, input_digest);
+
+ALTER TABLE search_documents ADD COLUMN ocr_json TEXT NOT NULL DEFAULT '[]';
+INSERT OR REPLACE INTO settings(key, value) VALUES ('search_documents_reconcile', 'true');
 "#;
 
 pub struct Database {

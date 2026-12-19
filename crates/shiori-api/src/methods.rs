@@ -158,6 +158,11 @@ pub struct DerivedMaintenanceResult {
     pub derived_paused: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexMaintenanceResult {
+    pub index_paused: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
@@ -742,6 +747,8 @@ pub struct RetrievalCoverage {
     pub lexical_indexed: u64,
     #[serde(default)]
     pub semantic_indexed: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub semantic_partial: u64,
     #[serde(default)]
     pub derived_features_indexed: u64,
     pub text_vector_indexed: u64,
@@ -1056,6 +1063,7 @@ pub enum TaskKind {
     SemanticAnalysis,
     TextEmbedding,
     VisualEmbedding,
+    Ocr,
     /// Usage-ledger-only variant for read-time query embeddings; not a
     /// configured provider capability or policy task.
     QueryEmbedding,
@@ -1069,6 +1077,7 @@ impl TaskKind {
             TaskKind::SemanticAnalysis => "semantic_analysis",
             TaskKind::TextEmbedding => "text_embedding",
             TaskKind::VisualEmbedding => "visual_embedding",
+            TaskKind::Ocr => "ocr",
             TaskKind::QueryEmbedding => "query_embedding",
             TaskKind::Unknown => "unknown",
         }
@@ -1085,6 +1094,7 @@ impl<'de> Deserialize<'de> for TaskKind {
             "semantic_analysis" => TaskKind::SemanticAnalysis,
             "text_embedding" => TaskKind::TextEmbedding,
             "visual_embedding" => TaskKind::VisualEmbedding,
+            "ocr" => TaskKind::Ocr,
             "query_embedding" => TaskKind::QueryEmbedding,
             _ => TaskKind::Unknown,
         })
@@ -1097,6 +1107,16 @@ pub enum AnalysisTrigger {
     Auto,
     Manual,
     Scheduled,
+}
+
+impl AnalysisTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AnalysisTrigger::Auto => "auto",
+            AnalysisTrigger::Manual => "manual",
+            AnalysisTrigger::Scheduled => "scheduled",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1379,6 +1399,35 @@ pub struct VisualPartialSequence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcrPartialSequence {
+    pub asset_id: String,
+    pub version_id: String,
+    pub processed_frames: u64,
+    pub applicable_frames: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticCoverageInterval {
+    pub start_index: u32,
+    pub end_index: u32,
+    pub start_frame_key: String,
+    pub end_frame_key: String,
+    pub frame_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticPartialSequence {
+    pub asset_id: String,
+    pub version_id: String,
+    pub processed_frames: u64,
+    pub applicable_frames: u64,
+    pub processed_segments: u64,
+    pub applicable_segments: u64,
+    pub frames_seen: Vec<String>,
+    pub coverage_intervals: Vec<SemanticCoverageInterval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisCoverageResult {
     pub total_active: u64,
     pub authoritative_descriptions: CoverageFraction,
@@ -1386,6 +1435,10 @@ pub struct AnalysisCoverageResult {
     pub tasks: Vec<AnalysisTaskCoverage>,
     #[serde(default)]
     pub visual_partial_sequences: Vec<VisualPartialSequence>,
+    #[serde(default)]
+    pub ocr_partial_sequences: Vec<OcrPartialSequence>,
+    #[serde(default)]
+    pub semantic_partial_sequences: Vec<SemanticPartialSequence>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

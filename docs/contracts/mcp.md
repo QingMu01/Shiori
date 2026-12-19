@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.10 |
+| 版本 | v0.11 |
 | 日期 | 2026-12-18 |
-| 状态 | 接口真源（阶段 1.2、1.3a 帧模式、1.3b 分析任务结果与 1.3c 混合检索定稿；工具表覆盖 MVP 6 个只读工具） |
-| 设计依据 | [设计书 v0.8](../DESIGN.md) · [Core API 契约](./core-api.md) |
+| 状态 | 接口真源（阶段 1.2、1.3a 帧模式、1.3b 分析任务结果与维护开关、1.3c 混合检索与 1.3d OCR 结果定稿；工具表覆盖 MVP 6 个只读工具） |
+| 设计依据 | [设计书 v0.9](../DESIGN.md) · [Core API 契约](./core-api.md) |
 | 实现位置 | `crates/shiori-mcp`（只读 MCP 适配器，独立进程） |
 
 本文定义 MCP 适配器与 AI 客户端之间的协议、启动配置、`initialize`/`tools/list`/`tools/call`/`resources/list`/`resources/read` 行为、6 个工具 schema、资源 URI 与错误映射。底层请求/响应字段以 [Core API 契约](./core-api.md) 和 `crates/shiori-api` 为准。
@@ -204,12 +204,12 @@
 }
 ```
 
-参数直接映射 Core `SearchParams`（`query`、`filters`、`limit`、`cursor`、`result_level`、`preview`）。语义见 Core API 契约 8.14：确定性查询解析与显式覆盖、未知事实不满足显式条件、生命周期/范围/硬过滤先于每路 Top-K、语义建议可检索但过期忽略、文本/视觉向量路径与失败降级、融合/重排、`result_level = "asset"` 资产分组与 `result_level = "frame"` 帧级卡片、游标绑定 `result_level`。
+参数直接映射 Core `SearchParams`（`query`、`filters`、`limit`、`cursor`、`result_level`、`preview`）。语义见 Core API 契约 8.14：确定性查询解析与显式覆盖、未知事实不满足显式条件、生命周期/范围/硬过滤先于每路 Top-K、语义建议可检索但过期忽略、文本/视觉向量路径与失败降级、融合/重排、`result_level = "asset"` 资产分组与 `result_level = "frame"` 帧级卡片、游标绑定 `result_level`。卡片 `processing.derived_paused` 与 Core 一致，反映完整派生暂停与索引消费暂停（`admin.maintenance.pause_derived`/`pause_index`）的合并状态。
 
-- `structuredContent`：Core `SearchResult` 原样对象（`interpretation`、`items`、`index_generation`、`retrieval`、`has_more`、`next_cursor`、`truncated`、`truncation_reasons`、`suggestions`）。
+- `structuredContent`：Core `SearchResult` 原样对象（`interpretation`、`items`、`index_generation`、`retrieval`、`has_more`、`next_cursor`、`truncated`、`truncation_reasons`、`suggestions`）；`retrieval.coverage` 保留 Core API v0.15 的可选 `semantic_partial`（值为 0 时省略）及索引/语义部分覆盖说明。
 - `content` 块顺序：
-  1. 文本摘要块：回显解释后的条件与查询理解（`interpretation` JSON 含 `parsed_constraints`/`effective_filters`/`soft_intents`/`alias_matches`/`frame_stage`/`frame_direction`）、候选数、是否截断/分页、检索方式、覆盖计数（按 `total_active`、`lexical_indexed`、`semantic_indexed`、`derived_features_indexed`、`text_vector_indexed`、`visual_vector_indexed` 六项全部输出）与 `retrieval.notes`、`suggestions`；
-  2. 每张 `items[i]` 依次一个文本卡块（紧凑，含 `asset_id`、`version_id`、资产类型、标题/摘要、关键事实、标签、命中理由（含 `semantic`/`derived`/`text_vector`/`visual_vector`/`frame`/`rerank` 新类型）、处理状态、预览引用；帧级卡片额外输出 `result_level: frame`、`frame_key`、`sequence`、`frame_index`、`frame_label`、`time_ms`；若带内联预览，列出 `preview_id`、`kind`、编号到帧键/时间的映射 `label=index+1 -> frame_key @ time_ms`）；
+  1. 文本摘要块：回显解释后的条件与查询理解（`interpretation` JSON 含 `parsed_constraints`/`effective_filters`/`soft_intents`/`alias_matches`/`frame_stage`/`frame_direction`）、候选数、是否截断/分页、检索方式、覆盖计数（按 `total_active`、`lexical_indexed`、`semantic_indexed`、`derived_features_indexed`、`text_vector_indexed`、`visual_vector_indexed` 六项全部输出；可选 `semantic_partial` 在 `structuredContent` 中透传）与 `retrieval.notes`、`suggestions`；
+  2. 每张 `items[i]` 依次一个文本卡块（紧凑，含 `asset_id`、`version_id`、资产类型、标题/摘要、关键事实、标签、命中理由（含 `semantic`/`derived`/`text_vector`/`visual_vector`/`frame`/`rerank` 新类型；OCR 词法命中保留 `ocr:<frame_key>@<x>,<y>,<width>,<height>` 定位字段）、处理状态（含 `processing.derived_paused` 合并暂停状态）、预览引用；帧级卡片额外输出 `result_level: frame`、`frame_key`、`sequence`、`frame_index`、`frame_label`、`time_ms`；若带内联预览，列出 `preview_id`、`kind`、编号到帧键/时间的映射 `label=index+1 -> frame_key @ time_ms`）；
   3. 若该卡有 `inline_preview`，紧跟一个 `{"type":"image","data":"<base64>","mimeType":"image/png"}` 块；
   4. 若该卡有 `preview_ref`，紧跟一个 `resource_link` 块：`{"type":"resource_link","uri":"shiori://preview/<preview_id>","name":"preview <preview_id>","mimeType":"image/png"}`。
 - 编号与依据：联络表/帧条的每个格子带 1 起始编号；`structuredContent.items[i].inline_preview.preview.frames` 给出 `label`、`index`、`frame_key`、`time_ms`、`source_rect`、`preview_rect`、`fingerprint`、`pixel_sha256`，以及新版本可选的 `source_file`、`rotated`、`trim`、`source_size`、`pivot`（见 Core API 契约 §9.3）；`facts` 可能含可选的 `frame_durations_ms` 与 `total_duration_ms`。只请求 `preview` 不内联时，卡片给出 `preview_ref`，客户端用 `get_previews`（或资源读取）取得带编号的图像与清单。
@@ -270,7 +270,7 @@
   2. `{"type":"image","data":"<base64 PNG>","mimeType":"image/png"}` 块；
   3. `resource_link` 块：`{"type":"resource_link","uri":"shiori://preview/<preview_id>","name":"preview <preview_id>","mimeType":"image/png"}`。
 - A/B/C 的差异：A 的 `filmstrip` 7 帧（`f00`..`f06`）；B 的 `filmstrip` 8 帧且最后一帧为 `empty: true` 的 `f07`；`slot_overlay` 均显示 8 个槽位（含 `f07` 空槽）。`pixel_sha256` 与 Core API 契约 9.2 的预期清单一致。
-- 错误：Core 的 `not_found`（资产/版本/帧/序列/已清除）、`invalid_request`（帧键/序列/列数组合非法）、`unsupported_type`、`conflict`（派生暂停且预览未缓存）、`unauthenticated` 均映射为工具错误；`not_found` 不区分不存在与不可见。
+- 错误：Core 的 `not_found`（资产/版本/帧/序列/已清除）、`invalid_request`（帧键/序列/列数组合非法）、`unsupported_type`、`conflict`（完整派生或索引消费暂停且预览未缓存，`details.reason = "derived_paused"`）、`unauthenticated` 均映射为工具错误；`not_found` 不区分不存在与不可见。
 
 ### 3.4 `read_content`
 
@@ -487,6 +487,7 @@ MVP 构建若尚未实现该工具的映射，则对未知工具名返回工具�
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.11 | 2026-12-18 | 同步 Core API v0.15：明确 `search_assets` 卡片 `processing.derived_paused` 反映完整派生暂停与索引消费暂停（`pause_derived`/`pause_index`）的合并状态；`structuredContent` 透传可选 `semantic_partial` 与语义/OCR 部分覆盖说明；文本摘要块仍输出六项覆盖计数，OCR 词法命中保留带帧/区域定位的理由字段；预览缓存缺失且任一暂停生效时仍映射 `conflict`/`derived_paused`。工具面与错误码无变化。 |
 | v0.10 | 2026-12-18 | 同步 Core API v0.12：`search_assets` 文本摘要块明确并完整输出六项覆盖计数（新增 `semantic_indexed` 与 `derived_features_indexed`）；命中理由/检索方式等枚举已知值统一 snake_case，未知枚举值按兼容策略安全输出 `unknown`；同步单字中文/软意图查询、游标预校验、帧级 Top-K/空帧策略契约。 |
 | v0.9 | 2026-12-17 | 同步 Core API v0.11：`search_assets` 增加可选 `result_level`（`asset`/`frame`，默认 `asset`）；文本卡块支持帧级卡片标识（`result_level`/`frame_key`/`sequence`/`frame_index`/`frame_label`/`time_ms`）、新增命中理由类型（`derived`/`text_vector`/`visual_vector`/`rerank`）、查询理解字段与 `retrieval` 覆盖/说明/建议；资源链接与编号预览映射保持兼容。 |
 | v0.8 | 2026-12-17 | 同步 Core API v0.10：`get_job` 的 `analysis_batch` 逐项 `wait_reason` 与 `error.reason` 仅暴露稳定契约值（等待原因 7 项；错误含 provider 失败、`input_changed`/`version_changed`/`asset_not_active`、`result_unknown`、`input_unavailable`、`unit_missing`/`result_missing`）；等待单元在作业非终态期间保持 pending 并在终态可输出 `waiting`，终态结果不变。 |

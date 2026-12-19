@@ -2,7 +2,7 @@
 //! batches, coverage and the background scheduling engine (contract §7.6,
 //! §8.20–§8.23).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -23,10 +23,10 @@ use shiori_api::{
     AnalysisTrigger, AnalysisUnitError, AnalysisUsageEntry, AnalysisUsageParams,
     AnalysisUsageResult, AnalysisWindow, ApiError, CoverageFraction, ErrorCode, FileRole,
     GetAnalysisPolicyParams, IDEMPOTENCY_RETENTION_SECONDS, JobKind, JobOwnerKind, JobResult,
-    JobStatus, ListAnalysisProvidersResult, PreviewBackground, PreviewKind,
-    RemoveAnalysisProviderParams, RemoveAnalysisProviderResult, SetAnalysisProviderParams,
-    SetAnalysisProviderResult, SetAnalysisSettingsParams, SuggestionCoverage, TaskKind,
-    VisualPartialSequence,
+    JobStatus, ListAnalysisProvidersResult, OcrPartialSequence, PreviewBackground, PreviewKind,
+    Rect, RemoveAnalysisProviderParams, RemoveAnalysisProviderResult, SemanticCoverageInterval,
+    SemanticPartialSequence, SetAnalysisProviderParams, SetAnalysisProviderResult,
+    SetAnalysisSettingsParams, SuggestionCoverage, TaskKind, VisualPartialSequence,
 };
 
 use crate::assets::{self, AssetRow, VersionRow};
@@ -37,14 +37,23 @@ use crate::dispatch::AuthContext;
 use crate::fault;
 use crate::jobs::{self, JobItemInput, NewJob};
 use crate::params;
-use crate::preview::{self, PreviewInput};
-use crate::processor;
+use crate::preview::{self, PreviewInput, SelectedFrame};
+use crate::processor::{self, FrameLayoutInput, LayoutRequest};
 use crate::state::CoreState;
 use crate::store;
 use crate::time::{now_epoch, now_rfc3339};
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EMBEDDING_DIMENSIONS: usize = 8192;
+const MAX_OCR_REGIONS: usize = 256;
+const MAX_OCR_TEXT_CHARS: usize = 1024;
+const MAX_OCR_TOTAL_CHARS: usize = 65536;
+const MAX_SEMANTIC_SEGMENT_FRAMES: usize = 64;
+const MAX_SEMANTIC_REPRESENTATIVE_FRAMES: usize = 16;
+const MAX_AGGREGATED_LIST_ITEMS: usize = 128;
+const MAX_AGGREGATED_STAGES: usize = 64;
+const MAX_AGGREGATED_SUMMARY_CHARS: usize = 16_384;
+const MAX_AGGREGATED_DESCRIPTION_CHARS: usize = 65_536;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const JOB_RESULT_MAX_ITEMS: usize = 200;
 const PROVIDER_CALL_COMMAND: &str = "analysis.provider.call";
@@ -474,7 +483,7 @@ fn parse_set_provider(values: &Value) -> Result<SetAnalysisProviderParams, ApiEr
             return Err(invalid(
                 "capabilities",
                 "invalid_value",
-                "capabilities must be semantic_analysis, text_embedding or visual_embedding",
+                "capabilities must be semantic_analysis, text_embedding, visual_embedding or ocr",
             ));
         }
         if seen.contains(capability) {
@@ -929,11 +938,12 @@ fn parse_trigger(value: &str) -> Option<AnalysisTrigger> {
     }
 }
 
-pub(crate) fn task_kind_order() -> [TaskKind; 3] {
+pub(crate) fn task_kind_order() -> [TaskKind; 4] {
     [
         TaskKind::SemanticAnalysis,
         TaskKind::TextEmbedding,
         TaskKind::VisualEmbedding,
+        TaskKind::Ocr,
     ]
 }
 
@@ -942,6 +952,7 @@ fn parse_task_kind(value: &str) -> Option<TaskKind> {
         "semantic_analysis" => Some(TaskKind::SemanticAnalysis),
         "text_embedding" => Some(TaskKind::TextEmbedding),
         "visual_embedding" => Some(TaskKind::VisualEmbedding),
+        "ocr" => Some(TaskKind::Ocr),
         _ => None,
     }
 }
@@ -959,7 +970,10 @@ fn parse_usage_task_kind(value: &str) -> Option<TaskKind> {
 fn is_configurable_task(task: TaskKind) -> bool {
     matches!(
         task,
-        TaskKind::SemanticAnalysis | TaskKind::TextEmbedding | TaskKind::VisualEmbedding
+        TaskKind::SemanticAnalysis
+            | TaskKind::TextEmbedding
+            | TaskKind::VisualEmbedding
+            | TaskKind::Ocr
     )
 }
 
@@ -985,6 +999,14 @@ fn default_policy_rows() -> Vec<PolicyRow> {
             task_kind: TaskKind::VisualEmbedding,
             enabled: false,
             trigger: AnalysisTrigger::Auto,
+            windows: None,
+            provider_id: None,
+            outbound_authorized: false,
+        },
+        PolicyRow {
+            task_kind: TaskKind::Ocr,
+            enabled: false,
+            trigger: AnalysisTrigger::Manual,
             windows: None,
             provider_id: None,
             outbound_authorized: false,
@@ -1038,7 +1060,7 @@ pub(crate) fn load_policy(conn: &Connection, task_kind: TaskKind) -> Result<Poli
 }
 
 pub(crate) fn load_all_policies(conn: &Connection) -> Result<Vec<PolicyRow>, ApiError> {
-    let mut result = Vec::with_capacity(3);
+    let mut result = Vec::with_capacity(4);
     for task in task_kind_order() {
         result.push(load_policy(conn, task)?);
     }
@@ -1053,7 +1075,7 @@ pub(crate) fn policy_get(state: &CoreState, values: &Value) -> (Result<Value, Ap
             return Err(invalid(
                 "task_kind",
                 "invalid_value",
-                "task_kind must be semantic_analysis, text_embedding or visual_embedding",
+                "task_kind must be semantic_analysis, text_embedding, visual_embedding or ocr",
             ));
         }
         let conn = state.db.lock();
@@ -1117,7 +1139,7 @@ fn policy_set_inner(
         return Err(invalid(
             "task_kind",
             "invalid_value",
-            "task_kind must be semantic_analysis, text_embedding or visual_embedding",
+            "task_kind must be semantic_analysis, text_embedding, visual_embedding or ocr",
         ));
     }
     if parsed.trigger == AnalysisTrigger::Scheduled {
@@ -1190,6 +1212,10 @@ fn policy_set_inner(
         ),
     )?;
     let stored = load_policy(&tx, parsed.task_kind)?;
+    let settings = load_settings(&tx)?;
+    let offset = parse_timezone_offset(&settings.timezone)?;
+    let (_, local_minutes) = local_date_and_minutes(now, offset);
+    reschedule_queued_units_tx(&tx, &stored, local_minutes, &now_text)?;
     let resource = format!("policy:{}", parsed.task_kind.as_str());
     store::insert_audit(
         &tx,
@@ -1349,6 +1375,392 @@ pub(crate) fn semantic_digest(version: &VersionRow) -> Result<String, ApiError> 
     Ok(sha256_hex(store::canonical_json(&payload)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SemanticSegmentKind {
+    All,
+    Representative,
+    Range,
+}
+
+impl SemanticSegmentKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            SemanticSegmentKind::All => "all",
+            SemanticSegmentKind::Representative => "representative",
+            SemanticSegmentKind::Range => "range",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SemanticSegment {
+    key: String,
+    index: u32,
+    count: u32,
+    kind: SemanticSegmentKind,
+    frames: Vec<SelectedFrame>,
+    target_indices: Vec<u32>,
+    preview_kind: PreviewKind,
+    columns: u32,
+    input_digest: String,
+}
+
+#[derive(Debug, Clone)]
+struct SemanticPlan {
+    base_digest: String,
+    target_frame_keys: Vec<String>,
+    sequence: Option<preview::SequenceContext>,
+    manifest_sequence: Option<String>,
+    segments: Vec<SemanticSegment>,
+}
+
+fn preview_layout_for(
+    params: processor::LayoutParams,
+    kind: PreviewKind,
+    columns: u32,
+    frames: &[SelectedFrame],
+) -> Option<(u32, u32)> {
+    if frames.is_empty() || columns == 0 {
+        return None;
+    }
+    let request = LayoutRequest {
+        kind,
+        background: PreviewBackground::Checkerboard,
+        columns,
+        frames: frames
+            .iter()
+            .map(|frame| FrameLayoutInput {
+                frame_key: frame.frame_key.clone(),
+                empty: frame.empty,
+                source_rect: frame.source_rect,
+                display_size: frame.display_size(),
+            })
+            .collect(),
+    };
+    processor::compute_layout(params, &request)
+        .ok()
+        .map(|layout| (layout.width, layout.height))
+}
+
+fn contact_sheet_columns(params: processor::LayoutParams, frames: &[SelectedFrame]) -> Option<u32> {
+    if frames.is_empty() {
+        return None;
+    }
+    let max_columns = frames.len().min(16) as u32;
+    let mut best: Option<(u32, u32, u64, u32)> = None;
+    for columns in 1..=max_columns {
+        if let Some((width, height)) =
+            preview_layout_for(params, PreviewKind::ContactSheet, columns, frames)
+        {
+            let key = (
+                width.max(height),
+                width,
+                (width as u64) * (height as u64),
+                columns,
+            );
+            if best.is_none_or(|current| key < current) {
+                best = Some(key);
+            }
+        }
+    }
+    best.map(|(_, _, _, columns)| columns)
+}
+
+fn max_contact_sheet_prefix(
+    params: processor::LayoutParams,
+    frames: &[SelectedFrame],
+    max_len: usize,
+) -> Option<(usize, u32)> {
+    let limit = frames.len().min(max_len);
+    if limit == 0 {
+        return None;
+    }
+    let first_columns = contact_sheet_columns(params, &frames[..1])?;
+    let mut low = 1usize;
+    let mut high = limit;
+    let mut best = (1usize, first_columns);
+    while low <= high {
+        let mid = (low + high) / 2;
+        if let Some(columns) = contact_sheet_columns(params, &frames[..mid]) {
+            best = (mid, columns);
+            low = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            high = mid - 1;
+        }
+    }
+    Some(best)
+}
+
+fn evenly_spaced_indices(total: usize, count: usize) -> Vec<u32> {
+    if total == 0 || count == 0 {
+        return Vec::new();
+    }
+    if count == 1 {
+        return vec![0];
+    }
+    let mut indices = Vec::with_capacity(count);
+    for i in 0..count {
+        let index = (i * (total - 1)) / (count - 1);
+        let index = index as u32;
+        if indices.last().copied() != Some(index) {
+            indices.push(index);
+        }
+    }
+    indices
+}
+
+#[allow(clippy::too_many_arguments)]
+fn semantic_segment_digest(
+    semantic_digest_value: &str,
+    index: u32,
+    count: u32,
+    kind: SemanticSegmentKind,
+    preview_kind: PreviewKind,
+    columns: u32,
+    total_frames: usize,
+    target_indices: &[u32],
+    frame_keys: &[String],
+) -> Result<String, ApiError> {
+    let preview_kind_text = match preview_kind {
+        PreviewKind::Filmstrip => "filmstrip",
+        _ => "contact_sheet",
+    };
+    let payload = json!({
+        "schema": "semantic-segment-v1",
+        "semantic_input_digest": semantic_digest_value,
+        "index": index,
+        "count": count,
+        "kind": kind.as_str(),
+        "preview_kind": preview_kind_text,
+        "columns": columns,
+        "total_frames": total_frames,
+        "frame_indices": target_indices,
+        "frame_keys": frame_keys,
+    });
+    Ok(sha256_hex(store::canonical_json(&payload)))
+}
+
+fn semantic_plan(version: &VersionRow) -> Result<SemanticPlan, ApiError> {
+    let semantic_digest_value = semantic_digest(version)?;
+    let is_single = version.frame_map.mode == shiori_api::FrameStructureMode::Single;
+    let (base_kind, base_columns) = if is_single {
+        (PreviewKind::ContactSheet, Some(1))
+    } else if !version.sequences.is_empty() {
+        (PreviewKind::Filmstrip, None)
+    } else {
+        let slots = version.frame_map.frames.len().max(1) as u32;
+        (PreviewKind::ContactSheet, Some(slots.clamp(1, 4)))
+    };
+    let selection = preview::select_frames(
+        &version.frame_map,
+        &version.sequences,
+        version.default_sequence.as_deref(),
+        base_kind,
+        None,
+        None,
+        base_columns,
+    )?;
+    let mut seen = HashSet::new();
+    let mut target_frames = Vec::new();
+    for frame in selection.frames {
+        if seen.insert(frame.frame_key.clone()) {
+            target_frames.push(frame);
+        }
+    }
+    let target_frame_keys: Vec<String> = target_frames
+        .iter()
+        .map(|frame| frame.frame_key.clone())
+        .collect();
+    let mut plan = SemanticPlan {
+        base_digest: semantic_digest_value.clone(),
+        target_frame_keys,
+        sequence: selection.sequence,
+        manifest_sequence: selection.manifest_sequence,
+        segments: Vec::new(),
+    };
+    if target_frames.is_empty() {
+        return Ok(plan);
+    }
+    let base_params = processor::selected_processor(base_kind)?
+        .descriptor()
+        .layout;
+    let legacy_fits = target_frames.len() <= MAX_SEMANTIC_SEGMENT_FRAMES
+        && preview_layout_for(base_params, base_kind, selection.columns, &target_frames).is_some();
+    if legacy_fits || target_frames.len() == 1 {
+        let target_indices: Vec<u32> = (0..target_frames.len() as u32).collect();
+        let key = String::new();
+        plan.segments.push(SemanticSegment {
+            key,
+            index: 0,
+            count: 1,
+            kind: SemanticSegmentKind::All,
+            frames: target_frames,
+            target_indices,
+            preview_kind: base_kind,
+            columns: selection.columns,
+            input_digest: semantic_digest_value,
+        });
+        return Ok(plan);
+    }
+
+    let sheet_params = processor::selected_processor(PreviewKind::ContactSheet)?
+        .descriptor()
+        .layout;
+    let total = target_frames.len();
+    let max_representative = MAX_SEMANTIC_REPRESENTATIVE_FRAMES.min(total.saturating_sub(1));
+    let mut representative: Option<(Vec<u32>, Vec<SelectedFrame>, u32)> = None;
+    for count in (1..=max_representative).rev() {
+        let indices = evenly_spaced_indices(total, count);
+        let frames: Vec<SelectedFrame> = indices
+            .iter()
+            .map(|index| target_frames[*index as usize].clone())
+            .collect();
+        if let Some(columns) = contact_sheet_columns(sheet_params, &frames) {
+            representative = Some((indices, frames, columns));
+            break;
+        }
+    }
+    let (rep_indices, rep_frames, rep_columns) =
+        representative.unwrap_or_else(|| (vec![0u32], vec![target_frames[0].clone()], 1u32));
+    let rep_set: HashSet<u32> = rep_indices.iter().copied().collect();
+    let mut remaining: Vec<u32> = (0..total as u32)
+        .filter(|index| !rep_set.contains(index))
+        .collect();
+    let mut raw_segments: Vec<(SemanticSegmentKind, Vec<u32>, Vec<SelectedFrame>, u32)> =
+        Vec::new();
+    raw_segments.push((
+        SemanticSegmentKind::Representative,
+        rep_indices,
+        rep_frames,
+        rep_columns,
+    ));
+    while !remaining.is_empty() {
+        let frames_remaining: Vec<SelectedFrame> = remaining
+            .iter()
+            .map(|index| target_frames[*index as usize].clone())
+            .collect();
+        let (take, columns) = match max_contact_sheet_prefix(
+            sheet_params,
+            &frames_remaining,
+            MAX_SEMANTIC_SEGMENT_FRAMES,
+        ) {
+            Some((take, columns)) => (take, columns),
+            None => (1, 1),
+        };
+        let indices: Vec<u32> = remaining.drain(..take).collect();
+        let frames: Vec<SelectedFrame> = indices
+            .iter()
+            .map(|index| target_frames[*index as usize].clone())
+            .collect();
+        raw_segments.push((SemanticSegmentKind::Range, indices, frames, columns));
+    }
+    let count = raw_segments.len() as u32;
+    for (index, (kind, target_indices, frames, columns)) in raw_segments.into_iter().enumerate() {
+        let index = index as u32;
+        let frame_keys: Vec<String> = frames.iter().map(|frame| frame.frame_key.clone()).collect();
+        let input_digest = semantic_segment_digest(
+            &semantic_digest_value,
+            index,
+            count,
+            kind,
+            PreviewKind::ContactSheet,
+            columns,
+            total,
+            &target_indices,
+            &frame_keys,
+        )?;
+        plan.segments.push(SemanticSegment {
+            key: format!("seg:{index:04}"),
+            index,
+            count,
+            kind,
+            frames,
+            target_indices,
+            preview_kind: PreviewKind::ContactSheet,
+            columns,
+            input_digest,
+        });
+    }
+    Ok(plan)
+}
+
+fn semantic_segment_blocked(
+    conn: &Connection,
+    version: &VersionRow,
+    plan: &SemanticPlan,
+    frame_key: &str,
+    provider_identity: &(String, String, String),
+) -> Result<bool, ApiError> {
+    let Some(position) = plan
+        .segments
+        .iter()
+        .position(|segment| segment.key == frame_key)
+    else {
+        return Ok(false);
+    };
+    for earlier in &plan.segments[..position] {
+        let exists: Option<i64> = db::map_db(
+            "semantic earlier segment result lookup",
+            conn.query_row(
+                "SELECT 1 FROM analysis_results
+                 WHERE task_kind = 'semantic_analysis' AND asset_id = ?1 AND version_id = ?2
+                   AND frame_key = ?3 AND input_digest = ?4
+                   AND provider_id = ?5 AND model = ?6 AND model_version = ?7
+                 LIMIT 1",
+                params![
+                    version.asset_id,
+                    version.version_id,
+                    earlier.key,
+                    earlier.input_digest,
+                    provider_identity.0,
+                    provider_identity.1,
+                    provider_identity.2
+                ],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        if exists.is_some() {
+            continue;
+        }
+        let status: Option<String> = db::map_db(
+            "semantic earlier segment status lookup",
+            conn.query_row(
+                "SELECT status FROM analysis_units
+                 WHERE task_kind = 'semantic_analysis' AND asset_id = ?1
+                   AND version_id = ?2 AND frame_key = ?3
+                 ORDER BY unit_id DESC LIMIT 1",
+                params![version.asset_id, version.version_id, earlier.key],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        if matches!(status.as_deref(), Some("failed" | "unknown" | "skipped")) {
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub(crate) struct OcrTextEntry {
+    pub frame_key: String,
+    pub region: Rect,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub(crate) struct OcrTextInputEntry {
+    pub frame_key: String,
+    pub region: Rect,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub(crate) struct TextInputData {
     title: Option<String>,
@@ -1363,6 +1775,7 @@ pub(crate) struct TextInputData {
     aliases: Vec<String>,
     semantic_summary: Option<String>,
     semantic_tags: Vec<String>,
+    ocr: Vec<OcrTextInputEntry>,
 }
 
 impl TextInputData {
@@ -1416,6 +1829,17 @@ impl TextInputData {
                 lines.push(line);
             }
         }
+        for entry in &self.ocr {
+            lines.push(format!(
+                "ocr: {}@{},{},{},{} {}",
+                entry.frame_key,
+                entry.region.x,
+                entry.region.y,
+                entry.region.width,
+                entry.region.height,
+                entry.text
+            ));
+        }
         lines.join("\n")
     }
 }
@@ -1461,51 +1885,362 @@ pub(crate) struct SemanticEvidence {
     pub provider_id: String,
     pub model: String,
     pub model_version: String,
+    pub coverage_complete: bool,
 }
 
-impl SemanticEvidence {}
+type SemanticStoredResult = Option<(Value, Vec<String>)>;
+
+#[derive(Debug, Clone)]
+struct SemanticCoverageSummary {
+    applicable_frames: u64,
+    segments_total: u64,
+    segments_valid: u64,
+    frames_seen: Vec<String>,
+    intervals: Vec<SemanticCoverageInterval>,
+    complete: bool,
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        text.chars().take(max_chars).collect()
+    }
+}
+
+fn coverage_intervals_for(
+    target_keys: &[String],
+    seen: &HashSet<String>,
+) -> Vec<SemanticCoverageInterval> {
+    let mut intervals = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, key) in target_keys.iter().enumerate() {
+        let is_seen = seen.contains(key);
+        match (start, is_seen) {
+            (None, true) => start = Some(index),
+            (Some(first), false) => {
+                let last = index - 1;
+                intervals.push(SemanticCoverageInterval {
+                    start_index: first as u32,
+                    end_index: last as u32,
+                    start_frame_key: target_keys[first].clone(),
+                    end_frame_key: target_keys[last].clone(),
+                    frame_count: (last - first + 1) as u32,
+                });
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(first) = start {
+        let last = target_keys.len() - 1;
+        intervals.push(SemanticCoverageInterval {
+            start_index: first as u32,
+            end_index: last as u32,
+            start_frame_key: target_keys[first].clone(),
+            end_frame_key: target_keys[last].clone(),
+            frame_count: (last - first + 1) as u32,
+        });
+    }
+    intervals
+}
+
+fn semantic_coverage_summary(
+    plan: &SemanticPlan,
+    results: &[SemanticStoredResult],
+) -> SemanticCoverageSummary {
+    let valid_segments = results.iter().filter(|entry| entry.is_some()).count() as u64;
+    let mut seen_set = HashSet::new();
+    for (_, frames_seen) in results.iter().flatten() {
+        for key in frames_seen {
+            seen_set.insert(key.clone());
+        }
+    }
+    let frames_seen: Vec<String> = plan
+        .target_frame_keys
+        .iter()
+        .filter(|key| seen_set.contains(key.as_str()))
+        .cloned()
+        .collect();
+    let intervals = coverage_intervals_for(&plan.target_frame_keys, &seen_set);
+    let complete = !plan.segments.is_empty()
+        && valid_segments == plan.segments.len() as u64
+        && frames_seen.len() == plan.target_frame_keys.len();
+    SemanticCoverageSummary {
+        applicable_frames: plan.target_frame_keys.len() as u64,
+        segments_total: plan.segments.len() as u64,
+        segments_valid: valid_segments,
+        frames_seen,
+        intervals,
+        complete,
+    }
+}
+
+fn load_semantic_segment_results(
+    conn: &Connection,
+    asset_id: &str,
+    version: &VersionRow,
+    plan: &SemanticPlan,
+    provider_identity: &(String, String, String),
+) -> Result<Vec<SemanticStoredResult>, ApiError> {
+    let target_set: HashSet<&str> = plan.target_frame_keys.iter().map(String::as_str).collect();
+    let mut results = Vec::with_capacity(plan.segments.len());
+    for segment in &plan.segments {
+        let raw: Option<String> = db::map_db(
+            "semantic segment result lookup",
+            conn.query_row(
+                "SELECT result_json FROM analysis_results
+                 WHERE task_kind = 'semantic_analysis' AND asset_id = ?1 AND version_id = ?2
+                   AND frame_key = ?3 AND input_digest = ?4
+                   AND provider_id = ?5 AND model = ?6 AND model_version = ?7
+                 ORDER BY created_at DESC LIMIT 1",
+                params![
+                    asset_id,
+                    version.version_id,
+                    segment.key,
+                    segment.input_digest,
+                    provider_identity.0,
+                    provider_identity.1,
+                    provider_identity.2
+                ],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        let Some(text) = raw else {
+            results.push(None);
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            results.push(None);
+            continue;
+        };
+        let frames_seen = match value.get("frames_seen").and_then(Value::as_array) {
+            Some(items) => {
+                let mut seen = HashSet::new();
+                for item in items {
+                    if let Some(key) = item.as_str()
+                        && target_set.contains(key)
+                    {
+                        seen.insert(key.to_string());
+                    }
+                }
+                plan.target_frame_keys
+                    .iter()
+                    .filter(|key| seen.contains(key.as_str()))
+                    .cloned()
+                    .collect()
+            }
+            None => segment
+                .target_indices
+                .iter()
+                .filter_map(|index| plan.target_frame_keys.get(*index as usize).cloned())
+                .collect(),
+        };
+        results.push(Some((value, frames_seen)));
+    }
+    Ok(results)
+}
+
+fn aggregate_semantic_results(
+    plan: &SemanticPlan,
+    results: &[SemanticStoredResult],
+) -> Option<(Value, SemanticCoverageSummary)> {
+    let values: Vec<&Value> = results
+        .iter()
+        .filter_map(|entry| entry.as_ref().map(|(value, _)| value))
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    let summary = semantic_coverage_summary(plan, results);
+    let mut summaries: Vec<String> = Vec::new();
+    let mut descriptions: Vec<String> = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
+    let mut applicable_scenes: Vec<String> = Vec::new();
+    let mut avoid_scenes: Vec<String> = Vec::new();
+    let mut stages: Vec<Value> = Vec::new();
+    let mut stage_keys: HashSet<String> = HashSet::new();
+    let mut stage_hints = Map::new();
+    let mut confidences: Vec<f64> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, seen: &mut HashSet<String>, value: &str| {
+        if seen.insert(value.to_string()) && list.len() < MAX_AGGREGATED_LIST_ITEMS {
+            list.push(value.to_string());
+        }
+    };
+    let mut seen_tags: HashSet<String> = HashSet::new();
+    let mut seen_applicable: HashSet<String> = HashSet::new();
+    let mut seen_avoid: HashSet<String> = HashSet::new();
+    let mut seen_summary: HashSet<String> = HashSet::new();
+    let mut seen_description: HashSet<String> = HashSet::new();
+    for value in values {
+        if let Some(text) = value.get("summary").and_then(Value::as_str) {
+            push_unique(&mut summaries, &mut seen_summary, text);
+        }
+        if let Some(text) = value.get("description").and_then(Value::as_str) {
+            push_unique(&mut descriptions, &mut seen_description, text);
+        }
+        for (field, list, seen) in [
+            ("tags", &mut tags, &mut seen_tags),
+            (
+                "applicable_scenes",
+                &mut applicable_scenes,
+                &mut seen_applicable,
+            ),
+            ("avoid_scenes", &mut avoid_scenes, &mut seen_avoid),
+        ] {
+            if let Some(items) = value.get(field).and_then(Value::as_array) {
+                for item in items {
+                    if let Some(text) = item.as_str() {
+                        push_unique(list, seen, text);
+                    }
+                }
+            }
+        }
+        if let Some(hints) = value.get("stage_hints").and_then(Value::as_object) {
+            for (key, hint) in hints {
+                if !matches!(key.as_str(), "start_frame" | "peak_frame" | "fade_frame") {
+                    continue;
+                }
+                let valid = matches!(
+                    hint,
+                    Value::String(text) if !text.is_empty()
+                ) || hint.as_u64().is_some();
+                if valid && !stage_hints.contains_key(key) {
+                    stage_hints.insert(key.clone(), hint.clone());
+                }
+            }
+        }
+        if let Some(items) = value.get("stages").and_then(Value::as_array) {
+            for item in items {
+                if stages.len() >= MAX_AGGREGATED_STAGES {
+                    break;
+                }
+                let canonical = store::canonical_json(item);
+                if stage_keys.insert(canonical) {
+                    stages.push(item.clone());
+                }
+            }
+        }
+        if let Some(confidence) = value.get("confidence").and_then(Value::as_f64)
+            && confidence.is_finite()
+            && (0.0..=1.0).contains(&confidence)
+        {
+            confidences.push(confidence);
+        }
+    }
+    let summary_text = truncate_chars(&summaries.join("；"), MAX_AGGREGATED_SUMMARY_CHARS);
+    let mut aggregate = Map::new();
+    aggregate.insert("summary".to_string(), Value::String(summary_text));
+    if !descriptions.is_empty() {
+        aggregate.insert(
+            "description".to_string(),
+            Value::String(truncate_chars(
+                &descriptions.join("\n"),
+                MAX_AGGREGATED_DESCRIPTION_CHARS,
+            )),
+        );
+    }
+    aggregate.insert(
+        "tags".to_string(),
+        Value::Array(tags.into_iter().map(Value::String).collect()),
+    );
+    aggregate.insert(
+        "applicable_scenes".to_string(),
+        Value::Array(applicable_scenes.into_iter().map(Value::String).collect()),
+    );
+    aggregate.insert(
+        "avoid_scenes".to_string(),
+        Value::Array(avoid_scenes.into_iter().map(Value::String).collect()),
+    );
+    if !stage_hints.is_empty() {
+        aggregate.insert("stage_hints".to_string(), Value::Object(stage_hints));
+    }
+    if !stages.is_empty() {
+        aggregate.insert("stages".to_string(), Value::Array(stages));
+    }
+    if !confidences.is_empty() {
+        let total: f64 = confidences.iter().sum();
+        aggregate.insert(
+            "confidence".to_string(),
+            Value::from((total / confidences.len() as f64).clamp(0.0, 1.0)),
+        );
+    }
+    aggregate.insert(
+        "frames_seen".to_string(),
+        Value::Array(
+            summary
+                .frames_seen
+                .iter()
+                .cloned()
+                .map(Value::String)
+                .collect(),
+        ),
+    );
+    aggregate.insert(
+        "coverage".to_string(),
+        json!({
+            "complete": summary.complete,
+            "frames_seen": summary.frames_seen.clone(),
+            "applicable_frames": summary.applicable_frames,
+            "processed_frames": summary.frames_seen.len() as u64,
+            "processed_segments": summary.segments_valid,
+            "applicable_segments": summary.segments_total,
+            "coverage_intervals": summary.intervals.clone(),
+        }),
+    );
+    Some((Value::Object(aggregate), summary))
+}
 
 pub(crate) fn current_semantic_evidence(
     conn: &Connection,
     asset_id: &str,
     version: &VersionRow,
 ) -> Result<Option<SemanticEvidence>, ApiError> {
-    let digest = semantic_digest(version)?;
+    let plan = semantic_plan(version)?;
+    if plan.segments.is_empty() {
+        return Ok(None);
+    }
     let provider = resolve_effective_provider(conn, TaskKind::SemanticAnalysis)?;
     let Some(provider) = provider.provider() else {
         return Ok(None);
     };
-    let raw: Option<String> = db::map_db(
-        "semantic suggestion lookup",
-        conn.query_row(
-            "SELECT result_json FROM analysis_results
-             WHERE task_kind = 'semantic_analysis' AND asset_id = ?1 AND version_id = ?2
-               AND frame_key = '' AND input_digest = ?3
-               AND provider_id = ?4 AND model = ?5 AND model_version = ?6
-             ORDER BY created_at DESC LIMIT 1",
-            params![
-                asset_id,
-                version.version_id,
-                digest,
-                provider.provider_id,
-                provider.model,
-                provider.version
-            ],
-            |row| row.get(0),
-        )
-        .optional(),
-    )?;
-    match raw {
-        Some(text) => Ok(Some(SemanticEvidence {
-            suggestion: serde_json::from_str::<Value>(&text)
-                .map_err(|error| db::internal_error("semantic suggestion decode", error))?,
-            input_digest: digest,
-            provider_id: provider.provider_id.clone(),
-            model: provider.model.clone(),
-            model_version: provider.version.clone(),
-        })),
-        None => Ok(None),
+    let identity = (
+        provider.provider_id.clone(),
+        provider.model.clone(),
+        provider.version.clone(),
+    );
+    let results = load_semantic_segment_results(conn, asset_id, version, &plan, &identity)?;
+    let Some((suggestion, summary)) = aggregate_semantic_results(&plan, &results) else {
+        return Ok(None);
+    };
+    Ok(Some(SemanticEvidence {
+        suggestion,
+        input_digest: plan.base_digest,
+        provider_id: provider.provider_id.clone(),
+        model: provider.model.clone(),
+        model_version: provider.version.clone(),
+        coverage_complete: summary.complete,
+    }))
+}
+
+fn semantic_asset_coverage(
+    conn: &Connection,
+    asset_id: &str,
+    version: &VersionRow,
+    provider: &ProviderRow,
+) -> Result<Option<SemanticCoverageSummary>, ApiError> {
+    let plan = semantic_plan(version)?;
+    if plan.segments.is_empty() {
+        return Ok(None);
     }
+    let identity = (
+        provider.provider_id.clone(),
+        provider.model.clone(),
+        provider.version.clone(),
+    );
+    let results = load_semantic_segment_results(conn, asset_id, version, &plan, &identity)?;
+    Ok(Some(semantic_coverage_summary(&plan, &results)))
 }
 
 pub(crate) fn effective_provider_identity(
@@ -1571,6 +2306,14 @@ pub(crate) fn text_input_for(
         })
         .unwrap_or_default();
     let aliases = text_aliases(conn, &metadata.tags)?;
+    let ocr = current_ocr_entries(conn, &asset.asset_id, version)?
+        .into_iter()
+        .map(|entry| OcrTextInputEntry {
+            frame_key: entry.frame_key,
+            region: entry.region,
+            text: entry.text,
+        })
+        .collect();
     Ok(TextInputData {
         title: metadata.title.clone(),
         summary: metadata.summary.clone(),
@@ -1584,6 +2327,7 @@ pub(crate) fn text_input_for(
         aliases,
         semantic_summary,
         semantic_tags,
+        ocr,
     })
 }
 
@@ -1595,7 +2339,7 @@ pub(crate) fn text_digest_for(
     text_input_for(conn, asset, version)?.digest()
 }
 
-pub(crate) fn visual_digest_for(
+fn frame_render_digest(
     version: &VersionRow,
     frame: &shiori_api::FrameView,
     provider_identity: &(String, String, String),
@@ -1634,6 +2378,111 @@ pub(crate) fn visual_digest_for(
         }
     }
     Ok(sha256_hex(store::canonical_json(&payload)))
+}
+
+pub(crate) fn visual_digest_for(
+    version: &VersionRow,
+    frame: &shiori_api::FrameView,
+    provider_identity: &(String, String, String),
+) -> Result<String, ApiError> {
+    frame_render_digest(version, frame, provider_identity)
+}
+
+pub(crate) fn ocr_digest_for(
+    version: &VersionRow,
+    frame: &shiori_api::FrameView,
+    provider_identity: &(String, String, String),
+) -> Result<String, ApiError> {
+    frame_render_digest(version, frame, provider_identity)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct StoredOcrResult {
+    #[serde(default)]
+    frame_key: Option<String>,
+    regions: Vec<StoredOcrRegion>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct StoredOcrRegion {
+    text: String,
+    region: Rect,
+    #[serde(default)]
+    confidence: Option<f64>,
+}
+
+/// Returns the current valid OCR regions for all applicable frames of the
+/// version under the effective OCR provider, sorted deterministically.
+pub(crate) fn current_ocr_entries(
+    conn: &Connection,
+    asset_id: &str,
+    version: &VersionRow,
+) -> Result<Vec<OcrTextEntry>, ApiError> {
+    let provider = resolve_effective_provider(conn, TaskKind::Ocr)?;
+    let Some(provider_row) = provider.provider() else {
+        return Ok(Vec::new());
+    };
+    let identity = (
+        provider_row.provider_id.clone(),
+        provider_row.model.clone(),
+        provider_row.version.clone(),
+    );
+    let mut entries = Vec::new();
+    for frame in applicable_frames(version) {
+        let digest = ocr_digest_for(version, &frame, &identity)?;
+        let raw: Option<String> = db::map_db(
+            "ocr result lookup",
+            conn.query_row(
+                "SELECT result_json FROM analysis_results
+                 WHERE task_kind = 'ocr' AND asset_id = ?1 AND version_id = ?2
+                   AND frame_key = ?3 AND input_digest = ?4
+                   AND provider_id = ?5 AND model = ?6 AND model_version = ?7
+                 ORDER BY created_at DESC LIMIT 1",
+                params![
+                    asset_id,
+                    version.version_id,
+                    frame.key,
+                    digest,
+                    provider_row.provider_id,
+                    provider_row.model,
+                    provider_row.version
+                ],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        let Some(raw) = raw else {
+            continue;
+        };
+        let Ok(stored) = serde_json::from_str::<StoredOcrResult>(&raw) else {
+            continue;
+        };
+        if stored
+            .frame_key
+            .as_deref()
+            .is_some_and(|key| key != frame.key)
+        {
+            continue;
+        }
+        for region in stored.regions {
+            entries.push(OcrTextEntry {
+                frame_key: frame.key.clone(),
+                region: region.region,
+                text: region.text,
+                confidence: region.confidence,
+            });
+        }
+    }
+    entries.sort_by(|left, right| {
+        left.frame_key
+            .cmp(&right.frame_key)
+            .then_with(|| left.region.y.cmp(&right.region.y))
+            .then_with(|| left.region.x.cmp(&right.region.x))
+            .then_with(|| left.region.width.cmp(&right.region.width))
+            .then_with(|| left.region.height.cmp(&right.region.height))
+            .then_with(|| left.text.cmp(&right.text))
+    });
+    Ok(entries)
 }
 
 #[derive(Debug, Clone)]
@@ -1707,16 +2556,23 @@ fn asset_unit_specs(
         (None, None, None)
     };
     match task {
-        TaskKind::SemanticAnalysis => Ok(vec![UnitSpec {
-            task_kind: task,
-            asset_id: asset.asset_id.clone(),
-            version_id: version.version_id.clone(),
-            frame_key: String::new(),
-            input_digest: semantic_digest(version)?,
-            provider_id: provider_fields.0,
-            model: provider_fields.1,
-            model_version: provider_fields.2,
-        }]),
+        TaskKind::SemanticAnalysis => {
+            let plan = semantic_plan(version)?;
+            Ok(plan
+                .segments
+                .into_iter()
+                .map(|segment| UnitSpec {
+                    task_kind: task,
+                    asset_id: asset.asset_id.clone(),
+                    version_id: version.version_id.clone(),
+                    frame_key: segment.key,
+                    input_digest: segment.input_digest,
+                    provider_id: provider_fields.0.clone(),
+                    model: provider_fields.1.clone(),
+                    model_version: provider_fields.2.clone(),
+                })
+                .collect())
+        }
         TaskKind::TextEmbedding => {
             let digest = text_digest_for(conn, asset, version)?;
             Ok(vec![UnitSpec {
@@ -1730,15 +2586,20 @@ fn asset_unit_specs(
                 model_version: provider_fields.2,
             }])
         }
-        TaskKind::VisualEmbedding => {
+        TaskKind::VisualEmbedding | TaskKind::Ocr => {
             let mut specs = Vec::new();
             for frame in applicable_frames(version) {
+                let digest = if task == TaskKind::Ocr {
+                    ocr_digest_for(version, &frame, &identity)?
+                } else {
+                    visual_digest_for(version, &frame, &identity)?
+                };
                 specs.push(UnitSpec {
                     task_kind: task,
                     asset_id: asset.asset_id.clone(),
                     version_id: version.version_id.clone(),
                     frame_key: frame.key.clone(),
-                    input_digest: visual_digest_for(version, &frame, &identity)?,
+                    input_digest: digest,
                     provider_id: provider_fields.0.clone(),
                     model: provider_fields.1.clone(),
                     model_version: provider_fields.2.clone(),
@@ -1756,52 +2617,54 @@ fn result_is_valid(
     provider: &ProviderRow,
 ) -> Result<bool, ApiError> {
     let frame_key = spec.frame_key.as_str();
-    let exists: Option<i64> = if spec.task_kind == TaskKind::SemanticAnalysis {
-        db::map_db(
-            "semantic result validity",
-            conn.query_row(
-                "SELECT 1 FROM analysis_results
-                 WHERE task_kind = 'semantic_analysis' AND asset_id = ?1 AND version_id = ?2
-                   AND frame_key = ?3 AND input_digest = ?4
-                   AND provider_id = ?5 AND model = ?6 AND model_version = ?7
-                 LIMIT 1",
-                params![
-                    spec.asset_id,
-                    spec.version_id,
-                    frame_key,
-                    spec.input_digest,
-                    provider.provider_id,
-                    provider.model,
-                    provider.version
-                ],
-                |row| row.get(0),
-            )
-            .optional(),
-        )?
-    } else {
-        db::map_db(
-            "vector result validity",
-            conn.query_row(
-                "SELECT 1 FROM analysis_vectors
+    let exists: Option<i64> =
+        if matches!(spec.task_kind, TaskKind::SemanticAnalysis | TaskKind::Ocr) {
+            db::map_db(
+                "result validity",
+                conn.query_row(
+                    "SELECT 1 FROM analysis_results
                  WHERE task_kind = ?1 AND asset_id = ?2 AND version_id = ?3
                    AND frame_key = ?4 AND input_digest = ?5
                    AND provider_id = ?6 AND model = ?7 AND model_version = ?8
                  LIMIT 1",
-                params![
-                    spec.task_kind.as_str(),
-                    spec.asset_id,
-                    spec.version_id,
-                    frame_key,
-                    spec.input_digest,
-                    provider.provider_id,
-                    provider.model,
-                    provider.version
-                ],
-                |row| row.get(0),
-            )
-            .optional(),
-        )?
-    };
+                    params![
+                        spec.task_kind.as_str(),
+                        spec.asset_id,
+                        spec.version_id,
+                        frame_key,
+                        spec.input_digest,
+                        provider.provider_id,
+                        provider.model,
+                        provider.version
+                    ],
+                    |row| row.get(0),
+                )
+                .optional(),
+            )?
+        } else {
+            db::map_db(
+                "vector result validity",
+                conn.query_row(
+                    "SELECT 1 FROM analysis_vectors
+                 WHERE task_kind = ?1 AND asset_id = ?2 AND version_id = ?3
+                   AND frame_key = ?4 AND input_digest = ?5
+                   AND provider_id = ?6 AND model = ?7 AND model_version = ?8
+                 LIMIT 1",
+                    params![
+                        spec.task_kind.as_str(),
+                        spec.asset_id,
+                        spec.version_id,
+                        frame_key,
+                        spec.input_digest,
+                        provider.provider_id,
+                        provider.model,
+                        provider.version
+                    ],
+                    |row| row.get(0),
+                )
+                .optional(),
+            )?
+        };
     Ok(exists.is_some())
 }
 
@@ -2130,7 +2993,7 @@ fn parse_batch_params(values: &Value) -> Result<AnalysisBatchParams, ApiError> {
         return Err(invalid(
             "task_kind",
             "invalid_value",
-            "task_kind must be semantic_analysis, text_embedding or visual_embedding",
+            "task_kind must be semantic_analysis, text_embedding, visual_embedding or ocr",
         ));
     }
     Ok(parsed)
@@ -2379,7 +3242,7 @@ pub(crate) fn batch_preview(state: &CoreState, values: &Value) -> (Result<Value,
         let conn = state.db.lock();
         let settings = load_settings(&conn)?;
         let _ = settings;
-        let paused = derived::derived_paused_conn(&conn)?;
+        let paused = derived::analysis_paused_conn(&conn)?;
         let policy = load_policy(&conn, params_parsed.task_kind)?;
         let provider = resolve_effective_provider(&conn, params_parsed.task_kind)?;
         let selection = select_batch(&conn, &params_parsed, paused, &policy, &provider)?;
@@ -2532,7 +3395,7 @@ fn batch_submit_inner(
         db::map_db("transaction commit", tx.commit())?;
         return Ok((covered, false));
     }
-    let paused = derived::derived_paused_conn(&tx)?;
+    let paused = derived::analysis_paused_conn(&tx)?;
     let policy = load_policy(&tx, params_parsed.task_kind)?;
     let provider = resolve_effective_provider(&tx, params_parsed.task_kind)?;
     let selection = select_batch(&tx, &params_parsed, paused, &policy, &provider)?;
@@ -2836,36 +3699,26 @@ pub(crate) fn coverage(state: &CoreState, values: &Value) -> (Result<Value, ApiE
         }
         let semantic_provider = resolve_effective_provider(&conn, TaskKind::SemanticAnalysis)?;
         let mut suggestions_covered = 0u64;
+        let mut semantic_summaries: BTreeMap<String, SemanticCoverageSummary> = BTreeMap::new();
         if let Some(provider) = semantic_provider.provider() {
             for scope_asset in &scope {
-                let digest = semantic_digest(&scope_asset.version)?;
-                let exists: Option<i64> = db::map_db(
-                    "coverage semantic suggestion",
-                    conn.query_row(
-                        "SELECT 1 FROM analysis_results
-                         WHERE task_kind = 'semantic_analysis' AND asset_id = ?1 AND version_id = ?2
-                           AND frame_key = '' AND input_digest = ?3
-                           AND provider_id = ?4 AND model = ?5 AND model_version = ?6
-                         LIMIT 1",
-                        params![
-                            scope_asset.asset.asset_id,
-                            scope_asset.version.version_id,
-                            digest,
-                            provider.provider_id,
-                            provider.model,
-                            provider.version
-                        ],
-                        |row| row.get(0),
-                    )
-                    .optional(),
-                )?;
-                if exists.is_some() {
-                    suggestions_covered += 1;
+                if let Some(summary) = semantic_asset_coverage(
+                    &conn,
+                    &scope_asset.asset.asset_id,
+                    &scope_asset.version,
+                    provider,
+                )? {
+                    if summary.segments_valid > 0 {
+                        suggestions_covered += 1;
+                    }
+                    semantic_summaries.insert(scope_asset.asset.asset_id.clone(), summary);
                 }
             }
         }
-        let mut tasks = Vec::with_capacity(3);
+        let mut tasks = Vec::with_capacity(4);
         let mut visual_partial_sequences = Vec::new();
+        let mut ocr_partial_sequences = Vec::new();
+        let mut semantic_partial_sequences = Vec::new();
         for task in task_kind_order() {
             let provider = resolve_effective_provider(&conn, task)?;
             let mut covered_assets = 0u64;
@@ -2896,12 +3749,23 @@ pub(crate) fn coverage(state: &CoreState, values: &Value) -> (Result<Value, ApiE
                 let mut processed = 0u64;
                 let mut any_waiting = false;
                 let mut any_failed = false;
+                let semantic_summary_opt = if task == TaskKind::SemanticAnalysis
+                    && provider.state == ProviderState::Ready
+                {
+                    semantic_summaries.get(&scope_asset.asset.asset_id)
+                } else {
+                    None
+                };
                 for spec in &specs {
-                    let valid = match (provider.state, provider.provider()) {
-                        (ProviderState::Ready, Some(provider_row)) => {
-                            result_is_valid(&conn, spec, provider_row)?
+                    let valid = if task == TaskKind::SemanticAnalysis {
+                        false
+                    } else {
+                        match (provider.state, provider.provider()) {
+                            (ProviderState::Ready, Some(provider_row)) => {
+                                result_is_valid(&conn, spec, provider_row)?
+                            }
+                            _ => false,
                         }
-                        _ => false,
                     };
                     if valid {
                         processed += 1;
@@ -2933,8 +3797,48 @@ pub(crate) fn coverage(state: &CoreState, values: &Value) -> (Result<Value, ApiE
                         }
                     }
                 }
+                if task == TaskKind::SemanticAnalysis {
+                    if let Some(summary) = semantic_summary_opt {
+                        if summary.complete {
+                            covered_assets += 1;
+                        } else if summary.segments_valid > 0 || !summary.frames_seen.is_empty() {
+                            partial_assets += 1;
+                            semantic_partial_sequences.push(SemanticPartialSequence {
+                                asset_id: scope_asset.asset.asset_id.clone(),
+                                version_id: scope_asset.version.version_id.clone(),
+                                processed_frames: summary.frames_seen.len() as u64,
+                                applicable_frames: summary.applicable_frames,
+                                processed_segments: summary.segments_valid,
+                                applicable_segments: summary.segments_total,
+                                frames_seen: summary.frames_seen.clone(),
+                                coverage_intervals: summary.intervals.clone(),
+                            });
+                        } else if any_waiting {
+                            waiting_assets += 1;
+                        } else if any_failed {
+                            failed_assets += 1;
+                        } else {
+                            pending_assets += 1;
+                        }
+                    } else if any_waiting {
+                        waiting_assets += 1;
+                    } else if any_failed {
+                        failed_assets += 1;
+                    } else {
+                        pending_assets += 1;
+                    }
+                    continue;
+                }
                 if task == TaskKind::VisualEmbedding && processed > 0 && processed < applicable {
                     visual_partial_sequences.push(VisualPartialSequence {
+                        asset_id: scope_asset.asset.asset_id.clone(),
+                        version_id: scope_asset.version.version_id.clone(),
+                        processed_frames: processed,
+                        applicable_frames: applicable,
+                    });
+                }
+                if task == TaskKind::Ocr && processed > 0 && processed < applicable {
+                    ocr_partial_sequences.push(OcrPartialSequence {
                         asset_id: scope_asset.asset.asset_id.clone(),
                         version_id: scope_asset.version.version_id.clone(),
                         processed_frames: processed,
@@ -2985,6 +3889,18 @@ pub(crate) fn coverage(state: &CoreState, values: &Value) -> (Result<Value, ApiE
                 .cmp(&b.asset_id)
                 .then_with(|| a.version_id.cmp(&b.version_id))
         });
+        ocr_partial_sequences.sort_by(|a, b| {
+            a.asset_id
+                .cmp(&b.asset_id)
+                .then_with(|| a.version_id.cmp(&b.version_id))
+        });
+        semantic_partial_sequences.sort_by(
+            |a: &SemanticPartialSequence, b: &SemanticPartialSequence| {
+                a.asset_id
+                    .cmp(&b.asset_id)
+                    .then_with(|| a.version_id.cmp(&b.version_id))
+            },
+        );
         let result = AnalysisCoverageResult {
             total_active,
             authoritative_descriptions: CoverageFraction {
@@ -2997,6 +3913,8 @@ pub(crate) fn coverage(state: &CoreState, values: &Value) -> (Result<Value, ApiE
             },
             tasks,
             visual_partial_sequences,
+            ocr_partial_sequences,
+            semantic_partial_sequences,
         };
         serde_json::to_value(result).map_err(|error| db::internal_error("result encode", error))
     })();
@@ -3100,7 +4018,6 @@ struct UnitSnapshot {
     version_id: String,
     frame_key: String,
     input_digest: String,
-    trigger: AnalysisTrigger,
     status: String,
     wait_reason: Option<String>,
     error_json: Option<String>,
@@ -3115,13 +4032,12 @@ fn load_unit_by_id(conn: &Connection, unit_id: i64) -> Result<Option<UnitSnapsho
         "analysis unit snapshot",
         conn.query_row(
             "SELECT unit_id, task_kind, asset_id, version_id, frame_key, input_digest,
-                    trigger, status, wait_reason, error_json, provider_id, model,
+                    status, wait_reason, error_json, provider_id, model,
                     model_version, job_id
              FROM analysis_units WHERE unit_id = ?1",
             params![unit_id],
             |row| {
                 let task_text: String = row.get(1)?;
-                let trigger_text: String = row.get(6)?;
                 Ok((
                     row.get::<_, i64>(0)?,
                     task_text,
@@ -3129,14 +4045,13 @@ fn load_unit_by_id(conn: &Connection, unit_id: i64) -> Result<Option<UnitSnapsho
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
-                    trigger_text,
-                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, Option<String>>(9)?,
                     row.get::<_, Option<String>>(10)?,
                     row.get::<_, Option<String>>(11)?,
                     row.get::<_, Option<String>>(12)?,
-                    row.get::<_, Option<String>>(13)?,
                 ))
             },
         )
@@ -3150,7 +4065,6 @@ fn load_unit_by_id(conn: &Connection, unit_id: i64) -> Result<Option<UnitSnapsho
             version_id,
             frame_key,
             input_digest,
-            trigger_text,
             status,
             wait_reason,
             error_json,
@@ -3160,7 +4074,6 @@ fn load_unit_by_id(conn: &Connection, unit_id: i64) -> Result<Option<UnitSnapsho
             job_id,
         )| {
             let task_kind = parse_task_kind(&task_text).unwrap_or(TaskKind::SemanticAnalysis);
-            let trigger = parse_trigger(&trigger_text).unwrap_or(AnalysisTrigger::Manual);
             Ok(UnitSnapshot {
                 unit_id,
                 task_kind,
@@ -3168,7 +4081,6 @@ fn load_unit_by_id(conn: &Connection, unit_id: i64) -> Result<Option<UnitSnapsho
                 version_id,
                 frame_key,
                 input_digest,
-                trigger,
                 status,
                 wait_reason,
                 error_json,
@@ -3192,10 +4104,12 @@ fn current_unit_digest(
 ) -> Result<Option<String>, ApiError> {
     match task {
         TaskKind::SemanticAnalysis => {
-            if !frame_key.is_empty() {
-                return Ok(None);
-            }
-            Ok(Some(semantic_digest(version)?))
+            let plan = semantic_plan(version)?;
+            Ok(plan
+                .segments
+                .into_iter()
+                .find(|segment| segment.key == frame_key)
+                .map(|segment| segment.input_digest))
         }
         TaskKind::TextEmbedding => {
             if !frame_key.is_empty() {
@@ -3203,7 +4117,7 @@ fn current_unit_digest(
             }
             Ok(Some(text_digest_for(conn, asset, version)?))
         }
-        TaskKind::VisualEmbedding => {
+        TaskKind::VisualEmbedding | TaskKind::Ocr => {
             let Some(frame) = applicable_frames(version)
                 .into_iter()
                 .find(|frame| frame.key == frame_key)
@@ -3211,14 +4125,18 @@ fn current_unit_digest(
                 return Ok(None);
             };
             let identity = provider.identity();
-            Ok(Some(visual_digest_for(version, &frame, &identity)?))
+            if task == TaskKind::Ocr {
+                Ok(Some(ocr_digest_for(version, &frame, &identity)?))
+            } else {
+                Ok(Some(visual_digest_for(version, &frame, &identity)?))
+            }
         }
         TaskKind::QueryEmbedding | TaskKind::Unknown => Ok(None),
     }
 }
 
-fn schedule_allows(policy: &PolicyRow, trigger: AnalysisTrigger, local_minutes: u32) -> bool {
-    if trigger != AnalysisTrigger::Scheduled {
+fn schedule_allows(policy: &PolicyRow, local_minutes: u32) -> bool {
+    if policy.trigger != AnalysisTrigger::Scheduled {
         return true;
     }
     let Some(windows) = &policy.windows else {
@@ -3233,6 +4151,56 @@ fn schedule_allows(policy: &PolicyRow, trigger: AnalysisTrigger, local_minutes: 
         };
         local_minutes >= start && local_minutes < end
     })
+}
+
+/// Re-evaluates queued units' schedule wait reason against the policy that was
+/// just stored. Queued work follows the current policy trigger: switching to
+/// auto/manual releases previously scheduled units, and switching to scheduled
+/// applies the new windows to existing queued units.
+fn reschedule_queued_units_tx(
+    conn: &Connection,
+    policy: &PolicyRow,
+    local_minutes: u32,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    if policy.trigger == AnalysisTrigger::Scheduled {
+        if schedule_allows(policy, local_minutes) {
+            db::map_db(
+                "policy schedule release queued",
+                conn.execute(
+                    "UPDATE analysis_units
+                     SET wait_reason = NULL, updated_at = ?1
+                     WHERE task_kind = ?2 AND status = 'queued'
+                       AND wait_reason = 'outside_schedule'",
+                    params![now_text, policy.task_kind.as_str()],
+                ),
+            )?;
+        } else {
+            db::map_db(
+                "policy schedule wait queued",
+                conn.execute(
+                    "UPDATE analysis_units
+                     SET wait_reason = 'outside_schedule', updated_at = ?1
+                     WHERE task_kind = ?2 AND status = 'queued'
+                       AND (wait_reason IS NULL
+                            OR wait_reason IN ('outside_schedule', 'waiting_budget'))",
+                    params![now_text, policy.task_kind.as_str()],
+                ),
+            )?;
+        }
+    } else {
+        db::map_db(
+            "policy schedule clear outside wait",
+            conn.execute(
+                "UPDATE analysis_units
+                 SET wait_reason = NULL, updated_at = ?1
+                 WHERE task_kind = ?2 AND status = 'queued'
+                   AND wait_reason = 'outside_schedule'",
+                params![now_text, policy.task_kind.as_str()],
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn budget_allows(
@@ -3310,7 +4278,7 @@ fn prerequisite_wait_reason(
         }
         ProviderState::Ready => {}
     }
-    if !schedule_allows(&policy, unit.trigger, local_minutes) {
+    if !schedule_allows(&policy, local_minutes) {
         return Ok(Some((Some("outside_schedule".to_string()), provider.state)));
     }
     let provider_row = provider.provider();
@@ -3332,7 +4300,7 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
     let settings = load_settings(&tx)?;
     let offset = parse_timezone_offset(&settings.timezone)?;
     let (_, local_minutes) = local_date_and_minutes(now, offset);
-    let paused = derived::derived_paused_conn(&tx)?;
+    let paused = derived::analysis_paused_conn(&tx)?;
     let queued_ids: Vec<i64> = {
         let mut statement = db::map_db(
             "queued analysis units prepare",
@@ -3556,7 +4524,7 @@ fn scheduled_scan(state: &CoreState) -> Result<(), ApiError> {
         if policy.trigger != AnalysisTrigger::Scheduled
             || !policy.enabled
             || !policy.outbound_authorized
-            || !schedule_allows(&policy, AnalysisTrigger::Scheduled, local_minutes)
+            || !schedule_allows(&policy, local_minutes)
         {
             continue;
         }
@@ -3606,9 +4574,27 @@ struct Reservation {
     version_id: String,
     frame_key: String,
     input_digest: String,
-    trigger: AnalysisTrigger,
     job_id: Option<String>,
     provider: ProviderRow,
+}
+
+const QUEUED_SCAN_BATCH: i64 = 200;
+
+fn queued_unit_ids_after(conn: &Connection, after_unit_id: i64) -> Result<Vec<i64>, ApiError> {
+    let mut statement = db::map_db(
+        "queued units for dispatch prepare",
+        conn.prepare(
+            "SELECT unit_id FROM analysis_units
+             WHERE status = 'queued' AND wait_reason IS NULL AND unit_id > ?1
+             ORDER BY unit_id ASC LIMIT ?2",
+        ),
+    )?;
+    let rows = statement
+        .query_map(params![after_unit_id, QUEUED_SCAN_BATCH], |row| {
+            row.get::<_, i64>(0)
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    db::map_db("queued units for dispatch", rows)
 }
 
 fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>, ApiError> {
@@ -3619,48 +4605,42 @@ fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>, ApiError> 
     let settings = load_settings(&tx)?;
     let offset = parse_timezone_offset(&settings.timezone)?;
     let (day, local_minutes) = local_date_and_minutes(now, offset);
-    let paused = derived::derived_paused_conn(&tx)?;
+    let paused = derived::analysis_paused_conn(&tx)?;
     let (spent, reserved) = usage_totals(&tx, &day)?;
     let active_slots = active_reservation_count(&tx)?;
     let slots_full = active_slots >= settings.max_concurrency as u64;
-    let queued_ids: Vec<i64> = {
-        let mut statement = db::map_db(
-            "queued units for dispatch prepare",
-            tx.prepare(
-                "SELECT unit_id FROM analysis_units
-                 WHERE status = 'queued' AND wait_reason IS NULL
-                 ORDER BY unit_id ASC LIMIT 200",
-            ),
-        )?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, i64>(0))
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("queued units for dispatch", rows)?
-    };
     let mut reservation = None;
-    for unit_id in queued_ids {
-        let Some(unit) = load_unit_by_id(&tx, unit_id)? else {
-            continue;
+    let mut after_unit_id = 0i64;
+    let mut semantic_plan_cache: Option<(String, SemanticPlan)> = None;
+    'scan: loop {
+        let queued_ids = queued_unit_ids_after(&tx, after_unit_id)?;
+        let Some(last_id) = queued_ids.last().copied() else {
+            break;
         };
-        if unit.status != "queued" || unit.wait_reason.is_some() {
-            continue;
-        }
-        let policy = load_policy(&tx, unit.task_kind)?;
-        let provider_state = resolve_effective_provider(&tx, unit.task_kind)?;
-        let wait = prerequisite_wait_reason(&tx, &unit, &settings, paused, local_minutes)?;
-        if let Some((reason, _)) = wait {
-            db::map_db(
-                "dispatch unit wait update",
-                tx.execute(
-                    "UPDATE analysis_units SET wait_reason = ?1, updated_at = ?2
+        after_unit_id = last_id;
+        for unit_id in queued_ids {
+            let Some(unit) = load_unit_by_id(&tx, unit_id)? else {
+                continue;
+            };
+            if unit.status != "queued" || unit.wait_reason.is_some() {
+                continue;
+            }
+            let policy = load_policy(&tx, unit.task_kind)?;
+            let provider_state = resolve_effective_provider(&tx, unit.task_kind)?;
+            let wait = prerequisite_wait_reason(&tx, &unit, &settings, paused, local_minutes)?;
+            if let Some((reason, _)) = wait {
+                db::map_db(
+                    "dispatch unit wait update",
+                    tx.execute(
+                        "UPDATE analysis_units SET wait_reason = ?1, updated_at = ?2
                      WHERE unit_id = ?3 AND status = 'queued'",
-                    params![reason, now_text, unit_id],
-                ),
-            )?;
-            continue;
-        }
-        let Some(provider) = provider_state.provider().cloned() else {
-            db::map_db(
+                        params![reason, now_text, unit_id],
+                    ),
+                )?;
+                continue;
+            }
+            let Some(provider) = provider_state.provider().cloned() else {
+                db::map_db(
                 "dispatch provider missing update",
                 tx.execute(
                     "UPDATE analysis_units SET wait_reason = 'provider_missing', updated_at = ?1
@@ -3668,157 +4648,180 @@ fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>, ApiError> 
                     params![now_text, unit_id],
                 ),
             )?;
-            continue;
-        };
-        if !budget_allows(&settings, spent, reserved, provider.cost_cents_per_call) {
-            db::map_db(
-                "dispatch budget wait update",
-                tx.execute(
-                    "UPDATE analysis_units SET wait_reason = 'waiting_budget', updated_at = ?1
+                continue;
+            };
+            if !budget_allows(&settings, spent, reserved, provider.cost_cents_per_call) {
+                db::map_db(
+                    "dispatch budget wait update",
+                    tx.execute(
+                        "UPDATE analysis_units SET wait_reason = 'waiting_budget', updated_at = ?1
                      WHERE unit_id = ?2 AND status = 'queued'",
-                    params![now_text, unit_id],
-                ),
-            )?;
-            continue;
-        }
-        if slots_full {
-            continue;
-        }
-        // Final authority recheck before dispatch.
-        let Some(asset) = assets::load_asset(&tx, &unit.asset_id)? else {
-            continue;
-        };
-        if asset.lifecycle != shiori_api::LifecycleState::Active
-            || asset.current_version_id.as_deref() != Some(unit.version_id.as_str())
-        {
-            db::map_db(
-                "dispatch stale asset update",
-                tx.execute(
-                    "UPDATE analysis_units
+                        params![now_text, unit_id],
+                    ),
+                )?;
+                continue;
+            }
+            if slots_full {
+                continue;
+            }
+            // Final authority recheck before dispatch.
+            let Some(asset) = assets::load_asset(&tx, &unit.asset_id)? else {
+                continue;
+            };
+            if asset.lifecycle != shiori_api::LifecycleState::Active
+                || asset.current_version_id.as_deref() != Some(unit.version_id.as_str())
+            {
+                db::map_db(
+                    "dispatch stale asset update",
+                    tx.execute(
+                        "UPDATE analysis_units
                      SET status = 'skipped', wait_reason = NULL, error_json = ?1,
                          finished_at = ?2, updated_at = ?2
                      WHERE unit_id = ?3 AND status = 'queued'",
-                    params![
-                        unit_error_json(&unit_error(
-                            "asset_not_active",
-                            "asset is no longer active"
-                        )),
-                        now_text,
-                        unit_id
-                    ],
-                ),
+                        params![
+                            unit_error_json(&unit_error(
+                                "asset_not_active",
+                                "asset is no longer active"
+                            )),
+                            now_text,
+                            unit_id
+                        ],
+                    ),
+                )?;
+                continue;
+            }
+            let Some(version) = assets::load_version(&tx, &unit.version_id)? else {
+                continue;
+            };
+            if unit.task_kind == TaskKind::SemanticAnalysis && !unit.frame_key.is_empty() {
+                let identity = (
+                    provider.provider_id.clone(),
+                    provider.model.clone(),
+                    provider.version.clone(),
+                );
+                if !matches!(
+                    &semantic_plan_cache,
+                    Some((version_id, _)) if version_id == &version.version_id
+                ) {
+                    semantic_plan_cache =
+                        Some((version.version_id.clone(), semantic_plan(&version)?));
+                }
+                let Some((_, plan)) = semantic_plan_cache.as_ref() else {
+                    continue;
+                };
+                if semantic_segment_blocked(&tx, &version, plan, &unit.frame_key, &identity)? {
+                    continue;
+                }
+            }
+            let digest = current_unit_digest(
+                &tx,
+                unit.task_kind,
+                &asset,
+                &version,
+                &unit.frame_key,
+                &provider_state,
             )?;
-            continue;
-        }
-        let Some(version) = assets::load_version(&tx, &unit.version_id)? else {
-            continue;
-        };
-        let digest = current_unit_digest(
-            &tx,
-            unit.task_kind,
-            &asset,
-            &version,
-            &unit.frame_key,
-            &provider_state,
-        )?;
-        let Some(digest) = digest else {
-            db::map_db(
-                "dispatch input changed update",
-                tx.execute(
-                    "UPDATE analysis_units
+            let Some(digest) = digest else {
+                db::map_db(
+                    "dispatch input changed update",
+                    tx.execute(
+                        "UPDATE analysis_units
                      SET status = 'skipped', wait_reason = NULL, error_json = ?1,
                          finished_at = ?2, updated_at = ?2
                      WHERE unit_id = ?3 AND status = 'queued'",
-                    params![
-                        unit_error_json(&unit_error("input_changed", "analysis input changed")),
-                        now_text,
-                        unit_id
-                    ],
-                ),
-            )?;
-            continue;
-        };
-        let _ = &policy;
-        let claim_spec = UnitSpec {
-            task_kind: unit.task_kind,
-            asset_id: unit.asset_id.clone(),
-            version_id: unit.version_id.clone(),
-            frame_key: unit.frame_key.clone(),
-            input_digest: digest.clone(),
-            provider_id: Some(provider.provider_id.clone()),
-            model: Some(provider.model.clone()),
-            model_version: Some(provider.version.clone()),
-        };
-        if let Some((other_id, _status)) =
-            matching_active_exact_excluding(&tx, &claim_spec, Some(unit_id))?
-        {
-            merge_unit_into(&tx, unit_id, other_id, &now_text)?;
-            continue;
-        }
-        let claimed = db::map_db(
-            "dispatch unit claim",
-            tx.execute(
-                "UPDATE analysis_units
+                        params![
+                            unit_error_json(&unit_error("input_changed", "analysis input changed")),
+                            now_text,
+                            unit_id
+                        ],
+                    ),
+                )?;
+                continue;
+            };
+            let _ = &policy;
+            let claim_spec = UnitSpec {
+                task_kind: unit.task_kind,
+                asset_id: unit.asset_id.clone(),
+                version_id: unit.version_id.clone(),
+                frame_key: unit.frame_key.clone(),
+                input_digest: digest.clone(),
+                provider_id: Some(provider.provider_id.clone()),
+                model: Some(provider.model.clone()),
+                model_version: Some(provider.version.clone()),
+            };
+            if let Some((other_id, _status)) =
+                matching_active_exact_excluding(&tx, &claim_spec, Some(unit_id))?
+            {
+                merge_unit_into(&tx, unit_id, other_id, &now_text)?;
+                continue;
+            }
+            let claimed = db::map_db(
+                "dispatch unit claim",
+                tx.execute(
+                    "UPDATE analysis_units
                  SET status = 'running', attempts = attempts + 1, wait_reason = NULL,
                      error_json = NULL, input_digest = ?1, provider_id = ?2, model = ?3,
                      model_version = ?4, started_at = ?5, finished_at = NULL, updated_at = ?5
                  WHERE unit_id = ?6 AND status = 'queued'",
-                params![
-                    digest,
-                    provider.provider_id,
-                    provider.model,
-                    provider.version,
-                    now_text,
-                    unit_id
-                ],
-            ),
-        )?;
-        if claimed == 0 {
-            continue;
-        }
-        db::map_db(
-            "analysis usage reserve",
-            tx.execute(
-                "INSERT INTO analysis_usage(
+                    params![
+                        digest,
+                        provider.provider_id,
+                        provider.model,
+                        provider.version,
+                        now_text,
+                        unit_id
+                    ],
+                ),
+            )?;
+            if claimed == 0 {
+                continue;
+            }
+            db::map_db(
+                "analysis usage reserve",
+                tx.execute(
+                    "INSERT INTO analysis_usage(
                     day, job_id, unit_id, task_kind, asset_id, version_id, frame_key,
                     provider_id, model, model_version, input_digest, cost_cents,
                     status, created_at, settled_at, failure_reason
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                            'reserved', ?13, NULL, NULL)",
-                params![
-                    day,
-                    unit.job_id,
-                    unit_id,
-                    unit.task_kind.as_str(),
-                    unit.asset_id,
-                    unit.version_id,
-                    unit.frame_key,
-                    provider.provider_id,
-                    provider.model,
-                    provider.version,
-                    digest,
-                    provider.cost_cents_per_call.min(i64::MAX as u64) as i64,
-                    now_text,
-                ],
-            ),
-        )?;
-        let entry_id: i64 = db::map_db(
-            "analysis usage entry id",
-            tx.query_row("SELECT last_insert_rowid()", [], |row| row.get(0)),
-        )?;
-        reservation = Some(Reservation {
-            unit_id,
-            entry_id,
-            task_kind: unit.task_kind,
-            asset_id: unit.asset_id,
-            version_id: unit.version_id,
-            frame_key: unit.frame_key,
-            input_digest: digest,
-            trigger: unit.trigger,
-            job_id: unit.job_id,
-            provider,
-        });
-        break;
+                    params![
+                        day,
+                        unit.job_id,
+                        unit_id,
+                        unit.task_kind.as_str(),
+                        unit.asset_id,
+                        unit.version_id,
+                        unit.frame_key,
+                        provider.provider_id,
+                        provider.model,
+                        provider.version,
+                        digest,
+                        provider.cost_cents_per_call.min(i64::MAX as u64) as i64,
+                        now_text,
+                    ],
+                ),
+            )?;
+            let entry_id: i64 = db::map_db(
+                "analysis usage entry id",
+                tx.query_row("SELECT last_insert_rowid()", [], |row| row.get(0)),
+            )?;
+            reservation = Some(Reservation {
+                unit_id,
+                entry_id,
+                task_kind: unit.task_kind,
+                asset_id: unit.asset_id,
+                version_id: unit.version_id,
+                frame_key: unit.frame_key,
+                input_digest: digest,
+                job_id: unit.job_id,
+                provider,
+            });
+            break 'scan;
+        }
+        if slots_full {
+            break;
+        }
     }
     db::map_db("transaction commit", tx.commit())?;
     Ok(reservation)
@@ -3833,13 +4836,10 @@ pub(crate) fn spawn_scheduler(state: Arc<CoreState>) -> std::io::Result<JoinHand
 #[derive(Default)]
 struct SchedulerClock {
     last_day: Option<String>,
-    scheduled_in_window: [bool; 3],
+    scheduled_in_window: [bool; 4],
 }
 
 fn run_scheduler(state: Arc<CoreState>) {
-    if let Err(error) = recover_analysis(&state) {
-        log_analysis_error("recover", &error);
-    }
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     let mut clock = SchedulerClock::default();
     loop {
@@ -3886,8 +4886,8 @@ fn scheduler_transitions(state: &CoreState, clock: &mut SchedulerClock) -> Resul
     clock.last_day = Some(day);
     for (index, task) in task_kind_order().into_iter().enumerate() {
         let policy = load_policy(&conn, task)?;
-        let open = policy.trigger == AnalysisTrigger::Scheduled
-            && schedule_allows(&policy, AnalysisTrigger::Scheduled, local_minutes);
+        let open =
+            policy.trigger == AnalysisTrigger::Scheduled && schedule_allows(&policy, local_minutes);
         if clock.scheduled_in_window[index] != open {
             clock.scheduled_in_window[index] = open;
             changed = true;
@@ -3990,12 +4990,22 @@ fn log_analysis_error(context: &str, error: &ApiError) {
 #[derive(Debug, Clone)]
 enum ValidatedOutput {
     Semantic(Value),
+    Ocr(Value),
     Embedding(Vec<f32>),
+}
+
+#[derive(Debug, Clone)]
+struct OcrFrameContext {
+    frame_key: String,
+    width: u32,
+    height: u32,
 }
 
 struct PreparedRequest {
     body: Value,
     semantic_frame_keys: Option<Vec<String>>,
+    semantic_target_frame_keys: Option<Vec<String>>,
+    ocr_frame: Option<OcrFrameContext>,
     input_digest: String,
 }
 
@@ -4049,41 +5059,52 @@ fn build_semantic_input(
     state: &CoreState,
     asset: &AssetRow,
     version: &VersionRow,
+    segment_key: &str,
+    expected_digest: &str,
 ) -> Result<PreparedRequest, PrepError> {
-    let input_digest = semantic_digest(version)
+    let plan = semantic_plan(version)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+    let Some(segment) = plan
+        .segments
+        .iter()
+        .find(|segment| segment.key == segment_key)
+    else {
+        return Err(PrepError::Stale(unit_error(
+            "input_changed",
+            "semantic segment is no longer planned",
+        )));
+    };
+    if segment.input_digest != expected_digest {
+        return Err(PrepError::Stale(unit_error(
+            "input_changed",
+            "analysis input changed",
+        )));
+    }
+    let input_digest = segment.input_digest.clone();
+    let preview_kind_value = segment.preview_kind;
+    let segment_columns = segment.columns;
+    let segment_frames = segment.frames.clone();
+    let segment_index = segment.index;
+    let segment_count = segment.count;
+    let segment_kind = segment.kind;
+    let segment_target_indices = segment.target_indices.clone();
+    let target_frame_keys = plan.target_frame_keys.clone();
+    let total_frames = target_frame_keys.len();
+    let sequence = plan.sequence.clone();
+    let manifest_sequence = plan.manifest_sequence.clone();
     let files = preview::load_version_preview_files(state.library.root(), version)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
-    let is_single = version.frame_map.mode == shiori_api::FrameStructureMode::Single;
-    let (kind, columns) = if is_single {
-        (PreviewKind::ContactSheet, Some(1))
-    } else if !version.sequences.is_empty() {
-        (PreviewKind::Filmstrip, None)
-    } else {
-        let slots = version.frame_map.frames.len().max(1) as u32;
-        (PreviewKind::ContactSheet, Some(slots.clamp(1, 4)))
-    };
-    let selection = preview::select_frames(
-        &version.frame_map,
-        &version.sequences,
-        version.default_sequence.as_deref(),
-        kind,
-        None,
-        None,
-        columns,
-    )
-    .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
-    let descriptor = processor::selected_processor(kind)
+    let descriptor = processor::selected_processor(preview_kind_value)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
     let input = PreviewInput {
         asset_id: version.asset_id.clone(),
         version_id: version.version_id.clone(),
-        kind,
+        kind: preview_kind_value,
         background: PreviewBackground::Checkerboard,
-        sequence: selection.sequence,
-        manifest_sequence: selection.manifest_sequence,
-        frames: selection.frames,
-        columns: selection.columns,
+        sequence,
+        manifest_sequence,
+        frames: segment_frames,
+        columns: segment_columns,
         processor: descriptor,
         draft: None,
         files: &files,
@@ -4110,7 +5131,7 @@ fn build_semantic_input(
         }
         frame_manifest.push(Value::Object(entry));
     }
-    let preview_kind = match kind {
+    let preview_kind = match preview_kind_value {
         PreviewKind::Filmstrip => "filmstrip",
         _ => "contact_sheet",
     };
@@ -4125,11 +5146,20 @@ fn build_semantic_input(
         "width": plan.manifest.width,
         "height": plan.manifest.height,
         "frame_manifest": frame_manifest,
+        "segment": {
+            "index": segment_index,
+            "count": segment_count,
+            "kind": segment_kind.as_str(),
+            "frame_indices": segment_target_indices,
+            "total_frames": total_frames,
+        },
     });
     Ok(PreparedRequest {
         body: input,
         semantic_frame_keys: Some(frame_keys),
-        input_digest: input_digest.to_string(),
+        semantic_target_frame_keys: Some(target_frame_keys),
+        ocr_frame: None,
+        input_digest,
     })
 }
 
@@ -4160,10 +5190,13 @@ fn build_text_input(
         "aliases": data.aliases,
         "semantic_summary": data.semantic_summary,
         "semantic_tags": data.semantic_tags,
+        "ocr": data.ocr,
     });
     Ok(PreparedRequest {
         body: input,
         semantic_frame_keys: None,
+        semantic_target_frame_keys: None,
+        ocr_frame: None,
         input_digest: digest,
     })
 }
@@ -4269,6 +5302,119 @@ fn build_visual_input(
     Ok(PreparedRequest {
         body: input,
         semantic_frame_keys: None,
+        semantic_target_frame_keys: None,
+        ocr_frame: None,
+        input_digest,
+    })
+}
+
+fn build_ocr_input(
+    state: &CoreState,
+    version: &VersionRow,
+    frame_key: &str,
+    provider_identity: &(String, String, String),
+) -> Result<PreparedRequest, PrepError> {
+    let Some(frame) = version
+        .frame_map
+        .frames
+        .iter()
+        .find(|frame| frame.key == frame_key)
+    else {
+        return Err(PrepError::Stale(unit_error(
+            "input_changed",
+            "frame is no longer present",
+        )));
+    };
+    if frame.empty {
+        return Err(PrepError::Stale(unit_error(
+            "input_changed",
+            "frame is now an empty slot",
+        )));
+    }
+    let files = preview::load_version_preview_files(state.library.root(), version)
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+    let file = files
+        .iter()
+        .find(|file| {
+            file.info.role == frame.source_file && file.info.ordinal == frame.source_file_ordinal
+        })
+        .ok_or_else(|| {
+            PrepError::NoCall(unit_error(
+                "input_unavailable",
+                "frame source file is unavailable",
+            ))
+        })?;
+    let display = frame.frame_size();
+    let canvas = processor::compose_frame_pixels(
+        &file.pixels.rgba,
+        file.pixels.width,
+        file.pixels.height,
+        frame.rect,
+        frame.rotated.unwrap_or(false),
+        frame.trim,
+        display.width,
+        display.height,
+    )
+    .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+    let png = encode_png_rgba(display.width, display.height, &canvas)
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+    let image_base64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let selected = preview::SelectedFrame {
+        frame_key: frame.key.clone(),
+        empty: frame.empty,
+        source_file: frame.source_file,
+        source_file_ordinal: frame.source_file_ordinal,
+        source_rect: frame.rect,
+        rotated: frame.rotated,
+        trim: frame.trim,
+        source_size: frame.source_size,
+        pivot: frame.pivot,
+        time_ms: None,
+    };
+    let fingerprint =
+        preview::frame_fingerprint(&file.info.blob_sha256, &version.version_id, &selected, None);
+    let pixel_sha256 = sha256_hex(&canvas);
+    let input_digest = ocr_digest_for(version, frame, provider_identity)
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+    let mut input = json!({
+        "asset_id": version.asset_id,
+        "version_id": version.version_id,
+        "frame_key": frame.key,
+        "input_digest": input_digest,
+        "image_base64": image_base64,
+        "mime": "image/png",
+        "width": display.width,
+        "height": display.height,
+        "source_digest": file.info.blob_sha256,
+        "frame": {
+            "source_file": crate::assets::role_as_str(frame.source_file),
+            "rect": serialize_value(&frame.rect).map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?,
+            "rotated": frame.rotated.unwrap_or(false),
+            "trim": frame.trim.map(|rect| serialize_value(&rect)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?,
+            "source_size": frame.source_size.map(|size| serialize_value(&size)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?,
+            "pivot": frame.pivot.map(|pivot| serialize_value(&pivot)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?,
+            "empty": frame.empty,
+            "fingerprint": fingerprint,
+            "pixel_sha256": pixel_sha256,
+        },
+    });
+    if frame.source_file_ordinal != 0
+        && let Some(frame_object) = input.get_mut("frame").and_then(Value::as_object_mut)
+    {
+        frame_object.insert(
+            "source_file_ordinal".to_string(),
+            json!(frame.source_file_ordinal),
+        );
+    }
+    Ok(PreparedRequest {
+        body: input,
+        semantic_frame_keys: None,
+        semantic_target_frame_keys: None,
+        ocr_frame: Some(OcrFrameContext {
+            frame_key: frame.key.clone(),
+            width: display.width,
+            height: display.height,
+        }),
         input_digest,
     })
 }
@@ -4300,7 +5446,13 @@ fn prepare_request(
                     })?;
                 (asset, version)
             };
-            build_semantic_input(state, &asset, &version)
+            build_semantic_input(
+                state,
+                &asset,
+                &version,
+                &reservation.frame_key,
+                &reservation.input_digest,
+            )
         }
         TaskKind::TextEmbedding => {
             let conn = state.db.lock();
@@ -4317,7 +5469,7 @@ fn prepare_request(
             build_text_input(&conn, &asset, &version)
                 .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))
         }
-        TaskKind::VisualEmbedding => {
+        TaskKind::VisualEmbedding | TaskKind::Ocr => {
             let version = {
                 let conn = state.db.lock();
                 assets::load_version(&conn, &reservation.version_id)
@@ -4333,7 +5485,11 @@ fn prepare_request(
                 reservation.provider.model.clone(),
                 reservation.provider.version.clone(),
             );
-            build_visual_input(state, &version, &reservation.frame_key, &identity)
+            if reservation.task_kind == TaskKind::Ocr {
+                build_ocr_input(state, &version, &reservation.frame_key, &identity)
+            } else {
+                build_visual_input(state, &version, &reservation.frame_key, &identity)
+            }
         }
         TaskKind::QueryEmbedding | TaskKind::Unknown => Err(PrepError::NoCall(unit_error(
             "input_unavailable",
@@ -4384,6 +5540,7 @@ struct HttpResponse {
     response_bytes: usize,
 }
 
+#[derive(Debug)]
 enum HttpError {
     Unreachable,
     Timeout,
@@ -4399,19 +5556,31 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, HttpError> {
         };
         let size_text = std::str::from_utf8(&data[..line_end]).map_err(|_| HttpError::Protocol)?;
         let size_text = size_text.split(';').next().unwrap_or("").trim();
+        if size_text.is_empty() {
+            return Err(HttpError::Protocol);
+        }
         let size = usize::from_str_radix(size_text, 16).map_err(|_| HttpError::Protocol)?;
         data = &data[line_end + 2..];
         if size == 0 {
             return Ok(output);
         }
-        if data.len() < size + 2 {
+        let Some(output_len) = output.len().checked_add(size) else {
+            return Err(HttpError::ResponseTooLarge);
+        };
+        if output_len > MAX_RESPONSE_BYTES {
+            return Err(HttpError::ResponseTooLarge);
+        }
+        let Some(chunk_end) = size.checked_add(2) else {
+            return Err(HttpError::ResponseTooLarge);
+        };
+        if data.len() < chunk_end {
             return Err(HttpError::Protocol);
         }
         output.extend_from_slice(&data[..size]);
-        if &data[size..size + 2] != b"\r\n" {
+        if &data[size..chunk_end] != b"\r\n" {
             return Err(HttpError::Protocol);
         }
-        data = &data[size + 2..];
+        data = &data[chunk_end..];
     }
 }
 
@@ -4531,7 +5700,12 @@ fn http_post(
                             let name = name.trim().to_ascii_lowercase();
                             let value = value.trim().to_ascii_lowercase();
                             if name == "content-length" {
-                                content_length = value.parse::<usize>().ok();
+                                let length =
+                                    value.parse::<usize>().map_err(|_| HttpError::Protocol)?;
+                                if length > MAX_RESPONSE_BYTES {
+                                    return Err(HttpError::ResponseTooLarge);
+                                }
+                                content_length = Some(length);
                             } else if name == "transfer-encoding" && value.contains("chunked") {
                                 chunked = true;
                             }
@@ -4541,9 +5715,13 @@ fn http_post(
                 if let Some(end) = header_end
                     && !chunked
                     && let Some(length) = content_length
-                    && raw.len() >= end + length
                 {
-                    break;
+                    let Some(total) = end.checked_add(length) else {
+                        return Err(HttpError::Protocol);
+                    };
+                    if raw.len() >= total {
+                        break;
+                    }
                 }
             }
             Err(error)
@@ -4654,9 +5832,52 @@ fn validate_embedding_response(value: &Value) -> Result<ValidatedOutput, Analysi
     Ok(ValidatedOutput::Embedding(vector))
 }
 
+fn validate_semantic_frames_seen(
+    value: Option<&Value>,
+    frame_keys: &[String],
+) -> Result<Vec<String>, AnalysisUnitError> {
+    if frame_keys.len() > MAX_SEMANTIC_SEGMENT_FRAMES {
+        return Err(schema_error("request frame_manifest exceeds 64 frames"));
+    }
+    let Some(value) = value else {
+        return Ok(frame_keys.to_vec());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(schema_error("frames_seen must be an array"));
+    };
+    if items.is_empty() {
+        return Err(schema_error("frames_seen must not be empty"));
+    }
+    if items.len() > MAX_SEMANTIC_SEGMENT_FRAMES {
+        return Err(schema_error("frames_seen has too many items"));
+    }
+    let allowed: HashSet<&str> = frame_keys.iter().map(String::as_str).collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(items.len());
+    let mut result = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(key) = item.as_str() else {
+            return Err(schema_error("frames_seen items must be strings"));
+        };
+        if key.is_empty() || key.chars().count() > 128 || key.chars().any(char::is_control) {
+            return Err(schema_error("frames_seen items have invalid length"));
+        }
+        if !allowed.contains(key) {
+            return Err(schema_error(
+                "frames_seen must be a subset of the request frame_manifest",
+            ));
+        }
+        if !seen.insert(key.to_string()) {
+            return Err(schema_error("frames_seen must not contain duplicates"));
+        }
+        result.push(key.to_string());
+    }
+    Ok(result)
+}
+
 fn validate_semantic_response(
     value: &Value,
     frame_keys: &[String],
+    target_frame_keys: &[String],
 ) -> Result<ValidatedOutput, AnalysisUnitError> {
     let Some(object) = value.as_object() else {
         return Err(schema_error("response must be a JSON object"));
@@ -4741,10 +5962,11 @@ fn validate_semantic_response(
             Some(number)
         }
     };
-    let frames_seen = match object.get("frames_seen") {
-        None => frame_keys.to_vec(),
-        Some(value) => validate_string_list(value, "frames_seen", 64)?,
-    };
+    let frames_seen = validate_semantic_frames_seen(object.get("frames_seen"), frame_keys)?;
+    let seen_set: HashSet<String> = frames_seen.iter().cloned().collect();
+    let coverage_intervals = coverage_intervals_for(target_frame_keys, &seen_set);
+    let coverage_intervals_value = serde_json::to_value(&coverage_intervals)
+        .map_err(|error| schema_error(format!("coverage intervals encode failed: {error}")))?;
     let mut result = Map::new();
     result.insert(
         "summary".to_string(),
@@ -4778,7 +6000,187 @@ fn validate_semantic_response(
         "frames_seen".to_string(),
         Value::Array(frames_seen.into_iter().map(Value::String).collect()),
     );
+    result.insert("coverage_intervals".to_string(), coverage_intervals_value);
     Ok(ValidatedOutput::Semantic(Value::Object(result)))
+}
+
+fn validate_ocr_rect(
+    value: &Value,
+    image_width: u32,
+    image_height: u32,
+) -> Result<Rect, AnalysisUnitError> {
+    let Some(object) = value.as_object() else {
+        return Err(schema_error("region must be an object"));
+    };
+    for key in object.keys() {
+        if !matches!(key.as_str(), "x" | "y" | "width" | "height") {
+            return Err(schema_error("unknown field in region"));
+        }
+    }
+    let read_u32 = |field: &str| -> Result<u32, AnalysisUnitError> {
+        let Some(value) = object.get(field) else {
+            return Err(schema_error(format!("missing field `{field}` in region")));
+        };
+        let Some(number) = value.as_u64() else {
+            return Err(schema_error(format!(
+                "region {field} must be a non-negative integer"
+            )));
+        };
+        u32::try_from(number).map_err(|_| schema_error(format!("region {field} is out of range")))
+    };
+    let x = read_u32("x")?;
+    let y = read_u32("y")?;
+    let width = read_u32("width")?;
+    let height = read_u32("height")?;
+    if width == 0 || height == 0 {
+        return Err(schema_error("region width and height must be positive"));
+    }
+    let Some(right) = x.checked_add(width) else {
+        return Err(schema_error("region exceeds image bounds"));
+    };
+    let Some(bottom) = y.checked_add(height) else {
+        return Err(schema_error("region exceeds image bounds"));
+    };
+    if right > image_width || bottom > image_height {
+        return Err(schema_error("region exceeds image bounds"));
+    }
+    Ok(Rect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+fn validate_confidence(value: &Value, field: &str) -> Result<f64, AnalysisUnitError> {
+    let Some(number) = value.as_f64() else {
+        return Err(schema_error(format!("{field} must be a number")));
+    };
+    if !number.is_finite() || !(0.0..=1.0).contains(&number) {
+        return Err(schema_error(format!("{field} must be between 0 and 1")));
+    }
+    Ok(number)
+}
+
+fn validate_ocr_response(
+    value: &Value,
+    context: &OcrFrameContext,
+) -> Result<ValidatedOutput, AnalysisUnitError> {
+    let Some(object) = value.as_object() else {
+        return Err(schema_error("response must be a JSON object"));
+    };
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "frame_key" | "regions" | "confidence" | "frames_seen"
+        ) {
+            return Err(schema_error(format!("unknown field `{key}`")));
+        }
+    }
+    if let Some(frame_key) = object.get("frame_key") {
+        let Some(text) = frame_key.as_str() else {
+            return Err(schema_error("frame_key must be a string"));
+        };
+        if text != context.frame_key {
+            return Err(schema_error("frame_key does not match the unit frame"));
+        }
+    }
+    let Some(regions) = object.get("regions") else {
+        return Err(schema_error("missing field `regions`"));
+    };
+    let Some(items) = regions.as_array() else {
+        return Err(schema_error("regions must be an array"));
+    };
+    if items.len() > MAX_OCR_REGIONS {
+        return Err(schema_error("regions has too many items"));
+    }
+    let mut validated_regions = Vec::with_capacity(items.len());
+    let mut total_chars = 0usize;
+    for item in items {
+        let Some(region_object) = item.as_object() else {
+            return Err(schema_error("regions items must be objects"));
+        };
+        for key in region_object.keys() {
+            if !matches!(key.as_str(), "text" | "region" | "confidence") {
+                return Err(schema_error(format!(
+                    "unknown field `{key}` in regions item"
+                )));
+            }
+        }
+        let Some(text) = region_object.get("text") else {
+            return Err(schema_error("missing field `text` in regions item"));
+        };
+        let Some(text) = text.as_str() else {
+            return Err(schema_error("region text must be a string"));
+        };
+        if text.trim().is_empty() {
+            return Err(schema_error("region text must not be empty"));
+        }
+        if text
+            .chars()
+            .any(|ch| ch != '\n' && ch != '\r' && ch != '\t' && ch.is_control())
+        {
+            return Err(schema_error("region text contains control characters"));
+        }
+        let char_count = text.chars().count();
+        if char_count > MAX_OCR_TEXT_CHARS {
+            return Err(schema_error("region text is too long"));
+        }
+        total_chars = total_chars.saturating_add(char_count);
+        if total_chars > MAX_OCR_TOTAL_CHARS {
+            return Err(schema_error("total ocr text is too long"));
+        }
+        let Some(rect_value) = region_object.get("region") else {
+            return Err(schema_error("missing field `region` in regions item"));
+        };
+        let rect = validate_ocr_rect(rect_value, context.width, context.height)?;
+        let confidence = match region_object.get("confidence") {
+            None => None,
+            Some(value) => Some(validate_confidence(value, "confidence")?),
+        };
+        let mut stored = Map::new();
+        stored.insert("text".to_string(), Value::String(text.to_string()));
+        stored.insert(
+            "region".to_string(),
+            serialize_value(&rect).map_err(|error| schema_error(error.message))?,
+        );
+        if let Some(confidence) = confidence {
+            stored.insert("confidence".to_string(), Value::from(confidence));
+        }
+        validated_regions.push(Value::Object(stored));
+    }
+    let frames_seen = match object.get("frames_seen") {
+        None => vec![context.frame_key.clone()],
+        Some(value) => {
+            let keys = validate_string_list(value, "frames_seen", 64)?;
+            if keys.is_empty() {
+                return Err(schema_error("frames_seen must not be empty"));
+            }
+            if keys.iter().any(|key| key != &context.frame_key) {
+                return Err(schema_error(
+                    "frames_seen must contain only the unit frame_key",
+                ));
+            }
+            keys
+        }
+    };
+    let mut result = Map::new();
+    result.insert(
+        "frame_key".to_string(),
+        Value::String(context.frame_key.clone()),
+    );
+    result.insert("regions".to_string(), Value::Array(validated_regions));
+    result.insert(
+        "frames_seen".to_string(),
+        Value::Array(frames_seen.into_iter().map(Value::String).collect()),
+    );
+    if let Some(confidence) = object.get("confidence") {
+        result.insert(
+            "confidence".to_string(),
+            Value::from(validate_confidence(confidence, "confidence")?),
+        );
+    }
+    Ok(ValidatedOutput::Ocr(Value::Object(result)))
 }
 
 enum RecheckOutcome {
@@ -4818,7 +6220,7 @@ fn recheck_before_call(
     };
     let settings = load_settings(&conn)?;
     let policy = load_policy(&conn, reservation.task_kind)?;
-    let paused = derived::derived_paused_conn(&conn)?;
+    let paused = derived::analysis_paused_conn(&conn)?;
     let offset = parse_timezone_offset(&settings.timezone)?;
     let (day, local_minutes) = local_date_and_minutes(now_epoch(), offset);
     let provider_state = resolve_effective_provider(&conn, reservation.task_kind)?;
@@ -4851,7 +6253,7 @@ fn recheck_before_call(
             "provider_missing".to_string(),
         )));
     };
-    if !schedule_allows(&policy, reservation.trigger, local_minutes) {
+    if !schedule_allows(&policy, local_minutes) {
         return Ok(RecheckOutcome::Requeue(Some(
             "outside_schedule".to_string(),
         )));
@@ -5037,6 +6439,8 @@ fn prepare_and_call(state: &CoreState, reservation: &Reservation) -> CallOutcome
         "unit_kind".to_string(),
         Value::String(if reservation.frame_key.is_empty() {
             "asset".to_string()
+        } else if reservation.task_kind == TaskKind::SemanticAnalysis {
+            "segment".to_string()
         } else {
             "frame".to_string()
         }),
@@ -5151,11 +6555,20 @@ fn prepare_and_call(state: &CoreState, reservation: &Reservation) -> CallOutcome
                     };
                 }
             };
-            let validated = if reservation.task_kind == TaskKind::SemanticAnalysis {
-                let frame_keys = prepared.semantic_frame_keys.as_deref().unwrap_or(&[]);
-                validate_semantic_response(&value, frame_keys)
-            } else {
-                validate_embedding_response(&value)
+            let validated = match reservation.task_kind {
+                TaskKind::SemanticAnalysis => {
+                    let frame_keys = prepared.semantic_frame_keys.as_deref().unwrap_or(&[]);
+                    let target_keys = prepared
+                        .semantic_target_frame_keys
+                        .as_deref()
+                        .unwrap_or(frame_keys);
+                    validate_semantic_response(&value, frame_keys, target_keys)
+                }
+                TaskKind::Ocr => match prepared.ocr_frame.as_ref() {
+                    Some(context) => validate_ocr_response(&value, context),
+                    None => Err(schema_error("missing ocr frame context")),
+                },
+                _ => validate_embedding_response(&value),
             };
             match validated {
                 Ok(output) => CallOutcome::Success {
@@ -5443,7 +6856,10 @@ fn settle_call(
             request_bytes,
             response_bytes,
         } => {
-            if reservation.task_kind == TaskKind::SemanticAnalysis {
+            if matches!(
+                reservation.task_kind,
+                TaskKind::SemanticAnalysis | TaskKind::Ocr
+            ) {
                 dirty_after = true;
             }
             update_usage(&tx, reservation.entry_id, "succeeded", &now_text, None)?;
@@ -5481,7 +6897,7 @@ fn settle_call(
                             "INSERT INTO analysis_results(
                                 task_kind, asset_id, version_id, frame_key, input_digest,
                                 provider_id, model, model_version, result_json, created_at
-                             ) VALUES ('semantic_analysis', ?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8)
+                             ) VALUES ('semantic_analysis', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                              ON CONFLICT(task_kind, asset_id, version_id, frame_key, input_digest,
                                          provider_id, model, model_version)
                              DO UPDATE SET result_json = excluded.result_json,
@@ -5489,6 +6905,35 @@ fn settle_call(
                             params![
                                 reservation.asset_id,
                                 reservation.version_id,
+                                reservation.frame_key,
+                                reservation.input_digest,
+                                reservation.provider.provider_id,
+                                reservation.provider.model,
+                                reservation.provider.version,
+                                result_json,
+                                now_text,
+                            ],
+                        ),
+                    )?;
+                }
+                ValidatedOutput::Ocr(value) => {
+                    let result_json = serde_json::to_string(value)
+                        .map_err(|error| db::internal_error("ocr result encode", error))?;
+                    db::map_db(
+                        "ocr result insert",
+                        tx.execute(
+                            "INSERT INTO analysis_results(
+                                task_kind, asset_id, version_id, frame_key, input_digest,
+                                provider_id, model, model_version, result_json, created_at
+                             ) VALUES ('ocr', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                             ON CONFLICT(task_kind, asset_id, version_id, frame_key, input_digest,
+                                         provider_id, model, model_version)
+                             DO UPDATE SET result_json = excluded.result_json,
+                                           created_at = excluded.created_at",
+                            params![
+                                reservation.asset_id,
+                                reservation.version_id,
+                                reservation.frame_key,
                                 reservation.input_digest,
                                 reservation.provider.provider_id,
                                 reservation.provider.model,
@@ -5571,7 +7016,11 @@ fn settle_call(
                         &now_text,
                     )?;
                     store::bump_index_generation(&tx)?;
-                    if reservation.task_kind == TaskKind::SemanticAnalysis {
+                    let feeds_search_and_text = matches!(
+                        reservation.task_kind,
+                        TaskKind::SemanticAnalysis | TaskKind::Ocr
+                    );
+                    if feeds_search_and_text {
                         store::insert_outbox(
                             &tx,
                             "derived.search_document",
@@ -5583,7 +7032,7 @@ fn settle_call(
                         )
                         .map_err(|error| db::internal_error("outbox insert", error))?;
                     }
-                    if reservation.task_kind == TaskKind::SemanticAnalysis
+                    if feeds_search_and_text
                         && let Some(asset) = assets::load_asset(&tx, &reservation.asset_id)?
                         && asset.lifecycle == shiori_api::LifecycleState::Active
                         && asset.current_version_id.as_deref()
@@ -6254,11 +7703,16 @@ fn query_embedding_inner(
     };
     let request_bytes = body_bytes.len() as u64;
     let started = Instant::now();
-    let response = http_post(
-        &reservation.provider.endpoint,
-        &body_bytes,
-        authorization.as_deref(),
-    );
+    let response = match catch_unwind(AssertUnwindSafe(|| {
+        http_post(
+            &reservation.provider.endpoint,
+            &body_bytes,
+            authorization.as_deref(),
+        )
+    })) {
+        Ok(response) => response,
+        Err(_) => Err(HttpError::Protocol),
+    };
     let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let outcome = match response {
         Err(error) => {
@@ -6364,9 +7818,11 @@ pub(crate) fn query_embedding(
     modality: QueryModality,
     query_text: &str,
 ) -> QueryEmbeddingOutcome {
-    match query_embedding_inner(state, modality, query_text) {
-        Ok(outcome) => outcome,
-        Err(_) => QueryEmbeddingOutcome::unavailable(modality, "internal"),
+    match catch_unwind(AssertUnwindSafe(|| {
+        query_embedding_inner(state, modality, query_text)
+    })) {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) | Err(_) => QueryEmbeddingOutcome::unavailable(modality, "internal"),
     }
 }
 
@@ -6833,4 +8289,307 @@ fn reconcile_jobs(state: &CoreState) -> Result<(), ApiError> {
     }
     db::map_db("transaction commit", tx.commit())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rusqlite::{Connection, params};
+    use shiori_api::{
+        ActorKind, ActorRef, AssetClass, FieldSource, FieldSourceKind, FileRole, FrameMapView,
+        FrameStructureMode, FrameStructureSummary, FrameView, MetadataFields, Rect, TaskKind,
+        TechnicalFacts,
+    };
+
+    use super::{
+        HttpError, MAX_RESPONSE_BYTES, QUEUED_SCAN_BATCH, decode_chunked, semantic_plan,
+        try_reserve_next,
+    };
+    use crate::assets;
+    use crate::library::Library;
+    use crate::quota::QuotaTracker;
+    use crate::shutdown::Shutdown;
+    use crate::state::CoreState;
+    use crate::time::now_rfc3339;
+
+    fn assert_protocol(result: Result<Vec<u8>, HttpError>, label: &str) {
+        match result {
+            Err(HttpError::Protocol) => {}
+            other => panic!("{label}: expected Protocol, got {other:?}"),
+        }
+    }
+
+    fn assert_too_large(result: Result<Vec<u8>, HttpError>, label: &str) {
+        match result {
+            Err(HttpError::ResponseTooLarge) => {}
+            other => panic!("{label}: expected ResponseTooLarge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_chunked_accepts_valid_chunks_and_rejects_malicious_input() {
+        assert_eq!(
+            decode_chunked(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n").unwrap(),
+            b"Wikipedia"
+        );
+        assert_eq!(decode_chunked(b"0\r\n\r\n").unwrap(), b"");
+
+        assert_protocol(decode_chunked(b""), "empty");
+        assert_protocol(decode_chunked(b"zz\r\nabc\r\n"), "invalid hex");
+        assert_protocol(decode_chunked(b"5\r\nab\r\n"), "truncated chunk data");
+        assert_protocol(decode_chunked(b"5\r\nabcdeX\r\n"), "missing chunk CRLF");
+        assert_protocol(decode_chunked(b"4\r\nabcd"), "missing terminator");
+        assert_too_large(
+            decode_chunked(b"ffffffffffffffff\r\n"),
+            "chunk size overflow",
+        );
+        let oversized = format!("{:x}\r\n", MAX_RESPONSE_BYTES + 1);
+        assert_too_large(
+            decode_chunked(oversized.as_bytes()),
+            "chunk larger than response limit",
+        );
+    }
+
+    fn insert_synthetic_version(
+        conn: &Connection,
+        asset_id: &str,
+        version_id: &str,
+        frame_count: u32,
+        frame_size: u32,
+        now_text: &str,
+    ) {
+        let frames: Vec<FrameView> = (0..frame_count)
+            .map(|index| FrameView {
+                key: format!("f{index:05}"),
+                index,
+                source_file: FileRole::Primary,
+                source_file_ordinal: 0,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    width: frame_size,
+                    height: frame_size,
+                },
+                empty: false,
+                rotated: None,
+                trim: None,
+                source_size: None,
+                pivot: None,
+            })
+            .collect();
+        let frame_map = FrameMapView {
+            mode: FrameStructureMode::Explicit,
+            grid: None,
+            frames,
+        };
+        let summary = FrameStructureSummary {
+            mode: FrameStructureMode::Explicit,
+            slot_count: frame_count,
+            empty_slot_count: 0,
+            cell_width: Some(frame_size),
+            cell_height: Some(frame_size),
+            playback_frame_count: None,
+            fps: None,
+            frame_durations_ms: None,
+            total_duration_ms: None,
+            loop_play: None,
+            default_sequence: None,
+        };
+        let technical_facts = TechnicalFacts {
+            mime: "image/png".to_string(),
+            size_bytes: 0,
+            sha256: "0".repeat(64),
+            source_width: frame_size,
+            source_height: frame_size,
+            has_alpha_channel: false,
+            total_pixel_count: u64::from(frame_size) * u64::from(frame_size),
+            transparent_pixel_count: 0,
+            is_fully_opaque: true,
+        };
+        let created_by = ActorRef {
+            kind: ActorKind::System,
+            principal_id: None,
+            session_id: None,
+        };
+        let field_source = FieldSource {
+            kind: FieldSourceKind::Import,
+            principal_id: None,
+            session_id: None,
+            adapter: None,
+            written_at: now_text.to_string(),
+            based_on_version_id: None,
+        };
+        assets::insert_initial_asset(
+            conn,
+            asset_id,
+            version_id,
+            AssetClass::FrameSequence,
+            &MetadataFields::default(),
+            now_text,
+            &created_by,
+            &[],
+            &technical_facts,
+            &frame_map,
+            &[],
+            None,
+            &summary,
+            &field_source,
+        )
+        .expect("insert synthetic asset");
+    }
+
+    fn insert_queued_semantic_unit(
+        conn: &Connection,
+        asset_id: &str,
+        version_id: &str,
+        frame_key: &str,
+        now_text: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO analysis_units(
+                task_kind, asset_id, version_id, frame_key, input_digest,
+                trigger, status, wait_reason, attempts, error_json,
+                provider_id, model, model_version, job_id,
+                created_at, updated_at, started_at, finished_at
+             ) VALUES ('semantic_analysis', ?1, ?2, ?3, 'pending-digest',
+                       'manual', 'queued', NULL, 0, NULL,
+                       'stub', 'stub-model', 'stub-v1', NULL,
+                       ?4, ?4, NULL, NULL)",
+            params![asset_id, version_id, frame_key, now_text],
+        )
+        .expect("insert queued semantic unit");
+    }
+
+    #[test]
+    fn dispatch_scan_skips_blocked_semantic_segments_beyond_first_page() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let library_dir = tmp.path().join("library");
+        let (library, database) =
+            Library::open_or_init(&library_dir).expect("open temporary library");
+        let state = CoreState {
+            library,
+            db: database,
+            runtime_dir: tmp.path().join("runtime"),
+            admin_token: String::new(),
+            started_at: now_rfc3339(),
+            shutdown: Arc::new(Shutdown::default()),
+            quota: QuotaTracker::default(),
+        };
+        let now_text = now_rfc3339();
+        let blocked_version_asset = "asset-blocked";
+        let blocked_version_id = "version-blocked";
+        let ready_asset = "asset-ready";
+        let ready_version_id = "version-ready";
+        let blocked_count = {
+            let conn = state.db.lock();
+            // Large source frames force one frame per semantic segment, so a
+            // few hundred frames are enough to exceed the scan page size.
+            insert_synthetic_version(
+                &conn,
+                blocked_version_asset,
+                blocked_version_id,
+                203,
+                4000,
+                &now_text,
+            );
+            insert_synthetic_version(&conn, ready_asset, ready_version_id, 1, 16, &now_text);
+            conn.execute(
+                "INSERT INTO analysis_providers(
+                    provider_id, kind, endpoint, model, version, capabilities_json,
+                    cost_cents_per_call, api_key_env, enabled, created_at, updated_at
+                 ) VALUES (
+                    'stub', 'http_json', 'http://127.0.0.1:9', 'stub-model', 'stub-v1',
+                    '[\"semantic_analysis\"]', 0, NULL, 1, ?1, ?1
+                 )",
+                params![now_text],
+            )
+            .expect("insert provider");
+            conn.execute(
+                "UPDATE analysis_policies
+                 SET enabled = 1, trigger = 'manual', windows_json = NULL,
+                     provider_id = 'stub', outbound_authorized = 1, updated_at = ?1
+                 WHERE task_kind = 'semantic_analysis'",
+                params![now_text],
+            )
+            .expect("enable semantic policy");
+            conn.execute(
+                "UPDATE analysis_settings
+                 SET max_concurrency = 2, daily_budget_cents = 1000, updated_at = ?1
+                 WHERE id = 1",
+                params![now_text],
+            )
+            .expect("configure analysis settings");
+            let blocked_row = assets::load_version(&conn, blocked_version_id)
+                .expect("load blocked version")
+                .expect("blocked version row");
+            let plan = semantic_plan(&blocked_row).expect("blocked semantic plan");
+            let blocked_keys: Vec<String> = plan
+                .segments
+                .iter()
+                .skip(1)
+                .map(|segment| segment.key.clone())
+                .collect();
+            assert!(
+                blocked_keys.len() > QUEUED_SCAN_BATCH as usize,
+                "expected more than one scan page of blocked segments, got {}",
+                blocked_keys.len()
+            );
+            for key in &blocked_keys {
+                insert_queued_semantic_unit(
+                    &conn,
+                    blocked_version_asset,
+                    blocked_version_id,
+                    key,
+                    &now_text,
+                );
+            }
+            insert_queued_semantic_unit(&conn, ready_asset, ready_version_id, "", &now_text);
+            blocked_keys.len()
+        };
+
+        let reservation = try_reserve_next(&state)
+            .expect("reserve next unit")
+            .expect("dispatchable unit behind blocked page must be reserved");
+        assert_eq!(reservation.asset_id, ready_asset);
+        assert_eq!(reservation.version_id, ready_version_id);
+        assert_eq!(reservation.frame_key, "");
+        assert_eq!(reservation.task_kind, TaskKind::SemanticAnalysis);
+
+        let second = try_reserve_next(&state).expect("second reserve scan");
+        assert!(second.is_none(), "blocked units must remain undispatchable");
+
+        let conn = state.db.lock();
+        let (queued_blocked, waited_blocked): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COUNT(wait_reason)
+                 FROM analysis_units
+                 WHERE asset_id = ?1 AND status = 'queued'",
+                params![blocked_version_asset],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("count blocked units");
+        assert_eq!(queued_blocked as usize, blocked_count);
+        assert_eq!(waited_blocked, 0, "blocked units keep wait_reason NULL");
+        let ready_status: String = conn
+            .query_row(
+                "SELECT status FROM analysis_units WHERE asset_id = ?1",
+                params![ready_asset],
+                |row| row.get(0),
+            )
+            .expect("ready unit status");
+        assert_eq!(ready_status, "running");
+        let (reserved_ready, reserved_blocked): (i64, i64) = conn
+            .query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN asset_id = ?1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN asset_id = ?2 THEN 1 ELSE 0 END), 0)
+                 FROM analysis_usage WHERE status = 'reserved'",
+                params![ready_asset, blocked_version_asset],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("reserved usage counts");
+        assert_eq!(reserved_ready, 1);
+        assert_eq!(reserved_blocked, 0);
+    }
 }

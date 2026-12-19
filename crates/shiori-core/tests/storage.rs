@@ -3743,7 +3743,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
 
     let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
     let info = admin.server_info().expect("server info after migration");
-    assert_eq!(info.library_schema_version, 9);
+    assert_eq!(info.library_schema_version, 10);
     assert_eq!(info.library_id, library_id);
     assert_eq!(info.index_generation, 7);
     assert!(info.derived_paused);
@@ -3764,7 +3764,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v1-to-v9-")
+            .starts_with("migration-v1-to-v10-")
     );
     let backup_meta: Value = serde_json::from_slice(
         &fs::read(backup_dir.join("library.json")).expect("backup library.json"),
@@ -3786,7 +3786,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
 
     let meta: Value =
         serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
-    assert_eq!(meta["schema_version"], json!(9));
+    assert_eq!(meta["schema_version"], json!(10));
 
     let mut data_client = ApiClient::connect_data(&runtime, &token).expect("connect legacy token");
     let who = data_client.session_info().expect("legacy session info");
@@ -3815,7 +3815,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(schema_version, 9);
+        assert_eq!(schema_version, 10);
     }
     proc.stop();
 
@@ -3826,7 +3826,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        9
+        10
     );
     let backup_count = fs::read_dir(&backups_root)
         .unwrap()
@@ -3956,7 +3956,7 @@ fn failed_migration_rolls_back_all_pending_steps_and_keeps_v1_library() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v1-to-v9-")
+            .starts_with("migration-v1-to-v10-")
     );
     let backup_db =
         Connection::open(backup_dirs[0].join("catalog.db")).expect("open backup catalog.db");
@@ -3977,7 +3977,7 @@ fn fresh_library_does_not_create_migration_backup() {
             .server_info()
             .expect("fresh library info")
             .library_schema_version,
-        9
+        10
     );
     proc.stop();
     assert!(
@@ -5008,10 +5008,12 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
             rusqlite::params![seeded.version_id, row.0, row.1, row.2, row.3, row.4, row.5,],
         )
         .expect("insert v6 file refs");
+        db.execute("ALTER TABLE search_documents DROP COLUMN ocr_json", [])
+            .expect("drop v10 ocr_json");
         db.execute("ALTER TABLE search_documents DROP COLUMN semantic_json", [])
             .expect("drop v9 semantic_json");
         db.execute(
-            "DELETE FROM schema_migrations WHERE version IN (7, 8, 9)",
+            "DELETE FROM schema_migrations WHERE version IN (7, 8, 9, 10)",
             [],
         )
         .expect("downgrade schema marker");
@@ -5027,7 +5029,7 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        9
+        10
     );
     let backups: Vec<PathBuf> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -5041,7 +5043,7 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v6-to-v9-")
+            .starts_with("migration-v6-to-v10-")
     );
 
     let asset = admin
@@ -5080,4 +5082,420 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
         .expect("migrated attachment read");
     assert_eq!(content.name, "extra.png");
     proc.stop();
+}
+
+fn downgrade_library_to_v9(library: &Path) {
+    {
+        let db = open_db(library);
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DELETE FROM analysis_policies WHERE task_kind = 'ocr';
+             CREATE TABLE analysis_policies_v9 (
+                 task_kind TEXT PRIMARY KEY
+                     CHECK (task_kind IN ('semantic_analysis', 'text_embedding', 'visual_embedding')),
+                 enabled INTEGER NOT NULL,
+                 trigger TEXT NOT NULL CHECK (trigger IN ('auto', 'manual', 'scheduled')),
+                 windows_json TEXT,
+                 provider_id TEXT,
+                 outbound_authorized INTEGER NOT NULL DEFAULT 0,
+                 updated_at TEXT NOT NULL
+             );
+             INSERT INTO analysis_policies_v9
+             SELECT task_kind, enabled, trigger, windows_json, provider_id,
+                    outbound_authorized, updated_at
+             FROM analysis_policies;
+             DROP TABLE analysis_policies;
+             ALTER TABLE analysis_policies_v9 RENAME TO analysis_policies;
+
+             CREATE TABLE analysis_units_v9 (
+                 unit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 task_kind TEXT NOT NULL
+                     CHECK (task_kind IN ('semantic_analysis', 'text_embedding', 'visual_embedding')),
+                 asset_id TEXT NOT NULL,
+                 version_id TEXT NOT NULL,
+                 frame_key TEXT NOT NULL DEFAULT '',
+                 input_digest TEXT NOT NULL,
+                 trigger TEXT NOT NULL CHECK (trigger IN ('auto', 'manual', 'scheduled')),
+                 status TEXT NOT NULL
+                     CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'unknown', 'skipped')),
+                 wait_reason TEXT,
+                 attempts INTEGER NOT NULL DEFAULT 0,
+                 error_json TEXT,
+                 provider_id TEXT,
+                 model TEXT,
+                 model_version TEXT,
+                 job_id TEXT,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL,
+                 started_at TEXT,
+                 finished_at TEXT
+             );
+             INSERT INTO analysis_units_v9
+             SELECT unit_id, task_kind, asset_id, version_id, frame_key, input_digest,
+                    trigger, status, wait_reason, attempts, error_json,
+                    provider_id, model, model_version, job_id,
+                    created_at, updated_at, started_at, finished_at
+             FROM analysis_units;
+             DROP TABLE analysis_units;
+             ALTER TABLE analysis_units_v9 RENAME TO analysis_units;
+             CREATE INDEX idx_analysis_units_status ON analysis_units(status, wait_reason);
+             CREATE INDEX idx_analysis_units_asset ON analysis_units(asset_id, version_id);
+             CREATE INDEX idx_analysis_units_job ON analysis_units(job_id);
+             CREATE INDEX idx_analysis_units_target ON analysis_units(task_kind, asset_id, version_id, frame_key, unit_id);
+             CREATE UNIQUE INDEX idx_analysis_units_active_target
+                 ON analysis_units(
+                     task_kind, asset_id, version_id, frame_key, input_digest,
+                     COALESCE(provider_id, ''), COALESCE(model, ''), COALESCE(model_version, '')
+                 )
+                 WHERE status IN ('queued', 'running');
+             CREATE UNIQUE INDEX idx_analysis_units_queued_scope
+                 ON analysis_units(task_kind, asset_id, version_id, frame_key)
+                 WHERE status = 'queued';
+
+             CREATE TABLE analysis_results_v9 (
+                 task_kind TEXT NOT NULL CHECK (task_kind IN ('semantic_analysis')),
+                 asset_id TEXT NOT NULL,
+                 version_id TEXT NOT NULL,
+                 frame_key TEXT NOT NULL DEFAULT '',
+                 input_digest TEXT NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 model_version TEXT NOT NULL,
+                 result_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 PRIMARY KEY (
+                     task_kind, asset_id, version_id, frame_key,
+                     input_digest, provider_id, model, model_version
+                 )
+             );
+             INSERT INTO analysis_results_v9
+             SELECT task_kind, asset_id, version_id, frame_key, input_digest,
+                    provider_id, model, model_version, result_json, created_at
+             FROM analysis_results;
+             DROP TABLE analysis_results;
+             ALTER TABLE analysis_results_v9 RENAME TO analysis_results;
+             CREATE INDEX idx_analysis_results_version ON analysis_results(asset_id, version_id);
+             CREATE INDEX idx_analysis_results_digest ON analysis_results(asset_id, version_id, input_digest);
+
+             ALTER TABLE search_documents DROP COLUMN ocr_json;
+             INSERT OR REPLACE INTO settings(key, value) VALUES ('search_documents_reconcile', 'false');
+             DELETE FROM schema_migrations WHERE version = 10;",
+        )
+        .expect("downgrade schema to v9");
+    }
+    let meta_path = library.join("library.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    meta["schema_version"] = json!(9);
+    fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+}
+
+#[test]
+fn schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let seeded = seed_sample_asset(&library, &samples_root, SampleCode::D, &single_spec());
+    {
+        let db = open_db(&library);
+        db.execute(
+            "UPDATE analysis_policies
+             SET enabled = 1, trigger = 'auto', provider_id = 'legacy-provider',
+                 outbound_authorized = 1
+             WHERE task_kind = 'text_embedding'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO analysis_units(
+                task_kind, asset_id, version_id, frame_key, input_digest, trigger,
+                status, attempts, provider_id, model, model_version,
+                created_at, updated_at, started_at, finished_at
+             ) VALUES ('semantic_analysis', ?1, ?2, '', 'legacy-digest', 'manual',
+                       'succeeded', 1, 'legacy-provider', 'legacy-model', '1',
+                       '2026-12-17T10:00:00Z', '2026-12-17T10:00:01Z',
+                       '2026-12-17T10:00:00Z', '2026-12-17T10:00:01Z')",
+            rusqlite::params![seeded.asset_id, seeded.version_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO analysis_results(
+                task_kind, asset_id, version_id, frame_key, input_digest,
+                provider_id, model, model_version, result_json, created_at
+             ) VALUES ('semantic_analysis', ?1, ?2, '', 'legacy-digest',
+                       'legacy-provider', 'legacy-model', '1', '{\"summary\":\"legacy\"}',
+                       '2026-12-17T10:00:01Z')",
+            rusqlite::params![seeded.asset_id, seeded.version_id],
+        )
+        .unwrap();
+    }
+    downgrade_library_to_v9(&library);
+
+    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    assert_eq!(
+        admin
+            .server_info()
+            .expect("server info")
+            .library_schema_version,
+        10
+    );
+    let backups: Vec<PathBuf> = fs::read_dir(library.join("backups"))
+        .expect("backups")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let backup_name = backups[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert!(
+        backup_name.starts_with("migration-v9-to-v10-"),
+        "unexpected backup name {backup_name}"
+    );
+    let backup_meta: Value = serde_json::from_slice(
+        &fs::read(backups[0].join("library.json")).expect("backup library.json"),
+    )
+    .unwrap();
+    assert_eq!(backup_meta["schema_version"], json!(9));
+    {
+        let backup_db = Connection::open(backups[0].join("catalog.db")).expect("backup db");
+        let version: i64 = backup_db
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 9);
+        let ocr_policies: i64 = backup_db
+            .query_row(
+                "SELECT COUNT(*) FROM analysis_policies WHERE task_kind = 'ocr'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ocr_policies, 0);
+        let backup_has_ocr_json: i64 = backup_db
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('search_documents') WHERE name = 'ocr_json'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(backup_has_ocr_json, 0);
+    }
+    let meta: Value =
+        serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
+    assert_eq!(meta["schema_version"], json!(10));
+
+    let db = open_db(&library);
+    let schema_version: i64 = db
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(schema_version, 10);
+    let ocr_policy: (i64, String, i64) = db
+        .query_row(
+            "SELECT enabled, trigger, outbound_authorized
+             FROM analysis_policies WHERE task_kind = 'ocr'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(ocr_policy, (0, "manual".to_string(), 0));
+    let legacy_policy: (i64, String, Option<String>, i64) = db
+        .query_row(
+            "SELECT enabled, trigger, provider_id, outbound_authorized
+             FROM analysis_policies WHERE task_kind = 'text_embedding'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        legacy_policy,
+        (
+            1,
+            "auto".to_string(),
+            Some("legacy-provider".to_string()),
+            1
+        )
+    );
+    let legacy_unit_status: String = db
+        .query_row(
+            "SELECT status FROM analysis_units
+             WHERE task_kind = 'semantic_analysis' AND input_digest = 'legacy-digest'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_unit_status, "succeeded");
+    let legacy_result: String = db
+        .query_row(
+            "SELECT result_json FROM analysis_results
+             WHERE task_kind = 'semantic_analysis' AND input_digest = 'legacy-digest'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(legacy_result.contains("legacy"));
+    let has_ocr_json: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('search_documents') WHERE name = 'ocr_json'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_ocr_json, 1);
+
+    let ocr_policy_view = admin
+        .analysis_policy_get(&shiori_api::GetAnalysisPolicyParams {
+            task_kind: shiori_api::TaskKind::Ocr,
+        })
+        .expect("ocr policy after migration");
+    assert_eq!(ocr_policy_view.task_kind, shiori_api::TaskKind::Ocr);
+    assert!(!ocr_policy_view.enabled);
+    assert_eq!(ocr_policy_view.trigger, shiori_api::AnalysisTrigger::Manual);
+    let updated = admin
+        .analysis_policy_set(
+            &shiori_api::AnalysisPolicy {
+                task_kind: shiori_api::TaskKind::Ocr,
+                enabled: false,
+                trigger: shiori_api::AnalysisTrigger::Manual,
+                windows: None,
+                provider_id: None,
+                outbound_authorized: false,
+            },
+            None,
+        )
+        .expect("ocr policy set after v10 check rebuild");
+    assert_eq!(updated.task_kind, shiori_api::TaskKind::Ocr);
+    proc.stop();
+}
+
+#[test]
+fn failed_schema_v9_to_v10_migration_rolls_back_and_keeps_backup() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let seeded = seed_sample_asset(&library, &samples_root, SampleCode::D, &single_spec());
+    {
+        let db = open_db(&library);
+        db.execute(
+            "INSERT INTO analysis_results(
+                task_kind, asset_id, version_id, frame_key, input_digest,
+                provider_id, model, model_version, result_json, created_at
+             ) VALUES ('semantic_analysis', ?1, ?2, '', 'legacy-digest',
+                       'legacy-provider', 'legacy-model', '1', '{\"summary\":\"legacy\"}',
+                       '2026-12-17T10:00:01Z')",
+            rusqlite::params![seeded.asset_id, seeded.version_id],
+        )
+        .unwrap();
+    }
+    downgrade_library_to_v9(&library);
+    {
+        let db = open_db(&library);
+        db.execute_batch("CREATE TABLE analysis_policies_v10 (placeholder TEXT);")
+            .expect("force v10 migration conflict");
+    }
+
+    let mut proc = CoreProc::spawn_env(&library, &runtime, &log, &[]);
+    let status = proc
+        .wait_exit(Duration::from_secs(8))
+        .expect("core exits on migration failure");
+    assert!(
+        !status.success(),
+        "v10 migration failure must abort startup"
+    );
+
+    let db = open_db(&library);
+    let schema_version: i64 = db
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(schema_version, 9, "schema_migrations must remain at v9");
+    let ocr_policies: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM analysis_policies WHERE task_kind = 'ocr'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ocr_policies, 0);
+    let has_ocr_json: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('search_documents') WHERE name = 'ocr_json'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_ocr_json, 0);
+    let legacy_result: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM analysis_results
+             WHERE task_kind = 'semantic_analysis' AND input_digest = 'legacy-digest'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_result, 1);
+    let backup_dirs: Vec<PathBuf> = fs::read_dir(library.join("backups"))
+        .expect("backups")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(backup_dirs.len(), 1);
+    assert!(
+        backup_dirs[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("migration-v9-to-v10-")
+    );
+    let backup_db =
+        Connection::open(backup_dirs[0].join("catalog.db")).expect("open backup catalog.db");
+    let backup_version: i64 = backup_db
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(backup_version, 9);
+    let meta: Value =
+        serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
+    assert_eq!(meta["schema_version"], json!(9));
+}
+
+#[test]
+fn schema_v9_to_v10_migration_marks_search_rebuild_before_worker_runs() {
+    let (_tmp, library, _runtime, _log, samples_root) = make_workspace();
+    seed_sample_asset(&library, &samples_root, SampleCode::D, &single_spec());
+    downgrade_library_to_v9(&library);
+    {
+        let mut db = open_db(&library);
+        let version = shiori_core::db::migrate(&mut db).expect("apply v10 migration");
+        assert_eq!(version, 10);
+        let reconcile: String = db
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'search_documents_reconcile'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reconcile, "true");
+        let ocr_default: (i64, String, i64) = db
+            .query_row(
+                "SELECT enabled, trigger, outbound_authorized
+                 FROM analysis_policies WHERE task_kind = 'ocr'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(ocr_default, (0, "manual".to_string(), 0));
+        let has_ocr_json: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('search_documents') WHERE name = 'ocr_json'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_ocr_json, 1);
+    }
 }

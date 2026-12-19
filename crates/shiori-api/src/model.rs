@@ -629,6 +629,16 @@ pub enum BatchStatus {
     Failed,
 }
 
+impl BatchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BatchStatus::Succeeded => "succeeded",
+            BatchStatus::Partial => "partial",
+            BatchStatus::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
@@ -641,6 +651,17 @@ pub enum JobStatus {
 }
 
 impl JobStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobStatus::Queued => "queued",
+            JobStatus::Running => "running",
+            JobStatus::Succeeded => "succeeded",
+            JobStatus::Partial => "partial",
+            JobStatus::Failed => "failed",
+            JobStatus::Cancelled => "cancelled",
+        }
+    }
+
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -654,6 +675,15 @@ impl JobStatus {
 pub enum JobKind {
     ImportCommit,
     AnalysisBatch,
+}
+
+impl JobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobKind::ImportCommit => "import_commit",
+            JobKind::AnalysisBatch => "analysis_batch",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -674,4 +704,13 @@ pub struct JobOwner {
 pub enum JobOwnerKind {
     Admin,
     Session,
+}
+
+impl JobOwnerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobOwnerKind::Admin => "admin",
+            JobOwnerKind::Session => "session",
+        }
+    }
 }

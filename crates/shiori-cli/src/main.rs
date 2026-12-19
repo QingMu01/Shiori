@@ -10,13 +10,13 @@ use shiori_api::{
     AddImportRootParams, AnalysisBatchParams, AnalysisBatchPreviewResult,
     AnalysisBatchSubmitResult, AnalysisCoverageParams, AnalysisCoverageResult, AnalysisPolicy,
     AnalysisPolicyListResult, AnalysisProviderKind, AnalysisTrigger, AnalysisUsageParams,
-    AnalysisUsageResult, AnalysisWindow, ApiClient, CapabilityTier, ClientError,
+    AnalysisUsageResult, AnalysisWindow, ApiClient, AssetClass, CapabilityTier, ClientError,
     GetAnalysisPolicyParams, GetJobParams, ImportCommitParams, ImportCommitResult,
     ImportPlanResult, IssueSessionParams, JobView, PreviewBackground, PreviewKind, PreviewManifest,
     PreviewReadParams, PreviewReadResult, PreviewsGetParams, PrincipalKind, PrincipalRef,
     RefreshSessionParams, RemoveAnalysisProviderParams, RemoveImportRootParams,
-    RevokeSessionParams, SessionListParams, SetAnalysisProviderParams, SetAnalysisSettingsParams,
-    SetTierParams, TaskKind,
+    RevokeSessionParams, SessionListParams, SessionStatus, SetAnalysisProviderParams,
+    SetAnalysisSettingsParams, SetTierParams, TaskKind,
 };
 
 #[derive(Parser)]
@@ -87,6 +87,11 @@ enum Commands {
     Analysis {
         #[command(subcommand)]
         command: AnalysisCommands,
+    },
+    /// Pause or resume derived processing and index consumption
+    Maintenance {
+        #[command(subcommand)]
+        command: MaintenanceCommands,
     },
 }
 
@@ -216,7 +221,10 @@ enum AnalysisCommands {
     },
     /// Preview an analysis batch without writing or calling providers
     Preview {
-        #[arg(long, value_name = "semantic_analysis|text_embedding|visual_embedding")]
+        #[arg(
+            long,
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+        )]
         task_kind: String,
         #[arg(long = "asset-id", value_delimiter = ',')]
         asset_ids: Vec<String>,
@@ -225,7 +233,10 @@ enum AnalysisCommands {
     },
     /// Submit an analysis batch job
     Submit {
-        #[arg(long, value_name = "semantic_analysis|text_embedding|visual_embedding")]
+        #[arg(
+            long,
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+        )]
         task_kind: String,
         #[arg(long = "asset-id", value_delimiter = ',')]
         asset_ids: Vec<String>,
@@ -299,14 +310,20 @@ enum AnalysisSettingsCommands {
 enum AnalysisPolicyCommands {
     /// Show one task policy
     Get {
-        #[arg(long, value_name = "semantic_analysis|text_embedding|visual_embedding")]
+        #[arg(
+            long,
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+        )]
         task_kind: String,
     },
     /// List all task policies
     List,
     /// Update one task policy
     Set {
-        #[arg(long, value_name = "semantic_analysis|text_embedding|visual_embedding")]
+        #[arg(
+            long,
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+        )]
         task_kind: String,
         #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_name = "true|false")]
         enabled: Option<bool>,
@@ -319,6 +336,18 @@ enum AnalysisPolicyCommands {
         #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_name = "true|false")]
         outbound_authorized: Option<bool>,
     },
+}
+
+#[derive(Subcommand)]
+enum MaintenanceCommands {
+    /// Pause all derived processing including analysis dispatch
+    PauseDerived,
+    /// Resume derived processing
+    ResumeDerived,
+    /// Pause outbox and index consumption while analysis dispatch continues
+    PauseIndex,
+    /// Resume outbox and index consumption
+    ResumeIndex,
 }
 
 #[derive(Subcommand)]
@@ -433,6 +462,7 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
             JobCommands::Get { job_id } => cmd_job_get(&runtime_dir, cli.json, job_id),
         },
         Commands::Analysis { command } => cmd_analysis(&runtime_dir, cli.json, command),
+        Commands::Maintenance { command } => cmd_maintenance(&runtime_dir, cli.json, command),
         Commands::Search {
             query,
             filters,
@@ -864,6 +894,46 @@ fn parse_tier(text: &str) -> Result<CapabilityTier, CliError> {
     }
 }
 
+fn capability_tier_name(tier: CapabilityTier) -> &'static str {
+    match tier {
+        CapabilityTier::ReadOnly => "read_only",
+        CapabilityTier::MetadataWrite => "metadata_write",
+        CapabilityTier::FullContentWrite => "full_content_write",
+    }
+}
+
+fn session_status_name(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Active => "active",
+        SessionStatus::Expired => "expired",
+        SessionStatus::Revoked => "revoked",
+    }
+}
+
+fn asset_class_name(class: AssetClass) -> &'static str {
+    match class {
+        AssetClass::StaticImage => "static_image",
+        AssetClass::FrameSequence => "frame_sequence",
+    }
+}
+
+fn preview_kind_name(kind: PreviewKind) -> &'static str {
+    match kind {
+        PreviewKind::Frame => "frame",
+        PreviewKind::ContactSheet => "contact_sheet",
+        PreviewKind::Filmstrip => "filmstrip",
+        PreviewKind::SlotOverlay => "slot_overlay",
+    }
+}
+
+fn preview_background_name(background: PreviewBackground) -> &'static str {
+    match background {
+        PreviewBackground::Checkerboard => "checkerboard",
+        PreviewBackground::Light => "light",
+        PreviewBackground::Dark => "dark",
+    }
+}
+
 fn parse_principal_kind(text: &str) -> Result<PrincipalKind, CliError> {
     match text {
         "ai" => Ok(PrincipalKind::Ai),
@@ -911,7 +981,7 @@ fn cmd_session_issue(
     } else {
         println!("Session issued: {}", result.session.session_id);
         println!("Principal: {}", result.session.principal.id);
-        println!("Tier: {:?}", result.session.tier);
+        println!("Tier: {}", capability_tier_name(result.session.tier));
         println!("Expires: {}", result.session.expires_at);
         println!();
         println!("Token (shown once, copy it now):");
@@ -941,10 +1011,10 @@ fn cmd_session_list(
     } else {
         for session in result.sessions {
             println!(
-                "{}  {:?}  {:?}  {}  {}  expires {}",
+                "{}  {}  {}  {}  {}  expires {}",
                 session.session_id,
-                session.status,
-                session.tier,
+                session_status_name(session.status),
+                capability_tier_name(session.tier),
                 session.adapter,
                 session.principal.id,
                 session.expires_at
@@ -999,8 +1069,9 @@ fn cmd_session_set_tier(
         print_json(&value)?;
     } else {
         println!(
-            "Session {} tier changed to {:?}",
-            result.session.session_id, result.session.tier
+            "Session {} tier changed to {}",
+            result.session.session_id,
+            capability_tier_name(result.session.tier)
         );
     }
     Ok(())
@@ -1195,8 +1266,10 @@ fn cmd_import_plan(
     } else {
         println!("Draft: {} (expires {})", result.draft_id, result.expires_at);
         println!(
-            "Status: {:?} (success {}, failure {})",
-            result.status, result.success_count, result.failure_count
+            "Status: {} (success {}, failure {})",
+            result.status.as_str(),
+            result.success_count,
+            result.failure_count
         );
         for item in &result.items {
             if item.ok {
@@ -1213,7 +1286,7 @@ fn cmd_import_plan(
                 if let Some(draft) = &item.draft {
                     println!(
                         "        {} sha={} bytes={} slots={} sequences={}",
-                        format!("{:?}", draft.asset_class).to_lowercase(),
+                        asset_class_name(draft.asset_class),
                         draft.source_sha256,
                         draft.size_bytes,
                         draft.frame_structure_summary.slot_count,
@@ -1223,7 +1296,7 @@ fn cmd_import_plan(
                         println!(
                             "        preview {} kind={} {}x{} frames={}",
                             preview.preview_id,
-                            format!("{:?}", preview.kind).to_lowercase(),
+                            preview_kind_name(preview.kind),
                             preview.width,
                             preview.height,
                             preview.frames.len()
@@ -1252,16 +1325,17 @@ fn cmd_import_plan(
 
 fn print_job_human(job: &JobView) {
     println!("Job: {}", job.job_id);
-    println!("Kind: {:?}", job.kind);
-    println!("Status: {:?}", job.status);
+    println!("Kind: {}", job.kind.as_str());
+    println!("Status: {}", job.status.as_str());
     println!(
         "Progress: {}/{}",
         job.progress.completed, job.progress.total
     );
     println!("Attempts: {}", job.attempts);
     println!(
-        "Owner: {:?} library_visible={}",
-        job.owner.kind, job.library_visible
+        "Owner: {} library_visible={}",
+        job.owner.kind.as_str(),
+        job.library_visible
     );
     if let Some(started) = &job.started_at {
         println!("Started: {started}");
@@ -1322,7 +1396,7 @@ fn cmd_import_commit(
     } else {
         println!("Job queued: {}", result.job_id);
         println!("Draft: {}", result.draft_id);
-        println!("Status: {:?}", result.status);
+        println!("Status: {}", result.status.as_str());
     }
     Ok(())
 }
@@ -1354,22 +1428,16 @@ struct PreviewGetArgs {
 }
 
 fn preview_manifest_human(manifest: &PreviewManifest) {
-    let kind = match manifest.kind {
-        PreviewKind::Frame => "frame",
-        PreviewKind::ContactSheet => "contact_sheet",
-        PreviewKind::Filmstrip => "filmstrip",
-        PreviewKind::SlotOverlay => "slot_overlay",
-    };
     println!("Preview: {}", manifest.preview_id);
-    println!("Kind: {kind}");
+    println!("Kind: {}", preview_kind_name(manifest.kind));
     println!("Asset: {}", manifest.asset_id);
     println!("Version: {}", manifest.version_id);
     if let Some(sequence) = &manifest.sequence {
         println!("Sequence: {sequence}");
     }
     println!(
-        "Background: {:?}  Size: {}x{}  Frames: {}",
-        manifest.background,
+        "Background: {}  Size: {}x{}  Frames: {}",
+        preview_background_name(manifest.background),
         manifest.width,
         manifest.height,
         manifest.frames.len()
@@ -1479,8 +1547,9 @@ fn parse_task_kind_arg(value: &str) -> Result<TaskKind, CliError> {
         "semantic_analysis" => Ok(TaskKind::SemanticAnalysis),
         "text_embedding" => Ok(TaskKind::TextEmbedding),
         "visual_embedding" => Ok(TaskKind::VisualEmbedding),
+        "ocr" => Ok(TaskKind::Ocr),
         other => Err(CliError::new(format!(
-            "unknown task_kind `{other}`; expected semantic_analysis, text_embedding or visual_embedding"
+            "unknown task_kind `{other}`; expected semantic_analysis, text_embedding, visual_embedding or ocr"
         ))),
     }
 }
@@ -1519,6 +1588,89 @@ fn parse_windows(values: &[String]) -> Result<Vec<AnalysisWindow>, CliError> {
         });
     }
     Ok(windows)
+}
+
+fn print_policy_human(policy: &AnalysisPolicy) {
+    let windows = policy
+        .windows
+        .as_deref()
+        .map(|windows| {
+            windows
+                .iter()
+                .map(|window| format!("{}-{}", window.start_local, window.end_local))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    println!(
+        "{} enabled={} trigger={} windows={} outbound_authorized={} provider_id={}",
+        policy.task_kind.as_str(),
+        policy.enabled,
+        policy.trigger.as_str(),
+        windows,
+        policy.outbound_authorized,
+        policy.provider_id.as_deref().unwrap_or("-")
+    );
+}
+
+fn cmd_maintenance(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: MaintenanceCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        MaintenanceCommands::PauseDerived => {
+            let result = client
+                .admin_maintenance_pause_derived(None)
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!("derived_paused={}", result.derived_paused);
+            }
+        }
+        MaintenanceCommands::ResumeDerived => {
+            let result = client
+                .admin_maintenance_resume_derived(None)
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!("derived_paused={}", result.derived_paused);
+            }
+        }
+        MaintenanceCommands::PauseIndex => {
+            let result = client
+                .admin_maintenance_pause_index(None)
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!("index_paused={}", result.index_paused);
+            }
+        }
+        MaintenanceCommands::ResumeIndex => {
+            let result = client
+                .admin_maintenance_resume_index(None)
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!("index_paused={}", result.index_paused);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cmd_analysis(
@@ -1587,13 +1739,19 @@ fn cmd_analysis(
                     println!("No analysis providers configured");
                 } else {
                     for provider in &result.providers {
+                        let capabilities = provider
+                            .capabilities
+                            .iter()
+                            .map(|capability| capability.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
                         println!(
-                            "{} kind={} {}@{} capabilities={:?} cost={}c enabled={} api_key_env={}",
+                            "{} kind={} {}@{} capabilities={} cost={}c enabled={} api_key_env={}",
                             provider.provider_id,
                             provider.kind.as_str(),
                             provider.model,
                             provider.version,
-                            provider.capabilities,
+                            capabilities,
                             provider.cost_cents_per_call,
                             provider.enabled,
                             provider.api_key_env.as_deref().unwrap_or("-")
@@ -1670,14 +1828,7 @@ fn cmd_analysis(
                         .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
                     print_json(&value)?;
                 } else {
-                    println!(
-                        "{} enabled={} trigger={:?} outbound_authorized={} provider_id={}",
-                        policy.task_kind.as_str(),
-                        policy.enabled,
-                        policy.trigger,
-                        policy.outbound_authorized,
-                        policy.provider_id.as_deref().unwrap_or("-")
-                    );
+                    print_policy_human(&policy);
                 }
                 Ok(())
             }
@@ -1691,14 +1842,7 @@ fn cmd_analysis(
                     print_json(&value)?;
                 } else {
                     for policy in &result.policies {
-                        println!(
-                            "{} enabled={} trigger={:?} outbound_authorized={} provider_id={}",
-                            policy.task_kind.as_str(),
-                            policy.enabled,
-                            policy.trigger,
-                            policy.outbound_authorized,
-                            policy.provider_id.as_deref().unwrap_or("-")
-                        );
+                        print_policy_human(policy);
                     }
                 }
                 Ok(())
@@ -1734,14 +1878,7 @@ fn cmd_analysis(
                         .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
                     print_json(&value)?;
                 } else {
-                    println!(
-                        "{} enabled={} trigger={:?} outbound_authorized={} provider_id={}",
-                        policy.task_kind.as_str(),
-                        policy.enabled,
-                        policy.trigger,
-                        policy.outbound_authorized,
-                        policy.provider_id.as_deref().unwrap_or("-")
-                    );
+                    print_policy_human(&policy);
                 }
                 Ok(())
             }
@@ -1896,11 +2033,39 @@ fn cmd_analysis(
                 }
                 for partial in &result.visual_partial_sequences {
                     println!(
-                        "partial {}@{} frames {}/{}",
+                        "visual_partial {}@{} frames {}/{}",
                         partial.asset_id,
                         partial.version_id,
                         partial.processed_frames,
                         partial.applicable_frames
+                    );
+                }
+                for partial in &result.ocr_partial_sequences {
+                    println!(
+                        "ocr_partial {}@{} frames {}/{}",
+                        partial.asset_id,
+                        partial.version_id,
+                        partial.processed_frames,
+                        partial.applicable_frames
+                    );
+                }
+                for partial in &result.semantic_partial_sequences {
+                    let intervals = partial
+                        .coverage_intervals
+                        .iter()
+                        .map(|interval| format!("{}-{}", interval.start_index, interval.end_index))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    println!(
+                        "semantic_partial {}@{} frames {}/{} segments {}/{} intervals=[{}] frames_seen={}",
+                        partial.asset_id,
+                        partial.version_id,
+                        partial.processed_frames,
+                        partial.applicable_frames,
+                        partial.processed_segments,
+                        partial.applicable_segments,
+                        intervals,
+                        partial.frames_seen.join(",")
                     );
                 }
             }
@@ -1926,15 +2091,21 @@ fn cmd_analysis(
                     result.remaining_cents
                 );
                 for entry in &result.entries {
+                    let failure = entry
+                        .failure_reason
+                        .as_deref()
+                        .map(|reason| format!(" failure_reason={reason}"))
+                        .unwrap_or_default();
                     println!(
-                        "  {} {} status={} cost={}c provider={} model={}@{}",
+                        "  {} {} status={} cost={}c provider={} model={}@{}{}",
                         entry.created_at,
                         entry.task_kind.as_str(),
                         entry.status,
                         entry.cost_cents,
                         entry.provider_id,
                         entry.model,
-                        entry.model_version
+                        entry.model_version,
+                        failure
                     );
                 }
             }
@@ -2034,11 +2205,12 @@ fn cmd_search(runtime_dir: &Path, json_output: bool, args: SearchArgs) -> Result
         .map(|mode| mode.as_str().to_string())
         .collect();
     println!(
-        "Retrieval: modes=[{}] coverage=active:{}, lexical:{}, semantic:{}, features:{}, text_vectors:{}, visual_vectors:{}",
+        "Retrieval: modes=[{}] coverage=active:{}, lexical:{}, semantic:{}, semantic_partial:{}, features:{}, text_vectors:{}, visual_vectors:{}",
         modes.join(","),
         result.retrieval.coverage.total_active,
         result.retrieval.coverage.lexical_indexed,
         result.retrieval.coverage.semantic_indexed,
+        result.retrieval.coverage.semantic_partial,
         result.retrieval.coverage.derived_features_indexed,
         result.retrieval.coverage.text_vector_indexed,
         result.retrieval.coverage.visual_vector_indexed

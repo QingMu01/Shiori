@@ -534,6 +534,22 @@ fn dispatch_authenticated(
             idempotency_key,
             request_id,
         ),
+        "admin.maintenance.pause_index" => crate::maintenance::pause_or_resume_index(
+            state,
+            auth,
+            true,
+            params_value,
+            idempotency_key,
+            request_id,
+        ),
+        "admin.maintenance.resume_index" => crate::maintenance::pause_or_resume_index(
+            state,
+            auth,
+            false,
+            params_value,
+            idempotency_key,
+            request_id,
+        ),
         "assets.import.plan" => {
             crate::import::plan(state, auth, params_value, idempotency_key, request_id)
         }

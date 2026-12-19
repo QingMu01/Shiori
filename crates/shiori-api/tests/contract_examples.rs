@@ -269,6 +269,8 @@ fn import_root_maintenance_and_events_dtos() {
     }));
     let _: DerivedMaintenanceResult = roundtrip(json!({ "derived_paused": true }));
     let _: DerivedMaintenanceResult = roundtrip(json!({ "derived_paused": false }));
+    let _: IndexMaintenanceResult = roundtrip(json!({ "index_paused": true }));
+    let _: IndexMaintenanceResult = roundtrip(json!({ "index_paused": false }));
 
     let events: EventsReadResult = roundtrip(json!({
         "events": [{
@@ -1270,12 +1272,13 @@ fn analysis_provider_settings_policy_and_batch_dtos_roundtrip() {
         "endpoint": "http://127.0.0.1:9000/v1",
         "model": "vision-model",
         "version": "2026-01",
-        "capabilities": ["semantic_analysis", "visual_embedding"],
+        "capabilities": ["semantic_analysis", "visual_embedding", "ocr"],
         "cost_cents_per_call": 2,
         "api_key_env": "SHIORI_PROVIDER_KEY",
         "enabled": true
     }));
-    assert_eq!(params.capabilities.len(), 2);
+    assert_eq!(params.capabilities.len(), 3);
+    assert_eq!(params.capabilities[2], TaskKind::Ocr);
 
     let provider: SetAnalysisProviderResult = roundtrip(json!({
         "provider": {
@@ -1337,8 +1340,16 @@ fn analysis_provider_settings_policy_and_batch_dtos_roundtrip() {
         "provider_id": null,
         "outbound_authorized": false
     }));
+    let ocr_policy: AnalysisPolicy = roundtrip(json!({
+        "task_kind": "ocr",
+        "enabled": false,
+        "trigger": "manual",
+        "provider_id": null,
+        "outbound_authorized": false
+    }));
+    assert_eq!(ocr_policy.task_kind, TaskKind::Ocr);
     let _: AnalysisPolicyListResult = roundtrip(json!({ "policies": [] }));
-    let _: GetAnalysisPolicyParams = roundtrip(json!({ "task_kind": "text_embedding" }));
+    let _: GetAnalysisPolicyParams = roundtrip(json!({ "task_kind": "ocr" }));
 
     let _: AnalysisBatchParams = roundtrip(json!({
         "task_kind": "semantic_analysis",
@@ -1445,9 +1456,47 @@ fn analysis_provider_settings_policy_and_batch_dtos_roundtrip() {
             "version_id": "018f4c2a-0000-7000-8000-000000000002",
             "processed_frames": 4,
             "applicable_frames": 7
+        }],
+        "ocr_partial_sequences": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "version_id": "018f4c2a-0000-7000-8000-000000000002",
+            "processed_frames": 2,
+            "applicable_frames": 7
+        }],
+        "semantic_partial_sequences": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "version_id": "018f4c2a-0000-7000-8000-000000000002",
+            "processed_frames": 80,
+            "applicable_frames": 128,
+            "processed_segments": 2,
+            "applicable_segments": 3,
+            "frames_seen": ["f00", "f07"],
+            "coverage_intervals": [{
+                "start_index": 0,
+                "end_index": 0,
+                "start_frame_key": "f00",
+                "end_frame_key": "f00",
+                "frame_count": 1
+            }]
         }]
     }));
     assert_eq!(coverage.total_active, 4);
+    assert_eq!(coverage.ocr_partial_sequences.len(), 1);
+    assert_eq!(coverage.semantic_partial_sequences.len(), 1);
+    assert_eq!(
+        coverage.semantic_partial_sequences[0].coverage_intervals[0].frame_count,
+        1
+    );
+    let retrieval_coverage: RetrievalCoverage = roundtrip(json!({
+        "total_active": 4,
+        "lexical_indexed": 4,
+        "semantic_indexed": 1,
+        "semantic_partial": 1,
+        "derived_features_indexed": 4,
+        "text_vector_indexed": 0,
+        "visual_vector_indexed": 0
+    }));
+    assert_eq!(retrieval_coverage.semantic_partial, 1);
 
     let _: AnalysisUsageParams = roundtrip(json!({ "day": "2026-12-17" }));
     let usage: AnalysisUsageResult = roundtrip(json!({
@@ -1530,6 +1579,7 @@ fn unknown_enum_values_decode_forward_compatibly() {
         (TaskKind::SemanticAnalysis, "semantic_analysis"),
         (TaskKind::TextEmbedding, "text_embedding"),
         (TaskKind::VisualEmbedding, "visual_embedding"),
+        (TaskKind::Ocr, "ocr"),
         (TaskKind::QueryEmbedding, "query_embedding"),
     ] {
         assert_eq!(serde_json::to_value(kind).unwrap(), json!(text));

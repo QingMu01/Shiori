@@ -248,6 +248,82 @@ fn cli_lifecycle_detach_status_sessions_and_restart() {
         Some(shiori_api::CapabilityTier::MetadataWrite)
     );
 
+    // Human-readable session output uses stable snake_case enum names.
+    let issued_text = run_shiori(
+        &runtime,
+        &[
+            "session",
+            "issue",
+            "--subject",
+            "cli-agent-text",
+            "--adapter",
+            "cli",
+            "--client",
+            "cli-client",
+            "--tier",
+            "read_only",
+        ],
+    );
+    assert!(
+        issued_text.status.success(),
+        "session issue text failed: {}",
+        String::from_utf8_lossy(&issued_text.stderr)
+    );
+    let issued_text = String::from_utf8_lossy(&issued_text.stdout);
+    assert!(
+        issued_text.contains("Tier: read_only"),
+        "issue text: {issued_text}"
+    );
+    assert!(
+        !issued_text.contains("ReadOnly"),
+        "issue text: {issued_text}"
+    );
+
+    let set_tier_text = run_shiori(
+        &runtime,
+        &[
+            "session",
+            "set-tier",
+            "--session-id",
+            &issued.session.session_id,
+            "--tier",
+            "full_content_write",
+        ],
+    );
+    assert!(
+        set_tier_text.status.success(),
+        "session set-tier text failed: {}",
+        String::from_utf8_lossy(&set_tier_text.stderr)
+    );
+    let set_tier_text = String::from_utf8_lossy(&set_tier_text.stdout);
+    assert!(
+        set_tier_text.contains("tier changed to full_content_write"),
+        "set-tier text: {set_tier_text}"
+    );
+    assert!(
+        !set_tier_text.contains("FullContentWrite"),
+        "set-tier text: {set_tier_text}"
+    );
+
+    let list_text = run_shiori(&runtime, &["session", "list"]);
+    assert!(
+        list_text.status.success(),
+        "session list text failed: {}",
+        String::from_utf8_lossy(&list_text.stderr)
+    );
+    let list_text = String::from_utf8_lossy(&list_text.stdout);
+    assert!(list_text.contains("active"), "list text: {list_text}");
+    assert!(
+        list_text.contains("full_content_write") && list_text.contains("read_only"),
+        "list text: {list_text}"
+    );
+    assert!(
+        !list_text.contains("Active")
+            && !list_text.contains("ReadOnly")
+            && !list_text.contains("FullContentWrite"),
+        "list text: {list_text}"
+    );
+
     let revoked = parse_json(&run_shiori(
         &runtime,
         &[
@@ -268,6 +344,22 @@ fn cli_lifecycle_detach_status_sessions_and_restart() {
     assert_eq!(
         revoked_error.details.get("reason").and_then(Value::as_str),
         Some("session_revoked")
+    );
+
+    let revoked_list_text = run_shiori(&runtime, &["session", "list"]);
+    assert!(
+        revoked_list_text.status.success(),
+        "session list after revoke failed: {}",
+        String::from_utf8_lossy(&revoked_list_text.stderr)
+    );
+    let revoked_list_text = String::from_utf8_lossy(&revoked_list_text.stdout);
+    assert!(
+        revoked_list_text.contains("revoked"),
+        "list text: {revoked_list_text}"
+    );
+    assert!(
+        !revoked_list_text.contains("Revoked"),
+        "list text: {revoked_list_text}"
     );
 
     // Stop removes endpoints and terminates the detached process.
