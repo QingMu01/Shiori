@@ -108,10 +108,23 @@ fn tools_list_schema_visibility_and_session_restart() {
         "update_metadata",
         "update_collections",
     ];
+    let content_names = [
+        "import_assets",
+        "replace_asset_content",
+        "set_frame_structure",
+        "move_assets",
+        "delete_assets",
+        "restore_assets",
+    ];
+    let full_names: Vec<&str> = write_names
+        .iter()
+        .chain(content_names.iter())
+        .copied()
+        .collect();
     for (session, expected_names) in [
         (&ro, &read_only_names[..]),
         (&mw, &write_names[..]),
-        (&fw, &write_names[..]),
+        (&fw, &full_names[..]),
     ] {
         let mut client = McpClient::start(&fixture.runtime, &session.token);
         client.initialize_and_notify();
@@ -293,10 +306,10 @@ fn tools_list_schema_visibility_and_session_restart() {
         );
         let get_job = by_name("get_job");
         assert_eq!(get_job["inputSchema"]["required"], json!(["job_id"]));
-        for hidden in ["admin.session.list", "replace_content", "import_assets"] {
+        for hidden in ["admin.session.list", "replace_content", "export_assets"] {
             assert!(!names.contains(&hidden), "unexpected tool {hidden}");
         }
-        if expected_names.len() == 8 {
+        if expected_names.len() >= 8 {
             let update_metadata = by_name("update_metadata");
             assert_eq!(update_metadata["inputSchema"]["required"], json!(["items"]));
             let update_collections = by_name("update_collections");
@@ -304,6 +317,26 @@ fn tools_list_schema_visibility_and_session_restart() {
                 update_collections["inputSchema"]["required"],
                 json!(["operations"])
             );
+        }
+        if expected_names.len() == 14 {
+            let import_assets = by_name("import_assets");
+            assert!(import_assets["inputSchema"].get("required").is_none());
+            let replace = by_name("replace_asset_content");
+            assert_eq!(
+                replace["inputSchema"]["required"],
+                json!(["asset_id", "expected_version", "source"])
+            );
+            let set_structure = by_name("set_frame_structure");
+            assert_eq!(
+                set_structure["inputSchema"]["required"],
+                json!(["asset_id", "expected_version", "frame_structure"])
+            );
+            let move_assets = by_name("move_assets");
+            assert_eq!(move_assets["inputSchema"]["required"], json!(["items"]));
+            let delete_assets = by_name("delete_assets");
+            assert_eq!(delete_assets["inputSchema"]["required"], json!(["items"]));
+            let restore_assets = by_name("restore_assets");
+            assert_eq!(restore_assets["inputSchema"]["required"], json!(["items"]));
         }
         drop(client);
     }
@@ -1187,13 +1220,16 @@ fn list_facets_get_job_isolation_unknown_tools_and_validation() {
                 frames: None,
             }),
             files: None,
+            placement: None,
         }],
     };
     let plan = worker_client
         .assets_import_plan(
             &shiori_api::ImportPlanParams {
-                root_id: fixture.root_id.clone(),
+                root_id: Some(fixture.root_id.clone()),
+                upload_id: None,
                 manifest,
+                preview_options: None,
             },
             None,
         )
@@ -1231,7 +1267,7 @@ fn list_facets_get_job_isolation_unknown_tools_and_validation() {
     assert_eq!(error["details"]["field"], json!("extra"));
 
     // Unknown/unmapped tools never call Core.
-    for tool in ["import_assets", "totally_unknown"] {
+    for tool in ["export_assets", "totally_unknown"] {
         let response = client.tools_call(tool, json!({}));
         let error = assert_tool_error(&response, ErrorCode::InvalidRequest);
         assert_eq!(error["details"]["reason"], json!("unknown_tool"));
@@ -1343,7 +1379,7 @@ fn revoked_session_precedence_and_schema_validation_without_business_call() {
     }
 
     // Unknown tool names stay adapter-side even on a revoked session.
-    for tool in ["import_assets", "totally_unknown"] {
+    for tool in ["export_assets", "totally_unknown"] {
         let response = client.tools_call(tool, json!({ "bogus": true }));
         let error = assert_tool_error(&response, ErrorCode::InvalidRequest);
         assert_eq!(error["details"]["reason"], json!("unknown_tool"));
@@ -1411,6 +1447,7 @@ fn resource_read_rejects_content_larger_than_limit() {
                 frames: None,
             }),
             files: None,
+            placement: None,
         }],
     };
     let (_job_id, items) = commit_manifest(&mut admin, &root_id, manifest);
@@ -1567,6 +1604,7 @@ fn read_content_ordinal_and_content_resource_uri_variants() {
                 pivot: None,
             }]),
         }),
+        placement: None,
     };
     let (_job, items) = commit_manifest(
         &mut fixture.admin,

@@ -69,6 +69,15 @@ fn search_filters_schema() -> Value {
     })
 }
 
+fn placement_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": { "path": { "type": "string" } },
+        "required": ["path"]
+    })
+}
+
 pub fn tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
@@ -282,6 +291,181 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     }
                 },
                 "required": ["operations"]
+            }),
+        },
+        ToolDef {
+            name: "import_assets",
+            description: "Plan, preview and commit imports from an authorized import root or one-time upload session; supports dry_run and asynchronous commit jobs.",
+            min_tier: CapabilityTier::FullContentWrite,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "dry_run": { "type": "boolean" },
+                    "root_id": { "type": "string" },
+                    "upload_id": { "type": "string" },
+                    "manifest": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "items": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 100,
+                                "items": { "type": "object" }
+                            }
+                        },
+                        "required": ["items"]
+                    },
+                    "preview_options": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "background": { "type": "string", "enum": ["checkerboard", "light", "dark"] },
+                            "columns": { "type": "integer", "minimum": 1, "maximum": 16 }
+                        }
+                    },
+                    "draft_id": { "type": "string" },
+                    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
+                }
+            }),
+        },
+        ToolDef {
+            name: "replace_asset_content",
+            description: "Replace an asset's files with a new version using a new source file package, optionally reusing the current frame structure after validation.",
+            min_tier: CapabilityTier::FullContentWrite,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "asset_id": { "type": "string" },
+                    "expected_version": { "type": "string" },
+                    "root_id": { "type": "string" },
+                    "upload_id": { "type": "string" },
+                    "source": { "type": "string" },
+                    "files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "role": { "type": "string", "enum": ["attachment", "atlas_metadata", "texture", "skeleton", "other"] },
+                                "source": { "type": "string" },
+                                "name": { "type": "string" }
+                            },
+                            "required": ["role", "source"]
+                        }
+                    },
+                    "frame_structure": { "type": "object" },
+                    "reuse_frame_structure": { "type": "boolean" },
+                    "dry_run": { "type": "boolean" },
+                    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
+                },
+                "required": ["asset_id", "expected_version", "source"]
+            }),
+        },
+        ToolDef {
+            name: "set_frame_structure",
+            description: "Preview or apply FrameMap, sequence, FPS, duration, loop and pivot changes as a new asset version.",
+            min_tier: CapabilityTier::FullContentWrite,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "asset_id": { "type": "string" },
+                    "expected_version": { "type": "string" },
+                    "frame_structure": { "type": "object" },
+                    "dry_run": { "type": "boolean" },
+                    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
+                },
+                "required": ["asset_id", "expected_version", "frame_structure"]
+            }),
+        },
+        ToolDef {
+            name: "move_assets",
+            description: "Batch move assets to library placement paths with conflict detection and per-item results.",
+            min_tier: CapabilityTier::FullContentWrite,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "dry_run": { "type": "boolean" },
+                    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 100,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "asset_id": { "type": "string" },
+                                "expected_version": { "type": "string" },
+                                "expected_placement": placement_schema(),
+                                "placement": placement_schema()
+                            },
+                            "required": ["asset_id", "placement"]
+                        }
+                    }
+                },
+                "required": ["items"]
+            }),
+        },
+        ToolDef {
+            name: "delete_assets",
+            description: "Batch move active assets to the trash with retention deadlines and per-item results.",
+            min_tier: CapabilityTier::FullContentWrite,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "dry_run": { "type": "boolean" },
+                    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 100,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "asset_id": { "type": "string" },
+                                "expected_version": { "type": "string" }
+                            },
+                            "required": ["asset_id"]
+                        }
+                    }
+                },
+                "required": ["items"]
+            }),
+        },
+        ToolDef {
+            name: "restore_assets",
+            description: "Batch restore assets from the trash with placement conflict checks and per-item results.",
+            min_tier: CapabilityTier::FullContentWrite,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "dry_run": { "type": "boolean" },
+                    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 100,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "asset_id": { "type": "string" },
+                                "expected_version": { "type": "string" },
+                                "placement": placement_schema()
+                            },
+                            "required": ["asset_id"]
+                        }
+                    }
+                },
+                "required": ["items"]
             }),
         },
     ]
@@ -677,6 +861,91 @@ fn validate_update_collections(arguments: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn validate_import_assets(arguments: &Value) -> Result<(), ApiError> {
+    validate_idempotency_key(arguments)?;
+    let Some(object) = arguments.as_object() else {
+        return Ok(());
+    };
+    if object.contains_key("draft_id") {
+        for forbidden in [
+            "root_id",
+            "upload_id",
+            "manifest",
+            "dry_run",
+            "preview_options",
+        ] {
+            if object.contains_key(forbidden) {
+                return Err(invalid(
+                    format!("`{forbidden}` is not allowed with draft_id"),
+                    forbidden,
+                    "invalid_value",
+                ));
+            }
+        }
+        return Ok(());
+    }
+    if !object.contains_key("manifest") {
+        return Err(invalid(
+            "missing required argument `manifest`".to_string(),
+            "manifest",
+            "missing_field",
+        ));
+    }
+    match (
+        object.contains_key("root_id"),
+        object.contains_key("upload_id"),
+    ) {
+        (true, true) => Err(invalid(
+            "root_id and upload_id are mutually exclusive".to_string(),
+            "upload_id",
+            "invalid_value",
+        )),
+        (false, false) => Err(invalid(
+            "one of root_id or upload_id is required".to_string(),
+            "root_id",
+            "missing_field",
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn validate_replace_asset_content(arguments: &Value) -> Result<(), ApiError> {
+    validate_idempotency_key(arguments)?;
+    let Some(object) = arguments.as_object() else {
+        return Ok(());
+    };
+    match (
+        object.contains_key("root_id"),
+        object.contains_key("upload_id"),
+    ) {
+        (true, true) => {
+            return Err(invalid(
+                "root_id and upload_id are mutually exclusive".to_string(),
+                "upload_id",
+                "invalid_value",
+            ));
+        }
+        (false, false) => {
+            return Err(invalid(
+                "one of root_id or upload_id is required".to_string(),
+                "root_id",
+                "missing_field",
+            ));
+        }
+        _ => {}
+    }
+    if object.contains_key("frame_structure")
+        && object.get("reuse_frame_structure").and_then(Value::as_bool) == Some(true)
+    {
+        return Err(invalid(
+            "frame_structure cannot be combined with reuse_frame_structure=true".to_string(),
+            "reuse_frame_structure",
+            "conflicting_frame_structure_options",
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_tool_arguments(tool: &str, arguments: &Value) -> Result<(), ApiError> {
     let Some(schema) = tool_schema(tool) else {
         return Err(
@@ -696,6 +965,11 @@ pub fn validate_tool_arguments(tool: &str, arguments: &Value) -> Result<(), ApiE
     match tool {
         "update_metadata" => validate_update_metadata(arguments),
         "update_collections" => validate_update_collections(arguments),
+        "import_assets" => validate_import_assets(arguments),
+        "replace_asset_content" => validate_replace_asset_content(arguments),
+        "set_frame_structure" | "move_assets" | "delete_assets" | "restore_assets" => {
+            validate_idempotency_key(arguments)
+        }
         _ => Ok(()),
     }
 }

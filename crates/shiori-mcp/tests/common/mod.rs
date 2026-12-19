@@ -177,24 +177,28 @@ pub fn write_samples(root: &Path) -> SampleSet {
             metadata: Some(sample_metadata(false)),
             frame_structure: Some(grid_structure(7, false)),
             files: None,
+            placement: None,
         },
         ImportManifestItem {
             source: "b/upward_burst.png".to_string(),
             metadata: Some(sample_metadata(false)),
             frame_structure: Some(grid_structure(8, false)),
             files: None,
+            placement: None,
         },
         ImportManifestItem {
             source: "c/upward_burst.png".to_string(),
             metadata: Some(sample_metadata(false)),
             frame_structure: Some(grid_structure(7, true)),
             files: None,
+            placement: None,
         },
         ImportManifestItem {
             source: "d/upward_burst.png".to_string(),
             metadata: Some(sample_metadata(true)),
             frame_structure: Some(single),
             files: None,
+            placement: None,
         },
     ];
     let manifest = ImportManifest { items };
@@ -367,8 +371,10 @@ pub fn commit_manifest(
     let plan = admin
         .assets_import_plan(
             &ImportPlanParams {
-                root_id: root_id.to_string(),
+                root_id: Some(root_id.to_string()),
+                upload_id: None,
                 manifest,
+                preview_options: None,
             },
             None,
         )

@@ -124,6 +124,33 @@ fn tools_list_changed_notification_before_list_and_after_call() {
     // The list response becomes the new baseline: no duplicate notification.
     assert_no_pending_notification(&mut client);
 
+    // Raising to full_content_write exposes all 14 tools with a notification.
+    fixture
+        .admin
+        .admin_session_set_tier(
+            &SetTierParams {
+                session_id: session_id.clone(),
+                tier: CapabilityTier::FullContentWrite,
+            },
+            None,
+        )
+        .expect("set tier");
+    client.write_value(&json!({
+        "jsonrpc": "2.0",
+        "id": 51,
+        "method": "tools/list",
+        "params": {}
+    }));
+    let notification = client.read_message();
+    assert_eq!(
+        notification["method"],
+        json!("notifications/tools/list_changed")
+    );
+    let listed = client.read_message();
+    assert_eq!(listed["id"], json!(51));
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_no_pending_notification(&mut client);
+
     // Tier change observed by tools/call: response first, then notification.
     fixture
         .admin
@@ -173,6 +200,19 @@ fn tools_list_changed_notification_before_list_and_after_call() {
         .expect("set tier");
     let list = plain_client.request("tools/list", json!({}));
     assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_no_pending_notification(&mut plain_client);
+    fixture
+        .admin
+        .admin_session_set_tier(
+            &SetTierParams {
+                session_id: plain.session.session_id.clone(),
+                tier: CapabilityTier::FullContentWrite,
+            },
+            None,
+        )
+        .expect("set tier");
+    let list = plain_client.request("tools/list", json!({}));
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
     assert_no_pending_notification(&mut plain_client);
     fixture
         .admin
@@ -385,7 +425,7 @@ fn write_tool_schema_validation_and_revoked_precedence() {
         assert_eq!(error["message"], json!("session revoked"));
         assert_eq!(error["details"]["reason"], json!("session_revoked"));
     }
-    for tool in ["import_assets", "update_tags"] {
+    for tool in ["export_assets", "update_tags"] {
         let response = client.tools_call(tool, json!({ "bogus": true }));
         let error = assert_tool_error(&response, ErrorCode::InvalidRequest);
         assert_eq!(error["details"]["reason"], json!("unknown_tool"));

@@ -3,11 +3,15 @@
 
 use serde_json::{Map, Value, json};
 use shiori_api::{
-    ApiError, AssetView, AssetsGetResult, CollectionOperationKind, CollectionOperationStatus,
-    CollectionsUpdateResult, ContentReadResult, ErrorCode, FacetField, FacetsListResult, FileRole,
-    FrameStructureSummary, HitReason, JobResult, JobView, PreviewFrame, PreviewManifest,
-    PreviewReadResult, ProcessingState, Rect, SearchCard, SearchResult, TechnicalFacts,
-    UpdateMetadataItemStatus, UpdateMetadataResult,
+    ApiError, AssetClass, AssetView, AssetsGetResult, CollectionOperationKind,
+    CollectionOperationStatus, CollectionsUpdateResult, ContentReadResult, ErrorCode, FacetField,
+    FacetsListResult, FileRole, FrameStructureDiff, FrameStructureMode, FrameStructureSummary,
+    HitReason, ImportCommitResult, ImportPlanResult, ImportWarning, JobResult, JobView,
+    LifecycleBatchResult, LifecycleItemStatus, MoveAssetItemStatus, MoveAssetsResult,
+    PlannedVersion, PreviewFrame, PreviewManifest, PreviewReadResult, ProcessingState, Rect,
+    ReplaceContentResult, SearchCard, SearchResult, SetFrameStructureResult,
+    SetFrameStructureStatus, TechnicalFacts, UpdateMetadataItemStatus, UpdateMetadataResult,
+    VersionOrigin, VersionView,
 };
 
 use crate::core_client::{CoreConfig, CoreError, parse_result};
@@ -67,6 +71,12 @@ pub fn execute_tool(
         "get_job" => get_job(config, arguments),
         "update_metadata" => update_metadata(config, arguments),
         "update_collections" => update_collections(config, arguments),
+        "import_assets" => import_assets(config, arguments),
+        "replace_asset_content" => replace_asset_content(config, arguments),
+        "set_frame_structure" => set_frame_structure(config, arguments),
+        "move_assets" => move_assets(config, arguments),
+        "delete_assets" => delete_assets(config, arguments),
+        "restore_assets" => restore_assets(config, arguments),
         _ => Err(CoreError::Api(unknown_tool_error(name))),
     }
 }
@@ -1103,6 +1113,531 @@ fn update_collections(config: &CoreConfig, arguments: &Value) -> Result<ToolOutp
     let result: CollectionsUpdateResult = parse_result(raw.clone())?;
     Ok(ToolOutput {
         content: vec![text_block(format_collections_update_text(&result))],
+        structured: raw,
+    })
+}
+
+fn arguments_object(arguments: &Value) -> Result<&Map<String, Value>, CoreError> {
+    arguments.as_object().ok_or_else(|| {
+        CoreError::Api(
+            ApiError::new(
+                ErrorCode::InvalidRequest,
+                "tool arguments must be an object",
+            )
+            .with_detail("field", "arguments")
+            .with_detail("reason", "invalid_type"),
+        )
+    })
+}
+
+fn warning_codes(warnings: &[ImportWarning]) -> String {
+    warnings
+        .iter()
+        .map(|warning| warning.code.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_warnings(warnings: &[ImportWarning]) -> String {
+    format!("warnings=[{}]", warning_codes(warnings))
+}
+
+fn format_plan_summary(asset_class: AssetClass, summary: &FrameStructureSummary) -> String {
+    format!(
+        "class={} slots={} playback={} fps={} loop={}",
+        class_str(asset_class),
+        summary.slot_count,
+        summary.playback_frame_count.unwrap_or(0),
+        summary
+            .fps
+            .map(|fps| fps.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        summary
+            .loop_play
+            .map(|loop_play| loop_play.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+    )
+}
+
+fn class_from_summary(summary: &FrameStructureSummary) -> AssetClass {
+    match summary.mode {
+        FrameStructureMode::Single => AssetClass::StaticImage,
+        FrameStructureMode::Grid | FrameStructureMode::Explicit | FrameStructureMode::Files => {
+            AssetClass::FrameSequence
+        }
+    }
+}
+
+fn version_origin_str(origin: VersionOrigin) -> &'static str {
+    match origin {
+        VersionOrigin::Import => "import",
+        VersionOrigin::ReplaceContent => "replace_content",
+        VersionOrigin::Restore => "restore",
+        VersionOrigin::StructureUpdate => "structure_update",
+    }
+}
+
+fn format_planned_version(plan: &PlannedVersion) -> String {
+    format!(
+        "plan: {}",
+        format_plan_summary(plan.asset_class, &plan.frame_structure_summary)
+    )
+}
+
+fn format_version_summary(version: &VersionView) -> String {
+    format!(
+        "version: version_id={} version_number={} origin={} {}",
+        version.version_id,
+        version.version_number,
+        version_origin_str(version.origin),
+        format_plan_summary(
+            class_from_summary(&version.frame_structure_summary),
+            &version.frame_structure_summary
+        )
+    )
+}
+
+fn format_import_plan_text(result: &ImportPlanResult) -> String {
+    let mut lines = vec![format!(
+        "phase=planned status={} success={} failure={} draft_id={} expires_at={}",
+        result.status.as_str(),
+        result.success_count,
+        result.failure_count,
+        result.draft_id,
+        result.expires_at
+    )];
+    for item in &result.items {
+        if item.ok {
+            let mut line = format!("[{}] {} ok", item.index, item.source);
+            if let Some(draft) = &item.draft {
+                line.push_str(&format!(
+                    " class={} slots={} playback={} placement={}",
+                    class_str(draft.asset_class),
+                    draft.frame_structure_summary.slot_count,
+                    draft
+                        .frame_structure_summary
+                        .playback_frame_count
+                        .unwrap_or(0),
+                    draft.placement.path
+                ));
+                if !draft.draft_previews.is_empty() {
+                    let previews = draft
+                        .draft_previews
+                        .iter()
+                        .map(|preview| {
+                            format!(
+                                "preview_id={} kind={} background={}",
+                                preview.preview_id,
+                                preview_kind_str(preview.kind),
+                                preview_background_str(preview.background)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    line.push_str(&format!(" previews=[{previews}]"));
+                }
+            }
+            if !item.warnings.is_empty() {
+                line.push_str(&format!(" warnings=[{}]", warning_codes(&item.warnings)));
+            }
+            lines.push(line);
+        } else {
+            let mut line = format!("[{}] {} failed", item.index, item.source);
+            match &item.error {
+                Some(error) => line.push_str(&format!(
+                    " error: {}: {}",
+                    error.code.as_str(),
+                    error_reason_or_message(error)
+                )),
+                None => line.push_str(" error: internal: error"),
+            }
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_import_queued_text(job_id: &str, draft_id: &str, status: &str) -> String {
+    format!(
+        "phase=queued job_id={job_id} draft_id={draft_id} status={status}\nuse get_job with job_id={job_id} to check progress and per-item results"
+    )
+}
+
+fn import_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let object = arguments_object(arguments)?;
+    let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
+    if let Some(draft_id) = object.get("draft_id").and_then(Value::as_str) {
+        let raw_commit = config.call_value_with_key(
+            "assets.import.commit",
+            json!({ "draft_id": draft_id }),
+            idempotency_key,
+        )?;
+        let commit: ImportCommitResult = parse_result(raw_commit.clone())?;
+        let text =
+            format_import_queued_text(&commit.job_id, &commit.draft_id, commit.status.as_str());
+        return Ok(ToolOutput {
+            content: vec![text_block(text)],
+            structured: json!({ "phase": "queued", "commit": raw_commit }),
+        });
+    }
+    let mut plan_params = Map::new();
+    for key in ["root_id", "upload_id", "manifest", "preview_options"] {
+        if let Some(value) = object.get(key) {
+            plan_params.insert(key.to_string(), value.clone());
+        }
+    }
+    let raw_plan = config.call_value_with_key(
+        "assets.import.plan",
+        Value::Object(plan_params),
+        idempotency_key,
+    )?;
+    let plan: ImportPlanResult = parse_result(raw_plan.clone())?;
+    let dry_run = object
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if dry_run {
+        return Ok(ToolOutput {
+            content: vec![text_block(format_import_plan_text(&plan))],
+            structured: json!({ "phase": "planned", "plan": raw_plan }),
+        });
+    }
+    let raw_commit = config.call_value_with_key(
+        "assets.import.commit",
+        json!({ "draft_id": plan.draft_id }),
+        idempotency_key,
+    )?;
+    let commit: ImportCommitResult = parse_result(raw_commit.clone())?;
+    let text = format_import_queued_text(&commit.job_id, &commit.draft_id, commit.status.as_str());
+    Ok(ToolOutput {
+        content: vec![text_block(text)],
+        structured: json!({ "phase": "queued", "commit": raw_commit }),
+    })
+}
+
+fn format_replace_content_text(
+    result: &ReplaceContentResult,
+    reused_frame_structure: Option<bool>,
+) -> String {
+    let mut first = format!(
+        "asset_id={} dry_run={} applied={} previous_version_id={} current_version_id={}",
+        result.asset_id,
+        result.dry_run,
+        result.applied,
+        result.previous_version_id,
+        result.current_version_id
+    );
+    if let Some(new_version_id) = &result.new_version_id {
+        first.push_str(&format!(" new_version_id={new_version_id}"));
+    }
+    if let Some(reused) = reused_frame_structure {
+        first.push_str(&format!(" reused_frame_structure={reused}"));
+    }
+    let mut lines = vec![first];
+    if let Some(plan) = &result.plan {
+        lines.push(format_planned_version(plan));
+    } else if let Some(version) = &result.version {
+        lines.push(format_version_summary(version));
+    }
+    lines.push(format_warnings(&result.warnings));
+    lines.join("\n")
+}
+
+fn replace_asset_content(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let object = arguments_object(arguments)?;
+    let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
+    let reused_frame_structure = object.get("reuse_frame_structure").and_then(Value::as_bool);
+    let mut params = object.clone();
+    params.remove("idempotency_key");
+    let raw = config.call_value_with_key(
+        "assets.replace_content",
+        Value::Object(params),
+        idempotency_key,
+    )?;
+    let result: ReplaceContentResult = parse_result(raw.clone())?;
+    Ok(ToolOutput {
+        content: vec![text_block(format_replace_content_text(
+            &result,
+            reused_frame_structure,
+        ))],
+        structured: raw,
+    })
+}
+
+fn set_frame_structure_status_str(status: SetFrameStructureStatus) -> &'static str {
+    match status {
+        SetFrameStructureStatus::Updated => "updated",
+        SetFrameStructureStatus::WouldUpdate => "would_update",
+        SetFrameStructureStatus::Unchanged => "unchanged",
+        SetFrameStructureStatus::WouldUnchanged => "would_unchanged",
+    }
+}
+
+fn format_frame_structure_diff(diff: &FrameStructureDiff) -> String {
+    let frames_changed = diff
+        .frames_changed
+        .iter()
+        .map(|change| format!("{}:{}", change.frame_key, change.fields.join(",")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let sequences_changed = diff
+        .sequences_changed
+        .iter()
+        .map(|change| format!("{}:{}", change.name, change.fields.join(",")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "diff: changed={} mode_changed={} grid_changed={} frame_keys_added=[{}] frame_keys_removed=[{}] frames_reordered={} frames_changed=[{frames_changed}] sequences_added=[{}] sequences_removed=[{}] sequences_changed=[{sequences_changed}]",
+        diff.changed,
+        diff.mode_changed,
+        diff.grid_changed,
+        diff.frame_keys_added.join(","),
+        diff.frame_keys_removed.join(","),
+        diff.frames_reordered,
+        diff.sequences_added.join(","),
+        diff.sequences_removed.join(","),
+    )
+}
+
+fn format_set_frame_structure_text(result: &SetFrameStructureResult) -> String {
+    let mut first = format!(
+        "asset_id={} dry_run={} applied={} changed={} status={} previous_version_id={} current_version_id={}",
+        result.asset_id,
+        result.dry_run,
+        result.applied,
+        result.changed,
+        set_frame_structure_status_str(result.status),
+        result.previous_version_id,
+        result.current_version_id
+    );
+    if let Some(new_version_id) = &result.new_version_id {
+        first.push_str(&format!(" new_version_id={new_version_id}"));
+    }
+    let mut lines = vec![first, format_frame_structure_diff(&result.diff)];
+    if let Some(plan) = &result.plan {
+        lines.push(format_planned_version(plan));
+    } else if let Some(version) = &result.version {
+        lines.push(format_version_summary(version));
+    }
+    lines.push(format_warnings(&result.warnings));
+    lines.join("\n")
+}
+
+fn set_frame_structure(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let object = arguments_object(arguments)?;
+    let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
+    let mut params = object.clone();
+    params.remove("idempotency_key");
+    let raw = config.call_value_with_key(
+        "assets.set_frame_structure",
+        Value::Object(params),
+        idempotency_key,
+    )?;
+    let result: SetFrameStructureResult = parse_result(raw.clone())?;
+    Ok(ToolOutput {
+        content: vec![text_block(format_set_frame_structure_text(&result))],
+        structured: raw,
+    })
+}
+
+fn move_status_str(status: MoveAssetItemStatus) -> &'static str {
+    match status {
+        MoveAssetItemStatus::Moved => "moved",
+        MoveAssetItemStatus::WouldMove => "would_move",
+        MoveAssetItemStatus::Unchanged => "unchanged",
+        MoveAssetItemStatus::WouldUnchanged => "would_unchanged",
+        MoveAssetItemStatus::Failed => "failed",
+    }
+}
+
+fn format_move_assets_text(result: &MoveAssetsResult) -> String {
+    let mut lines = vec![format!(
+        "dry_run={} status={} success={} failure={}",
+        result.dry_run,
+        result.status.as_str(),
+        result.success_count,
+        result.failure_count
+    )];
+    for (index, item) in result.items.iter().enumerate() {
+        if item.ok {
+            let placement = item
+                .placement
+                .as_ref()
+                .map(|placement| placement.path.as_str())
+                .unwrap_or("-");
+            lines.push(format!(
+                "[{index}] {} {} placement={placement}",
+                item.asset_id,
+                move_status_str(item.status)
+            ));
+        } else {
+            let mut line = format!("[{index}] {} failed", item.asset_id);
+            match &item.error {
+                Some(error) => {
+                    line.push_str(&format!(
+                        " error: {}: {}",
+                        error.code.as_str(),
+                        error_reason_or_message(error)
+                    ));
+                    if error.code == ErrorCode::Conflict {
+                        match error.details.get("reason").and_then(Value::as_str) {
+                            Some("placement_conflict") => {
+                                if let Some(current_asset_id) = error
+                                    .details
+                                    .get("current_asset_id")
+                                    .and_then(Value::as_str)
+                                {
+                                    line.push_str(&format!(" current_asset_id={current_asset_id}"));
+                                }
+                            }
+                            Some("placement_changed") => {
+                                if let Some(path) = error
+                                    .details
+                                    .get("current")
+                                    .and_then(|current| current.get("placement"))
+                                    .and_then(|placement| placement.get("path"))
+                                    .and_then(Value::as_str)
+                                {
+                                    line.push_str(&format!(" current_placement={path}"));
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if error.code == ErrorCode::StaleVersion
+                        && let Some(version_id) = error
+                            .details
+                            .get("current")
+                            .and_then(|current| current.get("current_version_id"))
+                            .and_then(Value::as_str)
+                    {
+                        line.push_str(&format!(" current_version={version_id}"));
+                    }
+                }
+                None => line.push_str(" error: internal: error"),
+            }
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+fn move_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let object = arguments_object(arguments)?;
+    let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
+    let mut params = object.clone();
+    params.remove("idempotency_key");
+    let raw = config.call_value_with_key("assets.move", Value::Object(params), idempotency_key)?;
+    let result: MoveAssetsResult = parse_result(raw.clone())?;
+    Ok(ToolOutput {
+        content: vec![text_block(format_move_assets_text(&result))],
+        structured: raw,
+    })
+}
+
+fn lifecycle_status_str(status: LifecycleItemStatus) -> &'static str {
+    match status {
+        LifecycleItemStatus::Trashed => "trashed",
+        LifecycleItemStatus::WouldTrash => "would_trash",
+        LifecycleItemStatus::Restored => "restored",
+        LifecycleItemStatus::WouldRestore => "would_restore",
+        LifecycleItemStatus::Unchanged => "unchanged",
+        LifecycleItemStatus::Failed => "failed",
+    }
+}
+
+fn format_lifecycle_summary(result: &LifecycleBatchResult) -> String {
+    format!(
+        "dry_run={} status={} success={} failure={}",
+        result.dry_run,
+        result.status.as_str(),
+        result.success_count,
+        result.failure_count
+    )
+}
+
+fn format_trash_assets_text(result: &LifecycleBatchResult) -> String {
+    let mut lines = vec![format_lifecycle_summary(result)];
+    for (index, item) in result.items.iter().enumerate() {
+        if item.ok {
+            let mut line = format!(
+                "[{index}] {} {}",
+                item.asset_id,
+                lifecycle_status_str(item.status)
+            );
+            if item.changed
+                && let Some(purge_after) = &item.purge_after
+            {
+                line.push_str(&format!(" purge_after={purge_after}"));
+            }
+            lines.push(line);
+        } else {
+            let mut line = format!("[{index}] {} failed", item.asset_id);
+            match &item.error {
+                Some(error) => line.push_str(&format!(
+                    " error: {}: {}",
+                    error.code.as_str(),
+                    error_reason_or_message(error)
+                )),
+                None => line.push_str(" error: internal: error"),
+            }
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+fn delete_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let object = arguments_object(arguments)?;
+    let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
+    let mut params = object.clone();
+    params.remove("idempotency_key");
+    let raw = config.call_value_with_key("assets.trash", Value::Object(params), idempotency_key)?;
+    let result: LifecycleBatchResult = parse_result(raw.clone())?;
+    Ok(ToolOutput {
+        content: vec![text_block(format_trash_assets_text(&result))],
+        structured: raw,
+    })
+}
+
+fn format_restore_assets_text(result: &LifecycleBatchResult) -> String {
+    let mut lines = vec![format_lifecycle_summary(result)];
+    for (index, item) in result.items.iter().enumerate() {
+        if item.ok {
+            let mut line = format!(
+                "[{index}] {} {}",
+                item.asset_id,
+                lifecycle_status_str(item.status)
+            );
+            if let Some(placement) = &item.placement {
+                line.push_str(&format!(" placement={}", placement.path));
+            }
+            lines.push(line);
+        } else {
+            let mut line = format!("[{index}] {} failed", item.asset_id);
+            match &item.error {
+                Some(error) => line.push_str(&format!(
+                    " error: {}: {}",
+                    error.code.as_str(),
+                    error_reason_or_message(error)
+                )),
+                None => line.push_str(" error: internal: error"),
+            }
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+fn restore_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let object = arguments_object(arguments)?;
+    let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
+    let mut params = object.clone();
+    params.remove("idempotency_key");
+    let raw =
+        config.call_value_with_key("assets.restore", Value::Object(params), idempotency_key)?;
+    let result: LifecycleBatchResult = parse_result(raw.clone())?;
+    Ok(ToolOutput {
+        content: vec![text_block(format_restore_assets_text(&result))],
         structured: raw,
     })
 }
