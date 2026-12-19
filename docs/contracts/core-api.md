@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.18 |
+| 版本 | v0.19 |
 | 日期 | 2026-12-19 |
-| 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d 定稿，含阶段 3.2 导出清单 v1 契约与阶段 2 元数据写工具：字段策略、人工值保护、回退与复核、集合、标签晋升、审计读取、任务列表与缺失字段键集翻页） |
+| 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2 元数据写工具与阶段 3.1 内容与生命周期定稿，含阶段 3.2 导出清单 v1 契约） |
 | 协议版本 | `1` |
 | 设计依据 | [设计书 v0.12](../DESIGN.md) · [实现与交付计划 v0.12](../IMPLEMENTATION.md) |
 | 对应类型 | `crates/shiori-api` |
@@ -16,7 +16,7 @@
 - **协议版本**：所有信封带 `protocol_version: "1"`。服务端收到其他值时返回 `invalid_request`，`details.reason = "unsupported_protocol_version"`，并附 `supported_protocol_versions: ["1"]`。客户端不得重试，需升级后重连。
 - **API 版本**：`server.info` 返回 `api_version: "1"`；同一协议版本内只做向后兼容的字段扩展。客户端必须忽略响应中未知字段；服务端拒绝请求中未知字段（`invalid_request`，`details.reason = "unknown_field"`，`details.field` 指出字段）。
 - **枚举扩展与未知值**：同一 API 版本内允许向响应中的字符串枚举追加新值（例如 `HitReasonKind`、`RetrievalMode`、`TaskKind` 已新增的检索理由与 `query_embedding`）。客户端反向解码时必须把无法识别的值映射为安全的 `unknown` 哨兵而不是解码失败或协议错误；适配器/CLI 文本输出使用 snake_case 稳定名称（如 `text_vector`、`query_embedding`），未知值输出 `unknown`。已知值名称与既有 JSON 示例保持不变。请求中的枚举字段仍只接受当前契约列出的值（未知 `task_kind`/能力项等返回 `invalid_request`，`details.reason = "invalid_value"`）。
-- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前实现为 `11`）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。schema v7 迁移重建 `version_file_refs`，主键改为 `(version_id, role, ordinal)` 并保留请求顺序列；既有行按原顺序保留、`ordinal` 复制为 0；迁移前后的备份与单事务语义不变。schema v8 清理既有重复的活跃分析单元（`queued`/`running` 按规范化目标与 queued 作用域合并到最小 `unit_id`，关联 `job_items.unit_id` 一并重定向）并建立唯一索引 `idx_analysis_units_active_target`（规范化目标，活跃状态）与 `idx_analysis_units_queued_scope`（queued 单元作用域），防止同一输入身份被重复派发。schema v9 为 `search_documents` 增加 `semantic_json`（存储当前有效语义建议的身份与文本，供词法索引重建核对），并扩展 `controlled_terms` 的中英文同义别名（含向上/向下/特效/受击/循环/透明/起始/峰值/消散/角色脚下等）；旧文档的 `semantic_json` 默认为 `{}`，重建时由 Core 从权威字段与当前有效派生建议重新生成。schema v9 迁移同时将 `search_documents_reconcile` 标记为 `true`，后台协调器据此重建搜索文档；协调器还比对当前别名、语义建议与文档字段内容，检测到漂移后重建。旧库中 `processor_version` 为 `1` 或缺少 `manifest_json` 的 `version_stats` 派生输出由后台协调逻辑按当前处理器版本重新入队重建，不修改权威元数据。schema v10 为画面文字 OCR 任务扩展分析实体：重建 `analysis_policies`（`task_kind` CHECK 增加 `ocr`，保留既有策略行并补入默认禁用的 `ocr` 策略）、`analysis_units`（`task_kind` CHECK 增加 `ocr`，保留既有单元并重建既有索引）与 `analysis_results`（`task_kind` CHECK 增加 `ocr`，保留既有语义结果）；为 `search_documents` 增加 `ocr_json`（存储当前有效可定位 OCR 区域文本，供词法索引重建核对，默认 `[]`）；同时将 `search_documents_reconcile` 标记为 `true`，由后台协调器重建搜索文档。v0.15 的语义长序列分段复用既有 `analysis_units`、`analysis_results` 与 `frame_key` 列，不新增迁移，库 schema 仍为 `10`。schema v11 增加集合与成员（`collections`、`collection_members`，成员变化推进资产元数据修订）、字段策略（`field_policies`，为 10 个描述性字段写入默认 `open` 行）、资产关系（`asset_relations`）与标签晋升记录（`tag_promotions`），并以 `settings` 键 `tag_promotion_policy` 保存库级晋升策略（默认 `{"enabled":false,"min_confidence":0.8}`，无需专用表）；既有元数据行不变，字段来源 JSON 新增的复核状态、策略与晋升批次按缺省值补齐（导入、人工与管理员写入视为已复核，AI 写入视为未复核）。迁移前备份与单事务语义不变。
+- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前实现为 `12`）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。schema v7 迁移重建 `version_file_refs`，主键改为 `(version_id, role, ordinal)` 并保留请求顺序列；既有行按原顺序保留、`ordinal` 复制为 0；迁移前后的备份与单事务语义不变。schema v8 清理既有重复的活跃分析单元（`queued`/`running` 按规范化目标与 queued 作用域合并到最小 `unit_id`，关联 `job_items.unit_id` 一并重定向）并建立唯一索引 `idx_analysis_units_active_target`（规范化目标，活跃状态）与 `idx_analysis_units_queued_scope`（queued 单元作用域），防止同一输入身份被重复派发。schema v9 为 `search_documents` 增加 `semantic_json`（存储当前有效语义建议的身份与文本，供词法索引重建核对），并扩展 `controlled_terms` 的中英文同义别名（含向上/向下/特效/受击/循环/透明/起始/峰值/消散/角色脚下等）；旧文档的 `semantic_json` 默认为 `{}`，重建时由 Core 从权威字段与当前有效派生建议重新生成。schema v9 迁移同时将 `search_documents_reconcile` 标记为 `true`，后台协调器据此重建搜索文档；协调器还比对当前别名、语义建议与文档字段内容，检测到漂移后重建。旧库中 `processor_version` 为 `1` 或缺少 `manifest_json` 的 `version_stats` 派生输出由后台协调逻辑按当前处理器版本重新入队重建，不修改权威元数据。schema v10 为画面文字 OCR 任务扩展分析实体：重建 `analysis_policies`（`task_kind` CHECK 增加 `ocr`，保留既有策略行并补入默认禁用的 `ocr` 策略）、`analysis_units`（`task_kind` CHECK 增加 `ocr`，保留既有单元并重建既有索引）与 `analysis_results`（`task_kind` CHECK 增加 `ocr`，保留既有语义结果）；为 `search_documents` 增加 `ocr_json`（存储当前有效可定位 OCR 区域文本，供词法索引重建核对，默认 `[]`）；同时将 `search_documents_reconcile` 标记为 `true`，由后台协调器重建搜索文档。v0.15 的语义长序列分段复用既有 `analysis_units`、`analysis_results` 与 `frame_key` 列，不新增迁移，库 schema 仍为 `10`。schema v12 增加受控上传会话（`upload_sessions`、`upload_files`）、为 `assets` 增加 `trashed_at_epoch` 以按调整后的保留期限重算 `purge_after`，并让 `import_drafts` 记录来源类型（`root` 或 `upload`）与上传会话引用；回收站保留秒数保存在 `settings` 键 `trash_retention_seconds`（缺省 604800），无需额外表。既有行保持，导入已提交/草稿行为不变。schema v11 增加集合与成员（`collections`、`collection_members`，成员变化推进资产元数据修订）、字段策略（`field_policies`，为 10 个描述性字段写入默认 `open` 行）、资产关系（`asset_relations`）与标签晋升记录（`tag_promotions`），并以 `settings` 键 `tag_promotion_policy` 保存库级晋升策略（默认 `{"enabled":false,"min_confidence":0.8}`，无需专用表）；既有元数据行不变，字段来源 JSON 新增的复核状态、策略与晋升批次按缺省值补齐（导入、人工与管理员写入视为已复核，AI 写入视为未复核）。迁移前备份与单事务语义不变。
 - **公共格式**：
   - ID 为小写 UUID 字符串（`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）；`session_id` 用作 token 的一段。
   - 时间为 UTC RFC 3339 字符串，例如 `2026-12-17T10:00:00Z`。
@@ -110,6 +110,18 @@
 | `assets.replace_content` | data / admin | `full_content_write` 或 admin | 支持 |
 | `assets.trash` | data / admin | `full_content_write` 或 admin | 支持 |
 | `assets.restore` | data / admin | `full_content_write` 或 admin | 支持 |
+| `assets.restore_version` | data / admin | `full_content_write` 或 admin | 支持 |
+| `assets.set_frame_structure` | data / admin | `full_content_write` 或 admin | 支持 |
+| `assets.move` | data / admin | `full_content_write` 或 admin | 支持 |
+| `assets.frame_structure.detect` | data / admin | `full_content_write` 或 admin | 忽略 |
+| `admin.upload_session.create` | 仅 admin | 管理员 | 支持 |
+| `admin.upload_session.list` | 仅 admin | 管理员 | 忽略 |
+| `admin.upload_session.put` | 仅 admin | 管理员 | 支持 |
+| `admin.upload_session.seal` | 仅 admin | 管理员 | 支持 |
+| `admin.upload_session.cancel` | 仅 admin | 管理员 | 支持 |
+| `admin.retention.get` | 仅 admin | 管理员 | 忽略 |
+| `admin.retention.set` | 仅 admin | 管理员 | 支持 |
+| `admin.retention.purge` | 仅 admin | 管理员 | 支持 |
 | `analysis.coverage` | data / admin | `read_only` | 忽略 |
 | `admin.analysis.provider.set` | 仅 admin | 管理员 | 支持 |
 | `admin.analysis.provider.list` | 仅 admin | 管理员 | 忽略 |
@@ -244,14 +256,14 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ### 6.2 乐观并发
 
-- 内容命令（`assets.replace_content`）校验 `expected_version`；元数据命令（`assets.update_metadata`、`assets.revert_metadata`、`assets.review_metadata`）校验 `expected_metadata_revision`，`update_metadata` 并可附加 `expected_version`；`collections.update` 的集合级操作可携带集合的 `expected_revision`。`assets.trash` / `assets.restore` 的逐项条目可携带可选的 `expected_version`，提供时同样校验。
+- 内容命令（`assets.replace_content`、`assets.set_frame_structure`、`assets.restore_version`）校验 `expected_version`；`assets.move` 逐项校验可选的 `expected_version` 和 `expected_placement`（不匹配分别返回 `stale_version` / `conflict` + `placement_changed`）；元数据命令（`assets.update_metadata`、`assets.revert_metadata`、`assets.review_metadata`）校验 `expected_metadata_revision`，`update_metadata` 并可附加 `expected_version`；`collections.update` 的集合级操作可携带集合的 `expected_revision`。`assets.trash` / `assets.restore` 的逐项条目可携带可选的 `expected_version`，提供时同样校验；`assets.restore` 还检查恢复目标位置与活跃资产的位置冲突（`conflict` / `placement_conflict`）。`admin.retention.purge` 逐项可携带 `expected_version`。
 - 不匹配返回 `stale_version` / `stale_revision` 与当前状态，不修改任何权威状态。
 - 批量项彼此独立：一项冲突不阻止其他项成功；顶层返回 `status: "succeeded" | "partial" | "failed"`、`success_count`、`failure_count`，每项带 `ok` 与 `error`。
 - **显式整体原子**：`assets.update_metadata`、`assets.revert_metadata`、`assets.review_metadata` 与 `collections.update` 接受可选 `atomic: bool`（默认 `false`）。`atomic = true` 时全部条目在同一事务内校验，任一条目失败则不写入任何条目、不递增任何修订，顶层返回 `conflict`（`details.reason = "atomic_batch_aborted"`，`details.failures = [{item_index, asset_id?, error}]` 按 `item_index` 升序列出全部失败条目，`error` 为与逐项模式完全一致的 `ApiError`；`collections.update` 的条目以 `collection_id?` 代替 `asset_id?`）。dry_run = true 时 `atomic` 不产生额外效果。
 
 ### 6.3 批量上限与顺序
 
-- 批量方法（`assets.get`、`assets.update_metadata`、`assets.revert_metadata`、`assets.review_metadata`、`assets.trash`、`assets.restore`）`items` 长度 1–100；`collections.update` 的 `operations` 长度 1–100，其中成员操作的 `asset_ids` 长度 1–100；`assets.import.plan` 的 manifest `items` 长度 1–100。超限返回 `invalid_request`（`details.reason = "batch_too_large"`，附 `max_items`）。
+- 批量方法（`assets.get`、`assets.update_metadata`、`assets.revert_metadata`、`assets.review_metadata`、`assets.trash`、`assets.restore`、`assets.move`、`admin.retention.purge`）`items` 长度 1–100；`collections.update` 的 `operations` 长度 1–100，其中成员操作的 `asset_ids` 长度 1–100；`assets.import.plan` 的 manifest `items` 长度 1–100。超限返回 `invalid_request`（`details.reason = "batch_too_large"`，附 `max_items`）。
 - 结果 `items` 与请求 `items` 按相同顺序一一对应，逐项错误使用完整 `ApiError` 对象。空的 `items` 返回 `invalid_request`（`details.reason = "empty_batch"`）。
 - 逐项处理互不依赖；同一请求中重复的 `asset_id` 按出现顺序各自处理。
 
@@ -259,7 +271,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 - **执行范围**：`quota` 仅在 data 通道按会话执行；admin 通道不受会话配额限制。配额在请求完成鉴权、范围与三档能力检查之后、进入具体方法处理之前检查；被鉴权或权限检查拒绝的请求不计入请求速率计数。未配置的配额字段为空，表示不限制。
 - **请求速率**：data 通道所有通过鉴权与权限检查的方法调用都计入该会话的全局请求计数，包括 MCP 适配器内部发起的调用：`initialize`/`tools/list` 各一次 `session.info`，已知工具 `tools/call` 先一次 `session.info` 再执行映射方法，`get_previews` 依次调用 `previews.get` 与 `previews.read`；管理员或调用方配置会话配额时需计入这些内部与多步调用。`max_requests_per_minute` 与 `max_requests_per_day` 分别使用按 UTC 对齐的 1 分钟与 1 天固定窗口；计数器保存在 Core 进程内存中，按 `session_id` 隔离，并发安全，Core 重启后重置。超限返回 `rate_limited`（`retryable = true`），`details.limit` 为 `max_requests_per_minute` 或 `max_requests_per_day`，`details.retry_after_ms` 为当前窗口剩余毫秒数（非负）。被 `max_batch_size` 或 `max_content_bytes` 拒绝的请求与超限请求均不增加计数；先校验不增加计数的批量/内容配额，再原子检查并计入请求速率。
-- **批量大小**：配置 `max_batch_size` 时，批量入口（`assets.get`、`assets.update_metadata`、`assets.revert_metadata`、`assets.review_metadata`、`assets.trash`、`assets.restore` 的 `items`，`collections.update` 的 `operations`，以及 `assets.import.plan` 的 `manifest.items`）长度超过该值时在方法参数处理前返回 `rate_limited`，`details.limit = "max_batch_size"`、`details.retry_after_ms = 0`。单条 `invalid_request`/`batch_too_large` 上限（100）仍独立适用。
+- **批量大小**：配置 `max_batch_size` 时，批量入口（`assets.get`、`assets.update_metadata`、`assets.revert_metadata`、`assets.review_metadata`、`assets.trash`、`assets.restore`、`assets.move`、`admin.retention.purge` 的 `items`，`collections.update` 的 `operations`，以及 `assets.import.plan` 的 `manifest.items`）长度超过该值时在方法参数处理前返回 `rate_limited`，`details.limit = "max_batch_size"`、`details.retry_after_ms = 0`。单条 `invalid_request`/`batch_too_large` 上限（100）仍独立适用。
 - **内容读取**：配置 `max_content_bytes` 时，`content.read` 的有效 `max_bytes`（显式值或默认 4 MiB）超过该配额即返回 `rate_limited`（`details.limit = "max_content_bytes"`、`details.retry_after_ms = 0`），不执行读取，也不静默裁剪到配额；未超过配额时按 `offset`/`max_bytes` 正常读取并可能因 `max_bytes` 小于剩余内容而标记 `truncated = true`。因此配额低于默认值时，未显式传 `max_bytes` 的默认读取也会被拒绝。
 - 配额失败统一使用 `rate_limited` 错误码；现有其他错误码均保持 `retryable = false`。
 
@@ -267,8 +279,8 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ### 7.1 权威实体
 
-- **Asset**：稳定 UUID；`asset_class`（`static_image` | `frame_sequence`）；生命周期、位置（默认根 `/`）、当前版本、`metadata_revision`、创建/更新时间。Asset 身份不随内容或位置变化。
-- **Version**：不可变快照，UUID、`version_number`（每个资产从 1 递增）、`origin`（`import` | `replace_content` | `restore` | `structure_update`）、创建者、文件引用、技术事实、FrameMap、Sequence 列表、`default_sequence`。源文件或任何帧结构/播放语义变化都创建新版本，即使 Blob 相同；旧版本永久可读直到资产被物理清除。
+- **Asset**：稳定 UUID；`asset_class`（`static_image` | `frame_sequence`）；生命周期、位置（默认根 `/`）、当前版本、`metadata_revision`、创建/更新时间。Asset 身份不随内容或位置变化。非根 `placement.path` 在活跃资产间唯一；移入回收站释放位置占用，恢复时按当前活跃资产重新检查冲突。
+- **Version**：不可变快照，UUID、`version_number`（每个资产从 1 递增）、`origin`（`import` | `replace_content` | `restore` | `structure_update`）、创建者、文件引用、技术事实、FrameMap、Sequence 列表、`default_sequence`。源文件或任何帧结构/播放语义变化都创建新版本，即使 Blob 相同；`structure_update` 复用当前版本的 FileRef/Blob，`restore` 复制指定历史版本的 FileRef/Blob 与结构为新版本；旧版本永久可读直到资产被物理清除。
 - **FileRef**：版本内文件角色（`primary`、`attachment`、`atlas_metadata`、`texture`、`skeleton`、`other`）、该角色的 0 起始 `ordinal`、显示名、MIME、Blob SHA-256、字节数、可选 `technical_facts`（该文件的完整技术事实；新版本对每个 FileRef 填写，旧版本可省略）。每个版本必有一个 `primary` FileRef（ordinal 0）；除 `primary` 外角色可重复，身份唯一性按 `(role, ordinal)`，持久化表 `version_file_refs` 主键为 `(version_id, role, ordinal)`（另存请求顺序 `position`）。`file_refs` 顺序固定为 `primary` 在前，其余按请求 `files` 顺序。多文件版本由 `files` 提供附加 FileRef（角色不得为 `primary`，按角色在 `files` 中的出现顺序分配 0 起始 ordinal），主文件仍由 `source` 提供。
 - **Blob**：按 SHA-256 内容寻址、不可变。相同字节跨资产/版本只保存一份。引用来自 FileRef。
 - **FrameMap**：模式 `single` / `grid` / `explicit` / `files`，运行时全部实现。`single` 生成覆盖整图的单帧 `f00`（`empty: false`），不含 Sequence；`grid` 将规则网格规范化为显式帧列表并保留网格描述；`explicit` 由显式帧列表描述不规则图集；`files` 由显式帧列表引用多文件角色的帧。每个 FrameView 含 `key`、`index`（槽位顺序，0 起始）、`source_file`（FileRef 角色）、`source_file_ordinal`（该角色 ordinal，默认 0，0 时省略）、`rect`（源文件像素矩形，左上原点）、`empty`、可选 `rotated`（显式 false 归一化为省略）/`trim`/`source_size`/`pivot`。空帧是已确认槽位，始终保留。
@@ -279,8 +291,9 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - **标签归一化**：写入的标签（`tags_add`、`tags_remove` 与导入 manifest 的 `tags`）先 trim；与某条受控词表别名完全相同（ASCII 大小写不敏感）时替换为该词的规范名称，否则保持原样。`SearchFilters.tags`、`tags` facet 与标签自动晋升使用同一归一化。
 - **字段策略与人工值保护**：10 个描述性字段（固定顺序 `title, summary, description, category, series, applicable_scenes, avoid_scenes, notes, tags, relations`）各有库级策略（§8.27）；`restricted` 字段只允许 `allowed_kinds` 中的主体类型或管理员通道写入，其余 data 通道调用按 `out_of_scope`/`field_restricted` 拒绝。data 通道的 AI 主体不能改写当前来源为 `human`/`admin` 且已有值的字段（`conflict`/`human_value_protected`）。技术事实、权限、审计与生命周期只经专用路径维护。
 - **集合与关系**：Collection 是带 `revision` 的虚拟集合（`collections` 表），成员关系保存在 `collection_members`；集合与成员关系是元数据，不改变资产位置、版本、生命周期与访问范围。回收站资产保留成员关系（不计入 `member_count` 与检索）；物理清除时删除其成员关系。
-- **生命周期**：`active` → `trashed` → `purged`。API 不返回 `purged` 资产（查询为 `not_found`）。移入回收站时 `trashed_at = now`，`purge_after = trashed_at + 7 天`（604800 秒）；恢复清除两者并回到 `active`。物理清除只由保留策略或管理员维护执行，不在三档能力内。
-- **Placement**：默认 `{"path": "/"}`。Collection/Tag 属于元数据，不参与访问控制。
+- **生命周期**：`active` → `trashed` → `purged`。API 不返回 `purged` 资产（查询为 `not_found`，生命周期批量方法可带 `details.reason = "asset_purged"` 区分已清除条目）。移入回收站时记录 `trashed_at` 与 `trashed_at_epoch`，`purge_after = trashed_at + trash_retention_seconds`（默认 7 天/604800 秒）；恢复清除这些字段并回到 `active`。管理员可读取/调整 `trash_retention_seconds`（0–31536000 秒）；调整后按 `trashed_at_epoch + 新期限` 重算所有 `trashed` 资产的 `purge_after`/`purge_after_epoch`。管理员也可提前清除指定资产。物理清除由保留策略或管理员维护执行，不在三档能力内。
+- **Placement**：默认 `{"path": "/"}`。路径必须是规范化的绝对库内路径：以 `/` 开头，`/` 本身或由一个或多个非空段组成，无 `..`/`.` 段、无重复 `/`、无反斜杠/NUL/控制字符、非根路径不以 `/` 结尾；总长 ≤1024 字符、段数 ≤64。非根路径在活跃资产间唯一；层级命名空间按需隐式存在，无需单独创建。Collection/Tag 属于元数据，不参与访问控制。
+- **UploadSession**：管理员创建的受控一次性上传。字段 `upload_id`、绑定的 `session_id`、`target_placement`（默认 `/`，导入条目的默认/边界目标位置）、状态（`open`/`sealed`/`consumed`/`cancelled`）、创建/过期/封存/消耗时间与文件清单 `{path, size_bytes, sha256?}`。暂存文件位于库内 `tmp/uploads/<upload_id>/`，由 Core 写入；整体数据不进入 Blob 仓库，封存时逐文件校验哈希与大小。`sealed` 后可由绑定会话（或管理员通道）在 `assets.import.plan`、`assets.replace_content`、`assets.frame_structure.detect` 中作为受控来源使用；导入 `commit` 或替换成功时标记 `consumed` 并绑定作业/版本，关联导入作业终态、取消或过期后由维护周期清理行与暂存文件。过期未使用、取消、上传中断残留的文件均可清理。
 - **Derived**：预览、索引、缓存均记录来源 `version_id`、处理器标识与版本、生成时间，位于 `derived/`，删除后可重建。当前版本的检索/展示只使用当前版本派生数据；旧版本派生数据只服务旧版本。
 
 ### 7.2 Blob 暂存与校验
@@ -289,7 +302,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 2. 将临时文件原子重命名到 `blobs/<aa>/<bb>/<sha256>`（先创建目录）；已存在且校验合格的 Blob 可直接复用，不重复写。全部在数据库事务之外完成。
 3. 事务提交权威引用后 Blob 才成为可达内容；失败遗留的孤立 Blob 由 GC 清理。暂存和“待提交引用”受保护，GC 不得删除。
 4. GC 条件：Blob 无任何 FileRef 引用、文件年龄 ≥ 保留期（`admin.maintenance.gc` 的 `min_age_seconds`，默认 0；保留策略任务自动 GC 默认使用 0 并做合理节流）、且不受在途暂存/待提交事务保护；`tmp/` 中超过同一年龄阈值的残留文件可清理。物理删除在确认引用计数与在途保护后执行；删除成功后同步删除其 `blobs` 元数据行，但删除元数据的最终事务会再次确认无有效（非 `purged` 资产）FileRef 引用，若期间并发提交了同内容的新引用则保留该行；删除失败保留待下次清理。
-5. 保留策略由后台 worker 周期执行：到期回收站资产先在权威事务中提交 `purged`、审计、outbox 与事件，事务提交后再执行与 `admin.maintenance.gc` 相同的物理 GC；过期 `open` 草稿及其预览文件也在维护周期中清理（不受鉴权上下文影响）。`committed` 草稿在关联任务未终态（`queued`/`running` 或待恢复）时保留以支持任务恢复；关联任务到达终态（`succeeded`/`partial`/`failed`/`cancelled`）后，维护周期清理该草稿及其残留的草稿预览记录与文件。
+5. 保留策略由后台 worker 周期执行：到期回收站资产先在权威事务中提交 `purged`、审计、outbox 与事件，事务提交后再执行与 `admin.maintenance.gc` 相同的物理 GC；过期 `open` 草稿及其预览文件也在维护周期中清理（不受鉴权上下文影响）。`committed` 草稿在关联任务未终态（`queued`/`running` 或待恢复）时保留以支持任务恢复；关联任务到达终态（`succeeded`/`partial`/`failed`/`cancelled`）后，维护周期清理该草稿及其残留的草稿预览记录与文件。过期、取消或关联导入作业已终态的受控上传会话同样在维护周期及 `admin.maintenance.gc` 中清理其记录与 `tmp/uploads/<upload_id>/` 目录。
 
 ### 7.3 事务、审计、outbox 与事件
 
@@ -360,7 +373,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `api_version` | string | `"1"` |
 | `server_version` | string | Core 构建版本 |
 | `library_id` | string | 当前库 UUID |
-| `library_schema_version` | u32 | 当前库 schema 版本（当前为 11） |
+| `library_schema_version` | u32 | 当前库 schema 版本（当前为 12） |
 | `started_at` | string | Core 启动时间 |
 | `pid` | u32? | Core 进程 PID（兼容扩展，可省略） |
 | `event_seq` | u64? | 当前已分配的最新事件序号（兼容扩展，可省略） |
@@ -374,7 +387,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 成功示例：
 
 ```json
-{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":11,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
+{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":12,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
 ```
 
 - 失败示例（缺少 token）：
@@ -401,7 +414,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - `admin.shutdown` 参数 `{}`，结果 `ShutdownResult { shutting_down: true }`。Core 停止接受新请求，等待在途写事务完成，关闭连接并退出；不影响已提交状态。调用后连接可能立即关闭。
 
 ```json
-{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":11,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
+{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":12,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
 ```
 
 ```json
@@ -543,7 +556,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 ### 8.6 维护
 
 - `admin.maintenance.gc`：参数 `GcParams { min_age_seconds? }`（默认 0）。结果 `GcResult { removed_blobs, removed_bytes, removed_tmp_files, removed_blob_hashes }`。按 7.2 的 GC 条件清理孤立 Blob 和过期 `tmp/` 条目；不删除有引用或受保护的 Blob，删除成功的 Blob 同步删除 `blobs` 元数据行（删除前重新确认无有效引用）；过期 `open` 草稿及其预览文件也会被清理，`committed` 草稿在关联任务未终态时保留、终态后连同草稿预览记录/文件一并清理。`removed_blob_hashes` 列出本次删除的 SHA-256（按字典序）。支持幂等键（同键重放返回原结果）。
-- 后台保留策略任务自动执行与上述相同的过期回收站 purged 流程和物理 GC（默认 `min_age_seconds = 0`，带合理节流），并在到期资产权威状态、审计、outbox 与事件提交后才删除 Blob/临时文件；过期 `open` 草稿及预览与关联任务已终态的 `committed` 草稿及预览由同一维护周期清理（不受鉴权上下文影响）。
+- 后台保留策略任务自动执行与上述相同的过期回收站 purged 流程和物理 GC（默认 `min_age_seconds = 0`，带合理节流），并在到期资产权威状态、审计、outbox 与事件提交后才删除 Blob/临时文件；过期 `open` 草稿及预览、关联任务已终态的 `committed` 草稿及预览、过期/取消/关联导入作业已终态的受控上传会话及其暂存目录由同一维护周期清理（不受鉴权上下文影响）。`admin.maintenance.gc` 也触发同一清理。
 - `admin.maintenance.pause_derived` / `resume_derived`：参数 `{}`，结果 `DerivedMaintenanceResult { derived_paused: bool }`。设置持久化开关 `derived_paused`，幂等；暂停后 outbox 消费者、预览后台生成、索引更新/重建和分析派发停止，权威命令/查询继续；`server.info.derived_paused` 与 `search` 的 `processing.derived_paused` 反映状态。支持幂等键。
 - `admin.maintenance.pause_index` / `resume_index`：参数 `{}`，结果 `IndexMaintenanceResult { index_paused: bool }`。设置持久化开关 `index_paused`（以 `settings` 键保存，缺省 false，无需 schema 迁移），幂等。暂停 outbox 消费、索引更新/搜索文档重建和预览派生生成（含按需缓存），但**不暂停**分析调度与 `query_embedding` 读时向量调用：文本/视觉向量仍可按策略派发并完成，权威命令和检索继续使用权威字段与当前有效向量。恢复后 worker 重放积压 outbox 并重建 `search_documents`。`pause_derived` 仍包含全部派生消费暂停；两个开关任一为 true 时 outbox/索引/预览派生消费均暂停，`search` 的 `processing.derived_paused` 反映该合并状态，`server.info.derived_paused` 仍只反映完整暂停开关。支持幂等键。
 
@@ -575,7 +588,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
   - 无事件历史时 `latest_seq = 0`、`oldest_available_seq = 0`、`gap = false`、`events = []`、`next_seq = after_seq`。
   - 若 `after_seq + 1 < oldest_available_seq`（或事件已全部裁掉而 `after_seq < latest_seq`），`gap = true`：Core 从 `oldest_available_seq` 开始最多返回 `limit` 条；调用方必须重新查询相关读模型。否则返回 `seq > after_seq` 的事件。
   - `next_seq` 为最后返回事件的 `seq`，没有返回事件时等于 `after_seq`；`has_more` 表示在 `next_seq` 之后仍有可读事件。`gap = true` 时调用方仍应从返回事件继续或重查。
-  - MVP 事件类型：`asset.created`、`asset.version_created`、`asset.metadata_updated`、`asset.trashed`、`asset.restored`、`asset.purged`、`job.updated`、`session.changed`。`data` 不含 token/密钥；`job.updated` 仅含 `job_id`、`status`、`progress`，`session.changed` 仅含 `session_id`、`status`、`tier`。阶段 2 增加 `asset.metadata_reverted`（`asset_id`、`metadata_revision`、`previous_revision`、`to_revision?`、`changed_fields`、`reason?`）、`asset.metadata_reviewed`（`asset_id`、`fields`）、`collection.created`（`collection_id`、`name`、`revision`）、`collection.updated`（`collection_id`、`name`、`description?`、`revision`）与 `collection.deleted`（`collection_id`）。
+  - MVP 事件类型：`asset.created`、`asset.version_created`、`asset.metadata_updated`、`asset.trashed`、`asset.restored`、`asset.purged`、`job.updated`、`session.changed`。`data` 不含 token/密钥；`job.updated` 仅含 `job_id`、`status`、`progress`，`session.changed` 仅含 `session_id`、`status`、`tier`。阶段 3.1 增加 `asset.moved`（`asset_id`、`previous_placement`、`placement`）；`asset.version_created` 的 `origin` 可为 `import`/`replace_content`/`structure_update`/`restore`，恢复历史版本时另含 `restored_from_version_id`。阶段 2 增加 `asset.metadata_reverted`（`asset_id`、`metadata_revision`、`previous_revision`、`to_revision?`、`changed_fields`、`reason?`）、`asset.metadata_reviewed`（`asset_id`、`fields`）、`collection.created`（`collection_id`、`name`、`revision`）、`collection.updated`（`collection_id`、`name`、`description?`、`revision`）与 `collection.deleted`（`collection_id`）。
 - 权限与范围过滤先于返回；MVP 单库范围返回全库事件（不含敏感字段）。
 
 ```json
@@ -591,8 +604,9 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 ### 8.8 `assets.import.plan`
 
 - 通道：data（需 `full_content_write`）或 admin；不写权威资产/版本/Blob 引用，仅读取受控导入根、校验并创建草稿（草稿不是权威资产）。
-- 参数 `ImportPlanParams { root_id, manifest }`。`manifest: ImportManifest { items: ImportManifestItem[] }`（1–100 项）。每项 schema 见第 9 节：`source` 必填；`files?` 为附加 FileRef 列表（`role` 不得为 `primary`；除 `primary` 外角色可重复，按该角色在 `files[]` 中的请求出现顺序分配 0 起始 `ordinal`；`file_refs` 顺序为主文件在前，其余按 `files[]` 请求顺序，唯一性按 `(role, ordinal)`）；`metadata?` 默认空；`frame_structure?` 默认 `{"mode":"single"}`。
-- 前置条件：`root_id` 存在且为已授权导入根，否则请求级 `not_found`。`source` 解析到根内普通文件；根外/符号链接逃逸为逐项 `out_of_scope`（`details.reason = "source_outside_root"`），不存在为逐项 `not_found`。
+- 参数 `ImportPlanParams { root_id?, upload_id?, manifest, preview_options? }`。`root_id` 与 `upload_id` 必须且只能提供一个，否则请求级 `invalid_request`（`reason = "missing_field"` 或 `unknown_field`/`conflicting_source`）。`preview_options?: {background?: PreviewBackground, columns?: u32}` 控制草稿预览底色（默认 `checkerboard`）与格子列数（1–16，越界 `invalid_request`），各预览按对应底色/列数生成并写入清单与缓存键。`manifest: ImportManifest { items: ImportManifestItem[] }`（1–100 项）。每项 schema 见第 9 节：`source` 必填；`files?` 为附加 FileRef 列表（`role` 不得为 `primary`；除 `primary` 外角色可重复，按该角色在 `files[]` 中的请求出现顺序分配 0 起始 `ordinal`；`file_refs` 顺序为主文件在前，其余按 `files[]` 请求顺序，唯一性按 `(role, ordinal)`）；`metadata?` 默认空；`placement?` 可选（默认 `/`；见下）；`frame_structure?` 默认 `{"mode":"single"}`。
+- 前置条件：`root_id` 存在且为已授权导入根，否则请求级 `not_found`。使用 `upload_id` 时上传会话必须存在、状态为 `sealed` 且未过期：`open` → `conflict`（`reason = "upload_not_sealed"`），`consumed` → `conflict`（`reason = "upload_consumed"`），`cancelled`/已清理/不存在 → `not_found`；data 通道调用者必须是上传会话绑定的 `session_id`，否则 `not_found`；admin 通道可代其使用。来源相对目录为上传暂存目录，路径规则与根内 `source` 相同（越界 `out_of_scope`/`source_outside_root`），文件内容以封存哈希为准；封存后上传文件只读。
+- `placement`：每个条目可省略（根导入默认 `{"path":"/"}`，上传导入默认上传会话的 `target_placement`）。请求的 `placement.path` 必须符合 §7.1；非法为逐项 `invalid_request`（`field = "placement.path"`，`reason = "invalid_placement_path"`）。上传导入时指定路径必须等于目标位置或位于其下（`target = "/"` 时任意合法路径）；否则逐项 `out_of_scope`（`reason = "placement_outside_target"`）。根导入时非根路径也必须在活跃资产间唯一；与既有活跃资产冲突为逐项 `conflict`（`reason = "placement_conflict"`，`details.current_asset_id`，`details.placement`）。`ImportDraftItem` 增加 `placement` 字段记录规范化路径。
 - 逐项计算与校验：
   - 仅接受 PNG（`image/png`）；读取上限 64 MiB、单边 ≤ 8192、总像素 ≤ 16,777,216。对 `source` 与每个 `files[].source` 分别解析、校验与解码；解码失败/超限为逐项 `invalid_request`；其他文件类型为逐项 `unsupported_type`。
   - 对 `primary` 与每个附加文件分别计算 `sha256`、`size_bytes`、`source_width`、`source_height`、`has_alpha_channel`、`total_pixel_count`、`transparent_pixel_count`、`is_fully_opaque`（定义见 7.1）。版本级 `technical_facts` 取 `primary` 值；每个 `FileRefView.technical_facts` 给出该文件事实。读取并解码在事务外完成。
@@ -638,8 +652,8 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 - 通道：data（需 `full_content_write`）或 admin；写命令，支持幂等键。
 - 参数 `ImportCommitParams { draft_id }`。前置条件：草稿由同一主体/会话创建、未过期、未提交且非空；否则 `not_found`（不可见/不存在/过期）或 `conflict`（`reason = "draft_already_committed"`，附原 `job_id`）或 `invalid_request`（`draft_empty`）。
-- 行为：短事务持久化 `queued` 任务（`kind = import_commit`，`owner = admin` 且 `library_visible = true`，或 `owner = session` 且 `library_visible = false`），返回 `ImportCommitResult { job_id, draft_id, status: "queued" }`；worker 异步逐项：
-  1. 重新授权导入根并核对 `source` 与每个 `files[].source` 的源文件字节（SHA-256 与长度）；根已移除 → 逐项 `out_of_scope`（`reason = "root_not_authorized"`）；任一文件消失 → `not_found`；内容变化 → 逐项 `conflict`（`reason = "source_changed"`，附实际哈希与该文件的 `source`/`file_role`/`file_ordinal`）。
+- 行为：短事务持久化 `queued` 任务（`kind = import_commit`，`owner = admin` 且 `library_visible = true`，或 `owner = session` 且 `library_visible = false`），返回 `ImportCommitResult { job_id, draft_id, status: "queued" }`；上传来源草稿在提交受理事务中把上传会话标记 `consumed` 并记录 `consumed_job_id`，提交前复核上传状态仍为 `sealed`（否则 `conflict`，`reason = "upload_unavailable"`）；worker 异步逐项：
+  1. 重新授权导入根并核对 `source` 与每个 `files[].source` 的源文件字节（SHA-256 与长度）；根已移除 → 逐项 `out_of_scope`（`reason = "root_not_authorized"`）；上传会话在提交后取消/被清理按文件缺失处理；任一文件消失 → `not_found`；内容变化 → 逐项 `conflict`（`reason = "source_changed"`，附实际哈希与该文件的 `source`/`file_role`/`file_ordinal`）。导入条目按草稿中的 `placement` 写入资产初始位置。
   2. 对所有文件逐一 Blob 暂存、校验、原子落位（7.2，事务外）；全部完成后再进入权威事务。
   3. 逐项事务：创建 Asset（新 UUID）、初始 Version（`version_number = 1`，`origin = "import"`）、全部 FileRef（`primary` 名称取主源文件名、ordinal 0；附加文件名称取 `name` 或源文件名，按 `(role, ordinal)` 保存）、每个 FileRef 的技术事实、版本级 `technical_facts`（取 `primary`）、FrameMap、Sequence、默认序列、元数据修订 1 与历史（`FieldSource.kind = "import"`）、审计、outbox、事件 `asset.created`，并在同一事务写入该任务条目结果（避免重复创建）。
   4. 任务终态：全部成功 `succeeded`；部分 `partial`；全部失败 `failed`；`JobView.result = {"import_commit": ImportCommitJobResult}`，其中 `items` 按草稿项原始顺序列出 `index`（原始 manifest 下标）、`source`、`ok`、`asset_id?`、`version_id?`、`error?`；`success_count`/`failure_count`。
@@ -737,10 +751,10 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 ### 8.12 `assets.replace_content`
 
 - 通道：data（需 `full_content_write`）或 admin；写命令；**MVP 同步执行**，支持幂等键与 `dry_run`。适用于小/中等文件；超过限制在参数校验时拒绝，不阻塞其他请求（耗时的解码、暂存和哈希在事务外执行）。
-- 参数 `ReplaceContentParams { asset_id, expected_version, root_id, source, files?, frame_structure?, dry_run? }`：
+- 参数 `ReplaceContentParams { asset_id, expected_version, root_id?, upload_id?, source, files?, frame_structure?, reuse_frame_structure?, dry_run? }`：
   - `expected_version` 必须等于资产当前版本，否则 `stale_version`（`details.current` 含当前版本摘要），不修改任何状态；
-  - `root_id` + `source` 与可选 `files[]` 按 8.8 的受控导入根规则解析和校验；每个文件限制同 8.8，角色规则与多文件 FileRef 语义同 8.8；
-  - 默认**不复用旧帧结构**：`frame_structure` 省略时新版本为 `single`（整个新图为一个内容单位）。提供 `frame_structure` 时按第 9 节针对新文件尺寸校验（`grid`/`explicit`/`files` 需重新给出 `sequences`，不继承旧 Sequence/FPS/时长/循环）。`asset_class` 随新版本帧结构更新（`single` → `static_image`，其余 → `frame_sequence`）。旧版本及其 FrameMap/Sequence 保留。
+  - `root_id` 与 `upload_id` 必须且只能提供一个；`root_id` + `source` 与可选 `files[]` 按 8.8 的受控导入根规则解析和校验，`upload_id` 按 8.8 的上传会话规则（须 `sealed`、绑定会话或 admin、路径在暂存目录内）；每个文件限制同 8.8，角色规则与多文件 FileRef 语义同 8.8；上传来源在正式执行提交后标记 `consumed` 并可在提交后清理暂存（同步调用期间已完成读取/落位）；`dry_run` 不消耗上传；
+  - 默认**不复用旧帧结构**：`frame_structure` 省略且 `reuse_frame_structure` 未为 true 时新版本为 `single`（整个新图为一个内容单位）。提供 `frame_structure` 时按第 9 节针对新文件尺寸校验（`grid`/`explicit`/`files` 需重新给出 `sequences`，不继承旧 Sequence/FPS/时长/循环）。`reuse_frame_structure = true` 时必须省略 `frame_structure`（两者同时出现为 `invalid_request`，`reason = "conflicting_frame_structure_options"`），Core 以当前版本的 FrameMap/Sequence 为候选，逐帧校验文件角色/序号存在、矩形在对应新文件边界内、旋转/裁边/源尺寸/pivot 合法，并重新计算摘要与警告；任一项不兼容返回 `invalid_request`（`details.reason` 与 §9.1 对应帧错误一致，含 `slot_index`/`frame_key`/`source_file_ordinal`）；通过后新版本复用该结构与序列，并在审计详情记录 `reused_frame_structure = true`。`asset_class` 随新版本帧结构更新（`single` → `static_image`，其余 → `frame_sequence`）。旧版本及其 FrameMap/Sequence 保留。
   - 元数据属于资产级，保持不变且不递增 `metadata_revision`；唯一例外是按 §8.29 失效基于旧版本晋升的标签（此时写新修订并审计）。
 - 行为：
   - 资产不存在/已清除：`not_found`；资产被移入回收站：`conflict`（`reason = "asset_not_active"`）；同旧 Blob 也创建新版本（新 `version_id`、`version_number = 旧最大 + 1`、`origin = "replace_content"`）。
@@ -764,13 +778,14 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 ### 8.13 `assets.trash` / `assets.restore`
 
 - 通道：data（需 `full_content_write`）或 admin；写命令；支持幂等键与 `dry_run`。
-- 参数（两者同形）`LifecycleBatchParams { dry_run?: bool, items: LifecycleItemRequest[] }`（1–100 项）；每项 `{ asset_id, expected_version? }`。`expected_version` 提供时必须等于当前版本，否则逐项 `stale_version`。
+- 参数 `LifecycleBatchParams { dry_run?: bool, items: LifecycleItemRequest[] }`（1–100 项）；每项 `{ asset_id, expected_version?, placement? }`；`placement` 仅 `assets.restore` 允许（`trash` 提供为逐项 `invalid_request`，`reason = "field_not_allowed"`）。`expected_version` 提供时必须等于当前版本，否则逐项 `stale_version`。
 - 行为：
-  - `trash`：`active` → `trashed`，记录 `trashed_at = now`、`purge_after = trashed_at + 604800s`；已是 `trashed` 返回 `ok = true`、`changed = false`、`status = "unchanged"`（保留原时间）；`purged`/不存在 → `not_found`。
-  - `restore`：`trashed` → `active`（清除 `trashed_at`/`purge_after`），即使已过 `purge_after` 但尚未物理清除也允许；已是 `active` 返回 `unchanged`；`purged`/不存在 → `not_found`。
+  - `trash`：`active` → `trashed`，记录 `trashed_at = now`、`trashed_at_epoch = now`、`purge_after = trashed_at + trash_retention_seconds`（默认 604800s）；已是 `trashed` 返回 `ok = true`、`changed = false`、`status = "unchanged"`（保留原时间）；`purged` 返回逐项 `not_found`（`details.reason = "asset_purged"`），不存在返回 `not_found`（`details = {}`）。
+  - `restore`：`trashed` → `active`（清除 `trashed_at`/`trashed_at_epoch`/`purge_after`/`purge_after_epoch`），即使已过 `purge_after` 但尚未物理清除也允许；已是 `active` 返回 `unchanged`；`purged`/不存在同上返回 `not_found`（`asset_purged`/空）。
+  - restore 恢复位置检查：目标位置为请求的 `placement`（需符合 §7.1，非法逐项 `invalid_request`/`invalid_placement_path`）或资产的既有 `placement`。目标为非根路径且当前有另一个活跃资产占用时逐项 `conflict`（`reason = "placement_conflict"`，`details.current_asset_id`、`details.placement`）；该资产保持回收站状态与位置。允许在恢复请求中显式提供新的 `placement` 以避开冲突。
   - `dry_run = true`：校验但不写；有变化时 `applied = false`、`changed = true`、`status = "would_trash"`/`"would_restore"`，`lifecycle` 为当前状态，`purge_after` 为计划值（trash）或省略（restore）；无变化时 `status = "unchanged"`。正式写入时 `applied = true`，`lifecycle` 为结果状态，trash 时 `purge_after` 同时填入。逐项 `status` 失败时 `"failed"`。
-  - 事务写审计、outbox 与事件 `asset.trashed` / `asset.restored`；检索立即不再返回 `trashed` 资产（active-only 过滤在 Top-K 前生效）。
-- 结果 `LifecycleBatchResult { dry_run, items, success_count, failure_count, status }`；每项 `{ asset_id, ok, error?, applied, changed, status, lifecycle?, purge_after? }`。
+  - 事务写审计、outbox 与事件 `asset.trashed` / `asset.restored`；`trash` 写 `derived.lifecycle_stats`，`restore` 为当前版本写 `derived.metadata_stats`、`derived.version_stats` 与 `derived.preview` 以安排派生/索引刷新；检索立即不再返回 `trashed` 资产（active-only 过滤在 Top-K 前生效）。
+- 结果 `LifecycleBatchResult { dry_run, items, success_count, failure_count, status }`；每项 `{ asset_id, ok, error?, applied, changed, status, lifecycle?, purge_after?, placement? }`；`placement` 在成功恢复或移动后给出结果位置。
 
 成功示例（trash）：
 
@@ -1206,6 +1221,85 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 {"protocol_version":"1","id":"r49","ok":true,"result":{"events":[{"seq":12,"at":"2026-12-17T10:05:00Z","principal":{"kind":"ai","id":"agent-claude"},"session_id":"018f4c2a-0000-7000-8000-0000000000aa","adapter":"mcp","request_id":"req-7","command":"assets.update_metadata","resource":"asset:018f4c2a-0000-7000-8000-000000000001","result":"ok","detail":{"previous_metadata_revision":1,"metadata_revision":2,"changed_fields":["description"]}}],"next_seq":12,"has_more":false}}
 ```
 
+### 8.32 `assets.frame_structure.detect`
+
+- 通道：data（需 `full_content_write`）或 admin；只读；忽略幂等键。不创建草稿或资产，仅读取受控来源并返回候选帧结构。
+- 参数 `DetectFrameStructureParams { root_id?, upload_id?, source }`；`root_id` 与 `upload_id` 必须且只能提供一个，来源解析、越权、缺失与解码限制同 §8.8（PNG、64 MiB、单边 8192、总像素上限；不支持类型 `unsupported_type`）。`source` 指向主图文件。
+- 候选来源与顺序：
+  1. **图集描述**（`source_kind = "atlas_description"`）：读取同级目录中与主图同名的 `<stem>.json`（≤1 MiB，单文件、不执行脚本），识别 Aseprite JSON（`frames` 数组/对象、可选 `meta.frameTags` 与逐帧 `duration`、`meta.size`）以及 TexturePacker 风格 JSON（`frames` 中的 `frame` 矩形与可选 `rotated`/`trimmed`/`spriteSourceSize`/`sourceSize`）；解析成功产生 `explicit` 候选（帧键 `f00..` 或按标签序列重排；有 `frameTags` 时按标签生成序列，否则生成默认序列），置信度 `0.95`。解析失败或格式不支持时不报错，继续后续候选。
+  2. **透明投影自动检测**（`source_kind = "detected"`）：对解码图片计算每列/每行 Alpha>0 的占用投影，结合内部透明间隙与周期性（自相关）提出规则网格候选（`mode = "grid"`，行优先，原点取内容包围盒左上，单元尺寸取检测周期，间隙取检测到的内部空隙）；全透明槽位写入 `empty_keys`，但末尾非透明的保持帧保留；每个候选生成默认序列（帧序为所有非空槽位，`fps = 12`、`loop = false`，并附 `timing_assumed` 警告提示调整）与 `frame_structure_summary`。候选按置信度降序，最多 5 个；透明内容不足或无可信周期时只返回 `single` 回退。
+  3. **回退**（`source_kind = "single"`）：`{ mode: "single" }`，置信度 `0.1`，始终附在最后。
+- 结果 `DetectFrameStructureResult { source, source_width, source_height, source_sha256, candidates: [DetectFrameStructureCandidate] }`；候选 `{ candidate_id, source_kind: "atlas_description" | "detected" | "single", label, confidence, frame_structure: FrameStructureSpec, frame_structure_summary, warnings }`。`candidate_id` 在本次请求内稳定（如 `description`、`detected-1`、`single`）。候选只供确认/预演，用户修正后把 `frame_structure` 提交给 `assets.import.plan`、`assets.set_frame_structure` 或 `assets.replace_content`；Core 在提交时按 §9.1 重新校验，不信任候选摘要。
+- 错误：`invalid_request`、`not_found`、`out_of_scope`、`unsupported_type`、`capability_required`、`unauthenticated`。
+
+```json
+{"protocol_version":"1","id":"r50","ok":true,"result":{"source":"atlas/upward_burst.png","source_width":256,"source_height":128,"source_sha256":"04ca6e555d6d28bd91d495009749d285cbee2feec8c493b37243e36abdf3907d","candidates":[{"candidate_id":"detected-1","source_kind":"detected","label":"alpha projection 4x2","confidence":0.86,"frame_structure":{"mode":"grid","grid":{"columns":4,"rows":2,"origin":[0,0],"cell":[64,64],"gap":[0,0],"order":"row_major"},"empty_keys":["f07"],"sequences":[{"name":"default","frames":["f00","f01","f02","f03","f04","f05","f06"],"fps":12.0,"loop":false}]},"frame_structure_summary":{"mode":"grid","slot_count":8,"empty_slot_count":1,"cell_width":64,"cell_height":64,"playback_frame_count":7,"fps":12.0,"loop":false,"total_duration_ms":583.3333333333334,"default_sequence":"default"},"warnings":[{"code":"timing_assumed","message":"timing defaults to 12 FPS and non-looping; adjust before import","details":{}}]}]}}
+```
+
+### 8.33 `assets.set_frame_structure`
+
+- 通道：data（需 `full_content_write`）或 admin；写命令，支持幂等键与 `dry_run`。
+- 参数 `SetFrameStructureParams { asset_id, expected_version, frame_structure, dry_run? }`。`expected_version` 必须等于当前版本，否则 `stale_version`；资产不存在/已清除 `not_found`（`purged` 附 `reason = "asset_purged"`），回收站资产 `conflict`（`reason = "asset_not_active"`）。
+- 行为：
+  - 复用当前版本的全部 FileRef 与 Blob（不重新暂存、不写 Blob）；按当前版本各文件尺寸（主文件或各 FileRef 的技术事实）对 `frame_structure` 执行 §9.1 校验；帧级错误以请求级 `invalid_request` 返回并带对应 `reason`/`slot_index`/`frame_key`/`source_file_ordinal` 等细节。
+  - 变更判定：比较规范化后的 FrameMap（模式、网格描述、逐帧来源/矩形/空帧/旋转/裁边/源尺寸/pivot 与顺序）与 Sequences（名称、播放列表、FPS/逐帧时长、循环、pivot）。完全相同则 `changed = false`，不创建版本，返回 `unchanged`/`would_unchanged`；任何差异（包括只改 FPS、循环、pivot、空帧、帧顺序或时长）均产生新版本。
+  - `dry_run = true`：校验并计算新结构与 `diff`，不写权威/Blob 引用/审计/幂等记录（`changed = false` 时同样不写）；结果 `status = "would_update"` 或 `"would_unchanged"`、`plan: PlannedVersion`（仅 `would_update`）、`version` 省略、`current_version_id` 仍为旧版本。
+  - 正式执行且有变化：创建新 `version_id`、`version_number = 旧最大 + 1`、`origin = "structure_update"`，复制当前版本 `file_refs` 与版本级技术事实，写入新 FrameMap/Sequence/摘要，更新 Asset 当前版本/`asset_class`/`updated_at`，按 §8.29 处理晋升标签换版失效，写审计（`assets.set_frame_structure`，资源 `asset:<id>`，detail 含前后版本、帧数、`diff.changed` 等）、outbox（`derived.version_stats`、`derived.preview`、`derived.search_document` 可选）、事件 `asset.version_created`（`origin = "structure_update"`）并递增 `index_generation`；元数据修订只在标签失效时递增。
+  - `diff` 字段：`FrameStructureDiff { changed, mode_changed, grid_changed, frame_keys_added, frame_keys_removed, frames_changed: [{frame_key, fields: ["source_file"|"rect"|"empty"|"rotated"|"trim"|"source_size"|"pivot"]}], frames_reordered, sequences_added, sequences_removed, sequences_changed: [{name, fields: ["frames"|"fps"|"frame_durations_ms"|"loop"|"pivot"]}] }`；数组按稳定顺序（帧键或名称升序，变化字段按列出的固定顺序）。
+- 结果 `SetFrameStructureResult { asset_id, dry_run, applied, changed, status: "updated" | "would_update" | "unchanged" | "would_unchanged", previous_version_id, current_version_id, new_version_id?, version?, plan?, diff, warnings }`。正式有变化时 `new_version_id = current_version_id`、`version = VersionView`、`plan` 省略；`dry_run` 有变化时 `plan` 给出拟生成版本、`version` 省略；无变化时 `applied = false`。
+- 错误：`stale_version`、`not_found`、`conflict`、`invalid_request`、`capability_required`。
+
+```json
+{"protocol_version":"1","id":"r51","ok":true,"result":{"asset_id":"018f4c2a-0000-7000-8000-000000000001","dry_run":true,"applied":false,"changed":true,"status":"would_update","previous_version_id":"018f4c2a-0000-7000-8000-000000000002","current_version_id":"018f4c2a-0000-7000-8000-000000000002","plan":{"asset_class":"frame_sequence","technical_facts":{"mime":"image/png"},"file_refs":[],"frame_map":{"mode":"grid","frames":[]},"sequences":[],"frame_structure_summary":{"mode":"grid","slot_count":8,"empty_slot_count":1}},"diff":{"changed":true,"mode_changed":false,"grid_changed":false,"frame_keys_added":[],"frame_keys_removed":[],"frames_changed":[],"frames_reordered":false,"sequences_added":[],"sequences_removed":[],"sequences_changed":[{"name":"default","fields":["fps"]}]},"warnings":[]}}
+```
+
+### 8.34 `assets.move`
+
+- 通道：data（需 `full_content_write`）或 admin；批量写命令，支持幂等键与 `dry_run`。
+- 参数 `MoveAssetsParams { dry_run?: bool, items: MoveAssetItem[] }`（1–100 项）；每项 `{ asset_id, expected_version?, expected_placement?: Placement, placement: Placement }`。`placement.path` 必须符合 §7.1，否则逐项 `invalid_request`（`field = "placement.path"`，`reason = "invalid_placement_path"`）；`expected_placement` 同样校验。
+- 逐项行为与顺序：资产不存在/已清除 → `not_found`（`purged` 附 `asset_purged`）；资产 `trashed` → `conflict`（`reason = "asset_not_active"`）；`expected_version` 不符 → `stale_version`；`expected_placement` 提供且与当前 `placement.path` 不同 → `conflict`（`reason = "placement_changed"`，`details.current = {asset_id, placement}`）；目标非根路径且被另一活跃资产占用 → `conflict`（`reason = "placement_conflict"`，`details.current_asset_id`、`details.placement`）。目标路径等于当前路径为 `unchanged`/`would_unchanged`（不写审计/事件/outbox）。根路径 `/` 可被多个资产共享，不受唯一性限制；非根目标路径的父级命名空间按需隐式存在。
+- `dry_run = true`：校验但不写；有变化时 `status = "would_move"`、`applied = false`、`changed = true`、`placement` 为将设置的位置；无变化 `unchanged`。正式执行有变化时更新 `assets.placement_path`、`updated_at`，写审计（`assets.move`，资源 `asset:<id>`，detail `{previous_placement, placement}`）、outbox `derived.metadata_stats`、事件 `asset.moved {asset_id, previous_placement, placement}` 并递增 `index_generation`（审计与事件中的位置字段为 `{"path": "..."}`）；不改变 `metadata_revision`、版本或集合成员。有意避免位置并发覆盖时调用方应携带 `expected_placement`；只改位置不产生新版本，但 `expected_placement` 冲突返回当前位置供重读。
+- 结果 `MoveAssetsResult { dry_run, items: [{asset_id, ok, error?, applied, changed, status: "moved" | "would_move" | "unchanged" | "would_unchanged" | "failed", placement?}], success_count, failure_count, status }`；`placement` 为结果位置（失败时省略）。顶层 `status` 取 `succeeded`/`partial`/`failed`。
+- 错误：`invalid_request`、`not_found`、`conflict`、`stale_version`、`capability_required`。
+
+### 8.35 `assets.restore_version`
+
+- 通道：data（需 `full_content_write`）或 admin；写命令，支持幂等键与 `dry_run`。
+- 参数 `RestoreVersionParams { asset_id, expected_version, version_id, dry_run? }`。资产不存在/已清除 → `not_found`（`purged` 附 `asset_purged`）；回收站 `conflict`/`asset_not_active`；`expected_version` 不符 → `stale_version`；`version_id` 不属于该资产/不存在 → `not_found`。
+- 行为：
+  - 当前版本等于 `version_id` 时 `changed = false`，不创建版本，返回 `unchanged`/`would_unchanged`。
+  - `dry_run = true` 且目标为历史版本：`status = "would_restore"`、`applied = false`、`changed = true`、`plan: PlannedVersion`（复制目标历史版本的文件引用、技术事实、FrameMap、Sequence 与默认序列摘要）；
+  - 正式执行：创建新 `version_id`、`version_number = 旧最大 + 1`、`origin = "restore"`，完整复制指定历史版本的 FileRef/技术事实/FrameMap/Sequences/default_sequence/summary 与源 Blob（不写新 Blob），`asset_class` 按历史 FrameMap 推导，更新 Asset 当前版本/类别/`updated_at`，按 §8.29 处理晋升标签换版失效，写审计（`assets.restore_version`，detail 含 `previous_version_id`、`restored_from_version_id`、`version_id`、`version_number`）、outbox `derived.version_stats` 与 `derived.preview`、事件 `asset.version_created`（`origin = "restore"`，含 `restored_from_version_id`）并递增 `index_generation`。历史版本及其派生数据保持不变，新版本只服务当前检索/展示。
+- 结果 `RestoreVersionResult { asset_id, dry_run, applied, changed, status: "restored" | "would_restore" | "unchanged" | "would_unchanged", previous_version_id, current_version_id, new_version_id?, version?, plan?, restored_from_version_id, warnings }`。正式恢复后 `new_version_id = current_version_id`。
+- 错误：`stale_version`、`not_found`、`conflict`、`invalid_request`、`capability_required`。
+
+### 8.36 受控上传会话：`admin.upload_session.*`
+
+仅 admin 通道；`create`/`put`/`seal`/`cancel` 为写命令，支持幂等键与审计（`create`/`seal`/`cancel` 写审计，`put` 分块写入不逐块审计）；`list` 只读。所有时间使用 Core 业务时钟，过期会话与残留文件由维护周期和 `admin.maintenance.gc` 清理。上传文件仅存于库内暂存目录，不接受库目录内其他路径或任意本机路径；路径规范化规则同导入 `source`（`/` 分隔、不得绝对/`..`/盘符/反斜杠/NUL，≤1024 字符、段数 ≤64）。限制：单文件 ≤ 67,108,864 字节，单会话 ≤ 100 个文件且总大小 ≤ 268,435,456 字节；单次 `put` 解码后 ≤ 2,097,152 字节。
+
+- `admin.upload_session.create`：参数 `{ session_id, target_placement?: Placement, ttl_seconds?: u64 }`（`target_placement` 默认 `{"path":"/"}`，需符合 §7.1；`ttl_seconds` 默认 3600，范围 60–86400）。`session_id` 必须是存在且未撤销、未过期的数据会话（不存在 `not_found`；撤销/过期 `conflict`，`reason = "session_not_active"`）。结果 `UploadSessionInfo { upload_id, session_id, target_placement, status: "open", created_at, expires_at, sealed_at?, consumed_at?, files: [] }`。
+- `admin.upload_session.list`：参数 `{ session_id?, status? }`（`status` 取 `open`/`sealed`/`consumed`/`cancelled`）；结果 `{ sessions: UploadSessionInfo[] }` 按创建时间倒序，不返回已清理或已过期尚未清理的会话（过期会话在列表前按维护语义隐藏/清理）。
+- `admin.upload_session.put`：参数 `{ upload_id, path, offset: u64, data_base64: string }`。上传会话必须存在、`status = "open"` 且未过期（否则 `not_found` 或 `conflict`/`upload_not_open`、`upload_expired`）；`data_base64` 为标准 base64，解码后非空且 ≤2,097,152 字节（`invalid_request`）；`path` 合法且不得与目录冲突，同一路径为顺序追加；`offset` 必须等于该路径当前已接收字节数，否则 `conflict`（`reason = "upload_offset_mismatch"`，`details.expected_offset`）；追加后文件超限或会话超文件数/总字节限制为 `invalid_request`（`reason = "upload_file_too_large"` / `"upload_limit_exceeded"`）。结果 `UploadPutResult { upload_id, path, size_bytes, received_offset }`（`received_offset` 为本块写入后的累计字节数，等于 `size_bytes`）。稳定错误原因：`invalid_upload_path`、`upload_path_conflict`、`invalid_base64`、`invalid_value`、`chunk_too_large`、`upload_offset_mismatch`、`upload_file_too_large`、`upload_limit_exceeded`、`upload_file_changed`；写入在事务外完成、记录在短事务内更新；中断残留由会话取消/过期清理。
+- `admin.upload_session.seal`：参数 `{ upload_id }`。要求会话存在且未过期：`open` 且至少有一个非空文件 → 逐文件流式计算 SHA-256 与大小，记录后标记 `sealed`、`sealed_at`；无文件 `invalid_request`（`reason = "upload_empty"`）；已 `sealed` 重复调用幂等返回当前信息且不重复审计；`consumed`/`cancelled` → `conflict`（`reason = "upload_not_open"`/`upload_consumed`）。结果 `UploadSessionInfo`（`files` 带 `sha256`）。审计 `admin.upload_session.seal`。
+- `admin.upload_session.cancel`：参数 `{ upload_id }`。`open`/`sealed` → 标记 `cancelled`，事务提交后删除暂存目录并保留会话记录供查询/清理；`cancelled` 重复调用幂等返回；`consumed` → `conflict`（`reason = "upload_consumed"`）；不存在/已清理 → `not_found`。结果 `UploadSessionInfo`（状态 `cancelled`）。审计 `admin.upload_session.cancel` 含上传 ID、绑定会话与状态。
+- 使用与一次性消耗：函数参数中的 `upload_id` 仅可引用 `sealed` 会话（见 §8.8、§8.12、§8.32）；data 通道必须是绑定会话，admin 通道可代其使用；导入 `commit` 或替换正式成功后会话变 `consumed`（并记录 `consumed_job_id` 或 `consumed_at`）；`dry_run` 不消耗。`consumed` 会话的暂存文件保留到关联导入任务终态（便于恢复/重试），随后由维护周期清理；`replace_content` 同步完成后即可清理。取消/过期/清理后再次引用统一 `not_found`（仍有记录的过期会话返回 `conflict`/`upload_expired` 或按维护清理后 `not_found`）。
+
+### 8.37 保留策略与提前清除：`admin.retention.*`
+
+- 仅 admin 通道。`admin.retention.get` / `set` / `purge`；`set` 与 `purge` 支持幂等键并写审计。
+- `admin.retention.get`：参数 `{}`，结果 `RetentionPolicy { trash_retention_seconds: u64, updated_at? }`。默认 `604800`（7 天），`updated_at` 仅在管理员设置后出现。
+- `admin.retention.set`：参数 `{ trash_retention_seconds: u64 }`，范围 `0..=31536000`（否则 `invalid_request`，`field = "trash_retention_seconds"`，`reason = "out_of_range"`）。写入设置并记录 `updated_at`；对所有 `lifecycle = "trashed"` 的资产按 `trashed_at_epoch + 新秒数` 重算 `purge_after` 与 `purge_after_epoch`（`trashed_at_epoch` 缺失的旧行用 `trashed_at` 解析后补齐），返回 `RetentionPolicy`。相同值重复设置幂等（不改 `updated_at`、不写审计）；实际变化时写审计 `admin.retention.set`（detail 含前后秒数与受影响资产数）。新期限可长于或短于原期限；缩短后已到期的资产会在后续保留任务或 `admin.maintenance.gc` 中被清除。
+- `admin.retention.purge`：参数 `{ dry_run?: bool, items: [{asset_id, expected_version?}] }`（1–100 项）；管理员显式提前清除，允许 `active` 或 `trashed` 资产。逐项：不存在/已清除 → `not_found`（`purged` 附 `asset_purged`）；`expected_version` 不符 → `stale_version`；`dry_run = true` → `status = "would_purge"`、`applied = false`、`changed = true`、`lifecycle` 为当前状态；正式执行 → 标记 `lifecycle = "purged"`，清除回收站时间字段，删除集合成员关系（不产生元数据修订），写审计 `admin.retention.purge`（detail `{asset_id, previous_lifecycle, purge_after?}`）、outbox `derived.lifecycle_stats`、事件 `asset.purged`（含 `asset_id`、`reason = "admin_purge"`），递增 `index_generation`。事务提交后执行与 `admin.maintenance.gc` 相同的物理 GC（`min_age_seconds = 0`），仍按 §7.2 核对所有有效引用与保留条件后才删除 Blob 字节与元数据行。
+- 结果 `PurgeBatchResult { dry_run, items: [{asset_id, ok, error?, applied, changed, status: "purged" | "would_purge" | "failed", lifecycle?}], success_count, failure_count, status }`；顶层 `status` 取 `succeeded`/`partial`/`failed`。
+
+```json
+{"protocol_version":"1","id":"r52","ok":true,"result":{"trash_retention_seconds":604800}}
+```
+
+```json
+{"protocol_version":"1","id":"r53","ok":true,"result":{"dry_run":false,"items":[{"asset_id":"018f4c2a-0000-7000-8000-000000000001","ok":true,"applied":true,"changed":true,"status":"purged","lifecycle":{"status":"purged"}}],"success_count":1,"failure_count":0,"status":"succeeded"}}
+```
+
 ## 9. 帧结构、样本与预览指纹
 
 ### 9.1 网格、帧键、显式帧与 manifest
@@ -1221,6 +1315,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
     name?: string;                      // 显示名；省略取 source 文件名
   }];                                   // 按角色在 files[] 中出现的顺序分配 0 起始 ordinal
   metadata?: MetadataFields;            // 仅导入 manifest：title/summary/description/category/series/applicable_scenes/avoid_scenes/notes/tags
+  placement?: Placement;                // 导入 manifest：规范化库内位置路径，省略默认 `/`（上传导入默认会话目标位置）
   frame_structure?: FrameStructureSpec; // 省略默认 { mode: "single" }
 }
 ```
@@ -1515,6 +1610,7 @@ type ExportManifestItem = {
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.19 | 2026-12-19 | 阶段 3.1 内容与生命周期：schema v12（受控上传会话 `upload_sessions`/`upload_files`、`assets.trashed_at_epoch`、草稿来源 `root`/`upload`、`settings.trash_retention_seconds`）。新增 `assets.frame_structure.detect`（同级图集描述优先 + 透明投影/间隙/周期性候选 + single 回退）、`assets.set_frame_structure`（预演 diff 与新版本 `structure_update`）、`assets.move`（批量位置更新、命名/路径冲突、并发 `expected_placement`、位置事件）、`assets.restore_version`（历史版本恢复为新 `restore` 版本）与 `admin.upload_session.*`（绑定会话/目标的一次性分块上传、封存、取消与清理）；`admin.retention.get/set/purge`（保留期限调整重算与管理员提前清除/审计）；`assets.import.plan` 支持 `upload_id`、`placement`、预览底色/列数并把上传草稿绑定来源；`assets.import.commit` 消耗上传会话；`assets.replace_content` 支持 `upload_id` 与 `reuse_frame_structure` 逐帧校验；`assets.restore` 支持恢复位置冲突检查与可选 `placement`，`assets.trash`/`restore` 区分已清除条目并安排派生刷新；`asset.moved` 事件。 |
 | v0.18 | 2026-12-19 | 阶段 2 元数据写工具：schema v11（集合与成员、字段策略、资产关系、标签晋升记录、晋升策略设置）。`assets.update_metadata` 增加仅补缺失模式 `fill_missing`、显式整体原子 `atomic`、字段策略（`out_of_scope`/`field_restricted`）、AI 主体的人工值保护（`conflict`/`human_value_protected`）、标签归一化、资产关系 `relations_add/remove`、字段来源复核状态与 `skipped_fields`。新增 `assets.revert_metadata`、`assets.review_metadata`、`collections.list`、`collections.update`（成员变化推进资产元数据修订）、`admin.field_policy.*`、`admin.tag_promotion.*`（自动晋升、换版失效与按批回滚）、`admin.controlled_terms.*`、`admin.audit.read` 与 `jobs.list`。`assets.get` 增加 `include_suggestions` 并返回 `relations`/`collections`；`assets.search` 增加 `collection_ids`、`series` 过滤与缺失字段键集翻页，卡片携带 `series`/`relations`；`facets.list` 增加 `series`、`collection` 与 `completeness`；分析批次与 `analysis.coverage` 支持按集合限定范围，覆盖率增加 `authoritative_tags`；新增 5 种事件类型。 |
 | v0.17 | 2026-12-19 | 增加完整主文件名优先的本地词法查找。检索返回前复核会话及目录，按播放顺序对齐帧卡编号、阶段和方向，按段解析模型编号，按序列和帧限定 OCR 证据，视觉候选合并近似副本并严格执行资产级 Top-K。增加可选的读时多模态重排能力和按资产类型预演、提交分析批次。合并批次时复核实际范围及工作单元。 |
 | v0.16 | 2026-12-18 | 提前固定阶段 3.2 导出清单契约（§9.4 `ExportManifest` v1）：版本化 `schema`、批量 `items[]`、来源资产/版本引用、完整 `source_files`（`role`/`ordinal`/哈希/尺寸与顺序）、规范化 FrameMap（源矩形、裁边、旋转、逻辑尺寸、pivot、空帧、`pixel_sha256`、无序列上下文指纹）、Sequence 播放顺序/重复帧/空帧/FPS 或逐帧时长/`playback` 起始时间与序列上下文指纹、处理器及版本/参数/实际外部工具版本、输出文件顺序/相对路径/大小/产物哈希及其来源引用；规定规范化 JSON 字节与 `manifest_sha256`、Core 核验后先发布产物再以清单作为完成标记的原子发布流程、交付记录与清单的职责分离、v1 兼容扩展规则。阶段 3.2 实现导出方法时引用本节。 |
