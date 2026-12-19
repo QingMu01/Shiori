@@ -5,6 +5,7 @@ import Badge from "../components/Badge.vue";
 import DraftPreviewPanel from "../components/DraftPreviewPanel.vue";
 import ErrorNotice from "../components/ErrorNotice.vue";
 import JsonDetails from "../components/JsonDetails.vue";
+import PlaybackStage from "../components/PlaybackStage.vue";
 import { api } from "../core/api.ts";
 import { formatBytes, formatDuration, formatTime, shortId } from "../core/format.ts";
 import {
@@ -31,6 +32,7 @@ import {
   defaultImportManifestForm,
   type ImportManifestForm,
 } from "../core/import.ts";
+import { playbackProgress } from "../core/playbackStage.ts";
 import {
   ASSET_CLASS_LABELS,
   BACKGROUND_LABELS,
@@ -331,7 +333,11 @@ const defaultSequence = computed(() => {
   const current = draft.value;
   if (!current || current.sequences.length === 0) return null;
   const name = current.frame_structure_summary.default_sequence;
-  return current.sequences.find((sequence) => sequence.name === name) ?? current.sequences[0] ?? null;
+  if (name) {
+    const matched = current.sequences.find((sequence) => sequence.name === name);
+    if (matched) return matched;
+  }
+  return current.sequences.find((sequence) => sequence.name === "default") ?? current.sequences[0] ?? null;
 });
 const timeline = computed<PlaybackStep[]>(() =>
   defaultSequence.value ? playbackTimeline(defaultSequence.value) : [],
@@ -365,6 +371,9 @@ const elapsedDisplay = computed(() => {
   if (total <= 0) return 0;
   return loopPlayback.value ? elapsedMs.value % total : Math.min(elapsedMs.value, total);
 });
+const playbackProgressValue = computed(
+  () => playbackProgress(elapsedMs.value, totalDurationMs.value, loopPlayback.value) * 100,
+);
 
 function stopPlayback(): void {
   playing.value = false;
@@ -413,6 +422,11 @@ function seekTo(step: PlaybackStep): void {
   stopPlayback();
   elapsedMs.value = step.start_ms;
 }
+
+// A new draft or default sequence restarts the stage at its first frame.
+watch([draftId, () => defaultSequence.value?.name ?? ""], () => {
+  resetPlayback();
+});
 
 // --- commit and job polling --------------------------------------------------
 
@@ -1032,28 +1046,50 @@ watch(
                 </div>
               </div>
 
-              <div v-if="timeline.length > 0" class="flex flex-wrap items-center gap-2 text-sm">
-                <span class="font-medium">播放预览</span>
-                <button type="button" class="btn btn-xs" @click="togglePlayback">{{ playing ? "暂停" : "播放" }}</button>
-                <button type="button" class="btn btn-ghost btn-xs" @click="resetPlayback">重置</button>
-                <Badge :text="loopPlayback ? '循环' : '单次'" :tone="loopPlayback ? 'info' : 'ghost'" />
-                <span class="text-xs tabular-nums">{{ formatDuration(elapsedDisplay) }} / {{ formatDuration(totalDurationMs) }}</span>
-                <span v-if="activeStep" class="text-xs">
-                  当前第 {{ activeLabel }} 帧 · <span class="font-mono">{{ activeStep.frame_key }}</span>
-                </span>
-              </div>
-              <div v-if="timeline.length > 0" class="flex flex-wrap gap-1">
-                <button
-                  v-for="step in timeline"
-                  :key="step.position"
-                  type="button"
-                  class="btn btn-xs"
-                  :class="activeStep?.position === step.position ? 'btn-primary' : 'btn-ghost'"
-                  :title="`${formatDuration(step.start_ms)} · ${step.frame_key}`"
-                  @click="seekTo(step)"
-                >
-                  {{ filmstripPreview?.frames[step.position]?.label ?? step.position + 1 }} · {{ step.frame_key }}
-                </button>
+              <div
+                v-if="timeline.length > 0"
+                class="grid gap-3 lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)]"
+              >
+                <PlaybackStage
+                  :previews="draft.draft_previews"
+                  :position="activePosition"
+                  :frame-key="activeKey"
+                  :frame-label="activeLabel"
+                  :playing="playing"
+                />
+                <div class="flex flex-col gap-2">
+                  <div class="flex flex-wrap items-center gap-2 text-sm">
+                    <span class="font-medium">播放预览</span>
+                    <button type="button" class="btn btn-xs" @click="togglePlayback">{{ playing ? "暂停" : "播放" }}</button>
+                    <button type="button" class="btn btn-ghost btn-xs" @click="resetPlayback">重置</button>
+                    <Badge :text="loopPlayback ? '循环' : '单次'" :tone="loopPlayback ? 'info' : 'ghost'" />
+                    <span class="text-xs tabular-nums">{{ formatDuration(elapsedDisplay) }} / {{ formatDuration(totalDurationMs) }}</span>
+                    <span v-if="activeStep" class="text-xs">
+                      当前第 {{ activeLabel }} 帧 · <span class="font-mono">{{ activeStep.frame_key }}</span>
+                    </span>
+                  </div>
+                  <progress
+                    class="progress progress-primary h-1.5 w-full"
+                    :value="playbackProgressValue"
+                    max="100"
+                  ></progress>
+                  <div class="flex flex-wrap gap-1">
+                    <button
+                      v-for="step in timeline"
+                      :key="step.position"
+                      type="button"
+                      class="btn btn-xs"
+                      :class="activeStep?.position === step.position ? 'btn-primary' : 'btn-ghost'"
+                      :title="`${formatDuration(step.start_ms)} · ${step.frame_key}`"
+                      @click="seekTo(step)"
+                    >
+                      {{ filmstripPreview?.frames[step.position]?.label ?? step.position + 1 }} · {{ step.frame_key }}
+                    </button>
+                  </div>
+                  <div class="text-xs text-base-content/60">
+                    槽位图、帧条与表格会同步高亮当前帧；舞台固定位置显示当前播放帧，点击帧按钮可定位。
+                  </div>
+                </div>
               </div>
 
               <div class="grid gap-3" :class="draft.draft_previews.length > 1 ? 'xl:grid-cols-2' : ''">

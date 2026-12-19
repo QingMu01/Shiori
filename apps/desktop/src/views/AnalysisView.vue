@@ -7,6 +7,7 @@ import ErrorNotice from "../components/ErrorNotice.vue";
 import FractionBar from "../components/FractionBar.vue";
 import JsonDetails from "../components/JsonDetails.vue";
 import { useLoader } from "../composables/useLoader.ts";
+import { hasRetryableFailures, retryFailedHint } from "../core/analysis.ts";
 import { api } from "../core/api.ts";
 import { formatCents, formatNumber, formatTime, shortId } from "../core/format.ts";
 import {
@@ -257,7 +258,15 @@ watch(
                 <span class="font-medium">{{ label(TASK_KIND_LABELS, task.task_kind) }}</span>
                 <Badge v-if="policyByKind[task.task_kind]" :text="`${policyByKind[task.task_kind]?.enabled ? '已启用' : '未启用'} · ${label(TRIGGER_LABELS, policyByKind[task.task_kind]?.trigger ?? '')}`" tone="ghost" />
                 <button type="button" class="btn btn-outline btn-xs ml-auto" @click="preset(task.task_kind, false)">预演该任务</button>
-                <button type="button" class="btn btn-outline btn-xs" :disabled="task.failed_assets === 0" @click="preset(task.task_kind, true)">重试失败项</button>
+                <button
+                  type="button"
+                  class="btn btn-outline btn-xs"
+                  :disabled="!hasRetryableFailures(task)"
+                  :title="retryFailedHint(task)"
+                  @click="preset(task.task_kind, true)"
+                >
+                  重试失败项
+                </button>
               </div>
               <FractionBar :numerator="task.covered_assets" :denominator="coverage.total_active" label="已覆盖" />
               <div class="mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5 text-xs sm:grid-cols-3">
