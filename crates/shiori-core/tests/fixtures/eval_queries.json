@@ -1,11 +1,96 @@
 {
   "version": 1,
-  "description": "Frozen retrieval evaluation set for synthetic neutral and named assets (see docs/reports/v1-retrieval-eval.md).",
+  "description": "Frozen retrieval evaluation set for synthetic neutral and named assets (see docs/reports/v1-retrieval-eval.md). Includes frozen source-file and pixel digests to prevent generator/fixture drift.",
   "assets": [
     {
       "key": "n_gray_up_bottom",
       "group": "neutral",
       "summary": "gray-white upward burst anchored at bottom; 7 frames, 12fps, once, transparent",
+      "relative_path": "neutral/n01.png",
+      "source_sha256": "76cdfaa6cb0d30ce6513d01c1d194043a7ac6ccb77ae94a5916fe680d368d3f7",
+      "source_size_bytes": 1867,
+      "source_width": 448,
+      "source_height": 64,
+      "pixel_sha256": "2367dd0756f7fffd8053a43df1e1e82bd727c90647adf68f41877589fb294f82",
+      "frames": [
+        {
+          "empty": false,
+          "key": "f00",
+          "pixel_sha256": "81eac616a61b88b8f808d091dc27c6d420b3226b3ac362227776821b4bb54d21",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 0,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f01",
+          "pixel_sha256": "fa4b118dda98cb6843ca4ada15b77badb8cf451a45c8a682fc5342b97f293f53",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 64,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f02",
+          "pixel_sha256": "a65f2dc4f3dcc876dcf605a0e9bd78755b7813d8c0007d85535a04ec9f4b4c69",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 128,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f03",
+          "pixel_sha256": "5bc18a5eaca2f06bac8860332e5635019416cbb9f183c729d642cee2a3cfb790",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 192,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f04",
+          "pixel_sha256": "016c049bdfc3856158d83adc40255d8ba0453d2e3fca0afdbb589b153ae8ef5e",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 256,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f05",
+          "pixel_sha256": "387034c6ed16b42bb34a0fc3da13dacb7c82da88ea5139115c880112f530995c",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 320,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f06",
+          "pixel_sha256": "8afdd4effb339a3cd4c61edb73a30412a623f083d7a4337727eb6d60402481dd",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 384,
+            "y": 0
+          }
+        }
+      ],
       "metadata": {},
       "structure": {
         "mode": "grid",
@@ -18,6 +103,91 @@
       "key": "n_red_up",
       "group": "neutral",
       "summary": "red upward burst; color distractor",
+      "relative_path": "neutral/n02.png",
+      "source_sha256": "9657e41bd615b33b6276d001db7abbeec72bdab62d9e909586c1609b615af4b2",
+      "source_size_bytes": 2057,
+      "source_width": 448,
+      "source_height": 64,
+      "pixel_sha256": "348ffd7ffbddede33a0c49d394098394ccf0f4677ca38e428269578c4e45cf12",
+      "frames": [
+        {
+          "empty": false,
+          "key": "f00",
+          "pixel_sha256": "ffcb58155bbcfb353825a91b6abbf06ecdcb086f0e4de48b42f9dd92b02431f5",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 0,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f01",
+          "pixel_sha256": "7b4b8e2872ef4a3e0c166fff08e89b50f5b737aaf45e33558f955183c4ce466b",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 64,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f02",
+          "pixel_sha256": "2ec87671b270e7f3267f577e826935a3f687b5861293b1de1fd43cdce20bc6b9",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 128,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f03",
+          "pixel_sha256": "19db14209c5aa9464bed79f4b6c4596a2901a09c56b87f4b9269409f9e95aa49",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 192,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f04",
+          "pixel_sha256": "ca03cfbaa30d8218fc43a7f8fcc8af89afaf4218bdcb2c95bc0be55357678c8b",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 256,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f05",
+          "pixel_sha256": "5f17f5b194ed9267d2bb129449c5241be36ba75b7dd4336d68a242e63ed3825d",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 320,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f06",
+          "pixel_sha256": "b93261ac33d9205f7c0938cd494737113afac3335f39668409f3e71f3473ec5c",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 384,
+            "y": 0
+          }
+        }
+      ],
       "metadata": {},
       "structure": {
         "mode": "grid",
@@ -30,6 +200,91 @@
       "key": "n_blue_up",
       "group": "neutral",
       "summary": "blue upward burst; color distractor",
+      "relative_path": "neutral/n03.png",
+      "source_sha256": "c6f71093280a05f515abdea0a52d5443232613843f25a5243788986f11edf2d0",
+      "source_size_bytes": 2057,
+      "source_width": 448,
+      "source_height": 64,
+      "pixel_sha256": "a351c26f80269c47eb5ecc9a4804db6263bb79dbf24f1a2f5fa0ea35f8620417",
+      "frames": [
+        {
+          "empty": false,
+          "key": "f00",
+          "pixel_sha256": "2b613aece2c3bd12faa8ee4ba0602dd8d7c98a885473f39281d53432da03e716",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 0,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f01",
+          "pixel_sha256": "2b6c2299b3688b2021b0a944dba3be526c1c50552f746ef5fe276e39e7c9fe44",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 64,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f02",
+          "pixel_sha256": "dd37776ec9118f670a89d1d679e6e63252f058c08362e782f7550cb3176e05a0",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 128,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f03",
+          "pixel_sha256": "de2e6066921c28f0aea1421f857353e2a89e7aa3386cc184e3d32d9a80367f83",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 192,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f04",
+          "pixel_sha256": "9f6bc30b05090cf977b53ea2c4bb7a6d041ba6b5caaf63e7242d96efd7047059",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 256,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f05",
+          "pixel_sha256": "4cd02543831a7b83244ef3955d2e8f2c43eaaa4cb60fc47475f1f205e64d8dcf",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 320,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f06",
+          "pixel_sha256": "4536a6165275de4c3cf7cdcb1209e4a2c8188fbab8eb004d075524ea4d15ae33",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 384,
+            "y": 0
+          }
+        }
+      ],
       "metadata": {},
       "structure": {
         "mode": "grid",
@@ -42,6 +297,91 @@
       "key": "n_gray_down",
       "group": "neutral",
       "summary": "gray-white downward burst; direction distractor",
+      "relative_path": "neutral/n04.png",
+      "source_sha256": "da725bc429f4419ddb33284d348a3bd93179ed0364fc0b5676fd698f4c708694",
+      "source_size_bytes": 1867,
+      "source_width": 448,
+      "source_height": 64,
+      "pixel_sha256": "9095f703e3b58634ee76d483c8e6a479e4fadb4b8e2f32e82eff6bf69d214191",
+      "frames": [
+        {
+          "empty": false,
+          "key": "f00",
+          "pixel_sha256": "8afdd4effb339a3cd4c61edb73a30412a623f083d7a4337727eb6d60402481dd",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 0,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f01",
+          "pixel_sha256": "387034c6ed16b42bb34a0fc3da13dacb7c82da88ea5139115c880112f530995c",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 64,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f02",
+          "pixel_sha256": "016c049bdfc3856158d83adc40255d8ba0453d2e3fca0afdbb589b153ae8ef5e",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 128,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f03",
+          "pixel_sha256": "5bc18a5eaca2f06bac8860332e5635019416cbb9f183c729d642cee2a3cfb790",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 192,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f04",
+          "pixel_sha256": "a65f2dc4f3dcc876dcf605a0e9bd78755b7813d8c0007d85535a04ec9f4b4c69",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 256,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f05",
+          "pixel_sha256": "fa4b118dda98cb6843ca4ada15b77badb8cf451a45c8a682fc5342b97f293f53",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 320,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f06",
+          "pixel_sha256": "81eac616a61b88b8f808d091dc27c6d420b3226b3ac362227776821b4bb54d21",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 384,
+            "y": 0
+          }
+        }
+      ],
       "metadata": {},
       "structure": {
         "mode": "grid",
@@ -54,6 +394,91 @@
       "key": "n_gray_up_top",
       "group": "neutral",
       "summary": "gray-white upward burst anchored at top; position distractor",
+      "relative_path": "neutral/n05.png",
+      "source_sha256": "dac147beb8f3cf346fa8b54660c0fc5e19089317d69f808ffdd5d1ce1a959dc7",
+      "source_size_bytes": 1839,
+      "source_width": 448,
+      "source_height": 64,
+      "pixel_sha256": "5fb70a6114e6e983df6b66b241df167611b7e250ee22c3c16586bd863cec9852",
+      "frames": [
+        {
+          "empty": false,
+          "key": "f00",
+          "pixel_sha256": "093a0999ac9e87c7663355dc2472ca0dc43d53f9bdc20b3cb7dd155ccfc98e27",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 0,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f01",
+          "pixel_sha256": "55fa2e2b8f9d93f6828fe4a058b06f483e60399b48847d33b92cbd0b18af580f",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 64,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f02",
+          "pixel_sha256": "8da568e61e775dac0a943caa061a6f57b38a70d5c539eabcc2ff514d99af3c79",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 128,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f03",
+          "pixel_sha256": "ff800fdf711e30bc7b7aea65499184eee375f000734e12bf7fc68a7ae2bd0435",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 192,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f04",
+          "pixel_sha256": "c5d4a68293478a9825bacd4ed8b55f48c02f11cf48011f2776e07767f7b2c2d1",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 256,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f05",
+          "pixel_sha256": "3fd0ece030b3bd9f1dd13e9e8c774c6c6f3a24bdb7f90fcf83cb3be58bdd8a1b",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 320,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f06",
+          "pixel_sha256": "be245f3f249a4b9e4ab4ffbab0339fe3d9b410411caf3fc063bb51ba85f2040b",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 384,
+            "y": 0
+          }
+        }
+      ],
       "metadata": {},
       "structure": {
         "mode": "grid",
@@ -66,6 +491,102 @@
       "key": "n_gray_up_8f_loop",
       "group": "neutral",
       "summary": "gray-white upward burst 8 frames looping; timing distractor",
+      "relative_path": "neutral/n06.png",
+      "source_sha256": "f6a8b5cc27d69d83061ad1dfe853294a0ff91f65519124aacf27199554c1b7d6",
+      "source_size_bytes": 2160,
+      "source_width": 512,
+      "source_height": 64,
+      "pixel_sha256": "5e1ee60eaf2d271edbfe3e532a41dfc6ff8e8460e2c593132b214c4f4804483e",
+      "frames": [
+        {
+          "empty": false,
+          "key": "f00",
+          "pixel_sha256": "81eac616a61b88b8f808d091dc27c6d420b3226b3ac362227776821b4bb54d21",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 0,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f01",
+          "pixel_sha256": "64b00ca39157baf8a12edabaf137f42cbaa5439bf3419a9184392c512b8d5d28",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 64,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f02",
+          "pixel_sha256": "4c5e2584b7354b00097af8960e4c64a4c0eefba425e7b21547d3a578c1762bc1",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 128,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f03",
+          "pixel_sha256": "ba3e90699374429f85001fa416d05406dfcdce187ac9c9ded6cba7d7d5c6549e",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 192,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f04",
+          "pixel_sha256": "b14390ed6a6301fef36b42bdc7090721951d90e87da4e83b117c883e72fff56f",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 256,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f05",
+          "pixel_sha256": "2a9f1576ce8263bdda0c2f611265bd6cb001c3325740757ab33743f5005de3ec",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 320,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f06",
+          "pixel_sha256": "0a065bc02380f191145c5c2b1b1c60db7d585080712b4ebe8bd7ca58419633b4",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 384,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f07",
+          "pixel_sha256": "8afdd4effb339a3cd4c61edb73a30412a623f083d7a4337727eb6d60402481dd",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 448,
+            "y": 0
+          }
+        }
+      ],
       "metadata": {},
       "structure": {
         "mode": "grid",
@@ -78,6 +599,91 @@
       "key": "n_gray_up_24fps",
       "group": "neutral",
       "summary": "gray-white upward burst 24fps; timing distractor",
+      "relative_path": "neutral/n07.png",
+      "source_sha256": "76cdfaa6cb0d30ce6513d01c1d194043a7ac6ccb77ae94a5916fe680d368d3f7",
+      "source_size_bytes": 1867,
+      "source_width": 448,
+      "source_height": 64,
+      "pixel_sha256": "2367dd0756f7fffd8053a43df1e1e82bd727c90647adf68f41877589fb294f82",
+      "frames": [
+        {
+          "empty": false,
+          "key": "f00",
+          "pixel_sha256": "81eac616a61b88b8f808d091dc27c6d420b3226b3ac362227776821b4bb54d21",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 0,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f01",
+          "pixel_sha256": "fa4b118dda98cb6843ca4ada15b77badb8cf451a45c8a682fc5342b97f293f53",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 64,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f02",
+          "pixel_sha256": "a65f2dc4f3dcc876dcf605a0e9bd78755b7813d8c0007d85535a04ec9f4b4c69",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 128,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f03",
+          "pixel_sha256": "5bc18a5eaca2f06bac8860332e5635019416cbb9f183c729d642cee2a3cfb790",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 192,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f04",
+          "pixel_sha256": "016c049bdfc3856158d83adc40255d8ba0453d2e3fca0afdbb589b153ae8ef5e",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 256,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f05",
+          "pixel_sha256": "387034c6ed16b42bb34a0fc3da13dacb7c82da88ea5139115c880112f530995c",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 320,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f06",
+          "pixel_sha256": "8afdd4effb339a3cd4c61edb73a30412a623f083d7a4337727eb6d60402481dd",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 384,
+            "y": 0
+          }
+        }
+      ],
       "metadata": {},
       "structure": {
         "mode": "grid",
@@ -90,6 +696,25 @@
       "key": "n_opaque_static",
       "group": "neutral",
       "summary": "opaque gray-white static image; opacity/timing distractor",
+      "relative_path": "neutral/n08.png",
+      "source_sha256": "df703493c3efe3595a675b21822687d47b6a9c978406912f66ba05cb2dd3742d",
+      "source_size_bytes": 9523,
+      "source_width": 64,
+      "source_height": 64,
+      "pixel_sha256": "e268343b3457eced3d17f0218a4832e9eae6639cc7e1bef9b9c35713637b3f20",
+      "frames": [
+        {
+          "empty": false,
+          "key": "f00",
+          "pixel_sha256": "e268343b3457eced3d17f0218a4832e9eae6639cc7e1bef9b9c35713637b3f20",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 0,
+            "y": 0
+          }
+        }
+      ],
       "metadata": {},
       "structure": {
         "mode": "single",
@@ -102,6 +727,91 @@
       "key": "named_upward",
       "group": "named",
       "summary": "向上爆发 named gray-white upward burst",
+      "relative_path": "named/upward_burst.png",
+      "source_sha256": "76cdfaa6cb0d30ce6513d01c1d194043a7ac6ccb77ae94a5916fe680d368d3f7",
+      "source_size_bytes": 1867,
+      "source_width": 448,
+      "source_height": 64,
+      "pixel_sha256": "2367dd0756f7fffd8053a43df1e1e82bd727c90647adf68f41877589fb294f82",
+      "frames": [
+        {
+          "empty": false,
+          "key": "f00",
+          "pixel_sha256": "81eac616a61b88b8f808d091dc27c6d420b3226b3ac362227776821b4bb54d21",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 0,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f01",
+          "pixel_sha256": "fa4b118dda98cb6843ca4ada15b77badb8cf451a45c8a682fc5342b97f293f53",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 64,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f02",
+          "pixel_sha256": "a65f2dc4f3dcc876dcf605a0e9bd78755b7813d8c0007d85535a04ec9f4b4c69",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 128,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f03",
+          "pixel_sha256": "5bc18a5eaca2f06bac8860332e5635019416cbb9f183c729d642cee2a3cfb790",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 192,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f04",
+          "pixel_sha256": "016c049bdfc3856158d83adc40255d8ba0453d2e3fca0afdbb589b153ae8ef5e",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 256,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f05",
+          "pixel_sha256": "387034c6ed16b42bb34a0fc3da13dacb7c82da88ea5139115c880112f530995c",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 320,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f06",
+          "pixel_sha256": "8afdd4effb339a3cd4c61edb73a30412a623f083d7a4337727eb6d60402481dd",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 384,
+            "y": 0
+          }
+        }
+      ],
       "metadata": {
         "title": "向上爆发",
         "summary": "灰白能量向上爆发特效，适合角色脚下",
@@ -123,6 +833,58 @@
       "key": "named_en",
       "group": "named",
       "summary": "Upward Burst named gray-white upward burst",
+      "relative_path": "named/upward_burst_en.png",
+      "source_sha256": "ba3c703404546c9c1de588726de4b0ba56afe69e192bc3b29044798011c9cfd3",
+      "source_size_bytes": 1043,
+      "source_width": 256,
+      "source_height": 64,
+      "pixel_sha256": "b8fbee809c3f225a48ea170571e06d0da328237dacdbf7482b3db066356d880d",
+      "frames": [
+        {
+          "empty": false,
+          "key": "f00",
+          "pixel_sha256": "81eac616a61b88b8f808d091dc27c6d420b3226b3ac362227776821b4bb54d21",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 0,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f01",
+          "pixel_sha256": "0215b61d6bb9ef45c5a87778b973b41e926764a8138365643e2e2563971f407f",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 64,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f02",
+          "pixel_sha256": "21864556b96e4d5bb6f8a6c4fbdeb500f81fd5417a2698122821dfe2947f102e",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 128,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f03",
+          "pixel_sha256": "8afdd4effb339a3cd4c61edb73a30412a623f083d7a4337727eb6d60402481dd",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 192,
+            "y": 0
+          }
+        }
+      ],
       "metadata": {
         "title": "Upward Burst",
         "summary": "Gray white upward burst effect",
@@ -144,6 +906,58 @@
       "key": "named_red",
       "group": "named",
       "summary": "赤红下坠 named red downward burst",
+      "relative_path": "named/crimson_fall.png",
+      "source_sha256": "858548e4e978e88f2fa72193430895ca0c51d35687d7309d25daa86f480c79cc",
+      "source_size_bytes": 1127,
+      "source_width": 256,
+      "source_height": 64,
+      "pixel_sha256": "08370c404a448284f9b9dfc2508c99d3feee66ca3bd0e037a34bd3822e12bc04",
+      "frames": [
+        {
+          "empty": false,
+          "key": "f00",
+          "pixel_sha256": "b93261ac33d9205f7c0938cd494737113afac3335f39668409f3e71f3473ec5c",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 0,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f01",
+          "pixel_sha256": "aba757459b88a92276753dd2560c55c1dda6d12f6afb067296259a9c31dad48d",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 64,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f02",
+          "pixel_sha256": "c66e419fab4082566d678e487342b04960ab523dc4ee62b6661cdda236178912",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 128,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f03",
+          "pixel_sha256": "ffcb58155bbcfb353825a91b6abbf06ecdcb086f0e4de48b42f9dd92b02431f5",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 192,
+            "y": 0
+          }
+        }
+      ],
       "metadata": {
         "title": "赤红下坠",
         "summary": "红色向下坠落爆发",
@@ -165,6 +979,58 @@
       "key": "named_series",
       "group": "named",
       "summary": "星火系列 named blue asset",
+      "relative_path": "named/starlight.png",
+      "source_sha256": "63afb4eb929e6d371e073d776148db11e1ee02411b2934db1fcace41407e36ca",
+      "source_size_bytes": 1127,
+      "source_width": 256,
+      "source_height": 64,
+      "pixel_sha256": "18d7b78aa854a7daaf7c44c6e44747af5c29b3358b68d28cfc6c8079270af696",
+      "frames": [
+        {
+          "empty": false,
+          "key": "f00",
+          "pixel_sha256": "2b613aece2c3bd12faa8ee4ba0602dd8d7c98a885473f39281d53432da03e716",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 0,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f01",
+          "pixel_sha256": "9a1f77ad18afdee18b178fdb8d82a8254d0baae8cd59103c1fb57334f0c95fbc",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 64,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f02",
+          "pixel_sha256": "52160069e7c392f6b0f5436aaf6da514e7310ebde129001e66ee2a6857daeaf0",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 128,
+            "y": 0
+          }
+        },
+        {
+          "empty": false,
+          "key": "f03",
+          "pixel_sha256": "4536a6165275de4c3cf7cdcb1209e4a2c8188fbab8eb004d075524ea4d15ae33",
+          "rect": {
+            "height": 64,
+            "width": 64,
+            "x": 192,
+            "y": 0
+          }
+        }
+      ],
       "metadata": {
         "title": "星火",
         "description": "星火系列蓝色特效",

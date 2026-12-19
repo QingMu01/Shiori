@@ -3170,3 +3170,330 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
 
     proc.stop();
 }
+
+#[test]
+fn same_frame_map_sequences_reverse_and_interleaved_are_independent() {
+    let workspace = make_workspace();
+    samples::write_sample_tree(&workspace.root).expect("write samples");
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let root_id = add_root(&mut admin, &workspace.root);
+    let spec = FrameStructureSpec {
+        mode: FrameStructureMode::Grid,
+        grid: Some(samples::grid_spec()),
+        empty_keys: Some(vec![samples::ATLAS_EMPTY_KEY.to_string()]),
+        frames: None,
+        sequences: Some(vec![
+            SequenceSpec {
+                name: "default".to_string(),
+                frames: vec![
+                    "f04".to_string(),
+                    "f00".to_string(),
+                    "f05".to_string(),
+                    "f01".to_string(),
+                ],
+                fps: Some(10.0),
+                frame_durations_ms: None,
+                loop_play: false,
+                pivot: None,
+            },
+            SequenceSpec {
+                name: "reverse".to_string(),
+                frames: vec![
+                    "f06".to_string(),
+                    "f05".to_string(),
+                    "f04".to_string(),
+                    "f03".to_string(),
+                    "f02".to_string(),
+                    "f01".to_string(),
+                    "f00".to_string(),
+                ],
+                fps: None,
+                frame_durations_ms: Some(vec![100, 150, 200, 250, 300, 350, 400]),
+                loop_play: true,
+                pivot: None,
+            },
+        ]),
+    };
+    let item = ImportManifestItem {
+        source: "a/upward_burst.png".to_string(),
+        files: None,
+        metadata: Some(MetadataFields {
+            title: Some("序列方向测试".to_string()),
+            ..MetadataFields::default()
+        }),
+        frame_structure: Some(spec),
+    };
+    let plan = admin
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id,
+                manifest: ImportManifest { items: vec![item] },
+            },
+            None,
+        )
+        .expect("sequence plan");
+    assert_eq!(plan.success_count, 1, "{:?}", plan.items[0].error);
+    let job_id = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: plan.draft_id,
+            },
+            None,
+        )
+        .expect("commit")
+        .job_id;
+    let job = wait_job(&mut admin, &job_id);
+    let JobResult::ImportCommit(result) = job.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
+    let asset_id = result.items[0].asset_id.clone().unwrap();
+    let asset = admin
+        .assets_get(&AssetsGetParams {
+            items: vec![AssetGetRequest {
+                asset_id: asset_id.clone(),
+                version_id: None,
+            }],
+        })
+        .expect("assets.get")
+        .items[0]
+        .asset
+        .clone()
+        .unwrap();
+    let version_id = asset.version.version_id.clone();
+    let blob_sha = asset.version.technical_facts.sha256.clone();
+    assert_eq!(asset.version.sequences.len(), 2);
+    assert_eq!(asset.version.default_sequence.as_deref(), Some("default"));
+    assert_eq!(asset.version.frame_map.frames.len(), 8);
+
+    let atlas = samples::source_rgba(samples::SampleCode::A);
+    let frame_rect = |key: &str| -> Rect {
+        let index: u32 = key[1..].parse().expect("frame index");
+        Rect {
+            x: (index % 4) * 64,
+            y: (index / 4) * 64,
+            width: 64,
+            height: 64,
+        }
+    };
+    let frame_pixels = |key: &str| -> String { raw_crop_sha256(&atlas, 256, frame_rect(key)) };
+    let expected_fingerprint = |key: &str,
+                                sequence: &str,
+                                sequence_frames: &str,
+                                timing: &str,
+                                loop_text: &str|
+     -> String {
+        let rect = frame_rect(key);
+        let text = format!(
+            "shiori-frame-fingerprint-v1\n{blob_sha}\n{version_id}\n{key}\nx={};y={};width={};height={}\n{sequence}\n{sequence_frames}\n{timing}\n{loop_text}",
+            rect.x, rect.y, rect.width, rect.height
+        );
+        format!("fp1_{}", shiori_core::auth::sha256_hex(text.as_bytes()))
+    };
+
+    let default_filmstrip = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: Some(version_id.clone()),
+            kind: PreviewKind::Filmstrip,
+            sequence: None,
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("default interleaved filmstrip");
+    assert_eq!(default_filmstrip.sequence.as_deref(), Some("default"));
+    let default_order = ["f04", "f00", "f05", "f01"];
+    assert_eq!(default_filmstrip.frames.len(), default_order.len());
+    for (position, frame) in default_filmstrip.frames.iter().enumerate() {
+        let key = default_order[position];
+        assert_eq!(frame.index, position as u32);
+        assert_eq!(frame.label, position as u32 + 1);
+        assert_eq!(frame.frame_key, key);
+        assert_eq!(frame.source_rect, frame_rect(key));
+        assert_eq!(frame.time_ms, Some(position as f64 * 100.0));
+        assert_eq!(frame.pixel_sha256, frame_pixels(key));
+        assert_eq!(
+            frame.fingerprint,
+            expected_fingerprint(key, "default", "f04,f00,f05,f01", "10.000", "false"),
+            "fingerprint for default/{key}"
+        );
+    }
+    assert!(
+        default_filmstrip
+            .frames
+            .iter()
+            .all(|frame| !frame.empty && frame.source_file == Some(FileRole::Primary))
+    );
+    let default_explicit_param = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: Some(version_id.clone()),
+            kind: PreviewKind::Filmstrip,
+            sequence: Some("default".to_string()),
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("explicit default sequence filmstrip");
+    assert_eq!(
+        default_explicit_param.preview_id, default_filmstrip.preview_id,
+        "cache key must be identical for omitted and explicit default sequence"
+    );
+    assert_eq!(default_explicit_param.frames, default_filmstrip.frames);
+
+    let reverse_filmstrip = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: Some(version_id.clone()),
+            kind: PreviewKind::Filmstrip,
+            sequence: Some("reverse".to_string()),
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("reverse filmstrip");
+    assert_eq!(reverse_filmstrip.sequence.as_deref(), Some("reverse"));
+    assert_ne!(
+        reverse_filmstrip.preview_id, default_filmstrip.preview_id,
+        "sequence definition must be part of the cache key"
+    );
+    let reverse_order = ["f06", "f05", "f04", "f03", "f02", "f01", "f00"];
+    let reverse_times = [0.0, 100.0, 250.0, 450.0, 700.0, 1000.0, 1350.0];
+    assert_eq!(reverse_filmstrip.frames.len(), reverse_order.len());
+    for (position, frame) in reverse_filmstrip.frames.iter().enumerate() {
+        let key = reverse_order[position];
+        assert_eq!(frame.index, position as u32);
+        assert_eq!(frame.label, position as u32 + 1);
+        assert_eq!(frame.frame_key, key);
+        assert_eq!(frame.time_ms, Some(reverse_times[position]));
+        assert_eq!(frame.pixel_sha256, frame_pixels(key));
+        assert_eq!(
+            frame.fingerprint,
+            expected_fingerprint(
+                key,
+                "reverse",
+                "f06,f05,f04,f03,f02,f01,f00",
+                "ms=100,150,200,250,300,350,400",
+                "true"
+            ),
+            "fingerprint for reverse/{key}"
+        );
+    }
+    // Same frame key f04 shares pixels but not sequence fingerprint across sequences.
+    let default_f04 = default_filmstrip
+        .frames
+        .iter()
+        .find(|frame| frame.frame_key == "f04")
+        .expect("default f04");
+    let reverse_f04 = reverse_filmstrip
+        .frames
+        .iter()
+        .find(|frame| frame.frame_key == "f04")
+        .expect("reverse f04");
+    assert_eq!(default_f04.pixel_sha256, reverse_f04.pixel_sha256);
+    assert_ne!(default_f04.fingerprint, reverse_f04.fingerprint);
+    let reverse_again = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: Some(version_id.clone()),
+            kind: PreviewKind::Filmstrip,
+            sequence: Some("reverse".to_string()),
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("reverse filmstrip again");
+    assert_eq!(reverse_again.preview_id, reverse_filmstrip.preview_id);
+    assert_eq!(reverse_again.frames, reverse_filmstrip.frames);
+    let default_read = admin
+        .previews_read(&PreviewReadParams {
+            preview_id: default_filmstrip.preview_id.clone(),
+        })
+        .expect("read default filmstrip");
+    let reverse_read = admin
+        .previews_read(&PreviewReadParams {
+            preview_id: reverse_filmstrip.preview_id.clone(),
+        })
+        .expect("read reverse filmstrip");
+    assert_eq!(default_read.preview.sequence.as_deref(), Some("default"));
+    assert_eq!(reverse_read.preview.sequence.as_deref(), Some("reverse"));
+    assert_ne!(default_read.image_sha256, reverse_read.image_sha256);
+
+    // Frame-level search uses the selected sequence to drive playback position.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reverse_search = admin
+            .assets_search(&SearchParams {
+                query: None,
+                filters: SearchFilters {
+                    playback_frame_count: Some(7),
+                    loop_play: Some(true),
+                    ..SearchFilters::default()
+                },
+                limit: Some(50),
+                cursor: None,
+                preview: None,
+                result_level: Some(shiori_api::SearchResultLevel::Frame),
+            })
+            .expect("reverse frame search");
+        if reverse_search
+            .items
+            .iter()
+            .any(|card| card.asset_id == asset_id)
+        {
+            assert_eq!(reverse_search.items.len(), 4, "{reverse_search:?}");
+            let expected_keys = ["f06", "f04", "f02", "f00"];
+            let expected_times = [0.0, 250.0, 700.0, 1350.0];
+            let expected_indices = [6u32, 4, 2, 0];
+            for (position, card) in reverse_search.items.iter().enumerate() {
+                assert_eq!(card.asset_id, asset_id);
+                assert_eq!(card.sequence.as_deref(), Some("reverse"));
+                assert_eq!(card.matched_sequence.as_deref(), Some("reverse"));
+                assert_eq!(
+                    card.result_level,
+                    Some(shiori_api::SearchResultLevel::Frame)
+                );
+                assert_eq!(card.frame_key.as_deref(), Some(expected_keys[position]));
+                assert_eq!(
+                    card.time_ms,
+                    Some(expected_times[position]),
+                    "playback time for {}",
+                    expected_keys[position]
+                );
+                assert_eq!(card.frame_index, Some(expected_indices[position]));
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "search index did not update");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let default_search = admin
+        .assets_search(&SearchParams {
+            query: None,
+            filters: SearchFilters {
+                playback_frame_count: Some(4),
+                fps: Some(10.0),
+                loop_play: Some(false),
+                ..SearchFilters::default()
+            },
+            limit: Some(50),
+            cursor: None,
+            preview: None,
+            result_level: Some(shiori_api::SearchResultLevel::Frame),
+        })
+        .expect("default frame search");
+    assert_eq!(default_search.items.len(), 2, "{default_search:?}");
+    let expected_keys = ["f04", "f05"];
+    let expected_times = [0.0, 200.0];
+    let expected_indices = [4u32, 5];
+    for (position, card) in default_search.items.iter().enumerate() {
+        assert_eq!(card.asset_id, asset_id);
+        assert_eq!(card.sequence.as_deref(), Some("default"));
+        assert_eq!(card.matched_sequence.as_deref(), Some("default"));
+        assert_eq!(card.frame_key.as_deref(), Some(expected_keys[position]));
+        assert_eq!(card.time_ms, Some(expected_times[position]));
+        assert_eq!(card.frame_index, Some(expected_indices[position]));
+    }
+
+    proc.stop();
+}

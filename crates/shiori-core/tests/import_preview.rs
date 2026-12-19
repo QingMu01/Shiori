@@ -8,10 +8,10 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use shiori_api::{
     AddImportRootParams, ApiClient, AssetGetRequest, AssetsGetParams, CapabilityTier, ClientError,
-    ContentReadParams, ErrorCode, GetJobParams, ImportCommitParams, ImportManifest,
-    ImportPlanParams, IssueSessionParams, IssueSessionResult, JobResult, JobStatus,
-    PreviewBackground, PreviewKind, PreviewReadParams, PreviewsGetParams, PrincipalKind,
-    PrincipalRef,
+    ContentReadParams, ErrorCode, FrameStructureMode, FrameStructureSpec, GetJobParams,
+    ImportCommitParams, ImportManifest, ImportPlanParams, IssueSessionParams, IssueSessionResult,
+    JobResult, JobStatus, PreviewBackground, PreviewKind, PreviewReadParams, PreviewsGetParams,
+    PrincipalKind, PrincipalRef, SequenceSpec,
 };
 use shiori_core::samples::{self, SampleCode};
 use tempfile::TempDir;
@@ -2306,5 +2306,556 @@ fn poison_derived_outbox_does_not_block_later_entries_or_index_rebuild() {
             .iter()
             .any(|item| item["asset_id"].as_str() == Some(a_asset.as_str()))
     );
+    proc.stop();
+}
+
+#[test]
+fn non_default_named_sequence_previews_and_cache_keys() {
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let root_id = add_root(&mut admin, &samples_root);
+
+    let mut item = samples::sample_manifest_item(SampleCode::A);
+    item.frame_structure = Some(FrameStructureSpec {
+        mode: FrameStructureMode::Grid,
+        grid: Some(samples::grid_spec()),
+        empty_keys: Some(vec![samples::ATLAS_EMPTY_KEY.to_string()]),
+        frames: None,
+        sequences: Some(vec![
+            SequenceSpec {
+                name: "default".to_string(),
+                frames: samples::atlas_sequence_frames(false),
+                fps: Some(samples::ATLAS_FPS),
+                frame_durations_ms: None,
+                loop_play: false,
+                pivot: None,
+            },
+            SequenceSpec {
+                name: "short".to_string(),
+                frames: vec!["f04".to_string(), "f05".to_string()],
+                fps: Some(24.0),
+                frame_durations_ms: None,
+                loop_play: true,
+                pivot: None,
+            },
+            SequenceSpec {
+                name: "dense".to_string(),
+                frames: vec![
+                    "f00".to_string(),
+                    "f01".to_string(),
+                    "f02".to_string(),
+                    "f03".to_string(),
+                ],
+                fps: None,
+                frame_durations_ms: Some(vec![50, 75, 125, 200]),
+                loop_play: true,
+                pivot: None,
+            },
+        ]),
+    });
+    let plan = admin
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id,
+                manifest: ImportManifest { items: vec![item] },
+            },
+            None,
+        )
+        .expect("named sequence plan");
+    assert_eq!(plan.success_count, 1, "{:?}", plan.items[0].error);
+    let job_id = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: plan.draft_id,
+            },
+            None,
+        )
+        .expect("commit")
+        .job_id;
+    let job = wait_job(&mut admin, &job_id);
+    let JobResult::ImportCommit(result) = job.result.unwrap() else {
+        panic!("expected import_commit job result");
+    };
+    let asset_id = result.items[0].asset_id.clone().unwrap();
+    let asset = admin
+        .assets_get(&AssetsGetParams {
+            items: vec![AssetGetRequest {
+                asset_id: asset_id.clone(),
+                version_id: None,
+            }],
+        })
+        .expect("assets.get")
+        .items[0]
+        .asset
+        .clone()
+        .unwrap();
+    let version_id = asset.version.version_id.clone();
+    let blob_sha = asset.version.technical_facts.sha256.clone();
+    assert_eq!(asset.version.sequences.len(), 3);
+    assert_eq!(asset.version.default_sequence.as_deref(), Some("default"));
+
+    let atlas = samples::source_rgba(SampleCode::A);
+    let frame_rect = |key: &str| -> shiori_api::Rect {
+        let index: u32 = key[1..].parse().expect("frame index");
+        shiori_api::Rect {
+            x: (index % 4) * 64,
+            y: (index / 4) * 64,
+            width: 64,
+            height: 64,
+        }
+    };
+    let frame_pixels = |key: &str| -> String {
+        let rect = frame_rect(key);
+        let mut pixels = Vec::with_capacity((rect.width * rect.height * 4) as usize);
+        for row in 0..rect.height {
+            let start = (((rect.y + row) * samples::ATLAS_WIDTH + rect.x) * 4) as usize;
+            let len = (rect.width * 4) as usize;
+            pixels.extend_from_slice(&atlas[start..start + len]);
+        }
+        shiori_core::auth::sha256_hex(&pixels)
+    };
+    let expected_fingerprint = |key: &str,
+                                sequence: &str,
+                                sequence_frames: &str,
+                                timing: &str,
+                                loop_text: &str|
+     -> String {
+        let rect = frame_rect(key);
+        let text = format!(
+            "shiori-frame-fingerprint-v1\n{blob_sha}\n{version_id}\n{key}\nx={};y={};width={};height={}\n{sequence}\n{sequence_frames}\n{timing}\n{loop_text}",
+            rect.x, rect.y, rect.width, rect.height
+        );
+        format!("fp1_{}", shiori_core::auth::sha256_hex(text.as_bytes()))
+    };
+
+    let default_filmstrip = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::Filmstrip,
+            sequence: None,
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("default filmstrip");
+    assert_eq!(default_filmstrip.sequence.as_deref(), Some("default"));
+    assert_eq!(default_filmstrip.frames.len(), 7);
+    let default_explicit = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::Filmstrip,
+            sequence: Some("default".to_string()),
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("explicit default filmstrip");
+    assert_eq!(default_explicit.preview_id, default_filmstrip.preview_id);
+    assert_eq!(default_explicit.frames, default_filmstrip.frames);
+
+    let short_filmstrip = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::Filmstrip,
+            sequence: Some("short".to_string()),
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("short filmstrip");
+    assert_eq!(short_filmstrip.kind, PreviewKind::Filmstrip);
+    assert_eq!(short_filmstrip.sequence.as_deref(), Some("short"));
+    assert_ne!(short_filmstrip.preview_id, default_filmstrip.preview_id);
+    assert_eq!(short_filmstrip.frames.len(), 2);
+    for (position, (key, time)) in [("f04", 0.0), ("f05", 1000.0 / 24.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let frame = &short_filmstrip.frames[position];
+        assert_eq!(frame.index, position as u32);
+        assert_eq!(frame.label, position as u32 + 1);
+        assert_eq!(frame.frame_key, key);
+        assert_eq!(frame.source_rect, frame_rect(key));
+        assert_eq!(frame.time_ms, Some(time));
+        assert_eq!(frame.pixel_sha256, frame_pixels(key));
+        assert_eq!(
+            frame.fingerprint,
+            expected_fingerprint(key, "short", "f04,f05", "24.000", "true")
+        );
+    }
+    let short_again = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::Filmstrip,
+            sequence: Some("short".to_string()),
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("short filmstrip again");
+    assert_eq!(short_again.preview_id, short_filmstrip.preview_id);
+    assert_eq!(short_again.frames, short_filmstrip.frames);
+
+    let dense_filmstrip = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::Filmstrip,
+            sequence: Some("dense".to_string()),
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("dense filmstrip");
+    assert_eq!(dense_filmstrip.sequence.as_deref(), Some("dense"));
+    assert_ne!(dense_filmstrip.preview_id, short_filmstrip.preview_id);
+    assert_ne!(dense_filmstrip.preview_id, default_filmstrip.preview_id);
+    assert_eq!(dense_filmstrip.frames.len(), 4);
+    for (position, (key, time)) in [("f00", 0.0), ("f01", 50.0), ("f02", 125.0), ("f03", 250.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let frame = &dense_filmstrip.frames[position];
+        assert_eq!(frame.frame_key, key);
+        assert_eq!(frame.time_ms, Some(time));
+        assert_eq!(frame.pixel_sha256, frame_pixels(key));
+        assert_eq!(
+            frame.fingerprint,
+            expected_fingerprint(key, "dense", "f00,f01,f02,f03", "ms=50,75,125,200", "true")
+        );
+    }
+
+    // Contact sheet honors the same non-default sequence selection and
+    // fingerprints while using a distinct cache key per preview kind.
+    let short_contact = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::ContactSheet,
+            sequence: Some("short".to_string()),
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: Some(1),
+        })
+        .expect("short contact sheet");
+    assert_eq!(short_contact.kind, PreviewKind::ContactSheet);
+    assert_eq!(short_contact.sequence.as_deref(), Some("short"));
+    assert_ne!(short_contact.preview_id, short_filmstrip.preview_id);
+    assert_eq!(short_contact.frames.len(), 2);
+    for (left, right) in short_contact
+        .frames
+        .iter()
+        .zip(short_filmstrip.frames.iter())
+    {
+        assert_eq!(left.frame_key, right.frame_key);
+        assert_eq!(left.time_ms, right.time_ms);
+        assert_eq!(left.pixel_sha256, right.pixel_sha256);
+        assert_eq!(left.fingerprint, right.fingerprint);
+    }
+    let default_contact = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::ContactSheet,
+            sequence: None,
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: Some(1),
+        })
+        .expect("default contact sheet");
+    let default_contact_explicit = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::ContactSheet,
+            sequence: Some("default".to_string()),
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: Some(1),
+        })
+        .expect("explicit default contact sheet");
+    assert_eq!(
+        default_contact.preview_id,
+        default_contact_explicit.preview_id
+    );
+    assert_eq!(default_contact.frames.len(), 7);
+    assert_ne!(default_contact.preview_id, short_contact.preview_id);
+
+    let short_read = admin
+        .previews_read(&PreviewReadParams {
+            preview_id: short_filmstrip.preview_id.clone(),
+        })
+        .expect("read short filmstrip");
+    assert_eq!(short_read.preview.sequence.as_deref(), Some("short"));
+    assert_eq!(short_read.preview.frames, short_filmstrip.frames);
+    let short_read_again = admin
+        .previews_read(&PreviewReadParams {
+            preview_id: short_filmstrip.preview_id.clone(),
+        })
+        .expect("read short filmstrip cached");
+    assert_eq!(short_read.image_sha256, short_read_again.image_sha256);
+
+    let frame_preview = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: None,
+            kind: PreviewKind::Frame,
+            sequence: None,
+            frame_key: Some("f05".to_string()),
+            background: Some(PreviewBackground::Dark),
+            columns: None,
+        })
+        .expect("frame preview of non-default member");
+    assert_eq!(frame_preview.sequence, None);
+    assert_eq!(frame_preview.frames.len(), 1);
+    assert_eq!(frame_preview.frames[0].frame_key, "f05");
+    assert_eq!(frame_preview.frames[0].pixel_sha256, frame_pixels("f05"));
+
+    for kind in [PreviewKind::Filmstrip, PreviewKind::ContactSheet] {
+        let missing = expect_api_error(admin.previews_get(&PreviewsGetParams {
+            asset_id: asset_id.clone(),
+            version_id: None,
+            kind,
+            sequence: Some("missing".to_string()),
+            frame_key: None,
+            background: None,
+            columns: None,
+        }));
+        assert_eq!(missing.code, ErrorCode::NotFound);
+    }
+
+    proc.stop();
+}
+
+#[test]
+fn legacy_preview_manifest_defaults_and_read_compatibility() {
+    // Legacy manifests omit newer optional source/geometry/timing fields.
+    let legacy_manifest: shiori_api::PreviewManifest = serde_json::from_value(json!({
+        "preview_id": "pv_0123456789abcdef0123456789abcdef",
+        "kind": "filmstrip",
+        "asset_id": "asset-legacy",
+        "version_id": "version-legacy",
+        "background": "dark",
+        "width": 80,
+        "height": 96,
+        "processor": {"id": "shiori-frame-preview", "version": "1"},
+        "frames": [{
+            "index": 0,
+            "label": 1,
+            "frame_key": "f00",
+            "empty": false,
+            "source_rect": {"x": 0, "y": 0, "width": 64, "height": 64},
+            "preview_rect": {"x": 8, "y": 24, "width": 64, "height": 64},
+            "fingerprint": "fp1_legacy",
+            "pixel_sha256": "legacy"
+        }]
+    }))
+    .expect("legacy manifest must deserialize");
+    assert_eq!(legacy_manifest.sequence, None);
+    let frame = &legacy_manifest.frames[0];
+    assert_eq!(frame.time_ms, None);
+    assert_eq!(frame.source_file, None);
+    assert_eq!(frame.source_file_ordinal, 0);
+    assert_eq!(frame.rotated, None);
+    assert_eq!(frame.trim, None);
+    assert_eq!(frame.source_size, None);
+    assert_eq!(frame.pivot, None);
+
+    let strip_legacy = |raw: &str| -> String {
+        let mut value: Value = serde_json::from_str(raw).expect("manifest json");
+        if let Some(object) = value.as_object_mut() {
+            object.remove("sequence");
+        }
+        if let Some(frames) = value.get_mut("frames").and_then(Value::as_array_mut) {
+            for frame in frames {
+                if let Some(object) = frame.as_object_mut() {
+                    for key in [
+                        "time_ms",
+                        "source_file",
+                        "source_file_ordinal",
+                        "rotated",
+                        "trim",
+                        "source_size",
+                        "pivot",
+                    ] {
+                        object.remove(key);
+                    }
+                }
+            }
+        }
+        serde_json::to_string(&value).expect("encode legacy manifest")
+    };
+
+    let (_tmp, library, runtime, log, samples_root) = make_workspace();
+    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let root_id = add_root(&mut admin, &samples_root);
+    let manifest = ImportManifest {
+        items: vec![samples::sample_manifest_item(SampleCode::A)],
+    };
+    let plan = admin
+        .assets_import_plan(&ImportPlanParams { root_id, manifest }, None)
+        .expect("plan");
+    let draft_preview = plan.items[0]
+        .draft
+        .as_ref()
+        .unwrap()
+        .draft_previews
+        .iter()
+        .find(|preview| preview.kind == PreviewKind::Filmstrip)
+        .expect("draft filmstrip preview");
+    let dpv = draft_preview.preview_id.clone();
+    let draft_baseline = admin
+        .previews_read(&PreviewReadParams {
+            preview_id: dpv.clone(),
+        })
+        .expect("baseline draft preview read");
+    {
+        let db = Connection::open(library.join("catalog.db")).expect("open catalog");
+        let raw: String = db
+            .query_row(
+                "SELECT manifest_json FROM draft_previews WHERE preview_id = ?1",
+                rusqlite::params![dpv],
+                |row| row.get(0),
+            )
+            .expect("draft manifest row");
+        let legacy = strip_legacy(&raw);
+        db.execute(
+            "UPDATE draft_previews SET manifest_json = ?1 WHERE preview_id = ?2",
+            rusqlite::params![legacy, dpv],
+        )
+        .expect("rewrite draft manifest");
+    }
+    let draft_cache = library.join("derived/previews").join(format!("{dpv}.png"));
+    let _ = fs::remove_file(&draft_cache);
+    let draft_rebuilt = admin
+        .previews_read(&PreviewReadParams {
+            preview_id: dpv.clone(),
+        })
+        .expect("legacy draft preview read");
+    assert_eq!(draft_rebuilt.image_sha256, draft_baseline.image_sha256);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&draft_rebuilt.data_base64)
+            .unwrap(),
+        base64::engine::general_purpose::STANDARD
+            .decode(&draft_baseline.data_base64)
+            .unwrap()
+    );
+    assert_eq!(draft_rebuilt.preview.sequence, None);
+    assert_eq!(
+        draft_rebuilt
+            .preview
+            .frames
+            .iter()
+            .map(|frame| frame.frame_key.as_str())
+            .collect::<Vec<_>>(),
+        draft_baseline
+            .preview
+            .frames
+            .iter()
+            .map(|frame| frame.frame_key.as_str())
+            .collect::<Vec<_>>()
+    );
+    for frame in &draft_rebuilt.preview.frames {
+        assert_eq!(frame.time_ms, None);
+        assert_eq!(frame.source_file, None);
+        assert_eq!(frame.source_file_ordinal, 0);
+        assert_eq!(frame.rotated, None);
+        assert_eq!(frame.trim, None);
+        assert_eq!(frame.source_size, None);
+        assert_eq!(frame.pivot, None);
+    }
+
+    let commit = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: plan.draft_id,
+            },
+            None,
+        )
+        .expect("commit");
+    let job = wait_job(&mut admin, &commit.job_id);
+    let asset_id = match job.result.unwrap() {
+        JobResult::ImportCommit(result) => result.items[0].asset_id.clone().unwrap(),
+        other => panic!("unexpected job result: {other:?}"),
+    };
+    // Contact sheet with a non-default column count is not generated by the
+    // background derived preview job, so its manifest index stays untouched.
+    let preview = admin
+        .previews_get(&PreviewsGetParams {
+            asset_id,
+            version_id: None,
+            kind: PreviewKind::ContactSheet,
+            sequence: None,
+            frame_key: None,
+            background: Some(PreviewBackground::Dark),
+            columns: Some(3),
+        })
+        .expect("contact sheet");
+    let committed_baseline = admin
+        .previews_read(&PreviewReadParams {
+            preview_id: preview.preview_id.clone(),
+        })
+        .expect("baseline committed read");
+    {
+        let db = Connection::open(library.join("catalog.db")).expect("open catalog");
+        let raw: String = db
+            .query_row(
+                "SELECT manifest_json FROM derived_outputs
+                 WHERE cache_key = ?1 AND output_kind = 'preview'",
+                rusqlite::params![preview.preview_id],
+                |row| row.get(0),
+            )
+            .expect("committed manifest row");
+        let legacy = strip_legacy(&raw);
+        db.execute(
+            "UPDATE derived_outputs SET manifest_json = ?1
+             WHERE cache_key = ?2 AND output_kind = 'preview'",
+            rusqlite::params![legacy, preview.preview_id],
+        )
+        .expect("rewrite committed manifest");
+    }
+    let committed_cache = library
+        .join("derived/previews")
+        .join(format!("{}.png", preview.preview_id));
+    let _ = fs::remove_file(&committed_cache);
+    let committed_rebuilt = admin
+        .previews_read(&PreviewReadParams {
+            preview_id: preview.preview_id.clone(),
+        })
+        .expect("legacy committed preview read");
+    assert_eq!(
+        committed_rebuilt.image_sha256,
+        committed_baseline.image_sha256
+    );
+    assert_eq!(committed_rebuilt.preview.sequence, None);
+    assert_eq!(
+        committed_rebuilt
+            .preview
+            .frames
+            .iter()
+            .map(|frame| frame.frame_key.as_str())
+            .collect::<Vec<_>>(),
+        committed_baseline
+            .preview
+            .frames
+            .iter()
+            .map(|frame| frame.frame_key.as_str())
+            .collect::<Vec<_>>()
+    );
+    for frame in &committed_rebuilt.preview.frames {
+        assert_eq!(frame.time_ms, None);
+        assert_eq!(frame.source_file, None);
+        assert_eq!(frame.source_file_ordinal, 0);
+        assert_eq!(frame.rotated, None);
+        assert_eq!(frame.trim, None);
+        assert_eq!(frame.source_size, None);
+        assert_eq!(frame.pivot, None);
+    }
+
     proc.stop();
 }
