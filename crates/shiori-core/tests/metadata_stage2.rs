@@ -2013,6 +2013,9 @@ fn field_policies_controlled_terms_jobs_list_and_audit_read() {
     }));
     assert_eq!(unknown.details["reason"], "unknown_field");
 
+    admin
+        .admin_maintenance_pause_index(None)
+        .expect("pause index");
     let terms = admin.admin_controlled_terms_list().expect("terms");
     assert!(terms.terms.iter().any(|term| term.canonical == "灰白"));
     let updated_term = admin
@@ -2051,6 +2054,27 @@ fn field_policies_controlled_terms_jobs_list_and_audit_read() {
         )
         .unwrap();
     assert_eq!(reconcile, "true");
+    admin
+        .admin_maintenance_resume_index(None)
+        .expect("resume index");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let reconcile: String = db
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'search_documents_reconcile'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if reconcile != "true" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "search index reconcile did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     // Import a private session job and a public admin job.
     let admin_job = {
