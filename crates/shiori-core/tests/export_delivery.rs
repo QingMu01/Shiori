@@ -2217,6 +2217,304 @@ fn export_stage_verification_failures_record_item_errors_and_publish_nothing() {
     proc.stop();
 }
 
+fn prepare_quad_export(
+    workspace: &Workspace,
+    admin: &mut ApiClient,
+    out_name: &str,
+) -> (Vec<String>, String, PathBuf) {
+    let import_root = add_import_root(admin, &workspace.samples_root);
+    let plan = admin
+        .assets_import_plan(
+            &ImportPlanParams {
+                root_id: Some(import_root),
+                upload_id: None,
+                manifest: ImportManifest {
+                    items: vec![samples::sample_manifest_item(SampleCode::A); 4],
+                },
+                preview_options: None,
+            },
+            None,
+        )
+        .expect("import plan");
+    assert_eq!(plan.status, BatchStatus::Succeeded, "{plan:?}");
+    let commit = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: plan.draft_id,
+            },
+            None,
+        )
+        .expect("import commit");
+    let job = wait_job(admin, &commit.job_id);
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    let asset_ids: Vec<String> = match job.result.expect("job result") {
+        JobResult::ImportCommit(result) => result
+            .items
+            .iter()
+            .map(|item| item.asset_id.clone().expect("asset id"))
+            .collect(),
+        other => panic!("unexpected job result {other:?}"),
+    };
+    assert_eq!(asset_ids.len(), 4);
+    let out_dir = workspace.out_roots.join(out_name);
+    fs::create_dir_all(&out_dir).unwrap();
+    let root = add_output_root(admin, &out_dir, None);
+    let out_dir = fs::canonicalize(&out_dir).unwrap();
+    (asset_ids, root.root_id, out_dir)
+}
+
+#[test]
+fn export_stage_verification_reports_every_invalid_item() {
+    for (scenario, field) in [("different", "sha256"), ("missing", "exists")] {
+        let workspace = make_workspace();
+        let (proc, mut admin) = CoreProc::start_env(
+            &workspace.library,
+            &workspace.runtime,
+            &workspace.log,
+            &[
+                ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+                ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "400"),
+            ],
+        );
+        let (asset_ids, root_id, out_dir) =
+            prepare_quad_export(&workspace, &mut admin, &format!("batch-{scenario}"));
+        let params = ExportParams {
+            root_id: Some(root_id),
+            relative_dir: Some("delivery".to_string()),
+            spec: None,
+            items: asset_ids
+                .iter()
+                .map(|asset_id| ExportItemRequest {
+                    asset_id: asset_id.clone(),
+                    version_id: None,
+                })
+                .collect(),
+        };
+        let submit = admin.assets_export(&params, None).expect("submit");
+        let derived = workspace
+            .library
+            .join("derived/jobs/export")
+            .join(&submit.job_id);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let derived_thread = derived.clone();
+        let scenario_owned = scenario.to_string();
+        let tamper = std::thread::spawn(move || {
+            let marker = derived_thread.join("outputs/items/0003/frames/f01.png");
+            let targets = [
+                derived_thread.join("outputs/items/0003/frames/f00.png"),
+                derived_thread.join("outputs/items/0000/frames/f00.png"),
+            ];
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut attempts = 0usize;
+            while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
+                if marker.is_file() && targets.iter().all(|path| path.is_file()) {
+                    for target in &targets {
+                        if scenario_owned == "missing" {
+                            match fs::remove_file(target) {
+                                Ok(()) => {}
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(error) => panic!("remove candidate: {error}"),
+                            }
+                        } else {
+                            let replacement = target.parent().unwrap().join("f01.png");
+                            let bytes = fs::read(&replacement).expect("replacement frame");
+                            fs::write(target, &bytes).expect("replace candidate");
+                        }
+                    }
+                    attempts += 1;
+                    if scenario_owned == "different" {
+                        return attempts;
+                    }
+                    // Wait for the next attempt to recreate the perturbed files.
+                    while !stop_thread.load(Ordering::SeqCst)
+                        && Instant::now() < deadline
+                        && marker.is_file()
+                        && targets.iter().all(|path| path.is_file())
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            attempts
+        });
+        let job = wait_job(&mut admin, &submit.job_id);
+        stop.store(true, Ordering::SeqCst);
+        let injections = tamper.join().unwrap();
+        assert_eq!(injections, if scenario == "missing" { 3 } else { 1 });
+        assert_eq!(job.status, JobStatus::Failed, "{scenario}: {job:?}");
+        assert_eq!(job.attempts, if scenario == "missing" { 3 } else { 1 });
+        let job_error = job.error.expect("job error");
+        assert_eq!(job_error.details["reason"], json!("item_failed"));
+        let result = match job.result.expect("job result") {
+            JobResult::ExportAssets(result) => result,
+            other => panic!("unexpected job result {other:?}"),
+        };
+        assert!(result.aborted);
+        assert_eq!(result.manifest_sha256, "");
+        assert_eq!(result.success_count, 2);
+        assert_eq!(result.failure_count, 2);
+        let failed: Vec<u32> = result
+            .items
+            .iter()
+            .filter(|item| !item.ok)
+            .map(|item| item.index)
+            .collect();
+        assert_eq!(failed, vec![0, 3], "{scenario}");
+        for failed_index in [0u32, 3u32] {
+            let item = &result.items[failed_index as usize];
+            assert_eq!(item.status, ExportItemStatus::Failed);
+            assert_eq!(item.output_count, 0);
+            assert_eq!(item.output_bytes, 0);
+            let item_error = item.error.as_ref().expect("item error");
+            assert_eq!(item_error.code, ErrorCode::InvalidRequest);
+            assert_eq!(
+                item_error.details["reason"],
+                json!("output_verification_failed")
+            );
+            assert_eq!(item_error.details["item_index"], json!(failed_index));
+            assert_eq!(
+                item_error.details["asset_id"],
+                json!(asset_ids[failed_index as usize])
+            );
+            assert_eq!(
+                item_error.details["path"],
+                json!(format!("items/{failed_index:04}/frames/f00.png"))
+            );
+            assert_eq!(item_error.details["field"], json!(field));
+        }
+        for normal_index in [1usize, 2usize] {
+            let item = &result.items[normal_index];
+            assert!(item.ok, "{scenario}");
+            assert_eq!(item.output_count, 7);
+            assert!(item.output_bytes > 0);
+            assert!(item.error.is_none());
+        }
+        let delivery = admin
+            .deliveries_get(&DeliveriesGetParams {
+                delivery_id: submit.delivery_id.clone(),
+                include_manifest: None,
+            })
+            .unwrap();
+        assert_eq!(delivery.delivery.status, DeliveryStatus::Failed);
+        assert_eq!(delivery.delivery.output_count, 0);
+        assert_eq!(delivery.delivery.total_bytes, 0);
+        assert_eq!(
+            delivery.delivery.error.expect("delivery error").details["reason"],
+            json!("item_failed")
+        );
+        assert!(!out_dir.join("delivery").exists());
+        assert!(
+            !out_dir
+                .join(format!(".shiori-export-{}.tmp", submit.delivery_id))
+                .exists()
+        );
+        assert!(!derived.exists());
+        {
+            let db = open_db(&workspace.library);
+            for failed_index in [0i64, 3i64] {
+                let status: String = db
+                    .query_row(
+                        "SELECT status FROM export_delivery_items
+                         WHERE delivery_id = ?1 AND item_index = ?2",
+                        rusqlite::params![submit.delivery_id, failed_index],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(status, "failed", "{scenario}");
+            }
+        }
+        proc.stop();
+    }
+}
+
+#[test]
+fn export_processor_timeout_aborts_without_publishing() {
+    let workspace = make_workspace();
+    let (proc, mut admin) = CoreProc::start_env(
+        &workspace.library,
+        &workspace.runtime,
+        &workspace.log,
+        &[
+            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+            ("SHIORI_TEST_EXPORT_PROCESSOR_DELAY_MS", "600"),
+            ("SHIORI_TEST_EXPORT_PROCESSOR_TIMEOUT_MS", "150"),
+        ],
+    );
+    let (asset_id, root_id, out_dir) =
+        prepare_sample_a(&workspace, &mut admin, "processor-timeout");
+    let marker = out_dir.join("before.txt");
+    fs::write(&marker, b"unchanged").unwrap();
+    let submit = admin
+        .assets_export(
+            &ExportParams {
+                root_id: Some(root_id),
+                relative_dir: Some("timed-out".to_string()),
+                spec: None,
+                items: vec![ExportItemRequest {
+                    asset_id: asset_id.clone(),
+                    version_id: None,
+                }],
+            },
+            None,
+        )
+        .expect("submit");
+    let job = wait_job(&mut admin, &submit.job_id);
+    assert_eq!(job.status, JobStatus::Failed, "{job:?}");
+    assert_eq!(job.attempts, 1);
+    let job_error = job.error.expect("job error");
+    assert_eq!(job_error.code, ErrorCode::JobFailed);
+    assert_eq!(job_error.details["reason"], json!("processor_timeout"));
+    let result = match job.result.expect("job result") {
+        JobResult::ExportAssets(result) => result,
+        other => panic!("unexpected job result {other:?}"),
+    };
+    assert!(result.aborted);
+    assert_eq!(result.manifest_sha256, "");
+    assert_eq!(result.success_count, 0);
+    assert_eq!(result.failure_count, 1);
+    let item = &result.items[0];
+    assert!(!item.ok);
+    assert_eq!(item.status, ExportItemStatus::Failed);
+    assert_eq!(item.output_count, 0);
+    assert_eq!(item.output_bytes, 0);
+    let item_error = item.error.as_ref().expect("item error");
+    assert_eq!(item_error.details["reason"], json!("processor_timeout"));
+    assert_eq!(item_error.details["item_index"], json!(0));
+    assert_eq!(item_error.details["asset_id"], json!(asset_id));
+    assert_eq!(item_error.details["timeout_ms"], json!(150));
+    let delivery = admin
+        .deliveries_get(&DeliveriesGetParams {
+            delivery_id: submit.delivery_id.clone(),
+            include_manifest: None,
+        })
+        .unwrap();
+    assert_eq!(delivery.delivery.status, DeliveryStatus::Failed);
+    assert_eq!(delivery.delivery.output_count, 0);
+    assert_eq!(delivery.delivery.total_bytes, 0);
+    assert_eq!(
+        delivery.delivery.error.expect("delivery error").details["reason"],
+        json!("processor_timeout")
+    );
+    assert_eq!(fs::read(&marker).unwrap(), b"unchanged");
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 1);
+    assert!(!out_dir.join("timed-out").exists());
+    assert!(
+        !out_dir
+            .join(format!(".shiori-export-{}.tmp", submit.delivery_id))
+            .exists()
+    );
+    assert!(
+        !workspace
+            .library
+            .join("derived/jobs/export")
+            .join(&submit.job_id)
+            .exists()
+    );
+    proc.stop();
+}
+
 fn asset_count(library: &Path) -> i64 {
     let db = open_db(library);
     db.query_row("SELECT COUNT(*) FROM assets", [], |row| row.get(0))

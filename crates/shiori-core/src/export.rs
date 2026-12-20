@@ -8,6 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -48,6 +49,8 @@ use crate::store;
 use crate::time::{now_epoch, now_rfc3339};
 
 const STAGING_PREFIX: &str = ".shiori-export-";
+/// Upper bound for built-in export processor execution per job.
+const EXPORT_PROCESSOR_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 struct ParsedSpec {
@@ -1550,6 +1553,49 @@ fn load_delivery_items(
     db::map_db("delivery items query", mapped)
 }
 
+#[derive(Clone, Copy)]
+struct ExportProcessorBudget {
+    deadline: Instant,
+    timeout: Duration,
+}
+
+impl ExportProcessorBudget {
+    fn new() -> Self {
+        let timeout =
+            fault::export_processor_timeout_override().unwrap_or(EXPORT_PROCESSOR_TIMEOUT);
+        Self {
+            deadline: Instant::now() + timeout,
+            timeout,
+        }
+    }
+
+    fn timeout_error(&self, item: &DeliveryItemRow) -> ApiError {
+        ApiError::new(ErrorCode::JobFailed, "export processor timed out")
+            .with_detail("reason", "processor_timeout")
+            .with_detail("item_index", item.index)
+            .with_detail("asset_id", item.asset_id.clone())
+            .with_detail(
+                "timeout_ms",
+                self.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
+            )
+    }
+
+    fn check(&self, item: &DeliveryItemRow) -> Result<(), ApiError> {
+        if Instant::now() >= self.deadline {
+            return Err(self.timeout_error(item));
+        }
+        Ok(())
+    }
+
+    fn delay_for_test(&self, item: &DeliveryItemRow) -> Result<(), ApiError> {
+        let delay = fault::export_processor_delay();
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        self.check(item)
+    }
+}
+
 struct ItemOutcome {
     result: ExportJobItemResult,
     manifest_item: Option<ExportManifestItem>,
@@ -1618,7 +1664,10 @@ fn process_export_item_inner(
     outputs_dir: &Path,
     output_index_start: u32,
     total_bytes_so_far: &mut u64,
+    budget: ExportProcessorBudget,
 ) -> Result<ItemOutcome, ApiError> {
+    budget.check(item)?;
+    budget.delay_for_test(item)?;
     let (version, asset_class) = {
         let conn = state.db.lock();
         let asset = assets::load_asset(&conn, &item.asset_id)?
@@ -1666,6 +1715,7 @@ fn process_export_item_inner(
                 export_manifest::selected_output_frames(&resolved, &version)?;
             let total = selected.len() as u32;
             for (output_position, selection) in selected.iter().enumerate() {
+                budget.check(item)?;
                 let info = parts
                     .frames
                     .get(&selection.frame_key)
@@ -1747,6 +1797,7 @@ fn process_export_item_inner(
         }
         ExportMode::SourceFiles => {
             for (file_ref_index, file_ref) in version.file_refs.iter().enumerate() {
+                budget.check(item)?;
                 if file_ref.mime != "image/png" {
                     return Err(ApiError::new(
                         ErrorCode::UnsupportedType,
@@ -1824,6 +1875,7 @@ fn process_export_item_inner(
         processor,
         outputs: outputs.clone(),
     };
+    budget.check(item)?;
     let result = ExportJobItemResult {
         index: item.index,
         asset_id: item.asset_id.clone(),
@@ -1847,6 +1899,7 @@ fn process_export_item(
     outputs_dir: &Path,
     output_index_start: u32,
     total_bytes_so_far: &mut u64,
+    budget: ExportProcessorBudget,
 ) -> Result<ItemOutcome, ApiError> {
     match process_export_item_inner(
         state,
@@ -1855,6 +1908,7 @@ fn process_export_item(
         outputs_dir,
         output_index_start,
         total_bytes_so_far,
+        budget,
     ) {
         Ok(outcome) => Ok(outcome),
         Err(error) if error.code == ErrorCode::Internal => Err(error),
@@ -2532,6 +2586,46 @@ fn missing_candidate_error(
     .with_detail("field", "exists")
 }
 
+fn encode_verification_failures(failures: &[ApiError]) -> Value {
+    Value::Array(
+        failures
+            .iter()
+            .map(|failure| {
+                json!({
+                    "code": failure.code.as_str(),
+                    "message": failure.message,
+                    "retryable": failure.retryable,
+                    "details": failure.details,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn aggregate_verification_failures(failures: Vec<ApiError>) -> ApiError {
+    let retryable = failures
+        .iter()
+        .any(|failure| failure.code == ErrorCode::Internal);
+    let code = if retryable {
+        ErrorCode::Internal
+    } else {
+        ErrorCode::InvalidRequest
+    };
+    let mut error = ApiError::new(code, "export output verification failed");
+    if let Some(first) = failures.first() {
+        error.details = first.details.clone();
+    }
+    error.details.insert(
+        "reason".to_string(),
+        Value::String("output_verification_failed".to_string()),
+    );
+    error.details.insert(
+        "failures".to_string(),
+        encode_verification_failures(&failures),
+    );
+    error
+}
+
 fn stage_export_dir(
     staging: &Path,
     outputs_dir: &Path,
@@ -2539,21 +2633,24 @@ fn stage_export_dir(
     manifest_bytes: &[u8],
     manifest_sha256: &str,
 ) -> Result<(), ApiError> {
-    for item in &manifest.items {
+    let mut failures: Vec<ApiError> = Vec::new();
+    'items: for item in &manifest.items {
         for output in &item.outputs {
-            let relative = safe_manifest_relative(&output.path).ok_or_else(|| {
-                verification_error_from_output(
+            let Some(relative) = safe_manifest_relative(&output.path) else {
+                failures.push(verification_error_from_output(
                     item.index,
                     &item.source.asset_id,
                     &output.path,
                     "path",
-                )
-            })?;
+                ));
+                continue 'items;
+            };
             let candidate = outputs_dir.join(&relative);
             let meta = match fs::symlink_metadata(&candidate) {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(missing_candidate_error(item, &output.path, &error));
+                    failures.push(missing_candidate_error(item, &output.path, &error));
+                    continue 'items;
                 }
                 Err(error) => {
                     return Err(db::internal_error(
@@ -2563,27 +2660,35 @@ fn stage_export_dir(
                 }
             };
             if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(verification_error_from_output(
+                failures.push(verification_error_from_output(
                     item.index,
                     &item.source.asset_id,
                     &output.path,
                     "file_type",
                 ));
+                continue 'items;
             }
-            let bytes = fs::read(&candidate).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    missing_candidate_error(item, &output.path, &error)
-                } else {
-                    db::internal_error("export candidate read", format!("{error}"))
+            let bytes = match fs::read(&candidate) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    failures.push(missing_candidate_error(item, &output.path, &error));
+                    continue 'items;
                 }
-            })?;
+                Err(error) => {
+                    return Err(db::internal_error(
+                        "export candidate read",
+                        format!("{error}"),
+                    ));
+                }
+            };
             if bytes.len() as u64 != output.size_bytes || sha256_hex(&bytes) != output.sha256 {
-                return Err(verification_error_from_output(
+                failures.push(verification_error_from_output(
                     item.index,
                     &item.source.asset_id,
                     &output.path,
                     "sha256",
                 ));
+                continue 'items;
             }
             write_staging_file(staging, &relative, &bytes)?;
             let written = fs::read(staging.join(&relative))
@@ -2595,6 +2700,9 @@ fn stage_export_dir(
                 ));
             }
         }
+    }
+    if !failures.is_empty() {
+        return Err(aggregate_verification_failures(failures));
     }
     let manifest_relative = Path::new("manifest.json");
     write_staging_file(staging, manifest_relative, manifest_bytes)?;
@@ -2630,24 +2738,15 @@ fn verification_error_from_output(
     .with_detail("field", field)
 }
 
-fn apply_verification_failure_to_results(
-    results: &mut [ExportJobItemResult],
-    error: &ApiError,
-) -> bool {
+fn normalize_verification_failure(error: &ApiError) -> Option<(u32, ApiError)> {
     if error.details.get("reason").and_then(Value::as_str) != Some("output_verification_failed") {
-        return false;
+        return None;
     }
-    let Some(item_index) = error
+    let item_index = error
         .details
         .get("item_index")
         .and_then(Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-    else {
-        return false;
-    };
-    let Some(result) = results.iter_mut().find(|result| result.index == item_index) else {
-        return false;
-    };
+        .and_then(|value| u32::try_from(value).ok())?;
     let mut item_error = ApiError::new(
         ErrorCode::InvalidRequest,
         "export output verification failed",
@@ -2657,12 +2756,45 @@ fn apply_verification_failure_to_results(
         "reason".to_string(),
         Value::String("output_verification_failed".to_string()),
     );
-    result.ok = false;
-    result.status = ExportItemStatus::Failed;
-    result.output_count = 0;
-    result.output_bytes = 0;
-    result.error = Some(item_error);
-    true
+    Some((item_index, item_error))
+}
+
+fn verification_failures_from_error(error: &ApiError) -> Vec<(u32, ApiError)> {
+    if let Some(entries) = error.details.get("failures").and_then(Value::as_array) {
+        let mut failures = Vec::new();
+        for entry in entries {
+            if let Ok(item_error) = serde_json::from_value::<ApiError>(entry.clone())
+                && let Some(normalized) = normalize_verification_failure(&item_error)
+            {
+                failures.push(normalized);
+            }
+        }
+        return failures;
+    }
+    normalize_verification_failure(error).into_iter().collect()
+}
+
+fn apply_verification_failure_to_results(
+    results: &mut [ExportJobItemResult],
+    error: &ApiError,
+) -> bool {
+    let failures = verification_failures_from_error(error);
+    let mut applied = false;
+    for (item_index, item_error) in failures {
+        let Some(result) = results.iter_mut().find(|result| result.index == item_index) else {
+            continue;
+        };
+        if !result.ok {
+            continue;
+        }
+        result.ok = false;
+        result.status = ExportItemStatus::Failed;
+        result.output_count = 0;
+        result.output_bytes = 0;
+        result.error = Some(item_error);
+        applied = true;
+    }
+    applied
 }
 
 fn publish_precheck_reason(
@@ -2846,6 +2978,7 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
     let mut any_failed = false;
     let mut total_bytes = 0u64;
     let mut global_output_index = 0u32;
+    let processor_budget = ExportProcessorBudget::new();
     for row in &rows {
         let outcome = process_export_item(
             state,
@@ -2854,6 +2987,7 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
             &outputs_dir,
             global_output_index,
             &mut total_bytes,
+            processor_budget,
         )?;
         if let Some(manifest_item) = &outcome.manifest_item {
             global_output_index =
@@ -2867,8 +3001,19 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
     }
     let fallback = ApiError::new(ErrorCode::Internal, "export item failed");
     if any_failed {
+        let reason = if results.iter().any(|item| {
+            item.error
+                .as_ref()
+                .and_then(|error| error.details.get("reason"))
+                .and_then(Value::as_str)
+                == Some("processor_timeout")
+        }) {
+            "processor_timeout"
+        } else {
+            "item_failed"
+        };
         cleanup_working_dirs(state, &job.job_id, &delivery);
-        finalize_export_failure(state, job, &delivery, "item_failed", results, &fallback)?;
+        finalize_export_failure(state, job, &delivery, reason, results, &fallback)?;
         return Ok(Value::Null);
     }
     let manifest = ExportManifest {

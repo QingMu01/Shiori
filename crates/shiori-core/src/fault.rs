@@ -145,6 +145,31 @@ pub fn blob_staging_delay() -> Duration {
     }
 }
 
+/// Optional override for the export processor execution deadline.
+pub fn export_processor_timeout_override() -> Option<Duration> {
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
+    #[cfg(debug_assertions)]
+    {
+        if !test_faults_allowed() {
+            return None;
+        }
+        std::env::var("SHIORI_TEST_EXPORT_PROCESSOR_TIMEOUT_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
+    }
+}
+
+/// Artificial delay inside export item processing so tests can trigger the
+/// processor time limit.
+pub fn export_processor_delay() -> Duration {
+    env_ms("SHIORI_TEST_EXPORT_PROCESSOR_DELAY_MS")
+}
+
 /// Delay before staging export outputs so tests can tamper with candidates.
 pub fn export_stage_delay() -> Duration {
     env_ms("SHIORI_TEST_EXPORT_STAGE_DELAY_MS")

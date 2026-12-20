@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.23 |
+| 版本 | v0.24 |
 | 日期 | 2026-12-20 |
 | 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 交付与运维与阶段 3.3 单机发布均已实现；库 schema v14 已实现） |
 | 协议版本 | `1` |
@@ -362,7 +362,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `backup.after_staging_before_rename` | 备份内容已写入目标父目录暂存目录且已 fsync，尚未改名 | 目标路径不存在；重试清理暂存并重建，不留半成品 |
 | `restore.after_staging_before_rename` | 恢复库已在目标父目录暂存目录完成迁移与恢复后处理，尚未改名 | 目标路径不存在；重试清理暂存，当前库不受影响 |
 
-`SHIORI_TEST_DERIVED_DELAY_MS`（派生处理人为延迟，用于验证慢任务在数据库事务外执行）与测试处理器覆盖（`SHIORI_TEST_PREVIEW_PROCESSORS`、`SHIORI_TEST_DISABLE_DEFAULT_PROCESSOR` 等）遵循同一门控：仅调试构建且 `SHIORI_ALLOW_TEST_FAULTS=1` 时生效。分析测试钩子 `SHIORI_TEST_ANALYSIS_DISPATCH_DELAY_MS`、`SHIORI_TEST_ANALYSIS_PREPARE_DELAY_MS`、`SHIORI_TEST_ANALYSIS_PANIC`、`SHIORI_TEST_ANALYSIS_SPAWN_FAIL` 与 `SHIORI_TEST_HTTP_TIMEOUT_MS` 同样遵循该门控，release 构建忽略。
+`SHIORI_TEST_DERIVED_DELAY_MS`（派生处理人为延迟，用于验证慢任务在数据库事务外执行）与测试处理器覆盖（`SHIORI_TEST_PREVIEW_PROCESSORS`、`SHIORI_TEST_DISABLE_DEFAULT_PROCESSOR` 等）遵循同一门控：仅调试构建且 `SHIORI_ALLOW_TEST_FAULTS=1` 时生效。导出测试钩子 `SHIORI_TEST_EXPORT_STAGE_DELAY_MS`（产物生成与清单保存后、暂存前延迟）、`SHIORI_TEST_EXPORT_PROCESSOR_DELAY_MS`（逐项处理器执行期间延迟）与 `SHIORI_TEST_EXPORT_PROCESSOR_TIMEOUT_MS`（覆盖处理器执行时限）同样遵循该门控，release 构建忽略。分析测试钩子 `SHIORI_TEST_ANALYSIS_DISPATCH_DELAY_MS`、`SHIORI_TEST_ANALYSIS_PREPARE_DELAY_MS`、`SHIORI_TEST_ANALYSIS_PANIC`、`SHIORI_TEST_ANALYSIS_SPAWN_FAIL` 与 `SHIORI_TEST_HTTP_TIMEOUT_MS` 同样遵循该门控，release 构建忽略。
 
 **可控测试时钟（§7.5）**：`SHIORI_TEST_CLOCK_RFC3339` 为 RFC 3339 UTC 时间（例如 `2026-12-17T01:30:00Z`）。仅当调试构建（`cfg!(debug_assertions)`）且 `SHIORI_ALLOW_TEST_FAULTS=1` 时 Core 才把它作为所有业务时间（`now_rfc3339`、`now_epoch`、`now_millis`、保留期、引用过期、会话过期、预算日界和定时窗口）的唯一来源；`release` 构建从不读取或采用该变量。测试通过修改环境变量并重启 Core 跨越时间窗、日界与保留期。真实等待/轮询循环仍使用进程单调时钟，不受固定业务时钟影响。
 
@@ -1417,6 +1417,7 @@ CLI：`shiori output-root add|list|remove|grant|revoke` 直接调用对应方法
   - `frames` 模式：每个唯一选中帧输出一张 straight-alpha RGBA8 PNG，尺寸为帧未裁边显示尺寸 `U`；`rotated`/`trim`/`source_size` 按 §9.3 烘焙到帧画布，`pivot` 仅写入清单；空帧输出全透明 RGBA8 画布（全 0 字节）；编码为无辅助块 PNG（仅 `IHDR`/`IDAT`/`IEND`，无时间戳/文本/其他 ancillary chunk），同一输入与处理器版本输出字节确定；帧画布 `pixel_sha256` 按 §9.3 计算。输出路径：`items/{index:04}/frames/f{zero_pad(o, w)}.png`，其中 `index` 为请求项下标（0 起始，4 位十进制），`o` 为该项唯一选中帧按首次出现顺序的 0 起始输出序号（`scope = "sequence"` 按序列播放首次出现去重；`all` 按槽位顺序；`frames` 按请求顺序），`n` 为该项输出文件数，`w = max(2, decimal_digits(n - 1))`（`n = 1` 时 `w = 2`，文件名 `f00.png`）。
   - `source_files` 模式：完整复制版本每个 `file_refs` 的 Blob 字节（不重编码、不重采样），保留角色/序号与哈希；输出路径 `items/{index:04}/source/file-{file_ref_index:04}.png`，`file_ref_index` 为版本 `file_refs` 顺序的 0 起始下标（固定 4 位十进制）。
   - Worker 只向任务专用派生目录写入候选产物与内部描述；不写目标输出根。
+  - 执行时限：内置导出处理器单任务执行时限为 300 秒（门槛见 §7.5 测试开关）；超时后停止处理，受影响条目失败为 `job_failed`（`details.reason = "processor_timeout"`，附 `item_index`、`asset_id`、`timeout_ms`），任务与交付以 `reason = "processor_timeout"` 失败、`aborted = true`，不发布任何目标文件或清单并清理任务派生/暂存目录；已完成条目的核对结果保留在 `items` 中。
 - **清单与 Core 核对**：Core 不信任 Worker 生成的清单或元数据，按权威版本快照重建 `ExportManifest v1`（§9.4）并逐项核对：输出文件存在且为普通文件（非符号链接）、相对路径与布局预期一致、字节大小与 SHA-256 匹配；`frames` 模式解码 PNG 为 RGBA8 并核对尺寸等于 `display_size`、像素 `pixel_sha256` 等于权威帧摘要、PNG 不含 ancillary chunk；`source_files` 模式字节 SHA-256 等于版本 FileRef 的 `blob_sha256`。任一不符该项失败为 `invalid_request`（`details.reason = "output_verification_failed"`，附项下标、预期路径与字段）。
   - `manifest.params` 为规范化对象：`frames` 模式 `{"format":"png","mode":"frames","selection":{"scope":"sequence","sequence":"<解析后的序列名>"}}` 或 `{"scope":"all"}` 或 `{"scope":"frames","frame_keys":[...请求顺序]}`；`source_files` 模式 `{"format":"png","mode":"source_files"}`。对象键在清单字节中按 UTF-8 字节序排序。
   - `manifest.items` 顺序与请求 `items` 一致，每项内嵌 §9.4 完整的 `source`、`source_files`、`frame_map`、`sequences`、`processor`、`outputs`；`frame_map` 与 `sequences` 始终完整反映该版本（不因选择而缩减），帧/序列指纹与像素摘要按 §9.3/§9.4 计算。`outputs` 按项下标升序、项内输出顺序排列，每项 `index` 为跨全部项连续 `0..m-1` 的输出序号。每项输出字段：
@@ -1452,7 +1453,7 @@ CLI：`shiori output-root add|list|remove|grant|revoke` 直接调用对应方法
 
 `aborted = true` 时 `manifest_sha256` 为空字符串、`manifest_size_bytes = 0`；`items` 保留已核对成功项的结果与失败项的 `error`。
 
-- **全有或全无发布**：Worker 逐项生成/复制并核对；任一必需 item 失败（版本/资产状态或发布前检查失败、处理器失败、输出校验失败、限制超限、目标冲突等）令 `aborted = true`，不发布任何目标文件或 `manifest.json`；交付记录置 `failed`（`failed_at`、`error_json` 记录失败原因，`output_count = 0`、`total_bytes = 0`、清单字段为空），任务终态 `failed`（`error.code = "job_failed"`，`details.job_id` 与稳定 `reason`：逐项失败为 `item_failed`，发布前复核失败为 `session_revoked`/`session_expired`/`capability_required`/`output_root_not_granted`/`output_root_changed`/`target_exists`，崩溃恢复核对不一致为 `target_mismatch`，非预期异常为 `internal`），写审计 `assets.export.publish`（结果 error）与事件 `export.failed`。全部项成功且发布完成后 `aborted = false`，交付 `delivered`，任务 `succeeded`，`manifest_*`/`output_count`/`total_bytes` 为最终值，写审计 `assets.export.publish`（结果 ok，detail 含 `manifest_sha256`、`manifest_size_bytes`、`output_count`、`total_bytes`）与事件 `export.delivered`。任何情况下任务状态不使用 `partial`。
+- **全有或全无发布**：Worker 逐项生成/复制并核对；任一必需 item 失败（版本/资产状态或发布前检查失败、处理器失败、输出校验失败、限制超限、目标冲突等）令 `aborted = true`，不发布任何目标文件或 `manifest.json`；交付记录置 `failed`（`failed_at`、`error_json` 记录失败原因，`output_count = 0`、`total_bytes = 0`、清单字段为空），任务终态 `failed`（`error.code = "job_failed"`，`details.job_id` 与稳定 `reason`：逐项失败为 `item_failed`，处理器执行超时为 `processor_timeout`，发布前复核失败为 `session_revoked`/`session_expired`/`capability_required`/`output_root_not_granted`/`output_root_changed`/`target_exists`，崩溃恢复核对不一致为 `target_mismatch`，非预期异常为 `internal`），写审计 `assets.export.publish`（结果 error）与事件 `export.failed`。全部项成功且发布完成后 `aborted = false`，交付 `delivered`，任务 `succeeded`，`manifest_*`/`output_count`/`total_bytes` 为最终值，写审计 `assets.export.publish`（结果 ok，detail 含 `manifest_sha256`、`manifest_size_bytes`、`output_count`、`total_bytes`）与事件 `export.delivered`。任何情况下任务状态不使用 `partial`。
 - **发布前复核与暂存**：
   1. Worker 产物核对通过后，Core 在内存/派生区构建最终清单字节并保存到交付记录（状态仍 `running`，写入 `manifest_schema = "shiori-export-manifest-v1"`、`manifest_sha256`、`manifest_size_bytes`、`manifest_json` 与逐项结果），随后在目标父目录内创建同文件系统暂存目录 `.shiori-export-<delivery_id>.tmp`（不得预先存在；若存在且不是自身残留按失败处理）。
   2. 将全部输出文件按相对路径复制到暂存目录，逐文件回读校验大小与 SHA-256 并 fsync；最后写入 `manifest.json` 并回读校验其规范字节与 `manifest_sha256`；fsync 暂存目录。
@@ -2074,6 +2075,7 @@ type ExportManifestItem = {
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.24 | 2026-12-20 | 导出处理器执行时限与复验修复：§8.39 增加内置导出处理器单任务 300 秒执行时限、超时条目错误（`processor_timeout`）与任务/交付失败原因 `processor_timeout`，暂存核对汇总全部异常项并在失败结果中逐项回填；§7.5 补充导出测试延迟/时限开关。接口字段与 schema 无变化（仍为 v14）。 |
 | v0.23 | 2026-12-20 | 复核缺陷修复与语义澄清（schema 仍为 v14，无迁移）：§8.11/§8.25 明确携带 `approval_id` 的元数据写请求多项返回 `invalid_request`（`field = "items"`，`reason = "single_item_required"`）；§8.38/§8.39 明确 `relative_dir` 保留前缀与 Windows 设备名/尾随空格点为 ASCII 大小写不敏感拒绝及超限帧字段定位；§8.42 补充备份/恢复路径可移植校验、暂存标记文件+进程锁清理语义、崩溃后待记账发布恢复与预先存在目标区分、verify 缺失核心表判无效；§8.43 定义 `--wait` 的派生相关任务范围。 |
 | v0.22 | 2026-12-19 | 同步实现状态并修正备份恢复错误明细：阶段 3.2/3.3 已实现（库 schema v14、15 个 MCP 工具、MCP 回环 HTTP、CLI 运维入口与发布脚本），同步引用实现计划 v0.16；§8.42 明确 `admin.backup.restore` 的 `backup_invalid`（`issues` 问题码数组与 `issue_details` 对象数组，路径不可读/非目录为空数组，复制阶段竞态为 `BackupIssue[]`）、`backup_inconsistent`（`issue` 稳定原因与可选 `detail`）及 `warnings` 稳定文本；补充备份 CLI 兼容别名（`--dest`、`--from`、`--to`、`--expected-sha256`）、审批与索引重建 CLI 的 `--idempotency-key`/`--timeout-seconds` 参数说明。接口语义与 schema 无变化。 |
 | v0.21 | 2026-12-19 | 阶段 3.2 交付与运维、阶段 3.3 单机发布契约：schema v14 新增 `output_roots`、`session_output_roots`、`export_deliveries`、`export_delivery_items`、`asset_derivations`、`approvals` 与 `settings.approval_policy`；`SessionScope` 增加可选 `output_root_ids` 与 `admin.session.issue` 初始授权（§8.4）；新增 §8.38 输出根与 `relative_dir` 安全规则；§8.39 `assets.export`（全有或全无原子发布、处理器 `shiori-export-frames` v1、清单核对/规范化参数/输出布局、交付记录 `deliveries.list/get`、崩溃恢复、GC 暂存清理）；§8.40 `assets.save_as`（选择/时序、多文件帧包与来源关系、`asset_derivations`、AssetView `derivation`）；§8.41 人工审批（策略、`approval.request`、`admin.approval.*`、动作/摘要/状态机、拒绝集成与绑定重试、各方法可选 `approval_id`、§8.11/§8.13/§8.25 更新）；§8.42 备份与恢复（`admin.backup.create/verify/restore`、`shiori-backup-manifest-v1`、快照保护、恢复后撤销会话/清派生/重建）；§8.43 `admin.maintenance.rebuild_index`；§8.44 `admin.jobs.diagnose`；§8.6 GC 结果增加可选 `removed_export_staging` 与备份/导出保护；§8.7 新增事件类型；§8.19 `jobs.get` 增加 `export_assets`/`save_as` 任务类型；§9.4 示例与 §8.39 布局/参数对齐；同步 `library_schema_version = 14` 与 CLI 入口说明。 |
