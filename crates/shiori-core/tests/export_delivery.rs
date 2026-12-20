@@ -2517,7 +2517,9 @@ fn export_processor_timeout_aborts_without_publishing() {
 
 #[test]
 fn export_processor_timeout_budget_persists_across_retries() {
-    for (timeout_ms, expect_success) in [(2000u64, true), (450u64, false)] {
+    // Source-file export keeps per-item disk work tiny so the margins below do
+    // not depend on how slow the runner's filesystem is.
+    for (timeout_ms, expect_success) in [(15_000u64, true), (1_500u64, false)] {
         let timeout_text = timeout_ms.to_string();
         let workspace = make_workspace();
         let (proc, mut admin) = CoreProc::start_env(
@@ -2526,7 +2528,7 @@ fn export_processor_timeout_budget_persists_across_retries() {
             &workspace.log,
             &[
                 ("SHIORI_ALLOW_TEST_FAULTS", "1"),
-                ("SHIORI_TEST_EXPORT_PROCESSOR_DELAY_MS", "150"),
+                ("SHIORI_TEST_EXPORT_PROCESSOR_DELAY_MS", "500"),
                 (
                     "SHIORI_TEST_EXPORT_PROCESSOR_TIMEOUT_MS",
                     timeout_text.as_str(),
@@ -2541,9 +2543,9 @@ fn export_processor_timeout_budget_persists_across_retries() {
         );
         let marker = out_dir.join("before.txt");
         fs::write(&marker, b"original").unwrap();
-        let submit = admin
-            .assets_export(&pair_export_params(&asset_a, &asset_c, &root_id), None)
-            .expect("submit");
+        let mut params = pair_export_params(&asset_a, &asset_c, &root_id);
+        params.spec = Some(export_spec(ExportMode::SourceFiles, None));
+        let submit = admin.assets_export(&params, None).expect("submit");
         let derived = workspace
             .library
             .join("derived/jobs/export")
@@ -2552,8 +2554,8 @@ fn export_processor_timeout_budget_persists_across_retries() {
         let stop_thread = Arc::clone(&stop);
         let derived_thread = derived.clone();
         let remover = std::thread::spawn(move || {
-            let ready = derived_thread.join("outputs/items/0001/frames/f03.png");
-            let target = derived_thread.join("outputs/items/0000/frames/f00.png");
+            let ready = derived_thread.join("outputs/items/0001/source/file-0000.png");
+            let target = derived_thread.join("outputs/items/0000/source/file-0000.png");
             let deadline = Instant::now() + Duration::from_secs(15);
             while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
                 if ready.is_file() && target.is_file() {
@@ -2569,7 +2571,7 @@ fn export_processor_timeout_budget_persists_across_retries() {
         });
         let job = wait_job(&mut admin, &submit.job_id);
         stop.store(true, Ordering::SeqCst);
-        assert_eq!(remover.join().unwrap(), 1, "first attempt loses frame 0");
+        assert_eq!(remover.join().unwrap(), 1, "first attempt loses file 0");
         assert_eq!(job.attempts, 2, "timeout={timeout_ms}");
         let delivery = admin
             .deliveries_get(&DeliveriesGetParams {
@@ -2587,7 +2589,7 @@ fn export_processor_timeout_budget_persists_across_retries() {
             assert_eq!(result.success_count, 2);
             assert_eq!(result.failure_count, 0);
             assert_eq!(delivery.delivery.status, DeliveryStatus::Delivered);
-            assert_eq!(delivery.delivery.output_count, 14);
+            assert_eq!(delivery.delivery.output_count, 2);
             assert!(out_dir.join("delivery/manifest.json").is_file());
             assert_eq!(fs::read(&marker).unwrap(), b"original");
         } else {
