@@ -1555,18 +1555,29 @@ fn load_delivery_items(
 
 #[derive(Clone, Copy)]
 struct ExportProcessorBudget {
-    deadline: Instant,
-    timeout: Duration,
+    base_elapsed_ms: u64,
+    timeout_ms: u64,
+    started_at: Instant,
 }
 
 impl ExportProcessorBudget {
-    fn new() -> Self {
+    fn new(base_elapsed_ms: u64) -> Self {
         let timeout =
             fault::export_processor_timeout_override().unwrap_or(EXPORT_PROCESSOR_TIMEOUT);
         Self {
-            deadline: Instant::now() + timeout,
-            timeout,
+            base_elapsed_ms,
+            timeout_ms: timeout.as_millis().min(u128::from(u64::MAX)) as u64,
+            started_at: Instant::now(),
         }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        let attempt_ms = self
+            .started_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        self.base_elapsed_ms.saturating_add(attempt_ms)
     }
 
     fn timeout_error(&self, item: &DeliveryItemRow) -> ApiError {
@@ -1574,14 +1585,11 @@ impl ExportProcessorBudget {
             .with_detail("reason", "processor_timeout")
             .with_detail("item_index", item.index)
             .with_detail("asset_id", item.asset_id.clone())
-            .with_detail(
-                "timeout_ms",
-                self.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
-            )
+            .with_detail("timeout_ms", self.timeout_ms)
     }
 
     fn check(&self, item: &DeliveryItemRow) -> Result<(), ApiError> {
-        if Instant::now() >= self.deadline {
+        if self.elapsed_ms() >= self.timeout_ms {
             return Err(self.timeout_error(item));
         }
         Ok(())
@@ -2978,27 +2986,46 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
     let mut any_failed = false;
     let mut total_bytes = 0u64;
     let mut global_output_index = 0u32;
-    let processor_budget = ExportProcessorBudget::new();
-    for row in &rows {
-        let outcome = process_export_item(
-            state,
-            row,
-            mode,
-            &outputs_dir,
-            global_output_index,
-            &mut total_bytes,
-            processor_budget,
+    let base_elapsed_ms = job
+        .payload
+        .get("processor_elapsed_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let processor_budget = ExportProcessorBudget::new(base_elapsed_ms);
+    let processor_result: Result<(), ApiError> = (|| {
+        for row in &rows {
+            let outcome = process_export_item(
+                state,
+                row,
+                mode,
+                &outputs_dir,
+                global_output_index,
+                &mut total_bytes,
+                processor_budget,
+            )?;
+            if let Some(manifest_item) = &outcome.manifest_item {
+                global_output_index =
+                    global_output_index.saturating_add(manifest_item.outputs.len() as u32);
+                manifest_items.push(manifest_item.clone());
+            }
+            if !outcome.result.ok {
+                any_failed = true;
+            }
+            results.push(outcome.result);
+        }
+        Ok(())
+    })();
+    let processor_elapsed_ms = processor_budget.elapsed_ms();
+    {
+        let conn = state.db.lock();
+        jobs::update_job_payload_u64(
+            &conn,
+            &job.job_id,
+            "processor_elapsed_ms",
+            processor_elapsed_ms,
         )?;
-        if let Some(manifest_item) = &outcome.manifest_item {
-            global_output_index =
-                global_output_index.saturating_add(manifest_item.outputs.len() as u32);
-            manifest_items.push(manifest_item.clone());
-        }
-        if !outcome.result.ok {
-            any_failed = true;
-        }
-        results.push(outcome.result);
     }
+    processor_result?;
     let fallback = ApiError::new(ErrorCode::Internal, "export item failed");
     if any_failed {
         let reason = if results.iter().any(|item| {

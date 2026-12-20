@@ -2515,6 +2515,121 @@ fn export_processor_timeout_aborts_without_publishing() {
     proc.stop();
 }
 
+#[test]
+fn export_processor_timeout_budget_persists_across_retries() {
+    for (timeout_ms, expect_success) in [(2000u64, true), (450u64, false)] {
+        let timeout_text = timeout_ms.to_string();
+        let workspace = make_workspace();
+        let (proc, mut admin) = CoreProc::start_env(
+            &workspace.library,
+            &workspace.runtime,
+            &workspace.log,
+            &[
+                ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+                ("SHIORI_TEST_EXPORT_PROCESSOR_DELAY_MS", "150"),
+                (
+                    "SHIORI_TEST_EXPORT_PROCESSOR_TIMEOUT_MS",
+                    timeout_text.as_str(),
+                ),
+                ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "200"),
+            ],
+        );
+        let (asset_a, asset_c, root_id, out_dir) = prepare_pair_export(
+            &workspace,
+            &mut admin,
+            &format!("retry-budget-{timeout_ms}"),
+        );
+        let marker = out_dir.join("before.txt");
+        fs::write(&marker, b"original").unwrap();
+        let submit = admin
+            .assets_export(&pair_export_params(&asset_a, &asset_c, &root_id), None)
+            .expect("submit");
+        let derived = workspace
+            .library
+            .join("derived/jobs/export")
+            .join(&submit.job_id);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let derived_thread = derived.clone();
+        let remover = std::thread::spawn(move || {
+            let ready = derived_thread.join("outputs/items/0001/frames/f03.png");
+            let target = derived_thread.join("outputs/items/0000/frames/f00.png");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
+                if ready.is_file() && target.is_file() {
+                    match fs::remove_file(&target) {
+                        Ok(()) => return 1usize,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => panic!("remove candidate: {error}"),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            0usize
+        });
+        let job = wait_job(&mut admin, &submit.job_id);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(remover.join().unwrap(), 1, "first attempt loses frame 0");
+        assert_eq!(job.attempts, 2, "timeout={timeout_ms}");
+        let delivery = admin
+            .deliveries_get(&DeliveriesGetParams {
+                delivery_id: submit.delivery_id.clone(),
+                include_manifest: None,
+            })
+            .unwrap();
+        if expect_success {
+            assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+            let result = match job.result.expect("job result") {
+                JobResult::ExportAssets(result) => result,
+                other => panic!("unexpected job result {other:?}"),
+            };
+            assert!(!result.aborted);
+            assert_eq!(result.success_count, 2);
+            assert_eq!(result.failure_count, 0);
+            assert_eq!(delivery.delivery.status, DeliveryStatus::Delivered);
+            assert_eq!(delivery.delivery.output_count, 14);
+            assert!(out_dir.join("delivery/manifest.json").is_file());
+            assert_eq!(fs::read(&marker).unwrap(), b"original");
+        } else {
+            assert_eq!(job.status, JobStatus::Failed, "{job:?}");
+            assert_eq!(
+                job.error.expect("job error").details["reason"],
+                json!("processor_timeout")
+            );
+            let result = match job.result.expect("job result") {
+                JobResult::ExportAssets(result) => result,
+                other => panic!("unexpected job result {other:?}"),
+            };
+            assert!(result.aborted);
+            assert_eq!(result.success_count, 0);
+            assert_eq!(result.failure_count, 2);
+            for item in &result.items {
+                assert!(!item.ok, "{timeout_ms}");
+                assert_eq!(
+                    item.error.as_ref().expect("item error").details["reason"],
+                    json!("processor_timeout")
+                );
+            }
+            assert_eq!(delivery.delivery.status, DeliveryStatus::Failed);
+            assert_eq!(delivery.delivery.output_count, 0);
+            assert_eq!(
+                delivery.delivery.error.expect("delivery error").details["reason"],
+                json!("processor_timeout")
+            );
+            assert_eq!(fs::read(&marker).unwrap(), b"original");
+            assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 1);
+            assert!(!out_dir.join("delivery").exists());
+            assert!(
+                !out_dir
+                    .join(format!(".shiori-export-{}.tmp", submit.delivery_id))
+                    .exists()
+            );
+            assert!(!derived.exists());
+        }
+        proc.stop();
+    }
+}
+
 fn asset_count(library: &Path) -> i64 {
     let db = open_db(library);
     db.query_row("SELECT COUNT(*) FROM assets", [], |row| row.get(0))

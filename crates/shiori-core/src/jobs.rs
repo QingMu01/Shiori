@@ -546,6 +546,44 @@ pub fn claim_job_in_tx(
     }))
 }
 
+/// Stores an internal numeric value in a job's payload without changing its
+/// public job view or progress metadata.
+pub(crate) fn update_job_payload_u64(
+    conn: &Connection,
+    job_id: &str,
+    key: &str,
+    value: u64,
+) -> Result<(), ApiError> {
+    let payload_json: Option<String> = db::map_db(
+        "job payload read",
+        conn.query_row(
+            "SELECT payload_json FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |row| row.get(0),
+        )
+        .optional(),
+    )?;
+    let Some(payload_json) = payload_json else {
+        return Ok(());
+    };
+    let mut payload: Value = serde_json::from_str(&payload_json)
+        .map_err(|error| db::internal_error("job payload decode", error))?;
+    let Some(object) = payload.as_object_mut() else {
+        return Ok(());
+    };
+    object.insert(key.to_string(), Value::from(value));
+    let encoded = serde_json::to_string(&payload)
+        .map_err(|error| db::internal_error("job payload encode", error))?;
+    db::map_db(
+        "job payload update",
+        conn.execute(
+            "UPDATE jobs SET payload_json = ?1 WHERE job_id = ?2",
+            params![encoded, job_id],
+        ),
+    )?;
+    Ok(())
+}
+
 /// Records an interrupted attempt for retry, respecting the 3-attempt cap.
 pub fn requeue_or_fail(
     conn: &Connection,
