@@ -3819,7 +3819,14 @@ fn waiting_job_item_syncs_when_condition_restored_before_terminal() {
                 |row| row.get(0),
             )
             .unwrap();
-        (running == 1 && waiting == 1).then_some(())
+        let job_status: String = db
+            .query_row(
+                "SELECT status FROM jobs WHERE job_id = ?1",
+                [&submit.job_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (running == 1 && waiting == 1 && job_status == "running").then_some(())
     });
     let job_now = admin
         .jobs_get(&GetJobParams {

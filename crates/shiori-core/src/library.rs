@@ -1,6 +1,6 @@
 //! Library directory layout, `library.json` and schema negotiation.
 
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -256,7 +256,7 @@ fn copy_private_synced(source: &Path, destination: &Path) -> Result<(), StartupE
 fn sync_dir(path: &Path) {
     #[cfg(unix)]
     {
-        if let Ok(dir) = File::open(path) {
+        if let Ok(dir) = fs::File::open(path) {
             let _ = dir.sync_all();
         }
     }
