@@ -25,11 +25,11 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.ref }}
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6.1.1
         with:
           version: 12.28.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           cache: pnpm
@@ -91,11 +91,11 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.ref }}
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6.1.1
         with:
           version: 12.28.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           cache: pnpm
@@ -132,7 +132,7 @@ jobs:
       - name: Verify release archive
         run: node scripts/package-release.mjs --verify dist --json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: shiori-${{ matrix.target }}
           path: dist/shiori-*
@@ -161,11 +161,11 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.ref }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: shiori-${{ matrix.target }}
           path: downloaded
@@ -178,7 +178,7 @@ jobs:
 
       - name: Upload smoke summary
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: smoke-${{ matrix.target }}
           path: smoke-${{ matrix.target }}.json
@@ -225,7 +225,7 @@ jobs:
               node /build/scripts/release-smoke.mjs --bin-dir /usr/bin --platform linux --timeout-seconds 120 --output /out/arch-smoke.json
             '
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: shiori-arch-package
