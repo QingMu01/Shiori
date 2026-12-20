@@ -231,3 +231,45 @@ jobs:
           name: shiori-arch-package
           path: artifacts/*
           if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, release, release-smoke, arch-package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: shiori-linux-x64
+          path: release-assets/linux
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: shiori-windows-x64
+          path: release-assets/windows
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: shiori-arch-package
+          path: release-assets/arch
+
+      - name: Create pre-release with artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "Shiori ${version} 测试版" \
+            --prerelease \
+            --generate-notes \
+            release-assets/linux/shiori-*.tar.gz \
+            release-assets/linux/shiori-*.tar.gz.sha256 \
+            release-assets/windows/shiori-*.zip \
+            release-assets/windows/shiori-*.zip.sha256 \
+            release-assets/arch/shiori-*.pkg.tar.zst \
+            release-assets/arch/shiori-*.pkg.tar.zst.sha256
