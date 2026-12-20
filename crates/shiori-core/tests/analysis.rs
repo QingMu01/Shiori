@@ -4589,27 +4589,23 @@ fn scheduler_spawn_failure_rolls_back_and_worker_panic_settles() {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(server.call_count(), 0);
     let db = db_conn(&library);
-    let running: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM analysis_units WHERE status = 'running'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let reserved: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM analysis_usage WHERE status = 'reserved'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let unit_status: String = db
-        .query_row(
-            "SELECT status FROM analysis_units WHERE task_kind = 'text_embedding'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (running, reserved, unit_status) = loop {
+        let state: (i64, i64, String) = db
+            .query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM analysis_units WHERE status = 'running'),
+                    (SELECT COUNT(*) FROM analysis_usage WHERE status = 'reserved'),
+                    (SELECT status FROM analysis_units WHERE task_kind = 'text_embedding')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        if state == (0, 0, "queued".to_string()) || Instant::now() >= deadline {
+            break state;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert_eq!(running, 0, "spawn failure must revert unit");
     assert_eq!(reserved, 0, "spawn failure must release reservation");
     assert_eq!(unit_status, "queued");

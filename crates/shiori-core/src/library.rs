@@ -228,7 +228,10 @@ fn copy_private_synced(source: &Path, destination: &Path) -> Result<(), StartupE
             error,
         )
     })?;
-    File::open(destination)
+    // Windows FlushFileBuffers requires a handle opened with write access.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(destination)
         .and_then(|file| file.sync_all())
         .map_err(|error| {
             StartupError::with_source(

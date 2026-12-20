@@ -271,7 +271,10 @@ fn set_private_file(path: &Path) -> Result<(), ApiError> {
 }
 
 fn sync_file(path: &Path) -> Result<(), ApiError> {
-    File::open(path)
+    // Windows FlushFileBuffers requires a handle opened with write access.
+    OpenOptions::new()
+        .write(true)
+        .open(path)
         .and_then(|file| file.sync_all())
         .map_err(|error| {
             log_io_error("sync_file", error);

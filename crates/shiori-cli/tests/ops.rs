@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use shiori_api::{
     AddImportRootParams, ApiClient, FrameStructureMode, FrameStructureSpec, GetJobParams,
     ImportCommitParams, ImportManifest, ImportManifestItem, ImportPlanParams, JobStatus,
-    MetadataFields,
+    MetadataFields, SearchParams,
 };
 
 const TINY_PNG_HEX: &str = "89504e470d0a1a0a0000000d4948445200000004000000040806000000a9f19e7e0000001249444154789c63389162f41f1933902e0000029725d16361c04b0000000049454e44ae426082";
@@ -264,6 +264,26 @@ fn seed_asset(runtime: &Path, tmp: &Path) -> String {
     }
 }
 
+fn wait_search_index_ready(runtime: &Path, asset_id: &str) {
+    let mut admin = ApiClient::connect_admin(runtime).expect("connect admin");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let result = admin
+            .assets_search(&SearchParams::default())
+            .expect("search index wait");
+        if result.retrieval.coverage.lexical_indexed >= 1
+            && result.items.iter().any(|item| item.asset_id == asset_id)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "search index did not become ready"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[test]
 fn cli_backup_create_verify_restore_ops() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -436,6 +456,7 @@ fn cli_maintenance_rebuild_index_and_job_diagnose_ops() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (_library, runtime) = start_core(tmp.path());
     let asset_id = seed_asset(&runtime, tmp.path());
+    wait_search_index_ready(&runtime, &asset_id);
 
     let rebuilt = run_json(
         &runtime,
