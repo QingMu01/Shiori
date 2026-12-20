@@ -3124,9 +3124,9 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
     assert_eq!(plan_version.file_refs.len(), 4);
     assert_eq!(plan_version.file_refs[0].role, FileRole::Primary);
     assert_eq!(plan_version.file_refs[0].ordinal, 0);
-    for index in 1..4usize {
-        assert_eq!(plan_version.file_refs[index].role, FileRole::Attachment);
-        assert_eq!(plan_version.file_refs[index].ordinal, (index - 1) as u32);
+    for (offset, file_ref) in plan_version.file_refs.iter().skip(1).enumerate() {
+        assert_eq!(file_ref.role, FileRole::Attachment);
+        assert_eq!(file_ref.ordinal, offset as u32);
     }
     assert_eq!(
         plan_version
@@ -3145,9 +3145,9 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
     let new_version_id = applied.new_version_id.clone().unwrap();
     let new_version = applied.version.as_ref().expect("new version");
     assert_eq!(new_version.file_refs.len(), 4);
-    for index in 1..4usize {
-        assert_eq!(new_version.file_refs[index].role, FileRole::Attachment);
-        assert_eq!(new_version.file_refs[index].ordinal, (index - 1) as u32);
+    for (offset, file_ref) in new_version.file_refs.iter().skip(1).enumerate() {
+        assert_eq!(file_ref.role, FileRole::Attachment);
+        assert_eq!(file_ref.ordinal, offset as u32);
     }
     let content = admin
         .content_read(&ContentReadParams {
