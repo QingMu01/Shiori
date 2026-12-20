@@ -1558,6 +1558,8 @@ struct ExportProcessorBudget {
     base_elapsed_ms: u64,
     timeout_ms: u64,
     started_at: Instant,
+    synthetic_elapsed_ms: u64,
+    step_ms: Option<u64>,
 }
 
 impl ExportProcessorBudget {
@@ -1568,15 +1570,20 @@ impl ExportProcessorBudget {
             base_elapsed_ms,
             timeout_ms: timeout.as_millis().min(u128::from(u64::MAX)) as u64,
             started_at: Instant::now(),
+            synthetic_elapsed_ms: 0,
+            step_ms: fault::export_processor_step_override(),
         }
     }
 
     fn elapsed_ms(&self) -> u64 {
-        let attempt_ms = self
-            .started_at
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
+        let attempt_ms = if self.step_ms.is_some() {
+            self.synthetic_elapsed_ms
+        } else {
+            self.started_at
+                .elapsed()
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64
+        };
         self.base_elapsed_ms.saturating_add(attempt_ms)
     }
 
@@ -1595,7 +1602,10 @@ impl ExportProcessorBudget {
         Ok(())
     }
 
-    fn delay_for_test(&self, item: &DeliveryItemRow) -> Result<(), ApiError> {
+    fn delay_for_test(&mut self, item: &DeliveryItemRow) -> Result<(), ApiError> {
+        if let Some(step_ms) = self.step_ms {
+            self.synthetic_elapsed_ms = self.synthetic_elapsed_ms.saturating_add(step_ms);
+        }
         let delay = fault::export_processor_delay();
         if !delay.is_zero() {
             std::thread::sleep(delay);
@@ -1672,7 +1682,7 @@ fn process_export_item_inner(
     outputs_dir: &Path,
     output_index_start: u32,
     total_bytes_so_far: &mut u64,
-    budget: ExportProcessorBudget,
+    budget: &mut ExportProcessorBudget,
 ) -> Result<ItemOutcome, ApiError> {
     budget.check(item)?;
     budget.delay_for_test(item)?;
@@ -1907,7 +1917,7 @@ fn process_export_item(
     outputs_dir: &Path,
     output_index_start: u32,
     total_bytes_so_far: &mut u64,
-    budget: ExportProcessorBudget,
+    budget: &mut ExportProcessorBudget,
 ) -> Result<ItemOutcome, ApiError> {
     match process_export_item_inner(
         state,
@@ -2511,6 +2521,7 @@ fn handle_recovery(
                 .manifest_size_bytes
                 .map(|value| value.max(0) as u64)
                 .unwrap_or(manifest_json.len() as u64);
+            let _ = fs::remove_dir_all(&derived_dir);
             finalize_export_delivered(
                 state,
                 job,
@@ -2521,7 +2532,6 @@ fn handle_recovery(
                 &manifest_json,
                 &results,
             )?;
-            let _ = fs::remove_dir_all(&derived_dir);
             Ok(Some(Value::Null))
         }
         Err(()) => {
@@ -2991,7 +3001,7 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
         .get("processor_elapsed_ms")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let processor_budget = ExportProcessorBudget::new(base_elapsed_ms);
+    let mut processor_budget = ExportProcessorBudget::new(base_elapsed_ms);
     let processor_result: Result<(), ApiError> = (|| {
         for row in &rows {
             let outcome = process_export_item(
@@ -3001,7 +3011,7 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
                 &outputs_dir,
                 global_output_index,
                 &mut total_bytes,
-                processor_budget,
+                &mut processor_budget,
             )?;
             if let Some(manifest_item) = &outcome.manifest_item {
                 global_output_index =
@@ -3143,6 +3153,7 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
         }
     }
     fault::trigger("export.after_rename_before_delivery_commit");
+    let _ = fs::remove_dir_all(&derived_dir);
     finalize_export_delivered(
         state,
         job,
@@ -3153,7 +3164,6 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
         &manifest_json,
         &results,
     )?;
-    let _ = fs::remove_dir_all(&derived_dir);
     Ok(Value::Null)
 }
 

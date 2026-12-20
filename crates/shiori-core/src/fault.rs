@@ -170,6 +170,26 @@ pub fn export_processor_delay() -> Duration {
     env_ms("SHIORI_TEST_EXPORT_PROCESSOR_DELAY_MS")
 }
 
+/// Deterministic per-item processor elapsed step for export timeout tests.
+/// When set, budget accounting uses this step instead of wall time so tests
+/// do not depend on runner filesystem speed.
+pub fn export_processor_step_override() -> Option<u64> {
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
+    #[cfg(debug_assertions)]
+    {
+        if !test_faults_allowed() {
+            return None;
+        }
+        std::env::var("SHIORI_TEST_EXPORT_PROCESSOR_STEP_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+    }
+}
+
 /// Delay before staging export outputs so tests can tamper with candidates.
 pub fn export_stage_delay() -> Duration {
     env_ms("SHIORI_TEST_EXPORT_STAGE_DELAY_MS")

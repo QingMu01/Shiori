@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.18 |
+| 版本 | v0.19 |
 | 日期 | 2026-12-20 |
 | 状态 | 接口真源（阶段 1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 `export_assets` 与阶段 3.3 回环 HTTP 均已实现，底层 Core API 库 schema v14；工具表覆盖 6 个只读工具、2 个元数据写工具与 7 个内容工具，共 15 个） |
-| 设计依据 | [设计书 v0.15](../DESIGN.md) · [Core API 契约](./core-api.md) v0.25 |
+| 设计依据 | [设计书 v0.15](../DESIGN.md) · [Core API 契约](./core-api.md) v0.26 |
 | 实现位置 | `crates/shiori-mcp`（MCP 适配器，独立进程；15 个工具） |
 
 本文定义 MCP 适配器与 AI 客户端之间的协议、启动配置、本机 stdio 与鉴权回环 HTTP 传输、`initialize`/`tools/list`/`tools/call`/`resources/list`/`resources/read` 行为、15 个工具 schema、资源 URI 与错误映射。底层请求/响应字段以 [Core API 契约](./core-api.md) 和 `crates/shiori-api` 为准。
@@ -921,6 +921,7 @@
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.19 | 2026-12-20 | 同步引用 Core API v0.26（导出测试钩子补充）；工具 schema、参数与错误语义无变化。 |
 | v0.18 | 2026-12-20 | 同步引用 Core API v0.25（Windows 命名管道实例唯一后缀）；工具 schema、参数与错误语义无变化。 |
 | v0.17 | 2026-12-19 | 同步实现状态为阶段 3.2/3.3 已实现（15 个工具、`shiori-mcp http` 回环 HTTP、审批字段透传与发布集成），引用 Core API v0.22；工具 schema、参数与错误语义无变化。 |
 | v0.16 | 2026-12-19 | 阶段 3.2/3.3 契约：新增第 15 个工具 `export_assets`（映射 `assets.export`，schema/`ExportSubmitResult` 文本摘要/`get_job` 的 `export_assets` 摘要；工具可见性 6/8/15）；`update_metadata` 与 `delete_assets` 增加可选 `approval_id`（受限字段与批量删除审批绑定重试，旧客户端兼容），删除审批提示/工具错误透传；`initialize` 指令更新；新增本机鉴权回环 HTTP 传输（`shiori-mcp http`、仅字面量回环 IP、token 仅环境变量、ready-file、Host/Origin/鉴权/`Content-Type`/`Accept`/4 MiB 校验、单对象/batch≤32、202/JSON/SSE 响应规则、无 GET/DELETE 端点），stdio 保持兼容并共享 Server 状态；新增 §8 HTTP 矩阵测试要求；补充资源读取/限流/隐藏工具在 HTTP 下的行为。 |

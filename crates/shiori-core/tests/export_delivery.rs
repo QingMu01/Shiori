@@ -2517,9 +2517,9 @@ fn export_processor_timeout_aborts_without_publishing() {
 
 #[test]
 fn export_processor_timeout_budget_persists_across_retries() {
-    // Source-file export keeps per-item disk work tiny so the margins below do
-    // not depend on how slow the runner's filesystem is.
-    for (timeout_ms, expect_success) in [(15_000u64, true), (1_500u64, false)] {
+    // Source-file export keeps processing light; the synthetic per-item step
+    // makes the timeout boundary independent of runner filesystem speed.
+    for (timeout_ms, expect_success) in [(1_000u64, true), (250u64, false)] {
         let timeout_text = timeout_ms.to_string();
         let workspace = make_workspace();
         let (proc, mut admin) = CoreProc::start_env(
@@ -2528,7 +2528,7 @@ fn export_processor_timeout_budget_persists_across_retries() {
             &workspace.log,
             &[
                 ("SHIORI_ALLOW_TEST_FAULTS", "1"),
-                ("SHIORI_TEST_EXPORT_PROCESSOR_DELAY_MS", "500"),
+                ("SHIORI_TEST_EXPORT_PROCESSOR_STEP_MS", "100"),
                 (
                     "SHIORI_TEST_EXPORT_PROCESSOR_TIMEOUT_MS",
                     timeout_text.as_str(),

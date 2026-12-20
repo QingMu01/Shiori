@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.25 |
+| 版本 | v0.26 |
 | 日期 | 2026-12-20 |
 | 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 交付与运维与阶段 3.3 单机发布均已实现；库 schema v14 已实现） |
 | 协议版本 | `1` |
@@ -362,7 +362,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `backup.after_staging_before_rename` | 备份内容已写入目标父目录暂存目录且已 fsync，尚未改名 | 目标路径不存在；重试清理暂存并重建，不留半成品 |
 | `restore.after_staging_before_rename` | 恢复库已在目标父目录暂存目录完成迁移与恢复后处理，尚未改名 | 目标路径不存在；重试清理暂存，当前库不受影响 |
 
-`SHIORI_TEST_DERIVED_DELAY_MS`（派生处理人为延迟，用于验证慢任务在数据库事务外执行）与测试处理器覆盖（`SHIORI_TEST_PREVIEW_PROCESSORS`、`SHIORI_TEST_DISABLE_DEFAULT_PROCESSOR` 等）遵循同一门控：仅调试构建且 `SHIORI_ALLOW_TEST_FAULTS=1` 时生效。导出测试钩子 `SHIORI_TEST_EXPORT_STAGE_DELAY_MS`（产物生成与清单保存后、暂存前延迟）、`SHIORI_TEST_EXPORT_PROCESSOR_DELAY_MS`（逐项处理器执行期间延迟）与 `SHIORI_TEST_EXPORT_PROCESSOR_TIMEOUT_MS`（覆盖处理器执行时限）同样遵循该门控，release 构建忽略。分析测试钩子 `SHIORI_TEST_ANALYSIS_DISPATCH_DELAY_MS`、`SHIORI_TEST_ANALYSIS_PREPARE_DELAY_MS`、`SHIORI_TEST_ANALYSIS_PANIC`、`SHIORI_TEST_ANALYSIS_SPAWN_FAIL` 与 `SHIORI_TEST_HTTP_TIMEOUT_MS` 同样遵循该门控，release 构建忽略。
+`SHIORI_TEST_DERIVED_DELAY_MS`（派生处理人为延迟，用于验证慢任务在数据库事务外执行）与测试处理器覆盖（`SHIORI_TEST_PREVIEW_PROCESSORS`、`SHIORI_TEST_DISABLE_DEFAULT_PROCESSOR` 等）遵循同一门控：仅调试构建且 `SHIORI_ALLOW_TEST_FAULTS=1` 时生效。导出测试钩子 `SHIORI_TEST_EXPORT_STAGE_DELAY_MS`（产物生成与清单保存后、暂存前延迟）、`SHIORI_TEST_EXPORT_PROCESSOR_DELAY_MS`（逐项处理器执行期间延迟）、`SHIORI_TEST_EXPORT_PROCESSOR_STEP_MS`（测试用确定性逐项处理器耗时步进，替代真实耗时用于跨重试预算断言）与 `SHIORI_TEST_EXPORT_PROCESSOR_TIMEOUT_MS`（覆盖处理器执行时限）同样遵循该门控，release 构建忽略。分析测试钩子 `SHIORI_TEST_ANALYSIS_DISPATCH_DELAY_MS`、`SHIORI_TEST_ANALYSIS_PREPARE_DELAY_MS`、`SHIORI_TEST_ANALYSIS_PANIC`、`SHIORI_TEST_ANALYSIS_SPAWN_FAIL` 与 `SHIORI_TEST_HTTP_TIMEOUT_MS` 同样遵循该门控，release 构建忽略。
 
 **可控测试时钟（§7.5）**：`SHIORI_TEST_CLOCK_RFC3339` 为 RFC 3339 UTC 时间（例如 `2026-12-17T01:30:00Z`）。仅当调试构建（`cfg!(debug_assertions)`）且 `SHIORI_ALLOW_TEST_FAULTS=1` 时 Core 才把它作为所有业务时间（`now_rfc3339`、`now_epoch`、`now_millis`、保留期、引用过期、会话过期、预算日界和定时窗口）的唯一来源；`release` 构建从不读取或采用该变量。测试通过修改环境变量并重启 Core 跨越时间窗、日界与保留期。真实等待/轮询循环仍使用进程单调时钟，不受固定业务时钟影响。
 
@@ -2075,6 +2075,7 @@ type ExportManifestItem = {
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.26 | 2026-12-20 | §7.5 增加导出测试钩子 `SHIORI_TEST_EXPORT_PROCESSOR_STEP_MS`（仅调试测试门控，用于确定性验证处理器时限跨重试预算）；接口字段、协议与 schema 无变化（仍为 v14）。 |
 | v0.25 | 2026-12-20 | Windows 命名管道端点增加实例唯一后缀（`\\.\pipe\shiori-<library_id>-<channel>-<instance>`），避免同一 `library_id` 的多个 Core 实例（例如备份恢复出的新库与原库并行运行）在不同运行时目录下管道名冲突；客户端仍从运行时目录描述文件读取实际管道名。接口字段、协议与 schema 无变化（仍为 v14）。 |
 | v0.24 | 2026-12-20 | 导出处理器执行时限与复验修复：§8.39 增加内置导出处理器单任务 300 秒执行时限（按任务累计处理器耗时并在重试间保留）、超时条目错误（`processor_timeout`）与任务/交付失败原因 `processor_timeout`，暂存核对汇总全部异常项并在失败结果中逐项回填；§7.5 补充导出测试延迟/时限开关。接口字段与 schema 无变化（仍为 v14）。 |
 | v0.23 | 2026-12-20 | 复核缺陷修复与语义澄清（schema 仍为 v14，无迁移）：§8.11/§8.25 明确携带 `approval_id` 的元数据写请求多项返回 `invalid_request`（`field = "items"`，`reason = "single_item_required"`）；§8.38/§8.39 明确 `relative_dir` 保留前缀与 Windows 设备名/尾随空格点为 ASCII 大小写不敏感拒绝及超限帧字段定位；§8.42 补充备份/恢复路径可移植校验、暂存标记文件+进程锁清理语义、崩溃后待记账发布恢复与预先存在目标区分、verify 缺失核心表判无效；§8.43 定义 `--wait` 的派生相关任务范围。 |
