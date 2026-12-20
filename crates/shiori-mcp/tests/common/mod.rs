@@ -425,6 +425,7 @@ pub fn wait_index_ready(admin: &mut ApiClient, expected_active: u64) {
             .map(|result| {
                 result.retrieval.coverage.total_active == expected_active
                     && result.retrieval.coverage.lexical_indexed == expected_active
+                    && result.retrieval.coverage.derived_features_indexed == expected_active
                     && result.items.iter().all(|item| {
                         item.processing.search_index == shiori_api::ProcessingState::Ready
                     })

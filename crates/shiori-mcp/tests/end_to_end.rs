@@ -62,6 +62,7 @@ fn wait_index_ready(runtime: &Path, expected: u64) {
             && let Ok(result) = admin.assets_search(&shiori_api::SearchParams::default())
             && result.retrieval.coverage.total_active == expected
             && result.retrieval.coverage.lexical_indexed == expected
+            && result.retrieval.coverage.derived_features_indexed == expected
         {
             return;
         }
