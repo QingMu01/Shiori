@@ -184,12 +184,12 @@ pub fn compute_layout(
         .with_detail("height", height));
     }
     let mut frames = Vec::with_capacity(request.frames.len());
-    for index in 0..request.frames.len() {
+    for (index, frame) in request.frames.iter().enumerate() {
         let col = (index as u64) % columns;
         let row = (index as u64) / columns;
         let x = margin + col * (cell_w + gap);
         let y = margin + row * (label_height + cell_h + gap) + label_height;
-        let display = request.frames[index].display_size;
+        let display = frame.display_size;
         frames.push(Rect {
             x: x as u32,
             y: y as u32,
