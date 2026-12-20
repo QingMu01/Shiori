@@ -145,6 +145,11 @@ pub fn blob_staging_delay() -> Duration {
     }
 }
 
+/// Delay before staging export outputs so tests can tamper with candidates.
+pub fn export_stage_delay() -> Duration {
+    env_ms("SHIORI_TEST_EXPORT_STAGE_DELAY_MS")
+}
+
 /// Artificial delay during backup/restore staging after snapshot protection
 /// is installed (or files copied), only honoured in debug fault-enabled test
 /// runs. Lets tests exercise concurrent GC/purge protection windows.

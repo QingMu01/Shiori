@@ -2516,6 +2516,22 @@ fn write_staging_file(staging_root: &Path, relative: &Path, bytes: &[u8]) -> Res
     Ok(())
 }
 
+fn missing_candidate_error(
+    item: &ExportManifestItem,
+    path: &str,
+    error: &std::io::Error,
+) -> ApiError {
+    ApiError::new(
+        ErrorCode::Internal,
+        format!("export candidate missing: {error}"),
+    )
+    .with_detail("reason", "output_verification_failed")
+    .with_detail("item_index", item.index)
+    .with_detail("asset_id", item.source.asset_id.clone())
+    .with_detail("path", path)
+    .with_detail("field", "exists")
+}
+
 fn stage_export_dir(
     staging: &Path,
     outputs_dir: &Path,
@@ -2525,15 +2541,46 @@ fn stage_export_dir(
 ) -> Result<(), ApiError> {
     for item in &manifest.items {
         for output in &item.outputs {
-            let relative = safe_manifest_relative(&output.path)
-                .ok_or_else(|| verification_error_from_output(item.index, &output.path, "path"))?;
+            let relative = safe_manifest_relative(&output.path).ok_or_else(|| {
+                verification_error_from_output(
+                    item.index,
+                    &item.source.asset_id,
+                    &output.path,
+                    "path",
+                )
+            })?;
             let candidate = outputs_dir.join(&relative);
+            let meta = match fs::symlink_metadata(&candidate) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(missing_candidate_error(item, &output.path, &error));
+                }
+                Err(error) => {
+                    return Err(db::internal_error(
+                        "export candidate inspect",
+                        format!("{error}"),
+                    ));
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(verification_error_from_output(
+                    item.index,
+                    &item.source.asset_id,
+                    &output.path,
+                    "file_type",
+                ));
+            }
             let bytes = fs::read(&candidate).map_err(|error| {
-                db::internal_error("export candidate missing", format!("{error}"))
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    missing_candidate_error(item, &output.path, &error)
+                } else {
+                    db::internal_error("export candidate read", format!("{error}"))
+                }
             })?;
             if bytes.len() as u64 != output.size_bytes || sha256_hex(&bytes) != output.sha256 {
                 return Err(verification_error_from_output(
                     item.index,
+                    &item.source.asset_id,
                     &output.path,
                     "sha256",
                 ));
@@ -2566,15 +2613,56 @@ fn stage_export_dir(
     Ok(())
 }
 
-fn verification_error_from_output(item_index: u32, path: &str, field: &str) -> ApiError {
+fn verification_error_from_output(
+    item_index: u32,
+    asset_id: &str,
+    path: &str,
+    field: &str,
+) -> ApiError {
     ApiError::new(
         ErrorCode::InvalidRequest,
         "export output verification failed",
     )
     .with_detail("reason", "output_verification_failed")
     .with_detail("item_index", item_index)
+    .with_detail("asset_id", asset_id)
     .with_detail("path", path)
     .with_detail("field", field)
+}
+
+fn apply_verification_failure_to_results(
+    results: &mut [ExportJobItemResult],
+    error: &ApiError,
+) -> bool {
+    if error.details.get("reason").and_then(Value::as_str) != Some("output_verification_failed") {
+        return false;
+    }
+    let Some(item_index) = error
+        .details
+        .get("item_index")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(result) = results.iter_mut().find(|result| result.index == item_index) else {
+        return false;
+    };
+    let mut item_error = ApiError::new(
+        ErrorCode::InvalidRequest,
+        "export output verification failed",
+    );
+    item_error.details = error.details.clone();
+    item_error.details.insert(
+        "reason".to_string(),
+        Value::String("output_verification_failed".to_string()),
+    );
+    result.ok = false;
+    result.status = ExportItemStatus::Failed;
+    result.output_count = 0;
+    result.output_bytes = 0;
+    result.error = Some(item_error);
+    true
 }
 
 fn publish_precheck_reason(
@@ -2813,6 +2901,10 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
         )?;
         db::map_db("transaction commit", tx.commit())?;
     }
+    let stage_delay = fault::export_stage_delay();
+    if !stage_delay.is_zero() {
+        std::thread::sleep(stage_delay);
+    }
     let Some(target_parent) = target.parent() else {
         return Err(db::internal_error("export target", "target has no parent"));
     };
@@ -2845,6 +2937,7 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
         if error.code == ErrorCode::Internal || error.code == ErrorCode::RateLimited {
             return Err(error);
         }
+        apply_verification_failure_to_results(&mut results, &error);
         cleanup_working_dirs(state, &job.job_id, &delivery);
         finalize_export_failure(state, job, &delivery, "item_failed", results, &error)?;
         return Ok(Value::Null);
@@ -2908,9 +3001,16 @@ fn run_export_job(state: &CoreState, job: &ClaimedJob) -> Result<Value, ApiError
                     let conn = state.db.lock();
                     load_delivery_items(&conn, &delivery.delivery_id)?
                 };
-                let results = results_from_delivery_rows(&rows, &error);
+                let mut results = results_from_delivery_rows(&rows, &error);
+                let verification_failed =
+                    apply_verification_failure_to_results(&mut results, &error);
                 cleanup_working_dirs(state, &job.job_id, &delivery);
-                finalize_export_failure(state, job, &delivery, "internal", results, &error)?;
+                let reason = if verification_failed {
+                    "item_failed"
+                } else {
+                    "internal"
+                };
+                finalize_export_failure(state, job, &delivery, reason, results, &error)?;
             }
             Ok(Value::Null)
         }

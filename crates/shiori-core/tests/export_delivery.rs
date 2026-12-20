@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -1896,6 +1898,322 @@ fn export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version
         delivery.delivery.error.unwrap().details["reason"],
         json!("output_root_changed")
     );
+    proc.stop();
+}
+
+fn prepare_pair_export(
+    workspace: &Workspace,
+    admin: &mut ApiClient,
+    out_name: &str,
+) -> (String, String, String, PathBuf) {
+    let import_root = add_import_root(admin, &workspace.samples_root);
+    let imported = import_samples(admin, &import_root, &[SampleCode::A, SampleCode::C]);
+    let asset_a = imported.get("A").unwrap().0.clone();
+    let asset_c = imported.get("C").unwrap().0.clone();
+    let out_dir = workspace.out_roots.join(out_name);
+    fs::create_dir_all(&out_dir).unwrap();
+    let root = add_output_root(admin, &out_dir, None);
+    let out_dir = fs::canonicalize(&out_dir).unwrap();
+    (asset_a, asset_c, root.root_id, out_dir)
+}
+
+fn pair_export_params(asset_a: &str, asset_c: &str, root_id: &str) -> ExportParams {
+    ExportParams {
+        root_id: Some(root_id.to_string()),
+        relative_dir: Some("delivery".to_string()),
+        spec: None,
+        items: vec![
+            ExportItemRequest {
+                asset_id: asset_a.to_string(),
+                version_id: None,
+            },
+            ExportItemRequest {
+                asset_id: asset_c.to_string(),
+                version_id: None,
+            },
+        ],
+    }
+}
+
+fn assert_aborted_pair_result(
+    job: &JobView,
+    delivery: &DeliverySummary,
+    asset_a: &str,
+    field: &str,
+) {
+    assert_eq!(job.status, JobStatus::Failed, "{job:?}");
+    let job_error = job.error.clone().expect("job error");
+    assert_eq!(job_error.code, ErrorCode::JobFailed);
+    assert_eq!(job_error.details["job_id"], json!(job.job_id));
+    assert_eq!(job_error.details["reason"], json!("item_failed"));
+    let result = match job.result.clone().expect("job result") {
+        JobResult::ExportAssets(result) => result,
+        other => panic!("unexpected job result {other:?}"),
+    };
+    assert!(result.aborted);
+    assert_eq!(result.manifest_sha256, "");
+    assert_eq!(result.manifest_size_bytes, 0);
+    assert_eq!(result.items.len(), 2);
+    assert_eq!(result.success_count, 1);
+    assert_eq!(result.failure_count, 1);
+    assert!(!result.items[0].ok);
+    assert_eq!(result.items[0].status, ExportItemStatus::Failed);
+    assert_eq!(result.items[0].output_count, 0);
+    assert_eq!(result.items[0].output_bytes, 0);
+    let item_error = result.items[0].error.as_ref().expect("item error");
+    assert_eq!(item_error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        item_error.details["reason"],
+        json!("output_verification_failed")
+    );
+    assert_eq!(item_error.details["item_index"], json!(0));
+    assert_eq!(item_error.details["asset_id"], json!(asset_a));
+    assert_eq!(
+        item_error.details["path"],
+        json!("items/0000/frames/f00.png")
+    );
+    assert_eq!(item_error.details["field"], json!(field));
+    assert!(result.items[1].ok);
+    assert_eq!(result.items[1].status, ExportItemStatus::Succeeded);
+    assert_eq!(result.items[1].output_count, 7);
+    assert!(result.items[1].output_bytes > 0);
+    assert!(result.items[1].error.is_none());
+    assert_eq!(delivery.status, DeliveryStatus::Failed);
+    assert_eq!(delivery.output_count, 0);
+    assert_eq!(delivery.total_bytes, 0);
+    let delivery_error = delivery.error.clone().expect("delivery error");
+    assert_eq!(delivery_error.details["reason"], json!("item_failed"));
+}
+
+#[test]
+fn export_stage_verification_failures_record_item_errors_and_publish_nothing() {
+    // 1. Candidate bytes replaced after per-item verification: item 0 fails
+    // with a structured verification error while item 1 keeps its result.
+    let workspace = make_workspace();
+    let (proc, mut admin) = CoreProc::start_env(
+        &workspace.library,
+        &workspace.runtime,
+        &workspace.log,
+        &[
+            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+            ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "400"),
+        ],
+    );
+    let (asset_a, asset_c, root_id, out_dir) =
+        prepare_pair_export(&workspace, &mut admin, "tamper-stage");
+    let submit = admin
+        .assets_export(&pair_export_params(&asset_a, &asset_c, &root_id), None)
+        .expect("submit");
+    let derived = workspace
+        .library
+        .join("derived/jobs/export")
+        .join(&submit.job_id);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let derived_thread = derived.clone();
+    let tamper = std::thread::spawn(move || {
+        let marker = derived_thread.join("outputs/items/0001/frames/f01.png");
+        let target = derived_thread.join("outputs/items/0000/frames/f00.png");
+        let replacement = derived_thread.join("outputs/items/0000/frames/f01.png");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
+            if marker.is_file() && target.is_file() {
+                let bytes = fs::read(&replacement).expect("replacement frame");
+                fs::write(&target, &bytes).expect("replace candidate");
+                return 1usize;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        0usize
+    });
+    let job = wait_job(&mut admin, &submit.job_id);
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(tamper.join().unwrap(), 1, "candidate must be replaced");
+    assert_eq!(job.attempts, 1);
+    let delivery = admin
+        .deliveries_get(&DeliveriesGetParams {
+            delivery_id: submit.delivery_id.clone(),
+            include_manifest: None,
+        })
+        .unwrap();
+    assert_aborted_pair_result(&job, &delivery.delivery, &asset_a, "sha256");
+    assert!(!out_dir.join("delivery").exists());
+    assert!(
+        !out_dir
+            .join(format!(".shiori-export-{}.tmp", submit.delivery_id))
+            .exists()
+    );
+    assert!(!derived.exists());
+    {
+        let db = open_db(&workspace.library);
+        let error_json: Option<String> = db
+            .query_row(
+                "SELECT error_json FROM export_delivery_items
+                 WHERE delivery_id = ?1 AND item_index = 0",
+                rusqlite::params![submit.delivery_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let item_error: ApiError =
+            serde_json::from_str(error_json.as_deref().expect("item error row")).unwrap();
+        assert_eq!(
+            item_error.details["reason"],
+            json!("output_verification_failed")
+        );
+        assert_eq!(item_error.details["field"], json!("sha256"));
+        assert_eq!(
+            item_error.details["path"],
+            json!("items/0000/frames/f00.png")
+        );
+    }
+    proc.stop();
+
+    // 2. Continuous candidate loss exhausts the 3 attempts; the final failure
+    // must mark the affected item failed with a locatable verification error.
+    let workspace = make_workspace();
+    let (proc, mut admin) = CoreProc::start_env(
+        &workspace.library,
+        &workspace.runtime,
+        &workspace.log,
+        &[
+            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+            ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "400"),
+        ],
+    );
+    let (asset_a, asset_c, root_id, out_dir) =
+        prepare_pair_export(&workspace, &mut admin, "missing-stage");
+    let submit = admin
+        .assets_export(&pair_export_params(&asset_a, &asset_c, &root_id), None)
+        .expect("submit");
+    let derived = workspace
+        .library
+        .join("derived/jobs/export")
+        .join(&submit.job_id);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let derived_thread = derived.clone();
+    let remover = std::thread::spawn(move || {
+        let marker = derived_thread.join("outputs/items/0001/frames/f01.png");
+        let target = derived_thread.join("outputs/items/0000/frames/f00.png");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut removed = 0usize;
+        while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
+            if marker.is_file() && target.is_file() {
+                match fs::remove_file(&target) {
+                    Ok(()) => removed += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("remove candidate: {error}"),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        removed
+    });
+    let job = wait_job(&mut admin, &submit.job_id);
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(remover.join().unwrap(), 3, "each attempt removes frame 0");
+    assert_eq!(job.attempts, 3);
+    let delivery = admin
+        .deliveries_get(&DeliveriesGetParams {
+            delivery_id: submit.delivery_id.clone(),
+            include_manifest: None,
+        })
+        .unwrap();
+    assert_aborted_pair_result(&job, &delivery.delivery, &asset_a, "exists");
+    assert!(!out_dir.join("delivery").exists());
+    assert!(
+        !out_dir
+            .join(format!(".shiori-export-{}.tmp", submit.delivery_id))
+            .exists()
+    );
+    assert!(!derived.exists());
+    proc.stop();
+
+    // 3. A transient candidate loss still recovers on retry and publishes all
+    // verified outputs.
+    let workspace = make_workspace();
+    let (proc, mut admin) = CoreProc::start_env(
+        &workspace.library,
+        &workspace.runtime,
+        &workspace.log,
+        &[
+            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+            ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "400"),
+        ],
+    );
+    let (asset_a, asset_c, root_id, out_dir) =
+        prepare_pair_export(&workspace, &mut admin, "transient-stage");
+    let submit = admin
+        .assets_export(&pair_export_params(&asset_a, &asset_c, &root_id), None)
+        .expect("submit");
+    let derived = workspace
+        .library
+        .join("derived/jobs/export")
+        .join(&submit.job_id);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let derived_thread = derived.clone();
+    let once = std::thread::spawn(move || {
+        let marker = derived_thread.join("outputs/items/0001/frames/f01.png");
+        let target = derived_thread.join("outputs/items/0000/frames/f00.png");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
+            if marker.is_file() && target.is_file() {
+                match fs::remove_file(&target) {
+                    Ok(()) => return 1usize,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("remove candidate: {error}"),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        0usize
+    });
+    let job = wait_job(&mut admin, &submit.job_id);
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(once.join().unwrap(), 1, "first attempt loses frame 0");
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    assert_eq!(job.attempts, 2);
+    let result = match job.result.expect("job result") {
+        JobResult::ExportAssets(result) => result,
+        other => panic!("unexpected job result {other:?}"),
+    };
+    assert!(!result.aborted);
+    assert_eq!(result.success_count, 2);
+    assert_eq!(result.failure_count, 0);
+    assert!(
+        result
+            .items
+            .iter()
+            .all(|item| item.ok && item.output_count == 7)
+    );
+    let delivery = admin
+        .deliveries_get(&DeliveriesGetParams {
+            delivery_id: submit.delivery_id.clone(),
+            include_manifest: Some(true),
+        })
+        .unwrap();
+    assert_eq!(delivery.delivery.status, DeliveryStatus::Delivered);
+    assert_eq!(delivery.delivery.output_count, 14);
+    let manifest: Value =
+        serde_json::from_str(delivery.manifest_json.as_deref().expect("manifest json")).unwrap();
+    let outputs: Vec<&Value> = manifest["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|item| item["outputs"].as_array().unwrap())
+        .collect();
+    assert_eq!(outputs.len(), 14);
+    for output in outputs {
+        let bytes = fs::read(
+            out_dir
+                .join("delivery")
+                .join(output["path"].as_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(sha256_hex(&bytes), output["sha256"].as_str().unwrap());
+    }
+    assert!(!derived.exists());
     proc.stop();
 }
 
