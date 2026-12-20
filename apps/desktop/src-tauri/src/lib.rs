@@ -601,12 +601,94 @@ fn spawn_core_process(
         .stdout(Stdio::from(log_stdout))
         .stderr(Stdio::from(log_file));
     configure_detached(&mut command);
-    command.spawn().map_err(|error| {
+    spawn_detached_child(&mut command).map_err(|error| {
         internal_error(
             "start_failed",
             format!("failed to start {}: {error}", binary.display()),
         )
     })
+}
+
+fn spawn_detached_child(command: &mut Command) -> io::Result<Child> {
+    #[cfg(not(windows))]
+    {
+        command.spawn()
+    }
+    #[cfg(windows)]
+    {
+        windows_spawn::spawn(command)
+    }
+}
+
+// A detached Core must not inherit the shell's standard handles. On Windows,
+// handles inherited from a pipeline stay open for the lifetime of Core, so a
+// caller reading the desktop process's stdout/stderr waits for EOF even after
+// the shell exits.
+#[cfg(windows)]
+mod windows_spawn {
+    use std::io;
+    use std::process::{Child, Command};
+    use std::sync::Mutex;
+
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+    struct StdHandleGuard {
+        saved: Vec<(HANDLE, u32)>,
+    }
+
+    impl StdHandleGuard {
+        fn clear() -> Self {
+            let mut saved = Vec::new();
+            for std_handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let handle = unsafe { GetStdHandle(std_handle) };
+                if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                    continue;
+                }
+                let mut flags = 0u32;
+                if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+                    continue;
+                }
+                if flags & HANDLE_FLAG_INHERIT != 0
+                    && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } != 0
+                {
+                    saved.push((handle, flags));
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for StdHandleGuard {
+        fn drop(&mut self) {
+            for (handle, flags) in &self.saved {
+                unsafe {
+                    SetHandleInformation(
+                        *handle,
+                        HANDLE_FLAG_INHERIT,
+                        *flags & HANDLE_FLAG_INHERIT,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn spawn(command: &mut Command) -> io::Result<Child> {
+        let _lock = SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = StdHandleGuard::clear();
+        let result = command.spawn();
+        drop(guard);
+        result
+    }
 }
 
 fn configure_detached(command: &mut Command) {

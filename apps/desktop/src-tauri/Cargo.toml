@@ -24,3 +24,9 @@ shiori-api = { path = "../../../crates/shiori-api" }
 [target.'cfg(unix)'.dependencies]
 # Same uid lookup the CLI uses for the default runtime directory.
 libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59.0", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+] }

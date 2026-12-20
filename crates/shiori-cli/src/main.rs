@@ -1619,51 +1619,8 @@ fn cmd_core_start(
         ));
     }
 
-    ensure_runtime_dir(&runtime)?;
     let log_path = runtime.join("core.log");
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let log_file = options.open(&log_path)?;
-    let log_stdout = log_file.try_clone()?;
-
-    let mut command = Command::new(&binary);
-    command
-        .arg("--library")
-        .arg(&library)
-        .arg("--runtime-dir")
-        .arg(&runtime)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_stdout))
-        .stderr(Stdio::from(log_file));
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-
-    let mut child = command
-        .spawn()
-        .map_err(|error| CliError::new(format!("failed to start {}: {error}", binary.display())))?;
+    let mut child = spawn_detached_core(&binary, &library, &runtime, &log_path)?;
     let pid = child.id();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1917,9 +1874,90 @@ fn spawn_detached_core(
         .stdout(Stdio::from(log_stdout))
         .stderr(Stdio::from(log_file));
     configure_detached(&mut command);
-    command
-        .spawn()
+    spawn_detached_child(&mut command)
         .map_err(|error| CliError::new(format!("failed to start {}: {error}", binary.display())))
+}
+
+fn spawn_detached_child(command: &mut Command) -> std::io::Result<std::process::Child> {
+    #[cfg(not(windows))]
+    {
+        command.spawn()
+    }
+    #[cfg(windows)]
+    {
+        windows_spawn::spawn(command)
+    }
+}
+
+// A detached Core must not inherit the caller's standard handles. On Windows,
+// the handles inherited from a pipeline stay open for the lifetime of Core,
+// so a caller reading the CLI's stdout/stderr waits for EOF until its timeout
+// even after `shiori core start` has returned.
+#[cfg(windows)]
+mod windows_spawn {
+    use std::io;
+    use std::process::{Child, Command};
+    use std::sync::Mutex;
+
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+    struct StdHandleGuard {
+        saved: Vec<(HANDLE, u32)>,
+    }
+
+    impl StdHandleGuard {
+        fn clear() -> Self {
+            let mut saved = Vec::new();
+            for std_handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let handle = unsafe { GetStdHandle(std_handle) };
+                if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                    continue;
+                }
+                let mut flags = 0u32;
+                if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+                    continue;
+                }
+                if flags & HANDLE_FLAG_INHERIT != 0
+                    && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } != 0
+                {
+                    saved.push((handle, flags));
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for StdHandleGuard {
+        fn drop(&mut self) {
+            for (handle, flags) in &self.saved {
+                unsafe {
+                    SetHandleInformation(
+                        *handle,
+                        HANDLE_FLAG_INHERIT,
+                        *flags & HANDLE_FLAG_INHERIT,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn spawn(command: &mut Command) -> io::Result<Child> {
+        let _lock = SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = StdHandleGuard::clear();
+        let result = command.spawn();
+        drop(guard);
+        result
+    }
 }
 
 enum CoreWaitFailure {
