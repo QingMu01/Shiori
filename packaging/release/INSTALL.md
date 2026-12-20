@@ -319,9 +319,16 @@ SHIORI_SESSION_TOKEN="shiori_..." shiori-mcp http \
    shiori --runtime-dir <RUNTIME> job diagnose [--job-id ID] [--stale-after-seconds 300] [--limit 50] --json
    ```
 
-**路径 B：在线升级（旧 Core 仍在运行）**
+**路径 B：在线升级（旧 Core 仍在运行，且旧 Core 已支持 `backup create`/`backup verify`）**
 
-1. 按路径 A 第 2 步先完成一致备份，并把新版本二进制放在可访问的位置 `<NEW_BIN>`（Windows 无法覆盖正在运行的 `.exe`，请解压到新目录并使用其中新版 `shiori`/`shiori-core`）。
+> 在线路径依赖旧 Core 提供 `admin.backup.create`/`verify` 以便停服前做一致备份。MVP/试用版（schema v4）尚不提供 `backup` 子命令（旧 CLI 返回退出码 `2`，新版 CLI 对运行中的 v4 Core 调用 `backup create` 返回 `unknown_method`），不能走路径 B；请改用路径 A：停止 Core 后复制整个库目录作备份，再用新版 `core start --library` 升级。
+
+1. 先按路径 A 第 2 步用旧 Core 完成一致备份并校验：
+   ```bash
+   shiori --runtime-dir <RUNTIME> backup create --destination <BACKUP_DIR>
+   shiori --runtime-dir <RUNTIME> backup verify --path <BACKUP_DIR>
+   ```
+   同时把新版本二进制放在可访问的位置 `<NEW_BIN>`（Windows 无法覆盖正在运行的 `.exe`，请解压到新目录并使用其中新版 `shiori`/`shiori-core`）。
 2. 用 `<NEW_BIN>` 中的新版 CLI 执行在线升级（旧 Core 保持运行，不要先 `core stop`）：
    ```bash
    "<NEW_BIN>/shiori" --runtime-dir <RUNTIME> core upgrade \
