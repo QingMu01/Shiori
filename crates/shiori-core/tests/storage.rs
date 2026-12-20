@@ -1775,11 +1775,8 @@ fn derived_pause_and_resume_gate_outbox_consumer() {
             ) == 0
     });
     let files = derived_files(&library);
-    assert!(
-        files
-            .iter()
-            .any(|path| path.to_string_lossy().contains("derived/stats"))
-    );
+    let stats_dir = library.join("derived").join("stats");
+    assert!(files.iter().any(|path| path.starts_with(&stats_dir)));
 
     proc.stop();
 }
