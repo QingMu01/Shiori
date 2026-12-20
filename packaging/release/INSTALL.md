@@ -296,7 +296,11 @@ SHIORI_SESSION_TOKEN="shiori_..." shiori-mcp http \
 
 ### 升级步骤（推荐）
 
-1. **停止 Core**（避免迁移与写入并发）：`shiori --runtime-dir <RUNTIME> core stop`。
+`core restart` 与 `core upgrade` 都需要**旧 Core 正在运行**：它们先通过旧 Core 读取库/运行时路径并调用 `admin.shutdown` 停止旧进程。如果 Core 已经停止，请使用 `core start --library <LIBRARY>` 启动新版本；对已停服的 Core 执行 `core restart` 或 `core upgrade` 会返回退出码 `1`（`Core is not running`），不会启动 Core。两种路径在启动时都会自动执行相同的 schema 迁移。
+
+**路径 A：离线升级（Core 已停止或先停服）**
+
+1. **停止 Core**（避免迁移与写入并发）：`shiori --runtime-dir <RUNTIME> core stop`；若 Core 本就未运行则跳过。
 2. **备份库**：停止状态可直接复制整个库目录（含 `catalog.db`、`library.json`、`blobs/` 等）；Core 运行中可使用一致备份：
    ```bash
    shiori --runtime-dir <RUNTIME> backup create --destination <BACKUP_DIR>
@@ -304,14 +308,28 @@ SHIORI_SESSION_TOKEN="shiori_..." shiori-mcp http \
    ```
    备份目录自包含：`backup.json` 清单、一致的 SQLite 快照、`library.json` 与未物理清除资产引用的 Blob；不含派生索引、临时目录、旧备份、锁、运行时或秘密值。
 3. **替换二进制**：用新版本覆盖 `shiori-core`、`shiori`、`shiori-mcp`、`shiori-desktop`（保持同目录结构；Windows 保持 `.exe`）。若只升级 Core，请确保 CLI/MCP 与 Core 的协议兼容。
-4. **启动并自动迁移**：重新运行 `core start`（或直接使用 `core upgrade` / `core restart`，见下）。Core 取得库锁后，如检测到旧 schema，会先将 `catalog.db` 与 `library.json` 备份到 `<LIBRARY>/backups/migration-v{from}-to-v{to}-{timestamp}/`，备份落盘后在单一 SQLite 事务中执行全部向前迁移并更新 `schema_migrations` 与 `library.json`。迁移失败会整体回滚并保留迁移备份。
-5. **验证**：`shiori --runtime-dir <RUNTIME> core status` 查看版本与 `library_schema_version`；`shiori --runtime-dir <RUNTIME> search <查询>`、打开关键素材预览；如派生物需重建：
+4. **启动并自动迁移**：用新版本执行
+   ```bash
+   shiori --runtime-dir <RUNTIME> core start --library <LIBRARY>
+   ```
+   Core 取得库锁后，如检测到旧 schema，会先将 `catalog.db` 与 `library.json` 备份到 `<LIBRARY>/backups/migration-v{from}-to-v{to}-{timestamp}/`，备份落盘后在单一 SQLite 事务中执行全部向前迁移并更新 `schema_migrations` 与 `library.json`。迁移失败会整体回滚并保留迁移备份。
+5. **验证**：运行 `core status` 查看版本与 `library_schema_version`；`shiori --runtime-dir <RUNTIME> search <查询>`、打开关键素材预览；如派生物需重建：
    ```bash
    shiori --runtime-dir <RUNTIME> maintenance rebuild-index --scope all --wait [--timeout-seconds 60]
    shiori --runtime-dir <RUNTIME> job diagnose [--job-id ID] [--stale-after-seconds 300] [--limit 50] --json
    ```
 
-`core restart [--library <LIBRARY>] [--timeout-seconds 10]` 会通过旧 Core 的 `admin.server.info` 读取库与运行时路径，调用 `admin.shutdown` 等待端点消失，再用同一 `shiori-core`（`SHIORI_CORE_BIN` 或同目录）以相同参数启动并等待就绪。`core upgrade --core-bin <新 shiori-core 路径> [--library <LIBRARY>] [--timeout-seconds 10]` 使用 `--core-bin`（或 `SHIORI_CORE_BIN`/同目录）替代新二进制，先停旧 Core 再由新 Core 启动迁移并等待就绪；成功输出版本/schema 与迁移备份目录，失败输出新 Core 退出码和最近迁移备份目录并返回对应非零退出码，不自动回滚。两者都不依赖 systemd。
+**路径 B：在线升级（旧 Core 仍在运行）**
+
+1. 按路径 A 第 2 步先完成一致备份，并把新版本二进制放在可访问的位置 `<NEW_BIN>`（Windows 无法覆盖正在运行的 `.exe`，请解压到新目录并使用其中新版 `shiori`/`shiori-core`）。
+2. 用 `<NEW_BIN>` 中的新版 CLI 执行在线升级（旧 Core 保持运行，不要先 `core stop`）：
+   ```bash
+   "<NEW_BIN>/shiori" --runtime-dir <RUNTIME> core upgrade \
+     --core-bin "<NEW_BIN>/shiori-core" --library <LIBRARY>
+   ```
+   `core upgrade` 会先核对运行中的库与 `--library` 一致，调用 `admin.shutdown` 停止旧 Core，再由新 Core 启动、自动迁移并等待就绪；迁移备份与失败行为同路径 A。成功后按路径 A 第 5 步验证。
+
+`core restart [--library <LIBRARY>] [--timeout-seconds 10]` 仅重启当前二进制：通过旧 Core 的 `admin.server.info` 读取库与运行时路径，调用 `admin.shutdown` 等待端点消失，再用同一 `shiori-core`（`SHIORI_CORE_BIN` 或同目录）以相同参数启动并等待就绪；同样要求旧 Core 正在运行，Core 已停止时请改用 `core start --library <LIBRARY>`。`core upgrade --core-bin <新 shiori-core 路径> [--library <LIBRARY>] [--timeout-seconds 10]` 使用 `--core-bin`（或 `SHIORI_CORE_BIN`/同目录）替代新二进制，先停旧 Core 再由新 Core 启动迁移并等待就绪；成功输出版本/schema 与迁移备份目录，失败输出新 Core 退出码和最近迁移备份目录并返回对应非零退出码，不自动回滚。两者都不依赖 systemd。
 
 ### 迁移中断与高版本 schema
 
