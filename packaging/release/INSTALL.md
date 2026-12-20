@@ -1,6 +1,6 @@
-# Shiori v1 安装与使用说明
+# Shiori 0.1.0 测试版安装与使用说明
 
-本文对应 Shiori v1 单机版（应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI，`shiori-mcp` 是独立 MCP 适配器，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI 与 MCP 不依赖 UI 运行。
+本文对应 Shiori 0.1.0 测试版（内部 v1 单机版交付；应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI，`shiori-mcp` 是独立 MCP 适配器，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI 与 MCP 不依赖 UI 运行。
 
 > 平台验证状态以仓库 `docs/release/v1.md` 的发布记录为准；本文说明安装与操作方式，不替代发布验收记录。
 
@@ -375,10 +375,10 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 
 ## 8. 已知限制与能力边界
 
-- 首个 v1 版本运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）。视频、音频、3D、Spine/Live2D 尚未接入运行时。
-- 单机单库：同一 Core 服务一个本地库；多库、远程多租户、多人实时协作不在 v1 范围。
+- 首个 0.1.0 测试版运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）。视频、音频、3D、Spine/Live2D 尚未接入运行时。
+- 单机单库：同一 Core 服务一个本地库；多库、远程多租户、多人实时协作不在当前测试版范围。
 - 权限为三档会话能力 + 字段策略 + 输出根授权 + 人工审批；不实现集合/字段级 ACL（Collection/Tag 是元数据，不参与访问控制）。
-- 会话候选集持续引用、参考帧相似检索（`find_similar`）与具体权利/合规字段为 v1 暂缓能力。
+- 会话候选集持续引用、参考帧相似检索（`find_similar`）与具体权利/合规字段为当前版本暂缓能力。
 - 桌面端使用系统 WebView（Linux WebKitGTK / Windows WebView2）；原生窗口行为、文件对话框与浅色/深色等系统主题依赖平台组件。
 - Linux 与 Windows 原生构建/冒烟、Arch 包安装验证以 `docs/release/v1.md` 的实际发布记录和 CI 运行结果为准（2026-12-20 已记录本地 Linux 验收；Windows 原生、Arch 实装与 CI 实跑待验证）；本地开发环境验证不代表未执行平台的最终结果。
 
