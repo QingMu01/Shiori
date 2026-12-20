@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.24 |
+| 版本 | v0.25 |
 | 日期 | 2026-12-20 |
 | 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 交付与运维与阶段 3.3 单机发布均已实现；库 schema v14 已实现） |
 | 协议版本 | `1` |
@@ -58,7 +58,7 @@
 
 - **隔离**：运行时目录必须位于库目录之外，二者不得相同或互相包含（双向检查）。违反时 Core 在创建目录、迁移或写入前明确启动失败。
 - **Linux**：`admin.sock`、`data.sock` 为 Unix domain socket；文件系统权限仅允许受保护账户访问。
-- **Windows**：`admin.pipe`、`data.pipe` 各是一个单行文本文件，内容为命名管道全路径（Core 写成 `\\.\pipe\shiori-<library_id>-admin` 与 `\\.\pipe\shiori-<library_id>-data`）；客户端读取描述文件后连接。运行时目录、库目录和 `admin.token` 的 ACL 收紧为仅当前用户可访问。
+- **Windows**：`admin.pipe`、`data.pipe` 各是一个单行文本文件，内容为命名管道全路径（Core 写成 `\\.\pipe\shiori-<library_id>-admin-<instance>` 与 `\\.\pipe\shiori-<library_id>-data-<instance>`，其中 `<instance>` 为每次端点绑定生成的唯一标识；同一库 ID 的多个 Core 实例——例如备份恢复出的新库与原库并行运行——即使使用相同 `library_id`，只要运行时目录不同也不会共用管道）；客户端读取描述文件后连接。运行时目录、库目录和 `admin.token` 的 ACL 收紧为仅当前用户可访问。
 - **单实例**：Core 在打开库或执行迁移前必须先取得 `<library>/core.lock` 排他锁；已有实例时第二个 Core 启动失败并报告已有实例，不能执行迁移或写入。
 - MCP 适配器只能访问数据通道端点和 `SHIORI_SESSION_TOKEN`，不得读取 `admin.token`、`admin.sock`/`admin.pipe` 或库目录内容。`admin.token` 是 32 字节随机值的十六进制单行表示，Core 在启动时若不存在则创建；权限不符时拒绝服务。
 
@@ -2075,6 +2075,7 @@ type ExportManifestItem = {
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.25 | 2026-12-20 | Windows 命名管道端点增加实例唯一后缀（`\\.\pipe\shiori-<library_id>-<channel>-<instance>`），避免同一 `library_id` 的多个 Core 实例（例如备份恢复出的新库与原库并行运行）在不同运行时目录下管道名冲突；客户端仍从运行时目录描述文件读取实际管道名。接口字段、协议与 schema 无变化（仍为 v14）。 |
 | v0.24 | 2026-12-20 | 导出处理器执行时限与复验修复：§8.39 增加内置导出处理器单任务 300 秒执行时限（按任务累计处理器耗时并在重试间保留）、超时条目错误（`processor_timeout`）与任务/交付失败原因 `processor_timeout`，暂存核对汇总全部异常项并在失败结果中逐项回填；§7.5 补充导出测试延迟/时限开关。接口字段与 schema 无变化（仍为 v14）。 |
 | v0.23 | 2026-12-20 | 复核缺陷修复与语义澄清（schema 仍为 v14，无迁移）：§8.11/§8.25 明确携带 `approval_id` 的元数据写请求多项返回 `invalid_request`（`field = "items"`，`reason = "single_item_required"`）；§8.38/§8.39 明确 `relative_dir` 保留前缀与 Windows 设备名/尾随空格点为 ASCII 大小写不敏感拒绝及超限帧字段定位；§8.42 补充备份/恢复路径可移植校验、暂存标记文件+进程锁清理语义、崩溃后待记账发布恢复与预先存在目标区分、verify 缺失核心表判无效；§8.43 定义 `--wait` 的派生相关任务范围。 |
 | v0.22 | 2026-12-19 | 同步实现状态并修正备份恢复错误明细：阶段 3.2/3.3 已实现（库 schema v14、15 个 MCP 工具、MCP 回环 HTTP、CLI 运维入口与发布脚本），同步引用实现计划 v0.16；§8.42 明确 `admin.backup.restore` 的 `backup_invalid`（`issues` 问题码数组与 `issue_details` 对象数组，路径不可读/非目录为空数组，复制阶段竞态为 `BackupIssue[]`）、`backup_inconsistent`（`issue` 稳定原因与可选 `detail`）及 `warnings` 稳定文本；补充备份 CLI 兼容别名（`--dest`、`--from`、`--to`、`--expected-sha256`）、审批与索引重建 CLI 的 `--idempotency-key`/`--timeout-seconds` 参数说明。接口语义与 schema 无变化。 |

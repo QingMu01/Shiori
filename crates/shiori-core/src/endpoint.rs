@@ -178,7 +178,14 @@ mod imp {
     }
 
     fn pipe_name(library_id: &str, channel: Channel) -> String {
-        format!(r"\\.\pipe\shiori-{library_id}-{}", channel_name(channel))
+        // Restored libraries keep the same library_id, so pipe names also need
+        // a per-bind instance token to keep concurrent Cores on different
+        // runtime directories isolated.
+        let instance = uuid::Uuid::new_v4().simple();
+        format!(
+            r"\\.\pipe\shiori-{library_id}-{}-{instance}",
+            channel_name(channel)
+        )
     }
 
     fn wide(value: &str) -> Vec<u16> {
