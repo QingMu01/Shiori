@@ -963,15 +963,15 @@ watch(
 
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
+        <h2 class="card-title text-base">预演与提交</h2>
         <div class="flex flex-wrap items-center gap-2">
-          <h2 class="card-title text-base">预演与提交</h2>
-          <label class="flex items-center gap-1 text-xs">
+          <label class="flex items-center gap-1 text-xs whitespace-nowrap">
             底色
             <select v-model="background" class="select select-xs" @change="onPreviewOptionChange">
               <option v-for="item in BACKGROUNDS" :key="item" :value="item">{{ label(BACKGROUND_LABELS, item) }}</option>
             </select>
           </label>
-          <label class="flex items-center gap-1 text-xs">
+          <label class="flex items-center gap-1 text-xs whitespace-nowrap">
             列数
             <input v-model="columnsText" class="input input-xs w-16" inputmode="numeric" @change="onPreviewOptionChange" />
           </label>

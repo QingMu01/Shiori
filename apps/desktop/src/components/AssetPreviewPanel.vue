@@ -94,31 +94,31 @@ function rectText(frame: PreviewFrame): string {
 <template>
   <div class="flex flex-col gap-2">
     <div class="flex flex-wrap items-center gap-2 text-xs">
-      <label class="flex flex-wrap items-center gap-1">
+      <label class="flex items-center gap-1 whitespace-nowrap">
         类型
         <select v-model="kind" class="select select-xs min-w-0 max-w-full">
           <option v-for="item in KINDS" :key="item" :value="item">{{ label(PREVIEW_KIND_LABELS, item) }}</option>
         </select>
       </label>
-      <label v-if="usesSequence" class="flex flex-wrap items-center gap-1">
+      <label v-if="usesSequence" class="flex items-center gap-1 whitespace-nowrap">
         序列
         <select v-model="sequence" class="select select-xs min-w-0 max-w-full">
           <option v-for="item in sequences" :key="item.name" :value="item.name">{{ item.name }}</option>
         </select>
       </label>
-      <label v-if="kind === 'frame'" class="flex flex-wrap items-center gap-1">
+      <label v-if="kind === 'frame'" class="flex items-center gap-1 whitespace-nowrap">
         帧
         <select v-model="frameKey" class="select select-xs max-w-40">
           <option v-for="frame in frames" :key="frame.key" :value="frame.key">{{ frame.key }}</option>
         </select>
       </label>
-      <label class="flex flex-wrap items-center gap-1">
+      <label class="flex items-center gap-1 whitespace-nowrap">
         底色
         <select v-model="background" class="select select-xs min-w-0 max-w-full">
           <option v-for="item in BACKGROUNDS" :key="item" :value="item">{{ label(BACKGROUND_LABELS, item) }}</option>
         </select>
       </label>
-      <label v-if="usesColumns" class="flex flex-wrap items-center gap-1">
+      <label v-if="usesColumns" class="flex items-center gap-1 whitespace-nowrap">
         列数
         <input v-model.number="columns" type="number" min="1" max="16" class="input input-xs w-16" />
       </label>

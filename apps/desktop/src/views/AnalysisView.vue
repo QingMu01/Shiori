@@ -229,9 +229,9 @@ watch(
   <div class="mx-auto flex max-w-6xl flex-col gap-4">
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
+        <h2 class="card-title text-base">覆盖率</h2>
         <div class="flex flex-wrap items-center gap-3">
-          <h2 class="card-title text-base">覆盖率</h2>
-          <label class="flex flex-wrap items-center gap-2 text-sm">
+          <label class="flex items-center gap-2 text-sm whitespace-nowrap">
             范围
             <select v-model="scopeCollection" class="select select-sm min-w-0 max-w-full" @change="loadCoverage">
               <option value="">全部活跃资产</option>
@@ -415,8 +415,8 @@ watch(
 
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
+        <h2 class="card-title text-base">当日用量</h2>
         <div class="flex flex-wrap items-center gap-2">
-          <h2 class="card-title text-base">当日用量</h2>
           <input v-model="usageDay" type="date" class="input input-sm" />
           <button type="button" class="btn btn-sm" :disabled="usageLoader.loading.value" @click="loadUsage">查询</button>
           <span v-if="usage" class="text-xs text-base-content/60">按库时区 {{ usage.timezone }} 划分的预算日</span>

@@ -292,9 +292,9 @@ async function revokeConfirmed(): Promise<void> {
   <div class="grid gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
+        <h2 class="card-title text-base">审批列表</h2>
         <div class="flex flex-wrap items-center gap-2 text-sm">
-          <h2 class="card-title text-base">审批列表</h2>
-          <label class="flex items-center gap-1">
+          <label class="flex items-center gap-1 whitespace-nowrap">
             状态
             <select v-model="statusFilter" class="select select-sm">
               <option value="">全部</option>
@@ -303,7 +303,7 @@ async function revokeConfirmed(): Promise<void> {
               </option>
             </select>
           </label>
-          <label class="flex items-center gap-1">
+          <label class="flex items-center gap-1 whitespace-nowrap">
             动作
             <select v-model="actionFilter" class="select select-sm">
               <option value="">全部</option>

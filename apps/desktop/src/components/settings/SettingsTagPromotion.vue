@@ -163,7 +163,7 @@ onMounted(() => {
             <input v-model="form.enabled" type="checkbox" class="checkbox checkbox-xs" />
             启用自动晋升
           </label>
-          <label class="flex items-center gap-2">
+          <label class="flex flex-wrap items-center gap-2 whitespace-nowrap">
             最低置信度（0–1）
             <input v-model="form.min_confidence" class="input input-sm w-24" inputmode="decimal" />
           </label>
@@ -174,8 +174,8 @@ onMounted(() => {
 
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
+        <h2 class="card-title text-base">晋升记录</h2>
         <div class="flex flex-wrap items-center gap-2">
-          <h2 class="card-title text-base">晋升记录</h2>
           <input v-model="filter.batch_key" class="input input-sm font-mono" placeholder="按批次筛选" />
           <input v-model="filter.asset_id" class="input input-sm font-mono" placeholder="按资产筛选" />
           <button type="button" class="btn btn-sm" :disabled="busy" @click="loadPromotions">查询</button>

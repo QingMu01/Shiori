@@ -192,7 +192,7 @@ async function restoreVersion(): Promise<void> {
     </div>
 
     <form class="flex flex-wrap items-end gap-2 text-xs" @submit.prevent="moveAsset">
-      <label class="form-control min-w-52 flex-1">
+      <label class="form-control min-w-0 flex-1 sm:min-w-52">
         <span class="mb-1 text-base-content/60">新位置 placement.path</span>
         <input
           v-model="moveInput"
@@ -234,7 +234,7 @@ async function restoreVersion(): Promise<void> {
     <details class="rounded border border-base-300 p-2">
       <summary class="cursor-pointer text-xs text-base-content/70">恢复历史版本</summary>
       <form class="mt-2 flex flex-wrap items-end gap-2 text-xs" @submit.prevent="restoreVersion">
-        <label class="form-control min-w-64 flex-1">
+        <label class="form-control min-w-0 flex-1 sm:min-w-64">
           <span class="mb-1 text-base-content/60">历史 version_id（将以新版本 origin=restore 恢复）</span>
           <input
             v-model="restoreVersionInput"

@@ -161,9 +161,9 @@ onMounted(() => {
             </div>
           </div>
           <form class="flex flex-wrap items-end gap-2 text-sm" @submit.prevent="save">
-            <label class="form-control">
+            <label class="form-control min-w-0 flex-1 sm:flex-none">
               <span class="mb-1 text-xs text-base-content/60">新的保留秒数（0–31536000，默认 604800 = 7 天）</span>
-              <input v-model="secondsText" class="input input-sm w-48" inputmode="numeric" />
+              <input v-model="secondsText" class="input input-sm w-full sm:w-48" inputmode="numeric" />
             </label>
             <button type="submit" class="btn btn-primary btn-sm" :disabled="busy || !secondsDirty">
               保存策略

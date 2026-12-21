@@ -159,18 +159,16 @@ const activitySinceLoad = computed(() => events.generation !== lastAuditActivity
   <div class="grid gap-4 xl:grid-cols-2">
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
-        <div class="flex items-center justify-between gap-2">
-          <h2 class="card-title text-base">实时事件流</h2>
-          <label class="flex items-center gap-2 text-xs">
-            <input v-model="follow" type="checkbox" class="toggle toggle-sm" />
-            跟随最新
-          </label>
-        </div>
+        <h2 class="card-title text-base">实时事件流</h2>
         <div class="flex flex-wrap items-center gap-2 text-xs text-base-content/60">
           <span>游标 {{ formatNumber(events.afterSeq) }} / {{ formatNumber(events.latestSeq) }}</span>
           <span>失效代次 {{ formatNumber(events.generation) }}</span>
           <span v-if="events.gapCount > 0" class="text-warning">缺口 {{ formatNumber(events.gapCount) }} 次</span>
-          <input v-model="streamFilter" class="input input-sm ml-auto w-48" placeholder="按类型 / 序号 / 内容筛选" />
+          <label class="ml-auto flex items-center gap-2 whitespace-nowrap">
+            <input v-model="follow" type="checkbox" class="toggle toggle-sm" />
+            跟随最新
+          </label>
+          <input v-model="streamFilter" class="input input-sm w-48 max-w-full" placeholder="按类型 / 序号 / 内容筛选" />
         </div>
         <ErrorNotice v-if="events.error" :error="events.error" title="读取事件失败" compact />
         <div ref="streamBox" class="h-[36rem] overflow-auto rounded border border-base-300 bg-base-200 text-xs">

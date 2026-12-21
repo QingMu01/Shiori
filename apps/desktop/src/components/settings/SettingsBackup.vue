@@ -131,7 +131,7 @@ async function restoreConfirmed(): Promise<void> {
           与未清除资产引用的全部 Blob；不包含派生层、临时文件、旧备份、会话密钥或提供方秘密。目标必须是全新不存在的绝对路径，父目录存在可写，且不能与库目录或运行时目录重叠。
         </div>
         <form class="flex flex-wrap items-end gap-2 text-sm" @submit.prevent="createBackup">
-          <label class="form-control min-w-64 flex-1">
+          <label class="form-control min-w-0 flex-1 sm:min-w-64">
             <span class="mb-1 text-xs text-base-content/60">目标绝对路径（必须尚不存在）</span>
             <input v-model="destination" class="input input-sm w-full font-mono" placeholder="/home/user/shiori-backups/backup-1" />
           </label>
@@ -166,7 +166,7 @@ async function restoreConfirmed(): Promise<void> {
           只读校验清单规范字节、catalog/library 摘要、Blob 列表与哈希、SQLite 完整性与引用一致性，不写审计也不修改备份。
         </div>
         <form class="flex flex-wrap items-end gap-2 text-sm" @submit.prevent="verifyBackup">
-          <label class="form-control min-w-64 flex-1">
+          <label class="form-control min-w-0 flex-1 sm:min-w-64">
             <span class="mb-1 text-xs text-base-content/60">备份目录绝对路径</span>
             <input v-model="verifyPath" class="input input-sm w-full font-mono" placeholder="/home/user/shiori-backups/backup-1" />
           </label>
@@ -214,7 +214,7 @@ async function restoreConfirmed(): Promise<void> {
             旧会话会全部撤销（需重新打开自动会话或重新签发），派生索引/预览会清空并需要重建。目标路径必须尚不存在，且不能与当前库目录、运行时目录或备份目录重叠。
           </div>
         </div>
-        <form class="grid gap-3 text-sm sm:grid-cols-3" @submit.prevent="requestRestore">
+        <form class="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-3" @submit.prevent="requestRestore">
           <label class="form-control">
             <span class="mb-1 text-xs text-base-content/60">备份目录 backup_path</span>
             <input v-model="backupPath" class="input input-sm font-mono" placeholder="/home/user/shiori-backups/backup-1" />
@@ -224,10 +224,10 @@ async function restoreConfirmed(): Promise<void> {
             <input v-model="targetPath" class="input input-sm font-mono" placeholder="/home/user/Shiori/library-restored" />
           </label>
           <label class="form-control">
-            <span class="mb-1 text-xs text-base-content/60">期望快照摘要 expected_snapshot_sha256（可选）</span>
+            <span class="mb-1 text-xs text-base-content/60">期望快照摘要 expected_snapshot_sha256 （可选）</span>
             <input v-model="expectedSnapshot" class="input input-sm font-mono" placeholder="sha256 hex" />
           </label>
-          <div class="sm:col-span-3">
+          <div class="sm:col-span-2 lg:col-span-3">
             <button type="submit" class="btn btn-error btn-sm" :disabled="restoring">
               <span v-if="restoring" class="loading loading-spinner loading-xs"></span>
               从备份恢复…

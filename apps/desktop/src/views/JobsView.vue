@@ -175,23 +175,23 @@ function analysisProblem(item: AnalysisBatchJobResult["items"][number]): string 
   <div class="grid gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
+        <h2 class="card-title text-base">任务</h2>
         <div class="flex flex-wrap items-center gap-2 text-sm">
-          <h2 class="card-title text-base">任务</h2>
-          <label class="flex items-center gap-1">
+          <label class="flex items-center gap-1 whitespace-nowrap">
             状态
             <select v-model="statusFilter" class="select select-sm">
               <option value="">全部</option>
               <option v-for="status in STATUSES" :key="status" :value="status">{{ label(JOB_STATUS_LABELS, status) }}</option>
             </select>
           </label>
-          <label class="flex items-center gap-1">
+          <label class="flex items-center gap-1 whitespace-nowrap">
             类型
             <select v-model="kindFilter" class="select select-sm">
               <option value="">全部</option>
               <option v-for="kind in KINDS" :key="kind" :value="kind">{{ label(JOB_KIND_LABELS, kind) }}</option>
             </select>
           </label>
-          <label class="flex items-center gap-1">
+          <label class="flex items-center gap-1 whitespace-nowrap">
             每页
             <select v-model="limit" class="select select-sm" @change="resetToFirst">
               <option value="20">20</option>
@@ -200,7 +200,7 @@ function analysisProblem(item: AnalysisBatchJobResult["items"][number]): string 
               <option value="200">200</option>
             </select>
           </label>
-          <label class="flex cursor-pointer items-center gap-1 text-xs">
+          <label class="flex cursor-pointer items-center gap-1 text-xs whitespace-nowrap">
             <input v-model="autoRefresh" type="checkbox" class="checkbox checkbox-xs" />
             有进行中任务时自动刷新
           </label>

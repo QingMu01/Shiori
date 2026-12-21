@@ -132,16 +132,16 @@ watch(
 <template>
   <section class="card bg-base-100 shadow-sm">
     <div class="card-body gap-3">
+      <h2 class="card-title text-base">交付记录</h2>
       <div class="flex flex-wrap items-center gap-2 text-sm">
-        <h2 class="card-title text-base">交付记录</h2>
-        <label class="flex items-center gap-1">
+        <label class="flex items-center gap-1 whitespace-nowrap">
           状态
           <select v-model="statusFilter" class="select select-sm">
             <option value="">全部</option>
             <option v-for="status in STATUSES" :key="status" :value="status">{{ label(DELIVERY_STATUS_LABELS, status) }}</option>
           </select>
         </label>
-        <label class="flex items-center gap-1">
+        <label class="flex items-center gap-1 whitespace-nowrap">
           输出根
           <select v-model="rootFilter" class="select select-sm">
             <option value="">全部</option>

@@ -93,9 +93,9 @@ onMounted(() => {
   <div class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,22rem)]">
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
+        <h2 class="card-title text-base">受控词表</h2>
         <div class="flex flex-wrap items-center gap-2">
-          <h2 class="card-title text-base">受控词表</h2>
-          <input v-model="search" class="input input-sm ml-auto w-48" placeholder="搜索规范名或别名" />
+          <input v-model="search" class="input input-sm min-w-0 flex-1 sm:max-w-xs" placeholder="搜索规范名或别名" />
           <button type="button" class="btn btn-ghost btn-xs" :disabled="busy" @click="load">刷新</button>
         </div>
         <div class="text-xs text-base-content/60">

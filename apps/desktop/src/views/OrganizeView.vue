@@ -276,7 +276,7 @@ function openRelatedAsset(assetId: string): void {
 </script>
 
 <template>
-  <div class="grid gap-4 xl:grid-cols-[19rem_minmax(0,1fr)_minmax(0,30rem)]">
+  <div class="grid gap-4 xl:grid-cols-[19rem_minmax(0,1fr)] 2xl:grid-cols-[19rem_minmax(0,1fr)_minmax(0,30rem)]">
     <aside class="card bg-base-100 shadow-sm xl:sticky xl:top-0 xl:max-h-[calc(100vh-6rem)] xl:overflow-auto">
       <div class="card-body gap-2 p-3">
         <h2 class="card-title text-base">搜索</h2>
@@ -296,8 +296,8 @@ function openRelatedAsset(assetId: string): void {
 
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
+        <h2 class="card-title text-base">结果</h2>
         <div class="flex flex-wrap items-center gap-2">
-          <h2 class="card-title text-base">结果</h2>
           <span v-if="result" class="text-xs text-base-content/60">
             {{ result.items.length }} 条{{ result.has_more ? "（还有更多）" : "" }} · 索引代次 {{ result.index_generation }}
           </span>
@@ -321,7 +321,7 @@ function openRelatedAsset(assetId: string): void {
           设置条件后点击“搜索”。只返回活跃资产的当前版本。
         </div>
         <div v-else-if="result && result.items.length === 0" class="py-16 text-center text-sm text-base-content/60">没有匹配的资产。</div>
-        <div v-else class="grid grid-cols-2 gap-3 sm:grid-cols-3 2xl:grid-cols-4">
+        <div v-else class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <article
             v-for="card in result?.items ?? []"
             :key="`${card.asset_id}:${card.frame_key ?? ''}`"
@@ -348,7 +348,7 @@ function openRelatedAsset(assetId: string): void {
       </div>
     </section>
 
-    <section class="card bg-base-100 shadow-sm">
+    <section class="card bg-base-100 shadow-sm xl:col-span-2 2xl:col-span-1">
       <div class="card-body gap-3">
         <div v-if="!selectedId" class="text-sm text-base-content/60">在结果中点击一个资产以查看预览、元数据、建议与历史。</div>
         <template v-else>
@@ -460,7 +460,7 @@ function openRelatedAsset(assetId: string): void {
                   <span class="text-base-content/60">创建 / 更新</span>
                   <span>{{ formatTime(asset.created_at) }} · {{ formatTime(asset.updated_at) }}</span>
                   <span class="text-base-content/60">位置</span>
-                  <span>{{ asset.placement.path }}</span>
+                  <span class="break-all">{{ asset.placement.path }}</span>
                   <span class="text-base-content/60">源文件</span>
                   <span>{{ version?.technical_facts.source_width }}×{{ version?.technical_facts.source_height }} · {{ version?.technical_facts.mime }} · {{ formatBytes(version?.technical_facts.size_bytes) }}</span>
                   <span class="text-base-content/60">透明像素</span>
@@ -468,14 +468,14 @@ function openRelatedAsset(assetId: string): void {
                   <span class="text-base-content/60">SHA-256</span>
                   <span class="font-mono break-all">{{ version?.technical_facts.sha256 }}</span>
                   <span class="text-base-content/60">文件引用</span>
-                  <span>{{ version?.file_refs.map((ref) => `${ref.role}${ref.ordinal ? `#${ref.ordinal}` : ""}:${ref.name}`).join("、") }}</span>
+                  <span class="break-all">{{ version?.file_refs.map((ref) => `${ref.role}${ref.ordinal ? `#${ref.ordinal}` : ""}:${ref.name}`).join("、") }}</span>
                   <span class="text-base-content/60">帧结构</span>
                   <span>
                     {{ label(FRAME_MODE_LABELS, version?.frame_map.mode) }} · {{ version?.frame_structure_summary.slot_count }} 槽（{{ version?.frame_structure_summary.empty_slot_count }} 空槽）·
                     <template v-if="version?.frame_structure_summary.cell_width">{{ version.frame_structure_summary.cell_width }}×{{ version.frame_structure_summary.cell_height }}</template>
                   </span>
                   <span class="text-base-content/60">序列</span>
-                  <span>{{ version?.sequences.map((sequence) => `${sequence.name}(${sequence.frames.length}帧${sequence.fps ? ` ${sequence.fps}fps` : ""}${sequence.loop ? " 循环" : ""})`).join("、") || "无" }}</span>
+                  <span class="break-all">{{ version?.sequences.map((sequence) => `${sequence.name}(${sequence.frames.length}帧${sequence.fps ? ` ${sequence.fps}fps` : ""}${sequence.loop ? " 循环" : ""})`).join("、") || "无" }}</span>
                 </div>
                 <JsonDetails :value="asset" label="查看完整资产 JSON" />
               </div>
