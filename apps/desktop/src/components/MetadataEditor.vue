@@ -351,14 +351,16 @@ const canCommit = computed(() => plan.value?.ok === true && planMatches.value &&
         <ErrorNotice :error="itemError" :title="isStaleRevision ? '修订冲突' : isStaleVersion ? '版本已变化' : '提交被拒绝'" />
         <div v-if="currentValues" class="rounded border border-warning bg-warning/10 p-2 text-sm">
           <div class="mb-1 font-medium">Core 返回的当前值（修订 {{ currentValues.revision ?? "—" }}）</div>
-          <table class="table table-xs">
-            <tbody>
-              <tr v-for="(value, field) in currentValues.values" :key="field">
-                <td class="whitespace-nowrap">{{ label(FIELD_LABELS, field) }}</td>
-                <td class="whitespace-pre-wrap break-words text-xs">{{ value }}</td>
-              </tr>
-            </tbody>
-          </table>
+          <div class="overflow-x-auto">
+            <table class="table table-xs">
+              <tbody>
+                <tr v-for="(value, field) in currentValues.values" :key="field">
+                  <td class="whitespace-nowrap">{{ label(FIELD_LABELS, field) }}</td>
+                  <td class="whitespace-pre-wrap break-words text-xs">{{ value }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
           <div class="mt-1 text-xs text-base-content/70">
             重新读取后，你填写的修改会保留，并与这些当前值重新比较；仍想覆盖的字段会再次出现在补丁中。
           </div>

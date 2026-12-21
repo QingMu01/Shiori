@@ -444,7 +444,7 @@ const cursorRows = computed(() => [
         <form class="flex flex-wrap items-end gap-2 text-sm" @submit.prevent="runDiagnose">
           <label class="form-control">
             <span class="mb-1 text-xs text-base-content/60">任务 ID（可选）</span>
-            <input v-model="diagnoseJobId" class="input input-sm w-72 font-mono" placeholder="留空列出非终态任务" />
+            <input v-model="diagnoseJobId" class="input input-sm w-72 max-w-full font-mono" placeholder="留空列出非终态任务" />
           </label>
           <label class="form-control">
             <span class="mb-1 text-xs text-base-content/60">stale_after_seconds（1–86400）</span>

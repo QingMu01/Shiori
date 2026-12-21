@@ -28,9 +28,10 @@ const STATUS_TONE = {
 } as const;
 const TTL_OPTIONS = [
   { value: "3600", text: "1 小时" },
-  { value: "86400", text: "1 天（默认）" },
+  { value: "86400", text: "1 天" },
   { value: "604800", text: "7 天" },
   { value: "2592000", text: "30 天" },
+  { value: "0", text: "无限制" },
 ];
 const TIERS = ["read_only", "metadata_write", "full_content_write"] as const;
 
@@ -107,8 +108,12 @@ function toggle(session: SessionInfo): void {
   }
   expanded.add(id);
   // Defaults follow the session's current values.
-  refreshTtl[id] ??= "86400";
+  refreshTtl[id] ??= session.never_expires ? "0" : "86400";
   tierChoice[id] ??= session.tier;
+}
+
+function expiryText(session: SessionInfo): string {
+  return session.never_expires ? "永不过期" : formatTime(session.expires_at);
 }
 
 function quotaText(quota: SessionInfo["quota"]): string {
@@ -169,12 +174,12 @@ async function onRootToggle(session: SessionInfo, root: OutputRootInfo, event: E
 async function refreshSession(session: SessionInfo): Promise<void> {
   busyId.value = session.session_id;
   try {
-    const ttl = Number(refreshTtl[session.session_id] ?? "86400");
+    const ttl = Number(refreshTtl[session.session_id] ?? (session.never_expires ? "0" : "86400"));
     await api.adminSessionRefresh(
       { session_id: session.session_id, ttl_seconds: ttl },
       newIdempotencyKey("admin.session.refresh"),
     );
-    notify({ kind: "success", title: "会话已续期（令牌不变）" });
+    notify({ kind: "success", title: ttl === 0 ? "会话有效期已设为无限制（令牌不变）" : "会话已续期（令牌不变）" });
     await load();
   } catch (error) {
     notifyError("续期失败", error);
@@ -279,6 +284,9 @@ async function copyToken(): Promise<void> {
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
         <h2 class="card-title text-base">会话</h2>
+        <div class="text-sm text-base-content/70">
+          AI 适配器连接时会自动注册只读会话（任意主体、任意适配器，默认永不过期），无需手动签发；需要写入或内容能力时再在这里调整档位，并可按需授权输出根或撤销会话。
+        </div>
         <div class="flex flex-wrap items-center gap-3 text-sm">
           <label class="flex cursor-pointer items-center gap-2 whitespace-nowrap">
             <input v-model="includeRevoked" type="checkbox" class="checkbox checkbox-sm" />
@@ -299,7 +307,7 @@ async function copyToken(): Promise<void> {
         <ErrorNotice v-if="loader.error.value" :error="loader.error.value" title="读取会话列表失败" />
         <div v-if="loader.loading.value && sessions.length === 0" class="loading loading-spinner loading-sm"></div>
         <div v-else-if="visible.length === 0" class="text-sm text-base-content/60">没有符合条件的会话。</div>
-        <div v-else class="overflow-auto">
+        <div v-else class="overflow-x-auto">
           <table class="table table-sm">
             <thead>
               <tr>
@@ -307,36 +315,36 @@ async function copyToken(): Promise<void> {
                 <th>适配器 / 客户端</th>
                 <th>档位</th>
                 <th>状态</th>
-                <th>创建</th>
                 <th>过期</th>
-                <th>最近使用</th>
-                <th>撤销时间</th>
-                <th>配额</th>
+                <th class="hidden xl:table-cell">创建</th>
+                <th class="hidden xl:table-cell">最近使用</th>
+                <th class="hidden xl:table-cell">撤销时间</th>
+                <th class="hidden xl:table-cell">配额</th>
                 <th></th>
               </tr>
             </thead>
             <tbody>
               <template v-for="session in visible" :key="session.session_id">
                 <tr class="hover">
-                  <td>
+                  <td class="whitespace-nowrap">
                     <div class="flex items-center gap-1">
                       <Badge :text="label(PRINCIPAL_KIND_LABELS, session.principal.kind)" tone="ghost" />
                       <span class="font-medium">{{ session.principal.display_name || session.principal.id }}</span>
                     </div>
                     <div class="font-mono text-xs text-base-content/60">{{ session.principal.id }}</div>
                   </td>
-                  <td>
+                  <td class="whitespace-nowrap">
                     <div>{{ session.adapter }}</div>
                     <div v-if="session.client_name" class="text-xs text-base-content/60">{{ session.client_name }}</div>
                   </td>
                   <td><Badge :text="label(TIER_LABELS, session.tier)" :tone="TIER_TONE[session.tier] ?? 'neutral'" /></td>
                   <td><Badge :text="label(SESSION_STATUS_LABELS, session.status)" :tone="STATUS_TONE[session.status] ?? 'neutral'" /></td>
-                  <td class="text-xs">{{ formatTime(session.created_at) }}</td>
-                  <td class="text-xs">{{ formatTime(session.expires_at) }}</td>
-                  <td class="text-xs">{{ formatTime(session.last_used_at) }}</td>
-                  <td class="text-xs">{{ formatTime(session.revoked_at) }}</td>
-                  <td class="max-w-48 text-xs">{{ quotaText(session.quota) }}</td>
-                  <td>
+                  <td class="text-xs whitespace-nowrap">{{ expiryText(session) }}</td>
+                  <td class="hidden text-xs xl:table-cell">{{ formatTime(session.created_at) }}</td>
+                  <td class="hidden text-xs xl:table-cell">{{ formatTime(session.last_used_at) }}</td>
+                  <td class="hidden text-xs xl:table-cell">{{ formatTime(session.revoked_at) }}</td>
+                  <td class="hidden max-w-48 text-xs xl:table-cell">{{ quotaText(session.quota) }}</td>
+                  <td class="whitespace-nowrap">
                     <button type="button" class="btn btn-ghost btn-xs" @click="toggle(session)">
                       {{ expanded.has(session.session_id) ? "收起" : "操作" }}
                     </button>
@@ -345,8 +353,8 @@ async function copyToken(): Promise<void> {
                 <tr v-if="expanded.has(session.session_id)">
                   <td colspan="10" class="bg-base-200">
                     <div class="flex flex-col gap-3 p-2 text-sm">
-                      <div class="font-mono text-xs text-base-content/60">
-                        会话 {{ session.session_id }} · 库 {{ session.scope.library_id }} · 输出根授权 {{ session.scope.output_root_ids?.length ?? 0 }}
+                      <div class="break-all font-mono text-xs text-base-content/60">
+                        会话 {{ session.session_id }} · 库 {{ session.scope.library_id }} · 创建 {{ formatTime(session.created_at) }} · 最近使用 {{ formatTime(session.last_used_at) }} · 输出根授权 {{ session.scope.output_root_ids?.length ?? 0 }}
                       </div>
                       <div class="rounded border border-base-300 p-2 text-xs">
                         <div class="mb-1 flex items-center justify-between gap-2">
@@ -392,31 +400,36 @@ async function copyToken(): Promise<void> {
                         </div>
                         <div v-if="scopeBusy" class="mt-1 text-base-content/60">正在更新输出根授权…</div>
                       </div>
-                      <div v-if="session.status !== 'revoked'" class="flex flex-wrap items-center gap-4">
-                        <label class="flex items-center gap-2 whitespace-nowrap">
-                          续期时长
-                          <select v-model="refreshTtl[session.session_id]" class="select select-sm">
-                            <option v-for="option in TTL_OPTIONS" :key="option.value" :value="option.value">{{ option.text }}</option>
-                          </select>
+                      <div v-if="session.status !== 'revoked'" class="flex flex-wrap items-end gap-4">
+                        <div v-if="!session.never_expires" class="flex flex-wrap items-end gap-2">
+                          <label class="form-control">
+                            <span class="mb-1 text-xs text-base-content/60">有效期</span>
+                            <select v-model="refreshTtl[session.session_id]" class="select select-sm">
+                              <option v-for="option in TTL_OPTIONS" :key="option.value" :value="option.value">{{ option.text }}</option>
+                            </select>
+                          </label>
                           <button
                             type="button"
                             class="btn btn-sm"
                             :disabled="busyId === session.session_id"
-                            title="相同或更短的时长不会缩短现有有效期，令牌不变"
+                            title="相同或更短的时长不会缩短现有有效期；选择“无限制”会永久有效，令牌不变"
                             @click="refreshSession(session)"
                           >
-                            续期
+                            应用有效期
                           </button>
-                        </label>
-                        <label class="flex items-center gap-2 whitespace-nowrap">
-                          档位
-                          <select v-model="tierChoice[session.session_id]" class="select select-sm">
-                            <option v-for="tier in TIERS" :key="tier" :value="tier">{{ label(TIER_LABELS, tier) }}</option>
-                          </select>
+                        </div>
+                        <span v-else class="pb-1 text-xs text-base-content/60">该会话永不过期，撤销前持续有效。</span>
+                        <div class="flex flex-wrap items-end gap-2">
+                          <label class="form-control">
+                            <span class="mb-1 text-xs text-base-content/60">档位</span>
+                            <select v-model="tierChoice[session.session_id]" class="select select-sm">
+                              <option v-for="tier in TIERS" :key="tier" :value="tier">{{ label(TIER_LABELS, tier) }}</option>
+                            </select>
+                          </label>
                           <button type="button" class="btn btn-sm" :disabled="busyId === session.session_id" @click="changeTier(session)">
                             调整档位
                           </button>
-                        </label>
+                        </div>
                       </div>
                       <div class="flex flex-wrap items-center gap-4">
                         <button
@@ -459,11 +472,11 @@ async function copyToken(): Promise<void> {
       </div>
     </section>
 
-    <section class="card bg-base-100 shadow-sm">
-      <div class="card-body gap-3">
-        <h2 class="card-title text-base">签发新会话</h2>
+    <details class="card bg-base-100 shadow-sm">
+      <summary class="cursor-pointer px-4 py-3 text-base font-semibold">手动签发会话令牌（可选，用于显式令牌或自定义配额/档位）</summary>
+      <div class="card-body gap-3 border-t border-base-300">
         <div class="text-sm text-base-content/70">
-          会话默认只读，绑定当前库。参数的合法范围由 Core 判定，错误会原样显示在这里。
+          通常无需手动签发：适配器会自动打开只读会话。此表单仅用于预先签发显式令牌；会话默认只读，绑定当前库，参数的合法范围由 Core 判定。
         </div>
         <ErrorNotice v-if="issueError" :error="issueError" title="签发失败" />
         <form class="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-3" @submit.prevent="issue">
@@ -506,26 +519,28 @@ async function copyToken(): Promise<void> {
             </select>
           </label>
           <label class="form-control">
-            <span class="mb-1 text-xs text-base-content/60">有效期（秒）</span>
-            <input v-model="form.ttl_seconds" class="input input-sm" inputmode="numeric" />
+            <span class="mb-1 text-xs text-base-content/60">有效期</span>
+            <select v-model="form.ttl_seconds" class="select select-sm">
+              <option v-for="option in TTL_OPTIONS" :key="option.value" :value="option.value">{{ option.text }}</option>
+            </select>
           </label>
           <fieldset class="form-control sm:col-span-2 lg:col-span-3">
             <legend class="mb-1 text-xs text-base-content/60">配额（留空表示不限制）</legend>
-            <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              <label class="flex items-center gap-1 whitespace-nowrap">
-                <span class="text-xs">每分钟请求</span>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              <label class="form-control">
+                <span class="mb-1 text-xs text-base-content/60">每分钟请求</span>
                 <input v-model="form.quota_minute" class="input input-sm" inputmode="numeric" />
               </label>
-              <label class="flex items-center gap-1 whitespace-nowrap">
-                <span class="text-xs">每天请求</span>
+              <label class="form-control">
+                <span class="mb-1 text-xs text-base-content/60">每天请求</span>
                 <input v-model="form.quota_day" class="input input-sm" inputmode="numeric" />
               </label>
-              <label class="flex items-center gap-1 whitespace-nowrap">
-                <span class="text-xs">批量上限</span>
+              <label class="form-control">
+                <span class="mb-1 text-xs text-base-content/60">批量上限</span>
                 <input v-model="form.quota_batch" class="input input-sm" inputmode="numeric" />
               </label>
-              <label class="flex items-center gap-1 whitespace-nowrap">
-                <span class="text-xs">内容字节</span>
+              <label class="form-control">
+                <span class="mb-1 text-xs text-base-content/60">内容字节</span>
                 <input v-model="form.quota_bytes" class="input input-sm" inputmode="numeric" />
               </label>
             </div>
@@ -548,7 +563,7 @@ async function copyToken(): Promise<void> {
           </div>
         </form>
       </div>
-    </section>
+    </details>
 
     <ConfirmDialog
       :open="revokeTarget !== null"

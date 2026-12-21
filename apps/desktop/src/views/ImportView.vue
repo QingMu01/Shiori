@@ -721,14 +721,14 @@ watch(
 
       <section class="card bg-base-100 shadow-sm">
         <div class="card-body gap-3">
-          <div class="flex items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
             <h2 class="card-title text-base">帧结构与播放序列</h2>
             <span class="text-xs text-base-content/60">候选可载入后继续修正，最终校验由 Core 完成</span>
           </div>
 
-          <label class="flex items-center gap-2 text-sm">
+          <label class="flex flex-wrap items-center gap-2 text-sm">
             模式
-            <select v-model="frameForm.mode" class="select select-sm">
+            <select v-model="frameForm.mode" class="select select-sm min-w-0 max-w-full">
               <option v-for="mode in FRAME_MODES" :key="mode" :value="mode">
                 {{ label(FRAME_MODE_LABELS, mode) }}
               </option>
@@ -1142,31 +1142,33 @@ watch(
           </div>
           <template v-if="job?.result?.import_commit">
             <div class="mt-2 text-xs">成功 {{ job.result.import_commit.success_count }}，失败 {{ job.result.import_commit.failure_count }}</div>
-            <table class="table table-xs mt-1">
-              <thead>
-                <tr>
-                  <th>#</th>
-                  <th>来源</th>
-                  <th>结果</th>
-                  <th>资产</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="item in job.result.import_commit.items" :key="item.index">
-                  <td>{{ item.index }}</td>
-                  <td class="font-mono text-xs">{{ item.source }}</td>
-                  <td>
-                    <Badge :text="item.ok ? '成功' : '失败'" :tone="item.ok ? 'success' : 'error'" />
-                    <ErrorNotice v-if="item.error" :error="item.error" compact />
-                  </td>
-                  <td class="text-xs">
-                    <button v-if="item.asset_id" type="button" class="link link-hover font-mono" @click="openAsset(item.asset_id)">
-                      {{ shortId(item.asset_id) }}
-                    </button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+            <div class="mt-1 overflow-x-auto">
+              <table class="table table-xs">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>来源</th>
+                    <th>结果</th>
+                    <th>资产</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="item in job.result.import_commit.items" :key="item.index">
+                    <td>{{ item.index }}</td>
+                    <td class="font-mono text-xs">{{ item.source }}</td>
+                    <td>
+                      <Badge :text="item.ok ? '成功' : '失败'" :tone="item.ok ? 'success' : 'error'" />
+                      <ErrorNotice v-if="item.error" :error="item.error" compact />
+                    </td>
+                    <td class="text-xs">
+                      <button v-if="item.asset_id" type="button" class="link link-hover font-mono" @click="openAsset(item.asset_id)">
+                        {{ shortId(item.asset_id) }}
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </template>
         </div>
       </div>

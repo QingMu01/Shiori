@@ -207,23 +207,25 @@ async function submit(): Promise<void> {
       <div class="break-all font-mono text-base-content/70">
         {{ result.target_relative_path }} · {{ result.processor.id }} v{{ result.processor.version }}
       </div>
-      <table class="table table-xs">
-        <thead>
-          <tr><th>#</th><th>资产</th><th>绑定版本</th><th>类型</th><th>计划输出</th><th>字节</th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="item in result.items" :key="item.index">
-            <td>{{ item.index }}</td>
-            <td>
-              <button type="button" class="link link-hover font-mono" @click="openJob(result.job_id)">{{ shortId(item.asset_id) }}</button>
-            </td>
-            <td class="font-mono">{{ shortId(item.version_id) }}</td>
-            <td>{{ label(ASSET_CLASS_LABELS, item.asset_class) || item.asset_class }}</td>
-            <td>{{ item.output_count }}</td>
-            <td>{{ item.output_bytes === undefined ? "—" : formatBytes(item.output_bytes) }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="overflow-x-auto">
+        <table class="table table-xs">
+          <thead>
+            <tr><th>#</th><th>资产</th><th>绑定版本</th><th>类型</th><th>计划输出</th><th>字节</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in result.items" :key="item.index">
+              <td>{{ item.index }}</td>
+              <td>
+                <button type="button" class="link link-hover font-mono" @click="openJob(result.job_id)">{{ shortId(item.asset_id) }}</button>
+              </td>
+              <td class="font-mono">{{ shortId(item.version_id) }}</td>
+              <td>{{ label(ASSET_CLASS_LABELS, item.asset_class) || item.asset_class }}</td>
+              <td>{{ item.output_count }}</td>
+              <td>{{ item.output_bytes === undefined ? "—" : formatBytes(item.output_bytes) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
       <div class="text-base-content/60">
         模式 {{ label(EXPORT_MODE_LABELS, normalizeExportMode(mode)) }} · 范围 {{ label(EXPORT_SCOPE_LABELS, normalizeExportScope(scope)) }} ·
         提交成功后可在“任务”页跟踪逐项结果与清单摘要，在下方“交付记录”查看交付状态。

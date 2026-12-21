@@ -140,6 +140,7 @@ export interface SessionInfo {
   status: SessionStatus;
   created_at: string;
   expires_at: string;
+  never_expires?: boolean;
   last_used_at?: string;
   revoked_at?: string;
   quota: SessionQuota;

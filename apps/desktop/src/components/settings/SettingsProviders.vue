@@ -147,44 +147,46 @@ onMounted(() => {
         </div>
         <ErrorNotice v-if="loader.error.value" :error="loader.error.value" title="读取提供方失败" />
         <div v-if="providers.length === 0 && !loader.loading.value" class="text-sm text-base-content/60">还没有配置提供方。</div>
-        <table v-else class="table table-sm">
-          <thead>
-            <tr>
-              <th>ID</th>
-              <th>端点 / 模型</th>
-              <th>能力</th>
-              <th>费用</th>
-              <th>密钥变量</th>
-              <th>状态</th>
-              <th>更新时间</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="provider in providers" :key="provider.provider_id" :class="{ 'bg-base-200': provider.provider_id === editingId }">
-              <td class="font-mono text-xs">{{ provider.provider_id }}</td>
-              <td class="text-xs">
-                <div class="break-all font-mono">{{ provider.endpoint }}</div>
-                <div>{{ provider.model }} · {{ provider.version }} · {{ provider.kind }}</div>
-              </td>
-              <td>
-                <div class="flex flex-wrap gap-1">
-                  <Badge v-for="capability in provider.capabilities" :key="capability" :text="label(TASK_KIND_LABELS, capability)" tone="ghost" />
-                </div>
-              </td>
-              <td class="text-xs">{{ formatCents(provider.cost_cents_per_call) }}/次</td>
-              <td class="font-mono text-xs">{{ provider.api_key_env ?? "—" }}</td>
-              <td><Badge :text="provider.enabled ? '已启用' : '已禁用'" :tone="provider.enabled ? 'success' : 'ghost'" /></td>
-              <td class="text-xs">{{ formatTime(provider.updated_at) }}</td>
-              <td>
-                <div class="flex gap-1">
-                  <button type="button" class="btn btn-ghost btn-xs" @click="edit(provider)">编辑</button>
-                  <button type="button" class="btn btn-ghost btn-xs text-error" @click="deleteTarget = provider">移除</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+        <div v-else class="overflow-x-auto">
+          <table class="table table-sm">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>端点 / 模型</th>
+                <th>能力</th>
+                <th>费用</th>
+                <th>密钥变量</th>
+                <th>状态</th>
+                <th>更新时间</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="provider in providers" :key="provider.provider_id" :class="{ 'bg-base-200': provider.provider_id === editingId }">
+                <td class="font-mono text-xs">{{ provider.provider_id }}</td>
+                <td class="text-xs">
+                  <div class="break-all font-mono">{{ provider.endpoint }}</div>
+                  <div>{{ provider.model }} · {{ provider.version }} · {{ provider.kind }}</div>
+                </td>
+                <td>
+                  <div class="flex flex-wrap gap-1">
+                    <Badge v-for="capability in provider.capabilities" :key="capability" :text="label(TASK_KIND_LABELS, capability)" tone="ghost" />
+                  </div>
+                </td>
+                <td class="text-xs whitespace-nowrap">{{ formatCents(provider.cost_cents_per_call) }}/次</td>
+                <td class="font-mono text-xs">{{ provider.api_key_env ?? "—" }}</td>
+                <td><Badge :text="provider.enabled ? '已启用' : '已禁用'" :tone="provider.enabled ? 'success' : 'ghost'" /></td>
+                <td class="text-xs whitespace-nowrap">{{ formatTime(provider.updated_at) }}</td>
+                <td>
+                  <div class="flex gap-1">
+                    <button type="button" class="btn btn-ghost btn-xs" @click="edit(provider)">编辑</button>
+                    <button type="button" class="btn btn-ghost btn-xs text-error" @click="deleteTarget = provider">移除</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
 

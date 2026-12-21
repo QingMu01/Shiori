@@ -185,18 +185,20 @@ async function restoreConfirmed(): Promise<void> {
           </div>
           <div v-if="verified.snapshot_sha256" class="break-all font-mono text-base-content/70">snapshot {{ verified.snapshot_sha256 }}</div>
           <div v-if="verified.library_id" class="break-all font-mono text-base-content/70">library {{ verified.library_id }}</div>
-          <table v-if="verified.issues.length > 0" class="table table-xs">
-            <thead>
-              <tr><th>问题码</th><th>说明</th><th>详情</th></tr>
-            </thead>
-            <tbody>
-              <tr v-for="(issue, index) in verified.issues" :key="`${issue.code}:${index}`">
-                <td class="font-mono">{{ issue.code }}</td>
-                <td>{{ label(BACKUP_ISSUE_LABELS, issue.code) }}</td>
-                <td class="font-mono text-base-content/70">{{ issue.detail ?? "—" }}</td>
-              </tr>
-            </tbody>
-          </table>
+          <div v-if="verified.issues.length > 0" class="overflow-x-auto">
+            <table class="table table-xs">
+              <thead>
+                <tr><th>问题码</th><th>说明</th><th>详情</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="(issue, index) in verified.issues" :key="`${issue.code}:${index}`">
+                  <td class="font-mono">{{ issue.code }}</td>
+                  <td>{{ label(BACKUP_ISSUE_LABELS, issue.code) }}</td>
+                  <td class="font-mono text-base-content/70">{{ issue.detail ?? "—" }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
           <div v-else class="text-success">没有发现问题。</div>
           <JsonDetails :value="verified" label="查看 BackupVerifyResult JSON" />
         </div>
@@ -209,7 +211,7 @@ async function restoreConfirmed(): Promise<void> {
         <div class="alert alert-warning alert-soft text-xs">
           <div>
             恢复在运行中的 Core 上把备份恢复到<strong>全新目标路径</strong>，<strong>不会替换当前服务的库，也不会自动切换</strong>。恢复完成后仍需使用新的库路径重启 Core 才会生效；
-            旧会话会全部撤销并需要重新签发，派生索引/预览会清空并需要重建。目标路径必须尚不存在，且不能与当前库目录、运行时目录或备份目录重叠。
+            旧会话会全部撤销（需重新打开自动会话或重新签发），派生索引/预览会清空并需要重建。目标路径必须尚不存在，且不能与当前库目录、运行时目录或备份目录重叠。
           </div>
         </div>
         <form class="grid gap-3 text-sm sm:grid-cols-3" @submit.prevent="requestRestore">
@@ -238,7 +240,7 @@ async function restoreConfirmed(): Promise<void> {
             <Badge text="恢复完成" tone="success" />
             <span class="font-mono">{{ restored.library_id }}</span>
             <span>schema {{ restored.library_schema_version }}</span>
-            <Badge v-if="restored.requires_session_reissue" text="需要重新签发会话" tone="warning" />
+            <Badge v-if="restored.requires_session_reissue" text="需要重新打开/签发会话" tone="warning" />
             <Badge v-if="restored.rebuild_required" text="需要重建派生索引" tone="warning" />
           </div>
           <div class="grid grid-cols-2 gap-x-4 gap-y-1">
@@ -256,7 +258,7 @@ async function restoreConfirmed(): Promise<void> {
             </ul>
           </div>
           <div class="alert alert-info alert-soft">
-            当前 Core 仍运行在原库上。请停止当前 Core 后，以 <code class="rounded bg-base-100 px-1">--library {{ restored.library_path }}</code> 启动 Core 使用恢复后的库，并重新签发所有会话。
+            当前 Core 仍运行在原库上。请停止当前 Core 后，以 <code class="rounded bg-base-100 px-1">--library {{ restored.library_path }}</code> 启动 Core 使用恢复后的库；自动会话会重新打开，显式令牌需重新签发。
           </div>
           <JsonDetails :value="restored" label="查看 RestoreResult JSON" />
         </div>

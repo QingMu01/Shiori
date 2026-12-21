@@ -82,31 +82,33 @@ async function removeConfirmed(): Promise<void> {
         </div>
         <ErrorNotice v-if="loadError" :error="loadError" title="读取输出根失败" />
         <div v-else-if="outputRoots.loading && roots.length === 0" class="loading loading-spinner loading-sm"></div>
-        <table v-else class="table table-sm">
-          <thead>
-            <tr>
-              <th>根 ID</th>
-              <th>规范路径</th>
-              <th>标签</th>
-              <th>添加时间</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="roots.length === 0">
-              <td colspan="5" class="text-base-content/60">还没有输出根。</td>
-            </tr>
-            <tr v-for="root in roots" :key="root.root_id">
-              <td class="break-all font-mono text-xs">{{ root.root_id }}</td>
-              <td class="break-all font-mono text-xs">{{ root.path }}</td>
-              <td><Badge v-if="root.label" :text="root.label" tone="ghost" /></td>
-              <td class="text-xs">{{ formatTime(root.added_at) }}</td>
-              <td>
-                <button type="button" class="btn btn-ghost btn-xs text-error" :disabled="busy" @click="deleteTarget = root">移除</button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+        <div v-else class="overflow-x-auto">
+          <table class="table table-sm">
+            <thead>
+              <tr>
+                <th>根 ID</th>
+                <th>规范路径</th>
+                <th>标签</th>
+                <th>添加时间</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="roots.length === 0">
+                <td colspan="5" class="text-base-content/60">还没有输出根。</td>
+              </tr>
+              <tr v-for="root in roots" :key="root.root_id">
+                <td class="break-all font-mono text-xs">{{ root.root_id }}</td>
+                <td class="break-all font-mono text-xs">{{ root.path }}</td>
+                <td><Badge v-if="root.label" :text="root.label" tone="ghost" /></td>
+                <td class="text-xs whitespace-nowrap">{{ formatTime(root.added_at) }}</td>
+                <td>
+                  <button type="button" class="btn btn-ghost btn-xs text-error" :disabled="busy" @click="deleteTarget = root">移除</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
 

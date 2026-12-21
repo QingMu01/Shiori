@@ -179,9 +179,9 @@ async function savePolicy(taskKind: string): Promise<void> {
                 <input v-model="drafts[taskKind].enabled" type="checkbox" class="checkbox checkbox-xs" />
                 启用任务
               </label>
-              <label class="flex items-center gap-2">
+              <label class="flex flex-wrap items-center gap-2">
                 触发方式
-                <select v-model="drafts[taskKind].trigger" class="select select-sm">
+                <select v-model="drafts[taskKind].trigger" class="select select-sm min-w-0 max-w-full">
                   <option value="auto">自动（新变化时）</option>
                   <option value="manual">手动（批次提交）</option>
                   <option value="scheduled">定时（时间窗内扫描积压）</option>
@@ -197,9 +197,9 @@ async function savePolicy(taskKind: string): Promise<void> {
                 </div>
                 <button type="button" class="btn btn-ghost btn-xs self-start" @click="addWindow(taskKind)">添加时间窗</button>
               </div>
-              <label class="flex items-center gap-2">
+              <label class="flex flex-wrap items-center gap-2">
                 提供方
-                <select v-model="drafts[taskKind].provider_id" class="select select-sm">
+                <select v-model="drafts[taskKind].provider_id" class="select select-sm min-w-0 max-w-full">
                   <option value="">自动选择（第一个具备能力且启用的提供方）</option>
                   <option v-for="id in providerIds" :key="id" :value="id">{{ id }}</option>
                 </select>

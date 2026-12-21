@@ -219,29 +219,31 @@ onMounted(() => {
             />
             <span>成功 {{ purgeResult.success_count }} / 失败 {{ purgeResult.failure_count }}</span>
           </div>
-          <table class="table table-xs">
-            <thead>
-              <tr>
-                <th>资产 ID</th>
-                <th>状态</th>
-                <th>生命周期</th>
-                <th>错误</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="item in purgeResult.items" :key="item.asset_id">
-                <td class="font-mono text-xs">{{ item.asset_id }}</td>
-                <td>
-                  <Badge
-                    :text="label(UPDATE_STATUS_LABELS, item.status) || item.status"
-                    :tone="item.ok ? 'success' : 'error'"
-                  />
-                </td>
-                <td>{{ item.lifecycle ? label(LIFECYCLE_LABELS, item.lifecycle.status) : "—" }}</td>
-                <td><ErrorNotice v-if="item.error" :error="item.error" compact /></td>
-              </tr>
-            </tbody>
-          </table>
+          <div class="overflow-x-auto">
+            <table class="table table-xs">
+              <thead>
+                <tr>
+                  <th>资产 ID</th>
+                  <th>状态</th>
+                  <th>生命周期</th>
+                  <th>错误</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="item in purgeResult.items" :key="item.asset_id">
+                  <td class="font-mono text-xs">{{ item.asset_id }}</td>
+                  <td>
+                    <Badge
+                      :text="label(UPDATE_STATUS_LABELS, item.status) || item.status"
+                      :tone="item.ok ? 'success' : 'error'"
+                    />
+                  </td>
+                  <td>{{ item.lifecycle ? label(LIFECYCLE_LABELS, item.lifecycle.status) : "—" }}</td>
+                  <td><ErrorNotice v-if="item.error" :error="item.error" compact /></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </template>
       </div>
     </section>

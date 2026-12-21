@@ -98,53 +98,55 @@ onMounted(() => {
         <code class="rounded bg-base-200 px-1">metadata_write</code> 会话开放。
       </div>
       <ErrorNotice v-if="loadError" :error="loadError" title="读取字段策略失败" />
-      <table v-else class="table table-sm">
-        <thead>
-          <tr>
-            <th>字段</th>
-            <th>当前策略</th>
-            <th>模式</th>
-            <th>允许的主体类型</th>
-            <th>更新时间</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="policy in policies" :key="policy.field">
-            <td>{{ label(FIELD_LABELS, policy.field) }}</td>
-            <td>
-              <Badge :text="label(FIELD_POLICY_MODE_LABELS, policy.mode)" :tone="policy.mode === 'restricted' ? 'error' : 'ghost'" />
-              <span v-if="policy.allowed_kinds.length" class="text-xs">{{ policy.allowed_kinds.map((kind) => label(SOURCE_KIND_LABELS, kind)).join("、") }}</span>
-            </td>
-            <td>
-              <select :value="drafts[policy.field]?.mode" class="select select-sm" @change="changeMode(policy.field, $event)">
-                <option value="open">开放</option>
-                <option value="restricted">受限</option>
-              </select>
-            </td>
-            <td>
-              <div v-if="drafts[policy.field]?.mode === 'restricted'" class="flex gap-3 text-xs">
-                <label v-for="kind in KINDS" :key="kind" class="flex cursor-pointer items-center gap-1">
-                  <input
-                    type="checkbox"
-                    class="checkbox checkbox-xs"
-                    :checked="drafts[policy.field].allowed_kinds.includes(kind)"
-                    @change="toggleKind(policy.field, kind)"
-                  />
-                  {{ label(SOURCE_KIND_LABELS, kind) }}
-                </label>
-                <span v-if="drafts[policy.field].allowed_kinds.length === 0" class="text-base-content/60">仅管理员通道</span>
-              </div>
-              <span v-else class="text-xs text-base-content/60">—</span>
-            </td>
-            <td class="text-xs">{{ formatTime(policy.updated_at) }}</td>
-            <td>
-              <button type="button" class="btn btn-primary btn-xs" :disabled="busy || !isDirty(policy)" @click="save(policy)">保存</button>
-              <ErrorNotice v-if="rowErrors[policy.field]" :error="rowErrors[policy.field]!" compact />
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div v-else class="overflow-x-auto">
+        <table class="table table-sm">
+          <thead>
+            <tr>
+              <th>字段</th>
+              <th>当前策略</th>
+              <th>模式</th>
+              <th>允许的主体类型</th>
+              <th>更新时间</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="policy in policies" :key="policy.field">
+              <td>{{ label(FIELD_LABELS, policy.field) }}</td>
+              <td>
+                <Badge :text="label(FIELD_POLICY_MODE_LABELS, policy.mode)" :tone="policy.mode === 'restricted' ? 'error' : 'ghost'" />
+                <span v-if="policy.allowed_kinds.length" class="text-xs">{{ policy.allowed_kinds.map((kind) => label(SOURCE_KIND_LABELS, kind)).join("、") }}</span>
+              </td>
+              <td>
+                <select :value="drafts[policy.field]?.mode" class="select select-sm" @change="changeMode(policy.field, $event)">
+                  <option value="open">开放</option>
+                  <option value="restricted">受限</option>
+                </select>
+              </td>
+              <td>
+                <div v-if="drafts[policy.field]?.mode === 'restricted'" class="flex flex-wrap gap-x-3 gap-y-1 text-xs">
+                  <label v-for="kind in KINDS" :key="kind" class="flex cursor-pointer items-center gap-1 whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      class="checkbox checkbox-xs"
+                      :checked="drafts[policy.field].allowed_kinds.includes(kind)"
+                      @change="toggleKind(policy.field, kind)"
+                    />
+                    {{ label(SOURCE_KIND_LABELS, kind) }}
+                  </label>
+                  <span v-if="drafts[policy.field].allowed_kinds.length === 0" class="text-base-content/60">仅管理员通道</span>
+                </div>
+                <span v-else class="text-xs text-base-content/60">—</span>
+              </td>
+              <td class="text-xs whitespace-nowrap">{{ formatTime(policy.updated_at) }}</td>
+              <td>
+                <button type="button" class="btn btn-primary btn-xs" :disabled="busy || !isDirty(policy)" @click="save(policy)">保存</button>
+                <ErrorNotice v-if="rowErrors[policy.field]" :error="rowErrors[policy.field]!" compact />
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 </template>

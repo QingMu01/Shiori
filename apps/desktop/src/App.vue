@@ -88,9 +88,9 @@ async function disconnectAll(): Promise<void> {
       <AppNav />
       <main class="flex min-w-0 flex-1 flex-col">
         <header class="flex items-center gap-3 border-b border-base-300 bg-base-100 px-4 py-2">
-          <h1 class="text-base font-semibold">{{ activeDefinition?.label }}</h1>
-          <span class="hidden text-xs text-base-content/60 sm:inline">{{ activeDefinition?.hint }}</span>
-          <div class="ml-auto flex items-center gap-2 text-xs">
+          <h1 class="shrink-0 whitespace-nowrap text-base font-semibold">{{ activeDefinition?.label }}</h1>
+          <span class="hidden min-w-0 flex-1 truncate text-xs text-base-content/60 sm:inline" :title="activeDefinition?.hint">{{ activeDefinition?.hint }}</span>
+          <div class="ml-auto flex shrink-0 items-center gap-2 text-xs">
             <Badge :text="status.text" :tone="status.tone" />
             <button v-if="connection.status === 'degraded'" type="button" class="btn btn-warning btn-xs" @click="reconnect">
               重新连接

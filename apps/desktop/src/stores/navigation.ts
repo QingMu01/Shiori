@@ -24,7 +24,7 @@ export interface ViewDefinition {
 
 export const VIEWS: readonly ViewDefinition[] = [
   { id: "status", label: "状态", hint: "运行时目录、服务器信息、维护开关与事件游标" },
-  { id: "sessions", label: "会话与授权", hint: "签发、续期、调整档位、撤销会话与输出根授权" },
+  { id: "sessions", label: "会话与授权", hint: "自动只读会话、提权、有效期、撤销与输出根授权" },
   { id: "approvals", label: "审批", hint: "待审批请求、决定、执行、撤销与过期状态" },
   { id: "activity", label: "活动与审计", hint: "实时事件流与完整审计" },
   { id: "jobs", label: "任务", hint: "导入、分析、导出与另存任务的进度及逐项结果" },

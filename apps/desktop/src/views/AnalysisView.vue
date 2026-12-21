@@ -231,9 +231,9 @@ watch(
       <div class="card-body gap-3">
         <div class="flex flex-wrap items-center gap-3">
           <h2 class="card-title text-base">覆盖率</h2>
-          <label class="flex items-center gap-2 text-sm whitespace-nowrap">
+          <label class="flex flex-wrap items-center gap-2 text-sm">
             范围
-            <select v-model="scopeCollection" class="select select-sm" @change="loadCoverage">
+            <select v-model="scopeCollection" class="select select-sm min-w-0 max-w-full" @change="loadCoverage">
               <option value="">全部活跃资产</option>
               <option v-for="item in collections.items" :key="item.collection_id" :value="item.collection_id">{{ item.name }}</option>
             </select>
@@ -349,21 +349,21 @@ watch(
           <fieldset class="form-control">
             <legend class="mb-1 text-xs text-base-content/60">范围</legend>
             <div class="flex flex-col gap-1">
-              <label class="flex items-center gap-2 whitespace-nowrap"><input v-model="batch.scope" type="radio" value="all" class="radio radio-xs" /> 全部活跃资产</label>
-              <label class="flex items-center gap-2 whitespace-nowrap">
+              <label class="flex flex-wrap items-center gap-2"><input v-model="batch.scope" type="radio" value="all" class="radio radio-xs" /> 全部活跃资产</label>
+              <label class="flex flex-wrap items-center gap-2">
                 <input v-model="batch.scope" type="radio" value="collection" class="radio radio-xs" /> 集合
-                <select v-model="batch.collection_id" class="select select-xs" :disabled="batch.scope !== 'collection'">
+                <select v-model="batch.collection_id" class="select select-xs min-w-0 max-w-full" :disabled="batch.scope !== 'collection'">
                   <option v-for="item in collections.items" :key="item.collection_id" :value="item.collection_id">{{ item.name }}</option>
                 </select>
               </label>
-              <label class="flex items-center gap-2 whitespace-nowrap">
+              <label class="flex flex-wrap items-center gap-2">
                 <input v-model="batch.scope" type="radio" value="asset_class" class="radio radio-xs" /> 资产类型
-                <select v-model="batch.asset_class" class="select select-xs" :disabled="batch.scope !== 'asset_class'">
+                <select v-model="batch.asset_class" class="select select-xs min-w-0 max-w-full" :disabled="batch.scope !== 'asset_class'">
                   <option value="static_image">静态图</option>
                   <option value="frame_sequence">帧序列</option>
                 </select>
               </label>
-              <label class="flex items-center gap-2 whitespace-nowrap"><input v-model="batch.scope" type="radio" value="assets" class="radio radio-xs" /> 指定资产 ID</label>
+              <label class="flex flex-wrap items-center gap-2"><input v-model="batch.scope" type="radio" value="assets" class="radio radio-xs" /> 指定资产 ID</label>
             </div>
           </fieldset>
           <label class="form-control">

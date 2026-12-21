@@ -78,29 +78,31 @@ onMounted(() => {
           导入只能引用这些白名单目录内的文件。移除导入根不会删除已入库的资产，但未提交的导入草稿此后会逐项失败。
         </div>
         <ErrorNotice v-if="loadError" :error="loadError" title="读取导入根失败" />
-        <table v-else class="table table-sm">
-          <thead>
-            <tr>
-              <th>路径</th>
-              <th>标签</th>
-              <th>添加时间</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="roots.length === 0">
-              <td colspan="4" class="text-base-content/60">还没有导入根。</td>
-            </tr>
-            <tr v-for="root in roots" :key="root.root_id">
-              <td class="break-all font-mono text-xs">{{ root.path }}</td>
-              <td><Badge v-if="root.label" :text="root.label" tone="ghost" /></td>
-              <td class="text-xs">{{ formatTime(root.added_at) }}</td>
-              <td>
-                <button type="button" class="btn btn-ghost btn-xs text-error" :disabled="busy" @click="deleteTarget = root">移除</button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+        <div v-else class="overflow-x-auto">
+          <table class="table table-sm">
+            <thead>
+              <tr>
+                <th>路径</th>
+                <th>标签</th>
+                <th>添加时间</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="roots.length === 0">
+                <td colspan="4" class="text-base-content/60">还没有导入根。</td>
+              </tr>
+              <tr v-for="root in roots" :key="root.root_id">
+                <td class="break-all font-mono text-xs">{{ root.path }}</td>
+                <td><Badge v-if="root.label" :text="root.label" tone="ghost" /></td>
+                <td class="text-xs whitespace-nowrap">{{ formatTime(root.added_at) }}</td>
+                <td>
+                  <button type="button" class="btn btn-ghost btn-xs text-error" :disabled="busy" @click="deleteTarget = root">移除</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
 

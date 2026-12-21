@@ -50,14 +50,18 @@ const current = computed(() => SECTIONS.find((section) => section.id === active.
       </div>
     </div>
 
-    <div role="tablist" class="tabs-box tabs tabs-sm w-full flex-wrap">
+    <div
+      role="tablist"
+      class="flex flex-wrap items-center gap-1.5 rounded-box border border-base-300 bg-base-200 p-1.5"
+    >
       <button
         v-for="section in SECTIONS"
         :key="section.id"
         type="button"
         role="tab"
-        class="tab"
-        :class="{ 'tab-active': active === section.id }"
+        class="btn btn-sm h-auto min-h-0 border"
+        :class="active === section.id ? 'btn-primary shadow-sm' : 'btn-ghost border-transparent'"
+        :aria-selected="active === section.id"
         @click="active = section.id"
       >
         {{ section.label }}

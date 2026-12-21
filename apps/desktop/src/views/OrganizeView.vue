@@ -420,14 +420,18 @@ function openRelatedAsset(assetId: string): void {
 
             <AssetPreviewPanel :asset="asset" />
 
-            <div role="tablist" class="tabs-box tabs tabs-sm w-full">
+            <div
+              role="tablist"
+              class="flex flex-wrap items-center gap-1.5 rounded-box border border-base-300 bg-base-200 p-1.5"
+            >
               <button
                 v-for="tab in TABS"
                 :key="tab.id"
                 type="button"
                 role="tab"
-                class="tab"
-                :class="{ 'tab-active': activeTab === tab.id }"
+                class="btn btn-xs h-auto min-h-0 border"
+                :class="activeTab === tab.id ? 'btn-primary shadow-sm' : 'btn-ghost border-transparent'"
+                :aria-selected="activeTab === tab.id"
                 @click="activeTab = tab.id"
               >
                 {{ tab.text }}

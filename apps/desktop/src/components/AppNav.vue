@@ -4,7 +4,6 @@ import { computed } from "vue";
 import { VIEWS, navigation } from "../stores/navigation.ts";
 import { connection } from "../stores/connection.ts";
 
-const current = computed(() => VIEWS.find((view) => view.id === navigation.active));
 const libraryId = computed(() => connection.server?.server.library_id ?? "");
 const runtimeDir = computed(() => connection.runtimeDir);
 </script>
@@ -27,7 +26,6 @@ const runtimeDir = computed(() => connection.runtimeDir);
     <div class="border-t border-base-300 px-4 py-3 text-xs text-base-content/60">
       <div class="truncate" :title="runtimeDir">运行时目录：{{ runtimeDir }}</div>
       <div class="truncate font-mono" :title="libraryId">库：{{ libraryId }}</div>
-      <div class="mt-1 truncate text-base-content/40" :title="current?.hint">{{ current?.hint }}</div>
     </div>
   </aside>
 </template>
