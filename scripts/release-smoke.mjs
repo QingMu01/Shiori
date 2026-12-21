@@ -881,33 +881,19 @@ async function main() {
     };
     log("asset get 校验通过");
 
-    // 7. 签发只读会话（token 只保存到内存，不写入日志/摘要）
-    const issuedResult = runCli(
-      [
-        "session",
-        "issue",
-        "--subject",
-        "release-smoke-ai",
-        "--adapter",
-        "mcp",
-        "--tier",
-        "read_only",
-        "--client",
-        "shiori-release-smoke",
-      ],
-      15000,
-    );
-    const issued = parseJsonOutput("shiori session issue", issuedResult, { sensitive: true });
-    const sessionToken = issued.token;
-    if (typeof sessionToken !== "string" || !sessionToken.startsWith("shiori_")) {
-      throw new Error("session issue 未返回会话 token");
-    }
-    const sessionId = issued.session?.session_id ?? null;
+    // 7. 自动只读会话：不手动签发 token，适配器按身份自助打开并缓存
+    const mcpStateDir = path.join(tempDir, "mcp-state");
     const mcpEnv = {
       ...process.env,
       SHIORI_RUNTIME_DIR: runtimeDir,
-      SHIORI_SESSION_TOKEN: sessionToken,
+      SHIORI_STATE_DIR: mcpStateDir,
+      SHIORI_PRINCIPAL_ID: "release-smoke-ai",
+      SHIORI_ADAPTER: "mcp",
+      SHIORI_CLIENT_NAME: "shiori-release-smoke",
     };
+    delete mcpEnv.SHIORI_SESSION_TOKEN;
+    delete mcpEnv.SHIORI_PRINCIPAL_KIND;
+    delete mcpEnv.SHIORI_PRINCIPAL_DISPLAY_NAME;
 
     // 8. stdio MCP
     const stdioChild = spawn(mcpPath, [], {
@@ -935,6 +921,19 @@ async function main() {
     }
     summary.versions.mcp = mcpVersion;
     stdioClient.notify("notifications/initialized", {});
+    const sessionList = runCliJson(["session", "list"], "shiori session list", 15000);
+    const autoSession = (sessionList.sessions ?? []).find(
+      (item) => item.principal?.id === "release-smoke-ai" && item.adapter === "mcp",
+    );
+    if (!autoSession) {
+      throw new Error("自动只读会话未出现在 session list 中");
+    }
+    if (autoSession.tier !== "read_only" || autoSession.never_expires !== true) {
+      throw new Error(
+        `自动会话应为 read_only + never_expires，实际 tier=${autoSession.tier} never_expires=${autoSession.never_expires}`,
+      );
+    }
+    const sessionId = autoSession.session_id ?? null;
     const toolsStdio = expectRpcResult(
       await stdioClient.request("tools/list", {}, 20000),
       "stdio tools/list",
@@ -998,11 +997,18 @@ async function main() {
       if (ready.transport !== "http") {
         throw new Error(`ready-file transport=${ready.transport}，期望 http`);
       }
+      const httpToken = ready.token;
+      if (typeof httpToken !== "string" || !httpToken.startsWith("shiori_")) {
+        throw new Error("自动会话 HTTP ready-file 缺少会话 token");
+      }
+      if (httpStderr.text.includes(httpToken)) {
+        throw new Error("HTTP 自动会话 token 泄漏到 stderr");
+      }
       const host = ready.host ?? "127.0.0.1";
       const port = ready.port;
       const baseHeaders = {
         Host: ready.listen ?? `${host}:${port}`,
-        Authorization: `Bearer ${sessionToken}`,
+        Authorization: `Bearer ${httpToken}`,
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
       };

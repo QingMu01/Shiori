@@ -554,6 +554,10 @@ fn is_none_or_empty_vec(value: &Option<Vec<String>>) -> bool {
     value.as_ref().is_none_or(Vec::is_empty)
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionScope {
@@ -590,7 +594,12 @@ pub struct SessionInfo {
     pub scope: SessionScope,
     pub status: SessionStatus,
     pub created_at: String,
+    /// RFC 3339 timestamp; unlimited sessions use the far-future sentinel
+    /// `9999-12-31T23:59:59Z` and set `never_expires = true`.
     pub expires_at: String,
+    /// True when the session has no expiry (until revoked).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub never_expires: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

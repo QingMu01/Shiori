@@ -97,10 +97,12 @@ impl MethodSpec {
 /// one place.
 pub fn method_spec(method: &str) -> Option<MethodSpec> {
     let spec = match method {
-        "server.info" | "session.info" | "events.read" | "assets.get" | "assets.search"
-        | "facets.list" | "previews.get" | "previews.read" | "content.read" | "jobs.get"
-        | "jobs.list" | "collections.list" | "analysis.coverage" | "deliveries.list"
-        | "deliveries.get" => MethodSpec::regular(CapabilityTier::ReadOnly, false),
+        "server.info" | "session.info" | "session.open" | "events.read" | "assets.get"
+        | "assets.search" | "facets.list" | "previews.get" | "previews.read" | "content.read"
+        | "jobs.get" | "jobs.list" | "collections.list" | "analysis.coverage"
+        | "deliveries.list" | "deliveries.get" => {
+            MethodSpec::regular(CapabilityTier::ReadOnly, false)
+        }
         "assets.update_metadata"
         | "assets.revert_metadata"
         | "assets.review_metadata"

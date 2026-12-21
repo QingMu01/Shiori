@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.26 |
-| 日期 | 2026-12-20 |
+| 版本 | v0.27 |
+| 日期 | 2026-12-21 |
 | 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 交付与运维与阶段 3.3 单机发布均已实现；库 schema v14 已实现） |
 | 协议版本 | `1` |
-| 设计依据 | [设计书 v0.15](../DESIGN.md) · [实现与交付计划 v0.17](../IMPLEMENTATION.md) |
+| 设计依据 | [设计书 v0.16](../DESIGN.md) · [实现与交付计划 v0.18](../IMPLEMENTATION.md) |
 | 对应类型 | `crates/shiori-api` |
 
 本文定义 Core daemon 的本地传输、通道鉴权、方法、错误、存储语义、合成样本和预览/指纹规则。接口字段、错误码和信封以本文为准；实现、测试与 `crates/shiori-api` 的 DTO 必须与本文同步。设计行为以设计书为准，交付范围以实现计划为准。
@@ -60,7 +60,7 @@
 - **Linux**：`admin.sock`、`data.sock` 为 Unix domain socket；文件系统权限仅允许受保护账户访问。
 - **Windows**：`admin.pipe`、`data.pipe` 各是一个单行文本文件，内容为命名管道全路径（Core 写成 `\\.\pipe\shiori-<library_id>-admin-<instance>` 与 `\\.\pipe\shiori-<library_id>-data-<instance>`，其中 `<instance>` 为每次端点绑定生成的唯一标识；同一库 ID 的多个 Core 实例——例如备份恢复出的新库与原库并行运行——即使使用相同 `library_id`，只要运行时目录不同也不会共用管道）；客户端读取描述文件后连接。运行时目录、库目录和 `admin.token` 的 ACL 收紧为仅当前用户可访问。
 - **单实例**：Core 在打开库或执行迁移前必须先取得 `<library>/core.lock` 排他锁；已有实例时第二个 Core 启动失败并报告已有实例，不能执行迁移或写入。
-- MCP 适配器只能访问数据通道端点和 `SHIORI_SESSION_TOKEN`，不得读取 `admin.token`、`admin.sock`/`admin.pipe` 或库目录内容。`admin.token` 是 32 字节随机值的十六进制单行表示，Core 在启动时若不存在则创建；权限不符时拒绝服务。
+- MCP 适配器只能访问数据通道端点和会话凭证（环境变量或用户私有状态目录中的自助会话缓存），不得读取 `admin.token`、`admin.sock`/`admin.pipe` 或库目录内容。自助会话缓存目录仅当前用户可访问（Unix 0700/0600）。`admin.token` 是 32 字节随机值的十六进制单行表示，Core 在启动时若不存在则创建；权限不符时拒绝服务。
 
 ## 3. 通道、鉴权与主体
 
@@ -71,8 +71,9 @@
 | data | 会话 token | 该会话绑定的 AI 或人类主体 | CLI/UI/MCP 的普通方法 |
 | admin | `admin.token` 明文 | 本地人类管理员 | 全部管理方法与普通方法 |
 
-- **会话 token**：格式 `shiori_<session_id>_<secret>`，其中 `session_id` 为小写 UUID，`secret` 为 32 字节随机值的 64 位小写十六进制。Core 仅保存完整 token 的 SHA-256，不在日志、审计或错误中记录明文。明文只在 `admin.session.issue` 响应中返回一次；Core 无法再次取回。
-- **默认值**：会话默认档位 `read_only`；默认范围 `{"library_id": "<当前库 ID>"}`；`quota` 默认空（不限制），配置后在 data 通道执行，见 §6.4。签发时传入其他 `library_id` 返回 `out_of_scope`。
+- **会话 token**：格式 `shiori_<session_id>_<secret>`，其中 `session_id` 为小写 UUID，`secret` 为 32 字节随机值的 64 位小写十六进制。Core 仅保存完整 token 的 SHA-256，不在日志、审计或错误中记录明文。明文只在 `session.open` 或 `admin.session.issue` 响应中返回一次；Core 无法再次取回。
+- **自助会话**：data 通道的 `session.open` 无需 token，任意主体（`ai`/`human`）与任意适配器标识都可直接打开只读会话，无需管理员手动签发；会话默认档位 `read_only`、范围当前库、配额不限制、有效期无限制。人类后续通过管理入口提权或撤销。
+- **默认值**：会话默认档位 `read_only`；默认范围 `{"library_id": "<当前库 ID>"}`；`quota` 默认空（不限制），配置后在 data 通道执行，见 §6.4。签发时传入其他 `library_id` 返回 `out_of_scope`。有效期可有限或无限：`ttl_seconds = 0` 表示无限制（直到撤销）；有限范围 60–2592000，`admin.session.issue` 默认 86400，`admin.session.refresh` 默认 86400，`session.open` 固定无限制。`SessionInfo.never_expires = true` 表示无限制，此时 `expires_at` 为 RFC 3339 哨兵 `9999-12-31T23:59:59Z`。
 - **鉴权失败**统一用 `unauthenticated`（不可重试），`details.reason` 区分：
   - `missing_token`：信封缺少 `token`；
   - `invalid_token`：token 无法识别或不属于该通道（例如把会话 token 发到 admin 通道，或把 `admin.token` 发到 data 通道）；
@@ -90,6 +91,7 @@
 | 方法 | 通道 | 最低档位 | 幂等键 |
 |---|---|---|---|
 | `server.info` | data / admin | `read_only` | 忽略 |
+| `session.open` | 仅 data（无需 token） | `read_only` | 忽略（不支持，提供即拒绝） |
 | `session.info` | data / admin | `read_only` | 忽略 |
 | `events.read` | data / admin | `read_only` | 忽略 |
 | `assets.get` | data / admin | `read_only` | 忽略 |
@@ -267,7 +269,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 ### 6.1 幂等键
 
 - **作用域**：`(principal, method, idempotency_key)`。principal 为会话 ID 或 admin 主体；不同会话使用相同键互不影响。
-- **方法**：所有状态修改方法支持（见第 4 节表），除了 `admin.session.issue`（明文 token 只返回一次，无法重放；若提供 `idempotency_key` 返回 `invalid_request`，`details.reason = "idempotency_key_not_supported"`）。只读方法忽略该字段。`dry_run = true` 的请求不写入幂等结果，也不消耗键。
+- **方法**：所有状态修改方法支持（见第 4 节表），除了 `admin.session.issue` 与 `session.open`（明文 token 只返回一次，无法重放；若提供 `idempotency_key` 返回 `invalid_request`，`details.reason = "idempotency_key_not_supported"`）。只读方法忽略该字段。`dry_run = true` 的请求不写入幂等结果，也不消耗键。
 - **行为**：
   - 同键同参（对 `params` 做 JSON 规范化后比较）：返回首次成功的原结果（提交类返回同一个 `job_id`），不重复产生资产、版本或任务；
   - 同键异参：`conflict`，`details.reason = "idempotency_key_reused_with_different_params"`；
@@ -433,7 +435,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 - 通道：data/admin；最低档位：`read_only`；只读。
 - 参数：`{}`。
-- 结果 `SessionWhoAmIResult`：`is_admin: bool`、`principal: PrincipalRef`、`effective_tier: CapabilityTier | null`、`session: SessionInfo | null`。admin 通道 `is_admin = true`、`effective_tier = null`、`session = null`；data 通道返回当前会话（含 `tier`、`status`、`expires_at`、`quota`）。
+- 结果 `SessionWhoAmIResult`：`is_admin: bool`、`principal: PrincipalRef`、`effective_tier: CapabilityTier | null`、`session: SessionInfo | null`。admin 通道 `is_admin = true`、`effective_tier = null`、`session = null`；data 通道返回当前会话（含 `tier`、`status`、`expires_at`、`never_expires?`、`quota`）。
 - 失败：`unauthenticated`（会话过期/撤销）。MCP 适配器在 `initialize`/`tools/list` 时用该结果确定可见工具并验证会话。
 
 ```json
@@ -462,6 +464,25 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ### 8.4 会话管理
 
+#### `session.open`
+
+- 通道：仅 data，无需 `token`（提供 `token` 返回 `invalid_request`，`details.field = "token"`、`details.reason = "token_not_allowed"`；admin 通道返回 `invalid_request` / `data_channel_only`）；不支持 `idempotency_key`（`invalid_request` / `idempotency_key_not_supported`）。
+- 作用：任意主体/适配器自助打开一个新的只读会话，无需人工签发。固定档位 `read_only`、范围当前库、配额不限制、有效期无限制（`never_expires = true`），不授予任何输出根。
+- 参数 `OpenSessionParams`：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `principal` | `{kind:"ai"|"human", id, display_name?}` | 必填；主体类型与 ID 非空 |
+| `adapter` | string | 必填；任意非空适配器标识（如 `mcp` / `cli` / `ui`） |
+| `client_name` | string? | 可选客户端名 |
+
+- 结果 `IssueSessionResult`（`session: SessionInfo`、`token: string`，`token` 仅此次返回）。每次调用创建新会话；审计 `session.open` 记录主体、会话、适配器与 `tier = read_only`，并写事件 `session.changed`。错误：`invalid_request`（参数/主体/适配器非法，或携带 `token`/`idempotency_key`）。
+- 返回示例（节选）：
+
+```json
+{"protocol_version":"1","id":"r4s","ok":true,"result":{"session":{"session_id":"018f4c2a-0000-7000-8000-0000000000ab","principal":{"kind":"ai","id":"mcp-client"},"adapter":"mcp","tier":"read_only","scope":{"library_id":"018f4c2a-0000-7000-8000-0000000000ff"},"status":"active","created_at":"2026-12-21T10:00:00Z","expires_at":"9999-12-31T23:59:59Z","never_expires":true,"quota":{}},"token":"shiori_018f4c2a-0000-7000-8000-0000000000ab_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}
+```
+
 #### `admin.session.issue`
 
 - 通道：admin；不支持 `idempotency_key`（提供即 `invalid_request` / `idempotency_key_not_supported`）。
@@ -474,10 +495,10 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `client_name` | string? | 可选客户端名 |
 | `tier` | `CapabilityTier`? | 默认 `read_only`；也可直接签发更高档位（由人类管理员决定） |
 | `scope` | `{library_id, output_root_ids?}`? | 默认当前库；不同库返回 `out_of_scope`；`output_root_ids` 可选，引用已登记输出根并在创建会话时同时写入授权行；未知根、重复或格式错误返回 `invalid_request`（`field = "scope.output_root_ids"`，`reason = "unknown_output_root"` / `"duplicate_output_root"` / `"invalid_value"`） |
-| `ttl_seconds` | u64? | 默认 86400；范围 60–2592000 |
+| `ttl_seconds` | u64? | 默认 86400；`0` 表示无限制（`never_expires = true`）；否则范围 60–2592000 |
 | `quota` | `SessionQuota`? | 可选配额：`max_requests_per_minute`、`max_requests_per_day`、`max_batch_size`、`max_content_bytes` |
 
-- 结果 `IssueSessionResult`：`session: SessionInfo`、`token: string`。`token` 仅此次返回。`SessionScope` 为 `{library_id, output_root_ids?}`；`output_root_ids` 为空时省略，非空时按输出根 `added_at`、`root_id` 升序且只包含不透明根 ID（数据会话的任何响应都不包含输出根绝对路径）。签发时携带的 `scope.output_root_ids` 在同一事务写入 `session_output_roots`（`granted_by_json` 为管理员主体），不单独发 `session.output_scope_changed` 事件；审计 `admin.session.issue` 的 detail 记录 `output_root_ids`。
+- 结果 `IssueSessionResult`：`session: SessionInfo`、`token: string`。`token` 仅此次返回。`SessionInfo` 的 `never_expires` 可选布尔，仅在无限制会话时输出 `true`；此时 `expires_at` 为 `"9999-12-31T23:59:59Z"`。`SessionScope` 为 `{library_id, output_root_ids?}`；`output_root_ids` 为空时省略，非空时按输出根 `added_at`、`root_id` 升序且只包含不透明根 ID（数据会话的任何响应都不包含输出根绝对路径）。签发时携带的 `scope.output_root_ids` 在同一事务写入 `session_output_roots`（`granted_by_json` 为管理员主体），不单独发 `session.output_scope_changed` 事件；审计 `admin.session.issue` 的 detail 记录 `output_root_ids`。
 - 错误：`invalid_request`（参数/ttl/输出根）、`out_of_scope`（scope 非当前库）、`conflict`（主体配置冲突等）。
 
 成功示例：
@@ -489,12 +510,12 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 失败示例（ttl 越界）：
 
 ```json
-{"protocol_version":"1","id":"r6","ok":false,"error":{"code":"invalid_request","message":"ttl_seconds must be between 60 and 2592000","retryable":false,"details":{"field":"ttl_seconds","reason":"out_of_range"}}}
+{"protocol_version":"1","id":"r6","ok":false,"error":{"code":"invalid_request","message":"ttl_seconds must be 0 (unlimited) or between 60 and 2592000","retryable":false,"details":{"field":"ttl_seconds","reason":"out_of_range","min":60,"max":2592000}}}
 ```
 
 #### `admin.session.list`
 
-- 参数 `SessionListParams { include_revoked?: bool }`（默认 `true`）。结果 `SessionListResult { sessions: SessionInfo[] }`，包含状态、过期与撤销时间、`scope.output_root_ids?`；按创建时间倒序。`include_revoked: false` 时排除已撤销会话（过期但仍可刷新者保留）。
+- 参数 `SessionListParams { include_revoked?: bool }`（默认 `true`）。结果 `SessionListResult { sessions: SessionInfo[] }`，包含状态、过期与撤销时间、`never_expires?`、`scope.output_root_ids?`；按创建时间倒序。`include_revoked: false` 时排除已撤销会话（过期但仍可刷新者保留）。
 
 ```json
 {"protocol_version":"1","id":"r7","ok":true,"result":{"sessions":[]}}
@@ -508,7 +529,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 #### `admin.session.refresh`
 
-- 参数 `RefreshSessionParams { session_id, ttl_seconds? }`（默认 86400，范围同上）。结果 `SessionResult { session }`。新过期时间设为 `max(now + ttl_seconds, 当前 expires_at)`：相同或更短 TTL 不会缩短现有有效期（不会只增加 1 秒），更长 TTL 才延长；过期会话可刷新恢复为 `active`；**不轮换 token**；已撤销会话返回 `conflict`（`details.reason = "session_revoked"`）；未知会话 `not_found`。支持幂等键。
+- 参数 `RefreshSessionParams { session_id, ttl_seconds? }`（默认 86400；`0` 表示设为无限制；否则范围 60–2592000）。结果 `SessionResult { session }`。新过期时间设为 `max(请求到期时间, 当前到期时间)`（请求为无限制时取无限制）：相同或更短 TTL 不会缩短现有有效期（不会只增加 1 秒），更长 TTL 才延长；无限制会话不会因后续有限续期缩短；过期会话可刷新恢复为 `active`；**不轮换 token**；已撤销会话返回 `conflict`（`details.reason = "session_revoked"`）；未知会话 `not_found`。支持幂等键。
 
 成功示例（节选 `session` 字段；完整 `SessionInfo` 见 8.4 签发示例）：
 
@@ -1687,7 +1708,7 @@ CLI：`shiori output-root add|list|remove|grant|revoke` 直接调用对应方法
   - `target_path` 校验：绝对路径；路径各段须通过与 `destination` 相同的可移植校验（保留设备名/尾随空格点/`.shiori-` 前缀拒绝，`invalid_request`，`field = "target_path"`，`reason = "invalid_path"`）；目标必须**全新不存在**；父目录存在可写；现有父路径组件与目标本身不得为符号链接（`invalid_request`，`field = "target_path"`，`reason = "symlink_not_allowed"`/`"parent_not_found"`/`"not_writable"`/`"invalid_path"`）；拒绝文件系统根；`target_path` 与当前库目录、运行时目录、`backup_path` 之间不得有任何双向包含关系（`path_not_allowed`）；目标已存在返回 `conflict`（`details.reason = "target_exists"`）。同幂等键同参重放返回原结果（记录在当前 Core 当前库的幂等表中），即使目标随后存在；同键异参 `conflict`。
   - 恢复流程：恢复保留备份中的 `library_id` 不变，不合并当前服务的库，也不支持多库合并；在 `target_path` 父目录创建同文件系统暂存目录（`.shiori-restore-<uuid>.tmp`）及同前缀伴随标记文件（`.shiori-restore-<uuid>.stage`，创建进程持有排他锁）；复制/解包备份并校验清单规范字节、`snapshot_sha256`（若提供）、文件大小/哈希/路径安全、Blob 完整性；备份 schema 低于当前支持版本时先在该暂存库上执行向前迁移并更新其 `library.json`；随后运行 `verify` 同级完整性与一致性校验并补充（在迁移后的暂存库上）：SQLite 外键、迁移后版本、每个非 `purged` 资产的 `current_version_id` 存在且属于该资产、版本 `version_number` 连续/唯一、`version_file_refs` 指向的 Blob 在备份清单与暂存目录中存在、FrameMap 帧键唯一且引用的 `(source_file, ordinal)` 存在、帧矩形在对应文件边界内、Sequence 引用的帧键存在且计时合法、`metadata_revision` 与修订历史连续（最新历史修订等于 `metadata_revision`）、`asset_relations` 目标存在、`asset_derivations` 的子/来源资产与来源版本存在、`export_deliveries` 的 `(root_id,target_relative_path)` 唯一/状态一致、`tag_promotion_tags` 归属一致。任一校验失败清理暂存并返回 `invalid_request`（`field = "backup_path"`，`reason = "backup_inconsistent"`，`details.issue` 为稳定原因：`catalog_integrity_failed`、`foreign_key_violation`、`reference_integrity_failed` 或 `migration_failed`，`details.detail?` 附可读细节），不改动当前库或目标。
   - 恢复后处理（仅对暂存恢复库）：
-    - 撤销所有未撤销会话：`sessions.status = "revoked"`、记录 `revoked_at`；保留会话行、`scope` 与 `session_output_roots` 授权历史；旧会话 token 失效且不能刷新，需管理员重新签发（`requires_session_reissue = true`）；`sessions_revoked` 为本次撤销数。同时把 `pending`/`approved` 审批置为 `revoked`（`revoked_reason = "library_restored"`），避免旧审批跨恢复执行。
+    - 撤销所有未撤销会话：`sessions.status = "revoked"`、记录 `revoked_at`；保留会话行、`scope` 与 `session_output_roots` 授权历史；旧会话 token 失效且不能刷新，需重新打开自动只读会话或由管理员重新签发（`requires_session_reissue = true`）；`sessions_revoked` 为本次撤销数。同时把 `pending`/`approved` 审批置为 `revoked`（`revoked_reason = "library_restored"`），避免旧审批跨恢复执行。
     - 清空幂等记录表（`idempotency` 相关行），避免跨恢复重放旧响应。
     - 删除派生/搜索/分析运行数据：`derived_outputs`、`search_documents`、`search_documents_reconcile` 重建标记（置为 `true`）、`analysis_units`、`analysis_results`、`analysis_vectors`、库内 `derived/` 全部内容、`tmp/`、`upload_sessions`/`upload_files` 及暂存文件、`import_drafts` 及草稿预览；保留权威内容（资产/版本/元数据/集合/关系/派生来源/交付/审批历史/输出根/导入根）、审计、事件、分析配置（settings/providers/policies）、用量与出域日志。清空未确认 outbox；删除暂存库内 `backups/` 旧备份内容并创建空的 `derived/`、`tmp/`、`backups/`。`derived_cleared = true`、`rebuild_required = true`。
     - 把恢复库中 `queued`/`running` 的任何任务（含导入、分析、导出、另存）标记为终态 `failed`，`error_json = {"code":"job_failed","message":"job interrupted by library restore","retryable":false,"details":{"job_id":"…","reason":"library_restored"}}`、`finished_at = now`，其 pending `job_items` 标记失败；对应的 `export_deliveries` `queued`/`running` 记录标记 `failed`（`error_json` 同 `library_restored`，`failed_at = now`）。输出根内尚未发布的 `.shiori-export-*.tmp` 不由恢复操作删除。
@@ -2075,6 +2096,7 @@ type ExportManifestItem = {
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.27 | 2026-12-21 | 会话自助与无限制有效期：新增 data 通道免 token 方法 `session.open`（任意主体/适配器默认只读、当前库、配额不限、无限制有效期，返回一次性 token，审计 `session.open`）；`ttl_seconds = 0` 表示无限制，`SessionInfo` 增加可选 `never_expires`（`expires_at` 为哨兵 `9999-12-31T23:59:59Z`）；`admin.session.refresh` 支持把有效期设为无限制且不缩短既有期限；MCP 适配器无令牌时自动打开只读会话并缓存。库 schema 仍为 v14，无数据库迁移。 |
 | v0.26 | 2026-12-20 | §7.5 增加导出测试钩子 `SHIORI_TEST_EXPORT_PROCESSOR_STEP_MS`（仅调试测试门控，用于确定性验证处理器时限跨重试预算）；接口字段、协议与 schema 无变化（仍为 v14）。 |
 | v0.25 | 2026-12-20 | Windows 命名管道端点增加实例唯一后缀（`\\.\pipe\shiori-<library_id>-<channel>-<instance>`），避免同一 `library_id` 的多个 Core 实例（例如备份恢复出的新库与原库并行运行）在不同运行时目录下管道名冲突；客户端仍从运行时目录描述文件读取实际管道名。接口字段、协议与 schema 无变化（仍为 v14）。 |
 | v0.24 | 2026-12-20 | 导出处理器执行时限与复验修复：§8.39 增加内置导出处理器单任务 300 秒执行时限（按任务累计处理器耗时并在重试间保留）、超时条目错误（`processor_timeout`）与任务/交付失败原因 `processor_timeout`，暂存核对汇总全部异常项并在失败结果中逐项回填；§7.5 补充导出测试延迟/时限开关。接口字段与 schema 无变化（仍为 v14）。 |

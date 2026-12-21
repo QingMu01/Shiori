@@ -13,8 +13,8 @@ use common::{Fixture, McpClient, issue_session, sibling_bin};
 use serde_json::{Value, json};
 use shiori_api::{
     ApiClient, AssetGetRequest, AssetsGetParams, CapabilityTier, IssueSessionParams,
-    IssueSessionResult, PrincipalKind, PrincipalRef, RevokeSessionParams, SessionQuota,
-    SessionScope, SetTierParams,
+    IssueSessionResult, PrincipalKind, PrincipalRef, RevokeSessionParams, SessionListParams,
+    SessionQuota, SessionScope, SetTierParams,
 };
 
 const ALL_TOOLS: [&str; 15] = [
@@ -359,6 +359,29 @@ impl HttpServer {
         stdout_path: &Path,
         stderr_path: &Path,
     ) -> Self {
+        Self::start_with_env(
+            runtime,
+            Some(token),
+            &[],
+            allowed_origins,
+            listen,
+            ready_path,
+            stdout_path,
+            stderr_path,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_env(
+        runtime: &Path,
+        token: Option<&str>,
+        extra_envs: &[(&str, &str)],
+        allowed_origins: &[&str],
+        listen: &str,
+        ready_path: &Path,
+        stdout_path: &Path,
+        stderr_path: &Path,
+    ) -> Self {
         let _ = fs::remove_file(ready_path);
         let stdout_file = fs::File::create(stdout_path).expect("create stdout log");
         let stderr_file = fs::File::create(stderr_path).expect("create stderr log");
@@ -376,10 +399,16 @@ impl HttpServer {
         }
         command
             .env_remove("SHIORI_RUNTIME_DIR")
-            .env("SHIORI_SESSION_TOKEN", token)
+            .env_remove("SHIORI_SESSION_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
+        if let Some(token) = token {
+            command.env("SHIORI_SESSION_TOKEN", token);
+        }
+        for (key, value) in extra_envs {
+            command.env(key, value);
+        }
         let mut child = command.spawn().expect("spawn shiori-mcp http");
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -407,12 +436,22 @@ impl HttpServer {
             .expect("ready listen parses");
         assert_ne!(addr.port(), 0);
         assert_eq!(value["port"], json!(addr.port()));
+        let bearer = match token {
+            Some(token) => {
+                assert!(value.get("token").is_none());
+                token.to_string()
+            }
+            None => value["token"]
+                .as_str()
+                .expect("auto ready-file token")
+                .to_string(),
+        };
         Self {
             child,
             addr,
             stdout_path: stdout_path.to_path_buf(),
             stderr_path: stderr_path.to_path_buf(),
-            token: token.to_string(),
+            token: bearer,
             finished: false,
         }
     }
@@ -473,6 +512,15 @@ impl Drop for HttpServer {
 }
 
 fn run_http_without_env(args: &[&str], runtime: Option<&Path>, token: Option<&str>) -> Output {
+    run_http_with_envs(args, runtime, token, &[])
+}
+
+fn run_http_with_envs(
+    args: &[&str],
+    runtime: Option<&Path>,
+    token: Option<&str>,
+    extra_envs: &[(&str, &str)],
+) -> Output {
     let mut command = Command::new(sibling_bin("shiori-mcp"));
     command
         .arg("http")
@@ -485,6 +533,9 @@ fn run_http_without_env(args: &[&str], runtime: Option<&Path>, token: Option<&st
     }
     if let Some(token) = token {
         command.env("SHIORI_SESSION_TOKEN", token);
+    }
+    for (key, value) in extra_envs {
+        command.env(key, value);
     }
     command.output().expect("run shiori-mcp http")
 }
@@ -693,21 +744,44 @@ fn http_startup_config_ready_file_shutdown_and_ipv6() {
     let runtime = fixture.runtime.clone();
     let runtime_str = runtime.to_string_lossy().into_owned();
 
-    // Missing required configuration fails with exit code 2.
+    // Missing required configuration fails with exit code 2; auto mode with
+    // an unreachable Core fails with exit code 1 before binding.
+    let output = run_http_without_env(&["--listen", "127.0.0.1:0"], None, None);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("SHIORI_RUNTIME_DIR"), "stderr: {stderr}");
+
+    let missing_runtime = fixture._tmp.path().join("missing-runtime");
     let output = run_http_without_env(
         &[
             "--runtime-dir",
-            &runtime.to_string_lossy(),
+            &missing_runtime.to_string_lossy(),
             "--listen",
             "127.0.0.1:0",
         ],
         None,
         None,
     );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("failed to open session with Core"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains(&session.token));
+
+    let output = run_http_with_envs(
+        &["--runtime-dir", &runtime_str, "--listen", "127.0.0.1:0"],
+        None,
+        None,
+        &[("SHIORI_PRINCIPAL_KIND", "robot")],
+    );
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("SHIORI_SESSION_TOKEN"), "stderr: {stderr}");
+    assert!(stderr.contains("SHIORI_PRINCIPAL_KIND"), "stderr: {stderr}");
     assert!(!stderr.contains(&session.token));
 
     let output = run_http_without_env(&["--listen", "127.0.0.1:0"], None, Some(&session.token));
@@ -3236,6 +3310,139 @@ fn http_shared_server_state_restart_and_concurrent_requests() {
     let status = server2.shutdown();
     #[cfg(unix)]
     assert!(status.success());
+    #[cfg(not(unix))]
+    let _ = status;
+    fixture.stop();
+}
+
+#[test]
+fn http_auto_session_ready_file_token_reuse_and_revoke_reopen() {
+    let mut fixture = Fixture::setup();
+    let state_dir = fixture._tmp.path().join("http-auto-state");
+    let state = state_dir.to_string_lossy().into_owned();
+    let envs = [
+        ("SHIORI_STATE_DIR", state.as_str()),
+        ("SHIORI_PRINCIPAL_ID", "http-auto"),
+        ("SHIORI_CLIENT_NAME", "auto-http"),
+    ];
+    let ready1 = fixture._tmp.path().join("http-auto-ready-1.json");
+    let stdout1 = fixture._tmp.path().join("http-auto-1.stdout");
+    let stderr1 = fixture._tmp.path().join("http-auto-1.stderr");
+    let server = HttpServer::start_with_env(
+        &fixture.runtime,
+        None,
+        &envs,
+        &[],
+        "127.0.0.1:0",
+        &ready1,
+        &stdout1,
+        &stderr1,
+    );
+    assert!(server.token.starts_with("shiori_"));
+    assert!(!server.stderr().contains(&server.token));
+    let raw = fs::read(&ready1).expect("read auto ready file");
+    let ready_value: Value = serde_json::from_slice(&raw).expect("ready json");
+    assert_eq!(ready_value["token"], json!(server.token));
+
+    let init = server.rpc(&rpc_request(
+        json!(1),
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "auto-http", "version": "1" }
+        }),
+    ));
+    assert_eq!(init["result"]["protocolVersion"], json!("2025-06-18"));
+    let listed = server.rpc(&rpc_request(json!(2), "tools/list", json!({})));
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
+
+    let sessions = fixture
+        .admin
+        .admin_session_list(&SessionListParams::default())
+        .expect("list sessions")
+        .sessions;
+    let auto = sessions
+        .iter()
+        .find(|session| session.principal.id == "http-auto")
+        .expect("auto session");
+    assert_eq!(auto.tier, CapabilityTier::ReadOnly);
+    assert_eq!(auto.adapter, "mcp");
+    assert_eq!(auto.client_name.as_deref(), Some("auto-http"));
+    assert!(auto.never_expires);
+    let first_session_id = auto.session_id.clone();
+
+    let ready2 = fixture._tmp.path().join("http-auto-ready-2.json");
+    let stdout2 = fixture._tmp.path().join("http-auto-2.stdout");
+    let stderr2 = fixture._tmp.path().join("http-auto-2.stderr");
+    let server2 = HttpServer::start_with_env(
+        &fixture.runtime,
+        None,
+        &envs,
+        &[],
+        "127.0.0.1:0",
+        &ready2,
+        &stdout2,
+        &stderr2,
+    );
+    assert_eq!(server2.token, server.token);
+    let count = fixture
+        .admin
+        .admin_session_list(&SessionListParams::default())
+        .expect("list sessions")
+        .sessions
+        .iter()
+        .filter(|session| session.principal.id == "http-auto")
+        .count();
+    assert_eq!(count, 1);
+    let _ = server2.shutdown();
+
+    fixture
+        .admin
+        .admin_session_set_tier(
+            &SetTierParams {
+                session_id: first_session_id.clone(),
+                tier: CapabilityTier::MetadataWrite,
+            },
+            None,
+        )
+        .expect("elevate auto session");
+    let listed = server.rpc(&rpc_request(json!(3), "tools/list", json!({})));
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 8);
+
+    fixture
+        .admin
+        .admin_session_revoke(
+            &RevokeSessionParams {
+                session_id: first_session_id.clone(),
+            },
+            None,
+        )
+        .expect("revoke auto session");
+    let listed = server.rpc(&rpc_request(json!(4), "tools/list", json!({})));
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
+    let sessions = fixture
+        .admin
+        .admin_session_list(&SessionListParams::default())
+        .expect("list sessions")
+        .sessions;
+    let auto_sessions: Vec<_> = sessions
+        .iter()
+        .filter(|session| session.principal.id == "http-auto")
+        .collect();
+    assert_eq!(auto_sessions.len(), 2);
+    assert!(
+        auto_sessions
+            .iter()
+            .any(|session| session.session_id != first_session_id && session.never_expires)
+    );
+
+    let status = server.shutdown();
+    #[cfg(unix)]
+    {
+        assert!(status.success());
+        assert!(!ready1.exists(), "ready file must be removed on exit");
+    }
     #[cfg(not(unix))]
     let _ = status;
     fixture.stop();

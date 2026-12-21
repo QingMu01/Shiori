@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.12 |
-| 日期 | 2026-12-20 |
-| 依据 | [设计书 v0.15](../DESIGN.md) · [实现与交付计划 v0.17](../IMPLEMENTATION.md) |
+| 版本 | v0.13 |
+| 日期 | 2026-12-21 |
+| 依据 | [设计书 v0.16](../DESIGN.md) · [实现与交付计划 v0.18](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -425,6 +425,16 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 - **本地已验证**：Linux 上的 37 项版本检查、4 个脚本语法、Linux 归档与校验清单、Windows zip 打包器/清单、解压目录完整 HTTP 首搜冒烟、失败场景拒绝，以及阶段 3.2 列出的 307 项 workspace + 87 项前端 + 8 项桌面 Rust 与 4 个端到端脚本；归档哈希与大小记录在 [`docs/release/v1.md`](../release/v1.md)。
 - **不得外推**：本地 Linux 平台与实际执行的脚本结果不代表 Windows 原生、Arch 实机、CI runner、原生 GUI 点击或真实外部模型的验证结论。
 
+## 0.1.1 会话自助与桌面布局复验（2026-12-21）
+
+2026-12-21 在本地 Linux 完成 0.1.1 迭代验证（应用版本 0.1.1，Core API v0.27、MCP v0.20、设计书 v0.16、实现与交付计划 v0.18，库 schema 仍为 v14 无迁移）：
+
+| 能力 | 自动测试/实现证据 | 契约与文档 |
+|---|---|---|
+| 自助只读会话与无限制有效期 | `crates/shiori-core/tests/runtime.rs::session_open_self_service_and_unlimited_expiry`（任意主体/适配器 `session.open`、拒绝 token/管理通道/幂等键/提权字段、提权后 token 不变、`ttl_seconds=0` 与 `never_expires`/哨兵时间、刷新不可缩短、审计）；`crates/shiori-cli/tests/lifecycle.rs` 覆盖 `session refresh --ttl-seconds 0` 与 `Expires: unlimited` 文本；`crates/shiori-api/tests/contract_examples.rs` 保持既有 SessionInfo JSON 兼容 | Core API v0.27 §3、§8.4；设计书 v0.16 §6.3 |
+| MCP 无令牌自动会话与 HTTP 自动令牌 | `crates/shiori-mcp/tests/stdio.rs::auto_session_opens_read_only_reuses_cache_elevates_and_reopens_after_revoke`（自动只读、缓存复用、人工提权 8 工具、撤销后自动重开）；`crates/shiori-mcp/tests/http_transport.rs::http_auto_session_ready_file_token_reuse_and_revoke_reopen`（ready-file `token`、复用同一会话、提权/撤销重开）；`scripts/release-smoke.mjs` 无手动 `session issue`，stdio/HTTP 均通过自动会话冒烟（本地 `.scratch/smoke-011/smoke.json`） | MCP v0.20 §1、§8；`packaging/release/INSTALL.md` §5 |
+| 桌面端会话与布局 | `apps/desktop/src/views/SessionsView.vue` 自动会话说明/永不过期展示/无限制选项/折叠手动签发；`AdminSettingsView.vue` 与管理页/整理页 tab 按钮样式；`AppNav.vue` 移除重复描述；`tauri.conf.json` 默认宽度 900；全局 `.form-control` 兼容、卡片/网格 `min-width: 0` 与表格横向滚动包装；`pnpm --dir apps/desktop test`（87 项）与 `pnpm --dir apps/desktop build` 通过；本地浏览器在 500/600/700/900/1280/1600 宽度逐页检查无页面横向溢出，管理设置各标签页与展开会话均正常 | 版本检查 `node scripts/check-versions.mjs --json`（37 项，应用版本 0.1.1） |
+
 ## 发布检查
 
 在仓库根目录运行现有构建命令。Linux 与 Windows 分别执行，记录 runner、工具链版本、实际执行的测试数和失败项。
@@ -451,7 +461,7 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 - [x] 本次新增的测试确实执行过，原有交付点的样本可重放，已修复问题有回归用例。（2026-12-20 Linux：307 项 workspace + 87 项前端 + 8 项桌面 Rust + 4 个端到端脚本；Windows 原生 runner 待 CI）
 - [ ] 设计覆盖表中的当期条目均附结果。完整版包含全部条目和各格式族独立复验记录。（阶段 3.2/3.3 本地证据已补入；Windows 原生/Arch/CI 与完整版条目未签收）
 - [x] 从前一交付点到本次发布的升级方法已经验证，迁移失败后能从备份恢复。（本地 `crates/shiori-core/tests/ops.rs` 与 `crates/shiori-cli/tests/ops.rs` 覆盖 v13→v14 迁移备份/失败回滚/重试、旧 Core 退出码 4、备份恢复与 `delivery_e2e.py`；Windows/Arch 实机升级待复验）
-- [ ] 安装与使用说明包含启动 Core、授予 AI 会话、首次选材和查看失败任务的实际操作。（`packaging/release/INSTALL.md` 已覆盖启动 Core/会话签发/导入/检索/任务诊断与桌面启动 Core；干净环境完整人工走查、桌面失败任务 UI 与 Windows/Arch 实机待发布复验）
+- [ ] 安装与使用说明包含启动 Core、授予 AI 会话、首次选材和查看失败任务的实际操作。（`packaging/release/INSTALL.md` 已覆盖启动 Core/自动只读会话与提权/导入/检索/任务诊断与桌面启动 Core；干净环境完整人工走查、桌面失败任务 UI 与 Windows/Arch 实机待发布复验）
 
 每条记录可按下表填写。临时库、截图和原始运行日志放在 `.scratch/` 下，长期报告使用脱敏数据和可重建样本。
 
@@ -463,5 +473,6 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.13 | 2026-12-21 | 增加 0.1.1 迭代本地复验记录：自助只读会话/无限制有效期、MCP 无令牌自动会话与 HTTP 自动令牌、CLI 无限期文本、桌面会话与响应式布局修复；同步设计书 v0.16、实现计划 v0.18、Core API v0.27、MCP v0.20 与版本对齐检查 37 项；库 schema 仍为 v14。 |
 | v0.12 | 2026-12-20 | 补齐本地最终验收实测记录：阶段 3.2/3.3 改为 2026-12-20 Linux 本地实测（307 项 workspace、87 项前端、8 项桌面 Rust、Tauri debug 构建、Windows GNU clippy、37 项版本检查、Linux 归档校验与完整 HTTP 首搜冒烟、4 个端到端脚本与审计修复回归）；阶段 2/3.1 缺陷修复记录补充桌面播放舞台与部分失败重试（共 6 项）并引用测试；更新设计覆盖表证据与发布检查勾选，明确 Windows 原生/Arch 实机/GitHub Actions/真实模型/原生 GUI 点击/发布版桌面二进制未验证。 |
 | v0.11 | 2026-12-19 | 同步阶段 3.2/3.3 实现状态：修正历次记录中过时的“后续交付/当前工具数”表述（标注为历史状态并指向已实现阶段）；设计覆盖表补充阶段 3.2/3.3 自动测试与文档引用；新增“阶段 3.2 实测验收记录”和“阶段 3.3 实测验收记录”小节，列明能力、测试入口与契约链接并标注最终实测/CI 工件/Windows 原生待最终验证；发布检查补充版本对齐命令。 |

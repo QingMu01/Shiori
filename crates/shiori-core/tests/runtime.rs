@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use shiori_api::{
     ApiClient, CapabilityTier, ClientError, ErrorCode, EventsReadParams, IssueSessionParams,
-    IssueSessionResult, PrincipalKind, PrincipalRef, RefreshSessionParams, SessionListParams,
-    SessionStatus, SetTierParams,
+    IssueSessionResult, OpenSessionParams, PrincipalKind, PrincipalRef, RefreshSessionParams,
+    SessionListParams, SessionStatus, SetTierParams,
 };
 #[cfg(unix)]
 use shiori_api::{ApiRequest, ApiResponse};
@@ -1274,4 +1274,161 @@ fn incompatible_library_schema_is_rejected() {
     );
     assert!(!library.join("catalog.db").exists());
     assert!(!runtime.exists());
+}
+
+#[test]
+fn session_open_self_service_and_unlimited_expiry() {
+    let (_tmp, library, runtime, log) = make_workspace();
+    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let library_id = admin
+        .admin_server_info()
+        .expect("admin server info")
+        .server
+        .library_id;
+
+    let open_params = OpenSessionParams {
+        principal: PrincipalRef {
+            kind: PrincipalKind::Human,
+            id: "local-user".to_string(),
+            display_name: None,
+        },
+        adapter: "cli".to_string(),
+        client_name: Some("auto-session".to_string()),
+    };
+    let opened = ApiClient::open_session(&runtime, &open_params).expect("session.open");
+    assert_eq!(opened.session.tier, CapabilityTier::ReadOnly);
+    assert_eq!(opened.session.scope.library_id, library_id);
+    assert_eq!(opened.session.status, SessionStatus::Active);
+    assert!(opened.session.never_expires);
+    assert_eq!(opened.session.expires_at, "9999-12-31T23:59:59Z");
+    assert_eq!(opened.session.principal.kind, PrincipalKind::Human);
+
+    let mut data = ApiClient::connect_data(&runtime, &opened.token).expect("connect data");
+    let who = data.session_info().expect("session.info");
+    assert_eq!(who.effective_tier, Some(CapabilityTier::ReadOnly));
+    assert!(who.session.expect("session").never_expires);
+
+    // session.open rejects token on the data channel, admin channel calls,
+    // idempotency keys and privilege fields.
+    let mut with_token = ApiClient::connect_data(&runtime, &opened.token).expect("connect token");
+    let token_error = expect_api_error(with_token.call_value(
+        "session.open",
+        serde_json::to_value(&open_params).unwrap(),
+        None,
+    ));
+    assert_eq!(token_error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        token_error.details.get("reason").and_then(Value::as_str),
+        Some("token_not_allowed")
+    );
+    let admin_error = expect_api_error(admin.call_value(
+        "session.open",
+        serde_json::to_value(&open_params).unwrap(),
+        None,
+    ));
+    assert_eq!(admin_error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        admin_error.details.get("reason").and_then(Value::as_str),
+        Some("data_channel_only")
+    );
+    let mut public = ApiClient::connect_data_public(&runtime).expect("connect public");
+    let key_error = expect_api_error(public.call_value(
+        "session.open",
+        serde_json::to_value(&open_params).unwrap(),
+        Some("open-key-1"),
+    ));
+    assert_eq!(key_error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        key_error.details.get("reason").and_then(Value::as_str),
+        Some("idempotency_key_not_supported")
+    );
+    let mut elevated = serde_json::to_value(&open_params).unwrap();
+    elevated["tier"] = json!("full_content_write");
+    let tier_error = expect_api_error(public.call_value("session.open", elevated, None));
+    assert_eq!(tier_error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        tier_error.details.get("reason").and_then(Value::as_str),
+        Some("unknown_field")
+    );
+
+    // Only a human admin can elevate the self-service session; the token and
+    // unlimited expiry stay unchanged.
+    let promoted = admin
+        .admin_session_set_tier(
+            &SetTierParams {
+                session_id: opened.session.session_id.clone(),
+                tier: CapabilityTier::MetadataWrite,
+            },
+            None,
+        )
+        .expect("promote auto session");
+    assert_eq!(promoted.session.tier, CapabilityTier::MetadataWrite);
+    assert!(promoted.session.never_expires);
+    assert_eq!(
+        data.session_info()
+            .expect("info after tier change")
+            .effective_tier,
+        Some(CapabilityTier::MetadataWrite)
+    );
+    assert!(audit_count(&library, Some(&opened.session.session_id)) >= 1);
+
+    // Manual issuance also accepts ttl_seconds = 0 for unlimited expiry, and
+    // refresh can promote a finite session to unlimited without shortening it.
+    let unlimited = admin
+        .admin_session_issue(&IssueSessionParams {
+            principal: open_params.principal.clone(),
+            adapter: "mcp".to_string(),
+            client_name: None,
+            tier: None,
+            scope: None,
+            ttl_seconds: Some(0),
+            quota: None,
+        })
+        .expect("issue unlimited session");
+    assert!(unlimited.session.never_expires);
+    assert_eq!(unlimited.session.expires_at, "9999-12-31T23:59:59Z");
+    let finite = issue_session(&mut admin, "finite", CapabilityTier::ReadOnly);
+    assert!(!finite.session.never_expires);
+    let extended = admin
+        .admin_session_refresh(
+            &RefreshSessionParams {
+                session_id: finite.session.session_id.clone(),
+                ttl_seconds: Some(0),
+            },
+            None,
+        )
+        .expect("refresh to unlimited");
+    assert!(extended.session.never_expires);
+    assert_eq!(extended.session.expires_at, "9999-12-31T23:59:59Z");
+    let shortened_attempt = admin
+        .admin_session_refresh(
+            &RefreshSessionParams {
+                session_id: finite.session.session_id.clone(),
+                ttl_seconds: Some(60),
+            },
+            None,
+        )
+        .expect("refresh finite on unlimited");
+    assert!(shortened_attempt.session.never_expires);
+    assert_eq!(shortened_attempt.session.expires_at, "9999-12-31T23:59:59Z");
+
+    let bad_ttl = expect_api_error(admin.call_value(
+        "admin.session.refresh",
+        json!({ "session_id": finite.session.session_id, "ttl_seconds": 1 }),
+        None,
+    ));
+    assert_eq!(bad_ttl.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        bad_ttl.details.get("reason").and_then(Value::as_str),
+        Some("out_of_range")
+    );
+
+    let listed = admin
+        .admin_session_list(&SessionListParams::default())
+        .expect("list sessions");
+    assert!(listed
+        .sessions
+        .iter()
+        .any(|session| session.session_id == opened.session.session_id && session.never_expires));
+    proc.stop();
 }

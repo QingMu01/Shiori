@@ -201,9 +201,14 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 
 阶段 3.3 已实现（单机发布）：
 
-- MCP 回环 HTTP：`shiori-mcp http --runtime-dir DIR --listen IP:PORT [--allow-origin ORIGIN]... [--ready-file FILE]`；仅字面量回环 IP、token 仅环境变量、Host/Origin/Authorization/`Content-Type`/`Accept`/4 MiB 校验、JSON-RPC 单对象或 batch≤32、SSE 通知、无 GET/DELETE 端，与 stdio 共享同一工具面与 Server 状态（15 个工具，档位 6/8/15）。
+- MCP 回环 HTTP：`shiori-mcp http --runtime-dir DIR --listen IP:PORT [--allow-origin ORIGIN]... [--ready-file FILE]`；仅字面量回环 IP、显式 token 仅环境变量（无显式 token 时自动打开只读会话，自动模式将 bearer token 写入私有 ready-file）、Host/Origin/Authorization/`Content-Type`/`Accept`/4 MiB 校验、JSON-RPC 单对象或 batch≤32、SSE 通知、无 GET/DELETE 端，与 stdio 共享同一工具面与 Server 状态（15 个工具，档位 6/8/15）。
 - 发布脚本与文档：`scripts/check-versions.mjs` 校验版本/契约/schema/工具面/Tauri 对齐；`scripts/package-release.mjs` 构建 `tar.gz`/`zip` 工件（`RELEASE.json`、`SHA256SUMS`、`INSTALL.md`、桌面资源）并 `--verify`/`--extract-dir`；`scripts/release-smoke.mjs` 执行干净安装首搜冒烟（stdio 与 HTTP MCP）；CI 配置 Linux/Windows 原生 `release`/`release-smoke` 矩阵与 Arch 容器打包/安装冒烟，并上传工件；`packaging/release/INSTALL.md` 与 `docs/release/v1.md` 记录安装、升级、恢复与本地发布验证记录；2026-12-20 本地 Linux 实测结果与未验证项见 `docs/handbook/04-acceptance.md` 与 `docs/release/v1.md`。
 - 当前限制：Windows 原生运行、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制与真实外部模型等未验证项以 `docs/release/v1.md` 为准（未执行前不标记为已验证）；阶段 4.1 及以后完整版能力尚未实现。
+
+0.1.1 迭代已实现（应用版本 0.1.1，库 schema 仍为 v14）：
+
+- 会话自助：data 通道 `session.open` 允许任意主体/适配器自动打开只读、无限制有效期会话；`ttl_seconds = 0` 与 `SessionInfo.never_expires` 支持无限制有效期；MCP 未设置 `SHIORI_SESSION_TOKEN` 时自动打开只读会话并按身份缓存到用户私有状态目录，失效/撤销后自动重开重试；HTTP 自动模式在 ready-file `token` 中交付 bearer。
+- 桌面体验：默认窗口宽度 900；侧边栏底部移除重复标签描述；管理页与整理页 tab 使用清晰按钮样式；补齐 daisyUI 5 `.form-control` 兼容、卡片/网格 `min-width: 0`、表格横向滚动与表单/固定宽度窄屏适配；会话页说明自动只读会话、展示“永不过期”、支持“无限制”有效期并把手动签发折叠为可选。
 
 ## Git 约定
 

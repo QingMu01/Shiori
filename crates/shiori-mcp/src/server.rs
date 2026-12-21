@@ -160,7 +160,7 @@ impl McpServer {
                     "tools": { "listChanged": true },
                     "resources": {}
                 },
-                "serverInfo": { "name": "shiori-mcp", "version": "0.1.0" },
+                "serverInfo": { "name": "shiori-mcp", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": SERVER_INSTRUCTIONS,
             }),
         )

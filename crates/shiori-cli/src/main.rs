@@ -583,7 +583,7 @@ enum CoreCommands {
 
 #[derive(Subcommand)]
 enum SessionCommands {
-    /// Issue a new session token (shown once)
+    /// Issue a new session token (shown once; --ttl-seconds 0 means unlimited)
     Issue {
         #[arg(long)]
         subject: String,
@@ -605,7 +605,7 @@ enum SessionCommands {
         #[arg(long)]
         exclude_revoked: bool,
     },
-    /// Refresh a session expiry
+    /// Refresh a session expiry (--ttl-seconds 0 means unlimited)
     Refresh {
         #[arg(long)]
         session_id: String,
@@ -2281,6 +2281,14 @@ fn session_status_name(status: SessionStatus) -> &'static str {
     }
 }
 
+fn session_expiry_text(session: &shiori_api::SessionInfo) -> &str {
+    if session.never_expires {
+        "unlimited"
+    } else {
+        session.expires_at.as_str()
+    }
+}
+
 fn asset_class_name(class: AssetClass) -> &'static str {
     match class {
         AssetClass::StaticImage => "static_image",
@@ -2353,7 +2361,7 @@ fn cmd_session_issue(
         println!("Session issued: {}", result.session.session_id);
         println!("Principal: {}", result.session.principal.id);
         println!("Tier: {}", capability_tier_name(result.session.tier));
-        println!("Expires: {}", result.session.expires_at);
+        println!("Expires: {}", session_expiry_text(&result.session));
         println!();
         println!("Token (shown once, copy it now):");
         println!("{}", result.token);
@@ -2388,7 +2396,7 @@ fn cmd_session_list(
                 capability_tier_name(session.tier),
                 session.adapter,
                 session.principal.id,
-                session.expires_at
+                session_expiry_text(&session)
             );
         }
     }
@@ -2416,7 +2424,8 @@ fn cmd_session_refresh(
     } else {
         println!(
             "Session {} expires {}",
-            result.session.session_id, result.session.expires_at
+            result.session.session_id,
+            session_expiry_text(&result.session)
         );
     }
     Ok(())

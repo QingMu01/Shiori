@@ -2,12 +2,12 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.17 |
-| 日期 | 2026-12-20 |
+| 版本 | v0.18 |
+| 日期 | 2026-12-21 |
 | 状态 | 从工程骨架到完整交付的实施计划 |
-| 设计依据 | [设计书](./DESIGN.md) v0.15 |
+| 设计依据 | [设计书](./DESIGN.md) v0.16 |
 
-当前已完成阶段 0.1–1.2（MVP 试用版）、阶段 1.3（v1 单机版第一阶段：帧模式、模型分析调度/预算/覆盖率、画面文字 OCR、长序列语义分段与混合检索）、阶段 2（元数据写工具、字段策略、复核与回退、集合、标签晋升、审计读取、任务列表与桌面监督界面）、阶段 3.1（内容与生命周期：受控上传会话、导入预演/切分确认、帧结构检测与新版、替换内容、位置移动、删除/恢复、历史版本恢复、可调整回收站保留与提前清除、GC；6 个 MCP 内容工具、CLI 内容命令与桌面导入/切分界面）、阶段 3.2（交付与运维：输出根与授权、受控导出/原子发布/交付记录、另存为新资产、人工审批、备份校验与恢复、索引重建、任务诊断、Core 重启/升级与桌面管理界面）与阶段 3.3（单机发布：MCP 鉴权回环 HTTP、版本对齐/发布打包/冒烟脚本、CI 发布工件与安装说明，桌面端可受控启动/停止/重启独立 Core）；阶段 4.1 及之后的完整版能力尚未实现。当前接口与运维契约见 Core API v0.26、MCP v0.19 与设计书 v0.15，库 schema 为 v14。阶段 3.2/3.3 的能力清单、测试入口、契约链接与 2026-12-20 本地实测结果见[阶段 3.2 实测验收记录](./handbook/04-acceptance.md#阶段-32-实测验收记录)与[阶段 3.3 实测验收记录](./handbook/04-acceptance.md#阶段-33-实测验收记录)；本地 Linux 自动测试、端到端脚本与发布脚本通过，GitHub Actions 实跑、Windows 原生、Arch 实机与真实外部模型仍待验证（见[发布记录](./release/v1.md)）。按下表选择交付目标，从第 3 节查找具体步骤。
+当前已完成阶段 0.1–1.2（MVP 试用版）、阶段 1.3（v1 单机版第一阶段：帧模式、模型分析调度/预算/覆盖率、画面文字 OCR、长序列语义分段与混合检索）、阶段 2（元数据写工具、字段策略、复核与回退、集合、标签晋升、审计读取、任务列表与桌面监督界面）、阶段 3.1（内容与生命周期：受控上传会话、导入预演/切分确认、帧结构检测与新版、替换内容、位置移动、删除/恢复、历史版本恢复、可调整回收站保留与提前清除、GC；6 个 MCP 内容工具、CLI 内容命令与桌面导入/切分界面）、阶段 3.2（交付与运维：输出根与授权、受控导出/原子发布/交付记录、另存为新资产、人工审批、备份校验与恢复、索引重建、任务诊断、Core 重启/升级与桌面管理界面）与阶段 3.3（单机发布：MCP 鉴权回环 HTTP、版本对齐/发布打包/冒烟脚本、CI 发布工件与安装说明，桌面端可受控启动/停止/重启独立 Core）；0.1.1 迭代加入会话自助只读注册（任意主体/适配器）、无限制有效期、MCP 无令牌自动会话与桌面布局修复。阶段 4.1 及之后的完整版能力尚未实现。当前接口与运维契约见 Core API v0.27、MCP v0.20 与设计书 v0.16，库 schema 为 v14。阶段 3.2/3.3 的能力清单、测试入口、契约链接与 2026-12-20 本地实测结果见[阶段 3.2 实测验收记录](./handbook/04-acceptance.md#阶段-32-实测验收记录)与[阶段 3.3 实测验收记录](./handbook/04-acceptance.md#阶段-33-实测验收记录)；本地 Linux 自动测试、端到端脚本与发布脚本通过，GitHub Actions 实跑、Windows 原生、Arch 实机与真实外部模型仍待验证（见[发布记录](./release/v1.md)）。按下表选择交付目标，从第 3 节查找具体步骤。
 
 | 交付点 | 用户此时能完成的事 | 实施手册 |
 |---|---|---|
@@ -23,7 +23,7 @@
 - **语言与进程**：Core、CLI、MCP 适配器使用 Rust。Core 是本地常驻 daemon，MCP 是独立进程，CLI 管理 Core 生命周期并提供脚本和管理命令。
 - **工程布局**：根 Cargo workspace 包含 `crates/shiori-core`（Core 库与 `shiori-core` 可执行文件）、`crates/shiori-cli`（可执行文件 `shiori`）、`crates/shiori-mcp`（可执行文件 `shiori-mcp`）和 `apps/desktop/src-tauri`。桌面前端位于 `apps/desktop`，使用 Vue 3、TypeScript、Vite、Tailwind CSS 4、daisyUI 5 和 pnpm。Arch 打包配方位于 `packaging/arch`，入口为 `scripts/package-arch.mjs`。
 - **UI**：Tauri 2 桌面应用，作为独立渲染层通过 Core API 访问数据。Tauri 应用可以受控启动、停止、重启独立的 Core 进程（连接页 `ConnectionGate` 启动，状态页 `StatusView` 停止/重启；默认定位同目录 `shiori-core`，调试构建可用 `SHIORI_CORE_BIN` 覆盖；仅经管理通道 `admin.shutdown` 与进程管理交互），但不内嵌 Core；UI 退出不终止 Core 和 MCP。
-- **本地通信**：Linux 使用 UDS 或回环 HTTP，Windows 使用命名管道或回环 HTTP；HTTP 始终要求鉴权并校验 Host/Origin。MCP 默认 stdio，另由 `shiori-mcp http --runtime-dir DIR --listen IP:PORT [--allow-origin ORIGIN]... [--ready-file FILE]` 提供鉴权回环 HTTP（仅字面量回环 IP、token 仅环境变量、Host/Origin/Content-Type/Accept/4 MiB 校验、JSON-RPC 单对象或 batch≤32、SSE 服务器通知、无 GET/DELETE 会话端点；代码在 `crates/shiori-mcp/src/main.rs` 与独立 HTTP 模块中复用同一 `Server` 逻辑/状态）。契约与测试矩阵见 [MCP 契约](./contracts/mcp.md) §1、§8。
+- **本地通信**：Linux 使用 UDS 或回环 HTTP，Windows 使用命名管道或回环 HTTP；HTTP 始终要求鉴权并校验 Host/Origin。MCP 默认 stdio，另由 `shiori-mcp http --runtime-dir DIR --listen IP:PORT [--allow-origin ORIGIN]... [--ready-file FILE]` 提供鉴权回环 HTTP（仅字面量回环 IP、显式 token 仅环境变量，未设置时自动打开只读会话并将 bearer 写入私有 ready-file 的 `token` 字段、Host/Origin/Content-Type/Accept/4 MiB 校验、JSON-RPC 单对象或 batch≤32、SSE 服务器通知、无 GET/DELETE 会话端点；代码在 `crates/shiori-mcp/src/main.rs` 与独立 HTTP 模块中复用同一 `Server` 逻辑/状态）。契约与测试矩阵见 [MCP 契约](./contracts/mcp.md) §1、§8。
 - **平台与构建**：支持 Linux 和 Windows。`.github/workflows/ci.yml` 使用 GitHub Actions 的 Linux、Windows 原生 runner 矩阵，安装 pnpm、Node.js、Rust 和 Linux Tauri 依赖，运行 `pnpm --dir apps/desktop test`（前端单元测试）、构建前端、执行 Cargo 格式检查/静态检查/测试（`cargo test --workspace --locked` 包含 `cargo test -p shiori-desktop --locked` 的 Core 生命周期测试），并执行 `tauri build --debug --no-bundle` 验证桌面应用；独立的 `arch-package` job 在 `archlinux:base-devel` 容器中运行 makepkg，产出 `.pkg.tar.zst` 并上传 artifact。Linux 使用 WebKitGTK，Windows 使用 WebView2。
 - **发布工件与冒烟**：`scripts/check-versions.mjs` 校验应用版本（Cargo workspace、`package.json`、`tauri.conf.json`、`PKGBUILD`）、契约与手册文头、库 schema、MCP 工具面（6/8/15）及 Tauri major/minor 与 `Cargo.lock`/`pnpm-lock.yaml` 对齐；`scripts/package-release.mjs` 打包 Linux `tar.gz` 与 Windows `zip` 工件（`shiori-core`、`shiori`、`shiori-mcp`、`shiori-desktop`、`INSTALL.md`、`RELEASE.json`、`SHA256SUMS`；Linux 另含桌面入口与图标）并支持 `--verify`（归档文件或包含唯一归档的目录）/`--extract-dir`；`scripts/release-smoke.mjs` 在干净目录执行首个搜索任务冒烟（启动 Core、CLI 导入样本、`asset get`、stdio 与回环 HTTP MCP 搜索/预览读取，含错误 Host 403）并输出 JSON 摘要。CI 的 `release`/`release-smoke` 任务在 Linux、Windows 原生 runner 上配置生成并冒烟工件，`arch-package` 在 Arch 容器构建、安装并验证 `.pkg.tar.zst`；实际运行结果与签名记录见 `docs/release/v1.md`（2026-12-20 已填 Linux 本地实测；Windows 原生、Arch 实机、发布版桌面二进制与 CI 运行结果仍待验证，未执行的平台或模型不标记为已验证）。`RELEASE.json` 记录应用版本、提交、契约与手册版本、库 schema 版本、工具面 15 个、Tauri crate 与 JS 依赖版本、工件哈希、升级说明与已验证模型组合。安装与操作说明维护在 `packaging/release/INSTALL.md`。
 - **模型供应**：模型通过可插拔的 provider 接口接入；第一版使用外部模型，后续可替换或混用本地模型。模型提供方、模型名和版本写入派生记录；切换模型只重建派生索引。外部调用记录出域日志和审计。
@@ -161,6 +161,7 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.18 | 2026-12-21 | 0.1.1 会话与体验迭代：同步设计书 v0.16、Core API v0.27 与 MCP v0.20；data 通道 `session.open` 自助只读会话与无限制有效期（`ttl_seconds = 0`、`never_expires`），MCP 无令牌自动只读会话缓存与 HTTP 自动会话 ready-file 令牌；桌面默认宽度 900、侧边栏/管理页标签与表单/表格响应式布局修复。库 schema 保持 v14。 |
 | v0.17 | 2026-12-20 | 同步最终本地验收状态：引用 Core API v0.23（契约同步更新版本引用），更新阶段 3.2/3.3 实测记录与发布记录链接；补充桌面端 `ConnectionGate`/`StatusView` 受控启动/停止/重启独立 Core（同目录 `shiori-core`、`SHIORI_CORE_BIN` 调试覆盖、`admin.shutdown`）、`pnpm --dir apps/desktop test` 与 `cargo test -p shiori-desktop --locked` 测试约定；补充 `--verify` 接受归档文件或包含唯一归档的目录、`rebuild-index --wait` 仅等待派生相关任务、备份/恢复暂存保护与崩溃恢复、Windows GNU 静态检查与未验证平台项。 |
 | v0.16 | 2026-12-19 | 同步阶段 3.2/3.3 实现完成状态：顶部状态更新为 0.1–3.3 已实现（库 schema v14，Core API v0.22、MCP v0.17），§3 增加阶段 3.2/3.3 验收记录链接与状态备注；§1 发布工件与冒烟补充 `scripts/check-versions.mjs`、`package-release.mjs`、`release-smoke.mjs`、`INSTALL.md` 与 `docs/release/v1.md`；§1.3 CLI 运维命令按实际参数补充兼容别名（`--dest`、`--from`、`--to`、`--expected-sha256`）、幂等键、`--timeout-seconds`、`core restart/upgrade` 选项与发布脚本入口；桌面端管理能力按实际界面更新。 |
 | v0.15 | 2026-12-19 | 阶段 3.2/3.3 契约与发布约定：技术基线补充 MCP 回环 HTTP、release 工件与干净环境冒烟（Linux tar.gz/Windows zip、`RELEASE.json`、`SHA256SUMS`、Arch `.pkg.tar.zst`）、版本对齐、备份恢复与迁移中断/旧 Core 退出码 4；新增 §1.3 CLI 运维命令约定（输出根、导出/交付、另存、审批、备份恢复、索引重建、任务诊断、core restart/upgrade 与退出码）；交付范围补充审批、受控导出/另存、备份恢复、HTTP MCP 与发布工件；状态同步为 3.2/3.3 契约已定稿、待实现。 |

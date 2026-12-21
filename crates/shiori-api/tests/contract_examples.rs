@@ -146,6 +146,28 @@ fn admin_session_and_server_dtos() {
         "quota": { "max_requests_per_minute": 120 }
     }));
     assert_eq!(issue_params.adapter, "mcp");
+    let open_params: OpenSessionParams = roundtrip(json!({
+        "principal": { "kind": "human", "id": "local-user" },
+        "adapter": "cli",
+        "client_name": "auto-session"
+    }));
+    assert_eq!(open_params.adapter, "cli");
+    let unlimited: IssueSessionResult = roundtrip(json!({
+        "session": {
+            "session_id": "018f4c2a-0000-7000-8000-0000000000bb",
+            "principal": { "kind": "ai", "id": "mcp-client" },
+            "adapter": "mcp",
+            "tier": "read_only",
+            "scope": { "library_id": "018f4c2a-0000-7000-8000-0000000000ff" },
+            "status": "active",
+            "created_at": "2026-12-21T10:00:00Z",
+            "expires_at": "9999-12-31T23:59:59Z",
+            "never_expires": true,
+            "quota": {}
+        },
+        "token": "shiori_018f4c2a-0000-7000-8000-0000000000bb_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }));
+    assert!(unlimited.session.never_expires);
 
     let issue_result: IssueSessionResult = roundtrip(json!({
         "session": {

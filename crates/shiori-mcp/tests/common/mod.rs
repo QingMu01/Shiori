@@ -533,6 +533,29 @@ impl McpClient {
         }
     }
 
+    /// Starts without SHIORI_SESSION_TOKEN; callers supply auto-session env.
+    pub fn start_with_env(runtime: &Path, envs: &[(&str, &str)]) -> Self {
+        let mut command = Command::new(sibling_bin("shiori-mcp"));
+        command
+            .env_remove("SHIORI_SESSION_TOKEN")
+            .env("SHIORI_RUNTIME_DIR", runtime)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().expect("spawn shiori-mcp");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+            next_id: 1,
+        }
+    }
+
     pub fn write_line(&mut self, line: &str) {
         let stdin = self.stdin.as_mut().expect("stdin open");
         writeln!(stdin, "{line}").expect("write stdin");

@@ -345,6 +345,34 @@ pub fn handle_line(state: &CoreState, channel: Channel, line: &[u8]) -> Dispatch
     };
 
     let request_id = echo_id.clone().unwrap_or_default();
+    if method == "session.open" {
+        let failure = if channel != Channel::Data {
+            params::invalid_params("session.open is only available on the data channel")
+                .with_detail("reason", "data_channel_only")
+        } else if token.is_some() {
+            params::invalid_params("session.open does not accept a token")
+                .with_detail("field", "token")
+                .with_detail("reason", "token_not_allowed")
+        } else if idempotency_key.is_some() {
+            params::invalid_params("session.open does not support idempotency_key")
+                .with_detail("field", "idempotency_key")
+                .with_detail("reason", "idempotency_key_not_supported")
+        } else {
+            let (result, _audit_written) = sessions::open(state, &params_value, &request_id);
+            let response = match result {
+                Ok(value) => ApiResponse::success(echo_id, value),
+                Err(error) => ApiResponse::failure(echo_id, error),
+            };
+            return DispatchResponse {
+                response,
+                close_connection: false,
+            };
+        };
+        return DispatchResponse {
+            response: ApiResponse::failure(echo_id, failure),
+            close_connection: false,
+        };
+    }
     let auth = match authenticate(state, channel, token, method, &request_id) {
         Ok(auth) => auth,
         Err(error) => {
@@ -554,6 +582,7 @@ fn dispatch_authenticated(
         "admin.approval.revoke" => {
             crate::approvals::revoke(state, auth, params_value, idempotency_key, request_id)
         }
+        "session.open" => sessions::open(state, params_value, request_id),
         "admin.session.issue" => sessions::issue(state, params_value, request_id),
         "admin.session.list" => sessions::list(state, params_value),
         "admin.session.refresh" => {
@@ -1007,7 +1036,7 @@ fn validate_session(row: &SessionRow) -> Result<(), ApiError> {
         return Err(ApiError::new(ErrorCode::Unauthenticated, "session revoked")
             .with_detail("reason", "session_revoked"));
     }
-    if row.expires_epoch <= now_epoch() {
+    if row.is_expired_at(now_epoch()) {
         return Err(ApiError::new(ErrorCode::Unauthenticated, "session expired")
             .with_detail("reason", "session_expired"));
     }

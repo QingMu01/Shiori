@@ -1,6 +1,6 @@
-# Shiori 0.1.0 测试版安装与使用说明
+# Shiori 0.1.1 测试版安装与使用说明
 
-本文对应 Shiori 0.1.0 测试版（内部 v1 单机版交付；应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI，`shiori-mcp` 是独立 MCP 适配器，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI 与 MCP 不依赖 UI 运行。
+本文对应 Shiori 0.1.1 测试版（内部 v1 单机版交付；应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI，`shiori-mcp` 是独立 MCP 适配器，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI 与 MCP 不依赖 UI 运行。
 
 > 平台验证状态以仓库 `docs/release/v1.md` 的发布记录为准；本文说明安装与操作方式，不替代发布验收记录。
 
@@ -216,9 +216,9 @@ shiori --runtime-dir "$RUNTIME" approval revoke --approval-id <APPROVAL_ID> --re
 
 桌面端不内嵌 Core，通过 Core API 访问管理通道；它可连接/管理独立 Core，并覆盖会话授权与撤销、导入与切分确认、预览、整理、审批、输出根/交付与导出/另存、备份恢复、索引重建与任务诊断。启动桌面后可在连接页填写库目录启动独立 Core（默认使用与 `shiori-desktop` 同目录的 `shiori-core`；调试构建可用 `SHIORI_CORE_BIN` 覆盖，日志写入运行时目录 `core.log`），连接后可在状态页停止或重启 Core；也可在终端用 `shiori core start`/`core stop` 管理同一 Core，CLI 仍可用。关闭桌面窗口不会停止 Core、MCP 或后台任务。若桌面端无法连接，可在连接页启动 Core，或确认 Core 已用相同运行时目录启动并检查 `shiori core status` 与 `<RUNTIME>/core.log`。
 
-## 5. 签发 AI 会话与 MCP 配置
+## 5. 自动只读会话、提权与 MCP 配置
 
-AI 客户端每次调用都由 Core 校验会话档位、范围、资源状态与字段策略。三档能力：
+AI 客户端每次调用都由 Core 校验会话档位、范围、资源状态与字段策略。**会话无需手动签发**：任何主体与任意适配器标识首次连接时会自动注册只读会话（默认永不过期），需要写入或内容能力时再在桌面“会话与授权”页或管理通道手动提权；有效期可选有限时长或“无限制”。三档能力：
 
 | 档位 | MCP 可见工具数 | 能力 |
 |---|---|---|
@@ -228,7 +228,18 @@ AI 客户端每次调用都由 Core 校验会话档位、范围、资源状态�
 
 完整授权下共 15 个工具。导出还要求目标输出根已登记且已授权给该会话；超出策略阈值的操作会返回审批字段，需管理员在 UI/管理通道批准后重试。
 
-### 签发会话
+### 自动只读会话与手动提权
+
+直接启动 `shiori-mcp`（配置 `SHIORI_RUNTIME_DIR`）即可，无需先执行 `session issue`：适配器会以 `SHIORI_PRINCIPAL_ID`（默认 `mcp-client`）、`SHIORI_ADAPTER`（默认 `mcp`）等身份打开只读、无限制有效期的会话并缓存在当前用户私有状态目录。需要时在桌面“会话与授权”页调整档位/输出根授权或撤销；CLI 也可列出与操作系统：
+
+```bash
+shiori --runtime-dir "$RUNTIME" --json session list
+shiori --runtime-dir "$RUNTIME" --json session set-tier --session-id <SESSION_ID> --tier metadata_write
+shiori --runtime-dir "$RUNTIME" --json session revoke --session-id <SESSION_ID>
+shiori --runtime-dir "$RUNTIME" --json session refresh --session-id <SESSION_ID> --ttl-seconds 0
+```
+
+`--ttl-seconds 0` 表示无限制（`never_expires`）；有限时长为 60–2592000 秒。仍可手动签发带指定档位、范围、配额或有限有效期的一次性显式令牌（token 只显示一次，仅经环境变量交给客户端，不要写入命令参数、URL、日志或仓库）：
 
 ```bash
 shiori --runtime-dir "$RUNTIME" --json session issue \
@@ -238,19 +249,13 @@ shiori --runtime-dir "$RUNTIME" --json session issue \
   --ttl-seconds 86400
 ```
 
-返回 `session.session_id` 与 `token`（`shiori_<session_id>_<secret>`）。**token 只显示一次**，仅通过环境变量交给 MCP 客户端，不要写入命令参数、URL、日志或仓库。撤销与调档：
-
-```bash
-shiori --runtime-dir "$RUNTIME" --json session revoke --session-id <SESSION_ID>
-shiori --runtime-dir "$RUNTIME" --json session set-tier --session-id <SESSION_ID> --tier metadata_write
-```
-
 ### stdio 模式（默认）
 
-`shiori-mcp` 无子命令时使用 stdio JSON-RPC（一行一条消息），`stdout` 只写协议消息，日志写 `stderr`。必需配置：
+`shiori-mcp` 无子命令时使用 stdio JSON-RPC（一行一条消息），`stdout` 只写协议消息，日志写 `stderr`。配置：
 
-- `SHIORI_RUNTIME_DIR`：Core 运行时目录（也可用 `--runtime-dir` 覆盖）
-- `SHIORI_SESSION_TOKEN`：会话 token（仅环境变量，必需）
+- `SHIORI_RUNTIME_DIR`：Core 运行时目录（必需，也可用 `--runtime-dir` 覆盖）
+- `SHIORI_SESSION_TOKEN`：显式会话 token（可选；省略即自动只读会话）
+- `SHIORI_PRINCIPAL_ID`、`SHIORI_PRINCIPAL_KIND`（`ai`/`human`）、`SHIORI_PRINCIPAL_DISPLAY_NAME`、`SHIORI_ADAPTER`、`SHIORI_CLIENT_NAME`：可选自动会话身份
 
 MCP 客户端配置示例（路径按实际安装位置修改）：
 
@@ -262,30 +267,31 @@ MCP 客户端配置示例（路径按实际安装位置修改）：
       "args": [],
       "env": {
         "SHIORI_RUNTIME_DIR": "/home/user/.local/state/shiori/runtime",
-        "SHIORI_SESSION_TOKEN": "shiori_..."
+        "SHIORI_PRINCIPAL_ID": "claude-code"
       }
     }
   }
 }
 ```
 
-Windows 将 `command` 改为 `C:\\Users\\<user>\\AppData\\Local\\Programs\\Shiori\\shiori-mcp.exe`。适配器独立于 UI，可单独重启；撤销的会话在新连接上仍由 Core 拒绝。
+Windows 将 `command` 改为 `C:\\Users\\<user>\\AppData\\Local\\Programs\\Shiori\\shiori-mcp.exe`。自动会话 token 缓存在当前用户私有状态目录（Linux 默认 `~/.local/state/shiori/mcp-sessions/`，Windows `%LOCALAPPDATA%\\Shiori\\mcp-sessions\\`）；撤销/过期后适配器会自动重新打开只读会话。若显式设置 `SHIORI_SESSION_TOKEN`，则使用该令牌并在撤销后拒绝调用。适配器独立于 UI，可单独重启。
 
 ### 回环 HTTP 模式（鉴权，仅本地）
 
-同一二进制提供 `http` 子命令：
+同一二进制提供 `http` 子命令。未设置 `SHIORI_SESSION_TOKEN` 时会自动打开只读会话，并把该会话 token 作为 HTTP bearer 写入仅当前用户可读（Unix 0600）的 ready-file 的 `token` 字段：
 
 ```bash
-SHIORI_SESSION_TOKEN="shiori_..." shiori-mcp http \
+shiori-mcp http \
   --runtime-dir "$RUNTIME" \
   --listen 127.0.0.1:0 \
   --allow-origin "http://localhost:1420" \
-  --ready-file "$RUNTIME/mcp-ready.json"
+  --ready-file "<PRIVATE_DIR>/mcp-ready.json"
 ```
 
+也可显式设置 `SHIORI_SESSION_TOKEN="shiori_..."`（仅环境变量读取）；此时 ready-file 不包含 token，调用方使用该环境变量值作为 bearer。不要把 token 放进 URL 或命令行参数，且自动模式的 ready-file 应放在用户私有目录。
+
 - `--listen` 必须是字面量回环地址（`127.0.0.0/8` 或 `::1`，IPv6 用 `[::1]:PORT`），端口 `0` 由系统分配；拒绝非回环地址、`localhost` 与通配地址。
-- `SHIORI_SESSION_TOKEN` 仍只从环境变量读取；不要把 token 放进 URL 或命令行参数。
-- `--allow-origin` 可重复；默认空（不接受携带 `Origin` 的请求，无 `Origin` 的原生客户端仍可用）。启动后 `--ready-file` 写入实际监听地址/端口与允许来源。
+- `--allow-origin` 可重复；默认空（不接受携带 `Origin` 的请求，无 `Origin` 的原生客户端仍可用）。启动后 `--ready-file` 写入实际监听地址/端口、允许来源及（自动模式下）token。
 - 仅支持 `POST /mcp`；必须带 `Authorization: Bearer <token>` 与 `Content-Type: application/json`。`Accept` 需允许 `application/json` 或 `text/event-stream`（`*/*` 也可）；其中调用可能产生通知的 `tools/list`/`tools/call` 时 `Accept` 必须包含 `text/event-stream` 或 `*/*`（仅 `application/json` 返回 `406`）。需要发送服务器通知时响应以 SSE 返回。
 - `Host` 必须匹配实际监听的 loopback authority，否则 `403`（`host_not_allowed`）；缺少/错误 token 返回 `401`（`unauthenticated`）；不提供 `GET`/`DELETE` 会话端点，不启用 CORS 预检。
 - 错误 Host/Origin、请求体超限（4 MiB）、非法方法/路径/媒体类型均有固定 HTTP 错误码，详见 `docs/contracts/mcp.md` §1.3。
@@ -356,11 +362,10 @@ shiori --runtime-dir <RUNTIME> backup restore \
   [--expected-snapshot-sha256 <HEX>]
 ```
 
-恢复过程在目标父目录的同文件系统暂存区解包、校验、必要时向前迁移，写恢复后处理与审计，fsync 后原子改名为 `<NEW_LIBRARY_DIR>`。恢复会保留库标识、权威内容/审计/分析配置/输出根/导入根，撤销旧会话（需重新签发会话）、清空幂等/派生/草稿/上传会话，queued/running 任务与交付标失败。启动新库：
+恢复过程在目标父目录的同文件系统暂存区解包、校验、必要时向前迁移，写恢复后处理与审计，fsync 后原子改名为 `<NEW_LIBRARY_DIR>`。恢复会保留库标识、权威内容/审计/分析配置/输出根/导入根，撤销旧会话（需重新打开自动会话或签发新会话）、清空幂等/派生/草稿/上传会话，queued/running 任务与交付标失败。启动新库：
 
 ```bash
 shiori --runtime-dir <NEW_RUNTIME> core start --library <NEW_LIBRARY_DIR>
-shiori --runtime-dir <NEW_RUNTIME> --json session issue --subject "ai" --adapter mcp --tier read_only
 shiori --runtime-dir <NEW_RUNTIME> maintenance rebuild-index --scope all --wait
 shiori --runtime-dir <NEW_RUNTIME> job diagnose
 ```
@@ -375,7 +380,7 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 
 ## 8. 已知限制与能力边界
 
-- 首个 0.1.0 测试版运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）。视频、音频、3D、Spine/Live2D 尚未接入运行时。
+- 当前 0.1.1 测试版运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）。视频、音频、3D、Spine/Live2D 尚未接入运行时。
 - 单机单库：同一 Core 服务一个本地库；多库、远程多租户、多人实时协作不在当前测试版范围。
 - 权限为三档会话能力 + 字段策略 + 输出根授权 + 人工审批；不实现集合/字段级 ACL（Collection/Tag 是元数据，不参与访问控制）。
 - 会话候选集持续引用、参考帧相似检索（`find_similar`）与具体权利/合规字段为当前版本暂缓能力。
@@ -386,7 +391,7 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 
 - **Core 启动退出码**：`1` 内部错误、`2` 参数错误、`3` 已有实例（库锁/同运行时）、`4` 不支持的库 schema（高于当前 Core）、`5` 权限、`6` 运行时/IO。查看 `<RUNTIME>/core.log`（不包含 token 或内容）。
 - **CLI 退出码**：`0` 成功；`1` Core API 错误/操作失败/超时；`2` 命令行语法或配置错误；`core start/restart/upgrade` 传播 Core 启动阶段退出码。
-- **MCP 配置失败**：缺少 `SHIORI_RUNTIME_DIR`/`SHIORI_SESSION_TOKEN`、非法 `--listen`/`--allow-origin` 时 `shiori-mcp` 不进入协议循环，向 stderr 报错并以退出码 `2` 退出。
+- **MCP 配置失败**：缺少 `SHIORI_RUNTIME_DIR`、非法 `SHIORI_PRINCIPAL_KIND`、非法 `--listen`/`--allow-origin` 时 `shiori-mcp` 不进入协议循环，向 stderr 报错并以退出码 `2` 退出；`SHIORI_SESSION_TOKEN` 可省略（自动只读会话），HTTP 自动模式在 Core 不可达时退出码 `1`。
 - **HTTP 403/401/406/415**：分别检查 Host 是否为回环实际端口、`Authorization: Bearer` 是否为当前会话 token、`Accept` 是否允许 JSON 或 `text/event-stream`、`Content-Type` 是否为 `application/json`。
 - **桌面无法连接 Core**：确认 Core 已启动且运行时目录与桌面端设置一致；可在桌面连接页使用库目录启动 Core，或使用 `shiori core start`；Core 退出不会影响已提交数据，重启后自动恢复。
 - **检索无结果**：确认资产处于 active、索引未被暂停（`maintenance pause-index`/`resume-index`）、导入任务已终态；可用 `job diagnose` 与 `maintenance rebuild-index` 检查并重建派生层。

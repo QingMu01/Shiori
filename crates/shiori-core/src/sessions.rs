@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use shiori_api::{
     ApiError, CapabilityTier, DEFAULT_SESSION_TTL_SECONDS, ErrorCode,
     IDEMPOTENCY_RETENTION_SECONDS, IssueSessionParams, IssueSessionResult, MAX_SESSION_TTL_SECONDS,
-    MIN_SESSION_TTL_SECONDS, PrincipalKind, PrincipalRef, RefreshSessionParams,
+    MIN_SESSION_TTL_SECONDS, OpenSessionParams, PrincipalKind, PrincipalRef, RefreshSessionParams,
     RevokeSessionParams, RevokeSessionResult, SessionInfo, SessionListParams, SessionListResult,
     SessionQuota, SessionResult, SessionScope, SessionStatus, SetTierParams,
 };
@@ -20,6 +20,9 @@ use crate::time::{format_epoch, now_epoch, now_rfc3339};
 
 pub const ADMIN_PRINCIPAL_ID: &str = "local-admin";
 const ADMIN_IDEMPOTENCY_PRINCIPAL: &str = "admin:local-admin";
+/// Stored `expires_epoch` sentinel for sessions that never expire.
+pub const NEVER_EXPIRES_EPOCH: i64 = i64::MAX;
+pub const NEVER_EXPIRES_AT: &str = "9999-12-31T23:59:59Z";
 
 pub struct SessionRow {
     pub session_id: String,
@@ -39,10 +42,18 @@ pub struct SessionRow {
 }
 
 impl SessionRow {
+    pub fn never_expires(&self) -> bool {
+        self.expires_epoch == NEVER_EXPIRES_EPOCH
+    }
+
+    pub fn is_expired_at(&self, now: i64) -> bool {
+        !self.never_expires() && self.expires_epoch <= now
+    }
+
     pub fn status_at(&self, now: i64) -> SessionStatus {
         if self.revoked_at.is_some() {
             SessionStatus::Revoked
-        } else if self.expires_epoch <= now {
+        } else if self.is_expired_at(now) {
             SessionStatus::Expired
         } else {
             SessionStatus::Active
@@ -66,7 +77,12 @@ impl SessionRow {
             },
             status: self.status_at(now),
             created_at: self.created_at.clone(),
-            expires_at: self.expires_at.clone(),
+            expires_at: if self.never_expires() {
+                NEVER_EXPIRES_AT.to_string()
+            } else {
+                self.expires_at.clone()
+            },
+            never_expires: self.never_expires(),
             last_used_at: self.last_used_at.clone(),
             revoked_at: self.revoked_at.clone(),
             quota: self.quota.clone(),
@@ -167,18 +183,33 @@ pub fn admin_principal_ref() -> PrincipalRef {
     }
 }
 
-fn validate_ttl(ttl: Option<u64>) -> Result<u64, ApiError> {
+/// Returns the requested finite TTL in seconds, or `None` for an unlimited
+/// session (`ttl_seconds = 0`).
+fn validate_ttl(ttl: Option<u64>) -> Result<Option<u64>, ApiError> {
     let value = ttl.unwrap_or(DEFAULT_SESSION_TTL_SECONDS);
-    if !(MIN_SESSION_TTL_SECONDS..=MAX_SESSION_TTL_SECONDS).contains(&value) {
-        return Err(
-            params::invalid_params("ttl_seconds must be between 60 and 2592000")
-                .with_detail("field", "ttl_seconds")
-                .with_detail("reason", "out_of_range")
-                .with_detail("min", MIN_SESSION_TTL_SECONDS)
-                .with_detail("max", MAX_SESSION_TTL_SECONDS),
-        );
+    if value == 0 {
+        return Ok(None);
     }
-    Ok(value)
+    if !(MIN_SESSION_TTL_SECONDS..=MAX_SESSION_TTL_SECONDS).contains(&value) {
+        return Err(params::invalid_params(
+            "ttl_seconds must be 0 (unlimited) or between 60 and 2592000",
+        )
+        .with_detail("field", "ttl_seconds")
+        .with_detail("reason", "out_of_range")
+        .with_detail("min", MIN_SESSION_TTL_SECONDS)
+        .with_detail("max", MAX_SESSION_TTL_SECONDS));
+    }
+    Ok(Some(value))
+}
+
+fn expiry_for(now: i64, ttl_seconds: Option<u64>) -> (i64, String) {
+    match ttl_seconds {
+        Some(seconds) => {
+            let epoch = now.saturating_add(seconds as i64);
+            (epoch, format_epoch(epoch))
+        }
+        None => (NEVER_EXPIRES_EPOCH, NEVER_EXPIRES_AT.to_string()),
+    }
 }
 
 fn validate_session_id_value(params: &Map<String, Value>) -> Result<String, ApiError> {
@@ -442,8 +473,8 @@ fn issue_inner(state: &CoreState, params: &Value, request_id: &str) -> Result<Va
 
     let now = now_epoch();
     let now_text = now_rfc3339();
-    let expires_epoch = now + ttl_seconds as i64;
-    let expires_at = format_epoch(expires_epoch);
+    let (expires_epoch, expires_at) = expiry_for(now, ttl_seconds);
+    let never_expires = ttl_seconds.is_none();
 
     let mut session = SessionInfo {
         session_id: session_id.clone(),
@@ -458,6 +489,7 @@ fn issue_inner(state: &CoreState, params: &Value, request_id: &str) -> Result<Va
         status: SessionStatus::Active,
         created_at: now_text.clone(),
         expires_at: expires_at.clone(),
+        never_expires,
         last_used_at: None,
         revoked_at: None,
         quota: quota.clone(),
@@ -537,9 +569,145 @@ fn issue_inner(state: &CoreState, params: &Value, request_id: &str) -> Result<Va
             serde_json::json!({
                 "tier": tier_as_str(tier),
                 "expires_at": expires_at,
+                "never_expires": never_expires,
                 "output_root_ids": output_root_ids,
             }),
         ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    store::insert_event(
+        &tx,
+        "session.changed",
+        &now_text,
+        &serde_json::json!({
+            "session_id": session_id,
+            "status": "active",
+            "tier": tier_as_str(tier),
+        }),
+    )
+    .map_err(|error| db::internal_error("event insert", error))?;
+    fault::trigger("tx.after_authority_writes_before_commit");
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    fault::trigger("response.after_commit_before_send");
+
+    let result = IssueSessionResult { session, token };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+}
+
+/// Self-service session bootstrap on the data channel. Any principal/adapter
+/// receives a fresh read-only session with unlimited expiry and no manual
+/// admin issuance; humans elevate it later via `admin.session.set_tier`.
+pub fn open(
+    state: &CoreState,
+    params: &Value,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match open_inner(state, params, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn open_inner(state: &CoreState, params: &Value, request_id: &str) -> Result<Value, ApiError> {
+    params::check_known_keys(
+        params,
+        &["principal", "adapter", "client_name"],
+        "session open params",
+    )?;
+    let parsed: OpenSessionParams = params::deserialize(params)?;
+    if parsed.principal.id.is_empty() || parsed.adapter.is_empty() {
+        return Err(
+            params::invalid_params("principal.id and adapter must not be empty")
+                .with_detail("reason", "invalid_value"),
+        );
+    }
+
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let secret = generate_random_hex(32).map_err(|error| {
+        ApiError::new(
+            ErrorCode::Internal,
+            format!("failed to generate session secret: {error}"),
+        )
+    })?;
+    let token = auth::session_token_for(&session_id, &secret);
+    let token_hash = sha256_hex(&token);
+    let quota = SessionQuota::default();
+    let quota_json =
+        serde_json::to_string(&quota).map_err(|error| db::internal_error("quota encode", error))?;
+
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let (expires_epoch, expires_at) = expiry_for(now, None);
+    let tier = CapabilityTier::ReadOnly;
+    let session = SessionInfo {
+        session_id: session_id.clone(),
+        principal: parsed.principal.clone(),
+        adapter: parsed.adapter.clone(),
+        client_name: parsed.client_name.clone(),
+        tier,
+        scope: SessionScope {
+            library_id: state.library_id().to_string(),
+            output_root_ids: None,
+        },
+        status: SessionStatus::Active,
+        created_at: now_text.clone(),
+        expires_at: expires_at.clone(),
+        never_expires: true,
+        last_used_at: None,
+        revoked_at: None,
+        quota: quota.clone(),
+    };
+
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    db::map_db(
+        "session insert",
+        tx.execute(
+            "INSERT INTO sessions(
+                session_id, token_sha256, principal_kind, principal_id, principal_display_name,
+                adapter, client_name, tier, scope_library_id, created_at, expires_at,
+                expires_epoch, last_used_at, revoked_at, quota_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13)",
+            params![
+                session_id,
+                token_hash,
+                principal_kind_str(parsed.principal.kind),
+                parsed.principal.id,
+                parsed.principal.display_name,
+                parsed.adapter,
+                parsed.client_name,
+                tier_as_str(tier),
+                state.library_id(),
+                now_text,
+                expires_at,
+                expires_epoch,
+                quota_json,
+            ],
+        ),
+    )?;
+    let resource = format!("session:{session_id}");
+    store::insert_audit(
+        &tx,
+        &AuditRecord {
+            at: &now_text,
+            principal_kind: Some(principal_kind_str(parsed.principal.kind)),
+            principal_id: Some(parsed.principal.id.as_str()),
+            session_id: Some(session_id.as_str()),
+            adapter: Some(parsed.adapter.as_str()),
+            request_id: Some(request_id),
+            command: "session.open",
+            resource: Some(&resource),
+            result: "ok",
+            error_code: None,
+            detail: serde_json::json!({
+                "tier": tier_as_str(tier),
+                "expires_at": expires_at,
+                "never_expires": true,
+                "adapter": parsed.adapter,
+                "client_name": parsed.client_name,
+            }),
+        },
     )
     .map_err(|error| db::internal_error("audit insert", error))?;
     store::insert_event(
@@ -660,11 +828,18 @@ fn refresh_inner(
         return Err(ApiError::new(ErrorCode::Conflict, "session is revoked")
             .with_detail("reason", "session_revoked"));
     }
-    let requested_epoch = now.saturating_add(ttl_seconds as i64);
-    // Refresh uses max(now + ttl, current expiry): shorter TTLs never shorten
-    // an existing session, while expired sessions become active again.
+    let requested_epoch = match ttl_seconds {
+        Some(seconds) => now.saturating_add(seconds as i64),
+        None => NEVER_EXPIRES_EPOCH,
+    };
+    // Refresh uses max(requested expiry, current expiry): shorter TTLs never
+    // shorten an existing session, while expired sessions become active again.
     let expires_epoch = requested_epoch.max(row.expires_epoch);
-    let expires_at = format_epoch(expires_epoch);
+    let expires_at = if expires_epoch == NEVER_EXPIRES_EPOCH {
+        NEVER_EXPIRES_AT.to_string()
+    } else {
+        format_epoch(expires_epoch)
+    };
     db::map_db(
         "session refresh update",
         tx.execute(
@@ -687,7 +862,10 @@ fn refresh_inner(
             Some(&resource),
             "ok",
             None,
-            serde_json::json!({ "expires_at": updated.expires_at }),
+            serde_json::json!({
+                "expires_at": updated.expires_at,
+                "never_expires": updated.never_expires(),
+            }),
         ),
     )
     .map_err(|error| db::internal_error("audit insert", error))?;

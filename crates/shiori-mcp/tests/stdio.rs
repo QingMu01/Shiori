@@ -5,7 +5,9 @@ use std::process::{Command, Stdio};
 
 use common::{Fixture, McpClient, issue_session, sibling_bin};
 use serde_json::{Value, json};
-use shiori_api::{CapabilityTier, RevokeSessionParams};
+use shiori_api::{
+    CapabilityTier, RevokeSessionParams, SessionListParams, SessionStatus, SetTierParams,
+};
 
 fn run_mcp_without_env(envs: &[(&str, &str)]) -> std::process::Output {
     let mut command = Command::new(sibling_bin("shiori-mcp"));
@@ -29,11 +31,21 @@ fn missing_configuration_exits_nonzero_without_protocol_output() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("SHIORI_RUNTIME_DIR"), "stderr: {stderr}");
 
+    // Without a token, a valid runtime dir starts in auto-session mode; EOF on
+    // stdin exits cleanly without protocol output.
     let output = run_mcp_without_env(&[("SHIORI_RUNTIME_DIR", "/tmp/shiori-nonexistent-runtime")]);
-    assert!(!output.status.success());
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+
+    let output = run_mcp_without_env(&[
+        ("SHIORI_RUNTIME_DIR", "/tmp/shiori-nonexistent-runtime"),
+        ("SHIORI_PRINCIPAL_KIND", "robot"),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("SHIORI_SESSION_TOKEN"), "stderr: {stderr}");
+    assert!(stderr.contains("SHIORI_PRINCIPAL_KIND"), "stderr: {stderr}");
 
     let output = run_mcp_without_env(&[(
         "SHIORI_SESSION_TOKEN",
@@ -43,6 +55,107 @@ fn missing_configuration_exits_nonzero_without_protocol_output() {
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("SHIORI_RUNTIME_DIR"), "stderr: {stderr}");
+}
+
+#[test]
+fn auto_session_opens_read_only_reuses_cache_elevates_and_reopens_after_revoke() {
+    let mut fixture = Fixture::setup();
+    let state_dir = fixture._tmp.path().join("mcp-state");
+    let state_dir = state_dir.to_string_lossy().into_owned();
+    let envs = [
+        ("SHIORI_STATE_DIR", state_dir.as_str()),
+        ("SHIORI_PRINCIPAL_ID", "auto-agent"),
+        ("SHIORI_CLIENT_NAME", "auto-client"),
+    ];
+    let mut client = McpClient::start_with_env(&fixture.runtime, &envs);
+    let init = client.initialize();
+    assert!(init.get("error").is_none(), "initialize failed: {init}");
+
+    let listed = client.request("tools/list", json!({}));
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
+    let sessions = fixture
+        .admin
+        .admin_session_list(&SessionListParams::default())
+        .expect("list sessions")
+        .sessions;
+    let auto = sessions
+        .iter()
+        .find(|session| session.principal.id == "auto-agent")
+        .expect("auto session listed");
+    assert_eq!(auto.tier, CapabilityTier::ReadOnly);
+    assert_eq!(auto.adapter, "mcp");
+    assert_eq!(auto.client_name.as_deref(), Some("auto-client"));
+    assert!(auto.never_expires);
+    assert_eq!(auto.status, SessionStatus::Active);
+    assert_eq!(auto.expires_at, "9999-12-31T23:59:59Z");
+    let first_session_id = auto.session_id.clone();
+
+    // A second adapter process with the same identity reuses the cached
+    // session instead of accumulating new read-only sessions.
+    let mut client2 = McpClient::start_with_env(&fixture.runtime, &envs);
+    let init2 = client2.initialize();
+    assert!(init2.get("error").is_none(), "second init failed: {init2}");
+    let sessions = fixture
+        .admin
+        .admin_session_list(&SessionListParams::default())
+        .expect("list sessions")
+        .sessions;
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|session| session.principal.id == "auto-agent")
+            .count(),
+        1
+    );
+    drop(client2);
+
+    // Manual elevation by the user applies to the same session/token.
+    fixture
+        .admin
+        .admin_session_set_tier(
+            &SetTierParams {
+                session_id: first_session_id.clone(),
+                tier: CapabilityTier::MetadataWrite,
+            },
+            None,
+        )
+        .expect("elevate auto session");
+    let listed = client.request("tools/list", json!({}));
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 8);
+
+    // Revocation is detected on the next call; the adapter reopens a fresh
+    // read-only auto session and the cache keeps the new token.
+    fixture
+        .admin
+        .admin_session_revoke(
+            &RevokeSessionParams {
+                session_id: first_session_id.clone(),
+            },
+            None,
+        )
+        .expect("revoke auto session");
+    let listed = client.request("tools/list", json!({}));
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
+    let sessions = fixture
+        .admin
+        .admin_session_list(&SessionListParams::default())
+        .expect("list sessions")
+        .sessions;
+    let auto_sessions: Vec<_> = sessions
+        .iter()
+        .filter(|session| session.principal.id == "auto-agent")
+        .collect();
+    assert_eq!(auto_sessions.len(), 2);
+    let reopened = auto_sessions
+        .iter()
+        .find(|session| session.session_id != first_session_id)
+        .expect("reopened session");
+    assert_eq!(reopened.tier, CapabilityTier::ReadOnly);
+    assert!(reopened.never_expires);
+    assert_eq!(reopened.status, SessionStatus::Active);
+
+    drop(client);
+    fixture.stop();
 }
 
 #[test]
@@ -67,7 +180,10 @@ fn initialize_protocol_negotiation_ping_and_jsonrpc_errors() {
     assert_eq!(result["capabilities"]["tools"]["listChanged"], json!(true));
     assert_eq!(result["capabilities"]["resources"], json!({}));
     assert_eq!(result["serverInfo"]["name"], json!("shiori-mcp"));
-    assert_eq!(result["serverInfo"]["version"], json!("0.1.0"));
+    assert_eq!(
+        result["serverInfo"]["version"],
+        json!(env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(
         result["instructions"],
         json!(

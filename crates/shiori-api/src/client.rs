@@ -89,6 +89,12 @@ impl ApiClient {
         Ok(Self::from_parts(transport, token.into(), Channel::Data))
     }
 
+    /// Data connection that sends no token; only `session.open` is allowed.
+    pub fn connect_data_public(runtime_dir: &Path) -> Result<Self, ClientError> {
+        let transport = connect_transport(runtime_dir, Channel::Data)?;
+        Ok(Self::from_parts(transport, String::new(), Channel::Data))
+    }
+
     pub fn connect_admin(runtime_dir: &Path) -> Result<Self, ClientError> {
         let token = read_admin_token(runtime_dir)?;
         let transport = connect_transport(runtime_dir, Channel::Admin)?;
@@ -143,7 +149,8 @@ impl ApiClient {
             std::process::id(),
             self.next_id.fetch_add(1, Ordering::Relaxed)
         );
-        let mut request = ApiRequest::new(id.clone(), method, params, Some(self.token.clone()));
+        let token = (!self.token.is_empty()).then(|| self.token.clone());
+        let mut request = ApiRequest::new(id.clone(), method, params, token);
         if let Some(key) = idempotency_key {
             request = request.with_idempotency_key(key);
         }
@@ -249,6 +256,21 @@ impl ApiClient {
         params: &IssueSessionParams,
     ) -> Result<IssueSessionResult, ClientError> {
         self.call("admin.session.issue", params)
+    }
+
+    pub fn session_open(
+        &mut self,
+        params: &OpenSessionParams,
+    ) -> Result<IssueSessionResult, ClientError> {
+        self.call("session.open", params)
+    }
+
+    pub fn open_session(
+        runtime_dir: &Path,
+        params: &OpenSessionParams,
+    ) -> Result<IssueSessionResult, ClientError> {
+        let mut client = Self::connect_data_public(runtime_dir)?;
+        client.session_open(params)
     }
 
     pub fn admin_session_list(

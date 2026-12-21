@@ -2832,7 +2832,7 @@ fn publish_precheck_reason(
             if row.revoked_at.is_some() {
                 return Ok(Some("session_revoked".to_string()));
             }
-            if row.expires_epoch <= now {
+            if row.is_expired_at(now) {
                 return Ok(Some("session_expired".to_string()));
             }
             if !tier_allows(row.tier, shiori_api::CapabilityTier::FullContentWrite) {

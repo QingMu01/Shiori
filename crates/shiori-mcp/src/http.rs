@@ -251,6 +251,14 @@ impl Drop for ReadyFileGuard {
 pub fn serve(options: HttpOptions) -> i32 {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     install_signal_handlers();
+    let bearer_token = match options.core.resolve_http_token() {
+        Ok(token) => token,
+        Err(_) => {
+            eprintln!("shiori-mcp: failed to open session with Core");
+            return 1;
+        }
+    };
+    let expose_token = options.core.is_auto();
     let listener = match TcpListener::bind(options.listen) {
         Ok(listener) => listener,
         Err(_) => {
@@ -280,7 +288,8 @@ pub fn serve(options: HttpOptions) -> i32 {
         .collect();
     let mut ready_guard: Option<ReadyFileGuard> = None;
     if let Some(path) = options.ready_file {
-        if write_ready_file(&path, bound, &allowed_origin_values).is_err() {
+        let token = expose_token.then_some(bearer_token.as_str());
+        if write_ready_file(&path, bound, &allowed_origin_values, token).is_err() {
             eprintln!("shiori-mcp: failed to write ready file");
             return 1;
         }
@@ -291,7 +300,7 @@ pub fn serve(options: HttpOptions) -> i32 {
         return 1;
     }
     let state = Arc::new(HttpState {
-        token: options.core.token.clone(),
+        token: bearer_token,
         host: HostMatcher::new(bound),
         allowed_origins: options.allowed_origins,
         server: Mutex::new(McpServer::new(options.core)),
@@ -330,15 +339,27 @@ pub fn serve(options: HttpOptions) -> i32 {
     exit_code
 }
 
-fn write_ready_file(path: &Path, bound: SocketAddr, origins: &[String]) -> io::Result<()> {
+fn write_ready_file(
+    path: &Path,
+    bound: SocketAddr,
+    origins: &[String],
+    token: Option<&str>,
+) -> io::Result<()> {
     let host = bound.ip().to_string();
     let listen = bound.to_string();
     let origins_json = serde_json::to_string(origins).map_err(io::Error::other)?;
     let host_json = serde_json::to_string(&host).map_err(io::Error::other)?;
     let listen_json = serde_json::to_string(&listen).map_err(io::Error::other)?;
+    let token_field = match token {
+        Some(token) => format!(
+            ",\"token\":{}",
+            serde_json::to_string(token).map_err(io::Error::other)?
+        ),
+        None => String::new(),
+    };
     // Keys are emitted in UTF-8 byte order with no whitespace or trailing newline.
     let body = format!(
-        "{{\"allowed_origins\":{origins_json},\"host\":{host_json},\"listen\":{listen_json},\"pid\":{},\"port\":{},\"transport\":\"http\"}}",
+        "{{\"allowed_origins\":{origins_json},\"host\":{host_json},\"listen\":{listen_json},\"pid\":{},\"port\":{}{token_field},\"transport\":\"http\"}}",
         std::process::id(),
         bound.port()
     );

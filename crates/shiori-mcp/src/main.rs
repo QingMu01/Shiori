@@ -16,6 +16,8 @@ use std::env;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 
+use shiori_api::{OpenSessionParams, PrincipalKind, PrincipalRef};
+
 use crate::core_client::CoreConfig;
 use crate::http::{AllowedOrigin, HttpOptions};
 use crate::server::McpServer;
@@ -122,14 +124,48 @@ fn load_config(args: &[String]) -> Result<CoreConfig, String> {
             _ => return Err("SHIORI_RUNTIME_DIR is not set".to_string()),
         },
     };
-    let token = load_token()?;
-    Ok(CoreConfig::new(runtime_dir, token))
+    build_core_config(runtime_dir)
 }
 
-fn load_token() -> Result<String, String> {
+fn load_token() -> Result<Option<String>, String> {
     match env::var("SHIORI_SESSION_TOKEN") {
-        Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_string()),
-        _ => Err("SHIORI_SESSION_TOKEN is not set".to_string()),
+        Ok(value) if !value.trim().is_empty() => Ok(Some(value.trim().to_string())),
+        _ => Ok(None),
+    }
+}
+
+fn env_text(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn load_identity() -> Result<OpenSessionParams, String> {
+    let kind = match env_text("SHIORI_PRINCIPAL_KIND").as_deref() {
+        None | Some("ai") => PrincipalKind::Ai,
+        Some("human") => PrincipalKind::Human,
+        Some(_) => {
+            return Err("SHIORI_PRINCIPAL_KIND must be ai or human".to_string());
+        }
+    };
+    let id = env_text("SHIORI_PRINCIPAL_ID").unwrap_or_else(|| "mcp-client".to_string());
+    let adapter = env_text("SHIORI_ADAPTER").unwrap_or_else(|| "mcp".to_string());
+    Ok(OpenSessionParams {
+        principal: PrincipalRef {
+            kind,
+            id,
+            display_name: env_text("SHIORI_PRINCIPAL_DISPLAY_NAME"),
+        },
+        adapter,
+        client_name: env_text("SHIORI_CLIENT_NAME"),
+    })
+}
+
+fn build_core_config(runtime_dir: PathBuf) -> Result<CoreConfig, String> {
+    match load_token()? {
+        Some(token) => Ok(CoreConfig::new(runtime_dir, token)),
+        None => Ok(CoreConfig::auto(runtime_dir, load_identity()?)),
     }
 }
 
@@ -198,12 +234,12 @@ fn load_http_options(args: &[String]) -> Result<HttpOptions, String> {
             _ => return Err("SHIORI_RUNTIME_DIR is not set".to_string()),
         },
     };
-    let token = load_token()?;
+    let core = build_core_config(runtime_dir)?;
     let listen_text = listen.ok_or_else(|| "--listen is required".to_string())?;
     let listen =
         http::parse_listen(&listen_text).map_err(|_| "invalid --listen value".to_string())?;
     Ok(HttpOptions {
-        core: CoreConfig::new(runtime_dir, token),
+        core,
         listen,
         allowed_origins,
         ready_file,

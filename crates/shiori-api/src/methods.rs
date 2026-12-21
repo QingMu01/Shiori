@@ -55,6 +55,17 @@ pub struct IssueSessionResult {
     pub token: String,
 }
 
+/// Self-service bootstrap on the data channel: any principal/adapter gets a
+/// fresh read-only session with unlimited expiry without a manual token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenSessionParams {
+    pub principal: PrincipalRef,
+    pub adapter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionListParams {

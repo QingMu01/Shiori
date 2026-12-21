@@ -535,7 +535,7 @@ fn create_inner(
     let Some(session) = sessions::find_session_by_id(&tx, &parsed.session_id)? else {
         return Err(not_found());
     };
-    if session.revoked_at.is_some() || session.expires_epoch <= now {
+    if session.revoked_at.is_some() || session.is_expired_at(now) {
         return Err(conflict(
             "session_not_active",
             "upload session must bind an active data session",

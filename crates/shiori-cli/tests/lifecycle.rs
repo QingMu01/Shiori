@@ -226,6 +226,45 @@ fn cli_lifecycle_detach_status_sessions_and_restart() {
     .expect("refresh result");
     assert!(refreshed.session.expires_at > issued.session.expires_at);
 
+    let unlimited: SessionResult = serde_json::from_value(parse_json(&run_shiori(
+        &runtime,
+        &[
+            "session",
+            "refresh",
+            "--session-id",
+            &issued.session.session_id,
+            "--ttl-seconds",
+            "0",
+            "--json",
+        ],
+    )))
+    .expect("refresh unlimited result");
+    assert!(unlimited.session.never_expires);
+    assert_eq!(unlimited.session.expires_at, "9999-12-31T23:59:59Z");
+    let unlimited_text = run_shiori(
+        &runtime,
+        &[
+            "session",
+            "issue",
+            "--subject",
+            "cli-unlimited",
+            "--adapter",
+            "cli",
+            "--ttl-seconds",
+            "0",
+        ],
+    );
+    assert!(
+        unlimited_text.status.success(),
+        "session issue unlimited text failed: {}",
+        String::from_utf8_lossy(&unlimited_text.stderr)
+    );
+    let unlimited_text = String::from_utf8_lossy(&unlimited_text.stdout);
+    assert!(
+        unlimited_text.contains("Expires: unlimited"),
+        "issue text: {unlimited_text}"
+    );
+
     let tiered: SessionResult = serde_json::from_value(parse_json(&run_shiori(
         &runtime,
         &[
