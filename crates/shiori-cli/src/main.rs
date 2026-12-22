@@ -1464,6 +1464,12 @@ fn default_runtime_dir() -> PathBuf {
             return PathBuf::from(dir).join("shiori");
         }
         let uid = unsafe { libc::getuid() };
+        // Prefer the user's login runtime dir when the environment omits
+        // XDG_RUNTIME_DIR, so the desktop, CLI and MCP still share one Core.
+        let run_user = PathBuf::from(format!("/run/user/{uid}"));
+        if run_user.is_dir() {
+            return run_user.join("shiori");
+        }
         PathBuf::from("/tmp").join(format!("shiori-{uid}"))
     }
     #[cfg(windows)]

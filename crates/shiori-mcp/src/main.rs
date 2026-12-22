@@ -6,6 +6,7 @@
 //! stderr and never include the session token, request bodies or runtime paths.
 
 mod core_client;
+mod core_launch;
 mod http;
 mod resources;
 mod schema;
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 
 use shiori_api::{OpenSessionParams, PrincipalKind, PrincipalRef};
 
-use crate::core_client::CoreConfig;
+use crate::core_client::{CoreConfig, LibraryBinding};
 use crate::http::{AllowedOrigin, HttpOptions};
 use crate::server::McpServer;
 
@@ -43,6 +44,12 @@ fn run_stdio(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if config.library().is_some()
+        && let Err(error) = core_launch::ensure_core(&config)
+    {
+        eprintln!("shiori-mcp: {}", error.message());
+        return error.exit_code();
+    }
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let stdout = io::stdout();
@@ -96,35 +103,60 @@ fn run_http(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if options.core.library().is_some()
+        && let Err(error) = core_launch::ensure_core(&options.core)
+    {
+        eprintln!("shiori-mcp: {}", error.message());
+        return error.exit_code();
+    }
     http::serve(options)
 }
 
 fn load_config(args: &[String]) -> Result<CoreConfig, String> {
     let mut runtime_dir: Option<PathBuf> = None;
+    let mut library_dir: Option<String> = None;
     let mut args = args.iter();
     while let Some(argument) = args.next() {
         if argument == "--runtime-dir" {
             let Some(value) = args.next() else {
                 return Err("--runtime-dir requires a path".to_string());
             };
+            if value.is_empty() {
+                return Err("--runtime-dir requires a path".to_string());
+            }
             runtime_dir = Some(PathBuf::from(value));
         } else if let Some(value) = argument.strip_prefix("--runtime-dir=") {
             if value.is_empty() {
                 return Err("--runtime-dir requires a path".to_string());
             }
             runtime_dir = Some(PathBuf::from(value));
+        } else if argument == "--library" {
+            let Some(value) = args.next() else {
+                return Err("--library requires a path".to_string());
+            };
+            library_dir = Some(value.clone());
+        } else if let Some(value) = argument.strip_prefix("--library=") {
+            if value.is_empty() {
+                return Err("--library requires a path".to_string());
+            }
+            library_dir = Some(value.to_string());
         } else {
             return Err("unexpected argument".to_string());
         }
     }
+    let library = match library_dir.or_else(|| env_text("SHIORI_LIBRARY_DIR")) {
+        Some(path) => Some(core_launch::validate_library_dir(&path)?),
+        None => None,
+    };
     let runtime_dir = match runtime_dir {
         Some(path) => path,
         None => match env::var_os("SHIORI_RUNTIME_DIR") {
             Some(value) if !value.is_empty() => PathBuf::from(value),
-            _ => return Err("SHIORI_RUNTIME_DIR is not set".to_string()),
+            _ if library.is_some() => core_launch::default_runtime_dir(),
+            _ => return Err("SHIORI_LIBRARY_DIR or SHIORI_RUNTIME_DIR is not set".to_string()),
         },
     };
-    build_core_config(runtime_dir)
+    build_core_config(runtime_dir, library)
 }
 
 fn load_token() -> Result<Option<String>, String> {
@@ -162,15 +194,23 @@ fn load_identity() -> Result<OpenSessionParams, String> {
     })
 }
 
-fn build_core_config(runtime_dir: PathBuf) -> Result<CoreConfig, String> {
-    match load_token()? {
-        Some(token) => Ok(CoreConfig::new(runtime_dir, token)),
-        None => Ok(CoreConfig::auto(runtime_dir, load_identity()?)),
-    }
+fn build_core_config(
+    runtime_dir: PathBuf,
+    library: Option<LibraryBinding>,
+) -> Result<CoreConfig, String> {
+    let config = match load_token()? {
+        Some(token) => CoreConfig::new(runtime_dir, token),
+        None => CoreConfig::auto(runtime_dir, load_identity()?),
+    };
+    Ok(match library {
+        Some(library) => config.with_library(library),
+        None => config,
+    })
 }
 
 fn load_http_options(args: &[String]) -> Result<HttpOptions, String> {
     let mut runtime_dir: Option<PathBuf> = None;
+    let mut library_dir: Option<String> = None;
     let mut listen: Option<String> = None;
     let mut allowed_origins: Vec<AllowedOrigin> = Vec::new();
     let mut ready_file: Option<PathBuf> = None;
@@ -189,6 +229,19 @@ fn load_http_options(args: &[String]) -> Result<HttpOptions, String> {
                 return Err("--runtime-dir requires a path".to_string());
             }
             runtime_dir = Some(PathBuf::from(value));
+        } else if argument == "--library" {
+            let Some(value) = args.next() else {
+                return Err("--library requires a path".to_string());
+            };
+            if value.is_empty() {
+                return Err("--library requires a path".to_string());
+            }
+            library_dir = Some(value.clone());
+        } else if let Some(value) = argument.strip_prefix("--library=") {
+            if value.is_empty() {
+                return Err("--library requires a path".to_string());
+            }
+            library_dir = Some(value.to_string());
         } else if argument == "--listen" {
             let Some(value) = args.next() else {
                 return Err("--listen requires an IP:PORT value".to_string());
@@ -227,14 +280,19 @@ fn load_http_options(args: &[String]) -> Result<HttpOptions, String> {
             return Err("unexpected argument".to_string());
         }
     }
+    let library = match library_dir.or_else(|| env_text("SHIORI_LIBRARY_DIR")) {
+        Some(path) => Some(core_launch::validate_library_dir(&path)?),
+        None => None,
+    };
     let runtime_dir = match runtime_dir {
         Some(path) => path,
         None => match env::var_os("SHIORI_RUNTIME_DIR") {
             Some(value) if !value.is_empty() => PathBuf::from(value),
-            _ => return Err("SHIORI_RUNTIME_DIR is not set".to_string()),
+            _ if library.is_some() => core_launch::default_runtime_dir(),
+            _ => return Err("SHIORI_LIBRARY_DIR or SHIORI_RUNTIME_DIR is not set".to_string()),
         },
     };
-    let core = build_core_config(runtime_dir)?;
+    let core = build_core_config(runtime_dir, library)?;
     let listen_text = listen.ok_or_else(|| "--listen is required".to_string())?;
     let listen =
         http::parse_listen(&listen_text).map_err(|_| "invalid --listen value".to_string())?;

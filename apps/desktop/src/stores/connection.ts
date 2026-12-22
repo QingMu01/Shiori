@@ -53,7 +53,7 @@ export const connection = reactive<ConnectionState>({
 export const RUNTIME_DIR_RULES = [
   "调用时传入的运行时目录",
   "环境变量 SHIORI_RUNTIME_DIR",
-  "Linux/macOS：$XDG_RUNTIME_DIR/shiori，未设置时为 /tmp/shiori-<uid>",
+  "Linux/macOS：$XDG_RUNTIME_DIR/shiori；未设置时 Linux 若 /run/user/<uid> 存在则使用 /run/user/<uid>/shiori，否则 /tmp/shiori-<uid>",
   "Windows：%LOCALAPPDATA%\\Shiori\\runtime，未设置时为系统临时目录下的 shiori-runtime",
 ];
 

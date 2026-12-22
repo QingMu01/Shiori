@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
@@ -41,9 +42,16 @@ impl CoreError {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LibraryBinding {
+    pub dir: PathBuf,
+    pub library_id: String,
+}
+
 #[derive(Clone)]
 pub struct CoreConfig {
     pub runtime_dir: PathBuf,
+    library: Option<LibraryBinding>,
     auth: Arc<AuthMode>,
 }
 
@@ -51,8 +59,8 @@ enum AuthMode {
     Fixed(String),
     Auto {
         open_params: OpenSessionParams,
-        cache_path: Option<PathBuf>,
         token: Mutex<Option<String>>,
+        persisted: AtomicBool,
     },
 }
 
@@ -60,6 +68,7 @@ impl CoreConfig {
     pub fn new(runtime_dir: PathBuf, token: String) -> Self {
         Self {
             runtime_dir,
+            library: None,
             auth: Arc::new(AuthMode::Fixed(token)),
         }
     }
@@ -67,15 +76,27 @@ impl CoreConfig {
     /// Self-service data session: opens one read-only session via
     /// `session.open` on first use and keeps it in the local user cache.
     pub fn auto(runtime_dir: PathBuf, open_params: OpenSessionParams) -> Self {
-        let cache_path = session_cache_path(&open_params);
         Self {
             runtime_dir,
+            library: None,
             auth: Arc::new(AuthMode::Auto {
                 open_params,
-                cache_path,
                 token: Mutex::new(None),
+                persisted: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Binds this adapter to one library directory. Every session check then
+    /// verifies Core serves the same library id, so switching libraries cannot
+    /// silently route tool calls to a different library.
+    pub fn with_library(mut self, library: LibraryBinding) -> Self {
+        self.library = Some(library);
+        self
+    }
+
+    pub fn library(&self) -> Option<&LibraryBinding> {
+        self.library.as_ref()
     }
 
     pub fn is_auto(&self) -> bool {
@@ -85,21 +106,18 @@ impl CoreConfig {
     /// Resolves a token for HTTP bearer auth and verifies it against Core so a
     /// stale cached or revoked session is replaced before the server starts.
     pub fn resolve_http_token(&self) -> Result<String, CoreError> {
-        if let AuthMode::Fixed(token) = self.auth.as_ref() {
-            return Ok(token.clone());
-        }
-        for attempt in 0..2 {
-            let token = self.current_token()?;
-            let mut client = ApiClient::connect_data(&self.runtime_dir, token.clone())?;
-            match client.session_info() {
-                Ok(_) => return Ok(token),
-                Err(ClientError::Api(error)) if attempt == 0 && session_rejected(&error) => {
-                    self.reset_token();
+        match self.auth.as_ref() {
+            AuthMode::Fixed(token) => {
+                if self.library.is_some() {
+                    self.session_info()?;
                 }
-                Err(error) => return Err(CoreError::from(error)),
+                Ok(token.clone())
+            }
+            AuthMode::Auto { .. } => {
+                self.session_info()?;
+                self.current_token()
             }
         }
-        Err(CoreError::Transport)
     }
 
     pub fn call_value(&self, method: &str, params: Value) -> Result<Value, CoreError> {
@@ -119,12 +137,17 @@ impl CoreConfig {
             match client.call_value(method, params.clone(), idempotency_key) {
                 Ok(value) => return Ok(value),
                 Err(ClientError::Api(error))
-                    if auto && attempt == 0 && session_rejected(&error) =>
+                    if auto && attempt == 0 && session_retryable(&error) =>
                 {
-                    // The cached self-service session was revoked/expired (or
-                    // Core was restored); open a fresh read-only session and
-                    // retry the request once.
+                    // The cached self-service session was revoked/expired, or
+                    // Core now serves a different library; open a fresh
+                    // read-only session and retry the request once.
                     self.reset_token();
+                    if self.library.is_some() && method != "session.info" {
+                        // Verify the replacement session's library before any
+                        // business call is retried against it.
+                        self.session_info()?;
+                    }
                 }
                 Err(error) => return Err(CoreError::from(error)),
             }
@@ -142,7 +165,49 @@ impl CoreConfig {
     }
 
     pub fn session_info(&self) -> Result<SessionWhoAmIResult, CoreError> {
-        self.call_typed("session.info", serde_json::json!({}))
+        match self.call_typed::<SessionWhoAmIResult>("session.info", serde_json::json!({})) {
+            Ok(info) => {
+                self.verify_library_info(&info)?;
+                self.persist_token();
+                Ok(info)
+            }
+            Err(CoreError::Api(error)) if self.library.is_some() && is_scope_mismatch(&error) => {
+                Err(library_mismatch_error(
+                    self.library
+                        .as_ref()
+                        .map(|binding| binding.library_id.as_str()),
+                    None,
+                ))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn verify_library_info(&self, info: &SessionWhoAmIResult) -> Result<(), CoreError> {
+        let Some(binding) = self.library.as_ref() else {
+            return Ok(());
+        };
+        let served = info
+            .session
+            .as_ref()
+            .map(|session| session.scope.library_id.as_str());
+        if served != Some(binding.library_id.as_str()) {
+            return Err(library_mismatch_error(
+                Some(binding.library_id.as_str()),
+                served,
+            ));
+        }
+        Ok(())
+    }
+
+    fn cache_path(&self, open_params: &OpenSessionParams) -> Option<PathBuf> {
+        session_cache_path(
+            open_params,
+            &self.runtime_dir,
+            self.library
+                .as_ref()
+                .map(|binding| binding.library_id.as_str()),
+        )
     }
 
     fn current_token(&self) -> Result<String, CoreError> {
@@ -151,12 +216,13 @@ impl CoreConfig {
         }
         let AuthMode::Auto {
             open_params,
-            cache_path,
             token,
+            persisted,
         } = self.auth.as_ref()
         else {
             unreachable!()
         };
+        let cache_path = self.cache_path(open_params);
         let mut guard = token
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -165,25 +231,52 @@ impl CoreConfig {
         }
         if let Some(cached) = cache_path.as_deref().and_then(read_cached_token) {
             *guard = Some(cached.clone());
+            persisted.store(true, Ordering::SeqCst);
             return Ok(cached);
         }
         let issued = ApiClient::open_session(&self.runtime_dir, open_params)?;
-        if let Some(path) = cache_path {
-            write_cached_token(path, &issued.token);
-        }
         *guard = Some(issued.token.clone());
+        persisted.store(false, Ordering::SeqCst);
         Ok(issued.token)
+    }
+
+    fn persist_token(&self) {
+        let AuthMode::Auto {
+            open_params,
+            token,
+            persisted,
+        } = self.auth.as_ref()
+        else {
+            return;
+        };
+        if persisted.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(path) = self.cache_path(open_params) else {
+            return;
+        };
+        let guard = token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(token) = guard.as_ref() {
+            write_cached_token(&path, token);
+            persisted.store(true, Ordering::SeqCst);
+        }
     }
 
     fn reset_token(&self) {
         if let AuthMode::Auto {
-            cache_path, token, ..
+            open_params,
+            token,
+            persisted,
         } = self.auth.as_ref()
         {
+            let cache_path = self.cache_path(open_params);
             let mut guard = token
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *guard = None;
+            persisted.store(false, Ordering::SeqCst);
             if let Some(path) = cache_path {
                 let _ = fs::remove_file(path);
             }
@@ -197,6 +290,30 @@ fn session_rejected(error: &ApiError) -> bool {
             error.details.get("reason").and_then(Value::as_str),
             Some("invalid_token" | "session_revoked" | "session_expired")
         )
+}
+
+fn is_scope_mismatch(error: &ApiError) -> bool {
+    error.code == ErrorCode::OutOfScope
+        && error.details.get("reason").and_then(Value::as_str) == Some("scope_mismatch")
+}
+
+fn session_retryable(error: &ApiError) -> bool {
+    session_rejected(error) || is_scope_mismatch(error)
+}
+
+fn library_mismatch_error(expected: Option<&str>, served: Option<&str>) -> CoreError {
+    let mut error = ApiError::new(
+        ErrorCode::Conflict,
+        "configured library does not match the library served by Core",
+    )
+    .with_detail("reason", "library_mismatch");
+    if let Some(expected) = expected {
+        error = error.with_detail("expected_library_id", expected);
+    }
+    if let Some(served) = served {
+        error = error.with_detail("served_library_id", served);
+    }
+    CoreError::Api(error)
 }
 
 fn cache_root() -> Option<PathBuf> {
@@ -235,8 +352,13 @@ fn cache_root() -> Option<PathBuf> {
     None
 }
 
-fn session_cache_path(open_params: &OpenSessionParams) -> Option<PathBuf> {
+fn session_cache_path(
+    open_params: &OpenSessionParams,
+    runtime_dir: &Path,
+    library_id: Option<&str>,
+) -> Option<PathBuf> {
     let root = cache_root()?;
+    let runtime = runtime_dir.to_string_lossy();
     let identity = [
         match open_params.principal.kind {
             shiori_api::PrincipalKind::Ai => "ai",
@@ -245,6 +367,8 @@ fn session_cache_path(open_params: &OpenSessionParams) -> Option<PathBuf> {
         open_params.principal.id.as_str(),
         open_params.adapter.as_str(),
         open_params.client_name.as_deref().unwrap_or(""),
+        runtime.as_ref(),
+        library_id.unwrap_or(""),
     ];
     let mut hash = 0xcbf29ce484222325u64;
     for part in identity {

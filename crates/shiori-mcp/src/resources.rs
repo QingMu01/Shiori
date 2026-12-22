@@ -129,6 +129,11 @@ pub fn list_resources() -> Value {
 
 pub fn read_resource(config: &CoreConfig, uri: &str) -> Result<Value, ResourceReadError> {
     let parsed = parse_uri(uri)?;
+    // Every resource read verifies the session (and configured library)
+    // before touching Core content, matching tools/list and tools/call.
+    config
+        .session_info()
+        .map_err(|error| ResourceReadError::Core(error.into_api()))?;
     match parsed {
         ParsedUri::Content {
             asset_id,

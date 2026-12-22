@@ -1,7 +1,8 @@
 /**
  * Pure MCP client presets, stdio configuration and JSON merge helpers. The
- * generated entries never contain session tokens: shiori-mcp opens its own
- * read-only session on first use.
+ * stdio entry points shiori-mcp at the user's library directory; the adapter
+ * manages its runtime directory and starts/reuses Core itself. Entries never
+ * contain session tokens: shiori-mcp opens its own read-only session.
  */
 
 export interface McpClientPreset {
@@ -39,10 +40,32 @@ export function findMcpClientPreset(id: string): McpClientPreset | undefined {
 
 export interface McpServerEntryInput {
   mcpBin: string;
-  runtimeDir: string;
+  libraryDir: string;
+  /** Only needed when Core runs in a non-default runtime directory. */
+  runtimeDir?: string;
   principalId: string;
   displayName?: string;
   clientName?: string;
+}
+
+function normalizeRuntimePath(value: string): string {
+  return value.trim().replace(/[\\/]+$/, "").replace(/\\/g, "/");
+}
+
+/**
+ * Library-first configs omit the runtime directory so users only supply the
+ * library they own. When the desktop is connected to a Core on a custom
+ * runtime, the generated config must pin that runtime to reach the same Core.
+ */
+export function needsExplicitRuntimeDir(
+  activeRuntimeDir?: string,
+  defaultRuntimeDir?: string,
+): boolean {
+  const active = (activeRuntimeDir ?? "").trim();
+  if (!active) return false;
+  const fallback = (defaultRuntimeDir ?? "").trim();
+  if (!fallback) return true;
+  return normalizeRuntimePath(active) !== normalizeRuntimePath(fallback);
 }
 
 export interface McpServerEntry {
@@ -110,9 +133,11 @@ export function suggestAgentName(
 
 export function buildMcpServerEntry(input: McpServerEntryInput): McpServerEntry {
   const env: Record<string, string> = {
-    SHIORI_RUNTIME_DIR: input.runtimeDir.trim(),
-    SHIORI_PRINCIPAL_ID: input.principalId.trim(),
+    SHIORI_LIBRARY_DIR: input.libraryDir.trim(),
   };
+  const runtimeDir = input.runtimeDir?.trim();
+  if (runtimeDir) env.SHIORI_RUNTIME_DIR = runtimeDir;
+  env.SHIORI_PRINCIPAL_ID = input.principalId.trim();
   const displayName = input.displayName?.trim();
   if (displayName) env.SHIORI_PRINCIPAL_DISPLAY_NAME = displayName;
   const clientName = input.clientName?.trim();

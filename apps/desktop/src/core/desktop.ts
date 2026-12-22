@@ -107,6 +107,9 @@ function normalizeDesktopInfo(value: unknown): DesktopInfo {
     text(raw.default_library_dir) ??
     text(raw.library_parent);
   if (parent) info.default_library_parent = parent;
+  const defaultRuntimeDir =
+    text(raw.default_runtime_dir) ?? text(raw.defaultRuntimeDir);
+  if (defaultRuntimeDir) info.default_runtime_dir = defaultRuntimeDir;
   const configDir = text(raw.config_dir) ?? text(raw.configDir);
   if (configDir) info.config_dir = configDir;
   const configPath = text(raw.config_path) ?? text(raw.configPath);

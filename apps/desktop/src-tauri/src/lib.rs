@@ -194,6 +194,7 @@ struct DesktopInfo {
     mcp_bin_exists: bool,
     mcp_bin_source: &'static str,
     default_library_parent: String,
+    default_runtime_dir: String,
     config_path: String,
     config_dir: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -470,6 +471,7 @@ async fn desktop_info(
         mcp_bin_exists,
         mcp_bin_source,
         default_library_parent: display_path(&default_library_parent),
+        default_runtime_dir: display_path(&default_runtime_dir()),
         config_path: display_path(&config_path),
         config_dir,
         home_dir: home.map(|path| display_path(&path)),
@@ -1656,6 +1658,12 @@ fn default_runtime_dir() -> PathBuf {
         // SAFETY: `getuid` only reads a process attribute and has no
         // preconditions.
         let uid = unsafe { libc::getuid() };
+        // Prefer the user's login runtime dir when the environment omits
+        // XDG_RUNTIME_DIR, so the desktop, CLI and MCP still share one Core.
+        let run_user = PathBuf::from(format!("/run/user/{uid}"));
+        if run_user.is_dir() {
+            return run_user.join("shiori");
+        }
         PathBuf::from("/tmp").join(format!("shiori-{uid}"))
     }
     #[cfg(windows)]

@@ -1916,6 +1916,7 @@ export interface DesktopInfo {
   mcp_bin_exists?: boolean;
   mcp_bin_source?: string;
   default_library_parent?: string;
+  default_runtime_dir?: string;
   config_dir?: string;
   config_path?: string;
   home_dir?: string;

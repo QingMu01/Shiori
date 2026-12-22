@@ -12,6 +12,7 @@ use shiori_api::{
 fn run_mcp_without_env(envs: &[(&str, &str)]) -> std::process::Output {
     let mut command = Command::new(sibling_bin("shiori-mcp"));
     command
+        .env_remove("SHIORI_LIBRARY_DIR")
         .env_remove("SHIORI_RUNTIME_DIR")
         .env_remove("SHIORI_SESSION_TOKEN");
     for (key, value) in envs {
@@ -333,6 +334,7 @@ fn runtime_dir_cli_argument_overrides_environment() {
     let mut child = Command::new(sibling_bin("shiori-mcp"))
         .arg("--runtime-dir")
         .arg(&fixture.runtime)
+        .env_remove("SHIORI_LIBRARY_DIR")
         .env("SHIORI_RUNTIME_DIR", &bad_runtime)
         .env("SHIORI_SESSION_TOKEN", &session.token)
         .stdin(Stdio::piped())

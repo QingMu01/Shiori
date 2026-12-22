@@ -493,9 +493,26 @@ pub struct McpClient {
     next_id: u64,
 }
 
+pub fn clear_mcp_env(command: &mut Command) {
+    for key in [
+        "SHIORI_LIBRARY_DIR",
+        "SHIORI_RUNTIME_DIR",
+        "SHIORI_SESSION_TOKEN",
+        "SHIORI_CORE_BIN",
+        "SHIORI_PRINCIPAL_KIND",
+        "SHIORI_PRINCIPAL_ID",
+        "SHIORI_PRINCIPAL_DISPLAY_NAME",
+        "SHIORI_ADAPTER",
+        "SHIORI_CLIENT_NAME",
+    ] {
+        command.env_remove(key);
+    }
+}
+
 impl McpClient {
     pub fn start(runtime: &Path, token: &str) -> Self {
         let mut command = Command::new(sibling_bin("shiori-mcp"));
+        clear_mcp_env(&mut command);
         command
             .env("SHIORI_RUNTIME_DIR", runtime)
             .env("SHIORI_SESSION_TOKEN", token)
@@ -515,6 +532,7 @@ impl McpClient {
 
     pub fn start_with_args(runtime: &Path, token: &str, args: &[&str]) -> Self {
         let mut command = Command::new(sibling_bin("shiori-mcp"));
+        clear_mcp_env(&mut command);
         command
             .args(args)
             .env("SHIORI_RUNTIME_DIR", runtime)
@@ -536,9 +554,32 @@ impl McpClient {
     /// Starts without SHIORI_SESSION_TOKEN; callers supply auto-session env.
     pub fn start_with_env(runtime: &Path, envs: &[(&str, &str)]) -> Self {
         let mut command = Command::new(sibling_bin("shiori-mcp"));
+        clear_mcp_env(&mut command);
         command
-            .env_remove("SHIORI_SESSION_TOKEN")
             .env("SHIORI_RUNTIME_DIR", runtime)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().expect("spawn shiori-mcp");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+            next_id: 1,
+        }
+    }
+
+    /// Starts in library-first mode with no runtime directory configured.
+    pub fn start_with_library(library: &Path, envs: &[(&str, &str)]) -> Self {
+        let mut command = Command::new(sibling_bin("shiori-mcp"));
+        clear_mcp_env(&mut command);
+        command
+            .env("SHIORI_LIBRARY_DIR", library)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

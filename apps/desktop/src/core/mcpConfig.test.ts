@@ -11,13 +11,14 @@ import {
   findMcpClientPreset,
   maskTokenInConfig,
   mergeMcpConfigJson,
+  needsExplicitRuntimeDir,
   suggestAgentName,
   suggestPrincipalId,
 } from "./mcpConfig.ts";
 
 const input = {
   mcpBin: "/opt/shiori/bin/shiori-mcp",
-  runtimeDir: "/run/user/1000/shiori",
+  libraryDir: "/home/user/Shiori/Assets",
   principalId: "agent-helper",
   displayName: "素材助手",
   clientName: "DSH",
@@ -40,7 +41,7 @@ test("server entries carry exact env keys and never a session token", () => {
     command: "/opt/shiori/bin/shiori-mcp",
     args: [],
     env: {
-      SHIORI_RUNTIME_DIR: "/run/user/1000/shiori",
+      SHIORI_LIBRARY_DIR: "/home/user/Shiori/Assets",
       SHIORI_PRINCIPAL_ID: "agent-helper",
       SHIORI_PRINCIPAL_DISPLAY_NAME: "素材助手",
       SHIORI_CLIENT_NAME: "DSH",
@@ -50,10 +51,10 @@ test("server entries carry exact env keys and never a session token", () => {
   assert.equal("SHIORI_SESSION_TOKEN" in entry.env, false);
   const minimal = buildMcpServerEntry({
     mcpBin: "C:\\Program Files\\Shiori\\shiori-mcp.exe",
-    runtimeDir: "C:\\Users\\me\\AppData\\Local\\Shiori\\runtime",
+    libraryDir: "C:\\Users\\me\\Documents\\Shiori\\Assets",
     principalId: "agent-a",
   });
-  assert.deepEqual(Object.keys(minimal.env), ["SHIORI_RUNTIME_DIR", "SHIORI_PRINCIPAL_ID", "SHIORI_ADAPTER"]);
+  assert.deepEqual(Object.keys(minimal.env), ["SHIORI_LIBRARY_DIR", "SHIORI_PRINCIPAL_ID", "SHIORI_ADAPTER"]);
   assert.equal(minimal.command, "C:\\Program Files\\Shiori\\shiori-mcp.exe");
 });
 
@@ -70,10 +71,11 @@ test("config documents are pretty mcpServers JSON without tokens", () => {
 
 test("install command prefixes env and never includes a token", () => {
   const command = buildMcpInstallCommand(input);
-  assert.match(command, /^SHIORI_RUNTIME_DIR='\/run\/user\/1000\/shiori' /);
+  assert.match(command, /^SHIORI_LIBRARY_DIR='\/home\/user\/Shiori\/Assets' /);
   assert.match(command, /SHIORI_ADAPTER='mcp'/);
   assert.match(command, /'\/opt\/shiori\/bin\/shiori-mcp'$/);
   assert.equal(command.includes("SHIORI_SESSION_TOKEN"), false);
+  assert.equal(command.includes("SHIORI_RUNTIME_DIR"), false);
   const quoted = buildMcpInstallCommand({ ...input, displayName: "O'Reilly" });
   assert.match(quoted, /SHIORI_PRINCIPAL_DISPLAY_NAME='O'\\''Reilly'/);
 });
@@ -105,6 +107,23 @@ test("HTTP server entries carry url and bearer header and can be masked in previ
   assert.equal(parsed.mcpServers.other.type, undefined);
   assert.equal(parsed.mcpServers.shiori.type, "http");
   assert.equal(parsed.mcpServers.shiori.url, entry.url);
+});
+
+test("explicit runtime is only added for custom desktop runtime directories", () => {
+  assert.equal(needsExplicitRuntimeDir("/run/user/1000/shiori", "/run/user/1000/shiori"), false);
+  assert.equal(needsExplicitRuntimeDir("/run/user/1000/shiori/", "/run/user/1000/shiori"), false);
+  assert.equal(needsExplicitRuntimeDir("/custom/runtime", "/run/user/1000/shiori"), true);
+  assert.equal(needsExplicitRuntimeDir("", "/run/user/1000/shiori"), false);
+  assert.equal(needsExplicitRuntimeDir("/custom/runtime", ""), true);
+  const entry = buildMcpServerEntry({ ...input, runtimeDir: "/custom/runtime" });
+  assert.deepEqual(entry.env, {
+    SHIORI_LIBRARY_DIR: "/home/user/Shiori/Assets",
+    SHIORI_RUNTIME_DIR: "/custom/runtime",
+    SHIORI_PRINCIPAL_ID: "agent-helper",
+    SHIORI_PRINCIPAL_DISPLAY_NAME: "素材助手",
+    SHIORI_CLIENT_NAME: "DSH",
+    SHIORI_ADAPTER: "mcp",
+  });
 });
 
 test("principal id suggestion is readable, stable and unique", () => {

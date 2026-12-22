@@ -213,6 +213,7 @@ fn spawn_endpoint(
             &ready_text,
         ])
         .env_remove("SHIORI_SESSION_TOKEN")
+        .env_remove("SHIORI_LIBRARY_DIR")
         .env_remove("SHIORI_PRINCIPAL_DISPLAY_NAME")
         .env_remove("SHIORI_CLIENT_NAME")
         .env("SHIORI_PRINCIPAL_KIND", "ai")

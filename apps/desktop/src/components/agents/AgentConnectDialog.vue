@@ -23,6 +23,7 @@ import {
   buildMcpServerEntry,
   findMcpClientPreset,
   maskTokenInConfig,
+  needsExplicitRuntimeDir,
   suggestAgentName,
   suggestPrincipalId,
   type McpClientPreset,
@@ -41,7 +42,7 @@ import type {
   McpHttpEndpoint,
   McpTransport,
 } from "../../core/types.ts";
-import { connection } from "../../stores/connection.ts";
+import { connection, libraryPath } from "../../stores/connection.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
 import { preferences, upsertAgentProfile } from "../../stores/preferences.ts";
 
@@ -98,9 +99,16 @@ const preset = computed<McpClientPreset>(
   () => findMcpClientPreset(presetId.value) ?? MCP_CLIENT_PRESETS[MCP_CLIENT_PRESETS.length - 1],
 );
 const runtimeDir = computed(() => connection.runtimeDir.trim());
+const libraryDir = computed(() => libraryPath.value.trim());
+const explicitRuntimeDir = computed(() =>
+  needsExplicitRuntimeDir(runtimeDir.value, info.value?.default_runtime_dir)
+    ? runtimeDir.value
+    : "",
+);
 const configInput = computed(() => ({
   mcpBin: mcpBin.value.trim(),
-  runtimeDir: runtimeDir.value,
+  libraryDir: libraryDir.value,
+  runtimeDir: explicitRuntimeDir.value,
   principalId: principalId.value,
   displayName: name.value.trim() || savedProfile.value?.name || "",
   clientName: preset.value.id,
@@ -131,7 +139,7 @@ const currentEntry = computed<McpServerConfigEntry | null>(() => {
 });
 const configReady = computed(() => {
   if (transport.value === "http") return httpEndpoint.value !== null;
-  return Boolean(configInput.value.mcpBin && configInput.value.runtimeDir && configInput.value.principalId);
+  return Boolean(configInput.value.mcpBin && configInput.value.libraryDir && configInput.value.principalId);
 });
 const installPreviewText = computed(() => {
   const preview = installPreview.value;
@@ -244,7 +252,7 @@ async function loadDesktopInfo(): Promise<void> {
   infoError.value = null;
   if (!isDesktopAvailable()) {
     infoError.value = desktopUnavailableError(
-      "当前环境不能读取桌面信息；请手动填写 MCP 程序路径，并确认已粘贴运行时目录。",
+      "当前环境不能读取桌面信息；请手动填写 MCP 程序路径，并确认已连接素材库。",
     );
     return;
   }
@@ -342,7 +350,7 @@ async function startHttpService(): Promise<void> {
     return;
   }
   if (!runtimeDir.value) {
-    httpError.value = desktopUnavailableError("尚未连接素材库，缺少运行时目录。");
+    httpError.value = desktopUnavailableError("尚未连接素材库。");
     return;
   }
   httpBusy.value = true;
@@ -615,9 +623,9 @@ async function installConfirmed(): Promise<void> {
 
           <template v-if="transport === 'stdio'">
             <div class="rounded-box border border-base-300 p-2 text-xs">
-              <span class="text-base-content/60">运行时目录：</span>
-              <span v-if="runtimeDir" class="break-all font-mono">{{ runtimeDir }}</span>
-              <span v-else class="text-warning">尚未连接素材库，缺少运行时目录</span>
+              <span class="text-base-content/60">素材库目录：</span>
+              <span v-if="libraryDir" class="break-all font-mono">{{ libraryDir }}</span>
+              <span v-else class="text-warning">尚未连接素材库</span>
             </div>
 
             <div v-if="infoLoading" class="flex items-center gap-2 text-xs text-base-content/60">
