@@ -39,12 +39,12 @@ export async function refreshAttention(): Promise<void> {
   attention.error = null;
   try {
     const [approvals, failedJobs, partialJobs] = await Promise.all([
-      api.adminApprovalList({ status: "pending", limit: 100 }),
+      api.adminApprovalList({ status: "pending", limit: 200 }),
       api.jobsList({ status: "failed", limit: 100 }),
       api.jobsList({ status: "partial", limit: 100 }),
     ]);
     if (current !== sequence || !connection.server) return;
-    const pending = Math.min(approvals.approvals.length, 100);
+    const pending = Math.min(approvals.approvals.length, 200);
     const failed = Math.min(failedJobs.jobs.length + partialJobs.jobs.length, 200);
     attention.pendingApprovals = pending;
     attention.failedJobs = failed;

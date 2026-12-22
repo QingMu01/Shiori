@@ -71,7 +71,10 @@ const assetTitles = ref<Record<string, { title?: string }>>({});
 // Pending list
 const pendingItems = ref<PendingItem[]>([]);
 const pendingFailed = ref<ApprovalView[]>([]);
+const pendingNextCursor = ref<string | undefined>(undefined);
+const pendingHasMore = ref(false);
 const pendingLoading = ref(false);
+const pendingMoreLoading = ref(false);
 const pendingError = ref<ApiError | null>(null);
 let pendingSeq = 0;
 
@@ -197,12 +200,23 @@ async function loadApprovalSessions(): Promise<void> {
   }
 }
 
-async function loadPending(): Promise<void> {
+async function loadPending(reset = true): Promise<void> {
+  if (!reset && (pendingMoreLoading.value || !pendingHasMore.value || !pendingNextCursor.value)) {
+    return;
+  }
   const current = ++pendingSeq;
-  pendingLoading.value = true;
-  pendingError.value = null;
+  if (reset) {
+    pendingLoading.value = true;
+    pendingError.value = null;
+  } else {
+    pendingMoreLoading.value = true;
+  }
   try {
-    const result = await api.adminApprovalList({ status: "pending", limit: 50 });
+    const result = await api.adminApprovalList({
+      status: "pending",
+      limit: 50,
+      ...(reset ? {} : { cursor: pendingNextCursor.value }),
+    });
     if (current !== pendingSeq) return;
     const fetched = await mapLimit(result.approvals, 6, async (summary) => {
       try {
@@ -213,15 +227,28 @@ async function loadPending(): Promise<void> {
       }
     });
     if (current !== pendingSeq) return;
-    pendingItems.value = fetched;
+    if (reset) {
+      pendingItems.value = fetched;
+    } else {
+      const known = new Set(pendingItems.value.map((item) => item.summary.approval_id));
+      pendingItems.value = [
+        ...pendingItems.value,
+        ...fetched.filter((item) => !known.has(item.summary.approval_id)),
+      ];
+    }
+    pendingNextCursor.value = result.next_cursor;
+    pendingHasMore.value = result.has_more;
     const assetIds = fetched.flatMap((entry) =>
       entry.detail ? collectAssetIds(entry.detail) : [],
     );
     await loadAssetTitles(assetIds);
   } catch (caught) {
-    if (current === pendingSeq) pendingError.value = normalizeError(caught);
+    if (current === pendingSeq && reset) pendingError.value = normalizeError(caught);
   } finally {
-    if (current === pendingSeq) pendingLoading.value = false;
+    if (current === pendingSeq) {
+      pendingLoading.value = false;
+      pendingMoreLoading.value = false;
+    }
   }
 }
 
@@ -709,12 +736,26 @@ function cardRevoke(approval: ApprovalView | null | undefined, reason?: string):
               </div>
               <ErrorNotice :error="entry.error" title="读取审批详情失败" compact />
               <div>
-                <button type="button" class="btn btn-ghost btn-xs" @click="loadPending">
+                <button type="button" class="btn btn-ghost btn-xs" @click="loadPending()">
                   重试读取
                 </button>
               </div>
             </div>
           </section>
+        </div>
+        <div
+          v-if="pendingHasMore && pendingCards.length > 0"
+          class="flex justify-center"
+        >
+          <button
+            type="button"
+            class="btn btn-outline btn-sm"
+            :disabled="pendingMoreLoading"
+            @click="loadPending(false)"
+          >
+            <span v-if="pendingMoreLoading" class="loading loading-spinner loading-xs"></span>
+            {{ pendingMoreLoading ? "加载中…" : "加载更多待审批" }}
+          </button>
         </div>
       </template>
 

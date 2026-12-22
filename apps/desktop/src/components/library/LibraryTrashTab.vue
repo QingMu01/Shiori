@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, onMounted, ref, watch } from "vue";
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
 
 import Badge from "../Badge.vue";
 import EmptyState from "../EmptyState.vue";
@@ -37,6 +37,8 @@ const conflictBusy = ref(false);
 const conflictError = ref<ApiError | null>(null);
 
 const selectedSet = computed(() => new Set(selectedIds.value));
+const now = ref(Date.now());
+let countdownTimer: ReturnType<typeof setInterval> | null = null;
 const allSelected = computed(
   () => items.value.length > 0 && items.value.every((item) => selectedSet.value.has(item.asset_id)),
 );
@@ -234,7 +236,18 @@ let activatedOnce = false;
 
 onMounted(() => {
   active.value = true;
+  now.value = Date.now();
+  countdownTimer = setInterval(() => {
+    now.value = Date.now();
+  }, 60_000);
   void reload();
+});
+
+onBeforeUnmount(() => {
+  if (countdownTimer !== null) {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
+  }
 });
 
 onActivated(() => {
@@ -420,7 +433,7 @@ watch(
                     class="whitespace-nowrap text-xs"
                     :title="`预计 ${formatTime(item.purge_after)} 清除`"
                   >
-                    {{ formatTrashCountdown(item.purge_after) }}
+                    {{ formatTrashCountdown(item.purge_after, now) }}
                   </td>
                   <td class="text-right">
                     <button

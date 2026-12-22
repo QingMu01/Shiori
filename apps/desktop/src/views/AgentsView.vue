@@ -188,8 +188,8 @@ function unknownRootIds(group: AgentSessionGroup): string[] {
   return group.output_root_ids.filter((rootId) => !known.has(rootId));
 }
 
-function nonRevokedSessions(group: AgentSessionGroup): SessionInfo[] {
-  return group.sessions.filter((session) => session.status !== "revoked");
+function activeSessions(group: AgentSessionGroup): SessionInfo[] {
+  return group.sessions.filter((session) => session.status === "active");
 }
 
 function quotaText(quota: SessionInfo["quota"]): string {
@@ -389,7 +389,7 @@ async function onRootToggle(
 }
 
 async function revokeGroup(group: AgentSessionGroup): Promise<void> {
-  const targets = nonRevokedSessions(group);
+  const targets = activeSessions(group);
   if (targets.length === 0 || busyGroups.has(group.key)) return;
   busyGroups.add(group.key);
   delete cardErrors[group.key];
@@ -717,7 +717,7 @@ async function confirmRevokeSession(): Promise<void> {
 
             <div class="flex flex-wrap items-center gap-2">
               <button
-                v-if="nonRevokedSessions(group).length > 0"
+                v-if="group.active_count > 0"
                 type="button"
                 class="btn btn-outline btn-error btn-xs"
                 :disabled="busyGroups.has(group.key)"
@@ -945,7 +945,7 @@ async function confirmRevokeSession(): Promise<void> {
       title="撤销连接"
       :message="
         revokeGroupTarget
-          ? `撤销「${displayName(revokeGroupTarget)}」当前所有有效会话后，权限会重置为只读；下一次 AI 调用会自动打开新的只读会话。若要彻底断开，请在 AI 客户端中移除对应的 MCP 配置。确定撤销 ${nonRevokedSessions(revokeGroupTarget).length} 个连接吗？`
+          ? `撤销「${displayName(revokeGroupTarget)}」当前所有有效会话后，权限会重置为只读；下一次 AI 调用会自动打开新的只读会话。若要彻底断开，请在 AI 客户端中移除对应的 MCP 配置。确定撤销 ${activeSessions(revokeGroupTarget).length} 个连接吗？`
           : ''
       "
       confirm-label="撤销连接"

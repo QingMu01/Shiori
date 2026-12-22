@@ -25,9 +25,18 @@ export const outputRoots = reactive<OutputRootsState>({
 
 let sequence = 0;
 
+/** Drops library-scoped data when the window switches to another library. */
+export function resetOutputRoots(): void {
+  sequence += 1;
+  outputRoots.items = [];
+  outputRoots.loading = false;
+  outputRoots.loaded = false;
+  outputRoots.error = null;
+}
+
 export async function loadOutputRoots(force = false): Promise<void> {
-  if (outputRoots.loading) return;
-  if (outputRoots.loaded && !force) return;
+  if (!force && outputRoots.loading) return;
+  if (!force && outputRoots.loaded) return;
   const current = ++sequence;
   outputRoots.loading = true;
   outputRoots.error = null;
@@ -37,7 +46,12 @@ export async function loadOutputRoots(force = false): Promise<void> {
     outputRoots.items = result.roots;
     outputRoots.loaded = true;
   } catch (caught) {
-    if (current === sequence) outputRoots.error = normalizeError(caught);
+    if (current !== sequence) return;
+    outputRoots.error = normalizeError(caught);
+    if (force) {
+      outputRoots.items = [];
+      outputRoots.loaded = false;
+    }
   } finally {
     if (current === sequence) outputRoots.loading = false;
   }

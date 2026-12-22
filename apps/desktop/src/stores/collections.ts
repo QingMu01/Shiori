@@ -22,25 +22,46 @@ export const collections = reactive<CollectionsState>({
 });
 
 let inFlight: Promise<void> | null = null;
+let sequence = 0;
+
+/** Drops library-scoped data when the window switches to another library. */
+export function resetCollections(): void {
+  sequence += 1;
+  inFlight = null;
+  collections.items = [];
+  collections.loading = false;
+  collections.loaded = false;
+  collections.error = null;
+}
 
 export function loadCollections(force = false): Promise<void> {
-  if (inFlight) return inFlight;
-  if (collections.loaded && !force) return Promise.resolve();
+  if (!force && inFlight) return inFlight;
+  if (!force && collections.loaded) return Promise.resolve();
+  const current = ++sequence;
   collections.loading = true;
   collections.error = null;
-  inFlight = (async () => {
+  const run = (async () => {
     try {
       const result = await api.collectionsList();
+      if (current !== sequence) return;
       collections.items = result.collections;
       collections.loaded = true;
     } catch (error) {
+      if (current !== sequence) return;
       collections.error = normalizeError(error);
+      if (force) {
+        collections.items = [];
+        collections.loaded = false;
+      }
     } finally {
-      collections.loading = false;
-      inFlight = null;
+      if (current === sequence) {
+        collections.loading = false;
+        inFlight = null;
+      }
     }
   })();
-  return inFlight;
+  inFlight = run;
+  return run;
 }
 
 export function collectionName(collectionId: string): string {
