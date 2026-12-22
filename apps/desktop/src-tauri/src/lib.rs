@@ -8,6 +8,16 @@
 //! detached child process on explicit human request; that process owns the
 //! library and the window still reaches it only through the admin endpoint.
 
+mod dialogs;
+mod fsutil;
+mod library;
+mod mcp;
+mod preferences;
+#[cfg(test)]
+mod test_support;
+mod timeutil;
+mod upload;
+
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
@@ -19,8 +29,10 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 use shiori_api::{AdminServerInfo, ApiClient, ApiError, ClientError, ErrorCode};
-use tauri::State;
 use tauri::async_runtime::spawn_blocking;
+use tauri::{Emitter, Manager, State};
+
+use crate::preferences::{Preferences, PreferencesStore};
 
 /// Methods the WebView may relay, mirrored by `src/core/methods.ts` (a unit
 /// test keeps both lists identical). Shutdown and unexposed upload commands are
@@ -113,6 +125,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "admin.backup.restore",
     "admin.maintenance.rebuild_index",
     "admin.jobs.diagnose",
+    "admin.trash.list",
 ];
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -124,12 +137,24 @@ const LOCK_RELEASE_RETRY_DELAY: Duration = Duration::from_millis(300);
 const LOG_TAIL_BYTES: u64 = 2048;
 
 /// The only state the shell keeps: which runtime directory the window is
-/// attached to and a lock serializing lifecycle changes. Everything else lives
-/// in Core or in the WebView's view state.
-#[derive(Clone, Default)]
+/// attached to, a lock serializing lifecycle changes, and the local
+/// preferences store. Everything else lives in Core or in the WebView's view
+/// state.
+#[derive(Clone)]
 struct CoreState {
     runtime_dir: Arc<RwLock<Option<PathBuf>>>,
     lifecycle: Arc<Mutex<()>>,
+    preferences: Arc<PreferencesStore>,
+}
+
+impl CoreState {
+    fn new(preferences: PreferencesStore) -> Self {
+        Self {
+            runtime_dir: Arc::new(RwLock::new(None)),
+            lifecycle: Arc::new(Mutex::new(())),
+            preferences: Arc::new(preferences),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -152,6 +177,20 @@ struct StopResult {
     already_stopped: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct DesktopInfo {
+    version: &'static str,
+    platform: &'static str,
+    mcp_bin: String,
+    mcp_bin_exists: bool,
+    mcp_bin_source: &'static str,
+    default_library_parent: String,
+    config_path: String,
+    config_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home_dir: Option<String>,
+}
+
 #[tauri::command]
 async fn core_connect(
     runtime_dir: Option<String>,
@@ -159,11 +198,21 @@ async fn core_connect(
 ) -> Result<ConnectResult, ApiError> {
     let dir = resolve_runtime_dir(runtime_dir.as_deref());
     let probe = dir.clone();
+    let preferences = state.preferences.clone();
+    let runtime_text = dir.display().to_string();
     // A fresh connection per call keeps the blocking socket I/O off the main
     // thread and never shares one stream between tasks.
-    let server = spawn_blocking(move || probe_core(&probe).map_err(transport_error))
-        .await
-        .unwrap_or_else(|error| Err(worker_error("connect to Core", error)))?;
+    let server = spawn_blocking(move || {
+        let server = probe_core(&probe).map_err(transport_error)?;
+        if !server.library_path.trim().is_empty() {
+            let _ = preferences.record_library(&server.library_path, &runtime_text);
+        } else {
+            let _ = preferences.record_runtime(&runtime_text);
+        }
+        Ok(server)
+    })
+    .await
+    .unwrap_or_else(|error| Err(worker_error("connect to Core", error)))?;
     *write_lock(state.runtime_dir.as_ref()) = Some(dir.clone());
     Ok(ConnectResult {
         runtime_dir: dir.display().to_string(),
@@ -187,9 +236,12 @@ async fn core_start(
 ) -> Result<StartResult, ApiError> {
     let lifecycle = state.lifecycle.clone();
     let runtime_state = state.runtime_dir.clone();
+    let preferences = state.preferences.clone();
     spawn_blocking(move || {
         let _guard = lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
-        start_core_blocking(&library_dir, runtime_dir.as_deref(), &runtime_state)
+        let result = start_core_blocking(&library_dir, runtime_dir.as_deref(), &runtime_state)?;
+        let _ = preferences.record_library(&result.library_dir, &result.runtime_dir);
+        Ok(result)
     })
     .await
     .unwrap_or_else(|error| Err(worker_error("start Core", error)))
@@ -221,13 +273,16 @@ async fn core_restart(
 ) -> Result<StartResult, ApiError> {
     let lifecycle = state.lifecycle.clone();
     let runtime_state = state.runtime_dir.clone();
+    let preferences = state.preferences.clone();
     spawn_blocking(move || {
         let _guard = lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
-        restart_core_blocking(
+        let result = restart_core_blocking(
             library_dir.as_deref(),
             runtime_dir.as_deref(),
             &runtime_state,
-        )
+        )?;
+        let _ = preferences.record_library(&result.library_dir, &result.runtime_dir);
+        Ok(result)
     })
     .await
     .unwrap_or_else(|error| Err(worker_error("restart Core", error)))
@@ -283,6 +338,195 @@ async fn core_events(
         params["limit"] = Value::from(limit);
     }
     core_request("events.read".to_string(), params, None, state).await
+}
+
+#[tauri::command]
+async fn desktop_pick_directory(
+    app: tauri::AppHandle,
+    title: Option<String>,
+    start_dir: Option<String>,
+) -> Result<Option<String>, ApiError> {
+    dialogs::pick_directory(app, title, start_dir).await
+}
+
+#[tauri::command]
+async fn desktop_pick_files(
+    app: tauri::AppHandle,
+    title: Option<String>,
+    extensions: Option<Vec<String>>,
+) -> Result<Vec<String>, ApiError> {
+    dialogs::pick_files(app, title, extensions).await
+}
+
+#[tauri::command]
+async fn desktop_pick_file(
+    app: tauri::AppHandle,
+    title: Option<String>,
+    extensions: Option<Vec<String>>,
+) -> Result<Option<String>, ApiError> {
+    dialogs::pick_file(app, title, extensions).await
+}
+
+#[tauri::command]
+async fn desktop_save_text_file(
+    app: tauri::AppHandle,
+    default_name: String,
+    contents: String,
+    extensions: Option<Vec<String>>,
+) -> Result<Option<String>, ApiError> {
+    dialogs::save_text_file(app, default_name, contents, extensions).await
+}
+
+#[tauri::command]
+async fn desktop_preferences_get(state: State<'_, CoreState>) -> Result<Preferences, ApiError> {
+    let store = state.preferences.clone();
+    spawn_blocking(move || store.load())
+        .await
+        .map_err(|error| worker_error("load preferences", error))
+}
+
+#[tauri::command]
+async fn desktop_preferences_save(
+    preferences: Preferences,
+    state: State<'_, CoreState>,
+) -> Result<Preferences, ApiError> {
+    let store = state.preferences.clone();
+    spawn_blocking(move || store.save(&preferences))
+        .await
+        .map_err(|error| worker_error("save preferences", error))?
+}
+
+#[tauri::command]
+async fn desktop_info(
+    app: tauri::AppHandle,
+    state: State<'_, CoreState>,
+) -> Result<DesktopInfo, ApiError> {
+    let config_path = state.preferences.path().to_path_buf();
+    let config_dir = config_path
+        .parent()
+        .map(display_path)
+        .unwrap_or_else(|| display_path(&config_path));
+    let current_exe = std::env::current_exe().ok();
+    let env_override = std::env::var_os("SHIORI_MCP_BIN")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let (mcp_bin, mcp_bin_source, mcp_bin_exists) =
+        mcp::resolve_mcp_binary(current_exe.as_deref(), env_override.as_deref());
+    let home = app
+        .path()
+        .home_dir()
+        .ok()
+        .filter(|path| !path.as_os_str().is_empty());
+    let document = app
+        .path()
+        .document_dir()
+        .ok()
+        .filter(|path| !path.as_os_str().is_empty());
+    let default_library_parent =
+        mcp::default_library_parent(document, home.clone(), std::env::temp_dir());
+    Ok(DesktopInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        platform: if cfg!(windows) { "windows" } else { "linux" },
+        mcp_bin: display_path(&mcp_bin),
+        mcp_bin_exists,
+        mcp_bin_source,
+        default_library_parent: display_path(&default_library_parent),
+        config_path: display_path(&config_path),
+        config_dir,
+        home_dir: home.map(|path| display_path(&path)),
+    })
+}
+
+async fn library_lifecycle(
+    path: String,
+    create: bool,
+    state: State<'_, CoreState>,
+) -> Result<StartResult, ApiError> {
+    let lifecycle = state.lifecycle.clone();
+    let runtime_state = state.runtime_dir.clone();
+    let preferences = state.preferences.clone();
+    spawn_blocking(move || {
+        let _guard = lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+        let library_path = if create {
+            library::preflight_create_library(&path)?
+        } else {
+            library::preflight_open_library(&path)?
+        };
+        let library_text = display_path(&library_path);
+        let result = start_core_blocking(&library_text, None, &runtime_state)?;
+        let _ = preferences.record_library(&result.library_dir, &result.runtime_dir);
+        Ok(result)
+    })
+    .await
+    .unwrap_or_else(|error| Err(worker_error("open library", error)))
+}
+
+#[tauri::command]
+async fn library_open(path: String, state: State<'_, CoreState>) -> Result<StartResult, ApiError> {
+    library_lifecycle(path, false, state).await
+}
+
+#[tauri::command]
+async fn library_create(
+    path: String,
+    state: State<'_, CoreState>,
+) -> Result<StartResult, ApiError> {
+    library_lifecycle(path, true, state).await
+}
+
+#[tauri::command]
+async fn import_upload_prepare(
+    app: tauri::AppHandle,
+    paths: Vec<String>,
+    target_placement: Option<Value>,
+    state: State<'_, CoreState>,
+) -> Result<upload::ImportUploadResult, ApiError> {
+    let Some(dir) = read_copy(state.runtime_dir.as_ref()) else {
+        return Err(ApiError::new(
+            ErrorCode::Unauthenticated,
+            "not connected to a Core runtime",
+        )
+        .with_detail("reason", "not_connected"));
+    };
+    let placement = upload::parse_upload_placement(target_placement.as_ref())?;
+    spawn_blocking(move || {
+        upload::upload_prepare_blocking(&dir, &paths, placement, |progress| {
+            let _ = app.emit("import-upload-progress", progress);
+        })
+    })
+    .await
+    .unwrap_or_else(|error| Err(worker_error("prepare import upload", error)))
+}
+
+#[tauri::command]
+async fn import_upload_cancel(
+    upload_id: String,
+    state: State<'_, CoreState>,
+) -> Result<(), ApiError> {
+    let Some(dir) = read_copy(state.runtime_dir.as_ref()) else {
+        return Err(ApiError::new(
+            ErrorCode::Unauthenticated,
+            "not connected to a Core runtime",
+        )
+        .with_detail("reason", "not_connected"));
+    };
+    spawn_blocking(move || upload::upload_cancel_blocking(&dir, &upload_id))
+        .await
+        .unwrap_or_else(|error| Err(worker_error("cancel import upload", error)))
+}
+
+#[tauri::command]
+async fn mcp_config_install(
+    config_path: String,
+    entry: Value,
+) -> Result<mcp::McpConfigInstallResult, ApiError> {
+    spawn_blocking(move || {
+        let path = PathBuf::from(config_path.trim());
+        let timestamp = timeutil::now_unix_seconds();
+        mcp::install_mcp_config_at(&path, &entry, timestamp)
+    })
+    .await
+    .unwrap_or_else(|error| Err(worker_error("install MCP config", error)))
 }
 
 fn call_core(
@@ -1096,11 +1340,11 @@ fn already_running_error(runtime: &Path, info: &AdminServerInfo) -> ApiError {
     .with_detail("library_path", info.library_path.clone())
 }
 
-fn internal_error(reason: &str, message: impl Into<String>) -> ApiError {
+pub(crate) fn internal_error(reason: &str, message: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::Internal, message).with_detail("reason", reason)
 }
 
-fn invalid_request(reason: &str, field: &str, message: impl Into<String>) -> ApiError {
+pub(crate) fn invalid_request(reason: &str, field: &str, message: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::InvalidRequest, message)
         .with_detail("field", field)
         .with_detail("reason", reason)
@@ -1183,7 +1427,7 @@ fn read_log_tail(path: &Path, max_bytes: u64) -> String {
 /// Core's own errors pass through untouched. Only failures below the API
 /// (socket, token file, protocol) become `internal`, tagged so the UI can tell
 /// "Core is unreachable" from a fault inside Core.
-fn transport_error(error: ClientError) -> ApiError {
+pub(crate) fn transport_error(error: ClientError) -> ApiError {
     match error {
         ClientError::Api(api) => api,
         other => ApiError::new(ErrorCode::Internal, other.to_string())
@@ -1197,6 +1441,41 @@ fn worker_error(what: &str, error: impl std::fmt::Display) -> ApiError {
         format!("failed to spawn the task that would {what}: {error}"),
     )
     .with_detail("reason", "worker_failed")
+}
+
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn resolve_app_config_dir(app: &tauri::AppHandle) -> PathBuf {
+    if let Ok(dir) = app.path().app_config_dir()
+        && !dir.as_os_str().is_empty()
+    {
+        return dir;
+    }
+    fallback_app_config_dir()
+}
+
+#[cfg(windows)]
+fn fallback_app_config_dir() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|value| !value.is_empty()) {
+        return PathBuf::from(appdata).join("dev.shiori.desktop");
+    }
+    std::env::temp_dir().join("shiori-desktop-config")
+}
+
+#[cfg(not(windows))]
+fn fallback_app_config_dir() -> PathBuf {
+    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(config_home).join("dev.shiori.desktop");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("dev.shiori.desktop");
+    }
+    std::env::temp_dir().join("shiori-desktop-config")
 }
 
 /// Argument → `SHIORI_RUNTIME_DIR` → platform default, identical to the CLI so
@@ -1252,7 +1531,12 @@ fn read_copy<T: Clone>(lock: &RwLock<T>) -> T {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(CoreState::default())
+        .setup(|app| {
+            let config_dir = resolve_app_config_dir(app.handle());
+            let store = PreferencesStore::new(config_dir.join("settings.json"));
+            app.manage(CoreState::new(store));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             core_connect,
             core_disconnect,
@@ -1260,7 +1544,19 @@ pub fn run() {
             core_stop,
             core_restart,
             core_request,
-            core_events
+            core_events,
+            desktop_pick_directory,
+            desktop_pick_files,
+            desktop_pick_file,
+            desktop_save_text_file,
+            desktop_preferences_get,
+            desktop_preferences_save,
+            desktop_info,
+            library_open,
+            library_create,
+            import_upload_prepare,
+            import_upload_cancel,
+            mcp_config_install
         ])
         .run(tauri::generate_context!())
         .expect("error while running Shiori");
@@ -1509,5 +1805,89 @@ mod tests {
         assert!(!endpoints_present(&runtime));
         drop(_guard);
         std::thread::sleep(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn upload_prepare_and_cancel_roundtrip_with_real_core_binary_when_available() {
+        let Some(binary) = workspace_core_binary() else {
+            eprintln!("skipping upload roundtrip: target/debug/shiori-core is not built");
+            return;
+        };
+        let base = TempDir::new("upload-roundtrip");
+        let library = base.path().join("library");
+        let runtime = base.path().join("runtime");
+        let state = RwLock::new(None);
+
+        struct StopGuard<'a>(&'a RwLock<Option<PathBuf>>);
+        impl Drop for StopGuard<'_> {
+            fn drop(&mut self) {
+                if read_copy(self.0).is_some() {
+                    let _ = stop_core_blocking(self.0);
+                }
+            }
+        }
+
+        let _started =
+            launch_core_with_binary(&library, &runtime, &state, &binary).expect("start Core");
+        let _guard = StopGuard(&state);
+
+        let file = base.path().join("sprite.png");
+        let contents = b"\x89PNG\r\n\x1a\nsynthetic-upload-bytes";
+        fs::write(&file, contents).unwrap();
+        let folder = base.path().join("folder");
+        fs::create_dir_all(folder.join("nested")).unwrap();
+        fs::write(folder.join("nested").join("second.PNG"), b"second").unwrap();
+        fs::write(folder.join("ignored.txt"), b"ignored").unwrap();
+
+        let placement =
+            upload::parse_upload_placement(Some(&serde_json::json!({"path": "/heroes"}))).unwrap();
+        let mut stages = Vec::new();
+        let result = upload::upload_prepare_blocking(
+            &runtime,
+            &[
+                file.to_string_lossy().into_owned(),
+                folder.to_string_lossy().into_owned(),
+            ],
+            placement,
+            |progress| stages.push(progress.stage),
+        )
+        .expect("upload prepare");
+        assert!(!result.upload_id.is_empty());
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(result.files[0].path, "0001-second.PNG");
+        assert_eq!(result.files[0].name, "second.PNG");
+        assert_eq!(result.files[0].size_bytes, 6);
+        assert_eq!(result.files[1].path, "0002-sprite.png");
+        assert_eq!(result.files[1].name, "sprite.png");
+        assert_eq!(result.files[1].size_bytes, contents.len() as u64);
+        assert!(stages.contains(&"creating"));
+        assert!(stages.contains(&"uploading"));
+        assert!(stages.contains(&"sealing"));
+
+        let mut client = ApiClient::connect_admin(&runtime).expect("connect admin");
+        let listed = client
+            .admin_upload_session_list(&shiori_api::ListUploadSessionsParams::default())
+            .expect("list uploads");
+        let session = listed
+            .sessions
+            .iter()
+            .find(|session| session.upload_id == result.upload_id)
+            .expect("sealed session listed");
+        assert_eq!(session.status, shiori_api::UploadSessionStatus::Sealed);
+        assert_eq!(session.session_id, None);
+        assert_eq!(session.target_placement.path, "/heroes");
+
+        upload::upload_cancel_blocking(&runtime, &result.upload_id).expect("cancel upload");
+        upload::upload_cancel_blocking(&runtime, &result.upload_id).expect("cancel idempotent");
+        upload::upload_cancel_blocking(&runtime, "missing-upload").expect("not_found ignored");
+        let listed = client
+            .admin_upload_session_list(&shiori_api::ListUploadSessionsParams::default())
+            .expect("list uploads after cancel");
+        let session = listed
+            .sessions
+            .iter()
+            .find(|session| session.upload_id == result.upload_id)
+            .expect("cancelled session listed");
+        assert_eq!(session.status, shiori_api::UploadSessionStatus::Cancelled);
     }
 }
