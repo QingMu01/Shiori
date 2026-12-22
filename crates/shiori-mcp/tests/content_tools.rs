@@ -102,6 +102,21 @@ fn create_sealed_upload(
     upload.upload_id
 }
 
+fn assert_upload_consumed_or_purged(admin: &mut ApiClient, upload_id: &str) {
+    let listed = admin
+        .admin_upload_session_list(&ListUploadSessionsParams::default())
+        .expect("list uploads");
+    // Maintenance purges consumed sessions once the consuming job is terminal,
+    // so the row can legitimately disappear before this check.
+    if let Some(entry) = listed
+        .sessions
+        .iter()
+        .find(|entry| entry.upload_id == upload_id)
+    {
+        assert_eq!(entry.status, UploadSessionStatus::Consumed);
+    }
+}
+
 fn get_asset(admin: &mut ApiClient, asset_id: &str) -> shiori_api::AssetView {
     let mut result = admin
         .assets_get(&AssetsGetParams {
@@ -502,19 +517,7 @@ fn import_assets_plan_commit_draft_and_upload_flows() {
             .path,
         "/uploads/mcp"
     );
-    let listed = fixture
-        .admin
-        .admin_upload_session_list(&ListUploadSessionsParams::default())
-        .expect("list uploads");
-    assert_eq!(
-        listed
-            .sessions
-            .iter()
-            .find(|entry| entry.upload_id == upload_id)
-            .expect("upload")
-            .status,
-        UploadSessionStatus::Consumed
-    );
+    assert_upload_consumed_or_purged(&mut fixture.admin, &upload_id);
 
     // Invalid argument combinations fail adapter-side with field/reason details.
     for (args, field, reason) in [
@@ -779,19 +782,7 @@ fn replace_asset_content_dry_run_reuse_version_and_errors() {
         json!("single")
     );
     assert_eq!(structured["version"]["origin"], json!("replace_content"));
-    let listed = fixture
-        .admin
-        .admin_upload_session_list(&ListUploadSessionsParams::default())
-        .expect("list uploads");
-    assert_eq!(
-        listed
-            .sessions
-            .iter()
-            .find(|entry| entry.upload_id == upload_id)
-            .expect("upload")
-            .status,
-        UploadSessionStatus::Consumed
-    );
+    assert_upload_consumed_or_purged(&mut fixture.admin, &upload_id);
 
     // Conflicting frame structure options are adapter-side errors.
     let conflict_response = client.tools_call(
