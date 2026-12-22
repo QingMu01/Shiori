@@ -278,8 +278,13 @@ fn cli_export_save_as_and_job_commands() {
     assert!(stderr.contains("path_not_allowed"), "{stderr}");
 
     let list = run_json(&runtime, &["export", "list", "--json"]);
-    assert_eq!(list["deliveries"].as_array().unwrap().len(), 2);
-    assert!(list.to_string().contains(&out_str));
+    let deliveries = list["deliveries"].as_array().unwrap();
+    assert_eq!(deliveries.len(), 2);
+    assert!(deliveries.iter().all(|delivery| {
+        delivery["target_path"]
+            .as_str()
+            .is_some_and(|path| path.starts_with(&out_str))
+    }));
     let filtered = run_json(
         &runtime,
         &["export", "list", "--status", "delivered", "--json"],
