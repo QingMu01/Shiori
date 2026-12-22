@@ -432,6 +432,14 @@ export const REASON_LABELS: LabelMap = {
   not_absolute: "路径必须是绝对路径",
   paths_overlap: "运行时目录不能与库目录相同或互相包含",
   binary_not_found: "找不到独立的 shiori-core 可执行文件",
+  mcp_binary_not_found: "找不到独立的 shiori-mcp 可执行文件",
+  mcp_http_start: "无法启动本地 HTTP MCP 服务",
+  mcp_http_spawn: "无法启动本地 HTTP MCP 服务",
+  mcp_http_exited: "本地 HTTP MCP 服务在就绪前退出",
+  mcp_http_timeout: "等待本地 HTTP MCP 服务就绪超时",
+  mcp_http_ready_invalid: "本地 HTTP MCP 服务就绪信息无效",
+  mcp_http_token_missing: "本地 HTTP MCP 服务未返回会话令牌",
+  mcp_http_dir: "无法准备本地 HTTP MCP 运行时目录",
   already_running: "该运行时目录已有 Core 在运行",
   start_failed: "无法启动 shiori-core 进程",
   start_exited: "Core 在就绪前退出",
@@ -921,6 +929,18 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
         return {
           title: `${restartStopped ? "旧 Core 已停止，但" : ""}找不到独立的 shiori-core 可执行文件。`,
           nextStep: `${expected ? `期望位置：${expected}。` : ""}请将 shiori-core（Windows 为 shiori-core.exe）放在桌面可执行文件同目录，或开发态设置 SHIORI_CORE_BIN 后重试。`,
+        };
+      }
+      if (reason === "mcp_binary_not_found") {
+        return {
+          title: "找不到独立的 shiori-mcp 可执行文件。",
+          nextStep: "请将 shiori-mcp（Windows 为 shiori-mcp.exe）放在桌面可执行文件同目录，或设置 SHIORI_MCP_BIN 后重试。",
+        };
+      }
+      if (reason?.startsWith("mcp_http_")) {
+        return {
+          title: reasonLabel(reason) || error.message,
+          nextStep: "请确认 Core 正在运行、本机回环端口可用，然后重试启动或刷新本地 HTTP MCP 服务。",
         };
       }
       if (reason === "start_failed") {

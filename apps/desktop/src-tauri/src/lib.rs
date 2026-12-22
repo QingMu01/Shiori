@@ -12,6 +12,7 @@ mod dialogs;
 mod fsutil;
 mod library;
 mod mcp;
+mod mcp_http;
 mod preferences;
 #[cfg(test)]
 mod test_support;
@@ -149,6 +150,7 @@ struct CoreState {
     preferences: Arc<PreferencesStore>,
     mcp_config_targets: Arc<Mutex<HashSet<PathBuf>>>,
     upload_cancel: Arc<AtomicU64>,
+    mcp_http: Arc<mcp_http::McpHttpManager>,
 }
 
 impl CoreState {
@@ -159,6 +161,7 @@ impl CoreState {
             preferences: Arc::new(preferences),
             mcp_config_targets: Arc::new(Mutex::new(HashSet::new())),
             upload_cancel: Arc::new(AtomicU64::new(0)),
+            mcp_http: Arc::new(mcp_http::McpHttpManager::new()),
         }
     }
 }
@@ -240,6 +243,7 @@ async fn core_start(
     runtime_dir: Option<String>,
     state: State<'_, CoreState>,
 ) -> Result<StartResult, ApiError> {
+    state.mcp_http.stop_all();
     let lifecycle = state.lifecycle.clone();
     let runtime_state = state.runtime_dir.clone();
     let preferences = state.preferences.clone();
@@ -258,6 +262,7 @@ async fn core_start(
 /// gone counts as stopped.
 #[tauri::command]
 async fn core_stop(state: State<'_, CoreState>) -> Result<StopResult, ApiError> {
+    state.mcp_http.stop_all();
     let lifecycle = state.lifecycle.clone();
     let runtime_state = state.runtime_dir.clone();
     spawn_blocking(move || {
@@ -277,6 +282,7 @@ async fn core_restart(
     runtime_dir: Option<String>,
     state: State<'_, CoreState>,
 ) -> Result<StartResult, ApiError> {
+    state.mcp_http.stop_all();
     let lifecycle = state.lifecycle.clone();
     let runtime_state = state.runtime_dir.clone();
     let preferences = state.preferences.clone();
@@ -475,6 +481,7 @@ async fn library_lifecycle(
     create: bool,
     state: State<'_, CoreState>,
 ) -> Result<StartResult, ApiError> {
+    state.mcp_http.stop_all();
     let lifecycle = state.lifecycle.clone();
     let runtime_state = state.runtime_dir.clone();
     let preferences = state.preferences.clone();
@@ -612,6 +619,66 @@ async fn mcp_config_install(
         .unwrap_or_else(PoisonError::into_inner);
     targets.remove(&PathBuf::from(config_path.trim()));
     Ok(result)
+}
+
+#[tauri::command]
+async fn mcp_http_start(
+    principal_id: String,
+    display_name: Option<String>,
+    client_name: Option<String>,
+    state: State<'_, CoreState>,
+) -> Result<mcp_http::McpHttpEndpoint, ApiError> {
+    let Some(dir) = read_copy(state.runtime_dir.as_ref()) else {
+        return Err(ApiError::new(
+            ErrorCode::Unauthenticated,
+            "not connected to a Core runtime",
+        )
+        .with_detail("reason", "not_connected"));
+    };
+    let manager = state.mcp_http.clone();
+    spawn_blocking(move || {
+        let current_exe = std::env::current_exe().ok();
+        let env_override = std::env::var_os("SHIORI_MCP_BIN")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let (binary, _, _) =
+            mcp::resolve_mcp_binary(current_exe.as_deref(), env_override.as_deref());
+        mcp_http::start(
+            &manager,
+            &binary,
+            &dir,
+            &principal_id,
+            display_name.as_deref(),
+            client_name.as_deref(),
+        )
+    })
+    .await
+    .unwrap_or_else(|error| Err(worker_error("start MCP HTTP service", error)))
+}
+
+#[tauri::command]
+async fn mcp_http_status(
+    principal_id: String,
+    state: State<'_, CoreState>,
+) -> Result<Option<mcp_http::McpHttpEndpoint>, ApiError> {
+    let manager = state.mcp_http.clone();
+    spawn_blocking(move || mcp_http::status(&manager, &principal_id))
+        .await
+        .unwrap_or_else(|error| Err(worker_error("read MCP HTTP status", error)))
+}
+
+#[tauri::command]
+async fn mcp_http_stop(principal_id: String, state: State<'_, CoreState>) -> Result<(), ApiError> {
+    let manager = state.mcp_http.clone();
+    spawn_blocking(move || mcp_http::stop(&manager, &principal_id))
+        .await
+        .unwrap_or_else(|error| Err(worker_error("stop MCP HTTP service", error)))
+}
+
+#[tauri::command]
+async fn mcp_http_stop_all(state: State<'_, CoreState>) -> Result<(), ApiError> {
+    state.mcp_http.stop_all();
+    Ok(())
 }
 
 fn call_core(
@@ -1644,7 +1711,11 @@ pub fn run() {
             import_upload_abort,
             import_upload_cancel,
             mcp_config_preview,
-            mcp_config_install
+            mcp_config_install,
+            mcp_http_start,
+            mcp_http_status,
+            mcp_http_stop,
+            mcp_http_stop_all
         ])
         .run(tauri::generate_context!())
         .expect("error while running Shiori");
@@ -1839,6 +1910,17 @@ mod tests {
         candidate.is_file().then_some(candidate)
     }
 
+    fn workspace_mcp_binary() -> Option<PathBuf> {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let candidate = manifest
+            .ancestors()
+            .nth(3)?
+            .join("target")
+            .join("debug")
+            .join(mcp::mcp_binary_name());
+        candidate.is_file().then_some(candidate)
+    }
+
     #[test]
     fn lifecycle_roundtrip_with_real_core_binary_when_available() {
         let Some(binary) = workspace_core_binary() else {
@@ -1979,5 +2061,85 @@ mod tests {
             .find(|session| session.upload_id == result.upload_id)
             .expect("cancelled session listed");
         assert_eq!(session.status, shiori_api::UploadSessionStatus::Cancelled);
+    }
+
+    #[test]
+    fn managed_http_endpoint_starts_serves_and_stops_with_real_binaries_when_available() {
+        let (Some(core_binary), Some(mcp_binary)) =
+            (workspace_core_binary(), workspace_mcp_binary())
+        else {
+            eprintln!("skipping HTTP MCP roundtrip: debug Core/MCP binaries are not built");
+            return;
+        };
+        let base = TempDir::new("mcp-http-roundtrip");
+        let library = base.path().join("library");
+        let runtime = base.path().join("runtime");
+        let state = RwLock::new(None);
+
+        struct StopGuard<'a>(&'a RwLock<Option<PathBuf>>);
+        impl Drop for StopGuard<'_> {
+            fn drop(&mut self) {
+                if read_copy(self.0).is_some() {
+                    let _ = stop_core_blocking(self.0);
+                }
+            }
+        }
+
+        let _started =
+            launch_core_with_binary(&library, &runtime, &state, &core_binary).expect("start Core");
+        let _guard = StopGuard(&state);
+        let manager = mcp_http::McpHttpManager::new();
+        let endpoint = mcp_http::start(
+            &manager,
+            &mcp_binary,
+            &runtime,
+            "agent-http-test",
+            Some("HTTP 测试助手"),
+            Some("dsh"),
+        )
+        .expect("start managed HTTP endpoint");
+        assert!(endpoint.url.starts_with("http://127.0.0.1:"));
+        assert!(endpoint.url.ends_with("/mcp"));
+        assert!(endpoint.token.starts_with("shiori_"));
+        let again = mcp_http::start(
+            &manager,
+            &mcp_binary,
+            &runtime,
+            "agent-http-test",
+            Some("HTTP 测试助手"),
+            Some("dsh"),
+        )
+        .expect("idempotent start");
+        assert_eq!(again.url, endpoint.url);
+        assert_eq!(again.pid, endpoint.pid);
+        let status = mcp_http::status(&manager, "agent-http-test")
+            .expect("status")
+            .expect("running");
+        assert_eq!(status.url, endpoint.url);
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"desktop-test","version":"1.0.0"}}}"#;
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            endpoint.listen,
+            endpoint.token,
+            body.len(),
+            body
+        );
+        use std::io::Write as _;
+        let mut stream = std::net::TcpStream::connect(&endpoint.listen).expect("connect HTTP MCP");
+        stream.write_all(request.as_bytes()).expect("write request");
+        let mut response = String::new();
+        use std::io::Read as _;
+        stream.read_to_string(&mut response).expect("read response");
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.contains("shiori-mcp"));
+        assert!(!response.contains(&endpoint.token));
+
+        mcp_http::stop(&manager, "agent-http-test").expect("stop");
+        assert!(
+            mcp_http::status(&manager, "agent-http-test")
+                .expect("status after stop")
+                .is_none()
+        );
     }
 }

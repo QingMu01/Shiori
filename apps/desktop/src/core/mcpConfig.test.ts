@@ -4,9 +4,12 @@ import { test } from "node:test";
 import {
   MCP_CLIENT_PRESETS,
   buildMcpConfigDocument,
+  buildMcpHttpConfigDocument,
+  buildMcpHttpServerEntry,
   buildMcpInstallCommand,
   buildMcpServerEntry,
   findMcpClientPreset,
+  maskTokenInConfig,
   mergeMcpConfigJson,
   suggestAgentName,
   suggestPrincipalId,
@@ -25,7 +28,7 @@ test("client presets expose DSH and generic MCP without third-party brand names"
   assert.ok(labels.includes("DSH"));
   assert.ok(labels.includes("通用 MCP 客户端"));
   assert.equal(findMcpClientPreset("dsh")?.configFormat, "mcpServers");
-  assert.equal(findMcpClientPreset("generic")?.supportsJsonMerge, false);
+  assert.equal(findMcpClientPreset("generic")?.supportsJsonMerge, true);
   for (const preset of MCP_CLIENT_PRESETS) {
     assert.equal(/claude|cursor/i.test(JSON.stringify(preset)), false);
   }
@@ -73,6 +76,35 @@ test("install command prefixes env and never includes a token", () => {
   assert.equal(command.includes("SHIORI_SESSION_TOKEN"), false);
   const quoted = buildMcpInstallCommand({ ...input, displayName: "O'Reilly" });
   assert.match(quoted, /SHIORI_PRINCIPAL_DISPLAY_NAME='O'\\''Reilly'/);
+});
+
+test("HTTP server entries carry url and bearer header and can be masked in previews", () => {
+  const token = "shiori_session_secret";
+  const entry = buildMcpHttpServerEntry({
+    url: "http://127.0.0.1:39123/mcp",
+    token,
+  });
+  assert.deepEqual(entry, {
+    type: "http",
+    url: "http://127.0.0.1:39123/mcp",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const doc = buildMcpHttpConfigDocument({ url: entry.url, token }, "local");
+  assert.equal(doc.serverKey, "local");
+  assert.deepEqual(doc.document.mcpServers.local, entry);
+  assert.ok(doc.jsonText.includes(token));
+  assert.equal(maskTokenInConfig(doc.jsonText, token).includes(token), false);
+  assert.match(maskTokenInConfig(doc.jsonText, token), /Bearer ••••••••/);
+  const merged = mergeMcpConfigJson(
+    JSON.stringify({ theme: "dark", mcpServers: { other: { command: "/bin/other" } } }),
+    "shiori",
+    entry,
+  );
+  assert.equal(merged.error, undefined);
+  const parsed = JSON.parse(merged.text) as { mcpServers: Record<string, { type?: string; url?: string }> };
+  assert.equal(parsed.mcpServers.other.type, undefined);
+  assert.equal(parsed.mcpServers.shiori.type, "http");
+  assert.equal(parsed.mcpServers.shiori.url, entry.url);
 });
 
 test("principal id suggestion is readable, stable and unique", () => {

@@ -6,7 +6,7 @@
  * structured `desktop_unavailable` / `lifecycle_unavailable` error.
  */
 
-import type { McpServerEntry } from "./mcpConfig.ts";
+import type { McpServerConfigEntry } from "./mcpConfig.ts";
 import {
   PREFERENCES_STORAGE_KEY,
   normalizePreferences,
@@ -25,6 +25,7 @@ import type {
   ImportUploadResult,
   McpConfigInstallResult,
   McpConfigPreviewResult,
+  McpHttpEndpoint,
   Placement,
   Preferences,
 } from "./types.ts";
@@ -293,7 +294,7 @@ export async function subscribeImportUploadProgress(
 
 export interface McpConfigInstallInput {
   configPath: string;
-  entry: McpServerEntry;
+  entry: McpServerConfigEntry;
 }
 
 function normalizeInstallResult(value: unknown, fallbackPath: string): McpConfigInstallResult {
@@ -349,4 +350,65 @@ export async function mcpConfigInstall(input: McpConfigInstallInput): Promise<Mc
     entry: input.entry,
   });
   return normalizeInstallResult(raw, configPath);
+}
+
+// --- desktop-managed loopback HTTP MCP endpoint ------------------------------
+
+function normalizeMcpHttpEndpoint(value: unknown): McpHttpEndpoint | null {
+  const raw = asRecord(value);
+  if (!raw) return null;
+  const principalId = text(raw.principal_id) ?? text(raw.principalId);
+  const url = text(raw.url);
+  const listen = text(raw.listen);
+  const token = text(raw.token);
+  if (!principalId || !url || !listen || !token) return null;
+  const pidValue = Number(raw.pid ?? 0);
+  return {
+    running: raw.running !== false,
+    principal_id: principalId,
+    listen,
+    url,
+    token,
+    pid: Number.isFinite(pidValue) ? pidValue : 0,
+  };
+}
+
+export interface McpHttpStartOptions {
+  principalId: string;
+  displayName?: string;
+  clientName?: string;
+}
+
+export async function mcpHttpStart(options: McpHttpStartOptions): Promise<McpHttpEndpoint> {
+  if (!isDesktopAvailable()) {
+    throw desktopUnavailableError("当前环境不能启动本地 HTTP MCP 服务；请使用桌面应用。");
+  }
+  const raw = await desktopInvoke<unknown>("mcp_http_start", {
+    principalId: options.principalId,
+    displayName: options.displayName ?? null,
+    clientName: options.clientName ?? null,
+  });
+  const endpoint = normalizeMcpHttpEndpoint(raw);
+  if (!endpoint) {
+    throw makeError("internal", "MCP HTTP 服务返回了无效的就绪信息。", {
+      reason: "mcp_http_ready_invalid",
+    });
+  }
+  return endpoint;
+}
+
+export async function mcpHttpStatus(principalId: string): Promise<McpHttpEndpoint | null> {
+  if (!isDesktopAvailable() || !principalId.trim()) return null;
+  const raw = await desktopInvoke<unknown>("mcp_http_status", { principalId: principalId.trim() });
+  return normalizeMcpHttpEndpoint(raw);
+}
+
+export async function mcpHttpStop(principalId: string): Promise<void> {
+  if (!isDesktopAvailable() || !principalId.trim()) return;
+  await desktopInvoke<unknown>("mcp_http_stop", { principalId: principalId.trim() });
+}
+
+export async function mcpHttpStopAll(): Promise<void> {
+  if (!isDesktopAvailable()) return;
+  await desktopInvoke<unknown>("mcp_http_stop_all");
 }

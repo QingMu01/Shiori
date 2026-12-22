@@ -18,7 +18,7 @@ export const MCP_CLIENT_PRESETS: readonly McpClientPreset[] = [
   {
     id: "dsh",
     label: "DSH",
-    description: "开源 AI 智能体示例：通过本地 stdio MCP 连接素材库。",
+    description: "开源 AI 智能体示例：通过本地 stdio 或回环 HTTP MCP 连接素材库。",
     configFormat: "mcpServers",
     guidance: "在 DSH 的 MCP 配置文件中加入下方 mcpServers 条目；写入现有文件前会先备份原配置。",
     supportsJsonMerge: true,
@@ -26,10 +26,10 @@ export const MCP_CLIENT_PRESETS: readonly McpClientPreset[] = [
   {
     id: "generic",
     label: "通用 MCP 客户端",
-    description: "任何支持 stdio 的 MCP 客户端（使用标准 mcpServers JSON 配置）。",
+    description: "支持本地 stdio 或 HTTP MCP 的客户端（使用标准 mcpServers JSON 配置）。",
     configFormat: "mcpServers",
-    guidance: "将下方 JSON 合并到客户端的 mcpServers 配置中；若客户端不使用 JSON，请按说明分别填写 command、args 与 env。",
-    supportsJsonMerge: false,
+    guidance: "将下方 JSON 合并到客户端的 mcpServers 配置中；若客户端不使用 JSON，请按说明分别填写连接参数。",
+    supportsJsonMerge: true,
   },
 ];
 
@@ -52,7 +52,20 @@ export interface McpServerEntry {
 }
 
 export interface McpConfigDocument {
-  mcpServers: Record<string, McpServerEntry>;
+  mcpServers: Record<string, McpServerConfigEntry>;
+}
+
+export interface McpHttpServerEntry {
+  type: "http";
+  url: string;
+  headers: Record<string, string>;
+}
+
+export type McpServerConfigEntry = McpServerEntry | McpHttpServerEntry;
+
+export interface McpHttpConfigInput {
+  url: string;
+  token: string;
 }
 
 function slugify(value: string): string {
@@ -126,6 +139,37 @@ export function buildMcpConfigDocument(
   };
 }
 
+export function buildMcpHttpServerEntry(input: McpHttpConfigInput): McpHttpServerEntry {
+  return {
+    type: "http",
+    url: input.url.trim(),
+    headers: {
+      Authorization: `Bearer ${input.token.trim()}`,
+    },
+  };
+}
+
+export function buildMcpHttpConfigDocument(
+  input: McpHttpConfigInput,
+  serverKey = "shiori",
+): { serverKey: string; document: McpConfigDocument; jsonText: string } {
+  const key = serverKey.trim() || "shiori";
+  const entry = buildMcpHttpServerEntry(input);
+  const document: McpConfigDocument = { mcpServers: { [key]: entry } };
+  return {
+    serverKey: key,
+    document,
+    jsonText: `${JSON.stringify(document, null, 2)}\n`,
+  };
+}
+
+/** Hides a bearer token in a preview string without altering the written config. */
+export function maskTokenInConfig(text: string, token: string): string {
+  const trimmed = token.trim();
+  if (!trimmed) return text;
+  return text.split(trimmed).join("••••••••");
+}
+
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
@@ -179,7 +223,7 @@ function jsonEqual(left: unknown, right: unknown): boolean {
 export function mergeMcpConfigJson(
   existingText: string,
   serverKey: string,
-  entry: McpServerEntry,
+  entry: McpServerConfigEntry,
 ): McpConfigMergeResult {
   const key = serverKey.trim() || "shiori";
   const source = existingText ?? "";

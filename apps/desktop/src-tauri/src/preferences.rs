@@ -66,6 +66,12 @@ pub(crate) struct AgentProfile {
     pub principal_id: String,
     pub client_preset: String,
     pub created_at: String,
+    #[serde(default = "default_agent_transport")]
+    pub transport: String,
+}
+
+fn default_agent_transport() -> String {
+    "stdio".to_string()
 }
 
 impl Preferences {
@@ -123,12 +129,18 @@ impl Preferences {
             let name = trimmed(agent.name).unwrap_or_else(|| principal_id.to_string());
             let client_preset =
                 trimmed(agent.client_preset).unwrap_or_else(|| "generic".to_string());
+            let transport = if agent.transport.eq_ignore_ascii_case("http") {
+                "http"
+            } else {
+                "stdio"
+            };
             agents.push(AgentProfile {
                 id,
                 name,
                 principal_id: principal_id.to_string(),
                 client_preset,
                 created_at: agent.created_at.trim().to_string(),
+                transport: transport.to_string(),
             });
             if agents.len() >= MAX_AGENT_PROFILES {
                 break;
@@ -347,12 +359,14 @@ fn parse_agent_profile(value: &Value) -> Option<AgentProfile> {
     let name = find_string(map, &["name"]).unwrap_or_default();
     let client_preset = find_string(map, &["client_preset", "clientPreset"]).unwrap_or_default();
     let created_at = find_string(map, &["created_at", "createdAt"]).unwrap_or_default();
+    let transport = find_string(map, &["transport"]).unwrap_or_else(default_agent_transport);
     Some(AgentProfile {
         id,
         name,
         principal_id,
         client_preset,
         created_at,
+        transport,
     })
 }
 
@@ -393,6 +407,7 @@ mod tests {
             principal_id: principal_id.to_string(),
             client_preset: "dsh".to_string(),
             created_at: "2026-12-01T00:00:00Z".to_string(),
+            transport: "stdio".to_string(),
         }
     }
 
@@ -497,6 +512,7 @@ mod tests {
             principal_id: "other".to_string(),
             client_preset: String::new(),
             created_at: " t ".to_string(),
+            transport: "stdio".to_string(),
         });
         agents.push(AgentProfile {
             id: "broken".to_string(),
@@ -504,6 +520,7 @@ mod tests {
             principal_id: "   ".to_string(),
             client_preset: "generic".to_string(),
             created_at: String::new(),
+            transport: "stdio".to_string(),
         });
         let normalized = Preferences {
             agents,
@@ -522,6 +539,7 @@ mod tests {
                 principal_id: " p ".to_string(),
                 client_preset: " ".to_string(),
                 created_at: " ta ".to_string(),
+                transport: "http".to_string(),
             }],
             ..Preferences::default()
         }
@@ -531,6 +549,7 @@ mod tests {
         assert_eq!(sparse.agents[0].name, "p");
         assert_eq!(sparse.agents[0].client_preset, "generic");
         assert_eq!(sparse.agents[0].created_at, "ta");
+        assert_eq!(sparse.agents[0].transport, "http");
     }
 
     #[test]

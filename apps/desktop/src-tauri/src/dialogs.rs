@@ -155,7 +155,9 @@ fn path_to_string(path: &Path) -> String {
 }
 
 fn write_saved_text(path: &Path, contents: &[u8]) -> Result<(), ApiError> {
-    write_atomic(path, contents, false)
+    // Saved MCP configs may carry a loopback HTTP bearer token; keep them
+    // readable only by the current user where the platform supports it.
+    write_atomic(path, contents, true)
         .map_err(|error| internal_error("file_write_failed", format!("保存文件失败：{error}")))
 }
 

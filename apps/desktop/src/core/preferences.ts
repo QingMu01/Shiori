@@ -73,7 +73,15 @@ export function normalizeAgentProfile(value: unknown): AgentProfile | null {
   const name = text(raw.name) ?? principalId;
   const clientPreset = text(raw.client_preset) ?? text(raw.clientPreset) ?? "generic";
   const createdAt = text(raw.created_at) ?? text(raw.createdAt) ?? "";
-  return { id, name, principal_id: principalId, client_preset: clientPreset, created_at: createdAt };
+  const transport = raw.transport === "http" ? "http" : undefined;
+  return {
+    id,
+    name,
+    principal_id: principalId,
+    client_preset: clientPreset,
+    created_at: createdAt,
+    ...(transport ? { transport } : {}),
+  };
 }
 
 export function normalizeAgentProfiles(value: unknown): AgentProfile[] {

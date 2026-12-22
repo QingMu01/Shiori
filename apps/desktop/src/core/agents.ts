@@ -8,6 +8,7 @@ import { suggestPrincipalId } from "./mcpConfig.ts";
 import type {
   AgentProfile,
   CapabilityTier,
+  McpTransport,
   PrincipalKind,
   PrincipalRef,
   SessionInfo,
@@ -202,6 +203,7 @@ export function sessionsForProfile(
 export interface CreateProfileOptions {
   name?: string;
   clientPreset?: string;
+  transport?: McpTransport;
   now?: string;
 }
 
@@ -226,6 +228,7 @@ export function createProfileForPrincipal(
     principal_id: principalId || id,
     client_preset: options.clientPreset?.trim() || "generic",
     created_at: options.now?.trim() || new Date().toISOString(),
+    ...(options.transport === "http" ? { transport: "http" as const } : {}),
   };
 }
 

@@ -8,6 +8,9 @@ import {
   isDesktopAvailable,
   mcpConfigInstall,
   mcpConfigPreview,
+  mcpHttpStart,
+  mcpHttpStatus,
+  mcpHttpStop,
   pickFile,
   pickMcpConfigTarget,
   saveTextFile,
@@ -15,11 +18,15 @@ import {
 import {
   MCP_CLIENT_PRESETS,
   buildMcpConfigDocument,
+  buildMcpHttpConfigDocument,
+  buildMcpHttpServerEntry,
   buildMcpServerEntry,
   findMcpClientPreset,
+  maskTokenInConfig,
   suggestAgentName,
   suggestPrincipalId,
   type McpClientPreset,
+  type McpServerConfigEntry,
 } from "../../core/mcpConfig.ts";
 import {
   desktopUnavailableError,
@@ -31,6 +38,8 @@ import type {
   DesktopInfo,
   McpConfigInstallResult,
   McpConfigPreviewResult,
+  McpHttpEndpoint,
+  McpTransport,
 } from "../../core/types.ts";
 import { connection } from "../../stores/connection.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
@@ -50,6 +59,7 @@ const STEPS = [
 ] as const;
 
 const step = ref<0 | 1>(0);
+const transport = ref<McpTransport>("stdio");
 const presetId = ref(MCP_CLIENT_PRESETS[0]?.id ?? "dsh");
 const name = ref("");
 const nameTouched = ref(false);
@@ -79,6 +89,11 @@ const installing = ref(false);
 const installResult = ref<McpConfigInstallResult | null>(null);
 const installError = ref<ApiError | null>(null);
 
+const httpEndpoint = ref<McpHttpEndpoint | null>(null);
+const httpBusy = ref(false);
+const httpError = ref<ApiError | null>(null);
+const showHttpToken = ref(false);
+
 const preset = computed<McpClientPreset>(
   () => findMcpClientPreset(presetId.value) ?? MCP_CLIENT_PRESETS[MCP_CLIENT_PRESETS.length - 1],
 );
@@ -90,10 +105,60 @@ const configInput = computed(() => ({
   displayName: name.value.trim() || savedProfile.value?.name || "",
   clientName: preset.value.id,
 }));
-const config = computed(() => buildMcpConfigDocument(configInput.value));
-const configJson = computed(() => config.value.jsonText);
-const configReady = computed(
-  () => Boolean(configInput.value.mcpBin && configInput.value.runtimeDir && configInput.value.principalId),
+const stdioConfig = computed(() => buildMcpConfigDocument(configInput.value));
+const httpConfig = computed(() =>
+  httpEndpoint.value
+    ? buildMcpHttpConfigDocument({
+        url: httpEndpoint.value.url,
+        token: httpEndpoint.value.token,
+      })
+    : null,
+);
+const configJson = computed(() =>
+  transport.value === "http"
+    ? (httpConfig.value?.jsonText ?? "")
+    : stdioConfig.value.jsonText,
+);
+const currentEntry = computed<McpServerConfigEntry | null>(() => {
+  if (transport.value === "http") {
+    if (!httpEndpoint.value) return null;
+    return buildMcpHttpServerEntry({
+      url: httpEndpoint.value.url,
+      token: httpEndpoint.value.token,
+    });
+  }
+  return buildMcpServerEntry(configInput.value);
+});
+const configReady = computed(() => {
+  if (transport.value === "http") return httpEndpoint.value !== null;
+  return Boolean(configInput.value.mcpBin && configInput.value.runtimeDir && configInput.value.principalId);
+});
+const installPreviewText = computed(() => {
+  const preview = installPreview.value;
+  if (!preview) return "";
+  if (transport.value === "http" && httpEndpoint.value) {
+    return maskTokenInConfig(preview.merged_text, httpEndpoint.value.token);
+  }
+  return preview.merged_text;
+});
+const transportGuidance = computed(() =>
+  transport.value === "http"
+    ? `在 ${preset.value.label} 的 MCP 配置中加入下方 HTTP 服务条目，或分别填写 URL 与 Authorization 请求头。桌面端只监听本机回环地址。`
+    : preset.value.guidance,
+);
+const nextSteps = computed(() =>
+  transport.value === "http"
+    ? [
+        "保持桌面端和本地 HTTP MCP 服务运行（关闭桌面端会停止该服务）。",
+        `启动或重启 ${preset.value.label} 客户端并填入上面的 URL 与 Bearer 令牌。`,
+        "客户端首次请求后会以“只读”权限出现在“智能体”列表。",
+        "回到“智能体”卡片，按需调整权限与允许导出的目录。",
+      ]
+    : [
+        `启动或重启 ${preset.value.label} 客户端，让它读取新配置。`,
+        "客户端首次连接后会以“只读”权限出现在“智能体”列表。",
+        "回到“智能体”卡片，按需调整权限与允许导出的目录。",
+      ],
 );
 const mcpBinMissing = computed(() => info.value?.mcp_bin_exists === false);
 const configPathHint = computed(
@@ -134,12 +199,16 @@ function resetTransient(): void {
   installPreview.value = null;
   installResult.value = null;
   installError.value = null;
+  httpError.value = null;
+  showHttpToken.value = false;
 }
 
 function initialize(): void {
   resetTransient();
+  httpEndpoint.value = null;
   const profile = props.existingProfile ?? null;
   if (profile) {
+    transport.value = profile.transport === "http" ? "http" : "stdio";
     presetId.value = findMcpClientPreset(profile.client_preset)?.id ?? "generic";
     name.value = profile.name;
     nameTouched.value = true;
@@ -150,6 +219,7 @@ function initialize(): void {
     savedProfile.value = profile;
     step.value = 1;
   } else {
+    transport.value = "stdio";
     const base = MCP_CLIENT_PRESETS[0];
     presetId.value = base?.id ?? "dsh";
     nameTouched.value = false;
@@ -167,6 +237,7 @@ function initialize(): void {
   }
   mcpBinEdited.value = false;
   if (info.value?.mcp_bin) mcpBin.value = info.value.mcp_bin;
+  if (step.value === 1 && transport.value === "http") void refreshHttpStatus();
 }
 
 async function loadDesktopInfo(): Promise<void> {
@@ -200,7 +271,7 @@ watch(
 );
 
 function close(): void {
-  if (saving.value || installing.value || savingFile.value) return;
+  if (saving.value || installing.value || savingFile.value || httpBusy.value) return;
   emit("close");
 }
 
@@ -221,10 +292,16 @@ async function saveNaming(): Promise<void> {
     principal_id: pid,
     client_preset: presetId.value,
     created_at: current?.created_at || createdAt.value || new Date().toISOString(),
+    ...(transport.value === "http" ? { transport: "http" as const } : {}),
   };
   saving.value = true;
   try {
+    const previousTransport = current?.transport ?? "stdio";
     await upsertAgentProfile(profile);
+    if (previousTransport === "http" && transport.value !== "http") {
+      void mcpHttpStop(pid).catch(() => undefined);
+      httpEndpoint.value = null;
+    }
     savedProfile.value = profile;
     profileId.value = profile.id;
     principalId.value = profile.principal_id;
@@ -235,10 +312,83 @@ async function saveNaming(): Promise<void> {
     step.value = 1;
     notify({ kind: "success", title: current ? "已更新智能体信息" : "已保存智能体信息" });
     emit("saved", profile);
+    if (transport.value === "http") void refreshHttpStatus();
   } catch (caught) {
     saveError.value = normalizeError(caught);
   } finally {
     saving.value = false;
+  }
+}
+
+async function refreshHttpStatus(): Promise<void> {
+  if (transport.value !== "http" || !principalId.value.trim() || !isDesktopAvailable()) return;
+  httpError.value = null;
+  try {
+    httpEndpoint.value = await mcpHttpStatus(principalId.value.trim());
+  } catch (caught) {
+    httpError.value = normalizeError(caught);
+  }
+}
+
+async function startHttpService(): Promise<void> {
+  if (httpBusy.value) return;
+  actionError.value = null;
+  installError.value = null;
+  installResult.value = null;
+  installPreview.value = null;
+  savedPath.value = null;
+  if (!isDesktopAvailable()) {
+    notify({ kind: "warning", title: "当前环境不能启动本地 HTTP MCP 服务，请使用桌面应用" });
+    return;
+  }
+  if (!runtimeDir.value) {
+    httpError.value = desktopUnavailableError("尚未连接素材库，缺少运行时目录。");
+    return;
+  }
+  httpBusy.value = true;
+  httpError.value = null;
+  try {
+    const endpoint = await mcpHttpStart({
+      principalId: principalId.value.trim(),
+      displayName: name.value.trim() || savedProfile.value?.name,
+      clientName: preset.value.id,
+    });
+    httpEndpoint.value = endpoint;
+    notify({ kind: "success", title: `本地 HTTP MCP 服务已启动：${endpoint.url}` });
+  } catch (caught) {
+    httpEndpoint.value = null;
+    httpError.value = normalizeError(caught);
+    notifyError("启动本地 HTTP MCP 服务失败", caught);
+  } finally {
+    httpBusy.value = false;
+  }
+}
+
+async function stopHttpService(): Promise<void> {
+  if (httpBusy.value || !principalId.value.trim()) return;
+  httpBusy.value = true;
+  httpError.value = null;
+  try {
+    await mcpHttpStop(principalId.value.trim());
+    httpEndpoint.value = null;
+    installPreview.value = null;
+    installResult.value = null;
+    notify({ kind: "success", title: "本地 HTTP MCP 服务已停止" });
+  } catch (caught) {
+    httpError.value = normalizeError(caught);
+    notifyError("停止本地 HTTP MCP 服务失败", caught);
+  } finally {
+    httpBusy.value = false;
+  }
+}
+
+async function copyText(text: string, successTitle: string): Promise<void> {
+  if (!text.trim()) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    notify({ kind: "success", title: successTitle });
+  } catch {
+    notify({ kind: "warning", title: "复制失败，请手动选中内容复制" });
   }
 }
 
@@ -283,7 +433,10 @@ async function saveConfigFile(): Promise<void> {
   savingFile.value = true;
   try {
     const path = await saveTextFile({
-      defaultName: `shiori-mcp-${principalId.value || "agent"}.json`,
+      defaultName:
+        transport.value === "http"
+          ? `shiori-mcp-http-${principalId.value || "agent"}.json`
+          : `shiori-mcp-${principalId.value || "agent"}.json`,
       contents: configJson.value,
       extensions: ["json"],
     });
@@ -312,8 +465,8 @@ async function chooseInstallTarget(): Promise<void> {
   try {
     const path = await pickMcpConfigTarget({ title: "选择客户端的 MCP 配置文件" });
     if (!path) return;
-    const entry =
-      config.value.document.mcpServers[config.value.serverKey] ?? buildMcpServerEntry(configInput.value);
+    const entry = currentEntry.value;
+    if (!entry) return;
     installPreview.value = await mcpConfigPreview({ configPath: path, entry });
   } catch (caught) {
     actionError.value = normalizeError(caught);
@@ -328,8 +481,11 @@ async function installConfirmed(): Promise<void> {
   installing.value = true;
   installError.value = null;
   actionError.value = null;
-  const entry =
-    config.value.document.mcpServers[config.value.serverKey] ?? buildMcpServerEntry(configInput.value);
+  const entry = currentEntry.value;
+  if (!entry) {
+    installing.value = false;
+    return;
+  }
   try {
     const result = await mcpConfigInstall({ configPath: preview.config_path, entry });
     installResult.value = result;
@@ -351,13 +507,13 @@ async function installConfirmed(): Promise<void> {
         <div class="min-w-0 flex-1">
           <h3 class="text-lg font-semibold">{{ existingProfile ? "连接配置" : "连接 AI" }}</h3>
           <p class="mt-1 text-xs text-base-content/60">
-            生成 MCP 客户端配置。配置只包含程序路径与运行时目录，不包含任何令牌；客户端连接后会自动以只读方式打开会话。
+            生成 MCP 客户端配置：stdio 通过本机程序连接；HTTP 由桌面启动本地回环服务并向客户端提供 URL 与令牌。客户端连接后会自动以只读方式打开会话。
           </p>
         </div>
         <button
           type="button"
           class="btn btn-ghost btn-xs shrink-0"
-          :disabled="saving || installing || savingFile"
+          :disabled="saving || installing || savingFile || httpBusy"
           @click="close"
         >
           关闭
@@ -370,6 +526,36 @@ async function installConfirmed(): Promise<void> {
 
       <template v-if="step === 0">
         <div class="mt-4 flex flex-col gap-3">
+          <div>
+            <div class="mb-1 text-xs font-medium text-base-content/70">连接方式</div>
+            <div class="grid gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                class="btn h-auto min-h-0 flex-col items-start gap-1 p-3 text-left whitespace-normal"
+                :class="transport === 'stdio' ? 'btn-primary' : 'btn-outline'"
+                :aria-pressed="transport === 'stdio'"
+                @click="transport = 'stdio'"
+              >
+                <span class="text-sm font-semibold">本地 stdio（推荐）</span>
+                <span class="text-xs font-normal opacity-80">
+                  客户端直接启动 shiori-mcp 子进程，无需管理端口和令牌。
+                </span>
+              </button>
+              <button
+                type="button"
+                class="btn h-auto min-h-0 flex-col items-start gap-1 p-3 text-left whitespace-normal"
+                :class="transport === 'http' ? 'btn-primary' : 'btn-outline'"
+                :aria-pressed="transport === 'http'"
+                @click="transport = 'http'"
+              >
+                <span class="text-sm font-semibold">回环 HTTP</span>
+                <span class="text-xs font-normal opacity-80">
+                  由桌面启动本机 127.0.0.1 的鉴权 MCP 服务，适合只支持 HTTP 的客户端。
+                </span>
+              </button>
+            </div>
+          </div>
+
           <div>
             <div class="mb-1 text-xs font-medium text-base-content/70">选择客户端</div>
             <div class="grid gap-2 sm:grid-cols-2">
@@ -423,25 +609,43 @@ async function installConfirmed(): Promise<void> {
           <div class="flex flex-wrap items-center gap-2 text-sm">
             <span class="font-medium">{{ name || savedProfile?.name }}</span>
             <span class="badge badge-ghost badge-sm">{{ preset.label }}</span>
+            <span class="badge badge-outline badge-sm">{{ transport === "http" ? "HTTP" : "stdio" }}</span>
             <span class="font-mono text-[11px] text-base-content/50">{{ principalId }}</span>
           </div>
 
-          <div class="rounded-box border border-base-300 p-2 text-xs">
-            <span class="text-base-content/60">运行时目录：</span>
-            <span v-if="runtimeDir" class="break-all font-mono">{{ runtimeDir }}</span>
-            <span v-else class="text-warning">尚未连接素材库，缺少运行时目录</span>
-          </div>
+          <template v-if="transport === 'stdio'">
+            <div class="rounded-box border border-base-300 p-2 text-xs">
+              <span class="text-base-content/60">运行时目录：</span>
+              <span v-if="runtimeDir" class="break-all font-mono">{{ runtimeDir }}</span>
+              <span v-else class="text-warning">尚未连接素材库，缺少运行时目录</span>
+            </div>
 
-          <div v-if="infoLoading" class="flex items-center gap-2 text-xs text-base-content/60">
-            <span class="loading loading-spinner loading-xs"></span>
-            正在检查本机 MCP 程序路径…
-          </div>
-          <ErrorNotice v-if="infoError" :error="infoError" title="无法读取本机桌面信息" compact />
+            <div v-if="infoLoading" class="flex items-center gap-2 text-xs text-base-content/60">
+              <span class="loading loading-spinner loading-xs"></span>
+              正在检查本机 MCP 程序路径…
+            </div>
+            <ErrorNotice v-if="infoError" :error="infoError" title="无法读取本机桌面信息" compact />
 
-          <div v-if="mcpBinMissing" class="alert alert-warning alert-soft text-xs">
-            <div class="flex min-w-0 flex-col gap-2">
-              <div>没有在桌面程序同目录找到 shiori-mcp；请手动选择或填写 shiori-mcp 程序路径，否则客户端无法启动。</div>
-              <div class="flex flex-wrap items-center gap-2">
+            <div v-if="mcpBinMissing" class="alert alert-warning alert-soft text-xs">
+              <div class="flex min-w-0 flex-col gap-2">
+                <div>没有在桌面程序同目录找到 shiori-mcp；请手动选择或填写 shiori-mcp 程序路径，否则客户端无法启动。</div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <input
+                    v-model="mcpBin"
+                    class="input input-xs min-w-48 flex-1 font-mono"
+                    placeholder="shiori-mcp 可执行文件路径"
+                    @input="mcpBinEdited = true"
+                  />
+                  <button type="button" class="btn btn-xs" @click="chooseMcpBin">选择程序…</button>
+                </div>
+              </div>
+            </div>
+            <details v-else class="rounded-box border border-base-300 px-3 py-2 text-xs">
+              <summary class="cursor-pointer select-none text-base-content/70">
+                技术：MCP 程序路径
+                <span v-if="mcpBin" class="ml-1 font-mono text-[11px] text-base-content/50">{{ mcpBin }}</span>
+              </summary>
+              <div class="mt-2 flex flex-wrap items-center gap-2">
                 <input
                   v-model="mcpBin"
                   class="input input-xs min-w-48 flex-1 font-mono"
@@ -450,43 +654,133 @@ async function installConfirmed(): Promise<void> {
                 />
                 <button type="button" class="btn btn-xs" @click="chooseMcpBin">选择程序…</button>
               </div>
-            </div>
-          </div>
-          <details v-else class="rounded-box border border-base-300 px-3 py-2 text-xs">
-            <summary class="cursor-pointer select-none text-base-content/70">
-              技术：MCP 程序路径
-              <span v-if="mcpBin" class="ml-1 font-mono text-[11px] text-base-content/50">{{ mcpBin }}</span>
-            </summary>
-            <div class="mt-2 flex flex-wrap items-center gap-2">
-              <input
-                v-model="mcpBin"
-                class="input input-xs min-w-48 flex-1 font-mono"
-                placeholder="shiori-mcp 可执行文件路径"
-                @input="mcpBinEdited = true"
-              />
-              <button type="button" class="btn btn-xs" @click="chooseMcpBin">选择程序…</button>
-            </div>
-          </details>
+            </details>
 
-          <div class="rounded-box bg-base-200 p-3 text-sm text-base-content/80">{{ preset.guidance }}</div>
-
-          <div v-if="configPathHint" class="text-xs text-base-content/60">
-            参考配置路径：<span class="break-all font-mono">{{ configPathHint }}</span>
-          </div>
-
-          <div>
-            <div class="mb-1 flex items-center justify-between text-xs text-base-content/60">
-              <span>生成的配置（mcpServers JSON）</span>
-              <span>不含任何令牌</span>
+            <div v-if="configPathHint" class="text-xs text-base-content/60">
+              参考配置路径：<span class="break-all font-mono">{{ configPathHint }}</span>
             </div>
-            <pre class="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-box bg-base-200 p-3 font-mono text-xs">{{ configJson }}</pre>
-          </div>
+          </template>
+
+          <template v-else>
+            <div class="rounded-box border border-base-300 bg-base-200/50 p-3 text-xs text-base-content/75">
+              <div class="mb-1 text-sm font-medium text-base-content">本地 HTTP MCP 服务</div>
+              <p>
+                桌面端会启动独立的 <code class="rounded bg-base-100 px-1">shiori-mcp http</code>
+                进程，仅监听本机回环地址，并自动以只读会话生成 Bearer 令牌。服务会一直运行到手动停止、删除/撤销该智能体或关闭桌面端。
+              </p>
+              <p class="mt-1 text-warning">
+                配置包含会话令牌，请只保存到受保护的位置，不要提交到仓库或分享到聊天；重新启动服务后端口或令牌可能变化，需要更新客户端配置。
+              </p>
+            </div>
+
+            <div v-if="httpError" class="flex flex-col gap-1">
+              <ErrorNotice :error="httpError" title="本地 HTTP MCP 服务" compact />
+              <button type="button" class="btn btn-ghost btn-xs self-start" @click="refreshHttpStatus">
+                刷新服务状态
+              </button>
+            </div>
+
+            <div
+              v-if="httpEndpoint"
+              class="flex flex-col gap-2 rounded-box border border-success/40 bg-success/5 p-3 text-xs"
+            >
+              <div class="flex flex-wrap items-center gap-2">
+                <Badge text="运行中" tone="success" />
+                <span class="text-base-content/60">PID {{ httpEndpoint.pid }}</span>
+              </div>
+              <label class="form-control">
+                <span class="mb-1 text-base-content/60">MCP 服务地址（POST）</span>
+                <div class="flex flex-wrap items-center gap-2">
+                  <input
+                    :value="httpEndpoint.url"
+                    readonly
+                    class="input input-xs min-w-48 flex-1 font-mono"
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    @click="copyText(httpEndpoint.url, '已复制 HTTP 服务地址')"
+                  >
+                    复制 URL
+                  </button>
+                </div>
+              </label>
+              <label class="form-control">
+                <span class="mb-1 text-base-content/60">Bearer 令牌</span>
+                <div class="flex flex-wrap items-center gap-2">
+                  <input
+                    :value="httpEndpoint.token"
+                    :type="showHttpToken ? 'text' : 'password'"
+                    readonly
+                    autocomplete="off"
+                    class="input input-xs min-w-48 flex-1 font-mono"
+                  />
+                  <button type="button" class="btn btn-xs" @click="showHttpToken = !showHttpToken">
+                    {{ showHttpToken ? "隐藏" : "显示" }}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    @click="copyText(httpEndpoint.token, '已复制 HTTP 会话令牌')"
+                  >
+                    复制令牌
+                  </button>
+                </div>
+              </label>
+              <div class="flex flex-wrap items-center gap-2">
+                <button type="button" class="btn btn-xs" :disabled="httpBusy" @click="refreshHttpStatus">
+                  刷新状态
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-outline btn-error btn-xs"
+                  :disabled="httpBusy"
+                  @click="stopHttpService"
+                >
+                  <span v-if="httpBusy" class="loading loading-spinner loading-xs"></span>
+                  停止 HTTP 服务
+                </button>
+              </div>
+            </div>
+            <div v-else class="flex flex-col gap-2 rounded-box border border-base-300 p-3 text-xs">
+              <div class="text-base-content/70">本地 HTTP 服务尚未启动。</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  :disabled="httpBusy || !isDesktopAvailable() || !runtimeDir"
+                  @click="startHttpService"
+                >
+                  <span v-if="httpBusy" class="loading loading-spinner loading-xs"></span>
+                  {{ httpBusy ? "正在启动…" : "启动本地 HTTP 服务" }}
+                </button>
+                <span v-if="!isDesktopAvailable()" class="text-warning">请在桌面应用中使用</span>
+                <span v-else-if="!runtimeDir" class="text-warning">尚未连接素材库</span>
+              </div>
+            </div>
+          </template>
+
+          <div class="rounded-box bg-base-200 p-3 text-sm text-base-content/80">{{ transportGuidance }}</div>
+
+          <template v-if="transport === 'stdio' || configReady">
+            <div>
+              <div class="mb-1 flex items-center justify-between text-xs text-base-content/60">
+                <span>生成的配置（mcpServers JSON）</span>
+                <span>{{ transport === "http" ? "包含会话令牌" : "不含任何令牌" }}</span>
+              </div>
+              <pre class="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-box bg-base-200 p-3 font-mono text-xs">{{ configJson }}</pre>
+            </div>
+          </template>
 
           <div
             v-if="!configReady"
             class="alert alert-warning alert-soft text-xs"
           >
-            请先连接素材库并补全 MCP 程序路径，再复制或写入配置。
+            {{
+              transport === "http"
+                ? "请先启动本地 HTTP 服务，再复制或写入配置。"
+                : "请先连接素材库并补全 MCP 程序路径，再复制或写入配置。"
+            }}
           </div>
 
           <div class="flex flex-wrap items-center gap-2">
@@ -537,7 +831,10 @@ async function installConfirmed(): Promise<void> {
               }}
             </div>
             <div v-if="installPreview.changed" class="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-box bg-base-200 p-2 font-mono">
-              {{ installPreview.merged_text }}
+              {{ installPreviewText }}
+            </div>
+            <div v-if="installPreview.changed && transport === 'http'" class="text-base-content/60">
+              预览中已隐藏会话令牌；确认写入时配置文件会包含完整令牌。
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <button
@@ -582,17 +879,25 @@ async function installConfirmed(): Promise<void> {
           <div class="rounded-box border border-base-300 bg-base-100 p-3 text-xs text-base-content/70">
             <div class="mb-1 text-sm font-medium text-base-content">接下来</div>
             <ol class="list-decimal space-y-0.5 pl-4">
-              <li>启动或重启 {{ preset.label }} 客户端，让它读取新配置。</li>
-              <li>客户端首次连接后会以“只读”权限出现在“智能体”列表。</li>
-              <li>回到“智能体”卡片，按需调整权限与允许导出的目录。</li>
+              <li v-for="stepText in nextSteps" :key="stepText">{{ stepText }}</li>
             </ol>
           </div>
 
           <div class="modal-action mt-2">
-            <button type="button" class="btn btn-ghost btn-sm" :disabled="installing" @click="step = 0">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              :disabled="installing || httpBusy"
+              @click="step = 0"
+            >
               上一步
             </button>
-            <button type="button" class="btn btn-primary btn-sm" :disabled="saving || installing" @click="close">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="saving || installing || httpBusy"
+              @click="close"
+            >
               完成
             </button>
           </div>

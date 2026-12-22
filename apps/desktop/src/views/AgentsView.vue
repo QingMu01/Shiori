@@ -10,6 +10,7 @@ import AgentConnectDialog from "../components/agents/AgentConnectDialog.vue";
 import ManualSessionIssue from "../components/agents/ManualSessionIssue.vue";
 import { useLoader } from "../composables/useLoader.ts";
 import { api } from "../core/api.ts";
+import { mcpHttpStop } from "../core/desktop.ts";
 import {
   createProfileForPrincipal,
   groupAgentSessions,
@@ -164,16 +165,17 @@ function adapterLabel(adapter: string | undefined): string {
 }
 
 function clientLabel(group: AgentSessionGroup): string {
+  const transportSuffix = group.profile?.transport === "http" ? " · HTTP" : "";
   const preset = group.profile?.client_preset
     ? findMcpClientPreset(group.profile.client_preset)
     : undefined;
-  if (preset) return preset.label;
+  if (preset) return `${preset.label}${transportSuffix}`;
   const clientName = group.client_name?.trim();
   if (clientName) {
     const matched = findMcpClientPreset(clientName.toLowerCase());
-    return matched?.label ?? clientName;
+    return `${matched?.label ?? clientName}${transportSuffix}`;
   }
-  return adapterLabel(group.adapter);
+  return `${adapterLabel(group.adapter)}${transportSuffix}`;
 }
 
 function lastUsedText(group: AgentSessionGroup): string {
@@ -411,6 +413,9 @@ async function revokeGroup(group: AgentSessionGroup): Promise<void> {
   let succeeded = 0;
   let firstError: unknown = null;
   try {
+    if (group.profile?.transport === "http") {
+      await mcpHttpStop(group.principal_id).catch(() => undefined);
+    }
     for (const session of targets) {
       try {
         await api.adminSessionRevoke(
@@ -462,6 +467,7 @@ async function confirmDeleteGroup(): Promise<void> {
   let revoked = 0;
   const targets = activeSessions(group);
   try {
+    await mcpHttpStop(group.principal_id).catch(() => undefined);
     for (const session of targets) {
       try {
         await api.adminSessionRevoke(

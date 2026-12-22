@@ -40,7 +40,7 @@ test("normalizePreferences repairs missing and malformed fields", () => {
       { path: "/libs/new", name: "新库", runtime_dir: "/run/new", last_opened_at: "2026-12-02T00:00:00Z" },
     ],
     agents: [
-      { id: "a", name: "A", principal_id: "p-a", client_preset: "dsh", created_at: "t1" },
+      { id: "a", name: "A", principal_id: "p-a", client_preset: "dsh", created_at: "t1", transport: "http" },
       { id: "a", name: "duplicate", principal_id: "p-a" },
       { name: "missing principal" },
     ],
@@ -54,6 +54,7 @@ test("normalizePreferences repairs missing and malformed fields", () => {
   );
   assert.equal(normalized.recent_libraries[1].name, "old");
   assert.equal(normalized.agents.length, 1);
+  assert.equal(normalized.agents[0].transport, "http");
   assert.deepEqual(normalized.hints, { seen: true });
 });
 

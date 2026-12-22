@@ -1888,12 +1888,15 @@ export interface RecentLibrary {
   last_opened_at: string;
 }
 
+export type McpTransport = "stdio" | "http";
+
 export interface AgentProfile {
   id: string;
   name: string;
   principal_id: string;
   client_preset: string;
   created_at: string;
+  transport?: McpTransport;
 }
 
 export interface Preferences {
@@ -1948,4 +1951,13 @@ export interface McpConfigPreviewResult {
   merged_text: string;
   changed: boolean;
   created: boolean;
+}
+
+export interface McpHttpEndpoint {
+  running: boolean;
+  principal_id: string;
+  listen: string;
+  url: string;
+  token: string;
+  pid: number;
 }
