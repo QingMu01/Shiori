@@ -175,11 +175,8 @@ function hasMixedTiers(group: AgentSessionGroup): boolean {
   return new Set(group.active_sessions.map((session) => session.tier)).size > 1;
 }
 
-function tierDisabled(group: AgentSessionGroup, tier: CapabilityTier): boolean {
-  if (busyGroups.has(group.key)) return true;
-  if (group.active_count === 0) return true;
-  if (!hasMixedTiers(group) && currentTier(group) === tier) return true;
-  return false;
+function tierDisabled(group: AgentSessionGroup): boolean {
+  return busyGroups.has(group.key) || group.active_count === 0;
 }
 
 function groupHasRoot(group: AgentSessionGroup, rootId: string): boolean {
@@ -273,7 +270,8 @@ async function saveNaming(): Promise<void> {
 }
 
 function requestTierChange(group: AgentSessionGroup, tier: CapabilityTier): void {
-  if (tierDisabled(group, tier)) return;
+  if (tierDisabled(group)) return;
+  if (!hasMixedTiers(group) && currentTier(group) === tier) return;
   if (tier === "full_content_write") {
     pendingTierConfirm.value = { groupKey: group.key, tier };
     return;
@@ -631,7 +629,7 @@ async function confirmRevokeSession(): Promise<void> {
                   type="button"
                   class="btn btn-sm w-full whitespace-normal"
                   :class="currentTier(group) === tier ? 'btn-primary' : 'btn-outline'"
-                  :disabled="tierDisabled(group, tier)"
+                  :disabled="tierDisabled(group)"
                   :aria-pressed="currentTier(group) === tier"
                   @click="requestTierChange(group, tier)"
                 >

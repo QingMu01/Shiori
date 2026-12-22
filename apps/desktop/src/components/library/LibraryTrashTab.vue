@@ -374,9 +374,9 @@ watch(
                     />
                   </th>
                   <th>素材</th>
-                  <th>类型</th>
-                  <th>原位置</th>
-                  <th>移入时间</th>
+                  <th class="hidden sm:table-cell">类型</th>
+                  <th class="hidden lg:table-cell">原位置</th>
+                  <th class="hidden lg:table-cell">移入时间</th>
                   <th>清除倒计时</th>
                   <th class="w-20"></th>
                 </tr>
@@ -407,12 +407,15 @@ watch(
                     >
                       {{ shortId(item.asset_id) }}
                     </div>
+                    <div class="text-[10px] text-base-content/60 lg:hidden">
+                      {{ formatPlacement(item.placement) }} · {{ formatTime(item.trashed_at) }}
+                    </div>
                   </td>
-                  <td>
+                  <td class="hidden sm:table-cell">
                     <Badge :text="label(ASSET_CLASS_LABELS, item.asset_class)" tone="ghost" />
                   </td>
-                  <td class="font-mono text-xs break-all">{{ formatPlacement(item.placement) }}</td>
-                  <td class="whitespace-nowrap text-xs">{{ formatTime(item.trashed_at) }}</td>
+                  <td class="hidden font-mono text-xs break-all lg:table-cell">{{ formatPlacement(item.placement) }}</td>
+                  <td class="hidden whitespace-nowrap text-xs lg:table-cell">{{ formatTime(item.trashed_at) }}</td>
                   <td
                     class="whitespace-nowrap text-xs"
                     :title="`预计 ${formatTime(item.purge_after)} 清除`"

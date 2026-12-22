@@ -348,8 +348,8 @@ async function installConfirmed(): Promise<void> {
 <template>
   <dialog class="modal" :class="{ 'modal-open': open }">
     <div class="modal-box max-h-[90vh] max-w-2xl overflow-y-auto">
-      <div class="flex flex-wrap items-start justify-between gap-2">
-        <div class="min-w-0">
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0 flex-1">
           <h3 class="text-lg font-semibold">{{ existingProfile ? "连接配置" : "连接 AI" }}</h3>
           <p class="mt-1 text-xs text-base-content/60">
             生成 MCP 客户端配置。配置只包含程序路径与运行时目录，不包含任何令牌；客户端连接后会自动以只读方式打开会话。
@@ -357,7 +357,7 @@ async function installConfirmed(): Promise<void> {
         </div>
         <button
           type="button"
-          class="btn btn-ghost btn-xs"
+          class="btn btn-ghost btn-xs shrink-0"
           :disabled="saving || installing || savingFile"
           @click="close"
         >

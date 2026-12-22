@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from "vue";
 
 import Badge from "./components/Badge.vue";
 import ConfirmDialog from "./components/ConfirmDialog.vue";
@@ -50,10 +50,20 @@ const showBootLoader = computed(
   () => !connection.server && (connection.bootState === "idle" || connection.bootState === "booting"),
 );
 const sidebarViews = VIEWS;
+const contentRef = ref<HTMLElement | null>(null);
 
 onMounted(() => {
   void boot();
 });
+
+watch(
+  () => navigation.active,
+  () => {
+    void nextTick(() => {
+      if (contentRef.value) contentRef.value.scrollTop = 0;
+    });
+  },
+);
 
 watch(
   () => connection.status,
@@ -256,7 +266,7 @@ async function stopForNewLibrary(): Promise<void> {
         <div v-if="connection.status === 'degraded' && connection.error" class="px-4 pt-3">
           <ErrorNotice :error="connection.error" title="与 Core 的连接已中断，界面保留当前状态" />
         </div>
-        <div class="min-h-0 flex-1 overflow-auto p-4">
+        <div ref="contentRef" class="min-h-0 flex-1 overflow-auto p-4">
           <KeepAlive>
             <component :is="currentView" :key="navigation.active" />
           </KeepAlive>
