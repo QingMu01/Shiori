@@ -67,7 +67,8 @@ pub fn upload_files_dir(library_root: &Path) -> PathBuf {
 #[derive(Debug, Clone)]
 pub struct UploadRow {
     pub upload_id: String,
-    pub session_id: String,
+    /// Empty DB sentinel for admin-owned sessions is decoded as `None`.
+    pub session_id: Option<String>,
     pub target_placement: Placement,
     pub status: UploadSessionStatus,
     pub created_at: String,
@@ -78,6 +79,10 @@ pub struct UploadRow {
     pub consumed_job_id: Option<String>,
     pub cancelled_at: Option<String>,
     pub created_by_json: String,
+}
+
+fn session_id_from_db(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
 }
 
 impl UploadRow {
@@ -189,7 +194,7 @@ pub fn load_upload(conn: &Connection, upload_id: &str) -> Result<Option<UploadRo
     };
     Ok(Some(UploadRow {
         upload_id,
-        session_id,
+        session_id: session_id_from_db(session_id),
         target_placement: Placement {
             path: target_placement,
         },
@@ -496,7 +501,9 @@ fn create_inner(
         "upload session create params",
     )?;
     let parsed: shiori_api::CreateUploadSessionParams = params::deserialize(values)?;
-    if parsed.session_id.trim().is_empty() {
+    if let Some(session_id) = &parsed.session_id
+        && session_id.trim().is_empty()
+    {
         return Err(invalid(
             "session_id must not be empty",
             "session_id",
@@ -532,14 +539,16 @@ fn create_inner(
         db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
-    let Some(session) = sessions::find_session_by_id(&tx, &parsed.session_id)? else {
-        return Err(not_found());
-    };
-    if session.revoked_at.is_some() || session.is_expired_at(now) {
-        return Err(conflict(
-            "session_not_active",
-            "upload session must bind an active data session",
-        ));
+    if let Some(session_id) = &parsed.session_id {
+        let Some(session) = sessions::find_session_by_id(&tx, session_id)? else {
+            return Err(not_found());
+        };
+        if session.revoked_at.is_some() || session.is_expired_at(now) {
+            return Err(conflict(
+                "session_not_active",
+                "upload session must bind an active data session",
+            ));
+        }
     }
     let upload_id = uuid::Uuid::new_v4().to_string();
     let expires_epoch = now.saturating_add(ttl as i64);
@@ -556,7 +565,7 @@ fn create_inner(
              ) VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6, NULL, NULL, NULL, NULL, ?7)",
             params![
                 upload_id,
-                parsed.session_id,
+                parsed.session_id.as_deref().unwrap_or(""),
                 target_placement.path,
                 now_text,
                 expires_at,
@@ -577,7 +586,7 @@ fn create_inner(
             None,
             json!({
                 "upload_id": upload_id,
-                "session_id": parsed.session_id,
+                "session_id": parsed.session_id.clone(),
                 "status": "open",
                 "target_placement": target_placement.path,
                 "target_placement_path": target_placement.path,
@@ -704,7 +713,7 @@ fn list_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
         };
         let row = UploadRow {
             upload_id,
-            session_id,
+            session_id: session_id_from_db(session_id),
             target_placement: Placement {
                 path: target_placement,
             },
@@ -1136,7 +1145,7 @@ fn seal_inner(
             None,
             json!({
                 "upload_id": parsed.upload_id,
-                "session_id": sealed_row.session_id,
+                "session_id": sealed_row.session_id.clone(),
                 "status": "sealed",
                 "target_placement": sealed_row.target_placement.path,
                 "target_placement_path": sealed_row.target_placement.path,
@@ -1299,7 +1308,7 @@ fn cancel_inner(
             None,
             json!({
                 "upload_id": parsed.upload_id,
-                "session_id": cancelled_row.session_id,
+                "session_id": cancelled_row.session_id.clone(),
                 "status": "cancelled",
                 "target_placement": cancelled_row.target_placement.path,
                 "target_placement_path": cancelled_row.target_placement.path,
@@ -1336,7 +1345,7 @@ fn cancel_inner(
 #[derive(Debug, Clone)]
 pub struct ResolvedUpload {
     pub upload_id: String,
-    pub session_id: String,
+    pub session_id: Option<String>,
     pub target_placement: Placement,
     pub base_dir: PathBuf,
     pub files: Vec<UploadFileRow>,
@@ -1356,7 +1365,7 @@ pub(crate) fn resolve_for_use(
         return Err(not_found());
     };
     if let Some(session) = auth.session()
-        && row.session_id != session.session_id
+        && row.session_id.as_deref() != Some(session.session_id.as_str())
     {
         return Err(not_found());
     }

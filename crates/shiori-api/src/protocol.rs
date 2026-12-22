@@ -70,6 +70,10 @@ pub const MAX_DIAGNOSE_LIMIT: u32 = 200;
 pub const TRASH_RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
 pub const MIN_TRASH_RETENTION_SECONDS: u64 = 0;
 pub const MAX_TRASH_RETENTION_SECONDS: u64 = 365 * 24 * 60 * 60;
+
+/// Defaults and bounds for `admin.trash.list` (contract §8.45).
+pub const DEFAULT_TRASH_LIST_LIMIT: u32 = 50;
+pub const MAX_TRASH_LIST_LIMIT: u32 = 100;
 pub const IDEMPOTENCY_RETENTION_SECONDS: u64 = 24 * 60 * 60;
 pub const IMPORT_DRAFT_RETENTION_SECONDS: u64 = 60 * 60;
 pub const DEFAULT_SESSION_TTL_SECONDS: u64 = 24 * 60 * 60;

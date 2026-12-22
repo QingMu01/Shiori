@@ -1,13 +1,16 @@
-//! Trash retention policy and explicit early purge (`admin.retention.*`,
-//! contract §8.37).
+//! Trash retention policy, explicit early purge and trash listing
+//! (`admin.retention.*`, `admin.trash.list`; contract §8.37, §8.45).
 
+use base64::Engine as _;
 use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
 use shiori_api::{
-    ApiError, BatchStatus, ErrorCode, IDEMPOTENCY_RETENTION_SECONDS, LifecycleInfo, LifecycleState,
-    MAX_BATCH_ITEMS, MAX_TRASH_RETENTION_SECONDS, MIN_TRASH_RETENTION_SECONDS, PurgeBatchResult,
+    ApiError, BatchStatus, DEFAULT_TRASH_LIST_LIMIT, ErrorCode, IDEMPOTENCY_RETENTION_SECONDS,
+    LifecycleInfo, LifecycleState, MAX_BATCH_ITEMS, MAX_TRASH_LIST_LIMIT,
+    MAX_TRASH_RETENTION_SECONDS, MIN_TRASH_RETENTION_SECONDS, Placement, PurgeBatchResult,
     PurgeItemResult, PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams, RetentionPolicy,
-    SetRetentionPolicyParams, TRASH_RETENTION_SECONDS,
+    SetRetentionPolicyParams, TRASH_RETENTION_SECONDS, TrashListItem, TrashListParams,
+    TrashListResult,
 };
 
 use crate::assets::{self, LifecycleOp};
@@ -45,6 +48,190 @@ fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
         updated_at: store::get_setting(&conn, UPDATED_AT_SETTING)?,
     };
     serde_json::to_value(&policy).map_err(|error| db::internal_error("result encode", error))
+}
+
+// ---------------------------------------------------------------------------
+// admin.trash.list
+// ---------------------------------------------------------------------------
+
+const TRASH_CURSOR_VERSION: u32 = 1;
+
+struct TrashListRow {
+    asset_id: String,
+    version_id: Option<String>,
+    asset_class: String,
+    title: Option<String>,
+    trashed_at: Option<String>,
+    purge_after: Option<String>,
+    placement_path: String,
+}
+
+fn trash_invalid(message: impl Into<String>, field: &str, reason: &str) -> ApiError {
+    ApiError::new(ErrorCode::InvalidRequest, message)
+        .with_detail("field", field)
+        .with_detail("reason", reason)
+}
+
+fn encode_trash_cursor(library_id: &str, payload: &Value) -> String {
+    let envelope = json!({
+        "d": payload,
+        "c": crate::auth::sha256_hex(format!(
+            "shiori-trash-cursor-v1\n{library_id}\n{}",
+            store::canonical_json(payload)
+        )),
+    });
+    let bytes = serde_json::to_vec(&envelope).unwrap_or_default();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn decode_trash_cursor(library_id: &str, cursor: &str, limit: u32) -> Result<u64, ApiError> {
+    let invalid_cursor = || trash_invalid("invalid cursor", "cursor", "invalid_cursor");
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor.as_bytes())
+        .map_err(|_| invalid_cursor())?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_cursor())?;
+    let payload = value.get("d").ok_or_else(invalid_cursor)?;
+    let expected = crate::auth::sha256_hex(format!(
+        "shiori-trash-cursor-v1\n{library_id}\n{}",
+        store::canonical_json(payload)
+    ));
+    if value.get("c").and_then(Value::as_str) != Some(expected.as_str()) {
+        return Err(invalid_cursor());
+    }
+    if payload.get("v").and_then(Value::as_u64) != Some(TRASH_CURSOR_VERSION as u64) {
+        return Err(invalid_cursor());
+    }
+    if payload.get("l").and_then(Value::as_u64) != Some(limit as u64) {
+        return Err(invalid_cursor());
+    }
+    payload
+        .get("o")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid_cursor)
+}
+
+pub(crate) fn trash_list(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
+    match trash_list_inner(state, values) {
+        Ok(value) => (Ok(value), false),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn trash_list_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
+    params::check_known_keys(values, &["limit", "cursor"], "trash list params")?;
+    let object = values
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    if let Some(value) = object.get("cursor")
+        && value.as_str().is_none()
+    {
+        return Err(trash_invalid(
+            "cursor must be a string",
+            "cursor",
+            "invalid_type",
+        ));
+    }
+    let parsed: TrashListParams = params::deserialize(values)?;
+    let limit = match parsed.limit {
+        None => DEFAULT_TRASH_LIST_LIMIT,
+        Some(raw) if !(1..=MAX_TRASH_LIST_LIMIT).contains(&raw) => {
+            return Err(trash_invalid(
+                format!("limit must be between 1 and {MAX_TRASH_LIST_LIMIT}"),
+                "limit",
+                "out_of_range",
+            ));
+        }
+        Some(raw) => raw,
+    };
+    let offset = match parsed.cursor.as_deref() {
+        Some(cursor) => decode_trash_cursor(state.library_id(), cursor, limit)?,
+        None => 0,
+    };
+    let conn = state.db.lock();
+    let total: i64 = db::map_db(
+        "trash list count",
+        conn.query_row(
+            "SELECT COUNT(*) FROM assets WHERE lifecycle = 'trashed'",
+            [],
+            |row| row.get(0),
+        ),
+    )?;
+    let rows: Vec<TrashListRow> = {
+        let mut statement = db::map_db(
+            "trash list prepare",
+            conn.prepare(
+                "SELECT asset_id, current_version_id, asset_class, title, trashed_at,
+                        purge_after, placement_path
+                 FROM assets
+                 WHERE lifecycle = 'trashed'
+                 ORDER BY purge_after ASC, asset_id ASC
+                 LIMIT ?1 OFFSET ?2",
+            ),
+        )?;
+        let mapped = statement
+            .query_map(params![limit as i64 + 1, offset as i64], |row| {
+                Ok(TrashListRow {
+                    asset_id: row.get(0)?,
+                    version_id: row.get(1)?,
+                    asset_class: row.get(2)?,
+                    title: row.get(3)?,
+                    trashed_at: row.get(4)?,
+                    purge_after: row.get(5)?,
+                    placement_path: row.get(6)?,
+                })
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("trash list query", mapped)?
+    };
+    let has_more = rows.len() > limit as usize;
+    let mut items = Vec::new();
+    for row in rows.into_iter().take(limit as usize) {
+        let Some(asset_class) = assets::parse_asset_class(&row.asset_class) else {
+            return Err(db::internal_error(
+                "trash list asset class decode",
+                row.asset_class,
+            ));
+        };
+        let version_id = row.version_id.ok_or_else(|| {
+            db::internal_error("trash list version decode", "missing current_version_id")
+        })?;
+        let trashed_at = row.trashed_at.ok_or_else(|| {
+            db::internal_error("trash list trashed_at decode", "missing trashed_at")
+        })?;
+        let purge_after = row.purge_after.ok_or_else(|| {
+            db::internal_error("trash list purge_after decode", "missing purge_after")
+        })?;
+        items.push(TrashListItem {
+            asset_id: row.asset_id,
+            version_id,
+            asset_class,
+            title: row.title,
+            trashed_at,
+            purge_after,
+            placement: Placement {
+                path: row.placement_path,
+            },
+        });
+    }
+    let next_cursor = if has_more {
+        Some(encode_trash_cursor(
+            state.library_id(),
+            &json!({
+                "v": TRASH_CURSOR_VERSION,
+                "o": offset + items.len() as u64,
+                "l": limit,
+            }),
+        ))
+    } else {
+        None
+    };
+    let result = TrashListResult {
+        items,
+        total: total.max(0) as u64,
+        has_more,
+        next_cursor,
+    };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
 }
 
 pub(crate) fn set(

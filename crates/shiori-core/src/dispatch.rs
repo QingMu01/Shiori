@@ -516,6 +516,7 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "deliveries.get"
             | "admin.upload_session.list"
             | "admin.retention.get"
+            | "admin.trash.list"
             | "admin.output_root.list"
             | "admin.analysis.provider.list"
             | "admin.analysis.settings.get"
@@ -776,6 +777,7 @@ fn dispatch_authenticated(
             crate::upload::cancel(state, auth, params_value, idempotency_key, request_id)
         }
         "admin.retention.get" => crate::retention::get(state, params_value),
+        "admin.trash.list" => crate::retention::trash_list(state, params_value),
         "admin.retention.set" => {
             crate::retention::set(state, auth, params_value, idempotency_key, request_id)
         }
@@ -1025,6 +1027,13 @@ fn authenticate(
             if let Err(error) = validate_session(&row) {
                 audit_auth_failure(state, channel, method, request_id, &error, Some(&row));
                 return Err(error);
+            }
+            let mut row = row;
+            if let Err(error) = sessions::touch_last_used(state, &mut row) {
+                crate::log::error(
+                    "session_last_used_update_failed",
+                    &[("detail", Value::String(error.to_string()))],
+                );
             }
             Ok(AuthContext::Session(Box::new(row)))
         }

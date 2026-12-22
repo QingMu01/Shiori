@@ -79,7 +79,7 @@ fn create_sealed_upload(
     let upload = admin
         .admin_upload_session_create(
             &CreateUploadSessionParams {
-                session_id: session_id.to_string(),
+                session_id: Some(session_id.to_string()),
                 target_placement: target_placement.map(|path| Placement {
                     path: path.to_string(),
                 }),

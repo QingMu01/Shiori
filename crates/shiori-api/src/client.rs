@@ -556,6 +556,13 @@ impl ApiClient {
         self.call_with_key("admin.retention.purge", params, idempotency_key)
     }
 
+    pub fn admin_trash_list(
+        &mut self,
+        params: &TrashListParams,
+    ) -> Result<TrashListResult, ClientError> {
+        self.call("admin.trash.list", params)
+    }
+
     pub fn assets_search(&mut self, params: &SearchParams) -> Result<SearchResult, ClientError> {
         self.call("assets.search", params)
     }

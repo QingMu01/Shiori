@@ -2504,7 +2504,9 @@ pub struct UploadFileInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadSessionInfo {
     pub upload_id: String,
-    pub session_id: String,
+    /// Data session binding; omitted for admin-owned upload sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub target_placement: Placement,
     pub status: UploadSessionStatus,
     pub created_at: String,
@@ -2520,7 +2522,9 @@ pub struct UploadSessionInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateUploadSessionParams {
-    pub session_id: String,
+    /// Omitted or null creates an admin-owned upload session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_placement: Option<Placement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2669,6 +2673,40 @@ pub struct PurgeBatchResult {
 
 pub type RetentionPurgeResult = PurgeBatchResult;
 pub type RetentionPurgeBatchResult = PurgeBatchResult;
+
+// ---------------------------------------------------------------------------
+// admin.trash.list
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrashListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashListItem {
+    pub asset_id: String,
+    pub version_id: String,
+    pub asset_class: AssetClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub trashed_at: String,
+    pub purge_after: String,
+    pub placement: Placement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashListResult {
+    pub items: Vec<TrashListItem>,
+    pub total: u64,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
 
 // ---------------------------------------------------------------------------
 // Output roots: admin.output_root.*

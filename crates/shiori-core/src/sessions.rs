@@ -23,6 +23,7 @@ const ADMIN_IDEMPOTENCY_PRINCIPAL: &str = "admin:local-admin";
 /// Stored `expires_epoch` sentinel for sessions that never expire.
 pub const NEVER_EXPIRES_EPOCH: i64 = i64::MAX;
 pub const NEVER_EXPIRES_AT: &str = "9999-12-31T23:59:59Z";
+const LAST_USED_THROTTLE_SECONDS: i64 = 60;
 
 pub struct SessionRow {
     pub session_id: String,
@@ -1111,5 +1112,56 @@ pub fn status_as_str(status: SessionStatus) -> &'static str {
         SessionStatus::Active => "active",
         SessionStatus::Expired => "expired",
         SessionStatus::Revoked => "revoked",
+    }
+}
+
+fn should_update_last_used(last_used_at: Option<&str>, now: i64) -> bool {
+    let Some(last) = last_used_at else {
+        return true;
+    };
+    match chrono::DateTime::parse_from_rfc3339(last) {
+        Ok(parsed) => now.saturating_sub(parsed.timestamp()) >= LAST_USED_THROTTLE_SECONDS,
+        Err(_) => true,
+    }
+}
+
+/// Best-effort throttled update of a data session's `last_used_at`.
+pub(crate) fn touch_last_used(state: &CoreState, row: &mut SessionRow) -> Result<(), ApiError> {
+    let now = now_epoch();
+    if !should_update_last_used(row.last_used_at.as_deref(), now) {
+        return Ok(());
+    }
+    let now_text = format_epoch(now);
+    let cutoff = format_epoch(now.saturating_sub(LAST_USED_THROTTLE_SECONDS));
+    let conn = state.db.lock();
+    db::map_db(
+        "session last_used update",
+        conn.execute(
+            "UPDATE sessions SET last_used_at = ?1
+             WHERE session_id = ?2 AND (last_used_at IS NULL OR last_used_at <= ?3)",
+            params![now_text, row.session_id, cutoff],
+        ),
+    )?;
+    row.last_used_at = Some(now_text);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_used_throttle_window() {
+        let now = 1_767_225_600;
+        assert!(should_update_last_used(None, now));
+        assert!(should_update_last_used(Some("invalid"), now));
+        assert!(should_update_last_used(
+            Some(&format_epoch(now - LAST_USED_THROTTLE_SECONDS)),
+            now
+        ));
+        assert!(!should_update_last_used(
+            Some(&format_epoch(now - LAST_USED_THROTTLE_SECONDS + 1)),
+            now
+        ));
     }
 }

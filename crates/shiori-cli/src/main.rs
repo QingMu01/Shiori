@@ -759,10 +759,10 @@ enum ImportCommands {
 
 #[derive(Subcommand)]
 enum UploadCommands {
-    /// Open a controlled upload session bound to an active data session
+    /// Open a controlled upload session, optionally bound to an active data session
     Create {
         #[arg(long)]
-        session_id: String,
+        session_id: Option<String>,
         #[arg(long, value_name = "PATH")]
         target_placement: Option<String>,
         #[arg(long)]
@@ -5145,7 +5145,7 @@ fn print_asset_human(asset: &AssetView, suggestions: Option<&MachineSuggestions>
 
 fn print_upload_session_human(info: &UploadSessionInfo) {
     println!("upload_id={}", info.upload_id);
-    println!("session_id={}", info.session_id);
+    println!("session_id={}", info.session_id.as_deref().unwrap_or("-"));
     println!("status={}", upload_session_status_name(info.status));
     println!("target_placement={}", info.target_placement.path);
     println!("created_at={}", info.created_at);

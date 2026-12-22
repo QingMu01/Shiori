@@ -138,6 +138,7 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.audit.read"
         | "admin.upload_session.list"
         | "admin.retention.get"
+        | "admin.trash.list"
         | "admin.output_root.list"
         | "admin.backup.verify"
         | "admin.jobs.diagnose" => MethodSpec::admin(false),
@@ -329,6 +330,8 @@ mod tests {
             "admin.controlled_terms.list",
             "admin.controlled_terms.set",
             "admin.audit.read",
+            "admin.upload_session.list",
+            "admin.trash.list",
         ] {
             let spec = method_spec(method).expect("admin method must exist");
             assert!(spec.admin_only, "{method} must be admin-only");

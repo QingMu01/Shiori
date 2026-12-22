@@ -2630,6 +2630,19 @@ fn content_lifecycle_stage3_dtos_roundtrip() {
         "ttl_seconds": 3600
     }));
     assert_eq!(create_params.ttl_seconds, Some(3600));
+    let admin_create: CreateUploadSessionParams = roundtrip(json!({
+        "target_placement": { "path": "/incoming" }
+    }));
+    assert_eq!(admin_create.session_id, None);
+    let admin_session_info: CreateUploadSessionResult = roundtrip(json!({
+        "upload_id": "018f4c2a-0000-7000-8000-0000000000ab",
+        "target_placement": { "path": "/incoming" },
+        "status": "open",
+        "created_at": "2026-12-17T10:00:00Z",
+        "expires_at": "2026-12-17T11:00:00Z",
+        "files": []
+    }));
+    assert_eq!(admin_session_info.session_id, None);
     let session_info: CreateUploadSessionResult = roundtrip(json!({
         "upload_id": "018f4c2a-0000-7000-8000-0000000000ab",
         "session_id": "018f4c2a-0000-7000-8000-0000000000aa",
@@ -2681,6 +2694,38 @@ fn content_lifecycle_stage3_dtos_roundtrip() {
         roundtrip(json!({ "upload_id": "018f4c2a-0000-7000-8000-0000000000ab" }));
     let _: UploadCancelParams =
         roundtrip(json!({ "upload_id": "018f4c2a-0000-7000-8000-0000000000ab" }));
+
+    let _: TrashListParams = roundtrip(json!({ "limit": 50 }));
+    let trash: TrashListResult = roundtrip(json!({
+        "items": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "version_id": "018f4c2a-0000-7000-8000-000000000002",
+            "asset_class": "static_image",
+            "title": "Draft",
+            "trashed_at": "2026-12-17T10:00:00Z",
+            "purge_after": "2026-12-24T10:00:00Z",
+            "placement": { "path": "/incoming/draft" }
+        }],
+        "total": 1,
+        "has_more": false
+    }));
+    assert_eq!(trash.items[0].title.as_deref(), Some("Draft"));
+    assert_eq!(trash.total, 1);
+    let second: TrashListResult = roundtrip(json!({
+        "items": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000003",
+            "version_id": "018f4c2a-0000-7000-8000-000000000004",
+            "asset_class": "frame_sequence",
+            "trashed_at": "2026-12-17T10:00:00Z",
+            "purge_after": "2026-12-24T10:00:00Z",
+            "placement": { "path": "/" }
+        }],
+        "total": 2,
+        "has_more": true,
+        "next_cursor": "opaque"
+    }));
+    assert_eq!(second.items[0].title, None);
+    assert_eq!(second.items[0].asset_class, AssetClass::FrameSequence);
 
     let retention: RetentionPolicy = roundtrip(json!({ "trash_retention_seconds": 604800 }));
     assert_eq!(retention.trash_retention_seconds, 604800);

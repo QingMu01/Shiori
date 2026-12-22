@@ -339,6 +339,56 @@ fn import_static(admin: &mut ApiClient, root_id: &str, metadata: MetadataFields)
     }
 }
 
+fn import_static_at(
+    admin: &mut ApiClient,
+    root_id: &str,
+    title: &str,
+    placement_path: &str,
+) -> ImportedAsset {
+    let plan = admin
+        .assets_import_plan(
+            &plan_params(
+                Some(root_id.to_string()),
+                None,
+                vec![ImportManifestItem {
+                    source: SampleCode::D.relative_path().to_string(),
+                    files: None,
+                    metadata: Some(MetadataFields {
+                        title: Some(title.to_string()),
+                        ..MetadataFields::default()
+                    }),
+                    placement: Some(Placement {
+                        path: placement_path.to_string(),
+                    }),
+                    frame_structure: Some(single_spec()),
+                }],
+                None,
+            ),
+            None,
+        )
+        .expect("plan");
+    assert_eq!(plan.status, BatchStatus::Succeeded, "{plan:?}");
+    let commit = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: plan.draft_id,
+            },
+            None,
+        )
+        .expect("commit");
+    let job = wait_job(admin, &commit.job_id);
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    let result = match job.result.unwrap() {
+        JobResult::ImportCommit(result) => result,
+        other => panic!("unexpected job result {other:?}"),
+    };
+    let item = &result.items[0];
+    ImportedAsset {
+        asset_id: item.asset_id.clone().unwrap(),
+        version_id: item.version_id.clone().unwrap(),
+    }
+}
+
 struct ImportedAsset {
     asset_id: String,
     version_id: String,
@@ -468,7 +518,7 @@ fn upload_session_create_put_seal_cancel_list_and_errors() {
     // Missing session / invalid placement / invalid ttl.
     let missing = expect_api_error(admin.admin_upload_session_create(
         &CreateUploadSessionParams {
-            session_id: uuid::Uuid::new_v4().to_string(),
+            session_id: Some(uuid::Uuid::new_v4().to_string()),
             target_placement: None,
             ttl_seconds: None,
         },
@@ -477,7 +527,7 @@ fn upload_session_create_put_seal_cancel_list_and_errors() {
     assert_eq!(missing.code, ErrorCode::NotFound);
     let bad_path = expect_api_error(admin.admin_upload_session_create(
         &CreateUploadSessionParams {
-            session_id: session.session.session_id.clone(),
+            session_id: Some(session.session.session_id.clone()),
             target_placement: Some(Placement {
                 path: "/bad//path".to_string(),
             }),
@@ -492,7 +542,7 @@ fn upload_session_create_put_seal_cancel_list_and_errors() {
     );
     let bad_ttl = expect_api_error(admin.admin_upload_session_create(
         &CreateUploadSessionParams {
-            session_id: session.session.session_id.clone(),
+            session_id: Some(session.session.session_id.clone()),
             target_placement: None,
             ttl_seconds: Some(59),
         },
@@ -515,7 +565,7 @@ fn upload_session_create_put_seal_cancel_list_and_errors() {
         .expect("revoke");
     let inactive = expect_api_error(admin.admin_upload_session_create(
         &CreateUploadSessionParams {
-            session_id: other.session.session_id.clone(),
+            session_id: Some(other.session.session_id.clone()),
             target_placement: None,
             ttl_seconds: None,
         },
@@ -530,7 +580,7 @@ fn upload_session_create_put_seal_cancel_list_and_errors() {
     let created = admin
         .admin_upload_session_create(
             &CreateUploadSessionParams {
-                session_id: session.session.session_id.clone(),
+                session_id: Some(session.session.session_id.clone()),
                 target_placement: Some(Placement {
                     path: "/incoming/hero".to_string(),
                 }),
@@ -546,7 +596,7 @@ fn upload_session_create_put_seal_cancel_list_and_errors() {
     let replay = admin
         .admin_upload_session_create(
             &CreateUploadSessionParams {
-                session_id: session.session.session_id.clone(),
+                session_id: Some(session.session.session_id.clone()),
                 target_placement: Some(Placement {
                     path: "/incoming/hero".to_string(),
                 }),
@@ -781,7 +831,7 @@ fn upload_import_plan_commit_preview_options_and_placement() {
     let upload = admin
         .admin_upload_session_create(
             &CreateUploadSessionParams {
-                session_id: session.session.session_id.clone(),
+                session_id: Some(session.session.session_id.clone()),
                 target_placement: Some(Placement {
                     path: "/incoming/hero".to_string(),
                 }),
@@ -1107,7 +1157,7 @@ fn upload_expiry_cleanup_and_cancel_staging() {
     let created = admin
         .admin_upload_session_create(
             &CreateUploadSessionParams {
-                session_id: session.session.session_id.clone(),
+                session_id: Some(session.session.session_id.clone()),
                 target_placement: None,
                 ttl_seconds: Some(60),
             },
@@ -1169,6 +1219,550 @@ fn upload_expiry_cleanup_and_cancel_staging() {
         .unwrap()
     };
     assert_eq!(row_count, 0);
+    proc.stop();
+}
+
+#[test]
+fn admin_owned_upload_session_detect_plan_commit_and_data_denial() {
+    let workspace = make_workspace();
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let session = issue_session(
+        &mut admin,
+        "data-uploader",
+        CapabilityTier::FullContentWrite,
+    );
+    let mut data = ApiClient::connect_data(&workspace.runtime, &session.token).expect("data");
+
+    let empty = expect_api_error(admin.admin_upload_session_create(
+        &CreateUploadSessionParams {
+            session_id: Some(String::new()),
+            target_placement: None,
+            ttl_seconds: None,
+        },
+        None,
+    ));
+    assert_eq!(empty.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        empty.details.get("reason").and_then(Value::as_str),
+        Some("invalid_value")
+    );
+
+    let upload = admin
+        .admin_upload_session_create(
+            &CreateUploadSessionParams {
+                session_id: None,
+                target_placement: Some(Placement {
+                    path: "/desktop/import".to_string(),
+                }),
+                ttl_seconds: None,
+            },
+            Some("admin-upload-create-1"),
+        )
+        .expect("create admin-owned upload");
+    assert_eq!(upload.session_id, None);
+    assert_eq!(upload.status, UploadSessionStatus::Open);
+    let created_json = serde_json::to_value(&upload).expect("encode upload");
+    assert!(created_json.get("session_id").is_none());
+    upload_file_from_path(
+        &mut admin,
+        &upload.upload_id,
+        "hero/idle.png",
+        &workspace.samples_root.join(SampleCode::D.relative_path()),
+    );
+    let sealed = admin
+        .admin_upload_session_seal(
+            &UploadSealParams {
+                upload_id: upload.upload_id.clone(),
+            },
+            None,
+        )
+        .expect("seal");
+    assert_eq!(sealed.session_id, None);
+    assert_eq!(sealed.status, UploadSessionStatus::Sealed);
+
+    let all = admin
+        .admin_upload_session_list(&ListUploadSessionsParams::default())
+        .expect("list all uploads");
+    let listed = all
+        .sessions
+        .iter()
+        .find(|entry| entry.upload_id == upload.upload_id)
+        .expect("admin-owned upload listed");
+    assert_eq!(listed.session_id, None);
+    let filtered = admin
+        .admin_upload_session_list(&ListUploadSessionsParams {
+            session_id: Some(session.session.session_id.clone()),
+            status: None,
+        })
+        .expect("filtered upload list");
+    assert!(
+        filtered
+            .sessions
+            .iter()
+            .all(|entry| entry.upload_id != upload.upload_id)
+    );
+
+    // Data sessions cannot use admin-owned uploads as a controlled source.
+    let denied_detect = expect_api_error(data.assets_frame_structure_detect(
+        &DetectFrameStructureParams {
+            root_id: None,
+            upload_id: Some(upload.upload_id.clone()),
+            source: "hero/idle.png".to_string(),
+        },
+    ));
+    assert_eq!(denied_detect.code, ErrorCode::NotFound);
+    let denied_plan = expect_api_error(data.assets_import_plan(
+        &plan_params(
+            None,
+            Some(upload.upload_id.clone()),
+            vec![manifest_item("hero/idle.png", None, single_spec())],
+            None,
+        ),
+        None,
+    ));
+    assert_eq!(denied_plan.code, ErrorCode::NotFound);
+
+    let detected = admin
+        .assets_frame_structure_detect(&DetectFrameStructureParams {
+            root_id: None,
+            upload_id: Some(upload.upload_id.clone()),
+            source: "hero/idle.png".to_string(),
+        })
+        .expect("admin detect admin-owned upload");
+    assert_eq!(detected.source, "hero/idle.png");
+    assert!(!detected.candidates.is_empty());
+
+    let plan = admin
+        .assets_import_plan(
+            &plan_params(
+                None,
+                Some(upload.upload_id.clone()),
+                vec![ImportManifestItem {
+                    source: "hero/idle.png".to_string(),
+                    files: None,
+                    metadata: Some(samples::sample_metadata(SampleCode::D)),
+                    placement: None,
+                    frame_structure: Some(single_spec()),
+                }],
+                None,
+            ),
+            None,
+        )
+        .expect("admin plan admin-owned upload");
+    assert_eq!(plan.status, BatchStatus::Succeeded, "{plan:?}");
+    let draft = plan.items[0].draft.as_ref().expect("draft");
+    assert_eq!(draft.placement.path, "/desktop/import");
+    let commit = admin
+        .assets_import_commit(
+            &ImportCommitParams {
+                draft_id: plan.draft_id.clone(),
+            },
+            None,
+        )
+        .expect("commit admin-owned upload");
+    let job = wait_job(&mut admin, &commit.job_id);
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    let result = match job.result.unwrap() {
+        JobResult::ImportCommit(result) => result,
+        other => panic!("unexpected job result {other:?}"),
+    };
+    let asset_id = result.items[0].asset_id.clone().expect("asset id");
+    let version_id = result.items[0].version_id.clone().expect("version id");
+    let asset = get_asset(&mut admin, &asset_id);
+    assert_eq!(asset.placement.path, "/desktop/import");
+    let upload_status: Option<String> = {
+        let db = open_db(&workspace.library);
+        db.query_row(
+            "SELECT status FROM upload_sessions WHERE upload_id = ?1",
+            rusqlite::params![upload.upload_id],
+            |row| row.get(0),
+        )
+        .ok()
+    };
+    if let Some(status) = upload_status {
+        assert_eq!(status, "consumed");
+    }
+
+    // Admin replace_content can use admin-owned uploads; data sessions cannot.
+    let replacement = admin
+        .admin_upload_session_create(
+            &CreateUploadSessionParams {
+                session_id: None,
+                target_placement: None,
+                ttl_seconds: None,
+            },
+            None,
+        )
+        .expect("replacement upload");
+    upload_file_from_path(
+        &mut admin,
+        &replacement.upload_id,
+        "replacement.png",
+        &workspace.samples_root.join(SampleCode::D.relative_path()),
+    );
+    admin
+        .admin_upload_session_seal(
+            &UploadSealParams {
+                upload_id: replacement.upload_id.clone(),
+            },
+            None,
+        )
+        .expect("seal replacement");
+    let denied_replace = expect_api_error(data.assets_replace_content(
+        &ReplaceContentParams {
+            asset_id: asset_id.clone(),
+            expected_version: version_id.clone(),
+            root_id: None,
+            upload_id: Some(replacement.upload_id.clone()),
+            source: "replacement.png".to_string(),
+            files: None,
+            frame_structure: Some(single_spec()),
+            reuse_frame_structure: None,
+            dry_run: Some(true),
+        },
+        None,
+    ));
+    assert_eq!(denied_replace.code, ErrorCode::NotFound);
+    let admin_dry = admin
+        .assets_replace_content(
+            &ReplaceContentParams {
+                asset_id,
+                expected_version: version_id,
+                root_id: None,
+                upload_id: Some(replacement.upload_id.clone()),
+                source: "replacement.png".to_string(),
+                files: None,
+                frame_structure: Some(single_spec()),
+                reuse_frame_structure: None,
+                dry_run: Some(true),
+            },
+            None,
+        )
+        .expect("admin replace dry run with admin-owned upload");
+    assert!(admin_dry.dry_run);
+    assert!(!admin_dry.applied);
+    admin
+        .admin_upload_session_cancel(
+            &UploadCancelParams {
+                upload_id: replacement.upload_id,
+            },
+            None,
+        )
+        .expect("cancel replacement upload");
+    proc.stop();
+}
+
+#[test]
+fn trash_list_orders_paginates_filters_and_requires_admin() {
+    let workspace = make_workspace();
+    let env_t1 = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_CLOCK_RFC3339", "2026-01-01T00:00:00Z"),
+    ];
+    let (proc, mut admin) = CoreProc::start_env(
+        &workspace.library,
+        &workspace.runtime,
+        &workspace.log,
+        &env_t1,
+    );
+    let root_id = add_root(&mut admin, &workspace.samples_root);
+    let active = import_static_at(&mut admin, &root_id, "Trash active", "/trash/active");
+    let first = import_static_at(&mut admin, &root_id, "Trash B", "/trash/b");
+    let second = import_static_at(&mut admin, &root_id, "Trash C", "/trash/c");
+    let purged = import_static_at(&mut admin, &root_id, "Trash purged", "/trash/purged");
+    let late = import_static_at(&mut admin, &root_id, "Trash late", "/trash/late");
+    let trash = admin
+        .assets_trash(
+            &LifecycleBatchParams {
+                approval_id: None,
+                dry_run: None,
+                items: vec![
+                    LifecycleItemRequest {
+                        asset_id: first.asset_id.clone(),
+                        expected_version: None,
+                        placement: None,
+                    },
+                    LifecycleItemRequest {
+                        asset_id: second.asset_id.clone(),
+                        expected_version: None,
+                        placement: None,
+                    },
+                    LifecycleItemRequest {
+                        asset_id: purged.asset_id.clone(),
+                        expected_version: None,
+                        placement: None,
+                    },
+                ],
+            },
+            None,
+        )
+        .expect("trash at t1");
+    assert_eq!(trash.success_count, 3, "{trash:?}");
+    let purge = admin
+        .admin_retention_purge(
+            &PurgeRetentionParams {
+                dry_run: None,
+                items: vec![PurgeRetentionItem {
+                    asset_id: purged.asset_id.clone(),
+                    expected_version: None,
+                }],
+            },
+            None,
+        )
+        .expect("purge");
+    assert_eq!(purge.success_count, 1);
+    proc.stop();
+
+    let env_t2 = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_CLOCK_RFC3339", "2026-01-01T01:00:00Z"),
+    ];
+    let (proc, mut admin) = CoreProc::start_env(
+        &workspace.library,
+        &workspace.runtime,
+        &workspace.log,
+        &env_t2,
+    );
+    let trash_late = admin
+        .assets_trash(
+            &LifecycleBatchParams {
+                approval_id: None,
+                dry_run: None,
+                items: vec![LifecycleItemRequest {
+                    asset_id: late.asset_id.clone(),
+                    expected_version: None,
+                    placement: None,
+                }],
+            },
+            None,
+        )
+        .expect("trash at t2");
+    assert_eq!(trash_late.items[0].status, LifecycleItemStatus::Trashed);
+
+    let mut expected = [
+        (
+            first.asset_id.clone(),
+            first.version_id.clone(),
+            "Trash B".to_string(),
+            "2026-01-01T00:00:00Z".to_string(),
+            "2026-01-08T00:00:00Z".to_string(),
+            "/trash/b".to_string(),
+        ),
+        (
+            second.asset_id.clone(),
+            second.version_id.clone(),
+            "Trash C".to_string(),
+            "2026-01-01T00:00:00Z".to_string(),
+            "2026-01-08T00:00:00Z".to_string(),
+            "/trash/c".to_string(),
+        ),
+        (
+            late.asset_id.clone(),
+            late.version_id.clone(),
+            "Trash late".to_string(),
+            "2026-01-01T01:00:00Z".to_string(),
+            "2026-01-08T01:00:00Z".to_string(),
+            "/trash/late".to_string(),
+        ),
+    ];
+    expected.sort_by(|a, b| a.4.cmp(&b.4).then_with(|| a.0.cmp(&b.0)));
+    let event_seq_before = admin.server_info().expect("info").event_seq;
+    let listed = admin
+        .admin_trash_list(&TrashListParams::default())
+        .expect("trash list");
+    assert_eq!(listed.total, 3);
+    assert_eq!(listed.items.len(), 3);
+    assert!(!listed.has_more);
+    assert!(listed.next_cursor.is_none());
+    for (item, (asset_id, version_id, title, trashed_at, purge_after, placement)) in
+        listed.items.iter().zip(expected.iter())
+    {
+        assert_eq!(&item.asset_id, asset_id);
+        assert_eq!(&item.version_id, version_id);
+        assert_eq!(item.asset_class, AssetClass::StaticImage);
+        assert_eq!(item.title.as_deref(), Some(title.as_str()));
+        assert_eq!(&item.trashed_at, trashed_at);
+        assert_eq!(&item.purge_after, purge_after);
+        assert_eq!(&item.placement.path, placement);
+    }
+    assert!(
+        listed
+            .items
+            .iter()
+            .all(|item| item.asset_id != active.asset_id && item.asset_id != purged.asset_id)
+    );
+    assert_eq!(
+        admin.server_info().expect("info").event_seq,
+        event_seq_before
+    );
+
+    let page1 = admin
+        .admin_trash_list(&TrashListParams {
+            limit: Some(2),
+            cursor: None,
+        })
+        .expect("page 1");
+    assert_eq!(page1.total, 3);
+    assert_eq!(page1.items, listed.items[..2].to_vec());
+    assert!(page1.has_more);
+    let cursor = page1.next_cursor.clone().expect("next cursor");
+    let page2 = admin
+        .admin_trash_list(&TrashListParams {
+            limit: Some(2),
+            cursor: Some(cursor.clone()),
+        })
+        .expect("page 2");
+    assert_eq!(page2.total, 3);
+    assert_eq!(page2.items, listed.items[2..].to_vec());
+    assert!(!page2.has_more);
+    assert!(page2.next_cursor.is_none());
+
+    let wrong_limit = expect_api_error(admin.admin_trash_list(&TrashListParams {
+        limit: Some(1),
+        cursor: Some(cursor.clone()),
+    }));
+    assert_eq!(wrong_limit.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        wrong_limit.details.get("field").and_then(Value::as_str),
+        Some("cursor")
+    );
+    assert_eq!(
+        wrong_limit.details.get("reason").and_then(Value::as_str),
+        Some("invalid_cursor")
+    );
+    let invalid_cursor = expect_api_error(admin.admin_trash_list(&TrashListParams {
+        limit: None,
+        cursor: Some("invalid".to_string()),
+    }));
+    assert_eq!(invalid_cursor.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        invalid_cursor.details.get("reason").and_then(Value::as_str),
+        Some("invalid_cursor")
+    );
+    let bad_cursor_type =
+        expect_api_error(admin.call_value("admin.trash.list", json!({ "cursor": 3 }), None));
+    assert_eq!(bad_cursor_type.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        bad_cursor_type
+            .details
+            .get("reason")
+            .and_then(Value::as_str),
+        Some("invalid_type")
+    );
+    for limit in [0u32, 101] {
+        let error = expect_api_error(admin.admin_trash_list(&TrashListParams {
+            limit: Some(limit),
+            cursor: None,
+        }));
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            error.details.get("field").and_then(Value::as_str),
+            Some("limit")
+        );
+        assert_eq!(
+            error.details.get("reason").and_then(Value::as_str),
+            Some("out_of_range")
+        );
+    }
+
+    let session = issue_session(&mut admin, "trash-data", CapabilityTier::ReadOnly);
+    let mut data = ApiClient::connect_data(&workspace.runtime, &session.token).expect("data");
+    let denied = expect_api_error(data.admin_trash_list(&TrashListParams::default()));
+    assert_eq!(denied.code, ErrorCode::CapabilityRequired);
+    assert_eq!(
+        denied
+            .details
+            .get("required_channel")
+            .and_then(Value::as_str),
+        Some("admin")
+    );
+    proc.stop();
+}
+
+#[test]
+fn data_session_last_used_at_updates_throttles_and_ignores_admin_calls() {
+    let workspace = make_workspace();
+    let env_t1 = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_CLOCK_RFC3339", "2026-01-01T00:00:00Z"),
+    ];
+    let (proc, mut admin) = CoreProc::start_env(
+        &workspace.library,
+        &workspace.runtime,
+        &workspace.log,
+        &env_t1,
+    );
+    let session = issue_session(&mut admin, "activity", CapabilityTier::ReadOnly);
+    let session_id = session.session.session_id.clone();
+    let last_used = |admin: &mut ApiClient, session_id: &str| -> Option<String> {
+        admin
+            .admin_session_list(&SessionListParams::default())
+            .expect("session list")
+            .sessions
+            .into_iter()
+            .find(|entry| entry.session_id == session_id)
+            .expect("session present")
+            .last_used_at
+    };
+    assert_eq!(last_used(&mut admin, &session_id), None);
+
+    let mut data = ApiClient::connect_data(&workspace.runtime, &session.token).expect("data");
+    data.server_info().expect("data read");
+    assert_eq!(
+        last_used(&mut admin, &session_id).as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+    let who = data.session_info().expect("session info");
+    assert_eq!(
+        who.session.expect("session").last_used_at.as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+    admin.admin_server_info().expect("admin info");
+    assert_eq!(
+        last_used(&mut admin, &session_id).as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+    proc.stop();
+
+    let env_t2 = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_CLOCK_RFC3339", "2026-01-01T00:00:30Z"),
+    ];
+    let (proc, mut admin) = CoreProc::start_env(
+        &workspace.library,
+        &workspace.runtime,
+        &workspace.log,
+        &env_t2,
+    );
+    admin.admin_server_info().expect("admin info t2");
+    assert_eq!(
+        last_used(&mut admin, &session_id).as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+    let mut data = ApiClient::connect_data(&workspace.runtime, &session.token).expect("data t2");
+    data.server_info().expect("data read t2");
+    assert_eq!(
+        last_used(&mut admin, &session_id).as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+    proc.stop();
+
+    let env_t3 = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_CLOCK_RFC3339", "2026-01-01T00:02:00Z"),
+    ];
+    let (proc, mut admin) = CoreProc::start_env(
+        &workspace.library,
+        &workspace.runtime,
+        &workspace.log,
+        &env_t3,
+    );
+    let mut data = ApiClient::connect_data(&workspace.runtime, &session.token).expect("data t3");
+    data.server_info().expect("data read t3");
+    assert_eq!(
+        last_used(&mut admin, &session_id).as_deref(),
+        Some("2026-01-01T00:02:00Z")
+    );
     proc.stop();
 }
 
@@ -1518,7 +2112,7 @@ fn replace_content_upload_and_reuse_frame_structure() {
     let upload = admin
         .admin_upload_session_create(
             &CreateUploadSessionParams {
-                session_id: session.session.session_id.clone(),
+                session_id: Some(session.session.session_id.clone()),
                 target_placement: None,
                 ttl_seconds: None,
             },
@@ -1663,7 +2257,7 @@ fn replace_content_upload_and_reuse_frame_structure() {
     let upload2 = admin
         .admin_upload_session_create(
             &CreateUploadSessionParams {
-                session_id: session.session.session_id.clone(),
+                session_id: Some(session.session.session_id.clone()),
                 target_placement: None,
                 ttl_seconds: None,
             },
@@ -3639,7 +4233,7 @@ fn detect_via_upload_session_and_atlas_rotated_trimmed() {
     let upload = admin
         .admin_upload_session_create(
             &CreateUploadSessionParams {
-                session_id: session.session.session_id.clone(),
+                session_id: Some(session.session.session_id.clone()),
                 target_placement: None,
                 ttl_seconds: None,
             },

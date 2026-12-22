@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.27 |
-| 日期 | 2026-12-21 |
+| 版本 | v0.28 |
+| 日期 | 2026-12-22 |
 | 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 交付与运维与阶段 3.3 单机发布均已实现；库 schema v14 已实现） |
 | 协议版本 | `1` |
 | 设计依据 | [设计书 v0.16](../DESIGN.md) · [实现与交付计划 v0.18](../IMPLEMENTATION.md) |
@@ -80,6 +80,7 @@
   - `session_expired`：会话已过 `expires_at`；
   - `session_revoked`：会话已撤销。
 - **会话状态**：`active`、`expired`、`revoked`。`admin.session.set_tier` 立即生效；`admin.session.revoke` 后该 token 的所有后续调用立即失败（`unauthenticated` / `session_revoked`）。撤销一个会话不影响其他会话、Core 进程和后台任务。
+- **最近使用时间**：data 通道会话在成功鉴权后更新 `sessions.last_used_at`（按 Core 业务时钟节流，每会话最多约每 60 秒写入一次；不写审计或事件）；admin 通道调用不更新该字段。`SessionInfo.last_used_at?` 返回该时间。
 - **管理方法边界**：`admin.*` 只能在 admin 通道调用。data 通道调用任何 `admin.*` 返回 `capability_required`（`details.required_channel = "admin"`，附 `method`），即使该会话档位很高。会话 token 不能签发、刷新、调档或撤销会话。
 - **管理员主体**：admin 通道上的主体为 `{"kind": "human", "id": "local-admin"}`，拥有全部普通方法与全部管理方法（不受三档限制），但操作同样写审计。
 - **`session.info`**（data/admin 都可用）：返回当前认证上下文，供 MCP 适配器与 CLI 判断主体和有效档位。data 通道返回对应会话及其档位；admin 通道返回 `is_admin: true`、`effective_tier: null`、`session: null`。
@@ -146,6 +147,7 @@
 | `admin.retention.get` | 仅 admin | 管理员 | 忽略 |
 | `admin.retention.set` | 仅 admin | 管理员 | 支持 |
 | `admin.retention.purge` | 仅 admin | 管理员 | 支持 |
+| `admin.trash.list` | 仅 admin | 管理员 | 忽略 |
 | `analysis.coverage` | data / admin | `read_only` | 忽略 |
 | `admin.analysis.provider.set` | 仅 admin | 管理员 | 支持 |
 | `admin.analysis.provider.list` | 仅 admin | 管理员 | 忽略 |
@@ -317,9 +319,9 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - **标签归一化**：写入的标签（`tags_add`、`tags_remove` 与导入 manifest 的 `tags`）先 trim；与某条受控词表别名完全相同（ASCII 大小写不敏感）时替换为该词的规范名称，否则保持原样。`SearchFilters.tags`、`tags` facet 与标签自动晋升使用同一归一化。
 - **字段策略与人工值保护**：10 个描述性字段（固定顺序 `title, summary, description, category, series, applicable_scenes, avoid_scenes, notes, tags, relations`）各有库级策略（§8.27）；`restricted` 字段只允许 `allowed_kinds` 中的主体类型或管理员通道写入，其余 data 通道调用按 `out_of_scope`/`field_restricted` 拒绝。data 通道的 AI 主体不能改写当前来源为 `human`/`admin` 且已有值的字段（`conflict`/`human_value_protected`）。技术事实、权限、审计与生命周期只经专用路径维护。
 - **集合与关系**：Collection 是带 `revision` 的虚拟集合（`collections` 表），成员关系保存在 `collection_members`；集合与成员关系是元数据，不改变资产位置、版本、生命周期与访问范围。回收站资产保留成员关系（不计入 `member_count` 与检索）；物理清除时删除其成员关系。
-- **生命周期**：`active` → `trashed` → `purged`。API 不返回 `purged` 资产（查询为 `not_found`，生命周期批量方法可带 `details.reason = "asset_purged"` 区分已清除条目）。移入回收站时记录 `trashed_at` 与 `trashed_at_epoch`，`purge_after = trashed_at + trash_retention_seconds`（默认 7 天/604800 秒）；恢复清除这些字段并回到 `active`。管理员可读取/调整 `trash_retention_seconds`（0–31536000 秒）；调整后按 `trashed_at_epoch + 新期限` 重算所有 `trashed` 资产的 `purge_after`/`purge_after_epoch`。管理员也可提前清除指定资产。物理清除由保留策略或管理员维护执行，不在三档能力内。
+- **生命周期**：`active` → `trashed` → `purged`。API 不返回 `purged` 资产（查询为 `not_found`，生命周期批量方法可带 `details.reason = "asset_purged"` 区分已清除条目）。移入回收站时记录 `trashed_at` 与 `trashed_at_epoch`，`purge_after = trashed_at + trash_retention_seconds`（默认 7 天/604800 秒）；恢复清除这些字段并回到 `active`。管理员可读取/调整 `trash_retention_seconds`（0–31536000 秒）；调整后按 `trashed_at_epoch + 新期限` 重算所有 `trashed` 资产的 `purge_after`/`purge_after_epoch`。管理员也可提前清除指定资产。物理清除由保留策略或管理员维护执行，不在三档能力内。管理员可通过 §8.45 `admin.trash.list` 分页查看回收站资产。
 - **Placement**：默认 `{"path": "/"}`。路径必须是规范化的绝对库内路径：以 `/` 开头，`/` 本身或由一个或多个非空段组成，无 `..`/`.` 段、无重复 `/`、无反斜杠/NUL/控制字符、非根路径不以 `/` 结尾；总长 ≤1024 字符、段数 ≤64。非根路径在活跃资产间唯一；层级命名空间按需隐式存在，无需单独创建。Collection/Tag 属于元数据，不参与访问控制。
-- **UploadSession**：管理员创建的受控一次性上传。字段 `upload_id`、绑定的 `session_id`、`target_placement`（默认 `/`，导入条目的默认/边界目标位置）、状态（`open`/`sealed`/`consumed`/`cancelled`）、创建/过期/封存/消耗时间与文件清单 `{path, size_bytes, sha256?}`。暂存文件位于库内 `tmp/uploads/<upload_id>/`，由 Core 写入；整体数据不进入 Blob 仓库，封存时逐文件校验哈希与大小。`sealed` 后可由绑定会话（或管理员通道）在 `assets.import.plan`、`assets.replace_content`、`assets.frame_structure.detect` 中作为受控来源使用；导入 `commit` 或替换成功时标记 `consumed` 并绑定作业/版本，关联导入作业终态、取消或过期后由维护周期清理行与暂存文件。过期未使用、取消、上传中断残留的文件均可清理。
+- **UploadSession**：管理员创建的受控一次性上传。字段 `upload_id`、可选绑定的 `session_id?`（省略表示 admin 所有，不绑定数据会话）、`target_placement`（默认 `/`，导入条目的默认/边界目标位置）、状态（`open`/`sealed`/`consumed`/`cancelled`）、创建/过期/封存/消耗时间与文件清单 `{path, size_bytes, sha256?}`。暂存文件位于库内 `tmp/uploads/<upload_id>/`，由 Core 写入；整体数据不进入 Blob 仓库，封存时逐文件校验哈希与大小。`sealed` 后可由绑定会话（仅限与其 `session_id` 相同的上传会话；admin 所有的上传会话对 data 通道不可用）或管理员通道（可使用任意上传会话，包括 admin 所有）在 `assets.import.plan`、`assets.replace_content`、`assets.frame_structure.detect` 中作为受控来源使用；导入 `commit` 或替换成功时标记 `consumed` 并绑定作业/版本，关联导入作业终态、取消或过期后由维护周期清理行与暂存文件。过期未使用、取消、上传中断残留的文件均可清理。
 - **OutputRoot / SessionOutputRoot**：`output_roots` 保存管理员登记的库外输出根（`root_id`、规范化绝对 `path` 唯一、可选 `label`、`added_at`、`created_by_json`）；根路径必须为存在的目录、可写、非符号链接、非文件系统根且与库目录和运行时目录无任何双向包含关系。`session_output_roots` 保存会话级授权（`session_id`、`root_id`、`granted_at`、`granted_by_json`，主键 `(session_id, root_id)`）；移除输出根时级联删除授权。`SessionScope.output_root_ids` 只暴露根 ID（非空时按输出根 `added_at`、`root_id` 升序），不向数据会话暴露绝对路径。输出根用于 `assets.export` 的目标选择；移除根不删除根目录已有文件，但不影响历史交付记录。
 - **ExportDelivery / ExportDeliveryItem**：每次 `assets.export` 创建一条交付记录（`delivery_id`、唯一 `job_id`、`owner_kind`、`owner_session_id?`、`root_id`、`target_relative_path`、仅管理员/内部可见的 `target_path`、状态 `queued`/`running`/`delivered`/`failed`、`manifest_schema`/`manifest_sha256`/`manifest_size_bytes`/`manifest_json`、`processor_id`/`processor_version`、`item_count`、`output_count`、`total_bytes`、时间戳与 `error_json`）；`(root_id, target_relative_path)` 唯一。逐项记录保存在 `export_delivery_items`（`delivery_id`、`item_index`、`asset_id`、`version_id`、绑定当前版本标志、规范化选择、状态、输出计数/字节与错误）。交付记录与清单是权威事实，不因输出根被移除而删除。
 - **AssetDerivation**：`asset_derivations` 每个子资产一行（主键 `child_asset_id`）：`source_asset_id`、`source_version_id`、规范化 `selection_json`、`processor_id`/`processor_version`（另存为 `shiori-save-as` v1）、规范化 `params_json`、可选 `source_delivery_id`/`source_delivery_item_index`、`created_at`。子资产的初始版本 `origin` 仍使用既有枚举 `import`；来源由该行、`derived_from` 关系与审计共同记录，不修改 `asset_versions` 主表。
@@ -515,7 +517,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 #### `admin.session.list`
 
-- 参数 `SessionListParams { include_revoked?: bool }`（默认 `true`）。结果 `SessionListResult { sessions: SessionInfo[] }`，包含状态、过期与撤销时间、`never_expires?`、`scope.output_root_ids?`；按创建时间倒序。`include_revoked: false` 时排除已撤销会话（过期但仍可刷新者保留）。
+- 参数 `SessionListParams { include_revoked?: bool }`（默认 `true`）。结果 `SessionListResult { sessions: SessionInfo[] }`，包含状态、过期与撤销时间、`never_expires?`、`last_used_at?`（最近一次 data 通道成功鉴权时间，见 §3）、`scope.output_root_ids?`；按创建时间倒序。`include_revoked: false` 时排除已撤销会话（过期但仍可刷新者保留）。
 
 ```json
 {"protocol_version":"1","id":"r7","ok":true,"result":{"sessions":[]}}
@@ -660,7 +662,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 - 通道：data（需 `full_content_write`）或 admin；不写权威资产/版本/Blob 引用，仅读取受控导入根、校验并创建草稿（草稿不是权威资产）。
 - 参数 `ImportPlanParams { root_id?, upload_id?, manifest, preview_options? }`。`root_id` 与 `upload_id` 必须且只能提供一个，否则请求级 `invalid_request`（`reason = "missing_field"` 或 `unknown_field`/`conflicting_source`）。`preview_options?: {background?: PreviewBackground, columns?: u32}` 控制草稿预览底色（默认 `checkerboard`）与格子列数（1–16，越界 `invalid_request`），各预览按对应底色/列数生成并写入清单与缓存键。`manifest: ImportManifest { items: ImportManifestItem[] }`（1–100 项）。每项 schema 见第 9 节：`source` 必填；`files?` 为附加 FileRef 列表（`role` 不得为 `primary`；除 `primary` 外角色可重复，按该角色在 `files[]` 中的请求出现顺序分配 0 起始 `ordinal`；`file_refs` 顺序为主文件在前，其余按 `files[]` 请求顺序，唯一性按 `(role, ordinal)`）；`metadata?` 默认空；`placement?` 可选（默认 `/`；见下）；`frame_structure?` 默认 `{"mode":"single"}`。
-- 前置条件：`root_id` 存在且为已授权导入根，否则请求级 `not_found`。使用 `upload_id` 时上传会话必须存在、状态为 `sealed` 且未过期：`open` → `conflict`（`reason = "upload_not_sealed"`），`consumed` → `conflict`（`reason = "upload_consumed"`），`cancelled`/已清理/不存在 → `not_found`；data 通道调用者必须是上传会话绑定的 `session_id`，否则 `not_found`；admin 通道可代其使用。来源相对目录为上传暂存目录，路径规则与根内 `source` 相同（越界 `out_of_scope`/`source_outside_root`），文件内容以封存哈希为准；封存后上传文件只读。
+- 前置条件：`root_id` 存在且为已授权导入根，否则请求级 `not_found`。使用 `upload_id` 时上传会话必须存在、状态为 `sealed` 且未过期：`open` → `conflict`（`reason = "upload_not_sealed"`），`consumed` → `conflict`（`reason = "upload_consumed"`），`cancelled`/已清理/不存在 → `not_found`；data 通道调用者必须与上传会话绑定的 `session_id` 相同，未绑定数据会话的 admin 所有上传会话或绑定其他会话的上传会话对 data 通道均返回 `not_found`；admin 通道可使用任意上传会话（绑定任意数据会话或 admin 所有）。来源相对目录为上传暂存目录，路径规则与根内 `source` 相同（越界 `out_of_scope`/`source_outside_root`），文件内容以封存哈希为准；封存后上传文件只读。
 - `placement`：每个条目可省略（根导入默认 `{"path":"/"}`，上传导入默认上传会话的 `target_placement`）。请求的 `placement.path` 必须符合 §7.1；非法为逐项 `invalid_request`（`field = "placement.path"`，`reason = "invalid_placement_path"`）。上传导入时指定路径必须等于目标位置或位于其下（`target = "/"` 时任意合法路径）；否则逐项 `out_of_scope`（`reason = "placement_outside_target"`）。根导入时非根路径也必须在活跃资产间唯一；与既有活跃资产冲突为逐项 `conflict`（`reason = "placement_conflict"`，`details.current_asset_id`，`details.placement`）。`ImportDraftItem` 增加 `placement` 字段记录规范化路径。
 - 逐项计算与校验：
   - 仅接受 PNG（`image/png`）；读取上限 64 MiB、单边 ≤ 8192、总像素 ≤ 16,777,216。对 `source` 与每个 `files[].source` 分别解析、校验与解码；解码失败/超限为逐项 `invalid_request`；其他文件类型为逐项 `unsupported_type`。
@@ -809,7 +811,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 通道：data（需 `full_content_write`）或 admin；写命令；**MVP 同步执行**，支持幂等键与 `dry_run`。适用于小/中等文件；超过限制在参数校验时拒绝，不阻塞其他请求（耗时的解码、暂存和哈希在事务外执行）。
 - 参数 `ReplaceContentParams { asset_id, expected_version, root_id?, upload_id?, source, files?, frame_structure?, reuse_frame_structure?, dry_run? }`：
   - `expected_version` 必须等于资产当前版本，否则 `stale_version`（`details.current` 含当前版本摘要），不修改任何状态；
-  - `root_id` 与 `upload_id` 必须且只能提供一个；`root_id` + `source` 与可选 `files[]` 按 8.8 的受控导入根规则解析和校验，`upload_id` 按 8.8 的上传会话规则（须 `sealed`、绑定会话或 admin、路径在暂存目录内）；每个文件限制同 8.8，角色规则与多文件 FileRef 语义同 8.8；上传来源在正式执行提交后标记 `consumed` 并可在提交后清理暂存（同步调用期间已完成读取/落位）；`dry_run` 不消耗上传；
+  - `root_id` 与 `upload_id` 必须且只能提供一个；`root_id` + `source` 与可选 `files[]` 按 8.8 的受控导入根规则解析和校验，`upload_id` 按 8.8 的上传会话规则（须 `sealed`、data 通道仅限绑定自身会话且 admin 所有会话不可用、admin 通道可使用任意上传会话、路径在暂存目录内）；每个文件限制同 8.8，角色规则与多文件 FileRef 语义同 8.8；上传来源在正式执行提交后标记 `consumed` 并可在提交后清理暂存（同步调用期间已完成读取/落位）；`dry_run` 不消耗上传；
   - 默认**不复用旧帧结构**：`frame_structure` 省略且 `reuse_frame_structure` 未为 true 时新版本为 `single`（整个新图为一个内容单位）。提供 `frame_structure` 时按第 9 节针对新文件尺寸校验（`grid`/`explicit`/`files` 需重新给出 `sequences`，不继承旧 Sequence/FPS/时长/循环）。`reuse_frame_structure = true` 时必须省略 `frame_structure`（两者同时出现为 `invalid_request`，`reason = "conflicting_frame_structure_options"`），Core 以当前版本的 FrameMap/Sequence 为候选，逐帧校验文件角色/序号存在、矩形在对应新文件边界内、旋转/裁边/源尺寸/pivot 合法，并重新计算摘要与警告；任一项不兼容返回 `invalid_request`（`details.reason` 与 §9.1 对应帧错误一致，含 `slot_index`/`frame_key`/`source_file_ordinal`）；通过后新版本复用该结构与序列，并在审计详情记录 `reused_frame_structure = true`。`asset_class` 随新版本帧结构更新（`single` → `static_image`，其余 → `frame_sequence`）。旧版本及其 FrameMap/Sequence 保留。
   - 元数据属于资产级，保持不变且不递增 `metadata_revision`；例外是换版失效：按 §8.29 失效基于旧版本晋升的标签，并按 §7.1 清除基于旧版本的 AI 描述性字段（`field_sources.kind = "ai"` 且 `based_on_version_id` 不是新版本或缺失），由 Core 写新修订、历史、审计与事件；人工/管理员/导入字段保留。
 - 行为：
@@ -1336,12 +1338,12 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 仅 admin 通道；`create`/`put`/`seal`/`cancel` 为写命令，支持幂等键与审计（`create`/`seal`/`cancel` 写审计，`put` 分块写入不逐块审计）；`list` 只读。所有时间使用 Core 业务时钟，过期会话与残留文件由维护周期和 `admin.maintenance.gc` 清理。上传文件仅存于库内暂存目录，不接受库目录内其他路径或任意本机路径；路径规范化规则同导入 `source`（`/` 分隔、不得绝对/`..`/盘符/反斜杠/NUL，≤1024 字符、段数 ≤64）。限制：单文件 ≤ 67,108,864 字节，单会话 ≤ 100 个文件且总大小 ≤ 268,435,456 字节；单次 `put` 解码后 ≤ 2,097,152 字节。
 
-- `admin.upload_session.create`：参数 `{ session_id, target_placement?: Placement, ttl_seconds?: u64 }`（`target_placement` 默认 `{"path":"/"}`，需符合 §7.1；`ttl_seconds` 默认 3600，范围 60–86400）。`session_id` 必须是存在且未撤销、未过期的数据会话（不存在 `not_found`；撤销/过期 `conflict`，`reason = "session_not_active"`）。结果 `UploadSessionInfo { upload_id, session_id, target_placement, status: "open", created_at, expires_at, sealed_at?, consumed_at?, files: [] }`。
-- `admin.upload_session.list`：参数 `{ session_id?, status? }`（`status` 取 `open`/`sealed`/`consumed`/`cancelled`）；结果 `{ sessions: UploadSessionInfo[] }` 按创建时间倒序，不返回已清理或已过期尚未清理的会话（过期会话在列表前按维护语义隐藏/清理）。
+- `admin.upload_session.create`：参数 `{ session_id?, target_placement?: Placement, ttl_seconds?: u64 }`（`target_placement` 默认 `{"path":"/"}`，需符合 §7.1；`ttl_seconds` 默认 3600，范围 60–86400）。`session_id` 省略或为 `null` 时创建 admin 所有的上传会话（不绑定数据会话，供桌面端等 admin 通道导入使用）；提供时必须是存在且未撤销、未过期的数据会话（空字符串 `invalid_request` / `invalid_value`；不存在 `not_found`；撤销/过期 `conflict`，`reason = "session_not_active"`）。结果 `UploadSessionInfo { upload_id, session_id?, target_placement, status: "open", created_at, expires_at, sealed_at?, consumed_at?, files: [] }`；`session_id` 仅在绑定数据会话时出现，admin 所有会话省略该字段。
+- `admin.upload_session.list`：参数 `{ session_id?, status? }`（`status` 取 `open`/`sealed`/`consumed`/`cancelled`）；结果 `{ sessions: UploadSessionInfo[] }` 按创建时间倒序，不返回已清理或已过期尚未清理的会话（过期会话在列表前按维护语义隐藏/清理）。提供 `session_id` 时只返回绑定该数据会话的会话；省略时同时包含绑定会话与 admin 所有的上传会话（admin 所有会话的 `UploadSessionInfo` 省略 `session_id`）。
 - `admin.upload_session.put`：参数 `{ upload_id, path, offset: u64, data_base64: string }`。上传会话必须存在、`status = "open"` 且未过期（否则 `not_found` 或 `conflict`/`upload_not_open`、`upload_expired`）；`data_base64` 为标准 base64，解码后非空且 ≤2,097,152 字节（`invalid_request`）；`path` 合法且不得与目录冲突，同一路径为顺序追加；`offset` 必须等于该路径当前已接收字节数，否则 `conflict`（`reason = "upload_offset_mismatch"`，`details.expected_offset`）；追加后文件超限或会话超文件数/总字节限制为 `invalid_request`（`reason = "upload_file_too_large"` / `"upload_limit_exceeded"`）。结果 `UploadPutResult { upload_id, path, size_bytes, received_offset }`（`received_offset` 为本块写入后的累计字节数，等于 `size_bytes`）。稳定错误原因：`invalid_upload_path`、`upload_path_conflict`、`invalid_base64`、`invalid_value`、`chunk_too_large`、`upload_offset_mismatch`、`upload_file_too_large`、`upload_limit_exceeded`、`upload_file_changed`；写入在事务外完成、记录在短事务内更新；中断残留由会话取消/过期清理。
 - `admin.upload_session.seal`：参数 `{ upload_id }`。要求会话存在且未过期：`open` 且至少有一个非空文件 → 逐文件流式计算 SHA-256 与大小，记录后标记 `sealed`、`sealed_at`；无文件 `invalid_request`（`reason = "upload_empty"`）；已 `sealed` 重复调用幂等返回当前信息且不重复审计；`consumed`/`cancelled` → `conflict`（`reason = "upload_not_open"`/`upload_consumed`）。结果 `UploadSessionInfo`（`files` 带 `sha256`）。审计 `admin.upload_session.seal`。
-- `admin.upload_session.cancel`：参数 `{ upload_id }`。`open`/`sealed` → 标记 `cancelled`，事务提交后删除暂存目录并保留会话记录供查询/清理；`cancelled` 重复调用幂等返回；`consumed` → `conflict`（`reason = "upload_consumed"`）；不存在/已清理 → `not_found`。结果 `UploadSessionInfo`（状态 `cancelled`）。审计 `admin.upload_session.cancel` 含上传 ID、绑定会话与状态。
-- 使用与一次性消耗：函数参数中的 `upload_id` 仅可引用 `sealed` 会话（见 §8.8、§8.12、§8.32）；data 通道必须是绑定会话，admin 通道可代其使用；导入 `commit` 或替换正式成功后会话变 `consumed`（并记录 `consumed_job_id` 或 `consumed_at`）；`dry_run` 不消耗。`consumed` 会话的暂存文件保留到关联导入任务终态（便于恢复/重试），随后由维护周期清理；`replace_content` 同步完成后即可清理。取消/过期/清理后再次引用统一 `not_found`（仍有记录的过期会话返回 `conflict`/`upload_expired` 或按维护清理后 `not_found`）。
+- `admin.upload_session.cancel`：参数 `{ upload_id }`。`open`/`sealed` → 标记 `cancelled`，事务提交后删除暂存目录并保留会话记录供查询/清理；`cancelled` 重复调用幂等返回；`consumed` → `conflict`（`reason = "upload_consumed"`）；不存在/已清理 → `not_found`。结果 `UploadSessionInfo`（状态 `cancelled`）。审计 `admin.upload_session.cancel` 含上传 ID、绑定会话（若有）与状态。
+- 使用与一次性消耗：函数参数中的 `upload_id` 仅可引用 `sealed` 会话（见 §8.8、§8.12、§8.32）；data 通道只能使用绑定自身 `session_id` 的上传会话（admin 所有会话与绑定其他会话的上传会话返回 `not_found`），admin 通道可使用任意上传会话（绑定任意数据会话或 admin 所有）；导入 `commit` 或替换正式成功后会话变 `consumed`（并记录 `consumed_job_id` 或 `consumed_at`）；`dry_run` 不消耗。`consumed` 会话的暂存文件保留到关联导入任务终态（便于恢复/重试），随后由维护周期清理；`replace_content` 同步完成后即可清理。取消/过期/清理后再次引用统一 `not_found`（仍有记录的过期会话返回 `conflict`/`upload_expired` 或按维护清理后 `not_found`）。
 
 ### 8.37 保留策略与提前清除：`admin.retention.*`
 
@@ -1786,6 +1788,19 @@ CLI：`shiori output-root add|list|remove|grant|revoke` 直接调用对应方法
 {"protocol_version":"1","id":"r55","ok":true,"result":{"server":{"server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":14,"started_at":"2026-12-19T10:00:00Z","derived_paused":false,"index_paused":false,"index_generation":8},"queues":[{"kind":"export_assets","status":"running","count":1,"oldest_age_seconds":420}],"outbox":{"pending":0,"oldest_age_seconds":0},"reconcile":{"search_documents_reconcile":false},"registered_kinds":["analysis_batch","export_assets","import_commit","save_as"],"jobs_truncated":false,"jobs":[{"job_id":"018f4c2a-0000-7000-8000-0000000000ee","kind":"export_assets","status":"running","created_at":"2026-12-19T10:00:00Z","started_at":"2026-12-19T10:00:01Z","age_seconds":420,"stale":true,"attempts":1,"pending_items":1,"progress":{"completed":0,"total":2}}],"findings":[{"code":"stuck_running","count":1}]}}
 ```
 
+### 8.45 回收站列表：`admin.trash.list`
+
+仅 admin 通道；只读；不写审计、事件或权威状态。
+
+- 参数 `TrashListParams { limit?: u32, cursor?: string }`：`limit` 默认 50，范围 1–100（越界 `invalid_request`，`field = "limit"`，`reason = "out_of_range"`）；`cursor` 为不透明游标，非法/被篡改或未绑定当前 `limit` 返回 `invalid_request`（`field = "cursor"`，`reason = "invalid_cursor"`），非字符串返回 `invalid_request`（`field = "cursor"`，`reason = "invalid_type"`）。
+- 筛选与排序：仅返回 `lifecycle = "trashed"` 的资产，排除 `active` 与 `purged`；按 `purge_after` 升序、`asset_id` 升序确定性排序。
+- 结果 `TrashListResult { items: TrashListItem[], total: u64, has_more: bool, next_cursor?: string }`：`TrashListItem { asset_id, version_id, asset_class, title?, trashed_at, purge_after, placement: Placement }`；`version_id` 为资产当前版本，`title` 为权威元数据标题（缺失时省略），`trashed_at`/`purge_after` 为 RFC 3339；`placement` 为资产当前位置 `{path}`。`total` 为全部 `trashed` 资产数量（不受分页影响）；`has_more` 为真时提供绑定本库、`limit` 与偏移的签名 `next_cursor`。
+- 错误：`invalid_request`、`capability_required`（data 通道）、`unauthenticated`。
+
+```json
+{"protocol_version":"1","id":"r56","ok":true,"result":{"items":[{"asset_id":"018f4c2a-0000-7000-8000-000000000001","version_id":"018f4c2a-0000-7000-8000-000000000002","asset_class":"static_image","title":"Draft","trashed_at":"2026-12-17T10:00:00Z","purge_after":"2026-12-24T10:00:00Z","placement":{"path":"/incoming/draft"}}],"total":1,"has_more":false}}
+```
+
 ## 9. 帧结构、样本与预览指纹
 
 ### 9.1 网格、帧键、显式帧与 manifest
@@ -2096,6 +2111,7 @@ type ExportManifestItem = {
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.28 | 2026-12-22 | 0.2.0 桌面 UX 第一批：`admin.upload_session.create` 的 `session_id` 变为可选/可空（省略或 `null` 创建 admin 所有、不绑定数据会话的上传会话，供 admin 通道导入/检测/替换使用；data 通道仍只能使用绑定自身会话的上传会话，admin 可使用任意会话；`UploadSessionInfo.session_id` 绑定会话时为字符串、admin 所有时省略，无数据库迁移）；新增只读管理方法 `admin.trash.list`（§8.45：仅 `trashed` 资产、按 `purge_after`/`asset_id` 排序、绑定 `limit` 的签名游标分页与 `total`）；data 会话成功鉴权后节流更新 `sessions.last_used_at`（约每会话每 60 秒最多一次，不写审计/事件，admin 通道不更新）。库 schema 保持 v14；15 个 MCP 工具与档位 6/8/15 不变。 |
 | v0.27 | 2026-12-21 | 会话自助与无限制有效期：新增 data 通道免 token 方法 `session.open`（任意主体/适配器默认只读、当前库、配额不限、无限制有效期，返回一次性 token，审计 `session.open`）；`ttl_seconds = 0` 表示无限制，`SessionInfo` 增加可选 `never_expires`（`expires_at` 为哨兵 `9999-12-31T23:59:59Z`）；`admin.session.refresh` 支持把有效期设为无限制且不缩短既有期限；MCP 适配器无令牌时自动打开只读会话并缓存。库 schema 仍为 v14，无数据库迁移。 |
 | v0.26 | 2026-12-20 | §7.5 增加导出测试钩子 `SHIORI_TEST_EXPORT_PROCESSOR_STEP_MS`（仅调试测试门控，用于确定性验证处理器时限跨重试预算）；接口字段、协议与 schema 无变化（仍为 v14）。 |
 | v0.25 | 2026-12-20 | Windows 命名管道端点增加实例唯一后缀（`\\.\pipe\shiori-<library_id>-<channel>-<instance>`），避免同一 `library_id` 的多个 Core 实例（例如备份恢复出的新库与原库并行运行）在不同运行时目录下管道名冲突；客户端仍从运行时目录描述文件读取实际管道名。接口字段、协议与 schema 无变化（仍为 v14）。 |
