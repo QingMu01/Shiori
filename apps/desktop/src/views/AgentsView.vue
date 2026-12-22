@@ -85,11 +85,26 @@ const namingInvalid = ref(false);
 const namingBusy = ref(false);
 
 const revokeGroupTarget = ref<AgentSessionGroup | null>(null);
-const removeProfileTarget = ref<AgentSessionGroup | null>(null);
+const deleteTarget = ref<AgentSessionGroup | null>(null);
 const pendingTierConfirm = ref<{ groupKey: string; tier: CapabilityTier } | null>(null);
 const sessionRevokeTarget = ref<{ groupKey: string; session: SessionInfo } | null>(null);
 
 const groups = computed(() => groupAgentSessions(sessions.value, preferences.agents));
+const visibleGroups = computed(() =>
+  groups.value.filter((group) => group.matched || group.active_count > 0),
+);
+const visibleSessionCount = computed(() =>
+  visibleGroups.value.reduce((count, group) => count + group.sessions.length, 0),
+);
+const deleteTitle = computed(() => (deleteTarget.value?.profile ? "删除智能体" : "删除连接"));
+const deleteMessage = computed(() => {
+  const group = deleteTarget.value;
+  if (!group) return "";
+  if (group.profile) {
+    return `确定删除智能体「${displayName(group)}」吗？将移除本机保存的智能体档案，并撤销其当前所有有效连接与权限；已保存的素材不受影响。如果 AI 客户端仍保留 MCP 配置并再次调用，它会以“未命名连接（只读）”重新出现；要彻底断开，请在客户端中移除对应配置。`;
+  }
+  return "确定删除这个未命名连接吗？将撤销它的所有有效会话；如果 AI 客户端仍保留 MCP 配置并再次调用，它会重新以只读方式连接。";
+});
 
 const tierConfirmGroup = computed<AgentSessionGroup | null>(() => {
   const pending = pendingTierConfirm.value;
@@ -437,19 +452,53 @@ async function confirmRevokeGroup(): Promise<void> {
   }
 }
 
-async function confirmRemoveProfile(): Promise<void> {
-  const group = removeProfileTarget.value;
-  if (!group) return;
-  removeProfileTarget.value = null;
+async function confirmDeleteGroup(): Promise<void> {
+  const group = deleteTarget.value;
+  deleteTarget.value = null;
+  if (!group || busyGroups.has(group.key)) return;
+  busyGroups.add(group.key);
+  delete cardErrors[group.key];
+  let firstError: unknown = null;
+  let revoked = 0;
+  const targets = activeSessions(group);
   try {
-    await removeAgentProfile(group.principal_id);
-    notify({
-      kind: "success",
-      title: `已移除「${displayName(group)}」的档案；连接与权限保持不变`,
-    });
+    for (const session of targets) {
+      try {
+        await api.adminSessionRevoke(
+          { session_id: session.session_id },
+          newIdempotencyKey("admin.session.revoke"),
+        );
+        revoked += 1;
+      } catch (caught) {
+        if (firstError === null) firstError = caught;
+      }
+    }
+    if (group.profile) {
+      try {
+        await removeAgentProfile(group.principal_id);
+      } catch (caught) {
+        if (firstError === null) firstError = caught;
+      }
+    }
+    if (firstError !== null) {
+      cardErrors[group.key] = normalizeError(firstError);
+      notifyError(
+        revoked > 0
+          ? `部分操作未完成（已撤销 ${revoked}/${targets.length} 个连接）`
+          : "删除失败",
+        firstError,
+      );
+    } else {
+      notify({
+        kind: "success",
+        title: group.profile
+          ? `已删除智能体「${displayName(group)}」`
+          : "已删除未命名连接",
+      });
+    }
     await load();
-  } catch (caught) {
-    notifyError("移除档案失败", caught);
+  } finally {
+    busyGroups.delete(group.key);
   }
 }
 
@@ -542,9 +591,9 @@ async function confirmRevokeSession(): Promise<void> {
       </div>
 
       <div class="flex flex-wrap items-center gap-2 text-xs text-base-content/60">
-        <span>{{ groups.length }} 个智能体</span>
+        <span>{{ visibleGroups.length }} 个智能体</span>
         <span>·</span>
-        <span>{{ sessions.length }} 条会话记录</span>
+        <span>{{ visibleSessionCount }} 条会话记录</span>
         <button type="button" class="btn btn-ghost btn-xs" :disabled="loader.loading.value" @click="load">
           刷新
         </button>
@@ -562,7 +611,7 @@ async function confirmRevokeSession(): Promise<void> {
       </div>
 
       <EmptyState
-        v-else-if="groups.length === 0"
+        v-else-if="visibleGroups.length === 0"
         title="还没有连接 AI"
         description="点击右上方“连接 AI”，把配置复制或写入你的 AI 客户端；客户端首次连接后会以只读权限出现在这里。"
         action-label="连接 AI"
@@ -570,7 +619,7 @@ async function confirmRevokeSession(): Promise<void> {
       />
 
       <div v-else class="grid gap-4 xl:grid-cols-2">
-        <section v-for="group in groups" :key="group.key" class="card bg-base-100 shadow-sm">
+        <section v-for="group in visibleGroups" :key="group.key" class="card bg-base-100 shadow-sm">
           <div class="card-body gap-3 p-4">
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="min-w-0">
@@ -725,6 +774,14 @@ async function confirmRevokeSession(): Promise<void> {
               >
                 撤销连接
               </button>
+              <button
+                type="button"
+                class="btn btn-outline btn-error btn-xs"
+                :disabled="busyGroups.has(group.key)"
+                @click="deleteTarget = group"
+              >
+                {{ group.profile ? "删除智能体" : "删除连接" }}
+              </button>
               <button type="button" class="btn btn-ghost btn-xs" @click="openAgents('activity')">
                 查看活动
               </button>
@@ -874,13 +931,6 @@ async function confirmRevokeSession(): Promise<void> {
                     档案创建于 {{ formatTime(group.profile.created_at) }} · 客户端预设
                     {{ group.profile.client_preset }}
                   </span>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-error btn-xs"
-                    @click="removeProfileTarget = group"
-                  >
-                    移除档案
-                  </button>
                 </div>
               </div>
             </details>
@@ -967,17 +1017,14 @@ async function confirmRevokeSession(): Promise<void> {
     />
 
     <ConfirmDialog
-      :open="removeProfileTarget !== null"
-      title="移除档案"
-      :message="
-        removeProfileTarget
-          ? `移除档案只删除本机保存的名称与客户端预设，不会撤销会话或改变权限。之后该连接会以“未命名连接”出现。确定移除「${displayName(removeProfileTarget)}」的档案吗？`
-          : ''
-      "
-      confirm-label="移除档案"
+      :open="deleteTarget !== null"
+      :title="deleteTitle"
+      :message="deleteMessage"
+      confirm-label="删除"
       danger
-      @confirm="confirmRemoveProfile"
-      @cancel="removeProfileTarget = null"
+      :busy="deleteTarget !== null && busyGroups.has(deleteTarget.key)"
+      @confirm="confirmDeleteGroup"
+      @cancel="deleteTarget = null"
     />
 
     <ConfirmDialog
