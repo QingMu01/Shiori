@@ -119,10 +119,17 @@ node scripts/release-smoke.mjs --bin-dir <解压后的顶层目录> --platform w
 
 ## 4. 快速开始：启动 Core、导入与首次选材
 
-以下以 Linux 为例；Windows 将 `shiori` 换成 `shiori.exe`，路径改为 Windows 路径即可。建议显式指定运行时目录 `<RUNTIME>` 与库目录 `<LIBRARY>`，便于桌面端、MCP 与脚本共享：
+以下以 Linux 桌面会话为例；Windows 将 `shiori` 换成 `shiori.exe`，路径改为 Windows 路径即可。桌面端、CLI 与库目录模式的 MCP 默认共享同一运行时目录（Linux：`$XDG_RUNTIME_DIR/shiori`，未设置时若 `/run/user/<uid>` 存在则使用其下 `shiori`，否则 `/tmp/shiori-<uid>`；Windows：`%LOCALAPPDATA%\Shiori\runtime`）；MCP 客户端只需配置素材库目录 `<LIBRARY>`（`SHIORI_LIBRARY_DIR` / `--library`），由适配器自动解析运行时目录并启动或复用 Core（见 §5）。若你显式使用自定义运行时目录（`--runtime-dir` 或 `SHIORI_RUNTIME_DIR`），MCP 配置也必须提供相同的运行时覆盖才能复用该 Core：
 
 ```bash
-export RUNTIME="$HOME/.local/state/shiori/runtime"
+# Linux 桌面会话的默认运行时目录（与桌面端/MCP 一致；Windows 使用 %LOCALAPPDATA%\Shiori\runtime）
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+  export RUNTIME="$XDG_RUNTIME_DIR/shiori"
+elif [ -d "/run/user/$(id -u)" ]; then
+  export RUNTIME="/run/user/$(id -u)/shiori"
+else
+  export RUNTIME="/tmp/shiori-$(id -u)"
+fi
 export LIBRARY="$HOME/Shiori/library"
 
 # 启动独立 Core（默认后台运行；--foreground 仅用于调试）
@@ -218,7 +225,7 @@ shiori --runtime-dir "$RUNTIME" approval revoke --approval-id <APPROVAL_ID> --re
 
 - **素材库**：浏览、搜索与整理素材；回收站分页浏览，支持单选/批量恢复与目标位置冲突处理（保留期配置与提前清除在“设置 → 数据与备份”中管理）；管理集合。
 - **导入**：拖拽或选择文件/文件夹，经受控上传会话上传，自动检测帧结构，在预览中修正帧结构/序列与元数据后提交导入任务。
-- **智能体**：按主体查看和管理连接（档位、有效期、输出根授权/撤销、撤销连接），并可在卡片上直接“删除智能体/连接”（移除本机档案并撤销当前有效会话）；“连接 AI”向导支持 DSH 与通用 MCP 客户端预设，并可选 **本地 stdio**（生成不含令牌的配置）或 **回环 HTTP**（桌面启动 `shiori-mcp http`，展示本机 URL 与只读会话 Bearer 令牌并生成含 `Authorization` 头的配置，可手动停止）。两种方式都可复制、另存 JSON，或选择已有配置文件后先查看合并预览（HTTP 隐藏令牌），再自动备份原文件并合并写入。
+- **智能体**：按主体查看和管理连接（档位、有效期、输出根授权/撤销、撤销连接），并可在卡片上直接“删除智能体/连接”（移除本机档案并撤销当前有效会话）；“连接 AI”向导支持 DSH 与通用 MCP 客户端预设，并可选 **本地 stdio**（生成含素材库目录 `SHIORI_LIBRARY_DIR` 与主体 ID、不含令牌的配置；适配器按需启动或复用 Core，桌面未运行时网关也可用）或 **回环 HTTP**（桌面启动 `shiori-mcp http`，展示本机 URL 与只读会话 Bearer 令牌并生成含 `Authorization` 头的配置，可手动停止）。两种方式都可复制、另存 JSON，或选择已有配置文件后先查看合并预览（HTTP 隐藏令牌），再自动备份原文件并合并写入。
 - **待处理**：集中展示审批卡片（区分“批准并执行”与“批准，等待 AI 重试”）以及失败/部分成功任务；侧边栏显示待处理计数徽标。
 - **设置**：按 AI 与分析、导出与交付、数据与备份、规则、系统与诊断分组；系统与诊断保留 Core 停止/重启、维护开关、索引重建与任务诊断。
 
@@ -238,7 +245,11 @@ AI 客户端每次调用都由 Core 校验会话档位、范围、资源状态�
 
 ### 自动只读会话与手动提权
 
-直接启动 `shiori-mcp`（配置 `SHIORI_RUNTIME_DIR`）即可，无需先执行 `session issue`：适配器会以 `SHIORI_PRINCIPAL_ID`（默认 `mcp-client`）、`SHIORI_ADAPTER`（默认 `mcp`）等身份打开只读、无限制有效期的会话并缓存在当前用户私有状态目录。需要时在桌面“智能体”页调整档位/输出根授权或撤销（同一主体可能有多个会话，界面按主体归并展示）；也可用桌面“连接 AI”向导生成配置。CLI 也可列出与操作系统：
+直接启动 `shiori-mcp` 并配置 `SHIORI_LIBRARY_DIR`（推荐；也可用 `--library`，或沿用仅配置 `SHIORI_RUNTIME_DIR` 的旧方式）即可，无需先执行 `session issue` 或手动启动 Core：适配器会以 `SHIORI_PRINCIPAL_ID`（默认 `mcp-client`）、`SHIORI_ADAPTER`（默认 `mcp`）等身份打开只读、无限制有效期的会话并缓存在当前用户私有状态目录。
+
+`SHIORI_LIBRARY_DIR` 必须是绝对路径且指向已有素材库目录（含可读 `library.json` 与有效 `library_id`）。适配器启动时只读取 `library.json` 的 `library_id` 核对库身份：解析到的运行时目录上已有服务同一库的 Core 时复用；否则用同目录 `shiori-core`（或 `SHIORI_CORE_BIN`）在当前用户账户下启动独立 Core 并等待就绪。Core 在适配器或网关退出后继续运行；适配器不读取权威数据库或 Blob，也不会因自身认证/库校验失败或等待超时而停止已启动的独立 Core。运行时目录按与 CLI/桌面相同的平台默认值解析（Linux：`$XDG_RUNTIME_DIR/shiori`，未设置时若 `/run/user/<uid>` 存在则使用其下 `shiori`，否则 `/tmp/shiori-<uid>`；Windows：`%LOCALAPPDATA%\Shiori\runtime`），通常无需配置。库目录模式只匹配解析到的运行时目录：若同一库的 Core 已由 CLI/桌面在自定义运行时目录启动，需同时用 `SHIORI_RUNTIME_DIR` 或 `--runtime-dir` 提供同一目录（桌面连接向导在实测运行时非默认时会自动把 `SHIORI_RUNTIME_DIR` 写入 stdio 配置）；否则适配器会因库锁无法再启动同库 Core，并在约 10 秒后报“Core is already running for this library but could not be reached”错误（退出码 `1`）。若运行时目录上的 Core 正在服务另一个素材库，启动同样报错退出（退出码 `1`）而不会操作或停止该 Core；库目录或标记错误（含无效 `library_id`）退出码 `2`。适配器不会自动重启运行期间被外部停止的 Core，重新启动适配器或由桌面/CLI 启动即可。
+
+需要时在桌面“智能体”页调整档位/输出根授权或撤销（同一主体可能有多个会话，界面按主体归并展示）；也可用桌面“连接 AI”向导生成配置。CLI 也可列出与操作系统：
 
 ```bash
 shiori --runtime-dir "$RUNTIME" --json session list
@@ -261,7 +272,9 @@ shiori --runtime-dir "$RUNTIME" --json session issue \
 
 `shiori-mcp` 无子命令时使用 stdio JSON-RPC（一行一条消息），`stdout` 只写协议消息，日志写 `stderr`。配置：
 
-- `SHIORI_RUNTIME_DIR`：Core 运行时目录（必需，也可用 `--runtime-dir` 覆盖）
+- `SHIORI_LIBRARY_DIR`：素材库目录（推荐；亦可用 `--library <DIR>`，命令行优先）
+- `SHIORI_RUNTIME_DIR`：Core 运行时目录；与 `SHIORI_LIBRARY_DIR` 同时提供时作为高级覆盖（必须与 Core 实际使用的运行时一致），未配置库目录时为必需（旧模式，不自动启动 Core；也可用 `--runtime-dir` 覆盖）
+- `SHIORI_CORE_BIN`：可选，自动启动 Core 时使用的 `shiori-core` 路径（默认 `shiori-mcp` 同目录）
 - `SHIORI_SESSION_TOKEN`：显式会话 token（可选；省略即自动只读会话）
 - `SHIORI_PRINCIPAL_ID`、`SHIORI_PRINCIPAL_KIND`（`ai`/`human`）、`SHIORI_PRINCIPAL_DISPLAY_NAME`、`SHIORI_ADAPTER`、`SHIORI_CLIENT_NAME`：可选自动会话身份
 
@@ -274,7 +287,7 @@ MCP 客户端配置示例（路径按实际安装位置修改）：
       "command": "/home/user/.local/opt/shiori/shiori-mcp",
       "args": [],
       "env": {
-        "SHIORI_RUNTIME_DIR": "/home/user/.local/state/shiori/runtime",
+        "SHIORI_LIBRARY_DIR": "/home/user/Shiori/Assets",
         "SHIORI_PRINCIPAL_ID": "dsh-agent"
       }
     }
@@ -282,17 +295,17 @@ MCP 客户端配置示例（路径按实际安装位置修改）：
 }
 ```
 
-也可在桌面“连接 AI”向导中选择 DSH 或通用 MCP 客户端预设，复制或另存上述 JSON，或在确认现有配置为标准 `mcpServers` 文档后先备份原文件再合并写入；向导生成的配置不包含会话 token。Windows 将 `command` 改为 `C:\\Users\\<user>\\AppData\\Local\\Programs\\Shiori\\shiori-mcp.exe`。自动会话 token 缓存在当前用户私有状态目录（Linux 默认 `~/.local/state/shiori/mcp-sessions/`，Windows `%LOCALAPPDATA%\\Shiori\\mcp-sessions\\`）；撤销/过期后适配器会自动重新打开只读会话。若显式设置 `SHIORI_SESSION_TOKEN`，则使用该令牌并在撤销后拒绝调用。适配器独立于 UI，可单独重启。
+也可在桌面“连接 AI”向导中选择 DSH 或通用 MCP 客户端预设，复制或另存上述 JSON，或在确认现有配置为标准 `mcpServers` 文档后先备份原文件再合并写入；向导生成的配置使用 `SHIORI_LIBRARY_DIR`（仅当桌面连接的 Core 使用非默认运行时目录时额外写入 `SHIORI_RUNTIME_DIR`）且不包含会话 token。Windows 将 `command` 改为 `C:\\Users\\<user>\\AppData\\Local\\Programs\\Shiori\\shiori-mcp.exe`。自动会话 token 缓存在当前用户私有状态目录（Linux 默认 `~/.local/state/shiori/mcp-sessions/`，Windows `%LOCALAPPDATA%\\Shiori\\mcp-sessions\\`），并按身份、运行时目录与库身份区分；撤销/过期或切换库后适配器会自动重新打开只读会话。若显式设置 `SHIORI_SESSION_TOKEN`，则使用该令牌并在撤销后拒绝调用。适配器独立于 UI，可单独重启；网关以用户会话运行即可自动拉起/复用 Core。
 
 ### 回环 HTTP 模式（鉴权，仅本地）
 
 桌面端“连接 AI”向导也可选择 **回环 HTTP**：桌面会托管一个仅监听 `127.0.0.1` 的 `shiori-mcp http` 服务并自动以只读会话生成 Bearer 令牌。该托管服务在手动停止、删除/撤销智能体、停止 Core 或关闭桌面端时停止；重新启动后端口或令牌可能变化，需要更新客户端配置。服务端仍只使用下方 CLI 定义的同一 HTTP 传输；也可以不使用桌面托管，按下面方式独立运行。
 
-同一二进制提供 `http` 子命令。未设置 `SHIORI_SESSION_TOKEN` 时会自动打开只读会话，并把该会话 token 作为 HTTP bearer 写入仅当前用户可读（Unix 0600）的 ready-file 的 `token` 字段：
+同一二进制提供 `http` 子命令，同样支持 `--library`/`SHIORI_LIBRARY_DIR`：配置库目录时会在绑定监听前自动启动或复用该库的 Core 并核对库身份；使用自定义运行时启动的 Core 时需同时提供相同的 `--runtime-dir`/`SHIORI_RUNTIME_DIR`；也可继续沿用 `--runtime-dir "$RUNTIME"`/`SHIORI_RUNTIME_DIR` 连接已运行的 Core。未设置 `SHIORI_SESSION_TOKEN` 时会自动打开只读会话，并把该会话 token 作为 HTTP bearer 写入仅当前用户可读（Unix 0600）的 ready-file 的 `token` 字段：
 
 ```bash
 shiori-mcp http \
-  --runtime-dir "$RUNTIME" \
+  --library "/home/user/Shiori/Assets" \
   --listen 127.0.0.1:0 \
   --allow-origin "http://localhost:1420" \
   --ready-file "<PRIVATE_DIR>/mcp-ready.json"
@@ -402,7 +415,7 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 
 - **Core 启动退出码**：`1` 内部错误、`2` 参数错误、`3` 已有实例（库锁/同运行时）、`4` 不支持的库 schema（高于当前 Core）、`5` 权限、`6` 运行时/IO。查看 `<RUNTIME>/core.log`（不包含 token 或内容）。
 - **CLI 退出码**：`0` 成功；`1` Core API 错误/操作失败/超时；`2` 命令行语法或配置错误；`core start/restart/upgrade` 传播 Core 启动阶段退出码。
-- **MCP 配置失败**：缺少 `SHIORI_RUNTIME_DIR`、非法 `SHIORI_PRINCIPAL_KIND`、非法 `--listen`/`--allow-origin` 时 `shiori-mcp` 不进入协议循环，向 stderr 报错并以退出码 `2` 退出；`SHIORI_SESSION_TOKEN` 可省略（自动只读会话），HTTP 自动模式在 Core 不可达时退出码 `1`。
+- **MCP 配置失败**：缺少库目录与运行时目录（`SHIORI_LIBRARY_DIR`/`--library` 与 `SHIORI_RUNTIME_DIR`/`--runtime-dir` 均未提供）、空 `--runtime-dir`、库目录非绝对路径或 `library.json` 缺失/不可读/非法 JSON/`library_id` 非法、非法 `SHIORI_PRINCIPAL_KIND`、非法 `--listen`/`--allow-origin` 时 `shiori-mcp` 不进入协议循环、不写 ready-file，向 stderr 报错并以退出码 `2` 退出；配置库目录后 Core 启动失败/超时（含库 schema 不兼容）、已有 Core 服务另一库或库身份不匹配时退出码 `1`；若同库 Core 运行在自定义运行时目录而 MCP 未提供相同 `SHIORI_RUNTIME_DIR`/`--runtime-dir`，会因库锁在等待后以退出码 `1` 报错并提示检查自定义运行时；`SHIORI_SESSION_TOKEN` 可省略（自动只读会话），仅配置运行时目录时 HTTP 自动模式在 Core 不可达时退出码 `1`。自动只读会话模式在运行期间 Core 切库时返回 `conflict`/`library_mismatch`，显式固定 token 跨库返回 `unauthenticated`/`invalid_token`。stderr 不包含库路径、运行时路径或 token。
 - **HTTP 403/401/406/415**：分别检查 Host 是否为回环实际端口、`Authorization: Bearer` 是否为当前会话 token、`Accept` 是否允许 JSON 或 `text/event-stream`、`Content-Type` 是否为 `application/json`。
 - **桌面无法连接 Core**：确认 Core 已启动且运行时目录与桌面端设置一致；可在桌面欢迎页打开素材库以启动 Core，或使用 `shiori core start`；已连接后可在“设置 → 系统与诊断”停止或重启 Core；Core 退出不会影响已提交数据，重启后自动恢复。
 - **检索无结果**：确认资产处于 active、索引未被暂停（`maintenance pause-index`/`resume-index`）、导入任务已终态；可用 `job diagnose` 与 `maintenance rebuild-index` 检查并重建派生层。

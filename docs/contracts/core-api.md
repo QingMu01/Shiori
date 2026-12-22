@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.28 |
+| 版本 | v0.29 |
 | 日期 | 2026-12-22 |
 | 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 交付与运维与阶段 3.3 单机发布均已实现；库 schema v14 已实现） |
 | 协议版本 | `1` |
-| 设计依据 | [设计书 v0.17](../DESIGN.md) · [实现与交付计划 v0.19](../IMPLEMENTATION.md) |
+| 设计依据 | [设计书 v0.18](../DESIGN.md) · [实现与交付计划 v0.20](../IMPLEMENTATION.md) |
 | 对应类型 | `crates/shiori-api` |
 
 本文定义 Core daemon 的本地传输、通道鉴权、方法、错误、存储语义、合成样本和预览/指纹规则。接口字段、错误码和信封以本文为准；实现、测试与 `crates/shiori-api` 的 DTO 必须与本文同步。设计行为以设计书为准，交付范围以实现计划为准。
@@ -2111,6 +2111,7 @@ type ExportManifestItem = {
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.29 | 2026-12-22 | 同步设计书 v0.18 与实现计划 v0.20（MCP 适配器库目录优先启动与自动拉起/复用 Core）；Core API 方法、字段、错误语义与库 schema v14 均无变化。 |
 | v0.28 | 2026-12-22 | 0.2.0 桌面 UX 第一批：`admin.upload_session.create` 的 `session_id` 变为可选/可空（省略或 `null` 创建 admin 所有、不绑定数据会话的上传会话，供 admin 通道导入/检测/替换使用；data 通道仍只能使用绑定自身会话的上传会话，admin 可使用任意会话；`UploadSessionInfo.session_id` 绑定会话时为字符串、admin 所有时省略，无数据库迁移）；新增只读管理方法 `admin.trash.list`（§8.45：仅 `trashed` 资产、按 `purge_after`/`asset_id` 排序、绑定 `limit` 的签名游标分页与 `total`）；data 会话成功鉴权后节流更新 `sessions.last_used_at`（约每会话每 60 秒最多一次，不写审计/事件，admin 通道不更新）。库 schema 保持 v14；15 个 MCP 工具与档位 6/8/15 不变。 |
 | v0.27 | 2026-12-21 | 会话自助与无限制有效期：新增 data 通道免 token 方法 `session.open`（任意主体/适配器默认只读、当前库、配额不限、无限制有效期，返回一次性 token，审计 `session.open`）；`ttl_seconds = 0` 表示无限制，`SessionInfo` 增加可选 `never_expires`（`expires_at` 为哨兵 `9999-12-31T23:59:59Z`）；`admin.session.refresh` 支持把有效期设为无限制且不缩短既有期限；MCP 适配器无令牌时自动打开只读会话并缓存。库 schema 仍为 v14，无数据库迁移。 |
 | v0.26 | 2026-12-20 | §7.5 增加导出测试钩子 `SHIORI_TEST_EXPORT_PROCESSOR_STEP_MS`（仅调试测试门控，用于确定性验证处理器时限跨重试预算）；接口字段、协议与 schema 无变化（仍为 v14）。 |

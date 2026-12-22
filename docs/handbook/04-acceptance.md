@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.14 |
+| 版本 | v0.15 |
 | 日期 | 2026-12-22 |
-| 依据 | [设计书 v0.17](../DESIGN.md) · [实现与交付计划 v0.19](../IMPLEMENTATION.md) |
+| 依据 | [设计书 v0.18](../DESIGN.md) · [实现与交付计划 v0.20](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -437,14 +437,15 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 
 ## 0.2.0 桌面体验迭代验收记录（2026-12-22）
 
-2026-12-22 在本地 Linux 完成 0.2.0 桌面体验迭代验证（应用版本 0.2.0，Core API v0.28、MCP v0.20、设计书 v0.17、实现与交付计划 v0.19，库 schema 仍为 v14 无迁移；MCP 15 工具与档位 6/8/15 不变）：
+2026-12-22 在本地 Linux 完成 0.2.0 桌面体验迭代验证（应用版本 0.2.0，Core API v0.29、MCP v0.21、设计书 v0.18、实现与交付计划 v0.20，库 schema 仍为 v14 无迁移；MCP 15 工具与档位 6/8/15 不变）：
 
 ### 范围
 
 - 首次使用与本地偏好：`WelcomeView` 创建/打开/最近素材库、路径与目录标记预检、自动启动/连接独立 Core、切换素材库停止当前 Core；本地偏好（最近素材库、上次库/运行时目录、智能体档案、提示）存于桌面端库外。
 - 五视图信息架构：素材库（素材/回收站/集合）、导入、智能体（智能体/活动与审计）、待处理（审批/任务）、设置（AI 与分析、导出与交付、数据与备份、规则、系统与诊断）；默认窗口 1120×720（最小 860×600）。
 - 导入向导：拖拽或选择文件/文件夹，经 Rust 桥接准备 admin 所有上传会话（`admin.upload_session.create` 省略 `session_id`）并分块上传，自动帧结构检测、草稿预览（棋盘格/浅色/深色）、可修正帧结构/序列、元数据确认、提交与任务跟踪。
-- 连接 AI 向导：DSH/通用 MCP 客户端预设，支持本地 stdio 与桌面托管的回环 HTTP。stdio 生成含 `shiori-mcp` 路径、运行时目录与主体 ID 的配置（不含令牌）；HTTP 由桌面启动 `shiori-mcp http` 回环服务并展示 URL 与只读会话 Bearer 令牌，生成带 `Authorization` 头的客户端配置，可由桌面停止；重启桌面后服务停止，重新启动可能更换端口/令牌。复制/另存 JSON，或对文件选择器选中的配置文件先展示合并预览（HTTP 预览隐藏令牌），确认后备份并合并标准 `mcpServers` 配置（桥接仅接受选择器选中的路径）。
+- 连接 AI 向导：DSH/通用 MCP 客户端预设，支持本地 stdio 与桌面托管的回环 HTTP。stdio 生成含 `shiori-mcp` 路径、素材库目录（`SHIORI_LIBRARY_DIR`；默认运行时不再暴露运行时目录，桌面连接自定义运行时 Core 时按需附加 `SHIORI_RUNTIME_DIR`）与主体 ID 的配置（不含令牌）；HTTP 由桌面启动 `shiori-mcp http` 回环服务并展示 URL 与只读会话 Bearer 令牌，生成带 `Authorization` 头的客户端配置，可由桌面停止；重启桌面后服务停止，重新启动可能更换端口/令牌。复制/另存 JSON，或对文件选择器选中的配置文件先展示合并预览（HTTP 预览隐藏令牌），确认后备份并合并标准 `mcpServers` 配置（桥接仅接受选择器选中的路径）。
+- MCP 库目录优先启动：`shiori-mcp`（stdio 与 `http`）支持 `SHIORI_LIBRARY_DIR`/`--library`，只读取素材库 `library.json`（含有效 UUID 的 `library_id`）核对库身份并自动解析内部运行时目录；Core 未运行时用同目录 `shiori-core`/`SHIORI_CORE_BIN` 启动独立进程并等待就绪，已运行同库 Core 则复用（自定义运行时需相同 `SHIORI_RUNTIME_DIR`/`--runtime-dir`，否则返回可操作错误）；运行中的 Core 服务其他库或运行期间切换库时拒绝操作，自动只读会话模式返回 `conflict`/`library_mismatch`（覆盖 `tools/list` 与 `resources/read`），固定 token 跨库返回 `unauthenticated`/`invalid_token`；自动会话缓存仅在库身份核对通过后写入，校验失败不写缓存；已启动的独立 Core 不因适配器认证/校验失败被停止；配置错误与 Core 失败保持稳定退出码且不输出路径/token；桌面 stdio 配置在自定义运行时 Core 下按需附带 `SHIORI_RUNTIME_DIR`。
 - 智能体与待办：按主体归并会话为智能体卡片、本地档案、档位/有效期/输出根授权与撤销；待处理审批卡片区分“批准并执行”/“批准，等待 AI 重试”，失败/部分任务与待审批计入侧边栏提醒徽标；回收站浏览与恢复；设置重分组与诊断。
 - Core 补充：`admin.upload_session.create` 的 `session_id` 可选（admin 所有上传会话；data 会话仍只能使用绑定自身会话，admin 可使用任意）；`admin.trash.list` 管理员只读回收站分页列表（按 `purge_after`/`asset_id` 排序）；data 通道成功鉴权后节流更新 `last_used_at`（约每 60 秒一次，不写审计/事件）。
 
@@ -452,12 +453,13 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 
 | 项目 | 命令 | 实际结果 |
 |---|---|---|
-| 版本/契约/工具面/schema 对齐 | `node scripts/check-versions.mjs --json` | `ok: true`，37 项检查全部通过；应用版本 0.2.0；Core API v0.28、MCP v0.20、设计书 v0.17、实现计划 v0.19；库 schema v14；MCP 工具 15 个（6/8/15） |
-| 前端测试 | `pnpm --dir apps/desktop test` | 135 项通过，0 失败 |
+| 版本/契约/工具面/schema 对齐 | `node scripts/check-versions.mjs --json` | `ok: true`，37 项检查全部通过；应用版本 0.2.0；Core API v0.29、MCP v0.21、设计书 v0.18、实现计划 v0.20；库 schema v14；MCP 工具 15 个（6/8/15） |
+| 前端测试 | `pnpm --dir apps/desktop test` | 136 项通过，0 失败 |
 | 前端构建 | `pnpm --dir apps/desktop build` | 通过（`vue-tsc --noEmit` 与 Vite 构建；仅有 >500 kB chunk 提示） |
 | 格式检查 | `cargo fmt --all -- --check` | 通过（退出码 0） |
 | 静态检查 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过（退出码 0，无警告） |
-| workspace 测试 | `cargo test --workspace --locked` | 通过：356 项通过，0 失败（含桌面 Rust 46 项） |
+| workspace 测试 | `cargo test --workspace --locked` | 通过：365 项通过，0 失败（含桌面 Rust 46 项） |
+| MCP 库目录自动启动与身份校验 | `cargo test -p shiori-mcp --test library_autostart --locked`（7 项）、`cargo test -p shiori-mcp --test http_transport http_library_directory_autostarts_core_and_serves_library --locked`（1 项） | 库目录测试 7 项（stdio：`--library` 优先/EOF 仍启动独立 Core、跨进程复用、拒绝服务其他库的 Core 且不写缓存、运行中切库后 `tools/list` 与 `resources/read` 返回 `conflict`/`library_mismatch` 且不写缓存、固定 token 跨库返回 `unauthenticated`/`invalid_token`、自定义运行时覆盖与未覆盖错误提示、标记/参数/空运行时退出码 2；HTTP：无效标记退出码 2 与另一库 Core 退出码 1 均不写 ready-file/不泄露路径）与 HTTP 正常启动测试（仅库目录配置写入 ready-file、initialize/tools/list、双适配器复用同一 Core、退出后 Core 仍运行且 ready-file 清理、stdout/stderr 无路径或 token 泄漏）全部通过；均使用真实临时库与真实 `shiori-core`/`shiori-mcp` 二进制 |
 | 桌面 Rust 测试 | `cargo test -p shiori-desktop --locked` | 46 项通过，0 失败（含真实 Core 生命周期往返、上传准备/取消、偏好存储与 MCP 配置备份/合并） |
 | Tauri 原生构建 | `pnpm --dir apps/desktop tauri build --debug --no-bundle` | 通过（生成 `target/debug/shiori-desktop`，包含 0.2.0 桥接与 `rfd` 原生对话框依赖） |
 | Cargo 元数据锁定校验 | `cargo metadata --format-version 1 --locked --no-deps > /dev/null` | 通过（退出码 0） |
@@ -466,7 +468,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 
 - 2026-12-22 在隔离临时库（4 个合成 PNG 样本）上启动独立 Core，使用 Vite 开发联调桥走查：欢迎页（停止 Core 并清空本地偏好）、素材库自动列表/搜索/详情、回收站、导入页（浏览器模式提示）、智能体页与“连接 AI”向导（DSH / 通用 MCP 客户端）、待处理审批卡片并实际点击“批准并执行”完成一次提档审批、设置五个分区；在 900×600、1280×720、1600×900 视口逐页检查无页面横向溢出。走查中修复并复验：切换视图时重置滚动位置（原实现会保留上一视图的滚动位置）、900 宽度下回收站“恢复”按钮被横向滚动遮挡、当前权限按钮处于禁用态导致选中不明显、连接向导弹窗标题与关闭按钮换行。
 - 桌面端原生文件对话框、拖拽上传、本地偏好持久化、Tauri 窗口点击，以及“连接 AI”HTTP 方式的启动/停止/令牌复制界面未在上述自动测试或浏览器联调桥中手工覆盖；其底层路径/上传/配置合并逻辑由桌面 Rust 46 项测试覆盖，托管 HTTP 服务的启动、initialize 请求与停止由真实 Core/`shiori-mcp` 二进制集成测试覆盖，但仍需在真实图形桌面会话中手工复验（Linux/Windows 均依赖平台 WebView 与图形会话）。
-- 未验证：原生对话框/拖拽/Tauri 窗口点击的实际 GUI 交互、Windows 原生运行、Arch 实机安装、GitHub Actions 0.2.0 实跑与真实外部模型供应商。
+- 未验证：原生对话框/拖拽/Tauri 窗口点击的实际 GUI 交互、Windows 原生运行、Arch 实机安装、GitHub Actions 0.2.0 实跑、真实第三方 MCP 网关进程接入（自动启动/复用 Core 已由真实 `shiori-mcp` 子进程与临时库覆盖）与真实外部模型供应商。
 
 ## 发布检查
 
@@ -506,6 +508,7 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.15 | 2026-12-22 | 补充 MCP 库目录优先启动（`SHIORI_LIBRARY_DIR`/`--library` 自动启动/复用 Core、库身份核对、资源读取拒绝、固定 token 跨库、缓存仅在核验后写入、自定义运行时覆盖，以及桌面 stdio 配置按需附带 `SHIORI_RUNTIME_DIR`）的范围、测试结果与复核后修复；自动验证更新为版本检查 37 项、前端 136 项与构建、workspace 365 项、桌面 Rust 46 项、fmt/clippy、Tauri debug 构建；同步设计书 v0.18、实现计划 v0.20、Core API v0.29、MCP v0.21；库 schema 仍为 v14。 |
 | v0.14 | 2026-12-22 | 增加 0.2.0 桌面体验迭代本地 Linux 验收记录：范围（含桌面托管回环 HTTP MCP 连接）、自动验证结果（版本检查 37 项、前端 135 项与构建、workspace 356 项、桌面 Rust 46 项、fmt/clippy、Tauri debug 构建）以及临时库 + 开发联调桥的欢迎页/五视图/审批/布局走查（900/1280/1600 宽度）与未验证项；同步设计书 v0.17、实现计划 v0.19、Core API v0.28、MCP v0.20；库 schema 仍为 v14。 |
 | v0.13 | 2026-12-21 | 增加 0.1.1 迭代本地复验记录：自助只读会话/无限制有效期、MCP 无令牌自动会话与 HTTP 自动令牌、CLI 无限期文本、桌面会话与响应式布局修复；同步设计书 v0.16、实现计划 v0.18、Core API v0.27、MCP v0.20 与版本对齐检查 37 项；库 schema 仍为 v14。 |
 | v0.12 | 2026-12-20 | 补齐本地最终验收实测记录：阶段 3.2/3.3 改为 2026-12-20 Linux 本地实测（307 项 workspace、87 项前端、8 项桌面 Rust、Tauri debug 构建、Windows GNU clippy、37 项版本检查、Linux 归档校验与完整 HTTP 首搜冒烟、4 个端到端脚本与审计修复回归）；阶段 2/3.1 缺陷修复记录补充桌面播放舞台与部分失败重试（共 6 项）并引用测试；更新设计覆盖表证据与发布检查勾选，明确 Windows 原生/Arch 实机/GitHub Actions/真实模型/原生 GUI 点击/发布版桌面二进制未验证。 |
