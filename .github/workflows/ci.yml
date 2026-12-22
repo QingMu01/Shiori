@@ -213,7 +213,7 @@ jobs:
               su - builder -c "cd /build && node scripts/check-versions.mjs && node scripts/package-arch.mjs"
               PACKAGE=$(ls /build/target/release/bundle/arch/*.pkg.tar.zst | head -n 1)
               pacman -U --noconfirm "$PACKAGE"
-              pacman -Ql shiori | tee /out/arch-filelist.txt
+              pacman -Ql shiori-asset-library | tee /out/arch-filelist.txt
               test -x /usr/bin/shiori
               test -x /usr/bin/shiori-core
               test -x /usr/bin/shiori-mcp

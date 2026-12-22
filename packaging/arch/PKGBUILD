@@ -8,11 +8,13 @@
 # Tauri 2 没有 pacman 打包目标，因此这里用 makepkg 把 release 构建的
 # shiori-desktop、Core、CLI、MCP 与桌面资源安装到标准路径。
 
-pkgname=shiori
+pkgname=shiori-asset-library
 pkgver=0.2.0
 pkgrel=1
 pkgdesc="Shiori 面向 AI 的本地资产库"
 arch=('x86_64')
+# 避免与 AUR 的同名书签管理器 shiori 混淆，也避免更新器误判来源。
+conflicts=('shiori')
 license=('custom')
 depends=(
   'glibc'

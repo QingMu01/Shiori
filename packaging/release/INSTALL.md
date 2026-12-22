@@ -12,7 +12,7 @@ Linux 与 Windows 原生工件按以下名称生成：
 |---|---|---|
 | Linux x64 | `shiori-<version>-linux-x64.tar.gz` | 同名 `.sha256`；归档内含 `shiori.desktop` 与 hicolor 图标 |
 | Windows x64 | `shiori-<version>-windows-x64.zip` | 同名 `.sha256`；可执行文件带 `.exe` |
-| Arch Linux x86_64 | `shiori-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` | 可作为 `pacman -U` 输入 |
+| Arch Linux x86_64 | `shiori-asset-library-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst` | 可作为 `pacman -U` 输入 |
 
 `tar.gz`/`zip` 解压后顶层包含：
 
@@ -99,10 +99,10 @@ $env:PATH = "$env:LOCALAPPDATA\Programs\Shiori;$env:PATH"
 ### Arch Linux / CachyOS（pacman 包）
 
 ```bash
-sudo pacman -U shiori-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst
+sudo pacman -U shiori-asset-library-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst
 ```
 
-包内文件位于 `/usr/bin/shiori-{core,desktop}`、`/usr/bin/shiori`、`/usr/bin/shiori-mcp`、`/usr/share/applications/shiori.desktop` 与 `/usr/share/icons/hicolor/*/apps/shiori.png`。依赖清单见 `PKGBUILD`。卸载：`sudo pacman -Rns shiori`。
+包内文件位于 `/usr/bin/shiori-{core,desktop}`、`/usr/bin/shiori`、`/usr/bin/shiori-mcp`、`/usr/share/applications/shiori.desktop` 与 `/usr/share/icons/hicolor/*/apps/shiori.png`。依赖清单见 `PKGBUILD`。Arch 包名为 `shiori-asset-library` 以避免与 AUR 的同名书签管理器 `shiori` 冲突（应用名和二进制名不变）；若曾安装旧 Arch 包 `shiori`，先执行 `sudo pacman -Rns shiori` 再安装。卸载：`sudo pacman -Rns shiori-asset-library`。
 
 ### 发布方校验（仓库源码脚本）
 
