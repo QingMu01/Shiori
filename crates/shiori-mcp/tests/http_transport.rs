@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use shiori_api::{
     ApiClient, AssetGetRequest, AssetsGetParams, CapabilityTier, IssueSessionParams,
     IssueSessionResult, PrincipalKind, PrincipalRef, RevokeSessionParams, SessionListParams,
-    SessionQuota, SessionScope, SetTierParams,
+    SessionQuota, SetTierParams,
 };
 
 const ALL_TOOLS: [&str; 15] = [
@@ -46,14 +46,13 @@ const READ_TOOLS: [&str; 6] = [
 
 const METADATA_TOOLS: [&str; 2] = ["update_metadata", "update_collections"];
 
-const CONTENT_TOOLS: [&str; 7] = [
+const CONTENT_TOOLS: [&str; 6] = [
     "import_assets",
     "replace_asset_content",
     "set_frame_structure",
     "move_assets",
     "delete_assets",
     "restore_assets",
-    "export_assets",
 ];
 
 fn visible_tools_for(tier: CapabilityTier) -> Vec<&'static str> {
@@ -67,6 +66,7 @@ fn visible_tools_for(tier: CapabilityTier) -> Vec<&'static str> {
     if tier == CapabilityTier::FullContentWrite {
         tools.extend(CONTENT_TOOLS);
     }
+    tools.push("export_assets");
     tools
 }
 
@@ -592,9 +592,7 @@ fn issue_session_with_quota(
     subject: &str,
     tier: CapabilityTier,
     quota: Option<SessionQuota>,
-    output_root_ids: Option<Vec<String>>,
 ) -> IssueSessionResult {
-    let library_id = admin.server_info().expect("server info").library_id;
     admin
         .admin_session_issue(&IssueSessionParams {
             principal: PrincipalRef {
@@ -605,10 +603,7 @@ fn issue_session_with_quota(
             adapter: "mcp".to_string(),
             client_name: Some(format!("{subject}-client")),
             tier: Some(tier),
-            scope: output_root_ids.map(|ids| SessionScope {
-                library_id,
-                output_root_ids: Some(ids),
-            }),
+            scope: None,
             ttl_seconds: Some(3600),
             quota,
         })
@@ -1626,7 +1621,6 @@ fn http_jsonrpc_batch_errors_and_core_rate_limit_stay_200() {
             max_requests_per_minute: Some(1),
             ..SessionQuota::default()
         }),
-        None,
     );
     let rpm_ready = fixture._tmp.path().join("rpm-ready.json");
     let rpm_stdout = fixture._tmp.path().join("rpm.stdout");
@@ -1686,7 +1680,6 @@ fn http_jsonrpc_batch_errors_and_core_rate_limit_stay_200() {
             max_batch_size: Some(1),
             ..SessionQuota::default()
         }),
-        None,
     );
     let rev_a = asset_revision(&mut fixture.admin, &fixture.a.asset_id);
     let rev_b = asset_revision(&mut fixture.admin, &fixture.b.asset_id);
@@ -1793,7 +1786,7 @@ fn http_sse_notifications_batch_order_and_accept_negotiation() {
         Some("application/json")
     );
     let first_list = first_list_response.json();
-    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 7);
 
     // Tier change between tools/list calls -> notification before response, SSE.
     fixture
@@ -1821,7 +1814,7 @@ fn http_sse_notifications_batch_order_and_accept_negotiation() {
         json!("notifications/tools/list_changed")
     );
     assert_eq!(events[1]["id"], json!(3));
-    assert_eq!(events[1]["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(events[1]["result"]["tools"].as_array().unwrap().len(), 9);
 
     // Tier change observed during tools/call -> response before notification, SSE.
     fixture
@@ -1893,7 +1886,7 @@ fn http_sse_notifications_batch_order_and_accept_negotiation() {
         stdio_notification["method"],
         json!("notifications/tools/list_changed")
     );
-    assert_eq!(stdio_list["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(stdio_list["result"]["tools"].as_array().unwrap().len(), 9);
     fixture
         .admin
         .admin_session_set_tier(
@@ -1937,7 +1930,7 @@ fn http_sse_notifications_batch_order_and_accept_negotiation() {
     let batch_init = batch_server.rpc(&init_request(1));
     assert_eq!(batch_init["result"]["protocolVersion"], json!("2025-06-18"));
     let initial = batch_server.rpc(&rpc_request(json!(2), "tools/list", json!({})));
-    assert_eq!(initial["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(initial["result"]["tools"].as_array().unwrap().len(), 7);
     fixture
         .admin
         .admin_session_set_tier(
@@ -1970,7 +1963,7 @@ fn http_sse_notifications_batch_order_and_accept_negotiation() {
         json!("notifications/tools/list_changed")
     );
     assert_eq!(events[2]["id"], json!(11));
-    assert_eq!(events[2]["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(events[2]["result"]["tools"].as_array().unwrap().len(), 9);
     assert_eq!(events[3]["id"], json!(12));
     assert_eq!(events[3]["result"], json!({}));
     let notifications_only = batch_server.post(&json!([
@@ -2007,7 +2000,6 @@ fn http_sse_notifications_batch_order_and_accept_negotiation() {
             max_requests_per_minute: Some(1),
             ..SessionQuota::default()
         }),
-        None,
     );
     let quota_ready = fixture._tmp.path().join("accept-ready.json");
     let quota_stdout = fixture._tmp.path().join("accept.stdout");
@@ -2073,7 +2065,13 @@ fn http_sse_notifications_batch_order_and_accept_negotiation() {
     fixture.stop();
 }
 
-fn matrix_tool_args(tool: &str, fixture: &Fixture, revision: u64, output_root_id: &str) -> Value {
+fn matrix_tool_args(
+    tool: &str,
+    fixture: &Fixture,
+    revision: u64,
+    target_dir: &str,
+    relative_dir: &str,
+) -> Value {
     match tool {
         "search_assets" => json!({ "query": "向上爆发", "limit": 2 }),
         "get_assets" => json!({ "items": [{ "asset_id": fixture.a.asset_id }] }),
@@ -2142,8 +2140,8 @@ fn matrix_tool_args(tool: &str, fixture: &Fixture, revision: u64, output_root_id
             "items": [{ "asset_id": fixture.a.asset_id }]
         }),
         "export_assets" => json!({
-            "root_id": output_root_id,
-            "relative_dir": "matrix",
+            "target_dir": target_dir,
+            "relative_dir": relative_dir,
             "spec": { "mode": "frames", "selection": { "scope": "sequence", "sequence": "default" } },
             "items": [{ "asset_id": fixture.a.asset_id }],
             "idempotency_key": "matrix-export-1"
@@ -2179,18 +2177,7 @@ fn http_and_stdio_15_tool_matrix_permissions_idempotency_revocation() {
     let mut fixture = Fixture::setup();
     let out_dir = fixture._tmp.path().join("matrix-out");
     fs::create_dir_all(&out_dir).expect("create output dir");
-    let output_root = fixture
-        .admin
-        .admin_output_root_add(
-            &shiori_api::AddOutputRootParams {
-                path: out_dir.to_string_lossy().into_owned(),
-                label: Some("matrix".to_string()),
-            },
-            None,
-        )
-        .expect("add output root")
-        .root;
-    let output_root_id = output_root.root_id.clone();
+    let out_dir_text = out_dir.to_string_lossy().into_owned();
     let ro = issue_session(&mut fixture.admin, "matrix-ro", CapabilityTier::ReadOnly);
     let mw = issue_session(
         &mut fixture.admin,
@@ -2202,7 +2189,6 @@ fn http_and_stdio_15_tool_matrix_permissions_idempotency_revocation() {
         "matrix-fw",
         CapabilityTier::FullContentWrite,
         None,
-        Some(vec![output_root_id.clone()]),
     );
     let revision_a = asset_revision(&mut fixture.admin, &fixture.a.asset_id);
     let revision_d = asset_revision(&mut fixture.admin, &fixture.d.asset_id);
@@ -2270,15 +2256,17 @@ fn http_and_stdio_15_tool_matrix_permissions_idempotency_revocation() {
         assert_eq!(
             names.len(),
             match tier {
-                CapabilityTier::ReadOnly => 6,
-                CapabilityTier::MetadataWrite => 8,
+                CapabilityTier::ReadOnly => 7,
+                CapabilityTier::MetadataWrite => 9,
                 CapabilityTier::FullContentWrite => 15,
             }
         );
 
         let mut export_job_id: Option<String> = None;
+        let matrix_relative = format!("matrix-{label}");
         for tool in ALL_TOOLS {
-            let arguments = matrix_tool_args(tool, &fixture, revision_a, &output_root_id);
+            let arguments =
+                matrix_tool_args(tool, &fixture, revision_a, &out_dir_text, &matrix_relative);
             let body = rpc_request(
                 json!(100),
                 "tools/call",
@@ -2486,27 +2474,25 @@ fn http_and_stdio_15_tool_matrix_permissions_idempotency_revocation() {
                 json!("idempotency_key_reused_with_different_params")
             );
 
-            // Unregistered output root fails with out_of_scope identically.
-            let out_of_scope_body = rpc_request(
+            // Protected target paths fail identically across transports.
+            let protected_body = rpc_request(
                 json!(107),
                 "tools/call",
                 json!({
                     "name": "export_assets",
                     "arguments": {
-                        "root_id": "018f4c2a-0000-7000-8000-000000000099",
+                        "target_dir": fixture.library.to_string_lossy(),
                         "items": [{ "asset_id": fixture.a.asset_id }]
                     }
                 }),
             );
-            let stdio_scope = stdio.request_value(out_of_scope_body.clone());
-            let http_scope = http_rpc_at(addr, &token, &out_of_scope_body);
+            let stdio_scope = stdio.request_value(protected_body.clone());
+            let http_scope = http_rpc_at(addr, &token, &protected_body);
             assert_eq!(stdio_scope, http_scope);
             let scope_error = assert_tool_error_response(&http_scope);
-            assert_eq!(scope_error["code"], json!("out_of_scope"));
-            assert_eq!(
-                scope_error["details"]["reason"],
-                json!("output_root_not_authorized")
-            );
+            assert_eq!(scope_error["code"], json!("invalid_request"));
+            assert_eq!(scope_error["details"]["field"], json!("target_dir"));
+            assert_eq!(scope_error["details"]["reason"], json!("path_not_allowed"));
 
             // Revoked session: all mapped tools fail before schema validation,
             // unknown names remain unknown_tool, and RPC errors stay HTTP 200.
@@ -3268,7 +3254,7 @@ fn http_shared_server_state_restart_and_concurrent_requests() {
         &token,
         &rpc_request(json!(2), "tools/list", json!({})),
     );
-    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 7);
     let called = http_tool_at(addr1, &token, "list_facets", json!({}));
     assert_eq!(assert_success_tool(&called)["isError"], json!(false));
 
@@ -3352,7 +3338,7 @@ fn http_shared_server_state_restart_and_concurrent_requests() {
     let restarted_value = restarted.json();
     assert_eq!(
         restarted_value["result"]["tools"].as_array().unwrap().len(),
-        8
+        9
     );
     let status = server2.shutdown();
     #[cfg(unix)]
@@ -3402,7 +3388,7 @@ fn http_auto_session_ready_file_token_reuse_and_revoke_reopen() {
     ));
     assert_eq!(init["result"]["protocolVersion"], json!("2025-06-18"));
     let listed = server.rpc(&rpc_request(json!(2), "tools/list", json!({})));
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 7);
 
     let sessions = fixture
         .admin
@@ -3455,7 +3441,7 @@ fn http_auto_session_ready_file_token_reuse_and_revoke_reopen() {
         )
         .expect("elevate auto session");
     let listed = server.rpc(&rpc_request(json!(3), "tools/list", json!({})));
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 9);
 
     fixture
         .admin
@@ -3467,7 +3453,7 @@ fn http_auto_session_ready_file_token_reuse_and_revoke_reopen() {
         )
         .expect("revoke auto session");
     let listed = server.rpc(&rpc_request(json!(4), "tools/list", json!({})));
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 7);
     let sessions = fixture
         .admin
         .admin_session_list(&SessionListParams::default())
@@ -3579,7 +3565,7 @@ fn http_library_directory_autostarts_core_and_serves_library() {
         "method": "tools/list",
         "params": {}
     }));
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 7);
 
     let mut admin =
         ApiClient::connect_admin(&runtime).expect("auto-started Core at default runtime");

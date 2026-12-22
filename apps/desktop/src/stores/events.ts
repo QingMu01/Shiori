@@ -42,7 +42,6 @@ export interface EventsState {
   jobs: number;
   approvals: number;
   deliveries: number;
-  outputRoots: number;
   polls: number;
   lastPollAt: string | null;
   error: ApiError | null;
@@ -66,7 +65,6 @@ function initialState(): EventsState {
     jobs: 0,
     approvals: 0,
     deliveries: 0,
-    outputRoots: 0,
     polls: 0,
     lastPollAt: null,
     error: null,
@@ -87,7 +85,6 @@ export function invalidateAll(): void {
   events.jobs += 1;
   events.approvals += 1;
   events.deliveries += 1;
-  events.outputRoots += 1;
 }
 
 function pushRecent(delivered: Event[]): void {
@@ -108,7 +105,6 @@ function applySupplementalImpact(impact: SupplementalImpact): void {
   if (impact.jobs) events.jobs += 1;
   if (impact.approvals) events.approvals += 1;
   if (impact.deliveries) events.deliveries += 1;
-  if (impact.outputRoots) events.outputRoots += 1;
 }
 
 async function pollCycle(): Promise<void> {
@@ -135,7 +131,7 @@ async function pollCycle(): Promise<void> {
       if (step.gap) {
         impact.assets = impact.collections = impact.sessions = impact.jobs = true;
         supplemental.sessions = supplemental.jobs = supplemental.approvals = true;
-        supplemental.deliveries = supplemental.outputRoots = true;
+        supplemental.deliveries = true;
       }
       if (!result.has_more || step.stalled) break;
     }

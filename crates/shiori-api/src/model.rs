@@ -550,10 +550,6 @@ pub enum SessionStatus {
     Revoked,
 }
 
-fn is_none_or_empty_vec(value: &Option<Vec<String>>) -> bool {
-    value.as_ref().is_none_or(Vec::is_empty)
-}
-
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -562,10 +558,6 @@ fn is_false(value: &bool) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct SessionScope {
     pub library_id: String,
-    /// Opaque output root IDs granted to the session, ordered by output root
-    /// `added_at`, `root_id`; omitted when empty.
-    #[serde(default, skip_serializing_if = "is_none_or_empty_vec")]
-    pub output_root_ids: Option<Vec<String>>,
 }
 
 /// Reserved quota fields; all limits are optional and enforced by Core when

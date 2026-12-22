@@ -16,7 +16,6 @@ import type {
 } from "../core/types.ts";
 import { events } from "../stores/events.ts";
 import { openJob } from "../stores/navigation.ts";
-import { loadOutputRoots, outputRoots } from "../stores/outputRoots.ts";
 
 const STATUS_TONE: Record<string, "ghost" | "info" | "success" | "error" | "neutral"> = {
   queued: "ghost",
@@ -31,7 +30,6 @@ function statusTone(status: string): "ghost" | "info" | "success" | "error" | "n
 const STATUSES = ["queued", "running", "delivered", "failed"] as const;
 
 const statusFilter = ref<"" | DeliveryStatus>("");
-const rootFilter = ref("");
 const deliveries = ref<DeliverySummary[]>([]);
 const nextCursor = ref<string | undefined>(undefined);
 const hasMore = ref(false);
@@ -48,7 +46,6 @@ const includeManifest = ref(false);
 function listParams(cursor?: string): DeliveriesListParams {
   const params: DeliveriesListParams = { limit: 50 };
   if (statusFilter.value) params.status = statusFilter.value;
-  if (rootFilter.value) params.root_id = rootFilter.value;
   if (cursor) params.cursor = cursor;
   return params;
 }
@@ -103,18 +100,11 @@ function toggleManifest(event: Event): void {
   if (selectedId.value) void fetchDetail(selectedId.value);
 }
 
-function rootText(rootId: string): string {
-  const root = outputRoots.items.find((item) => item.root_id === rootId);
-  if (!root) return shortId(rootId);
-  return root.label ? `${root.label}（${shortId(root.root_id)}）` : root.path;
-}
-
 onMounted(() => {
-  void loadOutputRoots(true);
   void load(true);
 });
 
-watch([statusFilter, rootFilter], () => {
+watch([statusFilter], () => {
   selectedId.value = null;
   detail.value = null;
   void load(true);
@@ -141,17 +131,8 @@ watch(
             <option v-for="status in STATUSES" :key="status" :value="status">{{ label(DELIVERY_STATUS_LABELS, status) }}</option>
           </select>
         </label>
-        <label class="flex items-center gap-1 whitespace-nowrap">
-          输出根
-          <select v-model="rootFilter" class="select select-sm">
-            <option value="">全部</option>
-            <option v-for="root in outputRoots.items" :key="root.root_id" :value="root.root_id">
-              {{ root.label ? `${root.label} · ` : "" }}{{ root.path }}
-            </option>
-          </select>
-        </label>
         <button type="button" class="btn btn-ghost btn-xs" :disabled="loading" @click="load(true)">刷新</button>
-        <span class="text-xs text-base-content/60">响应只含 root_id 与相对路径，不返回绝对 target_path。</span>
+        <span class="text-xs text-base-content/60">交付记录保留实际目标路径与版本化清单摘要。</span>
       </div>
       <ErrorNotice v-if="error" :error="error" title="读取交付记录失败" />
       <div class="grid gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
@@ -162,7 +143,7 @@ watch(
                 <tr>
                   <th>交付</th>
                   <th>状态</th>
-                  <th>目标相对路径</th>
+                  <th>目标目录</th>
                   <th>项目 / 输出</th>
                   <th>总字节</th>
                   <th>清单 SHA-256</th>
@@ -187,7 +168,7 @@ watch(
                       :tone="statusTone(item.status)"
                     />
                   </td>
-                  <td class="max-w-56 break-all font-mono text-xs">{{ item.target_relative_path }}</td>
+                  <td class="max-w-56 break-all font-mono text-xs">{{ item.target_path }}</td>
                   <td class="text-xs tabular-nums">{{ item.item_count }} / {{ item.output_count }}</td>
                   <td class="text-xs tabular-nums">{{ formatBytes(item.total_bytes) }}</td>
                   <td class="font-mono text-xs" :title="item.manifest_sha256">
@@ -225,10 +206,8 @@ watch(
               <div class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
                 <span class="text-base-content/60">任务</span>
                 <span class="font-mono">{{ detail.delivery.job_id }}</span>
-                <span class="text-base-content/60">输出根</span>
-                <span class="break-all">{{ rootText(detail.delivery.root_id) }}</span>
-                <span class="text-base-content/60">目标相对路径</span>
-                <span class="break-all font-mono">{{ detail.delivery.target_relative_path }}</span>
+                <span class="text-base-content/60">目标目录</span>
+                <span class="break-all font-mono">{{ detail.delivery.target_path }}</span>
                 <span class="text-base-content/60">处理器</span>
                 <span class="font-mono">{{ detail.delivery.processor.id }} v{{ detail.delivery.processor.version }}</span>
                 <span class="text-base-content/60">清单 schema</span>

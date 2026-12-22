@@ -7,16 +7,16 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use shiori_api::{
-    AddImportRootParams, AddOutputRootParams, AdminServerInfo, AnalysisBatchByClassParams,
-    AnalysisBatchParams, AnalysisBatchPreviewResult, AnalysisBatchSubmitResult,
-    AnalysisCoverageParams, AnalysisCoverageResult, AnalysisPolicy, AnalysisPolicyListResult,
-    AnalysisProviderKind, AnalysisTrigger, AnalysisUsageParams, AnalysisUsageResult,
-    AnalysisWindow, ApiClient, ApprovalDecideParams, ApprovalDecision, ApprovalExecuteParams,
-    ApprovalGetParams, ApprovalListParams, ApprovalPolicy, ApprovalPolicySetParams,
-    ApprovalRequestParams, ApprovalRevokeParams, ApprovalStatus, ApprovalSummary, ApprovalView,
-    AssetClass, AssetGetRequest, AssetView, AssetsGetParams, AuditOutcome, AuditReadParams,
-    AuditReadResult, BackupCreateParams, BackupInfo, BackupRestoreParams, BackupVerifyParams,
-    BackupVerifyResult, CapabilityTier, ClientError, CollectionOperation, CollectionOperationKind,
+    AddImportRootParams, AdminServerInfo, AnalysisBatchByClassParams, AnalysisBatchParams,
+    AnalysisBatchPreviewResult, AnalysisBatchSubmitResult, AnalysisCoverageParams,
+    AnalysisCoverageResult, AnalysisPolicy, AnalysisPolicyListResult, AnalysisProviderKind,
+    AnalysisTrigger, AnalysisUsageParams, AnalysisUsageResult, AnalysisWindow, ApiClient,
+    ApprovalDecideParams, ApprovalDecision, ApprovalExecuteParams, ApprovalGetParams,
+    ApprovalListParams, ApprovalPolicy, ApprovalPolicySetParams, ApprovalRequestParams,
+    ApprovalRevokeParams, ApprovalStatus, ApprovalSummary, ApprovalView, AssetClass,
+    AssetGetRequest, AssetView, AssetsGetParams, AuditOutcome, AuditReadParams, AuditReadResult,
+    BackupCreateParams, BackupInfo, BackupRestoreParams, BackupVerifyParams, BackupVerifyResult,
+    CapabilityTier, ClientError, CollectionOperation, CollectionOperationKind,
     CollectionsListParams, CollectionsListResult, CollectionsUpdateParams, CollectionsUpdateResult,
     ControlledTermSetParams, CreateUploadSessionParams, DeliveriesGetParams, DeliveriesListParams,
     DeliveryStatus, DeliverySummary, DeliveryView, DetectFrameStructureParams,
@@ -27,14 +27,13 @@ use shiori_api::{
     ImportPlanParams, ImportPlanResult, ImportPreviewOptions, IssueSessionParams,
     JobDiagnoseResult, JobKind, JobResult, JobStatus, JobView, JobsListParams, JobsListResult,
     LifecycleBatchParams, LifecycleBatchResult, LifecycleItemRequest, LifecycleItemStatus,
-    LifecycleState, ListOutputRootsParams, ListUploadSessionsParams, MachineSuggestions,
-    MetadataUpdateMode, MoveAssetItem, MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult,
-    OutputRootInfo, OutputScopeParams, OutputScopeResult, Placement, PlannedVersion,
-    PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams, PreviewReadResult,
-    PreviewsGetParams, PrincipalKind, PrincipalRef, PurgeBatchResult, PurgeItemStatus,
-    PurgeRetentionItem, PurgeRetentionParams, RebuildIndexParams, RebuildIndexResult,
-    RebuildIndexScope, RefreshSessionParams, RemoveAnalysisProviderParams, RemoveImportRootParams,
-    RemoveOutputRootParams, ReplaceContentParams, ReplaceContentResult, RestoreResult,
+    LifecycleState, ListUploadSessionsParams, MachineSuggestions, MetadataUpdateMode,
+    MoveAssetItem, MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult, Placement,
+    PlannedVersion, PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams,
+    PreviewReadResult, PreviewsGetParams, PrincipalKind, PrincipalRef, PurgeBatchResult,
+    PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams, RebuildIndexParams,
+    RebuildIndexResult, RebuildIndexScope, RefreshSessionParams, RemoveAnalysisProviderParams,
+    RemoveImportRootParams, ReplaceContentParams, ReplaceContentResult, RestoreResult,
     RestoreVersionParams, RestoreVersionResult, RestoreVersionStatus, RetentionPolicy,
     RevertMetadataItem, RevertMetadataParams, ReviewItemStatus, ReviewMetadataItem,
     ReviewMetadataParams, RevokeSessionParams, SaveAsSubmitResult, SessionListParams,
@@ -174,11 +173,6 @@ enum Commands {
     Audit {
         #[command(subcommand)]
         command: AuditCommands,
-    },
-    /// Manage authorized output roots and per-session output grants
-    OutputRoot {
-        #[command(subcommand)]
-        command: OutputRootCommands,
     },
     /// Submit and inspect controlled exports and deliveries
     Export {
@@ -645,56 +639,13 @@ enum ImportRootCommands {
 }
 
 #[derive(Subcommand)]
-enum OutputRootCommands {
-    /// Register an output root directory
-    Add {
-        #[arg(long, value_name = "DIR")]
-        path: String,
-        #[arg(long)]
-        label: Option<String>,
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
-    /// List registered output roots (optionally only those granted to a session)
-    List {
-        #[arg(long)]
-        session_id: Option<String>,
-    },
-    /// Remove an output root and cascade its session grants
-    Remove {
-        #[arg(long)]
-        root_id: String,
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
-    /// Grant an output root to a session
-    Grant {
-        #[arg(long)]
-        session_id: String,
-        #[arg(long)]
-        root_id: String,
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
-    /// Revoke an output root grant from a session
-    Revoke {
-        #[arg(long)]
-        session_id: String,
-        #[arg(long)]
-        root_id: String,
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
 enum ExportCommands {
     /// Submit an asynchronous controlled export
     Create {
         #[arg(long, value_name = "JSON_OR_FILE")]
         items: String,
-        #[arg(long)]
-        root_id: Option<String>,
+        #[arg(long, value_name = "DIR")]
+        target_dir: String,
         #[arg(long)]
         relative_dir: Option<String>,
         #[arg(long, value_name = "JSON_OR_FILE")]
@@ -708,8 +659,6 @@ enum ExportCommands {
     List {
         #[arg(long, value_name = "queued|running|delivered|failed")]
         status: Option<String>,
-        #[arg(long)]
-        root_id: Option<String>,
         #[arg(long)]
         limit: Option<u32>,
         #[arg(long)]
@@ -1346,7 +1295,6 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
             cmd_controlled_terms(&runtime_dir, cli.json, command)
         }
         Commands::Audit { command } => cmd_audit(&runtime_dir, cli.json, command),
-        Commands::OutputRoot { command } => cmd_output_root(&runtime_dir, cli.json, command),
         Commands::Export { command } => cmd_export(&runtime_dir, cli.json, command),
         Commands::Approval { command } => cmd_approval(&runtime_dir, cli.json, command),
         Commands::Backup { command } => cmd_backup(&runtime_dir, cli.json, command),
@@ -2768,10 +2716,9 @@ fn print_job_human(job: &JobView) {
         match result {
             JobResult::ExportAssets(result) => {
                 println!(
-                    "Result: export_assets delivery_id={} root_id={} target_relative_path={} manifest_sha256={} manifest_size_bytes={} success={} failure={} aborted={}",
+                    "Result: export_assets delivery_id={} target_path={} manifest_sha256={} manifest_size_bytes={} success={} failure={} aborted={}",
                     result.delivery_id,
-                    result.root_id,
-                    result.target_relative_path,
+                    result.target_path,
                     result.manifest_sha256,
                     result.manifest_size_bytes,
                     result.success_count,
@@ -6109,133 +6056,6 @@ fn delivery_status_name(status: DeliveryStatus) -> &'static str {
     status.as_str()
 }
 
-fn print_output_root_human(root: &OutputRootInfo) {
-    println!(
-        "root_id={} path={} label={} added_at={}",
-        root.root_id,
-        root.path,
-        root.label.as_deref().unwrap_or("-"),
-        root.added_at
-    );
-}
-
-fn print_output_scope_human(result: &OutputScopeResult) {
-    let ids = if result.output_root_ids.is_empty() {
-        "-".to_string()
-    } else {
-        result.output_root_ids.join(",")
-    };
-    println!("session_id={} output_root_ids={ids}", result.session_id);
-}
-
-fn cmd_output_root(
-    runtime_dir: &Path,
-    json_output: bool,
-    command: OutputRootCommands,
-) -> Result<(), CliError> {
-    let mut client = admin_client(runtime_dir)?;
-    match command {
-        OutputRootCommands::Add {
-            path,
-            label,
-            idempotency_key,
-        } => {
-            let result = client
-                .admin_output_root_add(
-                    &AddOutputRootParams { path, label },
-                    idempotency_key.as_deref(),
-                )
-                .map_err(|error| CliError::new(client_error_message(error)))?;
-            if json_output {
-                let value = serde_json::to_value(&result)
-                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
-                print_json(&value)?;
-            } else {
-                print_output_root_human(&result.root);
-            }
-        }
-        OutputRootCommands::List { session_id } => {
-            let result = client
-                .admin_output_root_list(&ListOutputRootsParams { session_id })
-                .map_err(|error| CliError::new(client_error_message(error)))?;
-            if json_output {
-                let value = serde_json::to_value(&result)
-                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
-                print_json(&value)?;
-            } else if result.roots.is_empty() {
-                println!("No output roots");
-            } else {
-                for root in &result.roots {
-                    print_output_root_human(root);
-                }
-            }
-        }
-        OutputRootCommands::Remove {
-            root_id,
-            idempotency_key,
-        } => {
-            let result = client
-                .admin_output_root_remove(
-                    &RemoveOutputRootParams { root_id },
-                    idempotency_key.as_deref(),
-                )
-                .map_err(|error| CliError::new(client_error_message(error)))?;
-            if json_output {
-                let value = serde_json::to_value(&result)
-                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
-                print_json(&value)?;
-            } else {
-                println!("Removed output root: {}", result.root_id);
-            }
-        }
-        OutputRootCommands::Grant {
-            session_id,
-            root_id,
-            idempotency_key,
-        } => {
-            let result = client
-                .admin_output_root_grant(
-                    &OutputScopeParams {
-                        session_id,
-                        root_id,
-                    },
-                    idempotency_key.as_deref(),
-                )
-                .map_err(|error| CliError::new(client_error_message(error)))?;
-            if json_output {
-                let value = serde_json::to_value(&result)
-                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
-                print_json(&value)?;
-            } else {
-                print_output_scope_human(&result);
-            }
-        }
-        OutputRootCommands::Revoke {
-            session_id,
-            root_id,
-            idempotency_key,
-        } => {
-            let result = client
-                .admin_output_root_revoke(
-                    &OutputScopeParams {
-                        session_id,
-                        root_id,
-                    },
-                    idempotency_key.as_deref(),
-                )
-                .map_err(|error| CliError::new(client_error_message(error)))?;
-            if json_output {
-                let value = serde_json::to_value(&result)
-                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
-                print_json(&value)?;
-            } else {
-                print_output_scope_human(&result);
-            }
-        }
-    }
-    Ok(())
-}
-
 fn wait_for_terminal_job(client: &mut ApiClient, job_id: &str) -> Result<JobView, CliError> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -6258,8 +6078,7 @@ fn print_delivery_summary(summary: &DeliverySummary) {
     println!("delivery_id={}", summary.delivery_id);
     println!("job_id={}", summary.job_id);
     println!("status={}", delivery_status_name(summary.status));
-    println!("root_id={}", summary.root_id);
-    println!("target_relative_path={}", summary.target_relative_path);
+    println!("target_path={}", summary.target_path);
     println!(
         "processor={}@{}",
         summary.processor.id, summary.processor.version
@@ -6306,7 +6125,7 @@ fn cmd_export(
     match command {
         ExportCommands::Create {
             items,
-            root_id,
+            target_dir,
             relative_dir,
             spec,
             wait,
@@ -6314,9 +6133,7 @@ fn cmd_export(
         } => {
             let items_value = load_items_value(&items, "items", "items")?;
             let mut params = serde_json::Map::new();
-            if let Some(root_id) = root_id {
-                params.insert("root_id".to_string(), Value::String(root_id));
-            }
+            params.insert("target_dir".to_string(), Value::String(target_dir));
             if let Some(relative_dir) = relative_dir {
                 params.insert("relative_dir".to_string(), Value::String(relative_dir));
             }
@@ -6354,14 +6171,12 @@ fn cmd_export(
                 println!("job_id={}", result.job_id);
                 println!("delivery_id={}", result.delivery_id);
                 println!("status={}", result.status.as_str());
-                println!("root_id={}", result.root_id);
-                println!("target_relative_path={}", result.target_relative_path);
+                println!("target_path={}", result.target_path);
                 println!("items={}", result.items.len());
             }
         }
         ExportCommands::List {
             status,
-            root_id,
             limit,
             cursor,
         } => {
@@ -6369,7 +6184,6 @@ fn cmd_export(
             let result = client
                 .deliveries_list(&DeliveriesListParams {
                     status,
-                    root_id,
                     limit,
                     cursor,
                 })
@@ -6383,12 +6197,11 @@ fn cmd_export(
             } else {
                 for delivery in &result.deliveries {
                     let mut line = format!(
-                        "{}  {}  {}  root_id={}  target_relative_path={}  items={}  outputs={}  bytes={}  created={}",
+                        "{}  {}  {}  target_path={}  items={}  outputs={}  bytes={}  created={}",
                         delivery.delivery_id,
                         delivery.job_id,
                         delivery_status_name(delivery.status),
-                        delivery.root_id,
-                        delivery.target_relative_path,
+                        delivery.target_path,
                         delivery.item_count,
                         delivery.output_count,
                         delivery.total_bytes,

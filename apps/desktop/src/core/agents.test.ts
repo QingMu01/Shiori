@@ -50,13 +50,13 @@ test("sessions with the same principal fold into one profile group", () => {
       tier: "metadata_write",
       created_at: "2026-12-20T10:00:00Z",
       last_used_at: "2026-12-21T09:00:00Z",
-      scope: { library_id: "lib-1", output_root_ids: ["root-b", "root-a"] },
+      scope: { library_id: "lib-1" },
     }),
     session({
       session_id: "active-old",
       tier: "full_content_write",
       created_at: "2026-12-20T08:00:00Z",
-      scope: { library_id: "lib-1", output_root_ids: ["root-c"] },
+      scope: { library_id: "lib-1" },
     }),
     session({
       session_id: "expired",
@@ -82,7 +82,6 @@ test("sessions with the same principal fold into one profile group", () => {
     activeSessionsFor(group).map((item) => item.session_id),
     ["active-new", "active-old"],
   );
-  assert.deepEqual(group.output_root_ids, ["root-a", "root-b", "root-c"]);
   assert.equal(group.client_name, "DSH");
   assert.equal(group.adapter, "mcp");
   assert.equal(group.last_used_at, "2026-12-21T09:00:00Z");

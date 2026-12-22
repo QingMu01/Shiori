@@ -34,7 +34,6 @@ export interface AgentSessionGroup {
   effective_tier: CapabilityTier | null;
   client_name?: string;
   adapter?: string;
-  output_root_ids: string[];
   last_used_at?: string;
   status: AgentGroupStatus;
 }
@@ -96,12 +95,6 @@ function buildGroup(
   const revokedCount = sessions.filter((session) => session.status === "revoked").length;
   const newestActive = activeSessions[0] ?? null;
   const latestSession = sessions[0] ?? null;
-  const outputRoots = new Set<string>();
-  for (const session of activeSessions) {
-    for (const rootId of session.scope.output_root_ids ?? []) {
-      if (rootId.trim()) outputRoots.add(rootId);
-    }
-  }
   const status: AgentGroupStatus = !profile
     ? "unnamed"
     : activeSessions.length > 0
@@ -123,7 +116,6 @@ function buildGroup(
     newest_active: newestActive,
     latest_session: latestSession,
     effective_tier: highestActiveTier(activeSessions),
-    output_root_ids: [...outputRoots].sort(),
     status,
   };
   if (profile) group.profile = profile;

@@ -32,15 +32,13 @@ import type {
   AgentProfile,
   ApiError,
   CapabilityTier,
-  OutputRootInfo,
   PrincipalRef,
   SessionInfo,
   SessionStatus,
 } from "../core/types.ts";
 import { events } from "../stores/events.ts";
-import { AGENTS_TABS, navigation, openAgents, openSettings } from "../stores/navigation.ts";
+import { AGENTS_TABS, navigation, openAgents } from "../stores/navigation.ts";
 import { notify, notifyError } from "../stores/notice.ts";
-import { loadOutputRoots, outputRoots } from "../stores/outputRoots.ts";
 import { preferences, removeAgentProfile, upsertAgentProfile } from "../stores/preferences.ts";
 import ActivityView from "./ActivityView.vue";
 
@@ -116,7 +114,7 @@ const tierConfirmGroup = computed<AgentSessionGroup | null>(() => {
 const tierConfirmMessage = computed(() => {
   const group = tierConfirmGroup.value;
   if (!group) return "";
-  return `「${displayName(group)}」将获得内容写入权限：可移动、替换、删除或恢复素材、修改帧结构，并可导出到已授权的导出目录。确定授予该智能体的 ${group.active_count} 个有效连接此权限吗？`;
+  return `「${displayName(group)}」将获得内容写入权限：可移动、替换、删除或恢复素材、修改帧结构。确定授予该智能体的 ${group.active_count} 个有效连接此权限吗？`;
 });
 
 function syncSessionControls(list: readonly SessionInfo[]): void {
@@ -135,19 +133,11 @@ async function load(): Promise<void> {
 
 onMounted(() => {
   void load();
-  void loadOutputRoots(true);
 });
 
 watch(
   () => events.sessions,
   () => void load(),
-);
-watch(
-  () => events.outputRoots,
-  () => {
-    void loadOutputRoots(true);
-    void load();
-  },
 );
 
 function displayName(group: AgentSessionGroup): string {
@@ -194,15 +184,6 @@ function hasMixedTiers(group: AgentSessionGroup): boolean {
 
 function tierDisabled(group: AgentSessionGroup): boolean {
   return busyGroups.has(group.key) || group.active_count === 0;
-}
-
-function groupHasRoot(group: AgentSessionGroup, rootId: string): boolean {
-  return group.output_root_ids.includes(rootId);
-}
-
-function unknownRootIds(group: AgentSessionGroup): string[] {
-  const known = new Set(outputRoots.items.map((root) => root.root_id));
-  return group.output_root_ids.filter((rootId) => !known.has(rootId));
 }
 
 function activeSessions(group: AgentSessionGroup): SessionInfo[] {
@@ -341,68 +322,6 @@ function confirmFullTier(): void {
   if (!pending) return;
   const group = groups.value.find((item) => item.key === pending.groupKey);
   if (group) void applyGroupTier(group, pending.tier);
-}
-
-async function onRootToggle(
-  group: AgentSessionGroup,
-  root: OutputRootInfo,
-  event: Event,
-): Promise<void> {
-  const input = event.target as HTMLInputElement;
-  const granted = input.checked;
-  if (busyGroups.has(group.key) || group.active_count === 0) {
-    input.checked = !granted;
-    return;
-  }
-  const active = [...group.active_sessions];
-  busyGroups.add(group.key);
-  delete cardErrors[group.key];
-  let succeeded = 0;
-  let firstError: unknown = null;
-  try {
-    for (const session of active) {
-      try {
-        if (granted) {
-          await api.adminOutputRootGrant(
-            { session_id: session.session_id, root_id: root.root_id },
-            newIdempotencyKey("admin.output_root.grant"),
-          );
-        } else {
-          await api.adminOutputRootRevoke(
-            { session_id: session.session_id, root_id: root.root_id },
-            newIdempotencyKey("admin.output_root.revoke"),
-          );
-        }
-        succeeded += 1;
-      } catch (caught) {
-        if (firstError === null) firstError = caught;
-      }
-    }
-    const rootLabel = root.label?.trim() || shortId(root.root_id);
-    if (firstError !== null) {
-      cardErrors[group.key] = normalizeError(firstError);
-      notifyError(
-        succeeded > 0
-          ? `部分连接导出授权未更新（成功 ${succeeded}/${active.length}）`
-          : granted
-            ? "授予导出目录失败"
-            : "撤销导出授权失败",
-        firstError,
-      );
-    } else {
-      notify({
-        kind: "success",
-        title: granted
-          ? `已允许「${displayName(group)}」导出到「${rootLabel}」`
-          : `已取消「${displayName(group)}」导出到「${rootLabel}」`,
-      });
-    }
-    await load();
-  } finally {
-    const latest = groups.value.find((item) => item.key === group.key);
-    input.checked = latest?.output_root_ids.includes(root.root_id) ?? false;
-    busyGroups.delete(group.key);
-  }
 }
 
 async function revokeGroup(group: AgentSessionGroup): Promise<void> {
@@ -593,7 +512,7 @@ async function confirmRevokeSession(): Promise<void> {
 
     <template v-if="navigation.agentsTab === 'agents'">
       <div class="alert alert-info alert-soft text-sm">
-        <span>本机 AI 可以自动以只读方式连接素材库；写入内容和导出文件需要你授权。请只连接你信任的 AI 客户端。</span>
+        <span>本机 AI 可以自动以只读方式连接素材库（可导出到指定目录，但不会修改库内内容）；修改内容需要你授权。请只连接你信任的 AI 客户端。</span>
       </div>
 
       <div class="flex flex-wrap items-center gap-2 text-xs text-base-content/60">
@@ -606,7 +525,6 @@ async function confirmRevokeSession(): Promise<void> {
       </div>
 
       <ErrorNotice v-if="loader.error.value" :error="loader.error.value" title="读取智能体连接失败" />
-      <ErrorNotice v-if="outputRoots.error" :error="outputRoots.error" title="读取导出目录失败" compact />
 
       <div
         v-if="loader.loading.value && sessions.length === 0"
@@ -702,67 +620,6 @@ async function confirmRevokeSession(): Promise<void> {
               </div>
             </div>
 
-            <div class="rounded-box border border-base-300 p-3">
-              <div class="mb-2 flex flex-wrap items-center justify-between gap-1">
-                <span class="text-sm font-medium">允许导出到</span>
-                <span v-if="group.active_count === 0" class="text-xs text-base-content/60">
-                  连接有效后才能授权导出目录
-                </span>
-              </div>
-              <div v-if="group.active_count === 0" class="text-xs text-base-content/60">
-                等待客户端连接后再设置。
-              </div>
-              <template v-else>
-                <div
-                  v-if="outputRoots.loading && outputRoots.items.length === 0"
-                  class="flex items-center gap-2 text-xs text-base-content/60"
-                >
-                  <span class="loading loading-spinner loading-xs"></span>
-                  正在读取导出目录…
-                </div>
-                <div
-                  v-else-if="outputRoots.items.length === 0 && !outputRoots.error"
-                  class="flex flex-wrap items-center gap-2 text-xs text-base-content/60"
-                >
-                  <span>还没有登记导出目录。</span>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-xs"
-                    @click="openSettings('delivery')"
-                  >
-                    去登记导出目录
-                  </button>
-                </div>
-                <div v-else-if="outputRoots.items.length > 0" class="flex flex-col gap-1">
-                  <label
-                    v-for="root in outputRoots.items"
-                    :key="root.root_id"
-                    class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs"
-                  >
-                    <input
-                      type="checkbox"
-                      class="checkbox checkbox-sm"
-                      :checked="groupHasRoot(group, root.root_id)"
-                      :disabled="busyGroups.has(group.key)"
-                      @change="onRootToggle(group, root, $event)"
-                    />
-                    <span class="font-medium">{{ root.label?.trim() || `目录 ${shortId(root.root_id)}` }}</span>
-                    <span class="break-all font-mono text-base-content/60">{{ root.path }}</span>
-                  </label>
-                </div>
-                <div v-if="group.output_root_ids.length === 0" class="mt-1 text-xs text-base-content/60">
-                  未允许导出到任何目录
-                </div>
-                <div
-                  v-for="rootId in unknownRootIds(group)"
-                  :key="rootId"
-                  class="mt-1 text-xs text-warning"
-                >
-                  已授权但未登记的目录：<span class="break-all font-mono">{{ rootId }}</span>
-                </div>
-              </template>
-            </div>
-
             <ErrorNotice
               v-if="cardErrors[group.key]"
               :error="cardErrors[group.key]"
@@ -803,10 +660,6 @@ async function confirmRevokeSession(): Promise<void> {
                   <span>{{ label(PRINCIPAL_KIND_LABELS, group.principal_kind) }}</span>
                   <span class="text-base-content/60">客户端 / 适配器</span>
                   <span>{{ group.client_name ?? "—" }} · {{ group.adapter ?? "—" }}</span>
-                  <span class="text-base-content/60">已授权导出目录</span>
-                  <span class="break-all">
-                    {{ group.output_root_ids.length > 0 ? group.output_root_ids.join("、") : "无" }}
-                  </span>
                   <span class="text-base-content/60">会话数</span>
                   <span>
                     {{ group.sessions.length }}（有效 {{ group.active_count }}，已过期
@@ -850,14 +703,6 @@ async function confirmRevokeSession(): Promise<void> {
                         <span>
                           {{ formatTime(session.created_at) }} · {{ formatTime(session.last_used_at) }} ·
                           {{ formatTime(session.revoked_at) }}
-                        </span>
-                        <span class="text-base-content/60">已授权导出目录</span>
-                        <span class="break-all">
-                          {{
-                            session.scope.output_root_ids?.length
-                              ? session.scope.output_root_ids.join("、")
-                              : "无"
-                          }}
                         </span>
                       </div>
                       <div

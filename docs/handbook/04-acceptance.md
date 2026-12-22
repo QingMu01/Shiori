@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.15 |
+| 版本 | v0.16 |
 | 日期 | 2026-12-22 |
-| 依据 | [设计书 v0.18](../DESIGN.md) · [实现与交付计划 v0.20](../IMPLEMENTATION.md) |
+| 依据 | [设计书 v0.19](../DESIGN.md) · [实现与交付计划 v0.21](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -65,7 +65,7 @@
 
 ## MCP 与能力矩阵
 
-每个工具分别检查 `tools/list`、实际执行、结果中的资源读取和会话撤销后的响应。MVP 先跑前六行。v1 用 stdio 与回环 HTTP 各跑全表。三档按包含关系判断，导出还需输出范围。
+每个工具分别检查 `tools/list`、实际执行、结果中的资源读取和会话撤销后的响应。MVP 先跑前六行。v1 用 stdio 与回环 HTTP 各跑全表。三档按包含关系判断；导出为只读工具，直接校验库与运行时目录之外的绝对目标目录。
 
 | 工具 | 首次交付 | 最低档位 | 逐项判定 |
 |---|---|---|---|
@@ -83,9 +83,9 @@
 | `move_assets` | 3.1 | `full_content_write` | 并发移动有冲突反馈，资产身份可追踪 |
 | `delete_assets` | 3.1 | `full_content_write` | 进入回收站后立即从当前检索中移除 |
 | `restore_assets` | 3.1 | `full_content_write` | 保留期内恢复成功，位置冲突和已清除状态可区分 |
-| `export_assets` | 3.2 | `full_content_write` | 授权输出根生效，核对原子交付、源版本与清单 |
+| `export_assets` | 3.2 | `read_only` | 直接目标目录安全校验生效（拒绝库/运行时目录内、符号链接与既有目标），核对原子交付、源版本与清单 |
 
-在 v1 完整授权条件下，三档分别可见 6、8、15 个工具。验证能力变动通知、旧列表调用、短期资源、分页及批量部分成功。对写命令重放相同幂等请求，检查重复效果、跨会话隔离和并发冲突。HTTP 传输除工具矩阵外，核对回环绑定、Host/Origin/Authorization 校验、4 MiB/媒体类型/方法/路径拒绝、batch 与 SSE 通知顺序、202 无体和无 GET/DELETE 端点（见 [MCP 契约 §8](../contracts/mcp.md)）。完整版按新增契约扩展这张表，并复测 v1 客户端。
+在 v1 完整授权条件下，三档分别可见 7、9、15 个工具。验证能力变动通知、旧列表调用、短期资源、分页及批量部分成功。对写命令重放相同幂等请求，检查重复效果、跨会话隔离和并发冲突。HTTP 传输除工具矩阵外，核对回环绑定、Host/Origin/Authorization 校验、4 MiB/媒体类型/方法/路径拒绝、batch 与 SSE 通知顺序、202 无体和无 GET/DELETE 端点（见 [MCP 契约 §8](../contracts/mcp.md)）。完整版按新增契约扩展这张表，并复测 v1 客户端。
 
 按设计书 §7.4 逐族复验错误与调用者的下一步。检查参数修正、重新读取、申请授权、退避和终止的提示是否对应。记录错误码、重试属性与允许披露的资源信息。
 
@@ -103,8 +103,8 @@
 | 1.1 | 用两种已注册的裁切实现处理同一图集 A，分别核对 `f04` 与帧条 | 同一请求得到相同的源矩形、帧序和解码后像素，各自缓存与清单能识别实现和版本 |
 | 3.2 | 分别在处理器超时、产物缺帧和交付前撤销权限时检查目标目录 | Core 记录对应的失败原因，清理本次临时产物，目标目录保留执行前的内容；全有或全无发布不留下部分清单/文件 |
 | 3.2 | 直接导出样本 A，再显式另存为一份序列资产 | 导出后资产数与原值相同；交付记录/清单摘要与目标文件一致；另存后增加一个资产，按 `derivation` 与 `derived_from` 关系可定位原版本，选择序列/全部/帧与重复/空帧保留符合契约 |
-| 3.2 | 撤销已登记但未授权的输出根授权请求、受限字段写入、超阈值批量删除与管理员提前清除 | 被拒返回稳定错误码与审批字段；`dry_run` 不创建审批；批准后重发/执行校验主体、参数与预览摘要并一次性消耗；过期/撤销/已消费/不匹配有明确错误 |
-| 3.2 | 备份当前库后恢复到全新目标路径并启动 | 备份清单/哈希/Blob 校验通过；恢复库保留库 ID、权威内容/审计/分析配置/输出根/导入根，撤销旧会话需重签，派生清空可重建，queued/running 任务与交付标失败；索引重建与任务诊断给出稳定计数与发现 |
+| 3.2 | 受限字段写入、超阈值批量删除与管理员提前清除 | 被拒返回稳定错误码与审批字段；`dry_run` 不创建审批；批准后重发/执行校验主体、参数与预览摘要并一次性消耗；过期/撤销/已消费/不匹配有明确错误 |
+| 3.2 | 备份当前库后恢复到全新目标路径并启动 | 备份清单/哈希/Blob 校验通过；恢复库保留库 ID、权威内容/审计/分析配置/导入根，撤销旧会话需重签，派生清空可重建，queued/running 任务与交付标失败；索引重建与任务诊断给出稳定计数与发现 |
 | 3.3 | 在干净 Linux 与 Windows 环境安装 release 工件并跑首个搜索任务 | 可执行文件、安装说明、`RELEASE.json`、`SHA256SUMS` 完整；Core+CLI+stdio/HTTP MCP 冒烟通过，归档输出；Arch 包安装验证通过 |
 | 5.2 | 在缺少视频处理器的环境请求视频抽帧，再请求图集预览 | 视频抽帧报告能力缺失，图集预览正常返回 |
 | 5.2 | 仅升级 FFmpeg，重启后用相同参数再次生成火花帧条并导出 | 新请求按新工具版本生成缓存，两次交付清单各自记录实际工具版本 |
@@ -140,9 +140,9 @@
 | §5.6 引用与失效 | 1.2、3.1 | 同名帧换版、旧版显式读取与过期当前引用反馈 |
 | §5.7 能力边界 | 2、3.1 | 语义标注与播放参数分别进行三档执行检查 |
 | §5.8 扩展类型 | 5.1、5.2、5.3 | 各类文件包、渲染与定位、缺失能力提示和目标运行时复验 |
-| §6.1 三档能力 | 0.2、3.3 | 全工具权限矩阵及独立管理员入口验证；阶段 3.3 `http_transport.rs::http_and_stdio_15_tool_matrix_permissions_idempotency_revocation` 与本地 `mcp_http_matrix.py` 验证 6/8/15 与撤销 |
+| §6.1 三档能力 | 0.2、3.3 | 全工具权限矩阵及独立管理员入口验证；阶段 3.3 `http_transport.rs::http_and_stdio_15_tool_matrix_permissions_idempotency_revocation` 与本地 `mcp_http_matrix.py` 验证 15 工具矩阵与撤销；0.2.0 起 `export_assets` 归为只读，档位可见 7/9/15 |
 | §6.2 按效果裁定 | 2、3.1、3.2 | 集合与位置、标注与结构、读取与导出的成对测试；阶段 3.2 `export_delivery.rs`、`approvals.rs`、`mcp_http_matrix.py` 与 `auto_approval.py` |
-| §6.3 会话与范围 | 0.2、3.2、4.3 | 默认只读、续期、撤销、输出授权和细粒度读取结果；阶段 3.2 `export_delivery.rs::output_roots_validation_grants_scope_and_cascade`、`crates/shiori-cli/tests/delivery.rs::cli_output_root_commands_scope_and_errors` 与本地 `delivery_e2e.py` 输出根授权与保留检查 |
+| §6.3 会话与范围 | 0.2、3.2、4.3 | 默认只读、续期、撤销、直接导出目标路径安全与细粒度读取结果；阶段 3.2/0.2.0 `export_delivery.rs::export_target_validation_read_only_session_and_no_output_root_grant`、`crates/shiori-cli/tests/delivery.rs::cli_export_save_as_and_job_commands` 与本地 `delivery_e2e.py` 交付操作检查 |
 | §6.4 工具执行 | 1.2、3.3 | 列表变更、隐藏工具与资源读取经过 Core 校验的记录；阶段 3.3 `http_transport.rs` 9 项、本地 `mcp_http_matrix.py` 与前端 `methods.test.ts` 白名单一致性测试（含于 87 项） |
 | §6.5 审批 | 3.2 | 授权内自动操作、例外审批、审批过期及换版后重查；阶段 3.2 `crates/shiori-core/tests/approvals.rs`（9 项，含 `approval_request_target_session_id_rules`、`approval_id_metadata_requests_reject_multiple_items`）、`crates/shiori-cli/tests/approval.rs`、`crates/shiori-mcp/tests/approval_tools.rs`、`apps/desktop/src/core/approval.test.ts`，本地 `auto_approval.py` 与 `delivery_e2e.py` 的批量审批/测试时钟过期通过 |
 | §6.6 审计与配额 | 0.3、3.3 | 变更差异、追加记录、会话限流、分页和截断反馈；阶段 3.3 `http_transport.rs::http_jsonrpc_batch_errors_and_core_rate_limit_stay_200` 与本地 `mcp_http_matrix.py` |
@@ -379,7 +379,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 
 | 能力 | 自动测试/实现证据 | 契约与文档 |
 |---|---|---|
-| 输出根与会话输出范围 | `crates/shiori-core/tests/export_delivery.rs::output_roots_validation_grants_scope_and_cascade`；`crates/shiori-cli/tests/delivery.rs::cli_output_root_commands_scope_and_errors`；`delivery_e2e.py` 输出根 CLI add/list/grant 与恢复后保留；桌面 `apps/desktop/src/core/methods.test.ts` | Core API v0.23 §8.4、§8.38；桌面 `SettingsOutputRoots.vue` |
+| 输出根与会话输出范围（0.2.0 已取消） | 原输出根/授权用例已移除，改为直接导出目标校验与交付测试（见 0.2.0 验收记录）；桌面方法白名单同步移除 `admin.output_root.*` | Core API v0.30 §8.38–§8.39、v0.30 变更记录 |
 | 受控导出、原子发布与交付记录 | `crates/shiori-core/tests/export_delivery.rs`（7 项：`export_frames_source_files_manifest_limits_and_validation`、`export_crash_after_rename_recovers_delivery_and_detects_target_mismatch`、`export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version`、`deliveries_visibility_pagination_and_gc_staging_cleanup` 等）；`crates/shiori-mcp/tests/export_tools.rs::export_assets_tool_validation_submit_get_job_and_errors`；`crates/shiori-cli/tests/delivery.rs::cli_export_save_as_and_job_commands`；`delivery_e2e.py` 导出/重复幂等冲突/清单校验 | Core API v0.23 §8.39、§9.4；MCP v0.17 §3.15；桌面 `AssetExportPanel.vue`、`DeliveriesPanel.vue` |
 | 另存为新资产与派生关系 | `crates/shiori-core/tests/export_delivery.rs::save_as_scopes_metadata_derivation_blob_reuse_and_multifile`、`save_as_validation_errors_and_delivery_source`；`crates/shiori-cli/tests/delivery.rs::cli_export_save_as_and_job_commands`；`delivery_e2e.py` 另存序列与静态图 | Core API v0.23 §8.40；桌面 `AssetSaveAsPanel.vue`、`OrganizeView.vue` 的 derivation 展示 |
 | 人工审批、策略与绑定重试 | `crates/shiori-core/tests/approvals.rs`（9 项：`approval_request_target_session_id_rules`、`approval_request_reuse_policy_limits_and_state_machine`、`approval_id_metadata_requests_reject_multiple_items`、`capability_rejection_creates_reusable_tier_approval_and_retry_works`、`approval_execute_rejects_bound_actions_and_atomic_restricted_failure_creates_approval`、`output_root_approvals_and_export_grant_flow`、`bulk_trash_threshold_dry_run_review_and_bound_retry`、`approvals_lazy_expire_with_clock_restart`、`retention_purge_and_restricted_metadata_approvals`）；`crates/shiori-mcp/tests/approval_tools.rs::update_metadata_and_delete_assets_approval_ids_are_forwarded`；`crates/shiori-cli/tests/approval.rs::cli_approval_policy_request_decide_execute_and_revoke`；本地 `auto_approval.py` 与 `delivery_e2e.py` 批量/管理员执行/过期；桌面 `apps/desktop/src/core/approval.test.ts` | Core API v0.23 §8.41（含 §8.11/§8.13/§8.25 绑定重试）；MCP v0.17 §3.7、§3.13；桌面 `ApprovalsView.vue`、`SettingsApprovalPolicy.vue` |
@@ -437,7 +437,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 
 ## 0.2.0 桌面体验迭代验收记录（2026-12-22）
 
-2026-12-22 在本地 Linux 完成 0.2.0 桌面体验迭代验证（应用版本 0.2.0，Core API v0.29、MCP v0.21、设计书 v0.18、实现与交付计划 v0.20，库 schema 仍为 v14 无迁移；MCP 15 工具与档位 6/8/15 不变）：
+2026-12-22 在本地 Linux 完成 0.2.0 桌面体验迭代验证（应用版本 0.2.0，Core API v0.30、MCP v0.22、设计书 v0.19、实现与交付计划 v0.21，库 schema 仍为 v14 无迁移；MCP 15 工具与档位 7/9/15，`export_assets` 为只读工具）：
 
 ### 范围
 
@@ -446,19 +446,21 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 - 导入向导：拖拽或选择文件/文件夹，经 Rust 桥接准备 admin 所有上传会话（`admin.upload_session.create` 省略 `session_id`）并分块上传，自动帧结构检测、草稿预览（棋盘格/浅色/深色）、可修正帧结构/序列、元数据确认、提交与任务跟踪。
 - 连接 AI 向导：DSH/通用 MCP 客户端预设，支持本地 stdio 与桌面托管的回环 HTTP。stdio 生成含 `shiori-mcp` 路径、素材库目录（`SHIORI_LIBRARY_DIR`；默认运行时不再暴露运行时目录，桌面连接自定义运行时 Core 时按需附加 `SHIORI_RUNTIME_DIR`）与主体 ID 的配置（不含令牌）；HTTP 由桌面启动 `shiori-mcp http` 回环服务并展示 URL 与只读会话 Bearer 令牌，生成带 `Authorization` 头的客户端配置，可由桌面停止；重启桌面后服务停止，重新启动可能更换端口/令牌。复制/另存 JSON，或对文件选择器选中的配置文件先展示合并预览（HTTP 预览隐藏令牌），确认后备份并合并标准 `mcpServers` 配置（桥接仅接受选择器选中的路径）。
 - MCP 库目录优先启动：`shiori-mcp`（stdio 与 `http`）支持 `SHIORI_LIBRARY_DIR`/`--library`，只读取素材库 `library.json`（含有效 UUID 的 `library_id`）核对库身份并自动解析内部运行时目录；Core 未运行时用同目录 `shiori-core`/`SHIORI_CORE_BIN` 启动独立进程并等待就绪，已运行同库 Core 则复用（自定义运行时需相同 `SHIORI_RUNTIME_DIR`/`--runtime-dir`，否则返回可操作错误）；运行中的 Core 服务其他库或运行期间切换库时拒绝操作，自动只读会话模式返回 `conflict`/`library_mismatch`（覆盖 `tools/list` 与 `resources/read`），固定 token 跨库返回 `unauthenticated`/`invalid_token`；自动会话缓存仅在库身份核对通过后写入，校验失败不写缓存；已启动的独立 Core 不因适配器认证/校验失败被停止；配置错误与 Core 失败保持稳定退出码且不输出路径/token；桌面 stdio 配置在自定义运行时 Core 下按需附带 `SHIORI_RUNTIME_DIR`。
-- 智能体与待办：按主体归并会话为智能体卡片、本地档案、档位/有效期/输出根授权与撤销；待处理审批卡片区分“批准并执行”/“批准，等待 AI 重试”，失败/部分任务与待审批计入侧边栏提醒徽标；回收站浏览与恢复；设置重分组与诊断。
+- 智能体与待办：按主体归并会话为智能体卡片、本地档案、档位/有效期/删除与撤销（卡片上直接提供明显入口）；待处理审批卡片区分“批准并执行”/“批准，等待 AI 重试”，失败/部分任务与待审批计入侧边栏提醒徽标；回收站浏览与恢复；设置重分组与诊断。
+- 只读直接导出：`assets.export`/`export_assets` 归为只读能力，调用方直接指定库与运行时目录之外的绝对 `target_dir` 和可选新 `relative_dir`；移除输出根登记/授权/会话输出范围与输出根审批动作，桌面移除输出根管理与智能体导出目录配置，仅保留交付记录与直接目标导出面板。Core 拒绝符号链接、文件系统根、路径穿越、与库/运行时目录重叠和覆盖既有目标，并保留原子发布、版本化清单、交付记录与审计。
 - Core 补充：`admin.upload_session.create` 的 `session_id` 可选（admin 所有上传会话；data 会话仍只能使用绑定自身会话，admin 可使用任意）；`admin.trash.list` 管理员只读回收站分页列表（按 `purge_after`/`asset_id` 排序）；data 通道成功鉴权后节流更新 `last_used_at`（约每 60 秒一次，不写审计/事件）。
 
 ### 自动验证结果
 
 | 项目 | 命令 | 实际结果 |
 |---|---|---|
-| 版本/契约/工具面/schema 对齐 | `node scripts/check-versions.mjs --json` | `ok: true`，37 项检查全部通过；应用版本 0.2.0；Core API v0.29、MCP v0.21、设计书 v0.18、实现计划 v0.20；库 schema v14；MCP 工具 15 个（6/8/15） |
-| 前端测试 | `pnpm --dir apps/desktop test` | 136 项通过，0 失败 |
+| 版本/契约/工具面/schema 对齐 | `node scripts/check-versions.mjs --json` | `ok: true`，37 项检查全部通过；应用版本 0.2.0；Core API v0.30、MCP v0.22、设计书 v0.19、实现计划 v0.21；库 schema v14；MCP 工具 15 个（7/9/15） |
+| 前端测试 | `pnpm --dir apps/desktop test` | 132 项通过，0 失败 |
 | 前端构建 | `pnpm --dir apps/desktop build` | 通过（`vue-tsc --noEmit` 与 Vite 构建；仅有 >500 kB chunk 提示） |
 | 格式检查 | `cargo fmt --all -- --check` | 通过（退出码 0） |
 | 静态检查 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过（退出码 0，无警告） |
-| workspace 测试 | `cargo test --workspace --locked` | 通过：365 项通过，0 失败（含桌面 Rust 46 项） |
+| workspace 测试 | `cargo test --workspace --locked` | 通过：364 项通过，0 失败（含桌面 Rust 46 项） |
+| 只读直接导出 | `cargo test -p shiori-core --test export_delivery --test approvals --locked`；`cargo test -p shiori-cli --test delivery --test approval --locked`；`cargo test -p shiori-mcp --test export_tools --test tools --test http_transport --locked` | 通过：只读会话直接导出、目标路径安全校验（相对/符号链接/库或运行时重叠/已存在/重复目标）、无输出根授权与审批、移除 API/动作拒绝、三档工具可见 7/9/15、MCP 导出工具契约与 HTTP 矩阵 |
 | MCP 库目录自动启动与身份校验 | `cargo test -p shiori-mcp --test library_autostart --locked`（7 项）、`cargo test -p shiori-mcp --test http_transport http_library_directory_autostarts_core_and_serves_library --locked`（1 项） | 库目录测试 7 项（stdio：`--library` 优先/EOF 仍启动独立 Core、跨进程复用、拒绝服务其他库的 Core 且不写缓存、运行中切库后 `tools/list` 与 `resources/read` 返回 `conflict`/`library_mismatch` 且不写缓存、固定 token 跨库返回 `unauthenticated`/`invalid_token`、自定义运行时覆盖与未覆盖错误提示、标记/参数/空运行时退出码 2；HTTP：无效标记退出码 2 与另一库 Core 退出码 1 均不写 ready-file/不泄露路径）与 HTTP 正常启动测试（仅库目录配置写入 ready-file、initialize/tools/list、双适配器复用同一 Core、退出后 Core 仍运行且 ready-file 清理、stdout/stderr 无路径或 token 泄漏）全部通过；均使用真实临时库与真实 `shiori-core`/`shiori-mcp` 二进制 |
 | 桌面 Rust 测试 | `cargo test -p shiori-desktop --locked` | 46 项通过，0 失败（含真实 Core 生命周期往返、上传准备/取消、偏好存储与 MCP 配置备份/合并） |
 | Tauri 原生构建 | `pnpm --dir apps/desktop tauri build --debug --no-bundle` | 通过（生成 `target/debug/shiori-desktop`，包含 0.2.0 桥接与 `rfd` 原生对话框依赖） |
@@ -508,6 +510,7 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.16 | 2026-12-22 | 只读直接导出验收：`export_assets`/`assets.export` 归为只读能力并直接指定库外绝对目标目录，移除输出根登记/授权/会话输出范围及输出根审批动作，桌面移除输出根管理与导出目录授权；更新 MCP 档位工具数为 7/9/15、能力矩阵、设计覆盖引用与 0.2.0 验收记录（版本检查 37 项、前端 132 项、workspace 364 项、桌面 Rust 46 项）；同步设计书 v0.19、实现计划 v0.21、Core API v0.30、MCP v0.22；库 schema 仍为 v14。 |
 | v0.15 | 2026-12-22 | 补充 MCP 库目录优先启动（`SHIORI_LIBRARY_DIR`/`--library` 自动启动/复用 Core、库身份核对、资源读取拒绝、固定 token 跨库、缓存仅在核验后写入、自定义运行时覆盖，以及桌面 stdio 配置按需附带 `SHIORI_RUNTIME_DIR`）的范围、测试结果与复核后修复；自动验证更新为版本检查 37 项、前端 136 项与构建、workspace 365 项、桌面 Rust 46 项、fmt/clippy、Tauri debug 构建；同步设计书 v0.18、实现计划 v0.20、Core API v0.29、MCP v0.21；库 schema 仍为 v14。 |
 | v0.14 | 2026-12-22 | 增加 0.2.0 桌面体验迭代本地 Linux 验收记录：范围（含桌面托管回环 HTTP MCP 连接）、自动验证结果（版本检查 37 项、前端 135 项与构建、workspace 356 项、桌面 Rust 46 项、fmt/clippy、Tauri debug 构建）以及临时库 + 开发联调桥的欢迎页/五视图/审批/布局走查（900/1280/1600 宽度）与未验证项；同步设计书 v0.17、实现计划 v0.19、Core API v0.28、MCP v0.20；库 schema 仍为 v14。 |
 | v0.13 | 2026-12-21 | 增加 0.1.1 迭代本地复验记录：自助只读会话/无限制有效期、MCP 无令牌自动会话与 HTTP 自动令牌、CLI 无限期文本、桌面会话与响应式布局修复；同步设计书 v0.16、实现计划 v0.18、Core API v0.27、MCP v0.20 与版本对齐检查 37 项；库 schema 仍为 v14。 |

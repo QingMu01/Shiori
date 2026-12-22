@@ -151,14 +151,13 @@ fn grid_frame_structure(fps: f64) -> Value {
     })
 }
 
-const CONTENT_TOOL_NAMES: [&str; 7] = [
+const CONTENT_TOOL_NAMES: [&str; 6] = [
     "import_assets",
     "replace_asset_content",
     "set_frame_structure",
     "move_assets",
     "delete_assets",
     "restore_assets",
-    "export_assets",
 ];
 
 #[test]
@@ -176,7 +175,7 @@ fn content_tool_visibility_hidden_calls_and_unknown_tool() {
         CapabilityTier::FullContentWrite,
     );
 
-    for (session, expected_count) in [(&ro, 6usize), (&mw, 8), (&fw, 15)] {
+    for (session, expected_count) in [(&ro, 7usize), (&mw, 9), (&fw, 15)] {
         let mut client = McpClient::start(&fixture.runtime, &session.token);
         client.initialize_and_notify();
         let response = client.request("tools/list", json!({}));

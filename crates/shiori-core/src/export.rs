@@ -27,7 +27,7 @@ use shiori_api::{
 };
 
 use crate::assets;
-use crate::auth::{sha256_hex, tier_allows};
+use crate::auth::sha256_hex;
 use crate::blob;
 use crate::canonical_json::canonical_json_string;
 use crate::db;
@@ -39,7 +39,6 @@ use crate::fault;
 use crate::fsutil;
 use crate::jobs::{self, ClaimedJob, JobRunner, NewJob};
 use crate::media;
-use crate::output_roots::{self, OutputRootRow};
 use crate::params;
 use crate::preview::{self, PreviewFilePixels};
 use crate::processor;
@@ -264,15 +263,19 @@ fn parse_selection(raw: &Value) -> Result<ExportSelection, ApiError> {
 fn parse_export_params(values: &Value) -> Result<(ExportParams, ParsedSpec), ApiError> {
     let raw_items = assets::validate_batch_items(
         values,
-        &["root_id", "relative_dir", "spec", "items"],
+        &["target_dir", "relative_dir", "spec", "items"],
         "assets.export params",
     )?;
     let object = values
         .as_object()
         .ok_or_else(|| params::invalid_params("params must be an object"))?;
-    let root_id = match object.get("root_id") {
-        None => None,
-        Some(value) => Some(params::require_string(value, "root_id", false)?.to_string()),
+    let target_dir = match object.get("target_dir") {
+        None => {
+            return Err(params::invalid_params("missing field `target_dir`")
+                .with_detail("field", "target_dir")
+                .with_detail("reason", "missing_field"));
+        }
+        Some(value) => params::require_string(value, "target_dir", false)?.to_string(),
     };
     let relative_dir = match object.get("relative_dir") {
         None => None,
@@ -323,7 +326,7 @@ fn parse_export_params(values: &Value) -> Result<(ExportParams, ParsedSpec), Api
     }
     Ok((
         ExportParams {
-            root_id,
+            target_dir,
             relative_dir,
             spec: Some(spec),
             items,
@@ -332,94 +335,71 @@ fn parse_export_params(values: &Value) -> Result<(ExportParams, ParsedSpec), Api
     ))
 }
 
-fn select_root_tx(
-    conn: &mut Connection,
-    auth: &AuthContext,
-    requested: Option<&str>,
-    request_id: &str,
-) -> Result<OutputRootRow, ApiError> {
-    match auth {
-        AuthContext::Admin => match requested {
-            None => {
-                let roots = output_roots::list_all(conn)?;
-                let available: Vec<String> = roots.into_iter().map(|root| root.root_id).collect();
-                Err(ApiError::new(
-                    ErrorCode::InvalidRequest,
-                    "root_id is required for admin exports",
-                )
-                .with_detail("reason", "root_id_required")
-                .with_detail("available_root_ids", json!(available)))
-            }
-            Some(root_id) => output_roots::find_root(conn, root_id)?.ok_or_else(|| {
-                ApiError::new(ErrorCode::OutOfScope, "output root is not registered")
-                    .with_detail("reason", "output_root_not_authorized")
-            }),
-        },
-        AuthContext::Session(session) => match requested {
-            None => {
-                let authorized = output_roots::list_for_session(conn, &session.session_id)?;
-                if authorized.is_empty() {
-                    return Err(ApiError::new(
-                        ErrorCode::OutOfScope,
-                        "no output root is granted to this session",
-                    )
-                    .with_detail("reason", "output_root_not_granted"));
-                }
-                if authorized.len() > 1 {
-                    let available: Vec<String> =
-                        authorized.iter().map(|root| root.root_id.clone()).collect();
-                    return Err(ApiError::new(
-                        ErrorCode::InvalidRequest,
-                        "exactly one authorized output root is required",
-                    )
-                    .with_detail("reason", "root_id_required")
-                    .with_detail("available_root_ids", json!(available)));
-                }
-                Ok(authorized.into_iter().next().expect("one root"))
-            }
-            Some(root_id) => {
-                let root = output_roots::find_root(conn, root_id)?.ok_or_else(|| {
-                    ApiError::new(ErrorCode::OutOfScope, "output root is not registered")
-                        .with_detail("reason", "output_root_not_authorized")
-                })?;
-                if !output_roots::is_granted(conn, &session.session_id, root_id)? {
-                    let attachment = crate::approvals::ensure_output_grant_approval_conn(
-                        conn, auth, session, &root, request_id,
-                    );
-                    let mut error = ApiError::new(
-                        ErrorCode::OutOfScope,
-                        "output root is not granted to this session",
-                    )
-                    .with_detail("reason", "output_root_not_granted");
-                    attachment.augment_error(&mut error);
-                    return Err(error);
-                }
-                Ok(root)
-            }
-        },
-    }
-}
-
 fn conflict_error(reason: &str, message: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::Conflict, message).with_detail("reason", reason)
 }
 
-fn check_root_on_disk(root: &OutputRootRow) -> Result<PathBuf, ApiError> {
-    let path = PathBuf::from(&root.path);
-    let meta = fs::symlink_metadata(&path)
-        .map_err(|_| conflict_error("output_root_changed", "output root directory changed"))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(conflict_error(
-            "output_root_changed",
-            "output root directory changed",
+fn validate_export_target_dir(state: &CoreState, raw: &str) -> Result<PathBuf, ApiError> {
+    let not_abs_or_missing = || {
+        invalid(
+            "target_dir must be an absolute existing directory",
+            "target_dir",
+            "not_absolute_or_missing",
+        )
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(not_abs_or_missing());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(not_abs_or_missing());
+    }
+    let symlink_meta = fs::symlink_metadata(path).map_err(|_| not_abs_or_missing())?;
+    if symlink_meta.file_type().is_symlink() {
+        return Err(invalid(
+            "target_dir must not be a symbolic link",
+            "target_dir",
+            "path_not_allowed",
         ));
     }
-    let canonical = fs::canonicalize(&path)
-        .map_err(|_| conflict_error("output_root_changed", "output root directory changed"))?;
-    if canonical != path {
-        return Err(conflict_error(
-            "output_root_changed",
-            "output root canonical path changed",
+    if !symlink_meta.is_dir() {
+        return Err(invalid(
+            "target_dir must be a directory",
+            "target_dir",
+            "not_directory",
+        ));
+    }
+    let canonical = fs::canonicalize(path).map_err(|_| not_abs_or_missing())?;
+    let metadata = fs::metadata(&canonical).map_err(|_| not_abs_or_missing())?;
+    if !metadata.is_dir() {
+        return Err(invalid(
+            "target_dir must be a directory",
+            "target_dir",
+            "not_directory",
+        ));
+    }
+    if canonical.parent().is_none() {
+        return Err(invalid(
+            "target_dir must not be a filesystem root",
+            "target_dir",
+            "path_not_allowed",
+        ));
+    }
+    let library_canonical = fs::canonicalize(state.library.root())
+        .unwrap_or_else(|_| state.library.root().to_path_buf());
+    let runtime_canonical =
+        fs::canonicalize(&state.runtime_dir).unwrap_or_else(|_| state.runtime_dir.clone());
+    let overlaps = |forbidden: &Path| {
+        canonical == forbidden
+            || canonical.starts_with(forbidden)
+            || forbidden.starts_with(&canonical)
+    };
+    if overlaps(&library_canonical) || overlaps(&runtime_canonical) {
+        return Err(invalid(
+            "target_dir must not be inside, equal to, or contain the library or runtime directory",
+            "target_dir",
+            "path_not_allowed",
         ));
     }
     Ok(canonical)
@@ -454,10 +434,10 @@ fn validate_relative_dir_syntax(relative_dir: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn resolve_target_path(root_canonical: &Path, relative_dir: &str) -> Result<PathBuf, ApiError> {
+fn resolve_target_path(base_canonical: &Path, relative_dir: &str) -> Result<PathBuf, ApiError> {
     validate_relative_dir_syntax(relative_dir)?;
     let segments: Vec<&str> = relative_dir.split('/').collect();
-    let mut current = root_canonical.to_path_buf();
+    let mut current = base_canonical.to_path_buf();
     for segment in &segments[..segments.len().saturating_sub(1)] {
         current.push(segment);
         match fs::symlink_metadata(&current) {
@@ -498,21 +478,21 @@ fn resolve_target_path(root_canonical: &Path, relative_dir: &str) -> Result<Path
             "parent_not_found",
         )
     })?;
-    if !parent_canonical.starts_with(root_canonical) {
+    if !parent_canonical.starts_with(base_canonical) {
         return Err(ApiError::new(
             ErrorCode::OutOfScope,
-            "export target is outside the output root",
+            "export target is outside the target directory",
         )
-        .with_detail("reason", "target_outside_root"));
+        .with_detail("reason", "target_outside_target_dir"));
     }
     let last = segments.last().copied().unwrap_or_default();
     let target = parent_canonical.join(last);
-    if !target.starts_with(root_canonical) {
+    if !target.starts_with(base_canonical) {
         return Err(ApiError::new(
             ErrorCode::OutOfScope,
-            "export target is outside the output root",
+            "export target is outside the target directory",
         )
-        .with_detail("reason", "target_outside_root"));
+        .with_detail("reason", "target_outside_target_dir"));
     }
     match fs::symlink_metadata(&target) {
         Ok(_) => Err(conflict_error(
@@ -529,12 +509,9 @@ fn resolve_target_path(root_canonical: &Path, relative_dir: &str) -> Result<Path
 
 fn load_export_plans(
     conn: &mut Connection,
-    auth: &AuthContext,
     params: &ExportParams,
     spec: &ParsedSpec,
-    request_id: &str,
-) -> Result<(OutputRootRow, Vec<ExportItemPlan>, Option<u64>), ApiError> {
-    let root = select_root_tx(conn, auth, params.root_id.as_deref(), request_id)?;
+) -> Result<(Vec<ExportItemPlan>, Option<u64>), ApiError> {
     let mut plans = Vec::with_capacity(params.items.len());
     let mut total_outputs: u64 = 0;
     let mut total_source_bytes: u64 = 0;
@@ -683,11 +660,7 @@ fn load_export_plans(
             output_bytes,
         });
     }
-    Ok((
-        root,
-        plans,
-        source_bytes_present.then_some(total_source_bytes),
-    ))
+    Ok((plans, source_bytes_present.then_some(total_source_bytes)))
 }
 
 fn check_replay(
@@ -797,12 +770,12 @@ fn submit_inner(
         .unwrap_or_else(|| format!("shiori-export-{delivery_id}"));
     validate_relative_dir_syntax(&relative_dir)?;
 
-    let (root, plans, _total_source_bytes) = {
+    let canonical_target_dir = validate_export_target_dir(state, &params.target_dir)?;
+    let target_path = resolve_target_path(&canonical_target_dir, &relative_dir)?;
+    let (plans, _total_source_bytes) = {
         let mut conn = state.db.lock();
-        load_export_plans(&mut conn, auth, &params, &spec, request_id)?
+        load_export_plans(&mut conn, &params, &spec)?
     };
-    let canonical_root = check_root_on_disk(&root)?;
-    let target_path = resolve_target_path(&canonical_root, &relative_dir)?;
 
     let owner_kind = match auth {
         AuthContext::Admin => "admin",
@@ -817,54 +790,12 @@ fn submit_inner(
         db::map_db("transaction commit", tx.commit())?;
         return Ok((replayed, true));
     }
-    let rechecked_root = output_roots::find_root(&tx, &root.root_id)?;
-    let Some(rechecked_root) = rechecked_root else {
-        return Err(match auth {
-            AuthContext::Admin => {
-                ApiError::new(ErrorCode::OutOfScope, "output root is not registered")
-                    .with_detail("reason", "output_root_not_authorized")
-            }
-            AuthContext::Session(_) => ApiError::new(
-                ErrorCode::OutOfScope,
-                "output root is not granted to this session",
-            )
-            .with_detail("reason", "output_root_not_granted"),
-        });
-    };
-    if rechecked_root.path != root.path {
-        return Err(conflict_error(
-            "output_root_changed",
-            "output root canonical path changed",
-        ));
-    }
-    if let AuthContext::Session(session) = auth
-        && !output_roots::is_granted(&tx, &session.session_id, &root.root_id)?
-    {
-        let root_for_approval = rechecked_root.clone();
-        drop(tx);
-        drop(conn);
-        let attachment = crate::approvals::ensure_output_grant_approval(
-            state,
-            auth,
-            session,
-            &root_for_approval,
-            request_id,
-        );
-        let mut error = ApiError::new(
-            ErrorCode::OutOfScope,
-            "output root is not granted to this session",
-        )
-        .with_detail("reason", "output_root_not_granted");
-        attachment.augment_error(&mut error);
-        return Err(error);
-    }
     recheck_items_for_submit(&tx, &plans)?;
     let duplicate: Option<String> = db::map_db(
         "export delivery duplicate check",
         tx.query_row(
-            "SELECT delivery_id FROM export_deliveries
-             WHERE root_id = ?1 AND target_relative_path = ?2",
-            params![root.root_id, relative_dir],
+            "SELECT delivery_id FROM export_deliveries WHERE target_path = ?1",
+            params![target_path.to_string_lossy()],
             |row| row.get(0),
         )
         .optional(),
@@ -893,8 +824,8 @@ fn submit_inner(
                 owner_kind,
                 owner_session_id,
                 if library_visible { 1i64 } else { 0i64 },
-                root.root_id,
-                relative_dir,
+                "",
+                target_path_text,
                 target_path_text,
                 EXPORT_PROCESSOR_ID,
                 EXPORT_PROCESSOR_VERSION,
@@ -990,8 +921,7 @@ fn submit_inner(
             None,
             json!({
                 "job_id": job_id,
-                "root_id": root.root_id,
-                "target_relative_path": relative_dir,
+                "target_path": target_path_text,
                 "item_count": plans.len(),
                 "mode": spec.mode.as_str(),
                 "selection": audit_selection,
@@ -1003,8 +933,7 @@ fn submit_inner(
         job_id: job_id.clone(),
         delivery_id: delivery_id.clone(),
         status: JobStatus::Queued,
-        root_id: root.root_id.clone(),
-        target_relative_path: relative_dir,
+        target_path: target_path_text,
         processor: ProcessorRef {
             id: EXPORT_PROCESSOR_ID.to_string(),
             version: EXPORT_PROCESSOR_VERSION.to_string(),
@@ -1053,8 +982,6 @@ struct DeliveryRow {
     owner_kind: String,
     owner_session_id: Option<String>,
     library_visible: bool,
-    root_id: String,
-    target_relative_path: String,
     target_path: String,
     status: DeliveryStatus,
     manifest_schema: Option<String>,
@@ -1074,10 +1001,9 @@ struct DeliveryRow {
 }
 
 const DELIVERY_COLUMNS: &str = "delivery_id, job_id, owner_kind, owner_session_id, \
-library_visible, root_id, target_relative_path, target_path, status, manifest_schema, \
-manifest_sha256, manifest_size_bytes, manifest_json, processor_id, processor_version, \
-item_count, output_count, total_bytes, created_at, started_at, delivered_at, failed_at, \
-error_json";
+library_visible, target_path, status, manifest_schema, manifest_sha256, manifest_size_bytes, \
+manifest_json, processor_id, processor_version, item_count, output_count, total_bytes, \
+created_at, started_at, delivered_at, failed_at, error_json";
 
 fn parse_delivery_status(text: &str) -> Option<DeliveryStatus> {
     match text {
@@ -1090,10 +1016,10 @@ fn parse_delivery_status(text: &str) -> Option<DeliveryStatus> {
 }
 
 fn delivery_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryRow> {
-    let status_text: String = row.get(8)?;
+    let status_text: String = row.get(6)?;
     let status = parse_delivery_status(&status_text).ok_or_else(|| {
         rusqlite::Error::FromSqlConversionFailure(
-            8,
+            6,
             rusqlite::types::Type::Text,
             Box::new(std::io::Error::other(format!(
                 "invalid delivery status {status_text}"
@@ -1106,24 +1032,22 @@ fn delivery_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryRo
         owner_kind: row.get(2)?,
         owner_session_id: row.get(3)?,
         library_visible: row.get::<_, i64>(4)? != 0,
-        root_id: row.get(5)?,
-        target_relative_path: row.get(6)?,
-        target_path: row.get(7)?,
+        target_path: row.get(5)?,
         status,
-        manifest_schema: row.get(9)?,
-        manifest_sha256: row.get(10)?,
-        manifest_size_bytes: row.get(11)?,
-        manifest_json: row.get(12)?,
-        processor_id: row.get(13)?,
-        processor_version: row.get(14)?,
-        item_count: row.get(15)?,
-        output_count: row.get(16)?,
-        total_bytes: row.get(17)?,
-        created_at: row.get(18)?,
-        started_at: row.get(19)?,
-        delivered_at: row.get(20)?,
-        failed_at: row.get(21)?,
-        error_json: row.get(22)?,
+        manifest_schema: row.get(7)?,
+        manifest_sha256: row.get(8)?,
+        manifest_size_bytes: row.get(9)?,
+        manifest_json: row.get(10)?,
+        processor_id: row.get(11)?,
+        processor_version: row.get(12)?,
+        item_count: row.get(13)?,
+        output_count: row.get(14)?,
+        total_bytes: row.get(15)?,
+        created_at: row.get(16)?,
+        started_at: row.get(17)?,
+        delivered_at: row.get(18)?,
+        failed_at: row.get(19)?,
+        error_json: row.get(20)?,
     })
 }
 
@@ -1173,8 +1097,7 @@ fn delivery_summary(row: &DeliveryRow) -> Result<DeliverySummary, ApiError> {
         delivery_id: row.delivery_id.clone(),
         job_id: row.job_id.clone(),
         status: row.status,
-        root_id: row.root_id.clone(),
-        target_relative_path: row.target_relative_path.clone(),
+        target_path: row.target_path.clone(),
         manifest_schema: if delivered {
             row.manifest_schema.clone()
         } else {
@@ -1271,7 +1194,6 @@ fn decode_deliveries_cursor(
     library_id: &str,
     cursor: &str,
     status: Option<DeliveryStatus>,
-    root_id: Option<&str>,
     limit: u32,
 ) -> Result<u64, ApiError> {
     let invalid_cursor = || deliveries_invalid("invalid cursor", "cursor", "invalid_cursor");
@@ -1296,9 +1218,6 @@ fn decode_deliveries_cursor(
     if payload.get("s").and_then(Value::as_str) != status.map(DeliveryStatus::as_str) {
         return Err(invalid_cursor());
     }
-    if payload.get("r").and_then(Value::as_str) != root_id {
-        return Err(invalid_cursor());
-    }
     payload
         .get("o")
         .and_then(Value::as_u64)
@@ -1312,7 +1231,7 @@ fn deliveries_list_inner(
 ) -> Result<Value, ApiError> {
     params::check_known_keys(
         values,
-        &["status", "root_id", "limit", "cursor"],
+        &["status", "limit", "cursor"],
         "deliveries.list params",
     )?;
     let object = values
@@ -1330,22 +1249,6 @@ fn deliveries_list_inner(
             return Err(deliveries_invalid(
                 "unsupported delivery status",
                 "status",
-                "invalid_value",
-            ));
-        }
-    }
-    if let Some(value) = object.get("root_id") {
-        let Some(text) = value.as_str() else {
-            return Err(deliveries_invalid(
-                "root_id must be a string",
-                "root_id",
-                "invalid_type",
-            ));
-        };
-        if text.is_empty() {
-            return Err(deliveries_invalid(
-                "root_id must not be empty",
-                "root_id",
                 "invalid_value",
             ));
         }
@@ -1372,13 +1275,7 @@ fn deliveries_list_inner(
         Some(raw) => raw,
     };
     let offset = match parsed.cursor.as_deref() {
-        Some(cursor) => decode_deliveries_cursor(
-            state.library_id(),
-            cursor,
-            parsed.status,
-            parsed.root_id.as_deref(),
-            limit,
-        )?,
+        Some(cursor) => decode_deliveries_cursor(state.library_id(), cursor, parsed.status, limit)?,
         None => 0,
     };
     let mut sql = format!("SELECT {DELIVERY_COLUMNS} FROM export_deliveries WHERE 1 = 1");
@@ -1386,10 +1283,6 @@ fn deliveries_list_inner(
     if let Some(status) = parsed.status {
         sql.push_str(" AND status = ?");
         binds.push(rusqlite::types::Value::Text(status.as_str().to_string()));
-    }
-    if let Some(root_id) = &parsed.root_id {
-        sql.push_str(" AND root_id = ?");
-        binds.push(rusqlite::types::Value::Text(root_id.clone()));
     }
     if !auth.is_admin() {
         match auth.session() {
@@ -1426,7 +1319,6 @@ fn deliveries_list_inner(
                 "v": 1,
                 "o": offset + deliveries.len() as u64,
                 "s": parsed.status.map(DeliveryStatus::as_str),
-                "r": parsed.root_id,
                 "l": limit,
             }),
         ))
@@ -2235,8 +2127,7 @@ fn finalize_export_failure(
     let failure_count = results.iter().filter(|item| !item.ok).count() as u32;
     let result = ExportJobResult {
         delivery_id: delivery.delivery_id.clone(),
-        root_id: delivery.root_id.clone(),
-        target_relative_path: delivery.target_relative_path.clone(),
+        target_path: delivery.target_path.clone(),
         manifest_sha256: String::new(),
         manifest_size_bytes: 0,
         items: results.clone(),
@@ -2321,8 +2212,7 @@ fn finalize_export_failure(
             json!({
                 "delivery_id": delivery.delivery_id,
                 "job_id": job.job_id,
-                "root_id": delivery.root_id,
-                "target_relative_path": delivery.target_relative_path,
+                "target_path": delivery.target_path,
                 "reason": reason,
             }),
         ),
@@ -2335,8 +2225,7 @@ fn finalize_export_failure(
         &json!({
             "delivery_id": delivery.delivery_id,
             "job_id": job.job_id,
-            "root_id": delivery.root_id,
-            "target_relative_path": delivery.target_relative_path,
+            "target_path": delivery.target_path,
             "reason": reason,
         }),
     )
@@ -2379,8 +2268,7 @@ fn finalize_export_delivered(
     let failure_count = results.iter().filter(|item| !item.ok).count() as u32;
     let result = ExportJobResult {
         delivery_id: delivery.delivery_id.clone(),
-        root_id: delivery.root_id.clone(),
-        target_relative_path: delivery.target_relative_path.clone(),
+        target_path: delivery.target_path.clone(),
         manifest_sha256: manifest_sha256.to_string(),
         manifest_size_bytes,
         items: results.to_vec(),
@@ -2456,8 +2344,7 @@ fn finalize_export_delivered(
             json!({
                 "delivery_id": delivery.delivery_id,
                 "job_id": job.job_id,
-                "root_id": delivery.root_id,
-                "target_relative_path": delivery.target_relative_path,
+                "target_path": delivery.target_path,
                 "manifest_sha256": manifest_sha256,
                 "manifest_size_bytes": manifest_size_bytes,
                 "output_count": total_outputs,
@@ -2473,8 +2360,7 @@ fn finalize_export_delivered(
         &json!({
             "delivery_id": delivery.delivery_id,
             "job_id": job.job_id,
-            "root_id": delivery.root_id,
-            "target_relative_path": delivery.target_relative_path,
+            "target_path": delivery.target_path,
             "manifest_sha256": manifest_sha256,
             "manifest_size_bytes": manifest_size_bytes,
             "item_count": delivery.item_count.max(0) as u64,
@@ -2820,65 +2706,56 @@ fn publish_precheck_reason(
     delivery: &DeliveryRow,
 ) -> Result<Option<String>, ApiError> {
     let now = now_epoch();
-    let root = {
+    if delivery.owner_kind == "session" {
         let conn = state.db.lock();
-        if delivery.owner_kind == "session" {
-            let Some(session_id) = delivery.owner_session_id.as_deref() else {
-                return Ok(Some("session_revoked".to_string()));
-            };
-            let Some(row) = sessions::find_session_by_id(&conn, session_id)? else {
-                return Ok(Some("session_revoked".to_string()));
-            };
-            if row.revoked_at.is_some() {
-                return Ok(Some("session_revoked".to_string()));
-            }
-            if row.is_expired_at(now) {
-                return Ok(Some("session_expired".to_string()));
-            }
-            if !tier_allows(row.tier, shiori_api::CapabilityTier::FullContentWrite) {
-                return Ok(Some("capability_required".to_string()));
-            }
-        }
-        let Some(root) = output_roots::find_root(&conn, &delivery.root_id)? else {
-            return Ok(Some("output_root_not_granted".to_string()));
+        let Some(session_id) = delivery.owner_session_id.as_deref() else {
+            return Ok(Some("session_revoked".to_string()));
         };
-        if delivery.owner_kind == "session" {
-            let Some(session_id) = delivery.owner_session_id.as_deref() else {
-                return Ok(Some("output_root_not_granted".to_string()));
-            };
-            if !output_roots::is_granted(&conn, session_id, &delivery.root_id)? {
-                return Ok(Some("output_root_not_granted".to_string()));
-            }
+        let Some(row) = sessions::find_session_by_id(&conn, session_id)? else {
+            return Ok(Some("session_revoked".to_string()));
+        };
+        if row.revoked_at.is_some() {
+            return Ok(Some("session_revoked".to_string()));
         }
-        root
-    };
-    let canonical = match check_root_on_disk(&root) {
-        Ok(path) => path,
-        Err(_) => return Ok(Some("output_root_changed".to_string())),
-    };
-    match resolve_target_path(&canonical, &delivery.target_relative_path) {
-        Ok(target) => {
-            if target.as_path() != Path::new(&delivery.target_path) {
-                Ok(Some("output_root_changed".to_string()))
-            } else {
-                Ok(None)
-            }
-        }
-        Err(error) => {
-            let reason = error
-                .details
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if error.code == ErrorCode::Conflict && reason == "target_exists" {
-                Ok(Some("target_exists".to_string()))
-            } else if error.code == ErrorCode::Internal {
-                Err(error)
-            } else {
-                Ok(Some("output_root_changed".to_string()))
-            }
+        if row.is_expired_at(now) {
+            return Ok(Some("session_expired".to_string()));
         }
     }
+    let target = Path::new(&delivery.target_path);
+    if !target.is_absolute() {
+        return Ok(Some("target_changed".to_string()));
+    }
+    match fs::symlink_metadata(target) {
+        Ok(_) => return Ok(Some("target_exists".to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Ok(Some("target_changed".to_string())),
+    }
+    let Some(parent) = target.parent() else {
+        return Ok(Some("target_changed".to_string()));
+    };
+    let Ok(parent_canonical) = fs::canonicalize(parent) else {
+        return Ok(Some("target_changed".to_string()));
+    };
+    let Some(name) = target.file_name() else {
+        return Ok(Some("target_changed".to_string()));
+    };
+    let canonical_target = parent_canonical.join(name);
+    if canonical_target != target {
+        return Ok(Some("target_changed".to_string()));
+    }
+    let library_canonical = fs::canonicalize(state.library.root())
+        .unwrap_or_else(|_| state.library.root().to_path_buf());
+    let runtime_canonical =
+        fs::canonicalize(&state.runtime_dir).unwrap_or_else(|_| state.runtime_dir.clone());
+    let overlaps = |forbidden: &Path| {
+        canonical_target == forbidden
+            || canonical_target.starts_with(forbidden)
+            || forbidden.starts_with(&canonical_target)
+    };
+    if overlaps(&library_canonical) || overlaps(&runtime_canonical) {
+        return Ok(Some("target_not_allowed".to_string()));
+    }
+    Ok(None)
 }
 
 fn recheck_assets_before_publish(
@@ -3242,37 +3119,8 @@ fn remove_staging_path(path: &Path) -> bool {
     }
 }
 
-fn scan_export_staging_dirs(root: &Path, depth: usize, out: &mut Vec<(PathBuf, String)>) {
-    if depth > 32 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_symlink() || !file_type.is_dir() {
-            continue;
-        }
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(rest) = name.strip_prefix(STAGING_PREFIX)
-            && let Some(delivery_id) = rest.strip_suffix(".tmp")
-            && uuid::Uuid::parse_str(delivery_id)
-                .map(|parsed| parsed.to_string() == delivery_id)
-                .unwrap_or(false)
-        {
-            out.push((path, delivery_id.to_string()));
-        } else {
-            scan_export_staging_dirs(&path, depth + 1, out);
-        }
-    }
-}
-
-/// Removes terminal delivery staging directories, terminal export job
-/// derived directories and stale unknown staging directories.
+/// Removes terminal delivery staging directories and terminal export job
+/// derived directories.
 pub(crate) fn cleanup_staging_for_gc(
     state: &CoreState,
     min_age_seconds: u64,
@@ -3282,9 +3130,8 @@ pub(crate) fn cleanup_staging_for_gc(
         target_path: String,
         status: DeliveryStatus,
     }
-    let (roots, deliveries, terminal_export_jobs, active_export_jobs) = {
+    let (deliveries, terminal_export_jobs, active_export_jobs) = {
         let conn = state.db.lock();
-        let roots = output_roots::list_all(&conn)?;
         let mut statement = db::map_db(
             "gc deliveries prepare",
             conn.prepare("SELECT delivery_id, target_path, status FROM export_deliveries"),
@@ -3331,31 +3178,10 @@ pub(crate) fn cleanup_staging_for_gc(
                 _ => {}
             }
         }
-        (roots, deliveries, terminal_jobs, active_jobs)
+        (deliveries, terminal_jobs, active_jobs)
     };
 
     let mut removed = 0u64;
-    let terminal_ids: BTreeSet<String> = deliveries
-        .iter()
-        .filter(|delivery| {
-            matches!(
-                delivery.status,
-                DeliveryStatus::Delivered | DeliveryStatus::Failed
-            )
-        })
-        .map(|delivery| delivery.delivery_id.clone())
-        .collect();
-    let active_ids: BTreeSet<String> = deliveries
-        .iter()
-        .filter(|delivery| {
-            matches!(
-                delivery.status,
-                DeliveryStatus::Queued | DeliveryStatus::Running
-            )
-        })
-        .map(|delivery| delivery.delivery_id.clone())
-        .collect();
-
     // Terminal delivery staging directories located from stored target paths.
     for delivery in &deliveries {
         if matches!(
@@ -3369,22 +3195,6 @@ pub(crate) fn cleanup_staging_for_gc(
                     removed = removed.saturating_add(1);
                 }
             }
-        }
-    }
-
-    // Scan output roots for staging directories not covered above.
-    let mut found = Vec::new();
-    for root in &roots {
-        scan_export_staging_dirs(Path::new(&root.path), 0, &mut found);
-    }
-    for (path, delivery_id) in found {
-        if active_ids.contains(&delivery_id) {
-            continue;
-        }
-        let terminal = terminal_ids.contains(&delivery_id);
-        let old_enough = dir_age_seconds(&path).is_some_and(|age| age >= min_age_seconds);
-        if (terminal || old_enough) && remove_staging_path(&path) {
-            removed = removed.saturating_add(1);
         }
     }
 

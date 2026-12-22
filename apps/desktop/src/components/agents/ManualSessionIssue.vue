@@ -1,16 +1,14 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { reactive, ref } from "vue";
 
 import Badge from "../Badge.vue";
 import ErrorNotice from "../ErrorNotice.vue";
 import { api } from "../../core/api.ts";
-import { shortId } from "../../core/format.ts";
 import { PRINCIPAL_KIND_LABELS, TIER_LABELS, label } from "../../core/labels.ts";
+import { shortId } from "../../core/format.ts";
 import { normalizeError } from "../../core/transport.ts";
 import type { ApiError, IssueSessionResult } from "../../core/types.ts";
-import { connection } from "../../stores/connection.ts";
 import { notify } from "../../stores/notice.ts";
-import { loadOutputRoots, outputRoots } from "../../stores/outputRoots.ts";
 
 const emit = defineEmits<{ issued: [] }>();
 
@@ -43,7 +41,6 @@ const form = reactive({
   quota_day: "",
   quota_batch: "",
   quota_bytes: "",
-  output_root_ids: [] as string[],
 });
 const issuing = ref(false);
 const issueError = ref<ApiError | null>(null);
@@ -55,10 +52,6 @@ function quotaValue(text: string): number | undefined {
   const trimmed = text.trim();
   return trimmed === "" ? undefined : Number(trimmed);
 }
-
-onMounted(() => {
-  void loadOutputRoots();
-});
 
 async function issue(): Promise<void> {
   issuing.value = true;
@@ -85,18 +78,9 @@ async function issue(): Promise<void> {
       tier: form.tier,
       ttl_seconds: Number(form.ttl_seconds),
       ...(Object.keys(quota).length > 0 ? { quota } : {}),
-      ...(form.output_root_ids.length > 0 && connection.server
-        ? {
-            scope: {
-              library_id: connection.server.server.library_id,
-              output_root_ids: [...form.output_root_ids],
-            },
-          }
-        : {}),
     });
     issued.value = result;
     copied.value = false;
-    form.output_root_ids = [];
     notify({ kind: "success", title: "会话令牌已签发" });
     emit("issued");
   } catch (caught) {
@@ -126,7 +110,7 @@ async function copyToken(): Promise<void> {
       </summary>
       <div class="card-body gap-3 border-t border-base-300 pt-3">
         <div class="text-sm text-base-content/70">
-          通常无需手动签发：AI 客户端连接时会自动以只读方式打开会话。此表单只用于预先签发显式令牌，或自定义配额、档位与初始导出目录；会话默认只读，绑定当前素材库，参数范围由 Core 判定。
+          通常无需手动签发：AI 客户端连接时会自动以只读方式打开会话。此表单只用于预先签发显式令牌，或自定义配额与档位；会话默认只读，绑定当前素材库，参数范围由 Core 判定。
         </div>
         <ErrorNotice v-if="issueError" :error="issueError" title="签发失败" />
         <form class="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-3" @submit.prevent="issue">
@@ -194,25 +178,6 @@ async function copyToken(): Promise<void> {
               <label class="form-control">
                 <span class="mb-1 text-xs text-base-content/60">内容字节</span>
                 <input v-model="form.quota_bytes" class="input input-sm" inputmode="numeric" />
-              </label>
-            </div>
-          </fieldset>
-          <fieldset v-if="outputRoots.items.length > 0" class="form-control sm:col-span-2 lg:col-span-3">
-            <legend class="mb-1 text-xs text-base-content/60">初始导出目录授权（可选，签发时同时写入授权）</legend>
-            <div class="flex flex-wrap gap-3">
-              <label
-                v-for="root in outputRoots.items"
-                :key="root.root_id"
-                class="flex items-center gap-1 text-xs"
-              >
-                <input
-                  v-model="form.output_root_ids"
-                  type="checkbox"
-                  class="checkbox checkbox-xs"
-                  :value="root.root_id"
-                />
-                <span>{{ root.label || `目录 ${shortId(root.root_id)}` }}</span>
-                <span class="break-all font-mono text-base-content/60">{{ root.path }}</span>
               </label>
             </div>
           </fieldset>

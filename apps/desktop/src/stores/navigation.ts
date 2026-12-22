@@ -19,7 +19,7 @@ export interface ViewDefinition {
 export const VIEWS: readonly ViewDefinition[] = [
   { id: "library", label: "素材库", hint: "浏览、搜索与整理素材，管理回收站和集合" },
   { id: "import", label: "导入", hint: "选择文件、识别帧结构、预览并提交导入" },
-  { id: "agents", label: "智能体", hint: "连接 AI、管理权限与导出目录、查看活动与审计" },
+  { id: "agents", label: "智能体", hint: "连接 AI、管理权限、查看活动与审计" },
   { id: "inbox", label: "待处理", hint: "审批请求与失败任务" },
   { id: "settings", label: "设置", hint: "AI 与分析、导出与交付、数据备份、规则与系统诊断" },
 ];

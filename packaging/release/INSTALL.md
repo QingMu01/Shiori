@@ -189,15 +189,12 @@ shiori --runtime-dir "$RUNTIME" --json job list
 
 ### 受控输出、导出、另存与审批
 
-输出根是库外受管目录，必须由管理员登记并授权给会话后才能导出；导出写入目标根的新相对目录，采用全有或全无原子发布并生成版本化 `manifest.json` 与交付记录。`export create` 的 `--items` 接受内联 JSON 或 JSON 文件路径。
+导出是只读交付能力：调用方直接提供素材库与运行时目录之外的绝对目标目录 `--target-dir`（可附带新相对子目录 `--relative-dir`，默认 `shiori-export-<delivery_id>`），Core 校验目标目录存在、非符号链接、非文件系统根且不与库/运行时目录重叠，目标路径不得已存在；采用全有或全无原子发布并生成版本化 `manifest.json` 与交付记录。不再需要登记输出根或按会话授权。`export create` 的 `--items` 接受内联 JSON 或 JSON 文件路径。
 
 ```bash
 mkdir -p "$HOME/Shiori/output"
-shiori --runtime-dir "$RUNTIME" output-root add --path "$HOME/Shiori/output" --label project --json
-shiori --runtime-dir "$RUNTIME" output-root grant --session-id <SESSION_ID> --root-id <ROOT_ID> --json
-
-# 受控导出：提交异步任务，--wait 等待终态；列表/详情不打印输出根绝对路径
-shiori --runtime-dir "$RUNTIME" export create --root-id <ROOT_ID> --relative-dir burst \
+# 只读直接导出：直接指定库外绝对目标目录与可选新子目录，--wait 等待终态
+shiori --runtime-dir "$RUNTIME" export create --target-dir "$HOME/Shiori/output" --relative-dir burst \
   --items '[{"asset_id":"<ASSET_ID>"}]' --wait --json
 shiori --runtime-dir "$RUNTIME" export list --status delivered --json
 shiori --runtime-dir "$RUNTIME" export get --delivery-id <DELIVERY_ID> --include-manifest --json
@@ -206,7 +203,7 @@ shiori --runtime-dir "$RUNTIME" export get --delivery-id <DELIVERY_ID> --include
 shiori --runtime-dir "$RUNTIME" asset save-as --asset-id <ASSET_ID> --wait --json
 ```
 
-`output-root add/list/remove/grant/revoke` 均走管理员通道（`list --session-id` 可过滤某会话已授权根）。审批用于提档、输出范围变更、受限字段、超阈值批量删除及管理员输出根/提前清除等策略门控；`approval list/get/decide/execute/revoke` 与 `approval policy get/set` 仅管理员通道，数据会话提交请求后在批准并执行（管理员执行类动作）或批准后携带 `approval_id` 重试（受限字段/批量删除）时生效：
+导出目标校验失败直接返回错误，不创建审批。审批用于提档、受限字段、超阈值批量删除及管理员提前清除等策略门控；`approval list/get/decide/execute/revoke` 与 `approval policy get/set` 仅管理员通道，数据会话提交请求后在批准并执行（管理员执行类动作）或批准后携带 `approval_id` 重试（受限字段/批量删除）时生效：
 
 ```bash
 shiori --runtime-dir "$RUNTIME" approval policy get --json
@@ -225,7 +222,7 @@ shiori --runtime-dir "$RUNTIME" approval revoke --approval-id <APPROVAL_ID> --re
 
 - **素材库**：浏览、搜索与整理素材；回收站分页浏览，支持单选/批量恢复与目标位置冲突处理（保留期配置与提前清除在“设置 → 数据与备份”中管理）；管理集合。
 - **导入**：拖拽或选择文件/文件夹，经受控上传会话上传，自动检测帧结构，在预览中修正帧结构/序列与元数据后提交导入任务。
-- **智能体**：按主体查看和管理连接（档位、有效期、输出根授权/撤销、撤销连接），并可在卡片上直接“删除智能体/连接”（移除本机档案并撤销当前有效会话）；“连接 AI”向导支持 DSH 与通用 MCP 客户端预设，并可选 **本地 stdio**（生成含素材库目录 `SHIORI_LIBRARY_DIR` 与主体 ID、不含令牌的配置；适配器按需启动或复用 Core，桌面未运行时网关也可用）或 **回环 HTTP**（桌面启动 `shiori-mcp http`，展示本机 URL 与只读会话 Bearer 令牌并生成含 `Authorization` 头的配置，可手动停止）。两种方式都可复制、另存 JSON，或选择已有配置文件后先查看合并预览（HTTP 隐藏令牌），再自动备份原文件并合并写入。
+- **智能体**：按主体查看和管理连接（档位、有效期、撤销连接），并可在卡片上直接“删除智能体/连接”（移除本机档案并撤销当前有效会话）；“连接 AI”向导支持 DSH 与通用 MCP 客户端预设，并可选 **本地 stdio**（生成含素材库目录 `SHIORI_LIBRARY_DIR` 与主体 ID、不含令牌的配置；适配器按需启动或复用 Core，桌面未运行时网关也可用）或 **回环 HTTP**（桌面启动 `shiori-mcp http`，展示本机 URL 与只读会话 Bearer 令牌并生成含 `Authorization` 头的配置，可手动停止）。两种方式都可复制、另存 JSON，或选择已有配置文件后先查看合并预览（HTTP 隐藏令牌），再自动备份原文件并合并写入。
 - **待处理**：集中展示审批卡片（区分“批准并执行”与“批准，等待 AI 重试”）以及失败/部分成功任务；侧边栏显示待处理计数徽标。
 - **设置**：按 AI 与分析、导出与交付、数据与备份、规则、系统与诊断分组；系统与诊断保留 Core 停止/重启、维护开关、索引重建与任务诊断。
 
@@ -237,11 +234,11 @@ AI 客户端每次调用都由 Core 校验会话档位、范围、资源状态�
 
 | 档位 | MCP 可见工具数 | 能力 |
 |---|---|---|
-| `read_only` | 6 | 搜索、读取资产/预览/内容、facets、任务查询 |
-| `metadata_write` | 8 | 追加 `update_metadata`、`update_collections` |
-| `full_content_write` | 15 | 追加 7 个内容/交付工具（导入、替换、帧结构、移动、删除、恢复、导出） |
+| `read_only` | 7 | 搜索、读取资产/预览/内容、facets、任务查询、直接导出 `export_assets` |
+| `metadata_write` | 9 | 追加 `update_metadata`、`update_collections` |
+| `full_content_write` | 15 | 追加 6 个内容工具（导入、替换、帧结构、移动、删除、恢复） |
 
-完整授权下共 15 个工具。导出还要求目标输出根已登记且已授权给该会话；超出策略阈值的操作会返回审批字段，需管理员在 UI/管理通道批准后重试。
+完整授权下共 15 个工具；导出属于只读能力，直接写入调用方指定的库外目标目录（不得位于素材库/运行时目录内）并受路径安全约束；超出策略阈值的操作会返回审批字段，需管理员在 UI/管理通道批准后重试。
 
 ### 自动只读会话与手动提权
 
@@ -249,7 +246,7 @@ AI 客户端每次调用都由 Core 校验会话档位、范围、资源状态�
 
 `SHIORI_LIBRARY_DIR` 必须是绝对路径且指向已有素材库目录（含可读 `library.json` 与有效 `library_id`）。适配器启动时只读取 `library.json` 的 `library_id` 核对库身份：解析到的运行时目录上已有服务同一库的 Core 时复用；否则用同目录 `shiori-core`（或 `SHIORI_CORE_BIN`）在当前用户账户下启动独立 Core 并等待就绪。Core 在适配器或网关退出后继续运行；适配器不读取权威数据库或 Blob，也不会因自身认证/库校验失败或等待超时而停止已启动的独立 Core。运行时目录按与 CLI/桌面相同的平台默认值解析（Linux：`$XDG_RUNTIME_DIR/shiori`，未设置时若 `/run/user/<uid>` 存在则使用其下 `shiori`，否则 `/tmp/shiori-<uid>`；Windows：`%LOCALAPPDATA%\Shiori\runtime`），通常无需配置。库目录模式只匹配解析到的运行时目录：若同一库的 Core 已由 CLI/桌面在自定义运行时目录启动，需同时用 `SHIORI_RUNTIME_DIR` 或 `--runtime-dir` 提供同一目录（桌面连接向导在实测运行时非默认时会自动把 `SHIORI_RUNTIME_DIR` 写入 stdio 配置）；否则适配器会因库锁无法再启动同库 Core，并在约 10 秒后报“Core is already running for this library but could not be reached”错误（退出码 `1`）。若运行时目录上的 Core 正在服务另一个素材库，启动同样报错退出（退出码 `1`）而不会操作或停止该 Core；库目录或标记错误（含无效 `library_id`）退出码 `2`。适配器不会自动重启运行期间被外部停止的 Core，重新启动适配器或由桌面/CLI 启动即可。
 
-需要时在桌面“智能体”页调整档位/输出根授权或撤销（同一主体可能有多个会话，界面按主体归并展示）；也可用桌面“连接 AI”向导生成配置。CLI 也可列出与操作系统：
+需要时在桌面“智能体”页调整档位或撤销连接（同一主体可能有多个会话，界面按主体归并展示）；也可用桌面“连接 AI”向导生成配置。CLI 也可列出与操作系统：
 
 ```bash
 shiori --runtime-dir "$RUNTIME" --json session list
@@ -321,7 +318,7 @@ shiori-mcp http \
 
 ## 6. 升级、迁移与备份恢复
 
-> 下列 `core restart`、`core upgrade`、`backup`、`approval`、`maintenance rebuild-index`、`job diagnose`、`output-root`、`export`、`asset save-as` 入口均已包含在当前构建中；具体参数以 `shiori --help` / `shiori <命令> --help` 为准。`backup create` 的 `--destination` 支持兼容别名 `--dest`；`backup restore` 的 `--backup-path`/`--target-path`/`--expected-snapshot-sha256` 分别支持 `--from`/`--to`/`--expected-sha256` 别名。
+> 下列 `core restart`、`core upgrade`、`backup`、`approval`、`maintenance rebuild-index`、`job diagnose`、`export`、`asset save-as` 入口均已包含在当前构建中；具体参数以 `shiori --help` / `shiori <命令> --help` 为准。`backup create` 的 `--destination` 支持兼容别名 `--dest`；`backup restore` 的 `--backup-path`/`--target-path`/`--expected-snapshot-sha256` 分别支持 `--from`/`--to`/`--expected-sha256` 别名。
 
 ### 升级步骤（推荐）
 
@@ -385,7 +382,7 @@ shiori --runtime-dir <RUNTIME> backup restore \
   [--expected-snapshot-sha256 <HEX>]
 ```
 
-恢复过程在目标父目录的同文件系统暂存区解包、校验、必要时向前迁移，写恢复后处理与审计，fsync 后原子改名为 `<NEW_LIBRARY_DIR>`。恢复会保留库标识、权威内容/审计/分析配置/输出根/导入根，撤销旧会话（需重新打开自动会话或签发新会话）、清空幂等/派生/草稿/上传会话，queued/running 任务与交付标失败。启动新库：
+恢复过程在目标父目录的同文件系统暂存区解包、校验、必要时向前迁移，写恢复后处理与审计，fsync 后原子改名为 `<NEW_LIBRARY_DIR>`。恢复会保留库标识、权威内容/审计/分析配置/导入根，撤销旧会话（需重新打开自动会话或签发新会话）、清空幂等/派生/草稿/上传会话，queued/running 任务与交付标失败。启动新库：
 
 ```bash
 shiori --runtime-dir <NEW_RUNTIME> core start --library <NEW_LIBRARY_DIR>
@@ -405,7 +402,7 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 
 - 当前 0.2.0 测试版运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）。视频、音频、3D、Spine/Live2D 尚未接入运行时。
 - 单机单库：同一 Core 服务一个本地库；多库、远程多租户、多人实时协作不在当前测试版范围。
-- 权限为三档会话能力 + 字段策略 + 输出根授权 + 人工审批；不实现集合/字段级 ACL（Collection/Tag 是元数据，不参与访问控制）。
+- 权限为三档会话能力 + 字段策略 + 直接导出目标路径安全 + 人工审批；不实现集合/字段级 ACL（Collection/Tag 是元数据，不参与访问控制）。
 - 会话候选集持续引用、参考帧相似检索（`find_similar`）与具体权利/合规字段为当前版本暂缓能力。
 - 模型提供方当前通过 HTTP 接口接入；真实外部模型未在发布冒烟中验证，需按实际配置评估。
 - 桌面端使用系统 WebView（Linux WebKitGTK / Windows WebView2）；原生窗口行为、文件对话框、拖拽与浅色/深色等系统主题依赖平台组件，需在真实图形桌面会话中验证；浏览器联调环境不能使用本地素材库创建/打开与原生对话框。

@@ -32,7 +32,6 @@ import { attention } from "../stores/attention.ts";
 import { events } from "../stores/events.ts";
 import { INBOX_TABS, navigation } from "../stores/navigation.ts";
 import { notify, notifyError } from "../stores/notice.ts";
-import { loadOutputRoots, outputRoots } from "../stores/outputRoots.ts";
 import JobsView from "./JobsView.vue";
 
 const STATUS_TONE: Record<string, "ghost" | "info" | "success" | "warning" | "error" | "neutral"> = {
@@ -101,7 +100,6 @@ const actionErrors = reactive<Record<string, ApiError>>({});
 const presentationContext = computed<ApprovalPresentationContext>(() => ({
   sessions: approvalSessions.value,
   assets: assetTitles.value,
-  outputRoots: outputRoots.items,
 }));
 
 const pendingCards = computed<ApprovalView[]>(() => {
@@ -343,7 +341,7 @@ async function refreshAfterAction(): Promise<void> {
 }
 
 async function refreshAll(): Promise<void> {
-  await Promise.all([loadApprovalSessions(), loadOutputRoots(true)]);
+  await loadApprovalSessions();
   if (approvalView.value === "pending") await loadPending();
   else {
     await loadHistory(true);
@@ -361,7 +359,6 @@ function refreshCurrentView(): void {
 
 onMounted(() => {
   void loadApprovalSessions();
-  void loadOutputRoots(true);
   if (navigation.inboxTab === "approvals") {
     if (approvalView.value === "pending") void loadPending();
     else void loadHistory(true);
@@ -382,16 +379,10 @@ watch(
 );
 
 watch(
-  () => events.outputRoots,
-  () => void loadOutputRoots(true),
-);
-
-watch(
   () => navigation.inboxTab,
   (tab) => {
     if (tab !== "approvals") return;
     void loadApprovalSessions();
-    void loadOutputRoots(true);
     refreshCurrentView();
   },
 );

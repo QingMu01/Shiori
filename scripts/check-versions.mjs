@@ -13,8 +13,8 @@ export const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "..");
 
 const EXPECTED_TOOL_COUNT = 15;
 const EXPECTED_TIER_COUNTS = {
-  read_only: 6,
-  metadata_write: 8,
+  read_only: 7,
+  metadata_write: 9,
   full_content_write: 15,
 };
 

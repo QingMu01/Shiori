@@ -859,258 +859,81 @@ fn capability_rejection_creates_reusable_tier_approval_and_retry_works() {
 }
 
 #[test]
-fn output_root_approvals_and_export_grant_flow() {
+fn direct_export_has_no_output_root_approval_and_removed_actions_are_rejected() {
     let mut ws = Workspace::start();
     let assets = ws.import_static_assets(1);
-    let root_dir = ws.temp_path("output-root");
-    fs::create_dir_all(&root_dir).expect("output dir");
-    let root = ws
-        .admin
-        .admin_output_root_add(
-            &AddOutputRootParams {
-                path: root_dir.to_string_lossy().into_owned(),
-                label: Some("out".to_string()),
-            },
-            None,
-        )
-        .expect("add output root")
-        .root;
-
-    let session = ws.issue("export-agent", CapabilityTier::FullContentWrite);
-    let session_id = session.session.session_id.clone();
+    let target_dir = ws.temp_path("direct-export-target");
+    fs::create_dir_all(&target_dir).expect("target dir");
+    let target_dir = fs::canonicalize(&target_dir).expect("canonical target");
+    let target_text = target_dir.to_string_lossy().into_owned();
+    let session = ws.issue("direct-export-agent", CapabilityTier::ReadOnly);
     let mut data = ws.data_client(&session.token);
-    let export_params = ExportParams {
-        root_id: Some(root.root_id.clone()),
-        relative_dir: Some("batch-one".to_string()),
-        spec: None,
-        items: vec![ExportItemRequest {
-            asset_id: assets[0].0.clone(),
-            version_id: None,
-        }],
-    };
-    let error = expect_api_error(data.assets_export(&export_params, None));
-    assert_eq!(error.code, ErrorCode::OutOfScope);
-    assert_eq!(error.details["reason"], json!("output_root_not_granted"));
-    assert_eq!(error.details["approval_required"], json!(true));
-    assert_eq!(
-        error.details["approval_action"],
-        json!("session.grant_output_root")
-    );
-    let grant_approval_id = error.details["approval_id"]
-        .as_str()
-        .expect("grant approval id")
-        .to_string();
-    assert!(error.details["expires_at"].is_string());
 
-    let retry_error = expect_api_error(data.assets_export(&export_params, None));
-    assert_eq!(retry_error.details["approval_id"], json!(grant_approval_id));
-    let view = ws
-        .admin
-        .admin_approval_get(&ApprovalGetParams {
-            approval_id: grant_approval_id.clone(),
-        })
-        .expect("get grant approval");
-    assert_eq!(view.action, "session.grant_output_root");
-    assert_eq!(view.status, ApprovalStatus::Pending);
-    assert_eq!(
-        view.params,
-        json!({"session_id": session_id, "root_id": root.root_id})
-    );
-    assert_eq!(view.requester.kind, ApprovalRequesterKind::Ai);
-    assert_eq!(view.target_session_id.as_deref(), Some(session_id.as_str()));
-
-    ws.admin
-        .admin_approval_decide(
-            &ApprovalDecideParams {
-                approval_id: grant_approval_id.clone(),
-                decision: ApprovalDecision::Approve,
-                reason: None,
+    let submit = data
+        .assets_export(
+            &ExportParams {
+                target_dir: target_text.clone(),
+                relative_dir: Some("batch-one".to_string()),
+                spec: None,
+                items: vec![ExportItemRequest {
+                    asset_id: assets[0].0.clone(),
+                    version_id: None,
+                }],
             },
             None,
         )
-        .expect("approve grant");
-    let executed = ws
+        .expect("read-only export needs no root grant or approval");
+    assert_eq!(submit.status, JobStatus::Queued);
+    assert_eq!(
+        PathBuf::from(&submit.target_path),
+        target_dir.join("batch-one")
+    );
+    let job = ws.wait_job(&submit.job_id);
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    let approvals = ws
         .admin
-        .admin_approval_execute(
-            &ApprovalExecuteParams {
-                approval_id: grant_approval_id.clone(),
-            },
-            None,
-        )
-        .expect("execute grant");
-    let scope: OutputScopeResult = serde_json::from_value(executed.result).expect("scope result");
-    assert_eq!(scope.session_id, session_id);
-    assert_eq!(scope.output_root_ids, vec![root.root_id.clone()]);
-    let retried = data
-        .assets_export(&export_params, None)
-        .expect("export after grant");
-    assert_eq!(retried.status, JobStatus::Queued);
-    assert_eq!(retried.root_id, root.root_id);
+        .admin_approval_list(&ApprovalListParams::default())
+        .expect("list approvals");
+    assert!(approvals.approvals.is_empty());
 
-    // No authorized root and omitted root_id => no approval fields.
-    let other = ws.issue("export-other", CapabilityTier::FullContentWrite);
-    let mut other_data = ws.data_client(&other.token);
-    let omitted = ExportParams {
-        root_id: None,
-        relative_dir: None,
-        spec: None,
-        items: vec![ExportItemRequest {
-            asset_id: assets[0].0.clone(),
-            version_id: None,
-        }],
-    };
-    let error = expect_api_error(other_data.assets_export(&omitted, None));
-    assert_eq!(error.details["reason"], json!("output_root_not_granted"));
-    assert!(!error.details.contains_key("approval_required"));
-    let unknown_root = ExportParams {
-        root_id: Some(uuid::Uuid::new_v4().to_string()),
-        ..omitted.clone()
-    };
-    let error = expect_api_error(other_data.assets_export(&unknown_root, None));
-    assert_eq!(error.details["reason"], json!("output_root_not_authorized"));
-    assert!(!error.details.contains_key("approval_required"));
-
-    // Revoke output root via approval.request from the owning session.
-    let revoke_view = data
-        .approval_request(
+    for action in [
+        "session.grant_output_root",
+        "session.revoke_output_root",
+        "output_root.add",
+        "output_root.remove",
+    ] {
+        let params = json!({"path": target_text, "session_id": session.session.session_id});
+        let admin_error = expect_api_error(ws.admin.approval_request(
             &ApprovalRequestParams {
-                action: "session.revoke_output_root".to_string(),
-                params: json!({"session_id": session_id, "root_id": root.root_id}),
+                action: action.to_string(),
+                params: params.clone(),
                 target_session_id: None,
             },
             None,
-        )
-        .expect("revoke scope approval");
-    assert_eq!(revoke_view.action, "session.revoke_output_root");
-    ws.admin
-        .admin_approval_decide(
-            &ApprovalDecideParams {
-                approval_id: revoke_view.approval_id.clone(),
-                decision: ApprovalDecision::Approve,
-                reason: None,
-            },
-            None,
-        )
-        .expect("approve revoke");
-    let executed = ws
-        .admin
-        .admin_approval_execute(
-            &ApprovalExecuteParams {
-                approval_id: revoke_view.approval_id.clone(),
-            },
-            None,
-        )
-        .expect("execute revoke");
-    let scope: OutputScopeResult =
-        serde_json::from_value(executed.result).expect("revoke scope result");
-    assert!(scope.output_root_ids.is_empty());
-
-    // Admin-only actions: data requester gets capability_required; admin can
-    // request and execute output_root.add/remove.
-    let denied_action = expect_api_error(other_data.approval_request(
-        &ApprovalRequestParams {
-            action: "output_root.add".to_string(),
-            params: json!({"path": root_dir.to_string_lossy()}),
-            target_session_id: None,
-        },
-        None,
-    ));
-    assert_eq!(denied_action.code, ErrorCode::CapabilityRequired);
-    assert_eq!(denied_action.details["required_channel"], json!("admin"));
-    assert_eq!(denied_action.details["action"], json!("output_root.add"));
-
-    let new_root_dir = ws.temp_path("second-root");
-    fs::create_dir_all(&new_root_dir).expect("second root dir");
-    let add_view = ws
-        .admin
-        .approval_request(
+        ));
+        assert_eq!(admin_error.code, ErrorCode::InvalidRequest, "{action}");
+        assert_eq!(admin_error.details["field"], json!("action"), "{action}");
+        assert_eq!(
+            admin_error.details["reason"],
+            json!("invalid_value"),
+            "{action}"
+        );
+        let data_error = expect_api_error(data.approval_request(
             &ApprovalRequestParams {
-                action: "output_root.add".to_string(),
-                params: json!({"path": new_root_dir.to_string_lossy(), "label": "second"}),
+                action: action.to_string(),
+                params,
                 target_session_id: None,
             },
             None,
-        )
-        .expect("admin add root approval");
-    assert_eq!(add_view.requester.kind, ApprovalRequesterKind::Admin);
-    assert_eq!(
-        add_view.params["path"],
-        json!(
-            fs::canonicalize(new_root_dir.to_string_lossy().as_ref())
-                .expect("canonical")
-                .to_string_lossy()
-        )
-    );
-    ws.admin
-        .admin_approval_decide(
-            &ApprovalDecideParams {
-                approval_id: add_view.approval_id.clone(),
-                decision: ApprovalDecision::Approve,
-                reason: None,
-            },
-            None,
-        )
-        .expect("approve add root");
-    let executed = ws
-        .admin
-        .admin_approval_execute(
-            &ApprovalExecuteParams {
-                approval_id: add_view.approval_id.clone(),
-            },
-            None,
-        )
-        .expect("execute add root");
-    let added: AddOutputRootResult =
-        serde_json::from_value(executed.result).expect("add root result");
-    assert_eq!(added.root.label.as_deref(), Some("second"));
-    let remove_view = ws
-        .admin
-        .approval_request(
-            &ApprovalRequestParams {
-                action: "output_root.remove".to_string(),
-                params: json!({"root_id": added.root.root_id}),
-                target_session_id: None,
-            },
-            None,
-        )
-        .expect("admin remove root approval");
-    ws.admin
-        .admin_approval_decide(
-            &ApprovalDecideParams {
-                approval_id: remove_view.approval_id.clone(),
-                decision: ApprovalDecision::Approve,
-                reason: None,
-            },
-            None,
-        )
-        .expect("approve remove root");
-    let executed = ws
-        .admin
-        .admin_approval_execute(
-            &ApprovalExecuteParams {
-                approval_id: remove_view.approval_id,
-            },
-            None,
-        )
-        .expect("execute remove root");
-    let removed: RemoveOutputRootResult =
-        serde_json::from_value(executed.result).expect("remove root result");
-    assert!(removed.removed);
-
-    // Admin cannot request approval for actions it executes directly.
-    let admin_not_required = expect_api_error(ws.admin.approval_request(
-        &ApprovalRequestParams {
-            action: "assets.trash".to_string(),
-            params: json!({"items": [{"asset_id": assets[0].0}]}),
-            target_session_id: None,
-        },
-        None,
-    ));
-    assert_eq!(admin_not_required.code, ErrorCode::InvalidRequest);
-    assert_eq!(
-        admin_not_required.details["reason"],
-        json!("approval_not_required")
-    );
+        ));
+        assert_eq!(data_error.code, ErrorCode::InvalidRequest, "{action}");
+        assert_eq!(data_error.details["field"], json!("action"), "{action}");
+        assert_eq!(
+            data_error.details["reason"],
+            json!("invalid_value"),
+            "{action}"
+        );
+    }
 }
 
 #[test]
@@ -2349,22 +2172,13 @@ fn approval_request_target_session_id_rules() {
     let session = ws.issue("identity-full", CapabilityTier::FullContentWrite);
     let session_id = session.session.session_id.clone();
     let mut data = ws.data_client(&session.token);
-    let root_path = ws.temp_path("identity-root");
-    fs::create_dir_all(&root_path).unwrap();
-    let root_text = root_path.to_string_lossy().into_owned();
 
     // Admin-only actions reject any target_session_id (on the admin channel).
-    for (action, params) in [
-        ("output_root.add", json!({"path": root_text})),
-        (
-            "output_root.remove",
-            json!({"root_id": uuid::Uuid::new_v4().to_string()}),
-        ),
-        (
-            "admin.retention.purge",
-            json!({"items": [{"asset_id": asset_id}]}),
-        ),
-    ] {
+    let admin_only_actions = [(
+        "admin.retention.purge",
+        json!({"items": [{"asset_id": asset_id}]}),
+    )];
+    for (action, params) in admin_only_actions {
         let error = expect_api_error(ws.admin.approval_request(
             &ApprovalRequestParams {
                 action: action.to_string(),
@@ -2388,14 +2202,18 @@ fn approval_request_target_session_id_rules() {
     // Admin-only action from data still reports capability_required first.
     let denied_channel = expect_api_error(data.approval_request(
         &ApprovalRequestParams {
-            action: "output_root.add".to_string(),
-            params: json!({"path": root_text}),
+            action: "admin.retention.purge".to_string(),
+            params: json!({"items": [{"asset_id": asset_id}]}),
             target_session_id: Some(session_id.clone()),
         },
         None,
     ));
     assert_eq!(denied_channel.code, ErrorCode::CapabilityRequired);
     assert_eq!(denied_channel.details["required_channel"], json!("admin"));
+    assert_eq!(
+        denied_channel.details["action"],
+        json!("admin.retention.purge")
+    );
 
     // Non-session data actions reject target_session_id too.
     for (action, params) in [

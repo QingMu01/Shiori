@@ -23,24 +23,10 @@ test("stage 3.2 enums have Chinese labels and unknown values pass through", () =
   assert.equal(label(JOB_KIND_LABELS, "save_as"), "另存为新资产");
   assert.equal(label(DELIVERY_STATUS_LABELS, "delivered"), "已交付");
   assert.equal(label(APPROVAL_STATUS_LABELS, "consumed"), "已执行");
-  assert.equal(label(APPROVAL_ACTION_LABELS, "session.grant_output_root"), "授予输出根");
+  assert.equal(label(APPROVAL_ACTION_LABELS, "session.set_tier"), "提升会话档位");
   assert.equal(label(BACKUP_ISSUE_LABELS, "blob_sha256_mismatch"), "Blob 摘要不一致");
   assert.equal(label(EVENT_LABELS, "approval.executed"), "审批已执行");
   assert.equal(label(EVENT_LABELS, "some.future_event"), "some.future_event");
-});
-
-test("output root not granted explains the auto approval request", () => {
-  const error = makeError("out_of_scope", "output root not granted", {
-    reason: "output_root_not_granted",
-    approval_required: true,
-    approval_action: "session.grant_output_root",
-    approval_id: "appr-1",
-    expires_at: "2026-12-19T12:00:00Z",
-  });
-  const described = describeError(error);
-  assert.match(described.title, /会话未授权该输出根/);
-  assert.match(described.title, /appr-1/);
-  assert.match(described.nextStep ?? "", /批准/);
 });
 
 test("batch delete approval_required explains the approval ID and policy", () => {
@@ -242,21 +228,10 @@ test("bridge and library reasons explain the problem and next step", () => {
 });
 
 test("cross-page guidance points at the new navigation locations", () => {
-  const approval = describeError(
-    makeError("out_of_scope", "output root not granted", {
-      reason: "output_root_not_granted",
-      approval_id: "appr-1",
-    }),
+  const targetExists = describeError(
+    makeError("conflict", "target exists", { reason: "target_exists" }),
   );
-  assert.match(approval.title, /待处理 > 审批/);
-  const noApproval = describeError(
-    makeError("out_of_scope", "output root not granted", { reason: "output_root_not_granted" }),
-  );
-  assert.match(noApproval.nextStep ?? "", /智能体/);
-  const unauthorized = describeError(
-    makeError("out_of_scope", "output root not authorized", { reason: "output_root_not_authorized" }),
-  );
-  assert.match(unauthorized.nextStep ?? "", /设置 > 导出与交付/);
+  assert.match(targetExists.nextStep ?? "", /更换目标目录/);
   const alreadyRunning = describeError(
     makeError("conflict", "already running", { reason: "already_running" }),
   );

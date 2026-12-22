@@ -16,7 +16,6 @@ import { makeError, normalizeError } from "./core/transport.ts";
 import type { ApiError } from "./core/types.ts";
 import { attention, refreshAttention, resetAttention, startAttention, stopAttention } from "./stores/attention.ts";
 import { loadCollections, resetCollections } from "./stores/collections.ts";
-import { resetOutputRoots } from "./stores/outputRoots.ts";
 import {
   boot,
   connection,
@@ -77,7 +76,6 @@ watch(
         activeLibraryId = "";
         resetAttention();
         resetCollections();
-        resetOutputRoots();
       }
       return;
     }
@@ -85,7 +83,6 @@ watch(
     if (libraryId !== activeLibraryId) {
       activeLibraryId = libraryId;
       resetCollections();
-      resetOutputRoots();
     }
     const epoch = connection.epoch;
     let fromSeq = connection.server?.server.event_seq;

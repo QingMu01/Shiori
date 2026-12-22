@@ -97,6 +97,7 @@ fn tools_list_schema_visibility_and_session_restart() {
         "read_content",
         "list_facets",
         "get_job",
+        "export_assets",
     ];
     let write_names = [
         "search_assets",
@@ -107,6 +108,7 @@ fn tools_list_schema_visibility_and_session_restart() {
         "get_job",
         "update_metadata",
         "update_collections",
+        "export_assets",
     ];
     let content_names = [
         "import_assets",
@@ -115,11 +117,12 @@ fn tools_list_schema_visibility_and_session_restart() {
         "move_assets",
         "delete_assets",
         "restore_assets",
-        "export_assets",
     ];
-    let full_names: Vec<&str> = write_names
+    let full_names: Vec<&str> = read_only_names[..6]
         .iter()
+        .chain(["update_metadata", "update_collections"].iter())
         .chain(content_names.iter())
+        .chain(["export_assets"].iter())
         .copied()
         .collect();
     for (session, expected_names) in [
@@ -339,7 +342,10 @@ fn tools_list_schema_visibility_and_session_restart() {
             let restore_assets = by_name("restore_assets");
             assert_eq!(restore_assets["inputSchema"]["required"], json!(["items"]));
             let export_assets = by_name("export_assets");
-            assert_eq!(export_assets["inputSchema"]["required"], json!(["items"]));
+            assert_eq!(
+                export_assets["inputSchema"]["required"],
+                json!(["target_dir", "items"])
+            );
             assert_eq!(
                 export_assets["inputSchema"]["properties"]["items"]["maxItems"],
                 json!(100)
@@ -381,12 +387,12 @@ fn tools_list_schema_visibility_and_session_restart() {
     let mut first = McpClient::start(&fixture.runtime, &mw.token);
     first.initialize_and_notify();
     let first_list = first.request("tools/list", json!({}));
-    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 9);
     drop(first);
     let mut second = McpClient::start(&fixture.runtime, &mw.token);
     second.initialize_and_notify();
     let second_list = second.request("tools/list", json!({}));
-    assert_eq!(second_list["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(second_list["result"]["tools"].as_array().unwrap().len(), 9);
     drop(second);
 
     fixture.stop();

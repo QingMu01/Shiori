@@ -12,17 +12,11 @@ import {
   TIER_LABELS,
   label,
 } from "./labels.ts";
-import type {
-  ApprovalView,
-  JsonObject,
-  OutputRootInfo,
-  SessionInfo,
-} from "./types.ts";
+import type { ApprovalView, JsonObject, SessionInfo } from "./types.ts";
 
 export interface ApprovalPresentationContext {
   sessions?: readonly SessionInfo[];
   assets?: Record<string, { title?: string }>;
-  outputRoots?: readonly OutputRootInfo[];
 }
 
 export interface ApprovalPresentation {
@@ -80,15 +74,6 @@ function requesterLabel(approval: ApprovalView, context: ApprovalPresentationCon
           : "请求者";
   if (requester.kind === "admin") return display && display !== requester.principal_id ? `管理员「${display}」` : "管理员";
   return display ? `${kind}「${display}」` : kind;
-}
-
-function outputRootLabel(context: ApprovalPresentationContext | undefined, rootId: string): string {
-  if (!rootId) return "未知输出目录";
-  const root = context?.outputRoots?.find((item) => item.root_id === rootId);
-  if (!root) return `输出目录 ${shortId(rootId)}`;
-  const name = root.label?.trim();
-  if (name && root.path) return `${name}（${root.path}）`;
-  return name || root.path || `输出目录 ${shortId(rootId)}`;
 }
 
 function assetLabel(context: ApprovalPresentationContext | undefined, assetId: string): string {
@@ -156,42 +141,6 @@ export function presentApproval(
       if (session) facts.push(`当前权限：${translated(TIER_LABELS, session.tier, "未知权限")}`);
       facts.push(`目标权限：${targetTier}`);
       if (session?.client_name) facts.push(`客户端：${session.client_name}`);
-      break;
-    }
-    case "session.grant_output_root":
-    case "session.revoke_output_root": {
-      const grant = approval.action === "session.grant_output_root";
-      const sessionId = paramString(params, "session_id");
-      const rootId = paramString(params, "root_id");
-      const target = sessionLabel(context, sessionId);
-      const root = outputRootLabel(context, rootId);
-      if (grant) {
-        title = `允许「${target}」导出到「${root}」`;
-        summary = "批准并执行后，该智能体的连接可以导出文件到该目录。";
-      } else {
-        title = `取消「${target}」对「${root}」的导出授权`;
-        summary = "批准并执行后，该智能体将不能再导出到该目录。";
-      }
-      facts = [`目标智能体：${target}`, `输出目录：${root}`];
-      break;
-    }
-    case "output_root.add": {
-      const path = paramString(params, "path");
-      const name = paramString(params, "label");
-      const root = name && path ? `${name}（${path}）` : name || path || "未知目录";
-      title = `登记导出目录「${root}」`;
-      summary = "批准并执行后，该目录可用于受控导出，并可授权给智能体。";
-      facts = [`目录：${path || "未提供"}`];
-      if (name) facts.push(`名称：${name}`);
-      break;
-    }
-    case "output_root.remove": {
-      const rootId = paramString(params, "root_id");
-      const root = outputRootLabel(context, rootId);
-      title = `移除导出目录「${root}」`;
-      summary = "批准并执行后，已授权该目录的智能体将失去导出权限。";
-      facts = [`输出目录：${root}`];
-      danger = true;
       break;
     }
     case "admin.retention.purge": {

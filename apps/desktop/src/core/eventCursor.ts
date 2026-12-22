@@ -82,11 +82,10 @@ export interface SupplementalImpact {
   jobs: boolean;
   approvals: boolean;
   deliveries: boolean;
-  outputRoots: boolean;
 }
 
 export function emptySupplementalImpact(): SupplementalImpact {
-  return { sessions: false, jobs: false, approvals: false, deliveries: false, outputRoots: false };
+  return { sessions: false, jobs: false, approvals: false, deliveries: false };
 }
 
 /**
@@ -96,14 +95,6 @@ export function emptySupplementalImpact(): SupplementalImpact {
  */
 export function supplementalEventImpact(eventType: string): SupplementalImpact {
   const impact = emptySupplementalImpact();
-  if (
-    eventType === "session.output_scope_changed" ||
-    eventType === "output_root.added" ||
-    eventType === "output_root.removed"
-  ) {
-    impact.sessions = true;
-    impact.outputRoots = true;
-  }
   if (eventType.startsWith("approval.")) {
     impact.approvals = true;
   }
@@ -116,7 +107,6 @@ export function supplementalEventImpact(eventType: string): SupplementalImpact {
     impact.jobs = true;
     impact.approvals = true;
     impact.deliveries = true;
-    impact.outputRoots = true;
   }
   return impact;
 }
@@ -126,7 +116,6 @@ export function addSupplementalImpact(target: SupplementalImpact, addition: Supp
   target.jobs = target.jobs || addition.jobs;
   target.approvals = target.approvals || addition.approvals;
   target.deliveries = target.deliveries || addition.deliveries;
-  target.outputRoots = target.outputRoots || addition.outputRoots;
 }
 
 /**

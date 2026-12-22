@@ -68,9 +68,9 @@ test("export items attach version_id only for a single asset", () => {
   assert.deepEqual(buildExportItems(["a"], ""), [{ asset_id: "a" }]);
 });
 
-test("export params include root_id and relative_dir only when provided", () => {
+test("export params carry target_dir and include relative_dir only when provided", () => {
   const params = buildExportParams({
-    rootId: " root-1 ",
+    targetDir: " /tmp/out ",
     relativeDir: " game/art ",
     mode: "frames",
     scope: "frames",
@@ -80,13 +80,13 @@ test("export params include root_id and relative_dir only when provided", () => 
     versionId: "v1",
   });
   assert.deepEqual(params, {
-    root_id: "root-1",
+    target_dir: "/tmp/out",
     relative_dir: "game/art",
     spec: { mode: "frames", format: "png", selection: { scope: "frames", frame_keys: ["f00", "f01"] } },
     items: [{ asset_id: "asset-a", version_id: "v1" }],
   });
   const minimal = buildExportParams({
-    rootId: "root-1",
+    targetDir: "/tmp/out",
     relativeDir: "",
     mode: "source_files",
     scope: "sequence",

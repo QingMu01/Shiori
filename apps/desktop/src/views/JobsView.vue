@@ -355,8 +355,7 @@ function analysisProblem(item: AnalysisBatchJobResult["items"][number]): string 
                 <span class="font-mono text-xs" :title="exportResult.delivery_id">交付 {{ shortId(exportResult.delivery_id) }}</span>
               </div>
               <div class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
-                <span class="text-base-content/60">输出根 root_id</span><span class="break-all font-mono">{{ exportResult.root_id }}</span>
-                <span class="text-base-content/60">目标相对路径</span><span class="break-all font-mono">{{ exportResult.target_relative_path }}</span>
+                <span class="text-base-content/60">目标目录</span><span class="break-all font-mono">{{ exportResult.target_path }}</span>
                 <span class="text-base-content/60">清单 SHA-256</span>
                 <span class="break-all font-mono">{{ exportResult.manifest_sha256 || "（未发布）" }}</span>
                 <span class="text-base-content/60">清单字节</span><span>{{ formatBytes(exportResult.manifest_size_bytes) }}</span>

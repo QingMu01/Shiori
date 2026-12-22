@@ -46,7 +46,6 @@ pub mod maintenance;
 pub mod media;
 pub mod metadata;
 pub mod metadata_commands;
-pub mod output_roots;
 pub mod params;
 pub mod placement;
 pub mod preview;

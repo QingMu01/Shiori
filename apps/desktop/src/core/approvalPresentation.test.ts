@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { presentApproval } from "./approvalPresentation.ts";
-import type { ApprovalView, JsonObject, OutputRootInfo, SessionInfo } from "./types.ts";
+import type { ApprovalView, JsonObject, SessionInfo } from "./types.ts";
 
 function approval(action: string, params: JsonObject, overrides: Partial<ApprovalView> = {}): ApprovalView {
   return {
@@ -32,20 +32,12 @@ const session: SessionInfo = {
   quota: {},
 };
 
-const root: OutputRootInfo = {
-  root_id: "root-1",
-  path: "/home/me/exports",
-  label: "导出目录",
-  added_at: "2026-12-01T00:00:00Z",
-};
-
 const context = {
   sessions: [session],
   assets: {
     "asset-a": { title: "主角行走" },
     "asset-b": { title: "特效爆发" },
   },
-  outputRoots: [root],
 };
 
 test("session tier upgrades show target agent and ordinary tier label", () => {
@@ -62,41 +54,6 @@ test("session tier upgrades show target agent and ordinary tier label", () => {
   assert.ok(result.facts.includes("当前权限：只读"));
   assert.ok(result.facts.includes("目标权限：可改内容"));
   assert.equal(/full_content_write|read_only/.test(result.title + result.summary), false);
-});
-
-test("output root grants and revokes use root label and path", () => {
-  const grant = presentApproval(
-    approval("session.grant_output_root", { session_id: "sess-1", root_id: "root-1" }),
-    context,
-  );
-  assert.equal(grant.title, "允许「素材助手」导出到「导出目录（/home/me/exports）」");
-  assert.equal(grant.executeMode, "admin");
-  assert.ok(grant.facts.includes("输出目录：导出目录（/home/me/exports）"));
-
-  const revoke = presentApproval(
-    approval("session.revoke_output_root", { session_id: "sess-1", root_id: "root-1" }),
-    context,
-  );
-  assert.match(revoke.title, /取消「素材助手」对「导出目录（\/home\/me\/exports）」的导出授权/);
-  assert.match(revoke.summary, /不能再导出/);
-});
-
-test("output root add/remove describe directory management", () => {
-  const add = presentApproval(
-    approval("output_root.add", { path: "/srv/out", label: "交付" }),
-  );
-  assert.equal(add.title, "登记导出目录「交付（/srv/out）」");
-  assert.equal(add.executeMode, "admin");
-  assert.ok(add.facts.includes("目录：/srv/out"));
-  assert.ok(add.facts.includes("名称：交付"));
-
-  const remove = presentApproval(
-    approval("output_root.remove", { root_id: "root-1" }),
-    context,
-  );
-  assert.equal(remove.title, "移除导出目录「导出目录（/home/me/exports）」");
-  assert.equal(remove.danger, true);
-  assert.match(remove.summary, /失去导出权限/);
 });
 
 test("retention purge is destructive, counted and includes sample titles", () => {
@@ -175,7 +132,7 @@ test("missing context falls back to readable ids without raw enum values", () =>
 
 test("requester labels distinguish admin, human and unknown kinds", () => {
   const admin = presentApproval(
-    approval("output_root.add", { path: "/srv/out" }, { requester: { kind: "admin", principal_id: "admin" } }),
+    approval("session.set_tier", { session_id: "sess-1", tier: "metadata_write" }, { requester: { kind: "admin", principal_id: "admin" } }),
   );
   assert.equal(admin.requesterLabel, "管理员");
   const human = presentApproval(

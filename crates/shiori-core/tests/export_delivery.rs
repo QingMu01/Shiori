@@ -189,26 +189,19 @@ fn add_import_root(admin: &mut ApiClient, root: &Path) -> String {
         .root_id
 }
 
-fn add_output_root(admin: &mut ApiClient, path: &Path, label: Option<&str>) -> OutputRootInfo {
-    admin
-        .admin_output_root_add(
-            &AddOutputRootParams {
-                path: path.to_string_lossy().into_owned(),
-                label: label.map(str::to_string),
-            },
-            None,
-        )
-        .expect("add output root")
-        .root
+fn export_params(target_dir: &Path, relative_dir: Option<&str>, asset_id: &str) -> ExportParams {
+    ExportParams {
+        target_dir: target_dir.to_string_lossy().into_owned(),
+        relative_dir: relative_dir.map(str::to_string),
+        spec: None,
+        items: vec![ExportItemRequest {
+            asset_id: asset_id.to_string(),
+            version_id: None,
+        }],
+    }
 }
 
-fn issue_session(
-    admin: &mut ApiClient,
-    subject: &str,
-    tier: CapabilityTier,
-    roots: Option<Vec<String>>,
-) -> IssueSessionResult {
-    let library_id = admin.server_info().expect("server info").library_id;
+fn issue_session(admin: &mut ApiClient, subject: &str, tier: CapabilityTier) -> IssueSessionResult {
     admin
         .admin_session_issue(&IssueSessionParams {
             principal: PrincipalRef {
@@ -219,10 +212,7 @@ fn issue_session(
             adapter: "mcp".to_string(),
             client_name: Some(format!("{subject}-client")),
             tier: Some(tier),
-            scope: roots.map(|ids| SessionScope {
-                library_id,
-                output_root_ids: Some(ids),
-            }),
+            scope: None,
             ttl_seconds: Some(3600),
             quota: None,
         })
@@ -333,129 +323,43 @@ fn import_custom(
 }
 
 #[test]
-fn output_roots_validation_grants_scope_and_cascade() {
+fn export_target_validation_read_only_session_and_no_output_root_grant() {
     let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
-    let out1 = workspace.out_roots.join("out1");
-    let out2 = workspace.out_roots.join("out2");
-    let out3 = workspace.out_roots.join("out3");
-    for dir in [&out1, &out2, &out3] {
-        fs::create_dir_all(dir).expect("mkdir");
-    }
-
-    let error = expect_api_error(admin.admin_output_root_add(
-        &AddOutputRootParams {
-            path: "relative/path".to_string(),
-            label: None,
-        },
-        None,
-    ));
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
-    assert_eq!(error.details["field"], json!("path"));
-    assert_eq!(error.details["reason"], json!("not_absolute_or_missing"));
-
-    let file_path = workspace.out_roots.join("a-file");
-    fs::write(&file_path, b"x").expect("write file");
-    let error = expect_api_error(admin.admin_output_root_add(
-        &AddOutputRootParams {
-            path: file_path.to_string_lossy().into_owned(),
-            label: None,
-        },
-        None,
-    ));
-    assert_eq!(error.details["reason"], json!("not_directory"));
-
-    let error = expect_api_error(admin.admin_output_root_add(
-        &AddOutputRootParams {
-            path: workspace.library.to_string_lossy().into_owned(),
-            label: None,
-        },
-        None,
-    ));
-    assert_eq!(error.details["reason"], json!("path_not_allowed"));
-
-    let error = expect_api_error(admin.admin_output_root_add(
-        &AddOutputRootParams {
-            path: workspace._tmp.path().to_string_lossy().into_owned(),
-            label: None,
-        },
-        None,
-    ));
-    assert_eq!(error.details["reason"], json!("path_not_allowed"));
-
-    #[cfg(unix)]
-    {
-        let link = workspace.out_roots.join("out-link");
-        std::os::unix::fs::symlink(&out1, &link).expect("symlink");
-        let error = expect_api_error(admin.admin_output_root_add(
-            &AddOutputRootParams {
-                path: link.to_string_lossy().into_owned(),
-                label: None,
-            },
-            None,
-        ));
-        assert_eq!(error.details["reason"], json!("path_not_allowed"));
-    }
-
-    let error = expect_api_error(admin.admin_output_root_add(
-        &AddOutputRootParams {
-            path: out1.to_string_lossy().into_owned(),
-            label: Some("  ".to_string()),
-        },
-        None,
-    ));
-    assert_eq!(error.details["field"], json!("label"));
-    assert_eq!(error.details["reason"], json!("invalid_value"));
-
-    let root1 = add_output_root(&mut admin, &out1, Some("  games  "));
-    assert_eq!(root1.label.as_deref(), Some("games"));
-    assert_eq!(
-        root1.path,
-        fs::canonicalize(&out1).unwrap().to_string_lossy()
+    let (proc, mut admin) = CoreProc::start_env(
+        &workspace.library,
+        &workspace.runtime,
+        &workspace.log,
+        &[
+            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+            ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "400"),
+        ],
     );
-    let error = expect_api_error(admin.admin_output_root_add(
-        &AddOutputRootParams {
-            path: out1.to_string_lossy().into_owned(),
-            label: Some("dup".to_string()),
-        },
-        None,
-    ));
-    assert_eq!(error.code, ErrorCode::Conflict);
-    assert_eq!(error.details["reason"], json!("output_root_exists"));
-    assert_eq!(error.details["root_id"], json!(root1.root_id));
-
-    // Idempotent replay returns the original root even after the directory is gone.
-    let replay_path = out3.to_string_lossy().into_owned();
-    let replay_params = AddOutputRootParams {
-        path: replay_path.clone(),
-        label: Some("replay".to_string()),
-    };
-    let replayed = admin
-        .admin_output_root_add(&replay_params, Some("out-root-add-1"))
-        .expect("add root with key");
-    fs::remove_dir_all(&out3).expect("remove dir");
-    let again = admin
-        .admin_output_root_add(&replay_params, Some("out-root-add-1"))
-        .expect("replay add root");
-    assert_eq!(again.root.root_id, replayed.root.root_id);
-    assert_eq!(again.root.path, replayed.root.path);
-    let error = expect_api_error(admin.admin_output_root_add(
-        &AddOutputRootParams {
-            path: out1.to_string_lossy().into_owned(),
-            label: None,
-        },
-        Some("out-root-add-1"),
-    ));
-    assert_eq!(error.code, ErrorCode::Conflict);
-    assert_eq!(
-        error.details["reason"],
-        json!("idempotency_key_reused_with_different_params")
-    );
-    let root2 = add_output_root(&mut admin, &out2, None);
-
+    let import_root_id = add_import_root(&mut admin, &workspace.samples_root);
+    let imported = import_samples(&mut admin, &import_root_id, &[SampleCode::A]);
+    let (asset_id, version_id) = imported.get("A").unwrap().clone();
+    let out1 = workspace.out_roots.join("target1");
+    let out2 = workspace.out_roots.join("target2");
+    fs::create_dir_all(&out1).unwrap();
+    fs::create_dir_all(&out2).unwrap();
+    let out1 = fs::canonicalize(&out1).unwrap();
+    let out2 = fs::canonicalize(&out2).unwrap();
+    let out1_text = out1.to_string_lossy().into_owned();
     let library_id = admin.server_info().unwrap().library_id;
-    let unknown_id = uuid::Uuid::new_v4().to_string();
-    let error = expect_api_error(admin.admin_session_issue(&IssueSessionParams {
+
+    // Output-root management and session output scopes no longer exist.
+    for method in [
+        "admin.output_root.add",
+        "admin.output_root.list",
+        "admin.output_root.remove",
+        "admin.output_root.grant",
+        "admin.output_root.revoke",
+    ] {
+        let error = expect_api_error(admin.call_value(method, json!({}), None));
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{method}");
+        assert_eq!(error.details["field"], json!("method"), "{method}");
+        assert_eq!(error.details["reason"], json!("unknown_method"), "{method}");
+    }
+    let mut issue_value = serde_json::to_value(IssueSessionParams {
         principal: PrincipalRef {
             kind: PrincipalKind::Ai,
             id: "scope-bad".to_string(),
@@ -466,210 +370,278 @@ fn output_roots_validation_grants_scope_and_cascade() {
         tier: Some(CapabilityTier::FullContentWrite),
         scope: Some(SessionScope {
             library_id: library_id.clone(),
-            output_root_ids: Some(vec![unknown_id]),
         }),
         ttl_seconds: Some(3600),
         quota: None,
-    }));
+    })
+    .unwrap();
+    issue_value["scope"]["output_root_ids"] = json!([]);
+    let error = expect_api_error(admin.call_value("admin.session.issue", issue_value, None));
     assert_eq!(error.code, ErrorCode::InvalidRequest);
-    assert_eq!(error.details["field"], json!("scope.output_root_ids"));
-    assert_eq!(error.details["reason"], json!("unknown_output_root"));
-    let error = expect_api_error(admin.admin_session_issue(&IssueSessionParams {
-        principal: PrincipalRef {
-            kind: PrincipalKind::Ai,
-            id: "scope-dup".to_string(),
-            display_name: None,
-        },
-        adapter: "mcp".to_string(),
-        client_name: None,
-        tier: Some(CapabilityTier::FullContentWrite),
-        scope: Some(SessionScope {
-            library_id: library_id.clone(),
-            output_root_ids: Some(vec![root1.root_id.clone(), root1.root_id.clone()]),
-        }),
-        ttl_seconds: Some(3600),
-        quota: None,
-    }));
-    assert_eq!(error.details["reason"], json!("duplicate_output_root"));
-    let error = expect_api_error(admin.admin_session_issue(&IssueSessionParams {
-        principal: PrincipalRef {
-            kind: PrincipalKind::Ai,
-            id: "scope-format".to_string(),
-            display_name: None,
-        },
-        adapter: "mcp".to_string(),
-        client_name: None,
-        tier: Some(CapabilityTier::FullContentWrite),
-        scope: Some(SessionScope {
-            library_id: library_id.clone(),
-            output_root_ids: Some(vec!["not-a-uuid".to_string()]),
-        }),
-        ttl_seconds: Some(3600),
-        quota: None,
-    }));
-    assert_eq!(error.details["reason"], json!("invalid_value"));
+    assert_eq!(error.details["field"], json!("output_root_ids"));
+    assert_eq!(error.details["reason"], json!("unknown_field"));
 
-    let mut root_order = vec![
-        (root1.added_at.clone(), root1.root_id.clone()),
-        (root2.added_at.clone(), root2.root_id.clone()),
-    ];
-    root_order.sort();
-    let sorted_ids: Vec<String> = root_order.into_iter().map(|(_, id)| id).collect();
-    let session = issue_session(
-        &mut admin,
-        "scope-user",
-        CapabilityTier::FullContentWrite,
-        Some(vec![root2.root_id.clone(), root1.root_id.clone()]),
-    );
+    // Read-only sessions can export directly; no root grant or approval applies.
+    let session = admin
+        .admin_session_issue(&IssueSessionParams {
+            principal: PrincipalRef {
+                kind: PrincipalKind::Ai,
+                id: "readonly-export".to_string(),
+                display_name: None,
+            },
+            adapter: "mcp".to_string(),
+            client_name: None,
+            tier: Some(CapabilityTier::ReadOnly),
+            scope: Some(SessionScope {
+                library_id: library_id.clone(),
+            }),
+            ttl_seconds: Some(3600),
+            quota: None,
+        })
+        .expect("issue read-only session");
+    assert_eq!(session.session.tier, CapabilityTier::ReadOnly);
     assert_eq!(
-        session.session.scope.output_root_ids,
-        Some(sorted_ids.clone())
+        serde_json::to_value(&session.session.scope).unwrap(),
+        json!({"library_id": library_id})
     );
-    let session_id = session.session.session_id.clone();
     let mut data = ApiClient::connect_data(&workspace.runtime, session.token.clone()).unwrap();
-    let info = data.session_info().unwrap();
+
+    let invalid_targets = [
+        ("relative/path".to_string(), "not_absolute_or_missing"),
+        ("   ".to_string(), "not_absolute_or_missing"),
+        (
+            workspace
+                .out_roots
+                .join("missing-target")
+                .to_string_lossy()
+                .into_owned(),
+            "not_absolute_or_missing",
+        ),
+    ];
+    for (bad_target, reason) in invalid_targets {
+        let error = expect_api_error(admin.assets_export(
+            &export_params(Path::new(bad_target.as_str()), None, &asset_id),
+            None,
+        ));
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{bad_target}");
+        assert_eq!(error.details["field"], json!("target_dir"), "{bad_target}");
+        assert_eq!(error.details["reason"], json!(reason), "{bad_target}");
+    }
+    let empty_target =
+        expect_api_error(admin.assets_export(&export_params(Path::new(""), None, &asset_id), None));
+    assert_eq!(empty_target.code, ErrorCode::InvalidRequest);
+    assert_eq!(empty_target.details["field"], json!("target_dir"));
+    assert_eq!(empty_target.details["reason"], json!("invalid_value"));
+    let missing_target = expect_api_error(admin.call_value(
+        "assets.export",
+        json!({"items": [{"asset_id": asset_id}]}),
+        None,
+    ));
+    assert_eq!(missing_target.code, ErrorCode::InvalidRequest);
+    assert_eq!(missing_target.details["field"], json!("target_dir"));
+    assert_eq!(missing_target.details["reason"], json!("missing_field"));
+    let legacy_root = expect_api_error(admin.call_value(
+        "assets.export",
+        json!({
+            "root_id": uuid::Uuid::new_v4().to_string(),
+            "target_dir": out1_text,
+            "items": [{"asset_id": asset_id}]
+        }),
+        None,
+    ));
+    assert_eq!(legacy_root.code, ErrorCode::InvalidRequest);
+    assert_eq!(legacy_root.details["field"], json!("root_id"));
+    assert_eq!(legacy_root.details["reason"], json!("unknown_field"));
+
+    let file_path = workspace.out_roots.join("a-file");
+    fs::write(&file_path, b"x").unwrap();
+    let library_inside = workspace.library.join("inside-target");
+    fs::create_dir_all(&library_inside).unwrap();
+    let runtime_inside = workspace.runtime.join("inside-target");
+    fs::create_dir_all(&runtime_inside).unwrap();
+    let mut forbidden_targets = vec![
+        (
+            file_path.to_string_lossy().into_owned(),
+            "not_directory".to_string(),
+        ),
+        (
+            workspace.library.to_string_lossy().into_owned(),
+            "path_not_allowed".to_string(),
+        ),
+        (
+            library_inside.to_string_lossy().into_owned(),
+            "path_not_allowed".to_string(),
+        ),
+        (
+            workspace._tmp.path().to_string_lossy().into_owned(),
+            "path_not_allowed".to_string(),
+        ),
+        (
+            workspace.runtime.to_string_lossy().into_owned(),
+            "path_not_allowed".to_string(),
+        ),
+        (
+            runtime_inside.to_string_lossy().into_owned(),
+            "path_not_allowed".to_string(),
+        ),
+    ];
+    #[cfg(unix)]
+    {
+        let link = workspace.out_roots.join("target-link");
+        std::os::unix::fs::symlink(&out1, &link).unwrap();
+        forbidden_targets.push((
+            link.to_string_lossy().into_owned(),
+            "path_not_allowed".to_string(),
+        ));
+        forbidden_targets.push(("/".to_string(), "path_not_allowed".to_string()));
+    }
+    for (bad_target, reason) in forbidden_targets {
+        let error = expect_api_error(admin.assets_export(
+            &export_params(Path::new(bad_target.as_str()), None, &asset_id),
+            None,
+        ));
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{bad_target}");
+        assert_eq!(error.details["field"], json!("target_dir"), "{bad_target}");
+        assert_eq!(error.details["reason"], json!(reason), "{bad_target}");
+    }
+
+    // Relative path grammar and target parent/symlink checks.
+    for bad_dir in [
+        "../escape",
+        "a//b",
+        "/absolute",
+        "trailing/",
+        "bad:name",
+        ".shiori-internal",
+        ".SHIORI-upper",
+        "CON",
+        "nul.txt",
+        "Aux ",
+        "COM1.any",
+        "Trailing.",
+        "Trailing ",
+    ] {
+        let error = expect_api_error(
+            admin.assets_export(&export_params(&out1, Some(bad_dir), &asset_id), None),
+        );
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{bad_dir}");
+        assert_eq!(error.details["field"], json!("relative_dir"), "{bad_dir}");
+        assert_eq!(
+            error.details["reason"],
+            json!("invalid_relative_dir"),
+            "{bad_dir}"
+        );
+    }
+    let long_segment = "a".repeat(65);
+    let too_many_segments = vec!["a"; 17].join("/");
+    for bad_dir in [long_segment, too_many_segments] {
+        let error = expect_api_error(
+            admin.assets_export(&export_params(&out1, Some(&bad_dir), &asset_id), None),
+        );
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(error.details["field"], json!("relative_dir"));
+        assert_eq!(error.details["reason"], json!("invalid_relative_dir"));
+    }
+    let error = expect_api_error(admin.assets_export(
+        &export_params(&out1, Some("missing/child"), &asset_id),
+        None,
+    ));
+    assert_eq!(error.details["reason"], json!("parent_not_found"));
+    fs::write(out1.join("file.txt"), b"x").unwrap();
+    let error = expect_api_error(admin.assets_export(
+        &export_params(&out1, Some("file.txt/child"), &asset_id),
+        None,
+    ));
+    assert_eq!(error.details["reason"], json!("parent_not_directory"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&out2, out1.join("link-dir")).unwrap();
+        let error = expect_api_error(admin.assets_export(
+            &export_params(&out1, Some("link-dir/child"), &asset_id),
+            None,
+        ));
+        assert_eq!(error.details["reason"], json!("symlink_not_allowed"));
+    }
+
+    // Existing targets are never overwritten.
+    let existing = out1.join("existing-target");
+    fs::create_dir_all(&existing).unwrap();
+    fs::write(existing.join("marker.txt"), b"keep").unwrap();
+    let error = expect_api_error(admin.assets_export(
+        &export_params(&out1, Some("existing-target"), &asset_id),
+        None,
+    ));
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(error.details["reason"], json!("target_exists"));
+    assert_eq!(fs::read(existing.join("marker.txt")).unwrap(), b"keep");
+    assert!(!existing.join("manifest.json").exists());
+    fs::write(out1.join("existing-file"), b"keep-file").unwrap();
+    let error = expect_api_error(admin.assets_export(
+        &export_params(&out1, Some("existing-file"), &asset_id),
+        None,
+    ));
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(error.details["reason"], json!("target_exists"));
+    assert_eq!(fs::read(out1.join("existing-file")).unwrap(), b"keep-file");
+
+    // Duplicate delivery targets conflict while the target does not yet exist.
+    let readonly_params = export_params(&out1, Some("readonly-export"), &asset_id);
+    let submit = data
+        .assets_export(&readonly_params, Some("readonly-export-1"))
+        .expect("read-only session export submit");
+    assert_eq!(submit.status, JobStatus::Queued);
+    let expected_target = out1.join("readonly-export");
+    assert_eq!(PathBuf::from(&submit.target_path), expected_target);
+    assert_eq!(submit.processor.id, "shiori-export-frames");
+    assert_eq!(submit.items[0].version_id, version_id);
+    let submit_value = serde_json::to_value(&submit).unwrap();
+    assert!(submit_value.get("root_id").is_none());
+    assert!(submit_value.get("target_relative_path").is_none());
     assert_eq!(
-        info.session.unwrap().scope.output_root_ids,
-        Some(sorted_ids.clone())
+        PathBuf::from(submit_value["target_path"].as_str().unwrap()),
+        expected_target
     );
-
-    let listed = admin
-        .admin_output_root_list(&ListOutputRootsParams {
-            session_id: Some(session_id.clone()),
+    let duplicate = expect_api_error(admin.assets_export(&readonly_params, None));
+    assert_eq!(duplicate.code, ErrorCode::Conflict);
+    assert_eq!(duplicate.details["reason"], json!("target_exists"));
+    let job = wait_job(&mut admin, &submit.job_id);
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    let result = match job.result.expect("job result") {
+        JobResult::ExportAssets(result) => result,
+        other => panic!("unexpected job result {other:?}"),
+    };
+    assert!(!result.aborted);
+    assert_eq!(PathBuf::from(&result.target_path), expected_target);
+    assert_eq!(result.success_count, 1);
+    assert!(expected_target.join("manifest.json").is_file());
+    assert!(expected_target.join("items/0000/frames/f00.png").is_file());
+    let delivery = admin
+        .deliveries_get(&DeliveriesGetParams {
+            delivery_id: submit.delivery_id.clone(),
+            include_manifest: None,
         })
-        .unwrap();
+        .expect("delivery get");
+    assert_eq!(delivery.delivery.status, DeliveryStatus::Delivered);
     assert_eq!(
-        listed
-            .roots
-            .iter()
-            .map(|root| root.root_id.clone())
-            .collect::<Vec<_>>(),
-        sorted_ids
+        PathBuf::from(&delivery.delivery.target_path),
+        expected_target
     );
-    let all = admin
-        .admin_output_root_list(&ListOutputRootsParams { session_id: None })
-        .unwrap();
-    assert!(
-        all.roots
-            .iter()
-            .any(|root| root.root_id == replayed.root.root_id)
-    );
-    let error = expect_api_error(admin.admin_output_root_list(&ListOutputRootsParams {
-        session_id: Some(uuid::Uuid::new_v4().to_string()),
-    }));
-    assert_eq!(error.code, ErrorCode::NotFound);
-
-    let granted = admin
-        .admin_output_root_grant(
-            &OutputScopeParams {
-                session_id: session_id.clone(),
-                root_id: root1.root_id.clone(),
-            },
-            None,
-        )
-        .unwrap();
-    assert_eq!(granted.output_root_ids, sorted_ids);
-    // Already granted: idempotent success without extra audit/event.
-    let event_count_before = admin
-        .events_read(&EventsReadParams {
-            after_seq: Some(0),
-            limit: Some(500),
-        })
-        .unwrap()
-        .latest_seq;
-    admin
-        .admin_output_root_grant(
-            &OutputScopeParams {
-                session_id: session_id.clone(),
-                root_id: root1.root_id.clone(),
-            },
-            None,
-        )
-        .unwrap();
-    let event_count_after = admin
-        .events_read(&EventsReadParams {
-            after_seq: Some(0),
-            limit: Some(500),
-        })
-        .unwrap()
-        .latest_seq;
-    assert_eq!(event_count_before, event_count_after);
-
-    let revoked = admin
-        .admin_output_root_revoke(
-            &OutputScopeParams {
-                session_id: session_id.clone(),
-                root_id: root1.root_id.clone(),
-            },
-            None,
-        )
-        .unwrap();
-    assert_eq!(revoked.output_root_ids, vec![root2.root_id.clone()]);
-    admin
-        .admin_output_root_revoke(
-            &OutputScopeParams {
-                session_id: session_id.clone(),
-                root_id: root1.root_id.clone(),
-            },
-            None,
-        )
-        .unwrap();
-
-    let removed = admin
-        .admin_output_root_remove(
-            &RemoveOutputRootParams {
-                root_id: root2.root_id.clone(),
-            },
-            None,
-        )
-        .unwrap();
-    assert!(removed.removed);
-    assert!(
-        out2.is_dir(),
-        "removing a root must not delete its directory"
-    );
-    let listed = admin
-        .admin_output_root_list(&ListOutputRootsParams {
-            session_id: Some(session_id.clone()),
-        })
-        .unwrap();
-    assert!(listed.roots.is_empty());
-    let events = admin
-        .events_read(&EventsReadParams {
-            after_seq: Some(0),
-            limit: Some(500),
-        })
-        .unwrap()
-        .events;
-    let types: Vec<&str> = events
-        .iter()
-        .map(|event| event.event_type.as_str())
-        .collect();
-    assert!(types.contains(&"output_root.added"));
-    assert!(types.contains(&"output_root.removed"));
-    assert!(types.contains(&"session.output_scope_changed"));
-    let cascade = events.iter().find(|event| {
-        event.event_type == "session.output_scope_changed"
-            && event.data["action"] == json!("revoked")
-            && event.data["output_root_id"] == json!(root2.root_id)
-            && event.data["output_root_ids"] == json!([])
-    });
-    assert!(
-        cascade.is_some(),
-        "missing cascade revoke event: {events:?}"
-    );
-
-    let audit = admin
-        .admin_audit_read(&AuditReadParams {
-            command: Some("admin.output_root.add".to_string()),
-            ..AuditReadParams::default()
-        })
-        .unwrap();
-    assert!(!audit.events.is_empty());
-    let error =
-        expect_api_error(data.admin_output_root_list(&ListOutputRootsParams { session_id: None }));
-    assert_eq!(error.code, ErrorCode::CapabilityRequired);
-    assert_eq!(error.details["required_channel"], json!("admin"));
+    let delivery_value = serde_json::to_value(&delivery.delivery).unwrap();
+    assert!(delivery_value.get("root_id").is_none());
+    assert!(delivery_value.get("target_relative_path").is_none());
+    let deliveries = admin
+        .deliveries_list(&DeliveriesListParams::default())
+        .expect("deliveries list");
+    assert_eq!(deliveries.deliveries.len(), 1);
+    let error = expect_api_error(admin.call_value(
+        "deliveries.list",
+        json!({"root_id": uuid::Uuid::new_v4().to_string()}),
+        None,
+    ));
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.details["field"], json!("root_id"));
+    assert_eq!(error.details["reason"], json!("unknown_field"));
+    let _ = out2;
     proc.stop();
 }
 
@@ -699,16 +671,9 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     let (asset_id, version_id) = imported.get("A").unwrap().clone();
     let out1 = workspace.out_roots.join("export-out");
     fs::create_dir_all(&out1).unwrap();
-    let out2 = workspace.out_roots.join("export-out2");
-    fs::create_dir_all(&out2).unwrap();
-    let root1 = add_output_root(&mut admin, &out1, Some("exports"));
-    let root2 = add_output_root(&mut admin, &out2, None);
-    let session = issue_session(
-        &mut admin,
-        "export-user",
-        CapabilityTier::FullContentWrite,
-        Some(vec![root1.root_id.clone()]),
-    );
+    let out1 = fs::canonicalize(&out1).unwrap();
+    let out1_text = out1.to_string_lossy().into_owned();
+    let session = issue_session(&mut admin, "export-user", CapabilityTier::FullContentWrite);
     let mut data = ApiClient::connect_data(&workspace.runtime, session.token.clone()).unwrap();
     // Pause derived outbox consumption so unrelated background derivation does
     // not change index_generation during the export assertions.
@@ -718,7 +683,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     let generation_before = admin.server_info().unwrap().index_generation;
 
     let params = ExportParams {
-        root_id: None,
+        target_dir: out1_text.clone(),
         relative_dir: None,
         spec: None,
         items: vec![ExportItemRequest {
@@ -730,11 +695,8 @@ fn export_frames_source_files_manifest_limits_and_validation() {
         .assets_export(&params, Some("export-frames-1"))
         .expect("submit frames export");
     assert_eq!(submit.status, JobStatus::Queued);
-    assert_eq!(submit.root_id, root1.root_id);
-    assert_eq!(
-        submit.target_relative_path,
-        format!("shiori-export-{}", submit.delivery_id)
-    );
+    let expected_default = out1.join(format!("shiori-export-{}", submit.delivery_id));
+    assert_eq!(PathBuf::from(&submit.target_path), expected_default);
     assert_eq!(submit.processor.id, "shiori-export-frames");
     assert_eq!(submit.processor.version, "1");
     assert_eq!(submit.items.len(), 1);
@@ -743,11 +705,9 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     assert_eq!(submit.items[0].asset_class, AssetClass::FrameSequence);
     assert_eq!(submit.items[0].output_count, 7);
     assert_eq!(submit.items[0].output_bytes, None);
-    assert!(
-        !serde_json::to_string(&submit)
-            .unwrap()
-            .contains(&root1.path)
-    );
+    let submit_value = serde_json::to_value(&submit).unwrap();
+    assert!(submit_value.get("root_id").is_none());
+    assert!(submit_value.get("target_relative_path").is_none());
     assert_eq!(
         admin.server_info().unwrap().index_generation,
         generation_before
@@ -777,8 +737,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     };
     assert!(!result.aborted);
     assert_eq!(result.delivery_id, submit.delivery_id);
-    assert_eq!(result.root_id, root1.root_id);
-    assert_eq!(result.target_relative_path, submit.target_relative_path);
+    assert_eq!(PathBuf::from(&result.target_path), expected_default);
     assert_eq!(result.success_count, 1);
     assert_eq!(result.failure_count, 0);
     assert_eq!(result.items.len(), 1);
@@ -800,7 +759,10 @@ fn export_frames_source_files_manifest_limits_and_validation() {
         .expect("delivery get");
     assert_eq!(delivery.delivery.status, DeliveryStatus::Delivered);
     assert_eq!(delivery.delivery.job_id, submit.job_id);
-    assert_eq!(delivery.delivery.root_id, root1.root_id);
+    assert_eq!(
+        PathBuf::from(&delivery.delivery.target_path),
+        expected_default
+    );
     assert_eq!(delivery.delivery.item_count, 1);
     assert_eq!(delivery.delivery.output_count, 7);
     assert_eq!(delivery.delivery.total_bytes, result.items[0].output_bytes);
@@ -816,11 +778,9 @@ fn export_frames_source_files_manifest_limits_and_validation() {
         delivery.delivery.manifest_size_bytes,
         Some(result.manifest_size_bytes)
     );
-    assert!(
-        !serde_json::to_string(&delivery)
-            .unwrap()
-            .contains(&root1.path)
-    );
+    let delivery_value = serde_json::to_value(&delivery.delivery).unwrap();
+    assert!(delivery_value.get("root_id").is_none());
+    assert!(delivery_value.get("target_relative_path").is_none());
     let manifest_json = delivery.manifest_json.clone().expect("manifest_json");
     assert!(!manifest_json.contains('\n'));
     assert!(manifest_json.starts_with("{\"items\":["));
@@ -902,7 +862,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
         assert_eq!(output["source_file"], json!({"role": "primary"}));
     }
 
-    let target = out1.join(&submit.target_relative_path);
+    let target = PathBuf::from(&submit.target_path);
     let manifest_bytes = fs::read(target.join("manifest.json")).unwrap();
     assert_eq!(String::from_utf8(manifest_bytes).unwrap(), manifest_json);
     assert_eq!(sha256_hex(&manifest_json), result.manifest_sha256);
@@ -930,7 +890,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     let all_submit = data
         .assets_export(
             &ExportParams {
-                root_id: None,
+                target_dir: out1_text.clone(),
                 relative_dir: Some("all-frames".to_string()),
                 spec: Some(export_spec(
                     ExportMode::Frames,
@@ -978,7 +938,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     let subset = data
         .assets_export(
             &ExportParams {
-                root_id: None,
+                target_dir: out1_text.clone(),
                 relative_dir: Some("subset".to_string()),
                 spec: Some(export_spec(
                     ExportMode::Frames,
@@ -1033,7 +993,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     let source_submit = data
         .assets_export(
             &ExportParams {
-                root_id: None,
+                target_dir: out1_text.clone(),
                 relative_dir: Some("source-copy".to_string()),
                 spec: Some(export_spec(ExportMode::SourceFiles, None)),
                 items: vec![ExportItemRequest {
@@ -1091,7 +1051,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     // Target collision is rejected without creating another job or delivery.
     let error = expect_api_error(data.assets_export(
         &ExportParams {
-            root_id: None,
+            target_dir: out1_text.clone(),
             relative_dir: Some("source-copy".to_string()),
             spec: Some(export_spec(ExportMode::SourceFiles, None)),
             items: vec![ExportItemRequest {
@@ -1106,7 +1066,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     fs::create_dir_all(out1.join("manual-dir")).unwrap();
     let error = expect_api_error(data.assets_export(
         &ExportParams {
-            root_id: None,
+            target_dir: out1_text.clone(),
             relative_dir: Some("manual-dir".to_string()),
             spec: None,
             items: vec![ExportItemRequest {
@@ -1136,7 +1096,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     ] {
         let error = expect_api_error(data.assets_export(
             &ExportParams {
-                root_id: None,
+                target_dir: out1_text.clone(),
                 relative_dir: Some(bad_dir.to_string()),
                 spec: None,
                 items: vec![ExportItemRequest {
@@ -1159,7 +1119,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     for bad_dir in [long_segment, too_many_segments] {
         let error = expect_api_error(data.assets_export(
             &ExportParams {
-                root_id: None,
+                target_dir: out1_text.clone(),
                 relative_dir: Some(bad_dir.clone()),
                 spec: None,
                 items: vec![ExportItemRequest {
@@ -1175,7 +1135,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     }
     let error = expect_api_error(data.assets_export(
         &ExportParams {
-            root_id: None,
+            target_dir: out1_text.clone(),
             relative_dir: Some("missing/child".to_string()),
             spec: None,
             items: vec![ExportItemRequest {
@@ -1189,7 +1149,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     fs::write(out1.join("file.txt"), b"x").unwrap();
     let error = expect_api_error(data.assets_export(
         &ExportParams {
-            root_id: None,
+            target_dir: out1_text.clone(),
             relative_dir: Some("file.txt/child".to_string()),
             spec: None,
             items: vec![ExportItemRequest {
@@ -1202,10 +1162,10 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     assert_eq!(error.details["reason"], json!("parent_not_directory"));
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(&out2, out1.join("link-dir")).unwrap();
+        std::os::unix::fs::symlink(&out1, out1.join("link-dir")).unwrap();
         let error = expect_api_error(data.assets_export(
             &ExportParams {
-                root_id: None,
+                target_dir: out1_text.clone(),
                 relative_dir: Some("link-dir/child".to_string()),
                 spec: None,
                 items: vec![ExportItemRequest {
@@ -1222,6 +1182,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     let error = expect_api_error(data.call_value(
         "assets.export",
         json!({
+            "target_dir": out1_text.clone(),
             "spec": {"format": "jpeg"},
             "items": [{"asset_id": asset_id}]
         }),
@@ -1232,6 +1193,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     let error = expect_api_error(data.call_value(
         "assets.export",
         json!({
+            "target_dir": out1_text.clone(),
             "spec": {"mode": "video"},
             "items": [{"asset_id": asset_id}]
         }),
@@ -1242,6 +1204,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     let error = expect_api_error(data.call_value(
         "assets.export",
         json!({
+            "target_dir": out1_text.clone(),
             "spec": {"mode": "source_files", "selection": {}},
             "items": [{"asset_id": asset_id}]
         }),
@@ -1284,6 +1247,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
         let error = expect_api_error(data.call_value(
             "assets.export",
             json!({
+                "target_dir": out1_text.clone(),
                 "spec": {"mode": "frames", "selection": selection},
                 "items": [{"asset_id": asset_id}]
             }),
@@ -1304,6 +1268,7 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     let error = expect_api_error(data.call_value(
         "assets.export",
         json!({
+            "target_dir": out1_text.clone(),
             "spec": {
                 "mode": "frames",
                 "selection": {"scope": "frames", "frame_keys": too_many_frames}
@@ -1322,82 +1287,13 @@ fn export_frames_source_files_manifest_limits_and_validation() {
     let error = expect_api_error(data.call_value(
         "assets.export",
         json!({
+            "target_dir": out1_text.clone(),
             "items": [{"asset_id": "018f4c2a-0000-7000-8000-000000000099"}]
         }),
         None,
     ));
     assert_eq!(error.code, ErrorCode::NotFound);
     assert_eq!(error.details["item_index"], json!(0));
-
-    // Root selection errors.
-    let ungranted = issue_session(
-        &mut admin,
-        "ungranted",
-        CapabilityTier::FullContentWrite,
-        None,
-    );
-    let mut ungranted_client =
-        ApiClient::connect_data(&workspace.runtime, ungranted.token.clone()).unwrap();
-    let error = expect_api_error(ungranted_client.assets_export(&params, None));
-    assert_eq!(error.code, ErrorCode::OutOfScope);
-    assert_eq!(error.details["reason"], json!("output_root_not_granted"));
-    let mut with_root = params.clone();
-    with_root.root_id = Some(root1.root_id.clone());
-    let error = expect_api_error(ungranted_client.assets_export(&with_root, None));
-    assert_eq!(error.code, ErrorCode::OutOfScope);
-    assert_eq!(error.details["reason"], json!("output_root_not_granted"));
-    let mut unknown_root = params.clone();
-    unknown_root.root_id = Some(uuid::Uuid::new_v4().to_string());
-    let error = expect_api_error(ungranted_client.assets_export(&unknown_root, None));
-    assert_eq!(error.code, ErrorCode::OutOfScope);
-    assert_eq!(error.details["reason"], json!("output_root_not_authorized"));
-
-    let two_roots = issue_session(
-        &mut admin,
-        "two-roots",
-        CapabilityTier::FullContentWrite,
-        Some(vec![root1.root_id.clone(), root2.root_id.clone()]),
-    );
-    let mut two_client =
-        ApiClient::connect_data(&workspace.runtime, two_roots.token.clone()).unwrap();
-    let error = expect_api_error(two_client.assets_export(&params, None));
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
-    assert_eq!(error.details["reason"], json!("root_id_required"));
-    let mut available = vec![
-        (root1.added_at.clone(), root1.root_id.clone()),
-        (root2.added_at.clone(), root2.root_id.clone()),
-    ];
-    available.sort();
-    let available_ids: Vec<String> = available.into_iter().map(|(_, id)| id).collect();
-    assert_eq!(error.details["available_root_ids"], json!(available_ids));
-    let error = expect_api_error(admin.assets_export(
-        &ExportParams {
-            root_id: None,
-            relative_dir: None,
-            spec: None,
-            items: vec![ExportItemRequest {
-                asset_id: asset_id.clone(),
-                version_id: None,
-            }],
-        },
-        None,
-    ));
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
-    assert_eq!(error.details["reason"], json!("root_id_required"));
-    let error = expect_api_error(admin.assets_export(
-        &ExportParams {
-            root_id: Some(uuid::Uuid::new_v4().to_string()),
-            relative_dir: None,
-            spec: None,
-            items: vec![ExportItemRequest {
-                asset_id: asset_id.clone(),
-                version_id: None,
-            }],
-        },
-        None,
-    ));
-    assert_eq!(error.code, ErrorCode::OutOfScope);
-    assert_eq!(error.details["reason"], json!("output_root_not_authorized"));
 
     // Trashed assets are rejected per item.
     admin
@@ -1441,6 +1337,39 @@ fn export_frames_source_files_manifest_limits_and_validation() {
         })
         .unwrap();
     assert!(!export_audit.events.is_empty());
+    let delivery_resource = format!("delivery:{}", submit.delivery_id);
+    let export_audit_event = export_audit
+        .events
+        .iter()
+        .find(|event| event.resource.as_deref() == Some(delivery_resource.as_str()))
+        .expect("submit audit event");
+    assert_eq!(
+        PathBuf::from(export_audit_event.detail["target_path"].as_str().unwrap()),
+        expected_default
+    );
+    assert!(export_audit_event.detail.get("root_id").is_none());
+    assert!(
+        export_audit_event
+            .detail
+            .get("target_relative_path")
+            .is_none()
+    );
+    let publish_audit_event = audit
+        .events
+        .iter()
+        .find(|event| event.detail["delivery_id"] == json!(submit.delivery_id))
+        .expect("publish audit event");
+    assert_eq!(
+        PathBuf::from(publish_audit_event.detail["target_path"].as_str().unwrap()),
+        expected_default
+    );
+    assert!(publish_audit_event.detail.get("root_id").is_none());
+    assert!(
+        publish_audit_event
+            .detail
+            .get("target_relative_path")
+            .is_none()
+    );
     let events = admin
         .events_read(&EventsReadParams {
             after_seq: Some(0),
@@ -1448,31 +1377,34 @@ fn export_frames_source_files_manifest_limits_and_validation() {
         })
         .unwrap()
         .events;
-    assert!(
-        events
-            .iter()
-            .any(|event| event.event_type == "export.delivered"
+    let delivered_event = events
+        .iter()
+        .find(|event| {
+            event.event_type == "export.delivered"
                 && event.data["delivery_id"] == json!(submit.delivery_id)
-                && event.data["manifest_sha256"] == json!(result.manifest_sha256)
-                && event.data["output_count"] == json!(7))
+        })
+        .expect("export.delivered event");
+    assert_eq!(
+        delivered_event.data["manifest_sha256"],
+        json!(result.manifest_sha256)
     );
-
-    let _ = &root2;
+    assert_eq!(delivered_event.data["output_count"], json!(7));
+    assert_eq!(
+        PathBuf::from(delivered_event.data["target_path"].as_str().unwrap()),
+        expected_default
+    );
+    assert!(delivered_event.data.get("root_id").is_none());
+    assert!(delivered_event.data.get("target_relative_path").is_none());
     proc.stop();
 }
 
-fn prepare_sample_a(
-    ws: &Workspace,
-    admin: &mut ApiClient,
-    out_name: &str,
-) -> (String, String, PathBuf) {
+fn prepare_sample_a(ws: &Workspace, admin: &mut ApiClient, out_name: &str) -> (String, PathBuf) {
     let import_root = add_import_root(admin, &ws.samples_root);
     let imported = import_samples(admin, &import_root, &[SampleCode::A]);
     let (asset_id, _version_id) = imported.get("A").unwrap().clone();
     let out_dir = ws.out_roots.join(out_name);
     fs::create_dir_all(&out_dir).unwrap();
-    let root = add_output_root(admin, &out_dir, None);
-    (asset_id, root.root_id, fs::canonicalize(&out_dir).unwrap())
+    (asset_id, fs::canonicalize(&out_dir).unwrap())
 }
 
 fn delivery_status_db(
@@ -1505,20 +1437,9 @@ fn export_crash_after_rename_recovers_delivery_and_detects_target_mismatch() {
             ),
         ],
     );
-    let (asset_id, root_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "recover-rename");
+    let (asset_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "recover-rename");
     let submit = admin
-        .assets_export(
-            &ExportParams {
-                root_id: Some(root_id.clone()),
-                relative_dir: Some("published".to_string()),
-                spec: None,
-                items: vec![ExportItemRequest {
-                    asset_id: asset_id.clone(),
-                    version_id: None,
-                }],
-            },
-            None,
-        )
+        .assets_export(&export_params(&out_dir, Some("published"), &asset_id), None)
         .expect("submit");
     let mut proc = proc;
     assert!(
@@ -1543,6 +1464,7 @@ fn export_crash_after_rename_recovers_delivery_and_detects_target_mismatch() {
         other => panic!("unexpected result {other:?}"),
     };
     assert!(!result.aborted);
+    assert_eq!(PathBuf::from(&result.target_path), target);
     assert_eq!(result.manifest_sha256, manifest_sha);
     assert_eq!(result.manifest_size_bytes as usize, manifest_bytes.len());
     let delivery = admin
@@ -1552,6 +1474,7 @@ fn export_crash_after_rename_recovers_delivery_and_detects_target_mismatch() {
         })
         .unwrap();
     assert_eq!(delivery.delivery.status, DeliveryStatus::Delivered);
+    assert_eq!(PathBuf::from(&delivery.delivery.target_path), target);
     assert_eq!(
         delivery.delivery.manifest_sha256.as_deref(),
         Some(manifest_sha.as_str())
@@ -1578,20 +1501,9 @@ fn export_crash_after_rename_recovers_delivery_and_detects_target_mismatch() {
             ),
         ],
     );
-    let (asset_id, root_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "tamper-target");
+    let (asset_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "tamper-target");
     let submit = admin
-        .assets_export(
-            &ExportParams {
-                root_id: Some(root_id),
-                relative_dir: Some("tampered".to_string()),
-                spec: None,
-                items: vec![ExportItemRequest {
-                    asset_id,
-                    version_id: None,
-                }],
-            },
-            None,
-        )
+        .assets_export(&export_params(&out_dir, Some("tampered"), &asset_id), None)
         .expect("submit");
     let mut proc = proc;
     assert!(
@@ -1649,18 +1561,25 @@ fn export_crash_after_rename_recovers_delivery_and_detects_target_mismatch() {
         })
         .unwrap()
         .events;
-    assert!(
-        events
-            .iter()
-            .any(|event| event.event_type == "export.failed"
+    let failed_event = events
+        .iter()
+        .find(|event| {
+            event.event_type == "export.failed"
                 && event.data["delivery_id"] == json!(submit.delivery_id)
-                && event.data["reason"] == json!("target_mismatch"))
+        })
+        .expect("export.failed event");
+    assert_eq!(failed_event.data["reason"], json!("target_mismatch"));
+    assert_eq!(
+        PathBuf::from(failed_event.data["target_path"].as_str().unwrap()),
+        target
     );
+    assert!(failed_event.data.get("root_id").is_none());
+    assert!(failed_event.data.get("target_relative_path").is_none());
     proc.stop();
 }
 
 #[test]
-fn export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version() {
+fn export_crash_before_rename_rebuilds_and_rechecks_permissions_target_and_version() {
     // 1. Staging crash with target absent rebuilds on restart.
     let workspace = make_workspace();
     let (proc, mut admin) = CoreProc::start_env(
@@ -1675,20 +1594,9 @@ fn export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version
             ),
         ],
     );
-    let (asset_id, root_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "rebuild");
+    let (asset_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "rebuild");
     let submit = admin
-        .assets_export(
-            &ExportParams {
-                root_id: Some(root_id),
-                relative_dir: Some("rebuilt".to_string()),
-                spec: None,
-                items: vec![ExportItemRequest {
-                    asset_id,
-                    version_id: None,
-                }],
-            },
-            None,
-        )
+        .assets_export(&export_params(&out_dir, Some("rebuilt"), &asset_id), None)
         .expect("submit");
     let mut proc = proc;
     assert!(proc.wait_exit(Duration::from_secs(10)).is_some());
@@ -1703,6 +1611,7 @@ fn export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version
     let job = wait_job(&mut admin, &submit.job_id);
     assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
     assert!(target.join("manifest.json").is_file());
+    assert_eq!(PathBuf::from(&submit.target_path), target);
     assert!(!staging.exists());
     let derived = workspace
         .library
@@ -1725,25 +1634,16 @@ fn export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version
             ),
         ],
     );
-    let (asset_id, root_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "revoked");
+    let (asset_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "revoked");
     let session = issue_session(
         &mut admin,
         "revoked-export",
         CapabilityTier::FullContentWrite,
-        Some(vec![root_id.clone()]),
     );
     let mut data = ApiClient::connect_data(&workspace.runtime, session.token.clone()).unwrap();
     let submit = data
         .assets_export(
-            &ExportParams {
-                root_id: None,
-                relative_dir: Some("revoked-target".to_string()),
-                spec: None,
-                items: vec![ExportItemRequest {
-                    asset_id,
-                    version_id: None,
-                }],
-            },
+            &export_params(&out_dir, Some("revoked-target"), &asset_id),
             None,
         )
         .expect("submit");
@@ -1778,6 +1678,10 @@ fn export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version
         .unwrap();
     assert_eq!(delivery.delivery.status, DeliveryStatus::Failed);
     assert_eq!(
+        PathBuf::from(&delivery.delivery.target_path),
+        out_dir.join("revoked-target")
+    );
+    assert_eq!(
         delivery.delivery.error.unwrap().details["reason"],
         json!("session_revoked")
     );
@@ -1797,18 +1701,10 @@ fn export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version
             ),
         ],
     );
-    let (asset_id, root_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "version-change");
+    let (asset_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "version-change");
     let submit = admin
         .assets_export(
-            &ExportParams {
-                root_id: Some(root_id),
-                relative_dir: Some("stale-target".to_string()),
-                spec: None,
-                items: vec![ExportItemRequest {
-                    asset_id: asset_id.clone(),
-                    version_id: None,
-                }],
-            },
+            &export_params(&out_dir, Some("stale-target"), &asset_id),
             None,
         )
         .expect("submit");
@@ -1847,7 +1743,7 @@ fn export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version
     );
     proc.stop();
 
-    // 4. A replaced output root fails before publishing anything.
+    // 4. A replaced target parent fails with target_changed before publishing.
     let workspace = make_workspace();
     let (proc, mut admin) = CoreProc::start_env(
         &workspace.library,
@@ -1861,18 +1757,10 @@ fn export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version
             ),
         ],
     );
-    let (asset_id, root_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "changed-root");
+    let (asset_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "changed-target");
     let submit = admin
         .assets_export(
-            &ExportParams {
-                root_id: Some(root_id),
-                relative_dir: Some("changed-target".to_string()),
-                spec: None,
-                items: vec![ExportItemRequest {
-                    asset_id,
-                    version_id: None,
-                }],
-            },
+            &export_params(&out_dir, Some("changed-target"), &asset_id),
             None,
         )
         .expect("submit");
@@ -1885,7 +1773,7 @@ fn export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version
     let job = wait_job(&mut admin, &submit.job_id);
     assert_eq!(job.status, JobStatus::Failed, "{job:?}");
     let error = job.error.expect("job error");
-    assert_eq!(error.details["reason"], json!("output_root_changed"));
+    assert_eq!(error.details["reason"], json!("target_changed"));
     assert!(!moved.join("changed-target").exists());
     let delivery = admin
         .deliveries_get(&DeliveriesGetParams {
@@ -1896,30 +1784,204 @@ fn export_crash_before_rename_rebuilds_and_rechecks_permissions_root_and_version
     assert_eq!(delivery.delivery.status, DeliveryStatus::Failed);
     assert_eq!(
         delivery.delivery.error.unwrap().details["reason"],
-        json!("output_root_changed")
+        json!("target_changed")
     );
     proc.stop();
+
+    // 5. A target that appears before publish fails target_exists untouched.
+    let workspace = make_workspace();
+    let (proc, mut admin) = CoreProc::start_env(
+        &workspace.library,
+        &workspace.runtime,
+        &workspace.log,
+        &[
+            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+            ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "500"),
+        ],
+    );
+    let (asset_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "appeared");
+    let submit = admin
+        .assets_export(
+            &export_params(&out_dir, Some("appeared-target"), &asset_id),
+            None,
+        )
+        .expect("submit");
+    let appeared = out_dir.join("appeared-target");
+    fs::create_dir_all(&appeared).unwrap();
+    fs::write(appeared.join("marker.txt"), b"keep").unwrap();
+    let job = wait_job(&mut admin, &submit.job_id);
+    assert_eq!(job.status, JobStatus::Failed, "{job:?}");
+    let error = job.error.expect("job error");
+    assert_eq!(error.details["reason"], json!("target_exists"));
+    assert_eq!(fs::read(appeared.join("marker.txt")).unwrap(), b"keep");
+    assert!(!appeared.join("manifest.json").exists());
+    assert!(
+        !out_dir
+            .join(format!(".shiori-export-{}.tmp", submit.delivery_id))
+            .exists()
+    );
+    let delivery = admin
+        .deliveries_get(&DeliveriesGetParams {
+            delivery_id: submit.delivery_id,
+            include_manifest: None,
+        })
+        .unwrap();
+    assert_eq!(delivery.delivery.status, DeliveryStatus::Failed);
+    assert_eq!(
+        delivery.delivery.error.unwrap().details["reason"],
+        json!("target_exists")
+    );
+    proc.stop();
+
+    // 6. An expired session fails before publish.
+    let workspace = make_workspace();
+    let (proc, mut admin) = CoreProc::start_env(
+        &workspace.library,
+        &workspace.runtime,
+        &workspace.log,
+        &[
+            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+            (
+                "SHIORI_TEST_FAULT_POINTS",
+                "export.after_staging_before_rename",
+            ),
+        ],
+    );
+    let (asset_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "expired");
+    let session = issue_session(
+        &mut admin,
+        "expired-export",
+        CapabilityTier::FullContentWrite,
+    );
+    let mut data = ApiClient::connect_data(&workspace.runtime, session.token.clone()).unwrap();
+    let submit = data
+        .assets_export(
+            &export_params(&out_dir, Some("expired-target"), &asset_id),
+            None,
+        )
+        .expect("submit");
+    let mut proc = proc;
+    assert!(proc.wait_exit(Duration::from_secs(10)).is_some());
+    drop(data);
+    {
+        let db = open_db(&workspace.library);
+        db.execute(
+            "UPDATE sessions SET expires_epoch = 0, expires_at = '2000-01-01T00:00:00Z'
+             WHERE session_id = ?1",
+            rusqlite::params![session.session.session_id],
+        )
+        .unwrap();
+    }
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let job = wait_job(&mut admin, &submit.job_id);
+    assert_eq!(job.status, JobStatus::Failed, "{job:?}");
+    let error = job.error.expect("job error");
+    assert_eq!(error.details["reason"], json!("session_expired"));
+    assert!(!out_dir.join("expired-target").exists());
+    assert!(
+        !out_dir
+            .join(format!(".shiori-export-{}.tmp", submit.delivery_id))
+            .exists()
+    );
+    let delivery = admin
+        .deliveries_get(&DeliveriesGetParams {
+            delivery_id: submit.delivery_id,
+            include_manifest: None,
+        })
+        .unwrap();
+    assert_eq!(delivery.delivery.status, DeliveryStatus::Failed);
+    assert_eq!(
+        delivery.delivery.error.unwrap().details["reason"],
+        json!("session_expired")
+    );
+    proc.stop();
+
+    // 7. A target redirected into the library or runtime fails target_not_allowed.
+    for (label, inside_library) in [("library", true), ("runtime", false)] {
+        let workspace = make_workspace();
+        let (proc, mut admin) = CoreProc::start_env(
+            &workspace.library,
+            &workspace.runtime,
+            &workspace.log,
+            &[
+                ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+                (
+                    "SHIORI_TEST_FAULT_POINTS",
+                    "export.after_staging_before_rename",
+                ),
+            ],
+        );
+        let (asset_id, out_dir) = prepare_sample_a(&workspace, &mut admin, label);
+        let submit = admin
+            .assets_export(
+                &export_params(&out_dir, Some("redirected-target"), &asset_id),
+                None,
+            )
+            .expect("submit");
+        let mut proc = proc;
+        assert!(proc.wait_exit(Duration::from_secs(10)).is_some());
+        let forbidden_target = if inside_library {
+            workspace.library.join("redirected-target")
+        } else {
+            workspace.runtime.join("redirected-target")
+        };
+        {
+            let db = open_db(&workspace.library);
+            db.execute(
+                "UPDATE export_deliveries SET target_path = ?1, target_relative_path = ?1
+                 WHERE delivery_id = ?2",
+                rusqlite::params![forbidden_target.to_string_lossy(), submit.delivery_id],
+            )
+            .unwrap();
+        }
+        let (proc, mut admin) =
+            CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+        let job = wait_job(&mut admin, &submit.job_id);
+        assert_eq!(job.status, JobStatus::Failed, "{label}: {job:?}");
+        let error = job.error.expect("job error");
+        assert_eq!(
+            error.details["reason"],
+            json!("target_not_allowed"),
+            "{label}"
+        );
+        assert!(!forbidden_target.exists(), "{label}");
+        let delivery = admin
+            .deliveries_get(&DeliveriesGetParams {
+                delivery_id: submit.delivery_id,
+                include_manifest: None,
+            })
+            .unwrap();
+        assert_eq!(delivery.delivery.status, DeliveryStatus::Failed);
+        assert_eq!(
+            PathBuf::from(&delivery.delivery.target_path),
+            forbidden_target
+        );
+        assert_eq!(
+            delivery.delivery.error.unwrap().details["reason"],
+            json!("target_not_allowed"),
+            "{label}"
+        );
+        proc.stop();
+    }
 }
 
 fn prepare_pair_export(
     workspace: &Workspace,
     admin: &mut ApiClient,
     out_name: &str,
-) -> (String, String, String, PathBuf) {
+) -> (String, String, PathBuf) {
     let import_root = add_import_root(admin, &workspace.samples_root);
     let imported = import_samples(admin, &import_root, &[SampleCode::A, SampleCode::C]);
     let asset_a = imported.get("A").unwrap().0.clone();
     let asset_c = imported.get("C").unwrap().0.clone();
     let out_dir = workspace.out_roots.join(out_name);
     fs::create_dir_all(&out_dir).unwrap();
-    let root = add_output_root(admin, &out_dir, None);
-    let out_dir = fs::canonicalize(&out_dir).unwrap();
-    (asset_a, asset_c, root.root_id, out_dir)
+    (asset_a, asset_c, fs::canonicalize(&out_dir).unwrap())
 }
 
-fn pair_export_params(asset_a: &str, asset_c: &str, root_id: &str) -> ExportParams {
+fn pair_export_params(asset_a: &str, asset_c: &str, target_dir: &Path) -> ExportParams {
     ExportParams {
-        root_id: Some(root_id.to_string()),
+        target_dir: target_dir.to_string_lossy().into_owned(),
         relative_dir: Some("delivery".to_string()),
         spec: None,
         items: vec![
@@ -1999,10 +2061,9 @@ fn export_stage_verification_failures_record_item_errors_and_publish_nothing() {
             ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "400"),
         ],
     );
-    let (asset_a, asset_c, root_id, out_dir) =
-        prepare_pair_export(&workspace, &mut admin, "tamper-stage");
+    let (asset_a, asset_c, out_dir) = prepare_pair_export(&workspace, &mut admin, "tamper-stage");
     let submit = admin
-        .assets_export(&pair_export_params(&asset_a, &asset_c, &root_id), None)
+        .assets_export(&pair_export_params(&asset_a, &asset_c, &out_dir), None)
         .expect("submit");
     let derived = workspace
         .library
@@ -2080,10 +2141,9 @@ fn export_stage_verification_failures_record_item_errors_and_publish_nothing() {
             ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "400"),
         ],
     );
-    let (asset_a, asset_c, root_id, out_dir) =
-        prepare_pair_export(&workspace, &mut admin, "missing-stage");
+    let (asset_a, asset_c, out_dir) = prepare_pair_export(&workspace, &mut admin, "missing-stage");
     let submit = admin
-        .assets_export(&pair_export_params(&asset_a, &asset_c, &root_id), None)
+        .assets_export(&pair_export_params(&asset_a, &asset_c, &out_dir), None)
         .expect("submit");
     let derived = workspace
         .library
@@ -2141,10 +2201,10 @@ fn export_stage_verification_failures_record_item_errors_and_publish_nothing() {
             ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "400"),
         ],
     );
-    let (asset_a, asset_c, root_id, out_dir) =
+    let (asset_a, asset_c, out_dir) =
         prepare_pair_export(&workspace, &mut admin, "transient-stage");
     let submit = admin
-        .assets_export(&pair_export_params(&asset_a, &asset_c, &root_id), None)
+        .assets_export(&pair_export_params(&asset_a, &asset_c, &out_dir), None)
         .expect("submit");
     let derived = workspace
         .library
@@ -2221,7 +2281,7 @@ fn prepare_quad_export(
     workspace: &Workspace,
     admin: &mut ApiClient,
     out_name: &str,
-) -> (Vec<String>, String, PathBuf) {
+) -> (Vec<String>, PathBuf) {
     let import_root = add_import_root(admin, &workspace.samples_root);
     let plan = admin
         .assets_import_plan(
@@ -2258,9 +2318,7 @@ fn prepare_quad_export(
     assert_eq!(asset_ids.len(), 4);
     let out_dir = workspace.out_roots.join(out_name);
     fs::create_dir_all(&out_dir).unwrap();
-    let root = add_output_root(admin, &out_dir, None);
-    let out_dir = fs::canonicalize(&out_dir).unwrap();
-    (asset_ids, root.root_id, out_dir)
+    (asset_ids, fs::canonicalize(&out_dir).unwrap())
 }
 
 #[test]
@@ -2276,10 +2334,10 @@ fn export_stage_verification_reports_every_invalid_item() {
                 ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "400"),
             ],
         );
-        let (asset_ids, root_id, out_dir) =
+        let (asset_ids, out_dir) =
             prepare_quad_export(&workspace, &mut admin, &format!("batch-{scenario}"));
         let params = ExportParams {
-            root_id: Some(root_id),
+            target_dir: out_dir.to_string_lossy().into_owned(),
             relative_dir: Some("delivery".to_string()),
             spec: None,
             items: asset_ids
@@ -2442,23 +2500,11 @@ fn export_processor_timeout_aborts_without_publishing() {
             ("SHIORI_TEST_EXPORT_PROCESSOR_TIMEOUT_MS", "150"),
         ],
     );
-    let (asset_id, root_id, out_dir) =
-        prepare_sample_a(&workspace, &mut admin, "processor-timeout");
+    let (asset_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "processor-timeout");
     let marker = out_dir.join("before.txt");
     fs::write(&marker, b"unchanged").unwrap();
     let submit = admin
-        .assets_export(
-            &ExportParams {
-                root_id: Some(root_id),
-                relative_dir: Some("timed-out".to_string()),
-                spec: None,
-                items: vec![ExportItemRequest {
-                    asset_id: asset_id.clone(),
-                    version_id: None,
-                }],
-            },
-            None,
-        )
+        .assets_export(&export_params(&out_dir, Some("timed-out"), &asset_id), None)
         .expect("submit");
     let job = wait_job(&mut admin, &submit.job_id);
     assert_eq!(job.status, JobStatus::Failed, "{job:?}");
@@ -2536,14 +2582,14 @@ fn export_processor_timeout_budget_persists_across_retries() {
                 ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "200"),
             ],
         );
-        let (asset_a, asset_c, root_id, out_dir) = prepare_pair_export(
+        let (asset_a, asset_c, out_dir) = prepare_pair_export(
             &workspace,
             &mut admin,
             &format!("retry-budget-{timeout_ms}"),
         );
         let marker = out_dir.join("before.txt");
         fs::write(&marker, b"original").unwrap();
-        let mut params = pair_export_params(&asset_a, &asset_c, &root_id);
+        let mut params = pair_export_params(&asset_a, &asset_c, &out_dir);
         params.spec = Some(export_spec(ExportMode::SourceFiles, None));
         let submit = admin.assets_export(&params, None).expect("submit");
         let derived = workspace
@@ -3471,20 +3517,9 @@ fn save_as_validation_errors_and_delivery_source() {
     // A delivered export item can be recorded as the save-as source.
     let out_dir = workspace.out_roots.join("save-source");
     fs::create_dir_all(&out_dir).unwrap();
-    let output_root = add_output_root(&mut admin, &out_dir, None);
+    let out_dir = fs::canonicalize(&out_dir).unwrap();
     let export_submit = admin
-        .assets_export(
-            &ExportParams {
-                root_id: Some(output_root.root_id),
-                relative_dir: Some("delivery".to_string()),
-                spec: None,
-                items: vec![ExportItemRequest {
-                    asset_id: a_asset.clone(),
-                    version_id: None,
-                }],
-            },
-            None,
-        )
+        .assets_export(&export_params(&out_dir, Some("delivery"), &a_asset), None)
         .unwrap();
     let export_job = wait_job(&mut admin, &export_submit.job_id);
     assert_eq!(export_job.status, JobStatus::Succeeded, "{export_job:?}");
@@ -3584,41 +3619,29 @@ fn deliveries_visibility_pagination_and_gc_staging_cleanup() {
     let imported = import_samples(&mut admin, &import_root, &[SampleCode::A]);
     let (asset_id, _) = imported.get("A").unwrap().clone();
     let out1 = workspace.out_roots.join("vis-out1");
-    let out2 = workspace.out_roots.join("vis-out2");
     fs::create_dir_all(&out1).unwrap();
-    fs::create_dir_all(&out2).unwrap();
-    let root1 = add_output_root(&mut admin, &out1, None);
-    let root2 = add_output_root(&mut admin, &out2, None);
-    let session1 = issue_session(
-        &mut admin,
-        "vis-session1",
-        CapabilityTier::FullContentWrite,
-        Some(vec![root1.root_id.clone()]),
-    );
-    let session2 = issue_session(&mut admin, "vis-session2", CapabilityTier::ReadOnly, None);
+    let out1 = fs::canonicalize(&out1).unwrap();
+    let out1_text = out1.to_string_lossy().into_owned();
+    let admin_target = out1.join("admin-delivery").to_string_lossy().into_owned();
+    let session_target = out1.join("session-delivery").to_string_lossy().into_owned();
+    let session1 = issue_session(&mut admin, "vis-session1", CapabilityTier::FullContentWrite);
+    let session2 = issue_session(&mut admin, "vis-session2", CapabilityTier::ReadOnly);
     let mut data1 = ApiClient::connect_data(&workspace.runtime, session1.token.clone()).unwrap();
     let mut data2 = ApiClient::connect_data(&workspace.runtime, session2.token.clone()).unwrap();
 
     let admin_submit = admin
         .assets_export(
-            &ExportParams {
-                root_id: Some(root1.root_id.clone()),
-                relative_dir: Some("admin-delivery".to_string()),
-                spec: None,
-                items: vec![ExportItemRequest {
-                    asset_id: asset_id.clone(),
-                    version_id: None,
-                }],
-            },
+            &export_params(&out1, Some("admin-delivery"), &asset_id),
             None,
         )
         .unwrap();
+    assert_eq!(admin_submit.target_path, admin_target);
     let admin_job = wait_job(&mut admin, &admin_submit.job_id);
     assert_eq!(admin_job.status, JobStatus::Succeeded, "{admin_job:?}");
     let session_submit = data1
         .assets_export(
             &ExportParams {
-                root_id: None,
+                target_dir: out1_text.clone(),
                 relative_dir: Some("session-delivery".to_string()),
                 spec: Some(export_spec(ExportMode::SourceFiles, None)),
                 items: vec![ExportItemRequest {
@@ -3629,6 +3652,7 @@ fn deliveries_visibility_pagination_and_gc_staging_cleanup() {
             None,
         )
         .unwrap();
+    assert_eq!(session_submit.target_path, session_target);
     let session_job = wait_job(&mut admin, &session_submit.job_id);
     assert_eq!(session_job.status, JobStatus::Succeeded, "{session_job:?}");
 
@@ -3637,9 +3661,16 @@ fn deliveries_visibility_pagination_and_gc_staging_cleanup() {
         .unwrap();
     assert_eq!(admin_list.deliveries.len(), 2);
     assert!(
-        !serde_json::to_string(&admin_list)
-            .unwrap()
-            .contains(&out1.to_string_lossy().into_owned())
+        admin_list
+            .deliveries
+            .iter()
+            .any(|delivery| delivery.target_path == admin_target)
+    );
+    assert!(
+        admin_list
+            .deliveries
+            .iter()
+            .any(|delivery| delivery.target_path == session_target)
     );
     let list1 = data1
         .deliveries_list(&DeliveriesListParams::default())
@@ -3663,6 +3694,7 @@ fn deliveries_visibility_pagination_and_gc_staging_cleanup() {
         })
         .unwrap();
     assert_eq!(visible.delivery.status, DeliveryStatus::Delivered);
+    assert_eq!(visible.delivery.target_path, admin_target);
     assert!(visible.manifest_json.is_none());
     let with_manifest = data1
         .deliveries_get(&DeliveriesGetParams {
@@ -3693,13 +3725,6 @@ fn deliveries_visibility_pagination_and_gc_staging_cleanup() {
         })
         .unwrap();
     assert!(failed.deliveries.is_empty());
-    let by_root = admin
-        .deliveries_list(&DeliveriesListParams {
-            root_id: Some(root2.root_id.clone()),
-            ..DeliveriesListParams::default()
-        })
-        .unwrap();
-    assert!(by_root.deliveries.is_empty());
     let page1 = admin
         .deliveries_list(&DeliveriesListParams {
             limit: Some(1),
@@ -3726,7 +3751,6 @@ fn deliveries_visibility_pagination_and_gc_staging_cleanup() {
         limit: Some(1),
         status: Some(DeliveryStatus::Failed),
         cursor: Some(cursor.clone()),
-        ..DeliveriesListParams::default()
     }));
     assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert_eq!(error.details["reason"], json!("invalid_cursor"));
@@ -3746,20 +3770,14 @@ fn deliveries_visibility_pagination_and_gc_staging_cleanup() {
     }));
     assert_eq!(error.code, ErrorCode::NotFound);
 
-    // GC removes unknown and terminal staging directories, plus terminal job
-    // derived directories, while preserving active delivery staging.
-    let unknown_staging = out1.join(format!(".shiori-export-{}.tmp", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&unknown_staging).unwrap();
-    fs::write(unknown_staging.join("leftover"), b"x").unwrap();
-    let nested_staging = out1
-        .join("nested")
-        .join(format!(".shiori-export-{}.tmp", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&nested_staging).unwrap();
+    // GC removes terminal delivery staging directories and terminal job
+    // derived directories while preserving active delivery staging.
     let terminal_staging = out1.join(format!(".shiori-export-{}.tmp", session_submit.delivery_id));
     fs::create_dir_all(&terminal_staging).unwrap();
     let active_id = uuid::Uuid::new_v4().to_string();
     let active_staging = out1.join(format!(".shiori-export-{active_id}.tmp"));
     fs::create_dir_all(&active_staging).unwrap();
+    let active_target = out1.join("active-target").to_string_lossy().into_owned();
     {
         let db = open_db(&workspace.library);
         db.execute(
@@ -3769,15 +3787,10 @@ fn deliveries_visibility_pagination_and_gc_staging_cleanup() {
                 manifest_schema, manifest_sha256, manifest_size_bytes, manifest_json,
                 processor_id, processor_version, item_count, output_count, total_bytes,
                 created_at, started_at, delivered_at, failed_at, error_json
-             ) VALUES (?1, ?2, 'admin', NULL, 1, ?3, 'active-target', ?4, 'running',
+             ) VALUES (?1, ?2, 'admin', NULL, 1, '', ?3, ?3, 'running',
                        NULL, NULL, NULL, NULL, 'shiori-export-frames', '1', 1, 0, 0,
                        '2026-12-19T12:00:00Z', '2026-12-19T12:00:01Z', NULL, NULL, NULL)",
-            rusqlite::params![
-                active_id,
-                uuid::Uuid::new_v4().to_string(),
-                root1.root_id,
-                out1.join("active-target").to_string_lossy().into_owned(),
-            ],
+            rusqlite::params![active_id, uuid::Uuid::new_v4().to_string(), active_target,],
         )
         .unwrap();
     }
@@ -3794,15 +3807,9 @@ fn deliveries_visibility_pagination_and_gc_staging_cleanup() {
             None,
         )
         .unwrap();
-    assert!(
-        gc.removed_export_staging.unwrap_or(0) >= 3,
-        "gc result: {gc:?}"
-    );
-    assert!(!unknown_staging.exists());
-    assert!(!nested_staging.exists());
+    assert_eq!(gc.removed_export_staging, Some(1), "gc result: {gc:?}");
     assert!(!terminal_staging.exists());
     assert!(active_staging.exists(), "active staging must be protected");
     assert!(!terminal_job_dir.exists());
-    let _ = root2;
     proc.stop();
 }

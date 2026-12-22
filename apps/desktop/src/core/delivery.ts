@@ -55,7 +55,7 @@ export function parseDurationList(text: string): DurationParseResult {
 }
 
 export interface ExportFormValues {
-  rootId: string;
+  targetDir: string;
   relativeDir: string;
   mode: string;
   scope: string;
@@ -106,11 +106,10 @@ export function buildExportItems(assetIds: string[], versionId: string): ExportI
 
 export function buildExportParams(values: ExportFormValues): ExportParams {
   const params: ExportParams = {
+    target_dir: values.targetDir.trim(),
     spec: buildExportSpec(values.mode, values.scope, values.sequence, values.frameKeys),
     items: buildExportItems(parseIdList(values.assetIdsText), values.versionId),
   };
-  const rootId = values.rootId.trim();
-  if (rootId) params.root_id = rootId;
   const relativeDir = values.relativeDir.trim();
   if (relativeDir) params.relative_dir = relativeDir;
   return params;

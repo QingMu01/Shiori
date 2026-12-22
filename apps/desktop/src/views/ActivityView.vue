@@ -94,8 +94,8 @@ function eventSummary(event: Event): string {
   }
   const decision = text("decision");
   if (decision) parts.push(`决定 ${label(APPROVAL_DECISION_LABELS, decision)}`);
-  const relativePath = text("target_relative_path");
-  if (relativePath) parts.push(`路径 ${relativePath}`);
+  const targetPath = text("target_path") ?? text("target_relative_path");
+  if (targetPath) parts.push(`目标 ${targetPath}`);
   const manifest = text("manifest_sha256");
   if (manifest) parts.push(`清单 ${shortId(manifest)}`);
   const reason = text("reason");

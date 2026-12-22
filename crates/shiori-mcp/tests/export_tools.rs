@@ -1,6 +1,7 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{Fixture, McpClient, issue_session, wait_job};
@@ -43,33 +44,6 @@ fn assert_tool_error(response: &Value, code: ErrorCode) -> Value {
     error
 }
 
-fn issue_session_with_roots(
-    admin: &mut ApiClient,
-    subject: &str,
-    tier: CapabilityTier,
-    roots: Option<Vec<String>>,
-) -> IssueSessionResult {
-    let library_id = admin.server_info().expect("server info").library_id;
-    admin
-        .admin_session_issue(&IssueSessionParams {
-            principal: PrincipalRef {
-                kind: PrincipalKind::Ai,
-                id: subject.to_string(),
-                display_name: Some(format!("{subject}-display")),
-            },
-            adapter: "mcp".to_string(),
-            client_name: Some(format!("{subject}-client")),
-            tier: Some(tier),
-            scope: roots.map(|ids| SessionScope {
-                library_id,
-                output_root_ids: Some(ids),
-            }),
-            ttl_seconds: Some(3600),
-            quota: None,
-        })
-        .expect("issue session")
-}
-
 fn wait_mcp_job(client: &mut McpClient, job_id: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -90,43 +64,22 @@ fn export_assets_tool_validation_submit_get_job_and_errors() {
     let mut fixture = Fixture::setup();
     let out_dir = fixture._tmp.path().join("mcp-out");
     fs::create_dir_all(&out_dir).unwrap();
-    let out_str = out_dir.to_string_lossy().into_owned();
-    let root = fixture
-        .admin
-        .admin_output_root_add(
-            &AddOutputRootParams {
-                path: out_str.clone(),
-                label: Some("mcp".to_string()),
-            },
-            None,
-        )
-        .expect("add output root")
-        .root;
+    let out_str = fs::canonicalize(&out_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let second_dir = fixture._tmp.path().join("mcp-out-2");
     fs::create_dir_all(&second_dir).unwrap();
-    let second_root = fixture
-        .admin
-        .admin_output_root_add(
-            &AddOutputRootParams {
-                path: second_dir.to_string_lossy().into_owned(),
-                label: None,
-            },
-            None,
-        )
-        .unwrap()
-        .root;
-    let session = issue_session_with_roots(
-        &mut fixture.admin,
-        "mcp-export",
-        CapabilityTier::FullContentWrite,
-        Some(vec![root.root_id.clone()]),
-    );
+    let second_str = second_dir.to_string_lossy().into_owned();
+    // Export is a read-only delivery capability.
+    let session = issue_session(&mut fixture.admin, "mcp-export", CapabilityTier::ReadOnly);
     let mut client = McpClient::start(&fixture.runtime, &session.token);
     let init = client.initialize();
     assert!(init["error"].is_null(), "initialize: {init}");
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(instructions.contains("export_assets"));
-    assert!(instructions.contains("session-authorized output roots"));
+    assert!(instructions.contains("read-only delivery tool"));
+    assert!(instructions.contains("absolute destination"));
     client.write_value(&json!({
         "jsonrpc": "2.0",
         "method": "notifications/initialized"
@@ -135,21 +88,29 @@ fn export_assets_tool_validation_submit_get_job_and_errors() {
     // Schema validation errors happen in the adapter without touching Core.
     let missing = client.tools_call("export_assets", json!({}));
     let error = assert_tool_error(&missing, ErrorCode::InvalidRequest);
-    assert_eq!(error["details"]["field"], json!("items"));
+    assert_eq!(error["details"]["field"], json!("target_dir"));
     assert_eq!(error["details"]["reason"], json!("missing_field"));
     let extra = client.tools_call(
         "export_assets",
-        json!({ "items": [{"asset_id": fixture.a.asset_id}], "extra": true }),
+        json!({
+            "target_dir": out_str,
+            "items": [{"asset_id": fixture.a.asset_id}],
+            "extra": true
+        }),
     );
     let error = assert_tool_error(&extra, ErrorCode::InvalidRequest);
     assert_eq!(error["details"]["field"], json!("extra"));
     assert_eq!(error["details"]["reason"], json!("unknown_field"));
-    let empty = client.tools_call("export_assets", json!({ "items": [] }));
+    let empty = client.tools_call(
+        "export_assets",
+        json!({ "target_dir": out_str, "items": [] }),
+    );
     let error = assert_tool_error(&empty, ErrorCode::InvalidRequest);
     assert_eq!(error["details"]["field"], json!("items"));
     let bad_format = client.tools_call(
         "export_assets",
         json!({
+            "target_dir": out_str,
             "spec": {"format": "jpeg"},
             "items": [{"asset_id": fixture.a.asset_id}]
         }),
@@ -160,6 +121,7 @@ fn export_assets_tool_validation_submit_get_job_and_errors() {
     let duplicate = client.tools_call(
         "export_assets",
         json!({
+            "target_dir": out_str,
             "spec": {"selection": {"scope": "frames", "frame_keys": ["f00", "f00"]}},
             "items": [{"asset_id": fixture.a.asset_id}]
         }),
@@ -173,6 +135,7 @@ fn export_assets_tool_validation_submit_get_job_and_errors() {
     let bad_key = client.tools_call(
         "export_assets",
         json!({
+            "target_dir": out_str,
             "idempotency_key": "bad key!",
             "items": [{"asset_id": fixture.a.asset_id}]
         }),
@@ -180,8 +143,9 @@ fn export_assets_tool_validation_submit_get_job_and_errors() {
     let error = assert_tool_error(&bad_key, ErrorCode::InvalidRequest);
     assert_eq!(error["details"]["field"], json!("idempotency_key"));
 
-    // Successful submit auto-selects the single authorized root.
+    // A read-only session can export directly to a new subdirectory.
     let args = json!({
+        "target_dir": out_str,
         "spec": {
             "mode": "frames",
             "selection": {"scope": "sequence", "sequence": "default"}
@@ -193,19 +157,22 @@ fn export_assets_tool_validation_submit_get_job_and_errors() {
     let result = tool_ok(&response).clone();
     let structured = &result["structuredContent"];
     assert_eq!(structured["status"], json!("queued"));
-    assert_eq!(structured["root_id"], json!(root.root_id));
     let delivery_id = structured["delivery_id"].as_str().unwrap().to_string();
     let job_id = structured["job_id"].as_str().unwrap().to_string();
-    let target_relative_path = structured["target_relative_path"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(target_relative_path.starts_with("shiori-export-"));
+    let target_path = structured["target_path"].as_str().unwrap().to_string();
+    assert!(Path::new(&target_path).starts_with(Path::new(&out_str)));
+    let target_name = Path::new(&target_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap();
+    assert!(target_name.starts_with("shiori-export-"));
     assert_eq!(
         structured["processor"],
         json!({"id": "shiori-export-frames", "version": "1"})
     );
     assert_eq!(structured["items"][0]["output_count"], json!(7));
+    assert!(structured.get("root_id").is_none());
+    assert!(structured.get("target_relative_path").is_none());
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("phase=queued "), "{text}");
     assert!(text.contains(&format!("job_id={job_id}")), "{text}");
@@ -213,10 +180,12 @@ fn export_assets_tool_validation_submit_get_job_and_errors() {
         text.contains(&format!("delivery_id={delivery_id}")),
         "{text}"
     );
+    assert!(
+        text.contains(&format!("target_path={target_path}")),
+        "{text}"
+    );
     assert!(text.contains("processor=shiori-export-frames@1"), "{text}");
     assert!(text.contains("use get_job"), "{text}");
-    assert!(!text.contains(&out_str), "{text}");
-    assert!(!result.to_string().contains(&out_str));
 
     // Same idempotency key and params replays the same job/delivery.
     let replay = client.tools_call("export_assets", args);
@@ -226,6 +195,10 @@ fn export_assets_tool_validation_submit_get_job_and_errors() {
         replay_result["structuredContent"]["delivery_id"],
         json!(delivery_id)
     );
+    assert_eq!(
+        replay_result["structuredContent"]["target_path"],
+        json!(target_path)
+    );
 
     let job_response = wait_mcp_job(&mut client, &job_id);
     let job_result = &job_response["structuredContent"];
@@ -233,6 +206,7 @@ fn export_assets_tool_validation_submit_get_job_and_errors() {
     assert_eq!(job_result["status"], json!("succeeded"));
     let export_result = &job_result["result"]["export_assets"];
     assert_eq!(export_result["delivery_id"], json!(delivery_id));
+    assert_eq!(export_result["target_path"], json!(target_path));
     assert_eq!(export_result["aborted"], json!(false));
     assert_eq!(export_result["success_count"], json!(1));
     assert_eq!(export_result["items"][0]["output_count"], json!(7));
@@ -241,13 +215,13 @@ fn export_assets_tool_validation_submit_get_job_and_errors() {
     assert!(job_text.contains("result: export_assets"), "{job_text}");
     assert!(job_text.contains("aborted=false"), "{job_text}");
     assert!(job_text.contains("output_count=7"), "{job_text}");
-    assert!(!job_text.contains(&out_str), "{job_text}");
 
-    let target = out_dir.join(&target_relative_path);
+    let target = Path::new(&target_path);
     assert!(target.join("manifest.json").is_file());
 
     // Source-files mode and target_exists Core error passthrough.
     let source_args = json!({
+        "target_dir": out_str,
         "relative_dir": "mcp-source",
         "spec": { "mode": "source_files" },
         "items": [{ "asset_id": fixture.a.asset_id }]
@@ -267,29 +241,41 @@ fn export_assets_tool_validation_submit_get_job_and_errors() {
     let error = assert_tool_error(&conflict, ErrorCode::Conflict);
     assert_eq!(error["details"]["reason"], json!("target_exists"));
 
-    // Unregistered root, ungranted root and multi-root selection errors.
-    let unknown = client.tools_call(
+    // Direct target validation rejects protected/relative/non-directory targets.
+    let protected = client.tools_call(
         "export_assets",
         json!({
-            "root_id": "018f4c2a-0000-7000-8000-00000000dead".to_string(),
-            "items": [{"asset_id": fixture.a.asset_id}]
+            "target_dir": fixture.library.to_string_lossy(),
+            "items": [{ "asset_id": fixture.a.asset_id }]
         }),
     );
-    let error = assert_tool_error(&unknown, ErrorCode::OutOfScope);
-    assert_eq!(
-        error["details"]["reason"],
-        json!("output_root_not_authorized")
-    );
-    let ungranted = client.tools_call(
+    let error = assert_tool_error(&protected, ErrorCode::InvalidRequest);
+    assert_eq!(error["details"]["field"], json!("target_dir"));
+    assert_eq!(error["details"]["reason"], json!("path_not_allowed"));
+    let relative = client.tools_call(
         "export_assets",
         json!({
-            "root_id": second_root.root_id,
-            "items": [{"asset_id": fixture.a.asset_id}]
+            "target_dir": "relative/out",
+            "items": [{ "asset_id": fixture.a.asset_id }]
         }),
     );
-    let error = assert_tool_error(&ungranted, ErrorCode::OutOfScope);
-    assert_eq!(error["details"]["reason"], json!("output_root_not_granted"));
+    let error = assert_tool_error(&relative, ErrorCode::InvalidRequest);
+    assert_eq!(error["details"]["field"], json!("target_dir"));
+    assert_eq!(error["details"]["reason"], json!("not_absolute_or_missing"));
+    let not_dir = second_dir.join("a-file");
+    fs::write(&not_dir, b"x").unwrap();
+    let error_response = client.tools_call(
+        "export_assets",
+        json!({
+            "target_dir": not_dir.to_string_lossy(),
+            "items": [{ "asset_id": fixture.a.asset_id }]
+        }),
+    );
+    let error = assert_tool_error(&error_response, ErrorCode::InvalidRequest);
+    assert_eq!(error["details"]["field"], json!("target_dir"));
+    assert_eq!(error["details"]["reason"], json!("not_directory"));
 
+    // Another read-only session can export to a different target directory.
     let read_only = issue_session(
         &mut fixture.admin,
         "mcp-export-ro",
@@ -297,17 +283,31 @@ fn export_assets_tool_validation_submit_get_job_and_errors() {
     );
     let mut ro_client = McpClient::start(&fixture.runtime, &read_only.token);
     ro_client.initialize_and_notify();
-    let hidden = ro_client.tools_call(
+    let ro_export = ro_client.tools_call(
         "export_assets",
-        json!({"items": [{"asset_id": fixture.a.asset_id}]}),
+        json!({
+            "target_dir": second_str,
+            "relative_dir": "readonly-export",
+            "spec": {"mode": "source_files"},
+            "items": [{"asset_id": fixture.a.asset_id}]
+        }),
     );
-    let error = assert_tool_error(&hidden, ErrorCode::CapabilityRequired);
+    let ro_result = tool_ok(&ro_export).clone();
     assert_eq!(
-        error["details"]["required_tier"],
-        json!("full_content_write")
+        ro_result["structuredContent"]["items"][0]["output_count"],
+        json!(1)
     );
-    assert_eq!(error["details"]["present_tier"], json!("read_only"));
-    assert_eq!(error["details"]["method"], json!("assets.export"));
+    let ro_job = ro_result["structuredContent"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = wait_mcp_job(&mut ro_client, &ro_job);
+    assert!(
+        second_dir
+            .join("readonly-export")
+            .join("manifest.json")
+            .is_file()
+    );
 
     // Revoked sessions fail before schema validation for mapped tools.
     fixture

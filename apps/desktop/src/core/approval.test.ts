@@ -21,10 +21,6 @@ const policy: ApprovalPolicy = {
 
 test("executable approval actions are exactly the admin-executed actions", () => {
   assert.equal(isExecutableApprovalAction("session.set_tier"), true);
-  assert.equal(isExecutableApprovalAction("session.grant_output_root"), true);
-  assert.equal(isExecutableApprovalAction("session.revoke_output_root"), true);
-  assert.equal(isExecutableApprovalAction("output_root.add"), true);
-  assert.equal(isExecutableApprovalAction("output_root.remove"), true);
   assert.equal(isExecutableApprovalAction("admin.retention.purge"), true);
   assert.equal(isExecutableApprovalAction("assets.trash"), false);
   assert.equal(isExecutableApprovalAction("assets.update_metadata"), false);
@@ -36,8 +32,6 @@ test("approval actions follow the contract state machine", () => {
   for (const status of ["approved", "denied", "expired", "revoked", "consumed"]) {
     assert.equal(canDecideApproval(status), false, status);
   }
-  assert.equal(canExecuteApproval("approved", "session.grant_output_root"), true);
-  assert.equal(canExecuteApproval("pending", "session.grant_output_root"), false);
   assert.equal(canExecuteApproval("approved", "assets.trash"), false);
   assert.equal(canRevokeApproval("pending"), true);
   assert.equal(canRevokeApproval("approved"), true);

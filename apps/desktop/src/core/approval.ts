@@ -8,10 +8,6 @@ import type { ApprovalPolicy, ApprovalPolicySetParams } from "./types.ts";
 
 export const EXECUTABLE_APPROVAL_ACTIONS = [
   "session.set_tier",
-  "session.grant_output_root",
-  "session.revoke_output_root",
-  "output_root.add",
-  "output_root.remove",
   "admin.retention.purge",
 ] as const;
 

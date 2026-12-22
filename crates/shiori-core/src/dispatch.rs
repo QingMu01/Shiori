@@ -517,7 +517,6 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "admin.upload_session.list"
             | "admin.retention.get"
             | "admin.trash.list"
-            | "admin.output_root.list"
             | "admin.analysis.provider.list"
             | "admin.analysis.settings.get"
             | "admin.analysis.policy.get"
@@ -602,29 +601,6 @@ fn dispatch_authenticated(
         "admin.import_root.remove" => {
             crate::import_roots::remove(state, auth, params_value, idempotency_key, request_id)
         }
-        "admin.output_root.add" => {
-            crate::output_roots::add(state, auth, params_value, idempotency_key, request_id)
-        }
-        "admin.output_root.list" => crate::output_roots::list(state, params_value),
-        "admin.output_root.remove" => {
-            crate::output_roots::remove(state, auth, params_value, idempotency_key, request_id)
-        }
-        "admin.output_root.grant" => crate::output_roots::grant_or_revoke(
-            state,
-            auth,
-            params_value,
-            idempotency_key,
-            request_id,
-            true,
-        ),
-        "admin.output_root.revoke" => crate::output_roots::grant_or_revoke(
-            state,
-            auth,
-            params_value,
-            idempotency_key,
-            request_id,
-            false,
-        ),
         "admin.maintenance.gc" => {
             crate::maintenance::gc(state, auth, params_value, idempotency_key, request_id)
         }

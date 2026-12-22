@@ -765,45 +765,6 @@ impl ApiClient {
         self.call("admin.audit.read", params)
     }
 
-    pub fn admin_output_root_add(
-        &mut self,
-        params: &AddOutputRootParams,
-        idempotency_key: Option<&str>,
-    ) -> Result<AddOutputRootResult, ClientError> {
-        self.call_with_key("admin.output_root.add", params, idempotency_key)
-    }
-
-    pub fn admin_output_root_list(
-        &mut self,
-        params: &ListOutputRootsParams,
-    ) -> Result<ListOutputRootsResult, ClientError> {
-        self.call("admin.output_root.list", params)
-    }
-
-    pub fn admin_output_root_remove(
-        &mut self,
-        params: &RemoveOutputRootParams,
-        idempotency_key: Option<&str>,
-    ) -> Result<RemoveOutputRootResult, ClientError> {
-        self.call_with_key("admin.output_root.remove", params, idempotency_key)
-    }
-
-    pub fn admin_output_root_grant(
-        &mut self,
-        params: &OutputScopeParams,
-        idempotency_key: Option<&str>,
-    ) -> Result<OutputScopeResult, ClientError> {
-        self.call_with_key("admin.output_root.grant", params, idempotency_key)
-    }
-
-    pub fn admin_output_root_revoke(
-        &mut self,
-        params: &OutputScopeParams,
-        idempotency_key: Option<&str>,
-    ) -> Result<OutputScopeResult, ClientError> {
-        self.call_with_key("admin.output_root.revoke", params, idempotency_key)
-    }
-
     pub fn assets_export(
         &mut self,
         params: &ExportParams,

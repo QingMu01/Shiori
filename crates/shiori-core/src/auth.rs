@@ -103,6 +103,7 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "deliveries.list" | "deliveries.get" => {
             MethodSpec::regular(CapabilityTier::ReadOnly, false)
         }
+        "assets.export" => MethodSpec::regular(CapabilityTier::ReadOnly, true),
         "assets.update_metadata"
         | "assets.revert_metadata"
         | "assets.review_metadata"
@@ -115,7 +116,6 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "assets.restore_version"
         | "assets.set_frame_structure"
         | "assets.move"
-        | "assets.export"
         | "assets.save_as" => MethodSpec::regular(CapabilityTier::FullContentWrite, true),
         "assets.frame_structure.detect" => {
             MethodSpec::regular(CapabilityTier::FullContentWrite, false)
@@ -139,7 +139,6 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.upload_session.list"
         | "admin.retention.get"
         | "admin.trash.list"
-        | "admin.output_root.list"
         | "admin.backup.verify"
         | "admin.jobs.diagnose" => MethodSpec::admin(false),
         "approval.request" => MethodSpec::regular(CapabilityTier::ReadOnly, true),
@@ -178,11 +177,7 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.upload_session.seal"
         | "admin.upload_session.cancel"
         | "admin.retention.set"
-        | "admin.retention.purge"
-        | "admin.output_root.add"
-        | "admin.output_root.remove"
-        | "admin.output_root.grant"
-        | "admin.output_root.revoke" => MethodSpec::admin(true),
+        | "admin.retention.purge" => MethodSpec::admin(true),
         _ => return None,
     };
     Some(spec)

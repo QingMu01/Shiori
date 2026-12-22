@@ -32,7 +32,6 @@ export const FIELD_LABELS: LabelMap = {
   fps: "FPS",
   frame_durations_ms: "逐帧时长",
   trash_retention_seconds: "回收站保留秒数",
-  root_id: "输出根 ID",
   library_dir: "库目录",
   runtime_dir: "运行时目录",
   path: "路径",
@@ -154,10 +153,6 @@ export const APPROVAL_STATUS_LABELS: LabelMap = {
 
 export const APPROVAL_ACTION_LABELS: LabelMap = {
   "session.set_tier": "提升会话档位",
-  "session.grant_output_root": "授予输出根",
-  "session.revoke_output_root": "撤销输出根",
-  "output_root.add": "登记输出根",
-  "output_root.remove": "移除输出根",
   "admin.retention.purge": "提前物理清除",
   "assets.trash": "批量移入回收站",
   "assets.update_metadata": "写入受限字段",
@@ -351,9 +346,6 @@ export const EVENT_LABELS: LabelMap = {
   "collection.deleted": "集合删除",
   "job.updated": "任务状态",
   "session.changed": "会话变更",
-  "session.output_scope_changed": "会话输出范围变更",
-  "output_root.added": "输出根登记",
-  "output_root.removed": "输出根移除",
   "export.delivered": "导出已交付",
   "export.failed": "导出失败",
   "approval.requested": "审批请求",
@@ -536,13 +528,10 @@ export const REASON_LABELS: LabelMap = {
   not_directory: "路径不是目录",
   not_writable: "路径不可写",
   not_readable: "路径不可读",
-  output_root_exists: "输出根已存在",
-  output_root_not_granted: "会话未授权该输出根",
-  output_root_not_authorized: "输出根未登记或不可用",
-  root_id_required: "需要显式选择输出根",
-  output_root_changed: "输出根路径已变化或不再是真实目录",
   target_exists: "目标路径已存在，不能覆盖",
-  target_outside_root: "目标位于输出根之外",
+  target_changed: "目标目录在导出期间发生变化",
+  target_not_allowed: "导出目标不允许位于素材库或运行时目录内",
+  target_outside_target_dir: "目标位于目标目录之外",
   parent_not_found: "父目录不存在",
   parent_not_directory: "父路径不是目录",
   symlink_not_allowed: "路径中不允许符号链接",
@@ -772,20 +761,6 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
           nextStep: `该字段只允许 ${allowed} 或管理员通道写入${detailBool(error, "approval_required") || detailString(error, "approval_id") ? "；批准后重发绑定的单项请求。" : "。"}`,
         };
       }
-      if (reason === "output_root_not_granted") {
-        return {
-          title: `超出范围：${reasonLabel(reason) || error.message}。${approval ? `${approval}` : ""}`,
-          nextStep: approval
-            ? "管理员批准并执行授权后，请求者重发原导出请求。"
-            : "请管理员在“智能体”中为对应智能体授予该导出目录；若还没有可用目录，请先在“设置 > 导出与交付”登记。",
-        };
-      }
-      if (reason === "output_root_not_authorized") {
-        return {
-          title: `超出范围：${reasonLabel(reason) || error.message}。`,
-          nextStep: "该输出根未登记或不属于当前库，请先在“设置 > 导出与交付”登记；此错误不会自动创建审批。",
-        };
-      }
       return {
         title: `超出范围${fieldText}：${reasonLabel(reason) || error.message}${approval ? `。${approval}` : ""}`,
         nextStep: approval ? "管理员处理后重试原请求。" : "请确认目标属于当前库且在允许的范围内。",
@@ -879,16 +854,10 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
           nextStep: "请管理员在“待处理 > 审批”处理已有审批后重试。",
         };
       }
-      if (reason === "target_exists" || reason === "output_root_changed") {
+      if (reason === "target_exists" || reason === "target_changed") {
         return {
           title: reasonLabel(reason) || error.message,
-          nextStep: "请更换相对目录或重新登记/授权输出根后重试；Core 不会覆盖既有目标。",
-        };
-      }
-      if (reason === "output_root_exists") {
-        return {
-          title: reasonLabel(reason) || error.message,
-          nextStep: "同一规范路径的输出根已登记；可直接在列表中使用它。",
+          nextStep: "请更换目标目录或相对子目录后重试；Core 不会覆盖既有目标。",
         };
       }
       if (reason === "delivery_not_delivered") {

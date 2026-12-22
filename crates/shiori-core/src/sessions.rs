@@ -33,7 +33,6 @@ pub struct SessionRow {
     pub client_name: Option<String>,
     pub tier: CapabilityTier,
     pub scope_library_id: String,
-    pub output_root_ids: Vec<String>,
     pub created_at: String,
     pub expires_at: String,
     pub expires_epoch: i64,
@@ -70,11 +69,6 @@ impl SessionRow {
             tier: self.tier,
             scope: SessionScope {
                 library_id: self.scope_library_id.clone(),
-                output_root_ids: if self.output_root_ids.is_empty() {
-                    None
-                } else {
-                    Some(self.output_root_ids.clone())
-                },
             },
             status: self.status_at(now),
             created_at: self.created_at.clone(),
@@ -134,7 +128,6 @@ pub fn session_from_row(row: &Row<'_>) -> rusqlite::Result<SessionRow> {
         client_name: row.get(6)?,
         tier,
         scope_library_id: row.get(8)?,
-        output_root_ids: Vec::new(),
         created_at: row.get(9)?,
         expires_at: row.get(10)?,
         expires_epoch: row.get(11)?,
@@ -149,15 +142,11 @@ pub fn find_session_by_id(
     session_id: &str,
 ) -> Result<Option<SessionRow>, ApiError> {
     let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE session_id = ?1");
-    let mut row = db::map_db(
+    db::map_db(
         "session lookup",
         conn.query_row(&sql, params![session_id], session_from_row)
             .optional(),
-    )?;
-    if let Some(row) = &mut row {
-        row.output_root_ids = crate::output_roots::session_output_root_ids(conn, &row.session_id)?;
-    }
-    Ok(row)
+    )
 }
 
 pub fn find_session_by_token_hash(
@@ -165,15 +154,11 @@ pub fn find_session_by_token_hash(
     token_sha256: &str,
 ) -> Result<Option<SessionRow>, ApiError> {
     let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE token_sha256 = ?1");
-    let mut row = db::map_db(
+    db::map_db(
         "session token lookup",
         conn.query_row(&sql, params![token_sha256], session_from_row)
             .optional(),
-    )?;
-    if let Some(row) = &mut row {
-        row.output_root_ids = crate::output_roots::session_output_root_ids(conn, &row.session_id)?;
-    }
-    Ok(row)
+    )
 }
 
 pub fn admin_principal_ref() -> PrincipalRef {
@@ -398,44 +383,9 @@ fn issue_inner(state: &CoreState, params: &Value, request_id: &str) -> Result<Va
     if let Some(scope_value) = object.get("scope")
         && let Some(scope_object) = scope_value.as_object()
     {
-        params::check_known_keys(scope_value, &["library_id", "output_root_ids"], "scope")?;
+        params::check_known_keys(scope_value, &["library_id"], "scope")?;
         if let Some(library_id) = scope_object.get("library_id") {
             params::require_string(library_id, "library_id", false)?;
-        }
-        if let Some(root_ids_value) = scope_object.get("output_root_ids") {
-            let Some(root_ids) = root_ids_value.as_array() else {
-                return Err(
-                    params::invalid_params("scope.output_root_ids must be an array")
-                        .with_detail("field", "scope.output_root_ids")
-                        .with_detail("reason", "invalid_value"),
-                );
-            };
-            let mut seen = std::collections::BTreeSet::new();
-            for value in root_ids {
-                let Some(text) = value.as_str() else {
-                    return Err(params::invalid_params(
-                        "scope.output_root_ids entries must be strings",
-                    )
-                    .with_detail("field", "scope.output_root_ids")
-                    .with_detail("reason", "invalid_value"));
-                };
-                let parsed_uuid = uuid::Uuid::parse_str(text).ok();
-                if parsed_uuid.as_ref().map(|id| id.to_string()).as_deref() != Some(text) {
-                    return Err(params::invalid_params(
-                        "scope.output_root_ids entries must be lowercase UUIDs",
-                    )
-                    .with_detail("field", "scope.output_root_ids")
-                    .with_detail("reason", "invalid_value"));
-                }
-                if !seen.insert(text.to_string()) {
-                    return Err(params::invalid_params(
-                        "scope.output_root_ids must not contain duplicates",
-                    )
-                    .with_detail("field", "scope.output_root_ids")
-                    .with_detail("reason", "duplicate_output_root")
-                    .with_detail("root_id", text));
-                }
-            }
         }
     }
 
@@ -477,7 +427,7 @@ fn issue_inner(state: &CoreState, params: &Value, request_id: &str) -> Result<Va
     let (expires_epoch, expires_at) = expiry_for(now, ttl_seconds);
     let never_expires = ttl_seconds.is_none();
 
-    let mut session = SessionInfo {
+    let session = SessionInfo {
         session_id: session_id.clone(),
         principal: parsed.principal.clone(),
         adapter: parsed.adapter.clone(),
@@ -485,7 +435,6 @@ fn issue_inner(state: &CoreState, params: &Value, request_id: &str) -> Result<Va
         tier,
         scope: SessionScope {
             library_id: state.library_id().to_string(),
-            output_root_ids: None,
         },
         status: SessionStatus::Active,
         created_at: now_text.clone(),
@@ -523,39 +472,6 @@ fn issue_inner(state: &CoreState, params: &Value, request_id: &str) -> Result<Va
             ],
         ),
     )?;
-    let requested_root_ids = parsed
-        .scope
-        .as_ref()
-        .and_then(|scope| scope.output_root_ids.clone())
-        .unwrap_or_default();
-    for root_id in &requested_root_ids {
-        if crate::output_roots::find_root(&tx, root_id)?.is_none() {
-            return Err(
-                params::invalid_params("scope references an unknown output root")
-                    .with_detail("field", "scope.output_root_ids")
-                    .with_detail("reason", "unknown_output_root")
-                    .with_detail("root_id", root_id.as_str()),
-            );
-        }
-    }
-    let granted_by_json = serde_json::to_string(&admin_principal_ref())
-        .map_err(|error| db::internal_error("principal encode", error))?;
-    for root_id in &requested_root_ids {
-        db::map_db(
-            "session output root insert",
-            tx.execute(
-                "INSERT INTO session_output_roots(session_id, root_id, granted_at, granted_by_json)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![session_id, root_id, now_text, granted_by_json],
-            ),
-        )?;
-    }
-    let output_root_ids = crate::output_roots::session_output_root_ids(&tx, &session_id)?;
-    session.scope.output_root_ids = if output_root_ids.is_empty() {
-        None
-    } else {
-        Some(output_root_ids.clone())
-    };
     let resource = format!("session:{session_id}");
     store::insert_audit(
         &tx,
@@ -571,7 +487,6 @@ fn issue_inner(state: &CoreState, params: &Value, request_id: &str) -> Result<Va
                 "tier": tier_as_str(tier),
                 "expires_at": expires_at,
                 "never_expires": never_expires,
-                "output_root_ids": output_root_ids,
             }),
         ),
     )
@@ -649,7 +564,6 @@ fn open_inner(state: &CoreState, params: &Value, request_id: &str) -> Result<Val
         tier,
         scope: SessionScope {
             library_id: state.library_id().to_string(),
-            output_root_ids: None,
         },
         status: SessionStatus::Active,
         created_at: now_text.clone(),
@@ -764,12 +678,7 @@ fn list_inner(state: &CoreState, params: &Value) -> Result<Value, ApiError> {
         let mapped = statement
             .query_map([], session_from_row)
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        let mut rows = db::map_db("session list query", mapped)?;
-        for row in &mut rows {
-            row.output_root_ids =
-                crate::output_roots::session_output_root_ids(&conn, &row.session_id)?;
-        }
-        rows
+        db::map_db("session list query", mapped)?
     };
     let sessions: Vec<SessionInfo> = rows.iter().map(|row| row.info_at(now)).collect();
     let result = SessionListResult { sessions };

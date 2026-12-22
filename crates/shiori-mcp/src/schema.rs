@@ -472,13 +472,13 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "export_assets",
-            description: "Submit an asynchronous controlled export of selected versions or frames to an authorized output root; returns a job and delivery id.",
-            min_tier: CapabilityTier::FullContentWrite,
+            description: "Submit an asynchronous controlled export of selected versions or frames to an absolute destination directory outside the library and runtime; returns a job, delivery id and target path.",
+            min_tier: CapabilityTier::ReadOnly,
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "root_id": { "type": "string" },
+                    "target_dir": { "type": "string", "minLength": 1 },
                     "relative_dir": { "type": "string" },
                     "spec": {
                         "type": "object",
@@ -519,7 +519,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     },
                     "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
                 },
-                "required": ["items"]
+                "required": ["target_dir", "items"]
             }),
         },
     ]

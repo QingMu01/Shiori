@@ -173,110 +173,6 @@ fn import_tiny(admin: &mut ApiClient, root: &Path) -> (String, String) {
 }
 
 #[test]
-fn cli_output_root_commands_scope_and_errors() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (_library, runtime) = start_core(tmp.path());
-    let out_dir = tmp.path().join("out-root");
-    fs::create_dir_all(&out_dir).unwrap();
-    let out_str = out_dir.to_string_lossy().into_owned();
-
-    let added = run_json(
-        &runtime,
-        &[
-            "output-root",
-            "add",
-            "--path",
-            &out_str,
-            "--label",
-            "games",
-            "--json",
-        ],
-    );
-    let root_id = added["root"]["root_id"].as_str().unwrap().to_string();
-    assert_eq!(added["root"]["label"], json!("games"));
-    assert_eq!(
-        added["root"]["path"],
-        json!(fs::canonicalize(&out_dir).unwrap().to_string_lossy())
-    );
-    let text = run_text(&runtime, &["output-root", "list"]);
-    assert!(text.contains(&root_id), "{text}");
-    assert!(
-        text.contains(&out_str) || text.contains("out-root"),
-        "{text}"
-    );
-    let listed = run_json(&runtime, &["output-root", "list", "--json"]);
-    assert_eq!(listed["roots"].as_array().unwrap().len(), 1);
-
-    // Duplicate path is an API error (exit 1); clap syntax errors exit 2.
-    let duplicate = run_shiori(
-        &runtime,
-        &["output-root", "add", "--path", &out_str, "--json"],
-    );
-    assert_eq!(duplicate.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("conflict"));
-    let missing = run_shiori(&runtime, &["output-root", "add"]);
-    assert_eq!(missing.status.code(), Some(2));
-
-    let issued = run_json(
-        &runtime,
-        &[
-            "session",
-            "issue",
-            "--subject",
-            "cli-export",
-            "--adapter",
-            "cli",
-            "--tier",
-            "full_content_write",
-            "--json",
-        ],
-    );
-    let session_id = issued["session"]["session_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let granted = run_json(
-        &runtime,
-        &[
-            "output-root",
-            "grant",
-            "--session-id",
-            &session_id,
-            "--root-id",
-            &root_id,
-            "--json",
-        ],
-    );
-    assert_eq!(granted["output_root_ids"], json!([root_id]));
-    let granted_text = run_text(
-        &runtime,
-        &["output-root", "list", "--session-id", &session_id],
-    );
-    assert!(granted_text.contains(&root_id));
-    let revoked = run_json(
-        &runtime,
-        &[
-            "output-root",
-            "revoke",
-            "--session-id",
-            &session_id,
-            "--root-id",
-            &root_id,
-            "--json",
-        ],
-    );
-    assert_eq!(revoked["output_root_ids"], json!([]));
-    let removed = run_json(
-        &runtime,
-        &["output-root", "remove", "--root-id", &root_id, "--json"],
-    );
-    assert_eq!(removed["removed"], json!(true));
-    let remove_again = run_shiori(&runtime, &["output-root", "remove", "--root-id", &root_id]);
-    assert_eq!(remove_again.status.code(), Some(1));
-    stop_core(&runtime);
-}
-
-#[test]
 fn cli_export_save_as_and_job_commands() {
     let tmp = tempfile::tempdir().unwrap();
     let (_library, runtime) = start_core(tmp.path());
@@ -286,12 +182,10 @@ fn cli_export_save_as_and_job_commands() {
 
     let out_dir = tmp.path().join("cli-out");
     fs::create_dir_all(&out_dir).unwrap();
-    let out_str = out_dir.to_string_lossy().into_owned();
-    let root = run_json(
-        &runtime,
-        &["output-root", "add", "--path", &out_str, "--json"],
-    );
-    let root_id = root["root"]["root_id"].as_str().unwrap().to_string();
+    let out_str = fs::canonicalize(&out_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let items = json!([{ "asset_id": asset_id }]).to_string();
 
     // JSON + wait prints the JobView with the ExportJobResult summary.
@@ -300,8 +194,8 @@ fn cli_export_save_as_and_job_commands() {
         &[
             "export",
             "create",
-            "--root-id",
-            &root_id,
+            "--target-dir",
+            &out_str,
             "--relative-dir",
             "cli-export",
             "--items",
@@ -328,14 +222,14 @@ fn cli_export_save_as_and_job_commands() {
     assert!(target.join("manifest.json").is_file());
     assert!(target.join("items/0000/frames/f00.png").is_file());
 
-    // Text output never prints the absolute output root path.
+    // Text output reports the absolute target directory returned by Core.
     let text = run_text(
         &runtime,
         &[
             "export",
             "create",
-            "--root-id",
-            &root_id,
+            "--target-dir",
+            &out_str,
             "--relative-dir",
             "cli-text",
             "--items",
@@ -345,19 +239,18 @@ fn cli_export_save_as_and_job_commands() {
     );
     assert!(text.contains("Result: export_assets"), "{text}");
     assert!(text.contains("delivery_id="), "{text}");
-    assert!(
-        !text.contains(&out_str),
-        "text output leaked root path: {text}"
-    );
+    assert!(text.contains("target_path="), "{text}");
+    assert!(text.contains(&out_str), "{text}");
 
-    // Existing target fails with exit code 1.
+    // Existing target and protected library target fail with exit code 1;
+    // missing --target-dir is a clap syntax error (exit 2).
     let conflict = run_shiori(
         &runtime,
         &[
             "export",
             "create",
-            "--root-id",
-            &root_id,
+            "--target-dir",
+            &out_str,
             "--relative-dir",
             "cli-export",
             "--items",
@@ -365,10 +258,28 @@ fn cli_export_save_as_and_job_commands() {
         ],
     );
     assert_eq!(conflict.status.code(), Some(1));
+    let missing = run_shiori(&runtime, &["export", "create", "--items", &items, "--json"]);
+    assert_eq!(missing.status.code(), Some(2));
+    let protected = run_shiori(
+        &runtime,
+        &[
+            "export",
+            "create",
+            "--target-dir",
+            &tmp.path().join("library").to_string_lossy(),
+            "--relative-dir",
+            "protected",
+            "--items",
+            &items,
+        ],
+    );
+    assert_eq!(protected.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&protected.stderr);
+    assert!(stderr.contains("path_not_allowed"), "{stderr}");
 
     let list = run_json(&runtime, &["export", "list", "--json"]);
     assert_eq!(list["deliveries"].as_array().unwrap().len(), 2);
-    assert!(!list.to_string().contains(&out_str));
+    assert!(list.to_string().contains(&out_str));
     let filtered = run_json(
         &runtime,
         &["export", "list", "--status", "delivered", "--json"],
@@ -376,7 +287,7 @@ fn cli_export_save_as_and_job_commands() {
     assert_eq!(filtered["deliveries"].as_array().unwrap().len(), 2);
     let list_text = run_text(&runtime, &["export", "list"]);
     assert!(list_text.contains("delivered"));
-    assert!(!list_text.contains(&out_str));
+    assert!(list_text.contains(&out_str));
     let get = run_json(
         &runtime,
         &[
@@ -389,6 +300,12 @@ fn cli_export_save_as_and_job_commands() {
         ],
     );
     assert_eq!(get["delivery"]["delivery_id"], json!(delivery_id));
+    assert!(
+        get["delivery"]["target_path"]
+            .as_str()
+            .unwrap()
+            .starts_with(&out_str)
+    );
     let manifest_json = get["manifest_json"].as_str().unwrap();
     assert!(manifest_json.starts_with("{\"items\":["));
     let get_text = run_text(

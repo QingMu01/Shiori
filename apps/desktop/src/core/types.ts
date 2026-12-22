@@ -136,7 +136,7 @@ export interface SessionInfo {
   adapter: string;
   client_name?: string;
   tier: CapabilityTier;
-  scope: { library_id: string; output_root_ids?: string[] };
+  scope: { library_id: string };
   status: SessionStatus;
   created_at: string;
   expires_at: string;
@@ -1140,51 +1140,8 @@ export interface JobView extends JobSummary {
 }
 
 // ---------------------------------------------------------------------------
-// Output roots, exports and deliveries (stage 3.2)
+// Exports and deliveries (stage 3.2)
 // ---------------------------------------------------------------------------
-
-export interface OutputRootInfo {
-  root_id: string;
-  path: string;
-  label?: string;
-  added_at: string;
-}
-
-export interface AddOutputRootParams {
-  path: string;
-  label?: string;
-}
-
-export interface AddOutputRootResult {
-  root: OutputRootInfo;
-}
-
-export interface ListOutputRootsParams {
-  session_id?: string;
-}
-
-export interface RemoveOutputRootParams {
-  root_id: string;
-}
-
-export interface OutputScopeParams {
-  session_id: string;
-  root_id: string;
-}
-
-export interface ListOutputRootsResult {
-  roots: OutputRootInfo[];
-}
-
-export interface RemoveOutputRootResult {
-  root_id: string;
-  removed: true;
-}
-
-export interface OutputScopeResult {
-  session_id: string;
-  output_root_ids: string[];
-}
 
 export interface ExportItemRequest {
   asset_id: string;
@@ -1204,7 +1161,7 @@ export interface ExportSpec {
 }
 
 export interface ExportParams {
-  root_id?: string;
+  target_dir: string;
   relative_dir?: string;
   spec?: ExportSpec;
   items: ExportItemRequest[];
@@ -1223,8 +1180,7 @@ export interface ExportSubmitResult {
   job_id: string;
   delivery_id: string;
   status: string;
-  root_id: string;
-  target_relative_path: string;
+  target_path: string;
   processor: { id: string; version: string };
   items: ExportSubmitItem[];
 }
@@ -1242,8 +1198,7 @@ export interface ExportJobItemResult {
 
 export interface ExportJobResult {
   delivery_id: string;
-  root_id: string;
-  target_relative_path: string;
+  target_path: string;
   manifest_sha256: string;
   manifest_size_bytes: number;
   items: ExportJobItemResult[];
@@ -1256,8 +1211,7 @@ export interface DeliverySummary {
   delivery_id: string;
   job_id: string;
   status: DeliveryStatus;
-  root_id: string;
-  target_relative_path: string;
+  target_path: string;
   manifest_schema?: string;
   manifest_sha256?: string;
   manifest_size_bytes?: number;
@@ -1274,7 +1228,6 @@ export interface DeliverySummary {
 
 export interface DeliveriesListParams {
   status?: DeliveryStatus;
-  root_id?: string;
   limit?: number;
   cursor?: string;
 }

@@ -2709,74 +2709,6 @@ pub struct TrashListResult {
 }
 
 // ---------------------------------------------------------------------------
-// Output roots: admin.output_root.*
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AddOutputRootParams {
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutputRootInfo {
-    pub root_id: String,
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    pub added_at: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AddOutputRootResult {
-    pub root: OutputRootInfo,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ListOutputRootsParams {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListOutputRootsResult {
-    pub roots: Vec<OutputRootInfo>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RemoveOutputRootParams {
-    pub root_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoveOutputRootResult {
-    pub root_id: String,
-    pub removed: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OutputScopeParams {
-    pub session_id: String,
-    pub root_id: String,
-}
-
-pub type OutputRootGrantParams = OutputScopeParams;
-pub type OutputRootRevokeParams = OutputScopeParams;
-pub type GrantOutputRootParams = OutputScopeParams;
-pub type RevokeOutputRootParams = OutputScopeParams;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutputScopeResult {
-    pub session_id: String,
-    pub output_root_ids: Vec<String>,
-}
-
-// ---------------------------------------------------------------------------
 // Approvals: approval.request and admin.approval.* (contract §8.41)
 // ---------------------------------------------------------------------------
 
@@ -3110,8 +3042,9 @@ pub struct ExportItemRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportParams {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root_id: Option<String>,
+    /// Existing absolute destination directory outside the library/runtime.
+    pub target_dir: String,
+    /// Optional new relative subdirectory under `target_dir`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relative_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3135,8 +3068,7 @@ pub struct ExportSubmitResult {
     pub job_id: String,
     pub delivery_id: String,
     pub status: JobStatus,
-    pub root_id: String,
-    pub target_relative_path: String,
+    pub target_path: String,
     pub processor: ProcessorRef,
     pub items: Vec<ExportSubmitItem>,
 }
@@ -3173,8 +3105,7 @@ pub struct ExportJobItemResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportJobResult {
     pub delivery_id: String,
-    pub root_id: String,
-    pub target_relative_path: String,
+    pub target_path: String,
     pub manifest_sha256: String,
     pub manifest_size_bytes: u64,
     pub items: Vec<ExportJobItemResult>,
@@ -3208,8 +3139,7 @@ pub struct DeliverySummary {
     pub delivery_id: String,
     pub job_id: String,
     pub status: DeliveryStatus,
-    pub root_id: String,
-    pub target_relative_path: String,
+    pub target_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_schema: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3236,8 +3166,6 @@ pub struct DeliverySummary {
 pub struct DeliveriesListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<DeliveryStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

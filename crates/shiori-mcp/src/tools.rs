@@ -834,10 +834,9 @@ fn get_job(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreErr
             }
             JobResult::ExportAssets(result) => {
                 lines.push(format!(
-                    "result: export_assets delivery_id={} root_id={} target_relative_path={} manifest_sha256={} manifest_size_bytes={} success={} failure={} aborted={}",
+                    "result: export_assets delivery_id={} target_path={} manifest_sha256={} manifest_size_bytes={} success={} failure={} aborted={}",
                     result.delivery_id,
-                    result.root_id,
-                    result.target_relative_path,
+                    result.target_path,
                     result.manifest_sha256,
                     result.manifest_size_bytes,
                     result.success_count,
@@ -1726,11 +1725,10 @@ fn export_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, C
     let result: ExportSubmitResult = parse_result(raw.clone())?;
     let output_count: u32 = result.items.iter().map(|item| item.output_count).sum();
     let text = format!(
-        "phase=queued job_id={} delivery_id={} root_id={} target_relative_path={} processor={}@{} items={} output_count={}\nartifacts are not published yet; use get_job to query progress, delivery status and per-item results",
+        "phase=queued job_id={} delivery_id={} target_path={} processor={}@{} items={} output_count={}\nartifacts are not published yet; use get_job to query progress, delivery status and per-item results",
         result.job_id,
         result.delivery_id,
-        result.root_id,
-        result.target_relative_path,
+        result.target_path,
         result.processor.id,
         result.processor.version,
         result.items.len(),

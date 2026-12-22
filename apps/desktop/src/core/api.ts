@@ -17,8 +17,6 @@ import {
   coreStop,
 } from "./transport.ts";
 import type {
-  AddOutputRootParams,
-  AddOutputRootResult,
   AdminServerInfo,
   AnalysisBatchParams,
   AnalysisBatchPreviewResult,
@@ -70,12 +68,8 @@ import type {
   JobsListResult,
   LifecycleBatchParams,
   LifecycleBatchResult,
-  ListOutputRootsParams,
-  ListOutputRootsResult,
   MoveAssetsParams,
   MoveAssetsResult,
-  OutputScopeParams,
-  OutputScopeResult,
   Params,
   PreviewManifest,
   PreviewReadResult,
@@ -83,8 +77,6 @@ import type {
   PurgeBatchResult,
   RebuildIndexParams,
   RebuildIndexResult,
-  RemoveOutputRootParams,
-  RemoveOutputRootResult,
   ReplaceContentParams,
   ReplaceContentResult,
   RestoreResult,
@@ -245,17 +237,6 @@ export const api = {
   deliveriesList: (params: DeliveriesListParams = {}): Promise<DeliveriesListResult> =>
     call("deliveries.list", params),
   deliveriesGet: (params: DeliveriesGetParams): Promise<DeliveryView> => call("deliveries.get", params),
-
-  adminOutputRootList: (params: ListOutputRootsParams = {}): Promise<ListOutputRootsResult> =>
-    call("admin.output_root.list", params),
-  adminOutputRootAdd: (params: AddOutputRootParams, key?: string): Promise<AddOutputRootResult> =>
-    call("admin.output_root.add", params, key),
-  adminOutputRootRemove: (params: RemoveOutputRootParams, key?: string): Promise<RemoveOutputRootResult> =>
-    call("admin.output_root.remove", params, key),
-  adminOutputRootGrant: (params: OutputScopeParams, key?: string): Promise<OutputScopeResult> =>
-    call("admin.output_root.grant", params, key),
-  adminOutputRootRevoke: (params: OutputScopeParams, key?: string): Promise<OutputScopeResult> =>
-    call("admin.output_root.revoke", params, key),
 
   adminApprovalPolicyGet: (): Promise<ApprovalPolicy> => call("admin.approval.policy.get"),
   adminApprovalPolicySet: (params: ApprovalPolicySetParams, key?: string): Promise<ApprovalPolicy> =>

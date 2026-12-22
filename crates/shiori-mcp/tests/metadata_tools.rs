@@ -89,7 +89,7 @@ fn tools_list_changed_notification_before_list_and_after_call() {
     }));
 
     let list = client.request("tools/list", json!({}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
     // First list after initialize never emits a notification.
     assert_no_pending_notification(&mut client);
 
@@ -120,7 +120,7 @@ fn tools_list_changed_notification_before_list_and_after_call() {
     assert!(notification.get("params").is_none());
     let listed = client.read_message();
     assert_eq!(listed["id"], json!(50));
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 9);
     // The list response becomes the new baseline: no duplicate notification.
     assert_no_pending_notification(&mut client);
 
@@ -177,7 +177,7 @@ fn tools_list_changed_notification_before_list_and_after_call() {
 
     // tools/list after the notification sees the same tool set without a duplicate.
     let relisted = client.request("tools/list", json!({}));
-    assert_eq!(relisted["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(relisted["result"]["tools"].as_array().unwrap().len(), 7);
     assert_no_pending_notification(&mut client);
     drop(client);
 
@@ -187,7 +187,7 @@ fn tools_list_changed_notification_before_list_and_after_call() {
     let mut plain_client = McpClient::start(&fixture.runtime, &plain.token);
     plain_client.initialize_and_notify();
     let list = plain_client.request("tools/list", json!({}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
     fixture
         .admin
         .admin_session_set_tier(
@@ -199,7 +199,7 @@ fn tools_list_changed_notification_before_list_and_after_call() {
         )
         .expect("set tier");
     let list = plain_client.request("tools/list", json!({}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
     assert_no_pending_notification(&mut plain_client);
     fixture
         .admin

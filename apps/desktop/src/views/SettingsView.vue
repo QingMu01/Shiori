@@ -11,7 +11,7 @@ import SettingsRules from "../components/settings/SettingsRules.vue";
 
 const SECTIONS: readonly { id: SettingsSection; hint: string }[] = [
   { id: "ai", hint: "模型提供方、任务策略，以及分析覆盖率与用量；模型分析为可选功能。" },
-  { id: "delivery", hint: "登记导出目录并查看导出交付记录。" },
+  { id: "delivery", hint: "查看导出交付记录。" },
   { id: "backup", hint: "备份与恢复素材库，调整回收站保留期限。" },
   { id: "rules", hint: "字段策略、标签晋升、受控词表、审批策略与导入目录。" },
   { id: "diagnostics", hint: "Core 进程、维护开关、索引重建与任务诊断。" },

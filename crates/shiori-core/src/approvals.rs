@@ -20,7 +20,6 @@ use crate::db;
 use crate::dispatch::AuthContext;
 use crate::field_policy;
 use crate::metadata::{self, METADATA_FIELD_ORDER, ParsedPatch};
-use crate::output_roots::{self, OutputRootRow};
 use crate::params;
 use crate::sessions::{self, SessionRow};
 use crate::state::CoreState;
@@ -36,10 +35,6 @@ const DEFAULT_MAX_PENDING_PER_SESSION: u32 = 20;
 const MAX_REASON_CHARS: usize = 512;
 
 pub(crate) const ACTION_SESSION_SET_TIER: &str = "session.set_tier";
-pub(crate) const ACTION_SESSION_GRANT_OUTPUT_ROOT: &str = "session.grant_output_root";
-pub(crate) const ACTION_SESSION_REVOKE_OUTPUT_ROOT: &str = "session.revoke_output_root";
-pub(crate) const ACTION_OUTPUT_ROOT_ADD: &str = "output_root.add";
-pub(crate) const ACTION_OUTPUT_ROOT_REMOVE: &str = "output_root.remove";
 pub(crate) const ACTION_RETENTION_PURGE: &str = "admin.retention.purge";
 pub(crate) const ACTION_ASSETS_TRASH: &str = "assets.trash";
 pub(crate) const ACTION_UPDATE_METADATA: &str = "assets.update_metadata";
@@ -47,24 +42,13 @@ pub(crate) const ACTION_REVERT_METADATA: &str = "assets.revert_metadata";
 
 const ALL_ACTIONS: &[&str] = &[
     ACTION_SESSION_SET_TIER,
-    ACTION_SESSION_GRANT_OUTPUT_ROOT,
-    ACTION_SESSION_REVOKE_OUTPUT_ROOT,
-    ACTION_OUTPUT_ROOT_ADD,
-    ACTION_OUTPUT_ROOT_REMOVE,
     ACTION_RETENTION_PURGE,
     ACTION_ASSETS_TRASH,
     ACTION_UPDATE_METADATA,
     ACTION_REVERT_METADATA,
 ];
 
-const EXECUTABLE_ACTIONS: &[&str] = &[
-    ACTION_SESSION_SET_TIER,
-    ACTION_SESSION_GRANT_OUTPUT_ROOT,
-    ACTION_SESSION_REVOKE_OUTPUT_ROOT,
-    ACTION_OUTPUT_ROOT_ADD,
-    ACTION_OUTPUT_ROOT_REMOVE,
-    ACTION_RETENTION_PURGE,
-];
+const EXECUTABLE_ACTIONS: &[&str] = &[ACTION_SESSION_SET_TIER, ACTION_RETENTION_PURGE];
 
 fn invalid(message: impl Into<String>, field: &str, reason: &str) -> ApiError {
     ApiError::new(ErrorCode::InvalidRequest, message)
@@ -85,19 +69,11 @@ fn is_executable_action(action: &str) -> bool {
 }
 
 fn is_session_action(action: &str) -> bool {
-    matches!(
-        action,
-        ACTION_SESSION_SET_TIER
-            | ACTION_SESSION_GRANT_OUTPUT_ROOT
-            | ACTION_SESSION_REVOKE_OUTPUT_ROOT
-    )
+    action == ACTION_SESSION_SET_TIER
 }
 
 fn is_admin_only_action(action: &str) -> bool {
-    matches!(
-        action,
-        ACTION_OUTPUT_ROOT_ADD | ACTION_OUTPUT_ROOT_REMOVE | ACTION_RETENTION_PURGE
-    )
+    action == ACTION_RETENTION_PURGE
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,81 +976,6 @@ pub(crate) fn capability_approval_error(
     );
     attachment.augment_error(&mut error);
     error
-}
-
-/// Output-root grant approval creation on `assets.export` rejection.
-fn ensure_output_grant_approval_inner(
-    conn: &mut Connection,
-    auth: &AuthContext,
-    session: &SessionRow,
-    root: &OutputRootRow,
-    request_id: &str,
-) -> ApprovalAttachment {
-    let normalized = json!({
-        "session_id": session.session_id,
-        "root_id": root.root_id,
-    });
-    let preview = json!({
-        "session_id": session.session_id,
-        "session_status": sessions::status_as_str(session.status_at(now_epoch())),
-        "root_id": root.root_id,
-        "root_path": root.path,
-        "granted": false,
-    });
-    let now = now_epoch();
-    let now_text = now_rfc3339();
-    match conn.transaction() {
-        Ok(tx) => {
-            let attachment = try_create_or_reuse_tx(
-                &tx,
-                auth,
-                ACTION_SESSION_GRANT_OUTPUT_ROOT,
-                Some(session.session_id.as_str()),
-                &normalized,
-                &preview,
-                request_id,
-                now,
-                &now_text,
-            );
-            if let Err(db_error) = tx.commit() {
-                crate::log::error(
-                    "auto_approval_commit_failed",
-                    &[("detail", Value::String(db_error.to_string()))],
-                );
-            }
-            attachment
-        }
-        Err(db_error) => {
-            crate::log::error(
-                "auto_approval_tx_failed",
-                &[("detail", Value::String(db_error.to_string()))],
-            );
-            let mut attachment = ApprovalAttachment::unavailable(ACTION_SESSION_GRANT_OUTPUT_ROOT);
-            attachment.max_pending = Some(DEFAULT_MAX_PENDING_PER_SESSION);
-            attachment
-        }
-    }
-}
-
-pub(crate) fn ensure_output_grant_approval(
-    state: &CoreState,
-    auth: &AuthContext,
-    session: &SessionRow,
-    root: &OutputRootRow,
-    request_id: &str,
-) -> ApprovalAttachment {
-    let mut conn = state.db.lock();
-    ensure_output_grant_approval_inner(&mut conn, auth, session, root, request_id)
-}
-
-pub(crate) fn ensure_output_grant_approval_conn(
-    conn: &mut Connection,
-    auth: &AuthContext,
-    session: &SessionRow,
-    root: &OutputRootRow,
-    request_id: &str,
-) -> ApprovalAttachment {
-    ensure_output_grant_approval_inner(conn, auth, session, root, request_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -2047,7 +1948,6 @@ fn validate_action_params(
     action: &str,
     action_params: &Value,
     now: i64,
-    prevalidated_output_root: Option<(String, Option<String>)>,
 ) -> Result<ValidatedAction, ApiError> {
     let Some(object) = action_params.as_object() else {
         return Err(invalid(
@@ -2103,127 +2003,6 @@ fn validate_action_params(
                 normalized_params: normalized,
                 preview_snapshot: preview,
                 target_session_id: Some(session_id),
-            })
-        }
-        ACTION_SESSION_GRANT_OUTPUT_ROOT | ACTION_SESSION_REVOKE_OUTPUT_ROOT => {
-            let grant = action == ACTION_SESSION_GRANT_OUTPUT_ROOT;
-            params::check_known_keys(
-                action_params,
-                &["session_id", "root_id"],
-                "session output root action params",
-            )?;
-            if grant
-                && let AuthContext::Session(session) = auth
-                && !auth_mod::tier_allows(session.tier, CapabilityTier::FullContentWrite)
-            {
-                let mut error = capability_error(
-                    CapabilityTier::FullContentWrite,
-                    session.tier,
-                    "approval.request",
-                );
-                error
-                    .details
-                    .insert("action".to_string(), Value::String(action.to_string()));
-                return Err(error);
-            }
-            let session_id = parse_field_string(object, "session_id")?.to_string();
-            let root_id = parse_field_string(object, "root_id")?.to_string();
-            if let AuthContext::Session(session) = auth
-                && session.session_id != session_id
-            {
-                return Err(ApiError::new(
-                    ErrorCode::OutOfScope,
-                    "data session can only request its own output scope change",
-                )
-                .with_detail("reason", "target_session_mismatch"));
-            }
-            let session_row = active_session(conn, &session_id, now)?;
-            let root = output_roots::find_root(conn, &root_id)?.ok_or_else(not_found)?;
-            let granted = output_roots::is_granted(conn, &session_id, &root_id)?;
-            if grant && granted {
-                return Err(invalid(
-                    "output root is already granted to this session",
-                    "root_id",
-                    "approval_not_required",
-                ));
-            }
-            if !grant && !granted {
-                return Err(invalid(
-                    "output root is not granted to this session",
-                    "root_id",
-                    "approval_not_required",
-                ));
-            }
-            let normalized = json!({ "session_id": session_id, "root_id": root_id });
-            let preview = json!({
-                "session_id": session_id,
-                "session_status": session_status_text(&session_row, now),
-                "root_id": root_id,
-                "root_path": root.path,
-                "granted": granted,
-            });
-            Ok(ValidatedAction {
-                normalized_params: normalized,
-                preview_snapshot: preview,
-                target_session_id: Some(session_id),
-            })
-        }
-        ACTION_OUTPUT_ROOT_ADD => {
-            let Some((canonical, label)) = prevalidated_output_root else {
-                return Err(ApiError::new(
-                    ErrorCode::Internal,
-                    "output root was not validated",
-                ));
-            };
-            let existing: Option<String> = db::map_db(
-                "output root duplicate check",
-                conn.query_row(
-                    "SELECT root_id FROM output_roots WHERE path = ?1",
-                    params![canonical],
-                    |row| row.get(0),
-                )
-                .optional(),
-            )?;
-            if let Some(existing_id) = existing {
-                return Err(
-                    ApiError::new(ErrorCode::Conflict, "output root already exists")
-                        .with_detail("reason", "output_root_exists")
-                        .with_detail("root_id", existing_id),
-                );
-            }
-            let mut normalized = Map::new();
-            normalized.insert("path".to_string(), Value::String(canonical.clone()));
-            let mut preview = Map::new();
-            preview.insert("canonical_path".to_string(), Value::String(canonical));
-            if let Some(label) = &label {
-                normalized.insert("label".to_string(), Value::String(label.clone()));
-                preview.insert("label".to_string(), Value::String(label.clone()));
-            }
-            preview.insert("exists".to_string(), Value::Bool(true));
-            preview.insert("writable".to_string(), Value::Bool(true));
-            preview.insert("overlaps_library".to_string(), Value::Bool(false));
-            Ok(ValidatedAction {
-                normalized_params: Value::Object(normalized),
-                preview_snapshot: Value::Object(preview),
-                target_session_id: None,
-            })
-        }
-        ACTION_OUTPUT_ROOT_REMOVE => {
-            params::check_known_keys(
-                action_params,
-                &["root_id"],
-                "output_root.remove action params",
-            )?;
-            let root_id = parse_field_string(object, "root_id")?.to_string();
-            let root = output_roots::find_root(conn, &root_id)?.ok_or_else(not_found)?;
-            Ok(ValidatedAction {
-                normalized_params: json!({ "root_id": root_id }),
-                preview_snapshot: json!({
-                    "root_id": root_id,
-                    "path": root.path,
-                    "exists": true,
-                }),
-                target_session_id: None,
             })
         }
         ACTION_RETENTION_PURGE => {
@@ -2418,53 +2197,6 @@ fn validate_action_params(
     }
 }
 
-pub(crate) fn output_root_add_params(values: &Value) -> Result<(String, Option<String>), ApiError> {
-    params::check_known_keys(values, &["path", "label"], "output root add params")?;
-    let object = values
-        .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
-    let raw_path = parse_field_string_allow_empty(object, "path")?;
-    let label = match object.get("label") {
-        None => None,
-        Some(Value::String(text)) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() || trimmed.chars().count() > 128 {
-                return Err(invalid(
-                    "label must be 1 to 128 characters after trimming",
-                    "label",
-                    "invalid_value",
-                ));
-            }
-            Some(trimmed.to_string())
-        }
-        Some(_) => {
-            return Err(invalid("label must be a string", "label", "invalid_type"));
-        }
-    };
-    Ok((raw_path.to_string(), label))
-}
-
-fn parse_field_string_allow_empty<'a>(
-    object: &'a Map<String, Value>,
-    field: &str,
-) -> Result<&'a str, ApiError> {
-    let Some(value) = object.get(field) else {
-        return Err(invalid(
-            format!("missing field `{field}`"),
-            field,
-            "missing_field",
-        ));
-    };
-    let Some(text) = value.as_str() else {
-        return Err(invalid(
-            format!("{field} must be a string"),
-            field,
-            "invalid_type",
-        ));
-    };
-    Ok(text)
-}
-
 fn check_action_identity(
     auth: &AuthContext,
     action: &str,
@@ -2517,9 +2249,7 @@ fn check_action_identity(
     }
     if let AuthContext::Session(session) = auth {
         let required = match action {
-            ACTION_SESSION_GRANT_OUTPUT_ROOT | ACTION_ASSETS_TRASH => {
-                Some(CapabilityTier::FullContentWrite)
-            }
+            ACTION_ASSETS_TRASH => Some(CapabilityTier::FullContentWrite),
             ACTION_UPDATE_METADATA | ACTION_REVERT_METADATA => Some(CapabilityTier::MetadataWrite),
             _ => None,
         };
@@ -2628,18 +2358,6 @@ fn request_inner(
 
     let _ = expire_due(state)?;
 
-    let prevalidated_output_root = if action == ACTION_OUTPUT_ROOT_ADD {
-        let (raw_path, label) = output_root_add_params(&action_params)?;
-        let canonical = output_roots::validate_output_root(
-            std::path::Path::new(&raw_path),
-            state.library.root(),
-            &state.runtime_dir,
-        )?;
-        Some((canonical.to_string_lossy().into_owned(), label))
-    } else {
-        None
-    };
-
     let mut conn = state.db.lock();
     let tx = db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
@@ -2648,15 +2366,7 @@ fn request_inner(
         db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
-    let validated = validate_action_params(
-        state,
-        &tx,
-        auth,
-        &action,
-        &action_params,
-        now,
-        prevalidated_output_root,
-    )?;
+    let validated = validate_action_params(state, &tx, auth, &action, &action_params, now)?;
     let outcome = create_or_reuse_tx(
         &tx,
         auth,
@@ -3386,42 +3096,6 @@ pub(crate) fn recompute_preview_snapshot(
                 "requested_tier": requested_tier,
             })))
         }
-        ACTION_SESSION_GRANT_OUTPUT_ROOT | ACTION_SESSION_REVOKE_OUTPUT_ROOT => {
-            let Some(session_id) = normalized_params.get("session_id").and_then(Value::as_str)
-            else {
-                return Ok(None);
-            };
-            let Some(root_id) = normalized_params.get("root_id").and_then(Value::as_str) else {
-                return Ok(None);
-            };
-            let Some(row) = sessions::find_session_by_id(conn, session_id)? else {
-                return Ok(None);
-            };
-            let Some(root) = output_roots::find_root(conn, root_id)? else {
-                return Ok(None);
-            };
-            let granted = output_roots::is_granted(conn, session_id, root_id)?;
-            Ok(Some(json!({
-                "session_id": session_id,
-                "session_status": session_status_text(&row, now),
-                "root_id": root_id,
-                "root_path": root.path,
-                "granted": granted,
-            })))
-        }
-        ACTION_OUTPUT_ROOT_REMOVE => {
-            let Some(root_id) = normalized_params.get("root_id").and_then(Value::as_str) else {
-                return Ok(None);
-            };
-            let Some(root) = output_roots::find_root(conn, root_id)? else {
-                return Ok(None);
-            };
-            Ok(Some(json!({
-                "root_id": root_id,
-                "path": root.path,
-                "exists": true,
-            })))
-        }
         ACTION_RETENTION_PURGE => {
             let Some(items_values) = normalized_params.get("items").and_then(Value::as_array)
             else {
@@ -3481,46 +3155,6 @@ fn record_execution_error_tx(
     Ok(())
 }
 
-type OutputRootAddValidation = Result<(String, Option<String>), ApiError>;
-
-fn precheck_output_root_add(
-    state: &CoreState,
-    approval_id: &str,
-) -> Result<Option<OutputRootAddValidation>, ApiError> {
-    let row = {
-        let conn = state.db.lock();
-        load_approval(&conn, approval_id)?
-    };
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    if row.action != ACTION_OUTPUT_ROOT_ADD
-        || row.status != ApprovalStatus::Approved
-        || row.expires_epoch <= now_epoch()
-    {
-        return Ok(None);
-    }
-    let params = row.params_value()?;
-    let Some(path) = params.get("path").and_then(Value::as_str) else {
-        return Ok(Some(Err(invalid(
-            "approval params are missing path",
-            "path",
-            "invalid_value",
-        ))));
-    };
-    let label = params
-        .get("label")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let validated = output_roots::validate_output_root(
-        std::path::Path::new(path),
-        state.library.root(),
-        &state.runtime_dir,
-    )
-    .map(|canonical| (canonical.to_string_lossy().into_owned(), label));
-    Ok(Some(validated))
-}
-
 fn recheck_session_execution(
     conn: &Connection,
     action: &str,
@@ -3572,52 +3206,6 @@ fn recheck_session_execution(
             }
             Ok(())
         }
-        ACTION_SESSION_GRANT_OUTPUT_ROOT | ACTION_SESSION_REVOKE_OUTPUT_ROOT => {
-            let Some(session_id) = params.get("session_id").and_then(Value::as_str) else {
-                return Err(conflict(
-                    "approval_preview_mismatch",
-                    "approval params are invalid",
-                ));
-            };
-            let Some(root_id) = params.get("root_id").and_then(Value::as_str) else {
-                return Err(conflict(
-                    "approval_preview_mismatch",
-                    "approval params are invalid",
-                ));
-            };
-            let Some(row) = sessions::find_session_by_id(conn, session_id)? else {
-                return Err(conflict(
-                    "approval_preview_mismatch",
-                    "target session no longer exists",
-                ));
-            };
-            match row.status_at(now) {
-                shiori_api::SessionStatus::Active => {}
-                shiori_api::SessionStatus::Revoked => {
-                    return Err(ApiError::new(ErrorCode::Conflict, "session is revoked")
-                        .with_detail("reason", "session_revoked"));
-                }
-                shiori_api::SessionStatus::Expired => {
-                    return Err(ApiError::new(ErrorCode::Conflict, "session is expired")
-                        .with_detail("reason", "session_expired"));
-                }
-            }
-            if output_roots::find_root(conn, root_id)?.is_none() {
-                return Err(conflict(
-                    "approval_preview_mismatch",
-                    "output root no longer exists",
-                ));
-            }
-            let granted = output_roots::is_granted(conn, session_id, root_id)?;
-            let expected = action == ACTION_SESSION_REVOKE_OUTPUT_ROOT;
-            if granted != expected {
-                return Err(conflict(
-                    "approval_preview_mismatch",
-                    "output root grant state changed",
-                ));
-            }
-            Ok(())
-        }
         _ => Ok(()),
     }
 }
@@ -3633,7 +3221,6 @@ fn run_action_tx(
     auth: &AuthContext,
     row: &ApprovalRow,
     params: &Value,
-    output_root_add: Option<&(String, Option<String>)>,
     request_id: &str,
     now: i64,
     now_text: &str,
@@ -3666,85 +3253,6 @@ fn run_action_tx(
                 tier,
                 request_id,
                 now,
-                now_text,
-                Some(&row.approval_id),
-            )?;
-            Ok(ActionExecution {
-                result,
-                retention_changed: false,
-            })
-        }
-        ACTION_SESSION_GRANT_OUTPUT_ROOT | ACTION_SESSION_REVOKE_OUTPUT_ROOT => {
-            let session_id = params
-                .get("session_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    invalid(
-                        "approval params are missing session_id",
-                        "session_id",
-                        "invalid_value",
-                    )
-                })?;
-            let root_id = params
-                .get("root_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    invalid(
-                        "approval params are missing root_id",
-                        "root_id",
-                        "invalid_value",
-                    )
-                })?;
-            let grant = row.action == ACTION_SESSION_GRANT_OUTPUT_ROOT;
-            let result = output_roots::grant_or_revoke_in_tx(
-                conn,
-                auth,
-                session_id,
-                root_id,
-                grant,
-                request_id,
-                now_text,
-                Some(&row.approval_id),
-            )?;
-            Ok(ActionExecution {
-                result,
-                retention_changed: false,
-            })
-        }
-        ACTION_OUTPUT_ROOT_ADD => {
-            let (canonical, label) = output_root_add.ok_or_else(|| {
-                ApiError::new(ErrorCode::Internal, "output root validation unavailable")
-            })?;
-            let result = output_roots::add_in_tx(
-                conn,
-                auth,
-                canonical,
-                label.as_deref(),
-                request_id,
-                now_text,
-                Some(&row.approval_id),
-            )?;
-            Ok(ActionExecution {
-                result,
-                retention_changed: false,
-            })
-        }
-        ACTION_OUTPUT_ROOT_REMOVE => {
-            let root_id = params
-                .get("root_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    invalid(
-                        "approval params are missing root_id",
-                        "root_id",
-                        "invalid_value",
-                    )
-                })?;
-            let result = output_roots::remove_in_tx(
-                conn,
-                auth,
-                root_id,
-                request_id,
                 now_text,
                 Some(&row.approval_id),
             )?;
@@ -3849,14 +3357,6 @@ fn execute_inner(
         db::map_db("transaction commit", tx.commit())?;
     }
     let _ = expire_due(state)?;
-    let output_root_add_precheck = precheck_output_root_add(state, &approval_id)?;
-    let output_root_add_result = output_root_add_precheck
-        .as_ref()
-        .map(|result| match result {
-            Ok(value) => Ok(value.clone()),
-            Err(error) => Err(error.clone()),
-        });
-
     let mut conn = state.db.lock();
     let mut tx = db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
@@ -3903,71 +3403,25 @@ fn execute_inner(
         return Err(action_not_executable());
     }
     let params = row.params_value()?;
-    let mut validated_output_root: Option<(String, Option<String>)> = None;
-    if row.action == ACTION_OUTPUT_ROOT_ADD {
-        match &output_root_add_result {
-            Some(Ok(value)) => validated_output_root = Some(value.clone()),
-            Some(Err(error)) => {
-                record_execution_error_tx(&tx, &approval_id, error)?;
-                db::map_db("transaction commit", tx.commit())?;
-                return Err(error.clone());
-            }
-            None => {
-                let error = ApiError::new(
-                    ErrorCode::Internal,
-                    "output root validation was not performed",
-                );
-                record_execution_error_tx(&tx, &approval_id, &error)?;
-                db::map_db("transaction commit", tx.commit())?;
-                return Err(error);
-            }
-        }
-        let (canonical, _) = validated_output_root.as_ref().expect("validated");
-        let snapshot = {
-            let mut object = Map::new();
-            object.insert(
-                "canonical_path".to_string(),
-                Value::String(canonical.clone()),
-            );
-            if let Some(label) = params.get("label").and_then(Value::as_str) {
-                object.insert("label".to_string(), Value::String(label.to_string()));
-            }
-            object.insert("exists".to_string(), Value::Bool(true));
-            object.insert("writable".to_string(), Value::Bool(true));
-            object.insert("overlaps_library".to_string(), Value::Bool(false));
-            Value::Object(object)
-        };
-        let digest = preview_digest(&row.action, &snapshot)?;
-        if digest != row.preview_digest {
-            let error = conflict(
-                "approval_preview_mismatch",
-                "approval preview digest does not match current state",
-            );
-            record_execution_error_tx(&tx, &approval_id, &error)?;
-            db::map_db("transaction commit", tx.commit())?;
-            return Err(error);
-        }
-    } else {
-        let current_snapshot = recompute_preview_snapshot(&tx, &row.action, &params, now)?;
-        let Some(current_snapshot) = current_snapshot else {
-            let error = conflict(
-                "approval_preview_mismatch",
-                "approval preview digest does not match current state",
-            );
-            record_execution_error_tx(&tx, &approval_id, &error)?;
-            db::map_db("transaction commit", tx.commit())?;
-            return Err(error);
-        };
-        let digest = preview_digest(&row.action, &current_snapshot)?;
-        if digest != row.preview_digest {
-            let error = conflict(
-                "approval_preview_mismatch",
-                "approval preview digest does not match current state",
-            );
-            record_execution_error_tx(&tx, &approval_id, &error)?;
-            db::map_db("transaction commit", tx.commit())?;
-            return Err(error);
-        }
+    let current_snapshot = recompute_preview_snapshot(&tx, &row.action, &params, now)?;
+    let Some(current_snapshot) = current_snapshot else {
+        let error = conflict(
+            "approval_preview_mismatch",
+            "approval preview digest does not match current state",
+        );
+        record_execution_error_tx(&tx, &approval_id, &error)?;
+        db::map_db("transaction commit", tx.commit())?;
+        return Err(error);
+    };
+    let digest = preview_digest(&row.action, &current_snapshot)?;
+    if digest != row.preview_digest {
+        let error = conflict(
+            "approval_preview_mismatch",
+            "approval preview digest does not match current state",
+        );
+        record_execution_error_tx(&tx, &approval_id, &error)?;
+        db::map_db("transaction commit", tx.commit())?;
+        return Err(error);
     }
     if let Err(error) = recheck_session_execution(&tx, &row.action, &params, now) {
         let mismatch = matches!(
@@ -3982,16 +3436,7 @@ fn execute_inner(
     }
     let action_result = {
         let mut savepoint = db::map_db("savepoint begin", tx.savepoint())?;
-        match run_action_tx(
-            &savepoint,
-            auth,
-            &row,
-            &params,
-            validated_output_root.as_ref(),
-            request_id,
-            now,
-            &now_text,
-        ) {
+        match run_action_tx(&savepoint, auth, &row, &params, request_id, now, &now_text) {
             Ok(execution) => {
                 db::map_db("savepoint commit", savepoint.commit())?;
                 Ok(execution)

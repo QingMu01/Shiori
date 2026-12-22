@@ -869,7 +869,7 @@ fn backup_protects_snapshot_blobs_from_purge_and_gc() {
 fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
     let mut ws = Workspace::start();
     let (asset_a, version_a) = ws.import_sample(SampleCode::A);
-    let (_asset_d, version_d) = ws.import_sample(SampleCode::D);
+    let (asset_d, version_d) = ws.import_sample(SampleCode::D);
     ws.wait_derived_ready(&[version_a.clone(), version_d.clone()]);
 
     // Metadata revision 2, collection membership (revision 3).
@@ -930,20 +930,9 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
         .expect("add member");
     let baseline = ws.get_asset(&asset_a);
 
-    // Output root + session with grant.
-    let output_dir = ws.tmp_path("outroot");
-    fs::create_dir_all(&output_dir).unwrap();
-    let root = ws
-        .admin
-        .admin_output_root_add(
-            &AddOutputRootParams {
-                path: output_dir.to_string_lossy().into_owned(),
-                label: Some("out".to_string()),
-            },
-            None,
-        )
-        .expect("add output root")
-        .root;
+    // Export target directory and session.
+    let export_dir = ws.tmp_path("export-targets");
+    fs::create_dir_all(&export_dir).unwrap();
     let library_id = ws.admin.server_info().unwrap().library_id;
     let issued = ws
         .admin
@@ -958,7 +947,6 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
             tier: Some(CapabilityTier::FullContentWrite),
             scope: Some(SessionScope {
                 library_id: library_id.clone(),
-                output_root_ids: Some(vec![root.root_id.clone()]),
             }),
             ttl_seconds: Some(86400),
             quota: None,
@@ -1033,26 +1021,24 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
         .admin
         .approval_request(
             &ApprovalRequestParams {
-                action: "output_root.remove".to_string(),
-                params: json!({ "root_id": root.root_id }),
+                action: "admin.retention.purge".to_string(),
+                params: json!({ "items": [{ "asset_id": asset_a }] }),
                 target_session_id: None,
             },
             None,
         )
-        .expect("request approval");
-    let add_root_dir = ws.tmp_path("addroot");
-    fs::create_dir_all(&add_root_dir).unwrap();
+        .expect("request pending approval");
     let approved_request = ws
         .admin
         .approval_request(
             &ApprovalRequestParams {
-                action: "output_root.add".to_string(),
-                params: json!({ "path": add_root_dir.to_string_lossy(), "label": "add" }),
+                action: "admin.retention.purge".to_string(),
+                params: json!({ "items": [{ "asset_id": asset_d }] }),
                 target_session_id: None,
             },
             None,
         )
-        .expect("request add approval");
+        .expect("request approved approval");
     let approved = ws
         .admin
         .admin_approval_decide(
@@ -1098,7 +1084,7 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
             )
             .unwrap();
         }
-        for (delivery_id, job_id, status, started_at, relative) in [
+        for (delivery_id, job_id, status, started_at, target_name) in [
             (queued_delivery, queued_job, "queued", None, "rel-queued"),
             (
                 running_delivery,
@@ -1108,20 +1094,19 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
                 "rel-running",
             ),
         ] {
+            let target_path = export_dir.join(target_name).to_string_lossy().into_owned();
             db.execute(
                 "INSERT INTO export_deliveries(delivery_id, job_id, owner_kind, owner_session_id,
                     library_visible, root_id, target_relative_path, target_path, status,
                     manifest_schema, manifest_sha256, manifest_size_bytes, manifest_json,
                     processor_id, processor_version, item_count, output_count, total_bytes,
                     created_at, started_at, delivered_at, failed_at, error_json)
-                 VALUES (?1, ?2, 'admin', NULL, 1, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL,
-                    'shiori-export-frames', '1', 1, 0, 0, ?7, ?8, NULL, NULL, NULL)",
+                 VALUES (?1, ?2, 'admin', NULL, 1, '', ?3, ?3, ?4, NULL, NULL, NULL, NULL,
+                    'shiori-export-frames', '1', 1, 0, 0, ?5, ?6, NULL, NULL, NULL)",
                 params![
                     delivery_id,
                     job_id,
-                    root.root_id,
-                    relative,
-                    output_dir.join(relative).to_string_lossy(),
+                    target_path,
                     status,
                     now_text,
                     started_at
@@ -1355,14 +1340,6 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
             ),
             0
         );
-        let scoped: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM session_output_roots WHERE session_id = ?1 AND root_id = ?2",
-                params![old_session_id, root.root_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(scoped, 1);
         assert_eq!(db_count(&db, "SELECT COUNT(*) FROM idempotency"), 0);
         assert_eq!(db_count(&db, "SELECT COUNT(*) FROM search_documents"), 0);
         assert_eq!(db_count(&db, "SELECT COUNT(*) FROM derived_outputs"), 0);
@@ -1477,7 +1454,6 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
             .unwrap();
         assert_eq!(term, 1);
         assert_eq!(db_count(&db, "SELECT COUNT(*) FROM import_roots"), 1);
-        assert_eq!(db_count(&db, "SELECT COUNT(*) FROM output_roots"), 1);
         assert!(db_count(&db, "SELECT COUNT(*) FROM approvals") >= 2);
 
         let audit = db
@@ -1791,7 +1767,7 @@ fn backup_restore_rejects_inconsistent_catalogs_and_allows_purged_blobs() {
             "INSERT INTO approvals(approval_id, action, requester_kind, requester_session_id,
                 requester_principal_id, target_session_id, params_json, payload_digest,
                 preview_digest, status, created_at, expires_at, expires_epoch)
-             VALUES ('00000000-0000-7000-8000-000000000501', 'output_root.remove', 'admin',
+             VALUES ('00000000-0000-7000-8000-000000000501', 'admin.retention.purge', 'admin',
                 NULL, 'local-admin', NULL, '{broken', ?1, ?2, 'pending',
                 '2026-12-19T10:00:00Z', '2026-12-19T11:00:00Z', 1766142000)",
             params!["a".repeat(64), "b".repeat(64)],
@@ -1819,7 +1795,7 @@ fn backup_restore_rejects_inconsistent_catalogs_and_allows_purged_blobs() {
                 processor_id, processor_version, item_count, output_count, total_bytes,
                 created_at, started_at, delivered_at, failed_at, error_json)
              VALUES ('00000000-0000-7000-8000-000000000601',
-                '00000000-0000-7000-8000-000000000701', 'admin', NULL, 1, 'r1', 'rel', '/tmp/x',
+                '00000000-0000-7000-8000-000000000701', 'admin', NULL, 1, '', '/tmp/x', '/tmp/x',
                 'delivered', NULL, NULL, NULL, NULL, 'shiori-export-frames', '1', 0, 0, 0,
                 '2026-12-19T10:00:00Z', '2026-12-19T10:00:00Z', '2026-12-19T10:00:00Z', NULL, NULL)",
             [],

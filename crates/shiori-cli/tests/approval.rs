@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -252,40 +251,6 @@ fn cli_approval_policy_request_decide_execute_and_revoke() {
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("bulk_delete_threshold=3"));
-
-    // Output root add via approval request executes through the admin channel.
-    let out_dir = tmp.path().join("cli-out");
-    fs::create_dir_all(&out_dir).expect("out dir");
-    let add_req = run_json(
-        &runtime,
-        &[
-            "approval",
-            "request",
-            "--action",
-            "output_root.add",
-            "--params",
-            &json!({"path": out_dir.to_string_lossy(), "label": "cli"}).to_string(),
-            "--json",
-        ],
-    );
-    let add_id = add_req["approval_id"].as_str().expect("add id").to_string();
-    run_json(
-        &runtime,
-        &[
-            "approval",
-            "decide",
-            "--approval-id",
-            &add_id,
-            "--decision",
-            "approve",
-            "--json",
-        ],
-    );
-    let add_exec = run_json(
-        &runtime,
-        &["approval", "execute", "--approval-id", &add_id, "--json"],
-    );
-    assert_eq!(add_exec["result"]["root"]["label"], json!("cli"));
 
     // Ensure session type import is used on Windows builds too.
     let _: SessionInfo = session.session;

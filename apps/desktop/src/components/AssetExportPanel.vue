@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 
 import Badge from "./Badge.vue";
 import ErrorNotice from "./ErrorNotice.vue";
+import PathField from "./PathField.vue";
 import { api } from "../core/api.ts";
 import {
   buildExportParams,
@@ -19,15 +20,13 @@ import {
 } from "../core/labels.ts";
 import { makeError, newIdempotencyKey, normalizeError } from "../core/transport.ts";
 import type { ApiError, AssetView, ExportScope, ExportSubmitResult } from "../core/types.ts";
-import { events } from "../stores/events.ts";
 import { openJob } from "../stores/navigation.ts";
 import { notify, notifyError } from "../stores/notice.ts";
-import { loadOutputRoots, outputRoots } from "../stores/outputRoots.ts";
 
 const props = defineProps<{ asset: AssetView }>();
 const emit = defineEmits<{ exported: [result: ExportSubmitResult] }>();
 
-const rootId = ref("");
+const targetDir = ref("");
 const assetIdsText = ref(props.asset.asset_id);
 const versionId = ref("");
 const relativeDir = ref("");
@@ -58,39 +57,20 @@ watch(
   () => resetAssetFields(props.asset),
 );
 
-watch(
-  () => outputRoots.items,
-  (roots) => {
-    if (!roots.some((root) => root.root_id === rootId.value)) {
-      rootId.value = roots[0]?.root_id ?? "";
-    }
-  },
-);
-
-watch(
-  () => events.outputRoots,
-  () => void loadOutputRoots(true),
-);
-
-onMounted(async () => {
-  await loadOutputRoots();
-  if (!rootId.value) rootId.value = outputRoots.items[0]?.root_id ?? "";
-});
-
 async function submit(): Promise<void> {
   error.value = null;
   result.value = null;
-  if (!rootId.value) {
-    error.value = makeError("invalid_request", "请选择输出根（管理员通道调用 assets.export 必须显式提供 root_id）。", {
-      field: "root_id",
-      reason: "root_id_required",
+  if (!targetDir.value.trim()) {
+    error.value = makeError("invalid_request", "请填写导出目标目录（不能是素材库目录或运行时目录）。", {
+      field: "target_dir",
+      reason: "missing_field",
     });
     return;
   }
   busy.value = true;
   try {
     const params = buildExportParams({
-      rootId: rootId.value,
+      targetDir: targetDir.value,
       relativeDir: relativeDir.value,
       mode: mode.value,
       scope: scope.value,
@@ -105,7 +85,7 @@ async function submit(): Promise<void> {
     notify({
       kind: "success",
       title: `导出任务已排队：${shortId(outcome.job_id)}`,
-      detail: `交付 ${shortId(outcome.delivery_id)} → ${outcome.target_relative_path}`,
+      detail: `交付 ${shortId(outcome.delivery_id)} → ${outcome.target_path}`,
     });
   } catch (caught) {
     error.value = normalizeError(caught);
@@ -118,24 +98,17 @@ async function submit(): Promise<void> {
 
 <template>
   <details class="rounded border border-base-300 p-2" :open="result !== null || error !== null">
-    <summary class="cursor-pointer text-xs font-medium">导出到输出根（assets.export）</summary>
+    <summary class="cursor-pointer text-xs font-medium">导出到目录（assets.export）</summary>
     <form class="mt-2 flex flex-col gap-2 text-xs" @submit.prevent="submit">
       <div class="grid gap-2 sm:grid-cols-2">
         <label class="form-control sm:col-span-2">
-          <span class="mb-1 text-base-content/60">输出根（管理员通道必须显式选择已登记输出根）</span>
-          <div class="flex gap-2">
-            <select v-model="rootId" class="select select-xs min-w-0 flex-1">
-              <option value="">请选择输出根…</option>
-              <option v-for="root in outputRoots.items" :key="root.root_id" :value="root.root_id">
-                {{ root.label ? `${root.label} · ` : "" }}{{ root.path }}（#{{ root.root_id.slice(0, 8) }}）
-              </option>
-            </select>
-            <button type="button" class="btn btn-ghost btn-xs" :disabled="outputRoots.loading" @click="loadOutputRoots(true)">刷新</button>
-          </div>
-          <span v-if="!outputRoots.loading && outputRoots.items.length === 0" class="mt-1 text-warning">
-            尚未登记输出根，请到“管理设置 > 输出根”登记后再导出。
-          </span>
-          <ErrorNotice v-if="outputRoots.error" class="mt-1" :error="outputRoots.error" title="读取输出根失败" compact />
+          <span class="mb-1 text-base-content/60">目标目录 target_dir（已存在的绝对路径；Core 会在其中创建新的导出子目录，不能位于素材库或运行时目录内）</span>
+          <PathField
+            v-model="targetDir"
+            picker="directory"
+            title="选择导出目标目录"
+            placeholder="/path/to/project/Assets"
+          />
         </label>
         <label class="form-control sm:col-span-2">
           <span class="mb-1 text-base-content/60">相对目录 relative_dir（可选；留空由 Core 生成 shiori-export-&lt;delivery_id&gt;，父目录必须已存在且不得覆盖既有目标）</span>
@@ -187,11 +160,11 @@ async function submit(): Promise<void> {
         </label>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <button type="submit" class="btn btn-outline btn-sm" :disabled="busy || outputRoots.items.length === 0">
+        <button type="submit" class="btn btn-outline btn-sm" :disabled="busy || !targetDir.trim()">
           <span v-if="busy" class="loading loading-spinner loading-xs"></span>
           提交导出
         </button>
-        <span class="text-base-content/60">导出只写输出根，不修改库内资产；任一项失败将全有或全无地中止发布。</span>
+        <span class="text-base-content/60">导出只写目标目录，不修改库内资产；目标不能位于素材库/运行时目录内；任一项失败将全有或全无地中止发布。</span>
       </div>
       <ErrorNotice v-if="error" :error="error" title="导出失败" />
     </form>
@@ -202,10 +175,9 @@ async function submit(): Promise<void> {
         <span>任务 <span class="font-mono">{{ shortId(result.job_id) }}</span></span>
         <button type="button" class="btn btn-primary btn-xs" @click="openJob(result.job_id)">查看任务</button>
         <span>交付 <span class="font-mono" :title="result.delivery_id">{{ shortId(result.delivery_id) }}</span></span>
-        <span class="text-base-content/60">root {{ shortId(result.root_id) }}</span>
       </div>
       <div class="break-all font-mono text-base-content/70">
-        {{ result.target_relative_path }} · {{ result.processor.id }} v{{ result.processor.version }}
+        {{ result.target_path }} · {{ result.processor.id }} v{{ result.processor.version }}
       </div>
       <div class="overflow-x-auto">
         <table class="table table-xs">
