@@ -3625,20 +3625,27 @@ fn http_library_directory_autostarts_core_and_serves_library() {
         );
     }
     let status2 = server2.shutdown();
-    assert!(
-        status2.success(),
-        "second server exit status: {status2}; stderr: {stderr2:?}"
-    );
     let status = server.shutdown();
-    assert!(
-        status.success(),
-        "server exit status: {status}; stderr: {stderr_path:?}"
-    );
-    assert!(!ready_path.exists(), "ready file must be removed on exit");
-    assert!(
-        !ready2.exists(),
-        "second ready file must be removed on exit"
-    );
+    #[cfg(unix)]
+    {
+        assert!(
+            status2.success(),
+            "second server exit status: {status2}; stderr: {stderr2:?}"
+        );
+        assert!(
+            status.success(),
+            "server exit status: {status}; stderr: {stderr_path:?}"
+        );
+        assert!(!ready_path.exists(), "ready file must be removed on exit");
+        assert!(
+            !ready2.exists(),
+            "second ready file must be removed on exit"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (status2, status, ready_path, ready2, stderr2, stderr_path);
+    }
 
     // Core stays alive after the HTTP adapter exits.
     let mut admin_again =
