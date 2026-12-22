@@ -1,6 +1,6 @@
-# Shiori 0.1.1 测试版安装与使用说明
+# Shiori 0.2.0 测试版安装与使用说明
 
-本文对应 Shiori 0.1.1 测试版（内部 v1 单机版交付；应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI，`shiori-mcp` 是独立 MCP 适配器，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI 与 MCP 不依赖 UI 运行。
+本文对应 Shiori 0.2.0 测试版（内部 v1 单机版交付；应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI，`shiori-mcp` 是独立 MCP 适配器，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI 与 MCP 不依赖 UI 运行。
 
 > 平台验证状态以仓库 `docs/release/v1.md` 的发布记录为准；本文说明安装与操作方式，不替代发布验收记录。
 
@@ -214,11 +214,19 @@ shiori --runtime-dir "$RUNTIME" approval revoke --approval-id <APPROVAL_ID> --re
 - Linux：运行 `shiori-desktop`（或桌面菜单中的 Shiori）。
 - Windows：运行 `shiori-desktop.exe`。
 
-桌面端不内嵌 Core，通过 Core API 访问管理通道；它可连接/管理独立 Core，并覆盖会话授权与撤销、导入与切分确认、预览、整理、审批、输出根/交付与导出/另存、备份恢复、索引重建与任务诊断。启动桌面后可在连接页填写库目录启动独立 Core（默认使用与 `shiori-desktop` 同目录的 `shiori-core`；调试构建可用 `SHIORI_CORE_BIN` 覆盖，日志写入运行时目录 `core.log`），连接后可在状态页停止或重启 Core；也可在终端用 `shiori core start`/`core stop` 管理同一 Core，CLI 仍可用。关闭桌面窗口不会停止 Core、MCP 或后台任务。若桌面端无法连接，可在连接页启动 Core，或确认 Core 已用相同运行时目录启动并检查 `shiori core status` 与 `<RUNTIME>/core.log`。
+桌面端首次打开进入欢迎页：可创建新素材库、打开已有素材库或从最近使用的素材库直接打开，并自动连接或启动独立 Core（默认使用与 `shiori-desktop` 同目录的 `shiori-core`；调试构建可用 `SHIORI_CORE_BIN` 覆盖，日志写入运行时目录 `core.log`）；切换素材库会先停止当前 Core。主界面按 **素材库 / 导入 / 智能体 / 待处理 / 设置** 五个视图组织：
+
+- **素材库**：浏览、搜索与整理素材；回收站分页浏览，支持单选/批量恢复与目标位置冲突处理（保留期配置与提前清除在“设置 → 数据与备份”中管理）；管理集合。
+- **导入**：拖拽或选择文件/文件夹，经受控上传会话上传，自动检测帧结构，在预览中修正帧结构/序列与元数据后提交导入任务。
+- **智能体**：按主体查看和管理连接（档位、有效期、输出根授权/撤销、撤销会话）；“连接 AI”向导支持 DSH 与通用 MCP 客户端预设，生成不含令牌的 stdio 配置，可复制、另存 JSON，或在确认现有配置为标准 `mcpServers` 文档后先自动备份原文件再合并写入。
+- **待处理**：集中展示审批卡片（区分“批准并执行”与“批准，等待 AI 重试”）以及失败/部分成功任务；侧边栏显示待处理计数徽标。
+- **设置**：按 AI 与分析、导出与交付、数据与备份、规则、系统与诊断分组；系统与诊断保留 Core 停止/重启、维护开关、索引重建与任务诊断。
+
+窗口默认 1120×720（最小 860×600）。桌面端不内嵌 Core，通过 Core API 访问管理通道；关闭窗口不会停止 Core、MCP 或后台任务。原生文件/文件夹对话框、拖拽与窗口交互依赖图形平台会话（Linux 需可用的 GTK/WebKitGTK 会话，Windows 使用 WebView2）。若桌面端无法连接，可在欢迎页打开素材库以启动 Core，或确认 Core 已用相同运行时目录启动并检查 `shiori core status` 与 `<RUNTIME>/core.log`；已连接后可在“设置 → 系统与诊断”停止或重启 Core，也可在终端用 `shiori core start`/`core stop` 管理同一 Core，CLI 仍可用。
 
 ## 5. 自动只读会话、提权与 MCP 配置
 
-AI 客户端每次调用都由 Core 校验会话档位、范围、资源状态与字段策略。**会话无需手动签发**：任何主体与任意适配器标识首次连接时会自动注册只读会话（默认永不过期），需要写入或内容能力时再在桌面“会话与授权”页或管理通道手动提权；有效期可选有限时长或“无限制”。三档能力：
+AI 客户端每次调用都由 Core 校验会话档位、范围、资源状态与字段策略。**会话无需手动签发**：任何主体与任意适配器标识首次连接时会自动注册只读会话（默认永不过期），需要写入或内容能力时再在桌面“智能体”页或管理通道手动提权；有效期可选有限时长或“无限制”。桌面“连接 AI”向导可为 DSH 或通用 MCP 客户端生成不含令牌的 stdio 配置。三档能力：
 
 | 档位 | MCP 可见工具数 | 能力 |
 |---|---|---|
@@ -230,7 +238,7 @@ AI 客户端每次调用都由 Core 校验会话档位、范围、资源状态�
 
 ### 自动只读会话与手动提权
 
-直接启动 `shiori-mcp`（配置 `SHIORI_RUNTIME_DIR`）即可，无需先执行 `session issue`：适配器会以 `SHIORI_PRINCIPAL_ID`（默认 `mcp-client`）、`SHIORI_ADAPTER`（默认 `mcp`）等身份打开只读、无限制有效期的会话并缓存在当前用户私有状态目录。需要时在桌面“会话与授权”页调整档位/输出根授权或撤销；CLI 也可列出与操作系统：
+直接启动 `shiori-mcp`（配置 `SHIORI_RUNTIME_DIR`）即可，无需先执行 `session issue`：适配器会以 `SHIORI_PRINCIPAL_ID`（默认 `mcp-client`）、`SHIORI_ADAPTER`（默认 `mcp`）等身份打开只读、无限制有效期的会话并缓存在当前用户私有状态目录。需要时在桌面“智能体”页调整档位/输出根授权或撤销（同一主体可能有多个会话，界面按主体归并展示）；也可用桌面“连接 AI”向导生成配置。CLI 也可列出与操作系统：
 
 ```bash
 shiori --runtime-dir "$RUNTIME" --json session list
@@ -243,7 +251,7 @@ shiori --runtime-dir "$RUNTIME" --json session refresh --session-id <SESSION_ID>
 
 ```bash
 shiori --runtime-dir "$RUNTIME" --json session issue \
-  --subject "claude-code" \
+  --subject "dsh-agent" \
   --adapter mcp \
   --tier read_only \
   --ttl-seconds 86400
@@ -267,14 +275,14 @@ MCP 客户端配置示例（路径按实际安装位置修改）：
       "args": [],
       "env": {
         "SHIORI_RUNTIME_DIR": "/home/user/.local/state/shiori/runtime",
-        "SHIORI_PRINCIPAL_ID": "claude-code"
+        "SHIORI_PRINCIPAL_ID": "dsh-agent"
       }
     }
   }
 }
 ```
 
-Windows 将 `command` 改为 `C:\\Users\\<user>\\AppData\\Local\\Programs\\Shiori\\shiori-mcp.exe`。自动会话 token 缓存在当前用户私有状态目录（Linux 默认 `~/.local/state/shiori/mcp-sessions/`，Windows `%LOCALAPPDATA%\\Shiori\\mcp-sessions\\`）；撤销/过期后适配器会自动重新打开只读会话。若显式设置 `SHIORI_SESSION_TOKEN`，则使用该令牌并在撤销后拒绝调用。适配器独立于 UI，可单独重启。
+也可在桌面“连接 AI”向导中选择 DSH 或通用 MCP 客户端预设，复制或另存上述 JSON，或在确认现有配置为标准 `mcpServers` 文档后先备份原文件再合并写入；向导生成的配置不包含会话 token。Windows 将 `command` 改为 `C:\\Users\\<user>\\AppData\\Local\\Programs\\Shiori\\shiori-mcp.exe`。自动会话 token 缓存在当前用户私有状态目录（Linux 默认 `~/.local/state/shiori/mcp-sessions/`，Windows `%LOCALAPPDATA%\\Shiori\\mcp-sessions\\`）；撤销/过期后适配器会自动重新打开只读会话。若显式设置 `SHIORI_SESSION_TOKEN`，则使用该令牌并在撤销后拒绝调用。适配器独立于 UI，可单独重启。
 
 ### 回环 HTTP 模式（鉴权，仅本地）
 
@@ -380,12 +388,13 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 
 ## 8. 已知限制与能力边界
 
-- 当前 0.1.1 测试版运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）。视频、音频、3D、Spine/Live2D 尚未接入运行时。
+- 当前 0.2.0 测试版运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）。视频、音频、3D、Spine/Live2D 尚未接入运行时。
 - 单机单库：同一 Core 服务一个本地库；多库、远程多租户、多人实时协作不在当前测试版范围。
 - 权限为三档会话能力 + 字段策略 + 输出根授权 + 人工审批；不实现集合/字段级 ACL（Collection/Tag 是元数据，不参与访问控制）。
 - 会话候选集持续引用、参考帧相似检索（`find_similar`）与具体权利/合规字段为当前版本暂缓能力。
-- 桌面端使用系统 WebView（Linux WebKitGTK / Windows WebView2）；原生窗口行为、文件对话框与浅色/深色等系统主题依赖平台组件。
-- Linux 与 Windows 原生构建/冒烟、Arch 包安装验证以 `docs/release/v1.md` 的实际发布记录和 CI 运行结果为准（2026-12-20 已记录本地 Linux 验收；Windows 原生、Arch 实装与 CI 实跑待验证）；本地开发环境验证不代表未执行平台的最终结果。
+- 模型提供方当前通过 HTTP 接口接入；真实外部模型未在发布冒烟中验证，需按实际配置评估。
+- 桌面端使用系统 WebView（Linux WebKitGTK / Windows WebView2）；原生窗口行为、文件对话框、拖拽与浅色/深色等系统主题依赖平台组件，需在真实图形桌面会话中验证；浏览器联调环境不能使用本地素材库创建/打开与原生对话框。
+- Linux 与 Windows 原生构建/冒烟、Arch 包安装验证以 `docs/release/v1.md` 的实际发布记录和 CI 运行结果为准（2026-12-22 已记录 0.2.0 本地 Linux 自动测试；原生对话框/拖拽/Tauri 窗口点击、Windows 原生、Arch 实装、CI 实跑与真实外部模型待验证）；本地开发环境验证不代表未执行平台的最终结果。
 
 ## 9. 故障排查
 
@@ -393,5 +402,5 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 - **CLI 退出码**：`0` 成功；`1` Core API 错误/操作失败/超时；`2` 命令行语法或配置错误；`core start/restart/upgrade` 传播 Core 启动阶段退出码。
 - **MCP 配置失败**：缺少 `SHIORI_RUNTIME_DIR`、非法 `SHIORI_PRINCIPAL_KIND`、非法 `--listen`/`--allow-origin` 时 `shiori-mcp` 不进入协议循环，向 stderr 报错并以退出码 `2` 退出；`SHIORI_SESSION_TOKEN` 可省略（自动只读会话），HTTP 自动模式在 Core 不可达时退出码 `1`。
 - **HTTP 403/401/406/415**：分别检查 Host 是否为回环实际端口、`Authorization: Bearer` 是否为当前会话 token、`Accept` 是否允许 JSON 或 `text/event-stream`、`Content-Type` 是否为 `application/json`。
-- **桌面无法连接 Core**：确认 Core 已启动且运行时目录与桌面端设置一致；可在桌面连接页使用库目录启动 Core，或使用 `shiori core start`；Core 退出不会影响已提交数据，重启后自动恢复。
+- **桌面无法连接 Core**：确认 Core 已启动且运行时目录与桌面端设置一致；可在桌面欢迎页打开素材库以启动 Core，或使用 `shiori core start`；已连接后可在“设置 → 系统与诊断”停止或重启 Core；Core 退出不会影响已提交数据，重启后自动恢复。
 - **检索无结果**：确认资产处于 active、索引未被暂停（`maintenance pause-index`/`resume-index`）、导入任务已终态；可用 `job diagnose` 与 `maintenance rebuild-index` 检查并重建派生层。

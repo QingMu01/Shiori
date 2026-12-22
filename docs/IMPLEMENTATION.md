@@ -2,12 +2,12 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.18 |
-| 日期 | 2026-12-21 |
+| 版本 | v0.19 |
+| 日期 | 2026-12-22 |
 | 状态 | 从工程骨架到完整交付的实施计划 |
-| 设计依据 | [设计书](./DESIGN.md) v0.16 |
+| 设计依据 | [设计书](./DESIGN.md) v0.17 |
 
-当前已完成阶段 0.1–1.2（MVP 试用版）、阶段 1.3（v1 单机版第一阶段：帧模式、模型分析调度/预算/覆盖率、画面文字 OCR、长序列语义分段与混合检索）、阶段 2（元数据写工具、字段策略、复核与回退、集合、标签晋升、审计读取、任务列表与桌面监督界面）、阶段 3.1（内容与生命周期：受控上传会话、导入预演/切分确认、帧结构检测与新版、替换内容、位置移动、删除/恢复、历史版本恢复、可调整回收站保留与提前清除、GC；6 个 MCP 内容工具、CLI 内容命令与桌面导入/切分界面）、阶段 3.2（交付与运维：输出根与授权、受控导出/原子发布/交付记录、另存为新资产、人工审批、备份校验与恢复、索引重建、任务诊断、Core 重启/升级与桌面管理界面）与阶段 3.3（单机发布：MCP 鉴权回环 HTTP、版本对齐/发布打包/冒烟脚本、CI 发布工件与安装说明，桌面端可受控启动/停止/重启独立 Core）；0.1.1 迭代加入会话自助只读注册（任意主体/适配器）、无限制有效期、MCP 无令牌自动会话与桌面布局修复。阶段 4.1 及之后的完整版能力尚未实现。当前接口与运维契约见 Core API v0.27、MCP v0.20 与设计书 v0.16，库 schema 为 v14。阶段 3.2/3.3 的能力清单、测试入口、契约链接与 2026-12-20 本地实测结果见[阶段 3.2 实测验收记录](./handbook/04-acceptance.md#阶段-32-实测验收记录)与[阶段 3.3 实测验收记录](./handbook/04-acceptance.md#阶段-33-实测验收记录)；本地 Linux 自动测试、端到端脚本与发布脚本通过，GitHub Actions 实跑、Windows 原生、Arch 实机与真实外部模型仍待验证（见[发布记录](./release/v1.md)）。按下表选择交付目标，从第 3 节查找具体步骤。
+当前已完成阶段 0.1–1.2（MVP 试用版）、阶段 1.3（v1 单机版第一阶段：帧模式、模型分析调度/预算/覆盖率、画面文字 OCR、长序列语义分段与混合检索）、阶段 2（元数据写工具、字段策略、复核与回退、集合、标签晋升、审计读取、任务列表与桌面监督界面）、阶段 3.1（内容与生命周期：受控上传会话、导入预演/切分确认、帧结构检测与新版、替换内容、位置移动、删除/恢复、历史版本恢复、可调整回收站保留与提前清除、GC；6 个 MCP 内容工具、CLI 内容命令与桌面导入/切分界面）、阶段 3.2（交付与运维：输出根与授权、受控导出/原子发布/交付记录、另存为新资产、人工审批、备份校验与恢复、索引重建、任务诊断、Core 重启/升级与桌面管理界面）与阶段 3.3（单机发布：MCP 鉴权回环 HTTP、版本对齐/发布打包/冒烟脚本、CI 发布工件与安装说明，桌面端可受控启动/停止/重启独立 Core）；0.1.1 迭代加入会话自助只读注册（任意主体/适配器）、无限制有效期、MCP 无令牌自动会话与桌面布局修复；0.2.0 桌面体验迭代（应用版本 0.2.0）重做普通用户桌面流程：首次使用创建/打开/最近素材库与本地偏好、素材库/导入/智能体/待处理/设置五视图、拖拽或文件/文件夹经受控上传会话的导入向导、DSH 与通用 MCP 客户端连接配置（备份并合并 `mcpServers`）、按主体分组的智能体卡片与权限、待处理审批/任务卡片与提醒徽标、回收站浏览与恢复、设置重分组与 Rust 原生对话框；Core 同步补充管理员所有上传会话、`admin.trash.list` 与节流 `last_used_at`（库 schema 仍为 v14、15 个 MCP 工具与档位 6/8/15 不变）。阶段 4.1 及之后的完整版能力尚未实现。当前接口与运维契约见 Core API v0.28、MCP v0.20 与设计书 v0.17，库 schema 为 v14。阶段 3.2/3.3 的能力清单、测试入口、契约链接与 2026-12-20 本地实测结果见[阶段 3.2 实测验收记录](./handbook/04-acceptance.md#阶段-32-实测验收记录)与[阶段 3.3 实测验收记录](./handbook/04-acceptance.md#阶段-33-实测验收记录)；0.2.0 迭代的本地 Linux 验证（版本检查 37 项、前端 134 项与构建、workspace 351 项测试、桌面 Rust 41 项、`fmt`/`clippy`）与未验证项见[0.2.0 桌面体验迭代验收记录](./handbook/04-acceptance.md#020-桌面体验迭代验收记录2026-12-22)；GitHub Actions 实跑、Windows 原生、Arch 实机、原生对话框/拖拽/Tauri 窗口点击与真实外部模型仍待验证（见[发布记录](./release/v1.md)）。按下表选择交付目标，从第 3 节查找具体步骤。
 
 | 交付点 | 用户此时能完成的事 | 实施手册 |
 |---|---|---|
@@ -22,7 +22,7 @@
 
 - **语言与进程**：Core、CLI、MCP 适配器使用 Rust。Core 是本地常驻 daemon，MCP 是独立进程，CLI 管理 Core 生命周期并提供脚本和管理命令。
 - **工程布局**：根 Cargo workspace 包含 `crates/shiori-core`（Core 库与 `shiori-core` 可执行文件）、`crates/shiori-cli`（可执行文件 `shiori`）、`crates/shiori-mcp`（可执行文件 `shiori-mcp`）和 `apps/desktop/src-tauri`。桌面前端位于 `apps/desktop`，使用 Vue 3、TypeScript、Vite、Tailwind CSS 4、daisyUI 5 和 pnpm。Arch 打包配方位于 `packaging/arch`，入口为 `scripts/package-arch.mjs`。
-- **UI**：Tauri 2 桌面应用，作为独立渲染层通过 Core API 访问数据。Tauri 应用可以受控启动、停止、重启独立的 Core 进程（连接页 `ConnectionGate` 启动，状态页 `StatusView` 停止/重启；默认定位同目录 `shiori-core`，调试构建可用 `SHIORI_CORE_BIN` 覆盖；仅经管理通道 `admin.shutdown` 与进程管理交互），但不内嵌 Core；UI 退出不终止 Core 和 MCP。
+- **UI**：Tauri 2 桌面应用，作为独立渲染层通过 Core API 访问数据。首次使用进入 `WelcomeView`，可创建或打开本地素材库并记录最近素材库（本地偏好保存在桌面端，不进入库）；主界面壳按 素材库/导入/智能体/待处理/设置 五个视图组织，`SettingsView` 的“系统与诊断”保留 `StatusView` 的 Core 启停/重启与维护、索引重建、任务诊断。桌面应用可以受控启动、停止、重启独立的 Core 进程（默认定位同目录 `shiori-core`，调试构建可用 `SHIORI_CORE_BIN` 覆盖；切换素材库会先停止当前 Core；仅经管理通道 `admin.shutdown` 与进程管理交互），但不内嵌 Core；UI 退出不终止 Core 和 MCP。桌面壳可通过 Rust 桥接调用原生文件/文件夹对话框、保存文本文件、本地偏好读写、受控上传会话准备/取消与 MCP 配置备份写入，不直接访问数据库、Blob 或派生索引。
 - **本地通信**：Linux 使用 UDS 或回环 HTTP，Windows 使用命名管道或回环 HTTP；HTTP 始终要求鉴权并校验 Host/Origin。MCP 默认 stdio，另由 `shiori-mcp http --runtime-dir DIR --listen IP:PORT [--allow-origin ORIGIN]... [--ready-file FILE]` 提供鉴权回环 HTTP（仅字面量回环 IP、显式 token 仅环境变量，未设置时自动打开只读会话并将 bearer 写入私有 ready-file 的 `token` 字段、Host/Origin/Content-Type/Accept/4 MiB 校验、JSON-RPC 单对象或 batch≤32、SSE 服务器通知、无 GET/DELETE 会话端点；代码在 `crates/shiori-mcp/src/main.rs` 与独立 HTTP 模块中复用同一 `Server` 逻辑/状态）。契约与测试矩阵见 [MCP 契约](./contracts/mcp.md) §1、§8。
 - **平台与构建**：支持 Linux 和 Windows。`.github/workflows/ci.yml` 使用 GitHub Actions 的 Linux、Windows 原生 runner 矩阵，安装 pnpm、Node.js、Rust 和 Linux Tauri 依赖，运行 `pnpm --dir apps/desktop test`（前端单元测试）、构建前端、执行 Cargo 格式检查/静态检查/测试（`cargo test --workspace --locked` 包含 `cargo test -p shiori-desktop --locked` 的 Core 生命周期测试），并执行 `tauri build --debug --no-bundle` 验证桌面应用；独立的 `arch-package` job 在 `archlinux:base-devel` 容器中运行 makepkg，产出 `.pkg.tar.zst` 并上传 artifact。Linux 使用 WebKitGTK，Windows 使用 WebView2。
 - **发布工件与冒烟**：`scripts/check-versions.mjs` 校验应用版本（Cargo workspace、`package.json`、`tauri.conf.json`、`PKGBUILD`）、契约与手册文头、库 schema、MCP 工具面（6/8/15）及 Tauri major/minor 与 `Cargo.lock`/`pnpm-lock.yaml` 对齐；`scripts/package-release.mjs` 打包 Linux `tar.gz` 与 Windows `zip` 工件（`shiori-core`、`shiori`、`shiori-mcp`、`shiori-desktop`、`INSTALL.md`、`RELEASE.json`、`SHA256SUMS`；Linux 另含桌面入口与图标）并支持 `--verify`（归档文件或包含唯一归档的目录）/`--extract-dir`；`scripts/release-smoke.mjs` 在干净目录执行首个搜索任务冒烟（启动 Core、CLI 导入样本、`asset get`、stdio 与回环 HTTP MCP 搜索/预览读取，含错误 Host 403）并输出 JSON 摘要。CI 的 `release`/`release-smoke` 任务在 Linux、Windows 原生 runner 上配置生成并冒烟工件，`arch-package` 在 Arch 容器构建、安装并验证 `.pkg.tar.zst`；实际运行结果与签名记录见 `docs/release/v1.md`（2026-12-20 已填 Linux 本地实测；Windows 原生、Arch 实机、发布版桌面二进制与 CI 运行结果仍待验证，未执行的平台或模型不标记为已验证）。`RELEASE.json` 记录应用版本、提交、契约与手册版本、库 schema 版本、工具面 15 个、Tauri crate 与 JS 依赖版本、工件哈希、升级说明与已验证模型组合。安装与操作说明维护在 `packaging/release/INSTALL.md`。
@@ -72,7 +72,7 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 
 - **退出码**：`0` 成功；`1` Core API 错误、操作失败、Core 未运行/等待超时或运行期错误；`2` 命令行语法/配置/参数错误（clap 错误、非法 `--listen`/`--allow-origin`、MCP 配置缺失等）；`shiori core start`/`restart`/`upgrade` 在 Core 子进程启动阶段失败时传播 Core 的启动退出码（`shiori-core`：`1` 内部错误、`2` 非法参数、`3` 已有实例、`4` 不支持的库 schema、`5` 权限、`6` 运行时/I/O）。已有 `core start`/`status`/`stop` 行为保持不变。
 - **迁移中断与旧 Core**：Core 启动在取得库锁后先备份权威数据库与 `library.json`，再在单一 SQLite 事务中执行全部待执行向前迁移；任一步失败整体回滚并保留备份。迁移过程中被中断后再次启动：旧 schema 未提交则重新生成备份并重试；若已在中断前提交则按 `schema_migrations` 前进并更新 `library.json`。旧 Core 打开高于自身支持的 schema 时以退出码 `4` 拒绝启动，不迁移也不写入；测试与验收需保留该行为。
-- **桌面端与发布**：桌面管理通道白名单已同步新增输出根、交付、审批、备份恢复、重建索引与诊断方法（`apps/desktop/src/core/methods.ts` 与 `src-tauri/src/lib.rs` 保持一致），前端已增加审批页、输出根/审批策略/备份恢复设置、交付列表与导出/另存面板、索引重建与任务诊断；连接页 `ConnectionGate` 与状态页 `StatusView` 可受控启动/停止/重启独立 Core（同目录 `shiori-core`，调试构建 `SHIORI_CORE_BIN` 可覆盖；通过 `admin.shutdown` 停止，窗口不直接访问数据库/Blob）；测试命令为 `pnpm --dir apps/desktop test`（87 项）与 `cargo test -p shiori-desktop --locked`（8 项，含真实 Core 生命周期往返）。发布工件与版本对齐见 §1“发布工件与冒烟”及 `packaging/release/INSTALL.md`/`docs/release/v1.md`。
+- **桌面端与发布**：桌面管理通道白名单已同步新增桌面导入上传、回收站列表与连接配置相关方法（`apps/desktop/src/core/methods.ts` 与 `src-tauri/src/lib.rs` 保持一致）；Rust 桥接提供 `core_start`/`core_stop`/`core_restart`、`library_create`/`library_open`、`import_upload_prepare`/`import_upload_cancel`、原生对话框（`desktop_pick_directory`/`desktop_pick_files`/`desktop_pick_file`/`desktop_save_text_file`）、`desktop_preferences_get`/`desktop_preferences_save`、`desktop_info` 与 `mcp_config_install`；前端按五视图重组，包含首次使用 `WelcomeView`、受控上传导入向导、连接 AI 向导、智能体卡片与权限、待处理审批/任务与提醒徽标、回收站浏览/恢复、重分组设置与诊断。测试命令为 `pnpm --dir apps/desktop test`（134 项）与 `cargo test -p shiori-desktop --locked`（41 项，含真实 Core 生命周期与桌面桥接测试）。发布工件与版本对齐见 §1“发布工件与冒烟”及 `packaging/release/INSTALL.md`/`docs/release/v1.md`。
 
 ## 2. 第一版交付范围
 
@@ -85,7 +85,7 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 - 版本化帧结构、序列、带编号预览和切分确认；
 - 语义分析与画面文字 OCR 默认手动触发（OCR 默认禁用）。文本向量和视觉向量各自启用并授权后默认自动维护。四类任务都支持自动、手动和定时批量处理。手动批次支持按资产类型或 ID 清单预演和提交。UI 与 CLI 展示覆盖率、用量和待处理原因。
 - 文本/向量/视觉混合检索、帧级检索、视觉近似副本合并、可选多模态短名单重排、渐进式预览和评估集。
-- Tauri 2 UI 覆盖授权/撤销、活动与审计、导入与切分确认、预览、例外处理、审批、输出根/审批策略/备份恢复设置、交付列表/导出/另存、索引重建与任务诊断；
+- Tauri 2 桌面界面面向普通用户重做：首次使用创建/打开素材库与最近列表，素材库/导入/智能体/待处理/设置五视图；受控上传导入向导（拖拽、文件/文件夹、自动帧结构检测与草稿预览）、连接 AI 向导（DSH/通用 MCP 预设、备份合并配置、不含令牌）、智能体档案与权限/输出根/撤销、待处理审批与失败任务卡片及提醒徽标、回收站浏览与恢复、设置按 AI 与分析/导出与交付/数据与备份/规则/系统与诊断分组；并覆盖授权/撤销、活动与审计、导入与切分确认、预览、例外处理、审批、输出根/审批策略/备份恢复设置、交付列表/导出/另存、索引重建与任务诊断；
 - 通过 GitHub Actions 产出 Linux、Windows 原生 release 工件（Core/CLI/MCP/桌面可执行文件、安装说明、`RELEASE.json`、`SHA256SUMS`；Linux `tar.gz`/Windows `zip`）、Arch Linux 的 `.pkg.tar.zst` 包，并在干净环境安装后执行首个搜索任务（Core+CLI+stdio/HTTP MCP）冒烟与归档。
 
 ## 3. 实施顺序
@@ -114,6 +114,26 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 | 6.2 | 6.1 | 多主机远程部署可验证租户隔离与故障恢复 | [远程与多租户](./handbook/03-full.md#62-远程与多租户) |
 | 6.3 | 6.2 | 多人实时协作可验证并发冲突、断线重连和撤销 | [实时协作](./handbook/03-full.md#63-实时协作) |
 | 7 | 4.1–4.3、5.1–5.3、6.1–6.3 | **完整版** 可从历史库升级，全量设计均有运行证据 | [联合验收](./handbook/03-full.md#7-联合验收) |
+
+### 0.2.0 桌面体验迭代（应用版本 0.2.0）
+
+此处的 0.2.0 是应用版本，不是工程阶段 0.2；工程阶段 0.2 见上表“两个客户端连接同一个无界面 Core”。本迭代不改变库 schema（仍为 v14）和 MCP 工具面（15 个，按档位可见 6/8/15）。
+
+交付范围：
+
+- **首次使用与本地偏好**：`WelcomeView` 提供创建新素材库、打开已有素材库、最近素材库列表与移除、自动连接/启动独立 Core；桌面壳在库外保存最近素材库、上次库/运行时目录、智能体档案与提示偏好，并在打开/创建前做路径与目录标记预检（`library.json`/空目录），不读取权威数据库或 Blob；切换素材库先停止当前 Core。
+- **五视图信息架构**：素材库（素材/回收站/集合）、导入、智能体（智能体/活动与审计）、待处理（审批/任务）、设置（AI 与分析、导出与交付、数据与备份、规则、系统与诊断）。
+- **受控上传导入向导**：选择或拖入文件/文件夹，经 Rust 桥接准备管理员所有上传会话并分块上传，自动检测帧结构，展示可修正的帧结构/序列草稿与底色预览，确认元数据后提交导入并跟踪任务；上传失败/过期可取消或重试。
+- **连接 AI 向导**：生成含 `shiori-mcp` 路径、运行时目录与主体 ID 的 stdio 配置（不含会话令牌），预设覆盖 DSH 与通用 MCP 客户端；支持复制/另存 JSON，或对标准 `mcpServers` 配置先备份再合并，保留其他字段与服务器条目。
+- **智能体与审批待办**：按主体把会话归并为智能体卡片（本地档案显示名称/客户端预设/最近使用时间），支持档位调整、有效期刷新、输出根授权与撤销、会话撤销；手动签发令牌折叠为高级选项。审批以待处理卡片展示并按动作区分“批准并执行”与“批准，等待 AI 重试”，待审批与失败/部分任务计入侧边栏提醒徽标。
+- **回收站与设置**：回收站通过管理员只读列表分页浏览并支持单选/批量恢复、冲突位置处理与提前清除入口；设置按任务重分组，保留输出根、交付、备份恢复、保留期、规则与系统诊断。
+- **Core 补充**：`admin.upload_session.create` 的 `session_id` 可选（省略创建 admin 所有上传会话，供管理通道导入/检测/替换；数据会话仍只能使用绑定自身会话）；新增 `admin.trash.list`；data 会话成功鉴权后节流更新 `last_used_at`（约 60 秒一次，不写审计/事件）。
+
+验收条件：
+
+- 桌面端用户任务流程可在首次使用、导入、连接 AI、智能体授权、审批处理、回收站恢复和设置诊断之间完整走通；界面不复制领域规则，不读取权威数据库/Blob。
+- 既有 Core 权限、字段策略、受控上传一次性消耗、审批绑定/一次性消耗与活跃-only 检索语义不变；库 schema 保持 v14，MCP 15 工具与档位 6/8/15 不变。
+- 前端单元测试（134 项）、桌面 Rust 桥接测试（41 项）、workspace 测试、`fmt`/`clippy`、前端构建与版本对齐检查通过；本地 Linux 实测结果、未验证平台与原生交互限制见[0.2.0 桌面体验迭代验收记录](./handbook/04-acceptance.md#020-桌面体验迭代验收记录2026-12-22)。
 
 ## 4. 架构验收条件
 
@@ -153,7 +173,7 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 
 ## 7. 完整交付判定
 
-以设计书 v0.15 的功能、本文第 5 节和后续经设计书确认的细化要求为验收范围。涉及产品行为、权限、数据模型和 MCP 变化的阶段先更新设计书，再落接口契约、实现与测试。格式适配按设计书列举的格式族逐个登记实际支持的版本、样本和测试结果。
+以设计书 v0.17 的功能、本文第 5 节和后续经设计书确认的细化要求为验收范围。涉及产品行为、权限、数据模型和 MCP 变化的阶段先更新设计书，再落接口契约、实现与测试。格式适配按设计书列举的格式族逐个登记实际支持的版本、样本和测试结果。
 
 每个交付点都要能在新环境复现前序能力。阶段 7 汇总设计覆盖表、工具实测、各格式往返样本、检索评估、迁移恢复报告与可安装产物。缺少证据的条目继续保留在对应阶段的待办中，全部通过后签收完整版。详见[验收手册](./handbook/04-acceptance.md)。
 
@@ -161,6 +181,7 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.19 | 2026-12-22 | 0.2.0 桌面体验迭代（应用版本 0.2.0，库 schema 仍为 v14）：同步设计书 v0.17、Core API v0.28 与 MCP v0.20；补充桌面首次使用/本地偏好、五视图信息架构、受控上传导入向导、DSH/通用 MCP 连接配置与备份合并、按主体归并的智能体与权限、审批待处理卡片/提醒徽标、回收站浏览恢复与设置诊断；记录 Core 补充（admin 所有上传会话、`admin.trash.list`、节流 `last_used_at`），更新桌面桥接命令与前端 134 项/桌面 Rust 41 项测试说明及本地 Linux 验证和待验证项。 |
 | v0.18 | 2026-12-21 | 0.1.1 会话与体验迭代：同步设计书 v0.16、Core API v0.27 与 MCP v0.20；data 通道 `session.open` 自助只读会话与无限制有效期（`ttl_seconds = 0`、`never_expires`），MCP 无令牌自动只读会话缓存与 HTTP 自动会话 ready-file 令牌；桌面默认宽度 900、侧边栏/管理页标签与表单/表格响应式布局修复。库 schema 保持 v14。 |
 | v0.17 | 2026-12-20 | 同步最终本地验收状态：引用 Core API v0.23（契约同步更新版本引用），更新阶段 3.2/3.3 实测记录与发布记录链接；补充桌面端 `ConnectionGate`/`StatusView` 受控启动/停止/重启独立 Core（同目录 `shiori-core`、`SHIORI_CORE_BIN` 调试覆盖、`admin.shutdown`）、`pnpm --dir apps/desktop test` 与 `cargo test -p shiori-desktop --locked` 测试约定；补充 `--verify` 接受归档文件或包含唯一归档的目录、`rebuild-index --wait` 仅等待派生相关任务、备份/恢复暂存保护与崩溃恢复、Windows GNU 静态检查与未验证平台项。 |
 | v0.16 | 2026-12-19 | 同步阶段 3.2/3.3 实现完成状态：顶部状态更新为 0.1–3.3 已实现（库 schema v14，Core API v0.22、MCP v0.17），§3 增加阶段 3.2/3.3 验收记录链接与状态备注；§1 发布工件与冒烟补充 `scripts/check-versions.mjs`、`package-release.mjs`、`release-smoke.mjs`、`INSTALL.md` 与 `docs/release/v1.md`；§1.3 CLI 运维命令按实际参数补充兼容别名（`--dest`、`--from`、`--to`、`--expected-sha256`）、幂等键、`--timeout-seconds`、`core restart/upgrade` 选项与发布脚本入口；桌面端管理能力按实际界面更新。 |
