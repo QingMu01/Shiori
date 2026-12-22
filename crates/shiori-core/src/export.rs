@@ -2736,6 +2736,9 @@ fn publish_precheck_reason(
     let Ok(parent_canonical) = fs::canonicalize(parent) else {
         return Ok(Some("target_changed".to_string()));
     };
+    if !parent_canonical.is_dir() {
+        return Ok(Some("target_changed".to_string()));
+    }
     let Some(name) = target.file_name() else {
         return Ok(Some("target_changed".to_string()));
     };
