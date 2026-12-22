@@ -215,7 +215,7 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 - 桌面普通用户流程：`WelcomeView` 创建/打开/最近素材库并自动启动独立 Core（本地偏好保存在桌面端，不进入库）；主界面按 素材库/导入/智能体/待处理/设置 五视图组织，窗口默认 1120×720（最小 860×600）；切换素材库先停止当前 Core。
 - 导入与连接：受控上传导入向导（拖拽或文件/文件夹、Rust 桥接管理员所有上传会话、自动帧结构检测、草稿预览与元数据确认）；连接 AI 向导（DSH/通用 MCP 预设，生成不含令牌的 stdio 配置，复制/另存或先备份再合并标准 `mcpServers` 配置）。
 - 智能体与待办：按主体归并智能体卡片（本地档案、档位/有效期/输出根授权与撤销），手动令牌折叠为高级；待处理视图集中审批卡片（“批准并执行”/“批准，等待 AI 重试”）与失败/部分任务并显示侧边栏提醒徽标；回收站分页浏览与恢复；设置按 AI 与分析/导出与交付/数据与备份/规则/系统与诊断重组。
-- 桥接与测试：Rust 桥接提供 `library_open`/`library_create`、`import_upload_prepare`/`import_upload_cancel`、原生对话框、`desktop_preferences_get/save`、`desktop_info` 与 `mcp_config_install`；测试 134 项前端（`pnpm --dir apps/desktop test`）与 41 项桌面 Rust（`cargo test -p shiori-desktop --locked`）。
+- 桥接与测试：Rust 桥接提供 `library_open`/`library_create`、`import_upload_prepare`/`import_upload_abort`/`import_upload_cancel`、原生对话框、`desktop_preferences_get/save`、`desktop_info`、`mcp_config_preview`/`mcp_config_install`（仅接受文件选择器选中的配置路径）；测试 134 项前端（`pnpm --dir apps/desktop test`）与 42 项桌面 Rust（`cargo test -p shiori-desktop --locked`）。
 - Core 补充：`admin.upload_session.create` 可选 `session_id`（admin 所有上传会话）、`admin.trash.list`、data 通道节流更新 `last_used_at`；MCP 15 工具与档位 6/8/15 不变。设计书 v0.17 §3.1/§3.3/§5.3/§6.3/§6.5/§7.5/§7.7/§8，验收记录见 [docs/handbook/04-acceptance.md](docs/handbook/04-acceptance.md#020-桌面体验迭代验收记录2026-12-22)。
 
 ## Git 约定
