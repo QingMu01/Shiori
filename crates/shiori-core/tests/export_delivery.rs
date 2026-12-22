@@ -1922,10 +1922,13 @@ fn export_crash_before_rename_rebuilds_and_rechecks_permissions_target_and_versi
         let mut proc = proc;
         assert!(proc.wait_exit(Duration::from_secs(10)).is_some());
         let forbidden_target = if inside_library {
-            workspace.library.join("redirected-target")
+            workspace.library.as_path()
         } else {
-            workspace.runtime.join("redirected-target")
+            workspace.runtime.as_path()
         };
+        let forbidden_target = fs::canonicalize(forbidden_target)
+            .expect("canonicalize forbidden target root")
+            .join("redirected-target");
         {
             let db = open_db(&workspace.library);
             db.execute(
