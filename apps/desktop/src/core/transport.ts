@@ -210,6 +210,25 @@ async function tauriInvoke<T>(command: string, args: Record<string, unknown>): P
   }
 }
 
+/** Desktop-only commands (dialogs, local preferences, library lifecycle). */
+export function desktopTransportAvailable(kind: TransportKind = transportKind): boolean {
+  return kind === "tauri";
+}
+
+export function desktopUnavailableError(
+  message = "当前环境不支持该桌面功能；请使用桌面应用。",
+): ApiError {
+  return makeError("internal", message, { reason: "desktop_unavailable" });
+}
+
+export async function desktopInvoke<T>(
+  command: string,
+  args: Record<string, unknown> = {},
+): Promise<T> {
+  if (!desktopTransportAvailable()) throw desktopUnavailableError();
+  return tauriInvoke<T>(command, args);
+}
+
 function envelopeError(envelope: unknown, status: number): ApiError {
   if (typeof envelope === "object" && envelope !== null) {
     const candidate = (envelope as { error?: unknown }).error;

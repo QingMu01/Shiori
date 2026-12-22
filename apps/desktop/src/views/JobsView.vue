@@ -2,7 +2,6 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
 
 import Badge from "../components/Badge.vue";
-import DeliveriesPanel from "../components/DeliveriesPanel.vue";
 import ErrorNotice from "../components/ErrorNotice.vue";
 import JsonDetails from "../components/JsonDetails.vue";
 import { useLoader } from "../composables/useLoader.ts";
@@ -171,11 +170,10 @@ function analysisProblem(item: AnalysisBatchJobResult["items"][number]): string 
 </script>
 
 <template>
-  <div class="flex flex-col gap-4">
   <div class="grid gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
-        <h2 class="card-title text-base">任务</h2>
+        <h2 class="card-title text-base">任务列表</h2>
         <div class="flex flex-wrap items-center gap-2 text-sm">
           <label class="flex items-center gap-1 whitespace-nowrap">
             状态
@@ -393,7 +391,7 @@ function analysisProblem(item: AnalysisBatchJobResult["items"][number]): string 
                 </table>
               </div>
               <div class="text-xs text-base-content/60">
-                全有或全无发布：任一项失败会中止并不发布目标文件或清单；交付状态与清单见下方“交付记录”。
+                全有或全无发布：任一项失败会中止并不发布目标文件或清单；交付记录可在“设置 > 导出与交付”查看。
               </div>
             </template>
 
@@ -426,7 +424,5 @@ function analysisProblem(item: AnalysisBatchJobResult["items"][number]): string 
         </template>
       </div>
     </section>
-  </div>
-  <DeliveriesPanel />
   </div>
 </template>

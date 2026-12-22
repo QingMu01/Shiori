@@ -78,8 +78,7 @@ async function save(): Promise<void> {
     );
     policy.value = result;
     secondsText.value = String(result.trash_retention_seconds);
-    notify({ kind: "success", title: "回收站保留策略已保存" });
-  } catch (caught) {
+    notify({ kind: "success", title: "回收站保留策略已保存" });  } catch (caught) {
     saveError.value = normalizeError(caught);
   } finally {
     busy.value = false;
@@ -89,7 +88,7 @@ async function save(): Promise<void> {
 function requestPurge(): void {
   purgeError.value = null;
   if (purgeIds.value.length === 0) {
-    notify({ kind: "warning", title: "请填写至少一个资产 ID" });
+    notify({ kind: "warning", title: "请填写至少一个素材 ID" });
     return;
   }
   if (!dryRun.value) {
@@ -137,13 +136,19 @@ onMounted(() => {
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
         <div class="flex items-center justify-between">
-          <h2 class="card-title text-base">回收站保留策略</h2>
+          <h2 class="card-title text-base">回收站保留期限</h2>
           <button type="button" class="btn btn-ghost btn-xs" :disabled="busy" @click="load">刷新</button>
         </div>
         <div class="text-xs text-base-content/60">
-          <code class="rounded bg-base-200 px-1">trash_retention_seconds</code> 控制移入回收站后到物理清除的期限；修改后会按新期限重算所有回收站资产的
-          <code class="rounded bg-base-200 px-1">purge_after</code>。
+          素材移入回收站后，超过保留期限会自动清理并释放原始文件；到期前可以随时在“素材库 > 回收站”恢复。修改期限会按新期限重算所有回收站素材的清除时间。
         </div>
+        <details class="text-xs text-base-content/60">
+          <summary class="cursor-pointer select-none">技术细节</summary>
+          <p class="mt-1">
+            <code class="rounded bg-base-200 px-1">trash_retention_seconds</code> 控制移入回收站后到物理清除的期限；修改后会按新期限重算所有回收站资产的
+            <code class="rounded bg-base-200 px-1">purge_after</code>。
+          </p>
+        </details>
         <ErrorNotice v-if="loadError" :error="loadError" title="读取保留策略失败" />
         <template v-else-if="policy">
           <div class="grid gap-x-6 gap-y-1 text-xs sm:grid-cols-2">
@@ -178,13 +183,12 @@ onMounted(() => {
 
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
-        <h2 class="card-title text-base">提前清除资产</h2>
+        <h2 class="card-title text-base">提前清除（高级）</h2>
         <div class="text-xs text-base-content/60">
-          管理员显式提前清除（<code class="rounded bg-base-200 px-1">admin.retention.purge</code>），允许活跃或回收站资产；正式清除不可恢复，
-          事务提交后还会触发物理 GC。可先用预演查看逐项结果。
+          管理员可按素材 ID 立即永久删除活跃或回收站中的素材；正式清除不可恢复，并会清理不再使用的原始文件。建议先用“预演”查看逐项结果。
         </div>
         <label class="form-control text-sm">
-          <span class="mb-1 text-xs text-base-content/60">资产 ID（逗号或换行分隔，最多 100 项）</span>
+          <span class="mb-1 text-xs text-base-content/60">素材 ID（逗号或换行分隔，最多 100 项）</span>
           <textarea
             v-model="purgeInput"
             rows="3"
@@ -195,7 +199,7 @@ onMounted(() => {
         <div class="flex flex-wrap items-center gap-3 text-sm">
           <label class="flex items-center gap-1">
             <input v-model="dryRun" type="checkbox" class="checkbox checkbox-xs" />
-            仅预演 dry_run（不写权威状态）
+            仅预演（不写入）
           </label>
           <button
             type="button"
@@ -212,7 +216,7 @@ onMounted(() => {
         <ErrorNotice v-if="purgeError" :error="purgeError" title="提前清除失败" />
         <template v-if="purgeResult">
           <div class="flex flex-wrap items-center gap-2 text-xs">
-            <Badge :text="`dry_run=${purgeResult.dry_run}`" tone="ghost" />
+            <Badge :text="purgeResult.dry_run ? '预演（未写入）' : '正式清除'" tone="ghost" />
             <Badge
               :text="label(BATCH_STATUS_LABELS, purgeResult.status) || purgeResult.status"
               :tone="purgeResult.status === 'succeeded' ? 'success' : purgeResult.status === 'partial' ? 'warning' : 'error'"
@@ -223,9 +227,9 @@ onMounted(() => {
             <table class="table table-xs">
               <thead>
                 <tr>
-                  <th>资产 ID</th>
-                  <th>状态</th>
-                  <th>生命周期</th>
+                  <th>素材 ID</th>
+                  <th>处理结果</th>
+                  <th>当前状态</th>
                   <th>错误</th>
                 </tr>
               </thead>
@@ -250,8 +254,8 @@ onMounted(() => {
 
     <ConfirmDialog
       :open="confirmPurge"
-      title="提前清除资产"
-      :message="`将对 ${purgeIds.length} 个资产执行不可恢复的提前清除，并可能删除无引用的 Blob。确定继续吗？`"
+      title="提前清除素材"
+      :message="`将对 ${purgeIds.length} 个素材执行不可恢复的提前清除，并可能删除无引用的原始文件。确定继续吗？`"
       confirm-label="提前清除"
       danger
       :busy="busy"

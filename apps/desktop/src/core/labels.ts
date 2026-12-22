@@ -65,12 +65,37 @@ export const FIELD_LABELS: LabelMap = {
   asset_id: "资产 ID",
   current_version_id: "当前版本 ID",
   status: "状态",
+  config_path: "配置文件路径",
+  default_name: "文件名",
+  max_bytes: "大小上限",
+  max_files: "文件数上限",
 };
 
 export const TIER_LABELS: LabelMap = {
   read_only: "只读",
-  metadata_write: "可写元数据",
-  full_content_write: "可写内容",
+  metadata_write: "可整理元数据",
+  full_content_write: "可改内容",
+};
+
+export const TIER_DESCRIPTIONS: LabelMap = {
+  read_only: "只能搜索、查看和读取素材",
+  metadata_write: "可补全或修改标题、标签等描述字段",
+  full_content_write: "可移动、替换、删除素材并导出内容",
+};
+
+export const AGENT_GROUP_STATUS_LABELS: LabelMap = {
+  waiting: "等待首次连接",
+  connected: "已连接",
+  inactive: "未连接",
+  unnamed: "未命名连接",
+};
+
+export const SETTINGS_SECTION_LABELS: LabelMap = {
+  ai: "AI 与分析",
+  delivery: "导出与交付",
+  backup: "数据与备份",
+  rules: "高级规则与权限",
+  diagnostics: "系统与诊断",
 };
 
 export const SESSION_STATUS_LABELS: LabelMap = {
@@ -371,7 +396,7 @@ export const JOB_FINDING_LABELS: LabelMap = {
   reconcile_pending: "搜索索引等待重建",
 };
 
-const REASON_LABELS: LabelMap = {
+export const REASON_LABELS: LabelMap = {
   not_implemented: "当前 Core 尚未实现该方法",
   unknown_method: "当前 Core 不认识该方法",
   method_not_allowed: "该方法不允许从桌面窗口调用",
@@ -413,6 +438,21 @@ const REASON_LABELS: LabelMap = {
   start_timeout: "等待 Core 就绪超时",
   shutdown_timeout: "等待 Core 停止超时",
   lifecycle_unavailable: "当前传输通道不支持管理 Core 进程",
+  desktop_unavailable: "当前环境不支持该桌面功能",
+  dialog_unavailable: "系统文件对话框不可用",
+  file_write_failed: "写入文件失败",
+  config_read_failed: "读取配置文件失败",
+  config_write_failed: "写入配置文件失败",
+  config_encode: "生成配置内容失败",
+  not_a_library: "该文件夹不是 Shiori 素材库",
+  library_exists: "该位置已有素材库，请直接打开",
+  target_not_empty: "目标文件夹不为空，请选择空文件夹或新建子文件夹",
+  parent_missing: "父目录不存在",
+  invalid_path: "路径无效",
+  is_directory: "路径指向文件夹",
+  not_a_regular_file: "路径必须是常规文件",
+  invalid_json: "文件不是合法的 JSON",
+  invalid_config: "配置文件格式不正确",
   runtime_mismatch: "已连接到另一个运行时目录",
   library_mismatch: "请求的库目录与正在运行的 Core 不一致",
   import_root_exists: "导入根已存在",
@@ -474,6 +514,14 @@ const REASON_LABELS: LabelMap = {
   upload_file_too_large: "上传文件超过大小上限",
   upload_limit_exceeded: "上传会话超过文件数量或总大小上限",
   upload_empty: "上传会话没有文件",
+  upload_file_changed: "源文件在上传过程中发生了变化",
+  chunk_too_large: "上传分块超过大小上限",
+  invalid_base64: "上传数据编码无效",
+  no_files: "未找到可导入的 PNG 图片",
+  file_empty: "文件内容为空",
+  file_changed: "文件在读取过程中发生了变化",
+  not_a_file: "路径不是文件",
+  directory_too_deep: "文件夹层级过深",
   invalid_relative_dir: "相对目录不合法",
   not_directory: "路径不是目录",
   not_writable: "路径不可写",
@@ -489,7 +537,7 @@ const REASON_LABELS: LabelMap = {
   parent_not_directory: "父路径不是目录",
   symlink_not_allowed: "路径中不允许符号链接",
   output_verification_failed: "导出产物核对失败",
-  unsupported_format: "不支持的格式",
+  unsupported_format: "仅支持 PNG 图片",
   sequence_not_available: "该版本没有序列",
   sequence_not_found: "序列不存在",
   empty_frame_keys: "帧键列表不能为空",
@@ -551,7 +599,7 @@ function approvalText(error: ApiError): string {
   const approvalId = detailString(error, "approval_id");
   const expiresAt = detailString(error, "expires_at");
   if (approvalId) {
-    return `审批 ${approvalId}${expiresAt ? `（有效期至 ${formatTime(expiresAt)}）` : ""}；请管理员在“审批”页处理。`;
+    return `审批 ${approvalId}${expiresAt ? `（有效期至 ${formatTime(expiresAt)}）` : ""}；请管理员在“待处理 > 审批”处理。`;
   }
   const unavailable = detailString(error, "approval_unavailable");
   if (unavailable === "max_pending") {
@@ -594,14 +642,93 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
     };
   }
   switch (error.code) {
-    case "invalid_request":
+    case "invalid_request": {
+      if (reason === "not_a_library") {
+        return {
+          title: "该文件夹不是 Shiori 素材库。",
+          nextStep: "请选择包含 library.json 的素材库文件夹；如果要新建素材库，请选择一个空文件夹。",
+        };
+      }
+      if (reason === "library_exists") {
+        return {
+          title: "该位置已有素材库，请直接打开。",
+          nextStep: "请直接打开该素材库；如果要新建素材库，请换一个空文件夹。",
+        };
+      }
+      if (reason === "target_not_empty") {
+        return {
+          title: "目标文件夹不为空，请选择空文件夹或新建子文件夹。",
+          nextStep: "新建素材库需要空文件夹；请另选空目录，或在当前目录下新建子文件夹。",
+        };
+      }
+      if (reason === "parent_missing") {
+        return {
+          title: `父目录不存在${fieldText}。`,
+          nextStep: "请先创建上级文件夹，或检查路径是否拼写正确后重试。",
+        };
+      }
+      if (reason === "unsupported_format") {
+        return {
+          title: "仅支持 PNG 图片。",
+          nextStep: "请将导出格式改为 PNG（png）后重试。",
+        };
+      }
+      if (reason === "upload_file_too_large") {
+        return {
+          title: "上传文件超过大小上限。",
+          nextStep: "请压缩或拆分单个文件后重新上传。",
+        };
+      }
+      if (reason === "upload_limit_exceeded") {
+        return {
+          title: "上传会话超过文件数量或总大小上限。",
+          nextStep: "请减少单次上传的文件数量或总大小，分批导入。",
+        };
+      }
+      if (reason === "invalid_json") {
+        return {
+          title: `文件不是合法的 JSON${fieldText}。`,
+          nextStep: "请先修正该 JSON 文件（或备份后重建），再重试。",
+        };
+      }
+      if (reason === "invalid_config") {
+        return {
+          title: `配置文件格式不正确${fieldText}。`,
+          nextStep: "请确认配置根节点和 mcpServers 都是 JSON 对象后重试。",
+        };
+      }
+      if (reason === "invalid_path" || reason === "is_directory" || reason === "not_a_regular_file") {
+        return {
+          title: `${reasonLabel(reason) || error.message}${fieldText}。`,
+          nextStep: "请填写一个可读写的文件路径（不能是文件夹）后重试。",
+        };
+      }
+      if (reason === "library_mismatch") {
+        return {
+          title: `请求的素材库目录与正在运行的 Core 不一致${fieldText}。`,
+          nextStep: "请先断开当前连接，再打开目标素材库或重启 Core 到目标目录。",
+        };
+      }
+      if (reason === "runtime_mismatch") {
+        return {
+          title: `已连接到另一个运行时目录${fieldText}。`,
+          nextStep: "请先断开当前连接，或使用当前运行时目录重启 Core。",
+        };
+      }
+      const nextStep =
+        field === "library_dir"
+          ? "请选择本机上的绝对路径（不要使用相对路径或 ~）；新建素材库时请选择空文件夹。"
+          : field === "config_path"
+            ? "请检查配置文件路径是否存在、上级目录是否可写后重试。"
+            : "请修正输入后重试；具体限制以 Core 返回的信息为准。";
       return {
         title: `请求参数不合法${fieldText}：${reasonLabel(reason) || error.message}`,
-        nextStep: "请修正输入后重试；具体限制以 Core 返回的信息为准。",
+        nextStep,
       };
+    }
     case "unauthenticated":
       if (reason === "not_connected") {
-        return { title: "尚未连接到 Core。", nextStep: "请先在连接页连接或启动一个运行中的 Core。" };
+        return { title: "尚未连接到 Core。", nextStep: "请先打开或启动一个素材库。" };
       }
       return {
         title: `管理令牌无效${reason ? `：${reasonLabel(reason)}` : ""}。`,
@@ -612,7 +739,7 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
         const approval = approvalText(error);
         return {
           title: `权限不足，需要人工审批提升档位${detailString(error, "required_tier") ? `（目标档位：${label(TIER_LABELS, detailString(error, "required_tier"))}）` : ""}。${approval}`,
-          nextStep: "管理员在“审批”页批准并执行提档后，请求会话重发原请求即可。",
+          nextStep: "管理员在“待处理 > 审批”批准并执行提档后，请求会话重发原请求即可。",
         };
       }
       return {
@@ -640,13 +767,13 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
           title: `超出范围：${reasonLabel(reason) || error.message}。${approval ? `${approval}` : ""}`,
           nextStep: approval
             ? "管理员批准并执行授权后，请求者重发原导出请求。"
-            : "请管理员在“会话与授权”页为会话授予该输出根；若无可授权根需先登记输出根。",
+            : "请管理员在“智能体”中为对应智能体授予该导出目录；若还没有可用目录，请先在“设置 > 导出与交付”登记。",
         };
       }
       if (reason === "output_root_not_authorized") {
         return {
           title: `超出范围：${reasonLabel(reason) || error.message}。`,
-          nextStep: "该输出根未登记或不属于当前库，请先在“管理设置 > 输出根”登记；此错误不会自动创建审批。",
+          nextStep: "该输出根未登记或不属于当前库，请先在“设置 > 导出与交付”登记；此错误不会自动创建审批。",
         };
       }
       return {
@@ -680,7 +807,7 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
         const runningLibrary = detailString(error, "library_path");
         return {
           title: `该运行时目录已有 Core 在运行${runningLibrary ? `（库目录：${runningLibrary}）` : ""}。`,
-          nextStep: "桌面不会重复启动第二个实例；请直接连接，或在“状态”页停止/重启现有 Core。",
+          nextStep: "桌面不会重复启动第二个实例；请直接连接，或在“设置 > 系统与诊断”停止/重启现有 Core。",
         };
       }
       if (reason === "human_value_protected") {
@@ -696,13 +823,13 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
         return { title: "整体原子批次已中止，没有任何条目被写入。", nextStep: "请修正列出的失败项后重新提交。" };
       }
       if (reason === "derived_paused") {
-        return { title: "派生处理已暂停，预览尚未生成。", nextStep: "在“状态”页恢复派生处理后重试。" };
+        return { title: "派生处理已暂停，预览尚未生成。", nextStep: "在“设置 > 系统与诊断”恢复派生处理后重试。" };
       }
       if (reason === "approval_expired") {
         return { title: "审批已过期。", nextStep: "已过期审批不能批准、执行或撤销；请重新发起审批请求。" };
       }
       if (reason === "approval_pending") {
-        return { title: "审批尚未批准。", nextStep: "请管理员先在“审批”页批准该审批，再执行。" };
+        return { title: "审批尚未批准。", nextStep: "请管理员先在“待处理 > 审批”批准该审批，再执行。" };
       }
       if (reason === "approval_not_approved") {
         const status = detailString(error, "status");
@@ -739,7 +866,7 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
       if (reason === "approval_pending_limit") {
         return {
           title: `待审批请求已达上限${detailString(error, "max_pending") ? `（${detailString(error, "max_pending")}）` : ""}。`,
-          nextStep: "请管理员在“审批”页处理已有审批后重试。",
+          nextStep: "请管理员在“待处理 > 审批”处理已有审批后重试。",
         };
       }
       if (reason === "target_exists" || reason === "output_root_changed") {
@@ -758,7 +885,7 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
         return { title: "来源交付尚未完成。", nextStep: "等待交付状态变为“已交付”后再另存或关联该交付。" };
       }
       if (reason === "index_paused") {
-        return { title: "索引消费已暂停，无法重建索引。", nextStep: "请先在“状态”页恢复索引消费，再执行索引重建。" };
+        return { title: "索引消费已暂停，无法重建索引。", nextStep: "请先在“设置 > 系统与诊断”恢复索引消费，再执行索引重建。" };
       }
       if (reason === "placement_conflict") {
         return { title: "目标位置已被其他活跃资产占用。", nextStep: "请换一个路径，或先移动占用该位置的资产后重试。" };
@@ -778,7 +905,7 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
         nextStep: `可在 ${detailString(error, "retry_after_ms") ?? "稍后"} 毫秒后重试。`,
       };
     case "job_failed":
-      return { title: `任务失败${reason ? `：${reasonLabel(reason)}` : ""}。`, nextStep: "在“任务”页查看逐项结果。" };
+      return { title: `任务失败${reason ? `：${reasonLabel(reason)}` : ""}。`, nextStep: "在“待处理 > 任务”查看逐项结果。" };
     case "internal":
       if (reason === "lifecycle_unavailable") {
         return {
@@ -827,6 +954,42 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
         return {
           title: "等待 Core 停止超时。",
           nextStep: "Core 已收到停止请求但端点仍未消失；请稍后重试、查看 core.log，或确认是否有请求尚未结束。",
+        };
+      }
+      if (reason === "dialog_unavailable") {
+        return {
+          title: "无法打开系统文件对话框。",
+          nextStep: "请直接在路径输入框中填写或粘贴路径，然后重试。",
+        };
+      }
+      if (reason === "desktop_unavailable") {
+        return {
+          title: "当前环境不支持该桌面功能。",
+          nextStep: "请在 Shiori 桌面应用中使用此功能。",
+        };
+      }
+      if (reason === "file_write_failed") {
+        return {
+          title: "写入文件失败。",
+          nextStep: "请检查目标位置是否可写、磁盘空间是否充足，或换一个位置重试。",
+        };
+      }
+      if (reason === "config_read_failed") {
+        return {
+          title: "读取配置文件失败。",
+          nextStep: "请检查文件是否存在且可读，然后重试。",
+        };
+      }
+      if (reason === "config_write_failed" || reason === "config_encode") {
+        return {
+          title: "写入配置文件失败。",
+          nextStep: "请检查配置文件是否可写，或手动复制配置内容后重试。",
+        };
+      }
+      if (reason === "not_connected") {
+        return {
+          title: "尚未连接到 Core。",
+          nextStep: "请先在欢迎页打开或新建素材库。",
         };
       }
       if (reason === "transport_error") {

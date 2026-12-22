@@ -1,0 +1,574 @@
+<script setup lang="ts">
+import { computed, ref, watch } from "vue";
+
+import ConfirmDialog from "../ConfirmDialog.vue";
+import ErrorNotice from "../ErrorNotice.vue";
+import StepIndicator from "../StepIndicator.vue";
+import {
+  desktopInfo,
+  isDesktopAvailable,
+  mcpConfigInstall,
+  pickFile,
+  saveTextFile,
+} from "../../core/desktop.ts";
+import {
+  MCP_CLIENT_PRESETS,
+  buildMcpConfigDocument,
+  buildMcpServerEntry,
+  findMcpClientPreset,
+  suggestAgentName,
+  suggestPrincipalId,
+  type McpClientPreset,
+} from "../../core/mcpConfig.ts";
+import {
+  desktopUnavailableError,
+  normalizeError,
+} from "../../core/transport.ts";
+import type {
+  AgentProfile,
+  ApiError,
+  DesktopInfo,
+  McpConfigInstallResult,
+} from "../../core/types.ts";
+import { connection } from "../../stores/connection.ts";
+import { notify, notifyError } from "../../stores/notice.ts";
+import { preferences, upsertAgentProfile } from "../../stores/preferences.ts";
+
+const props = defineProps<{
+  open: boolean;
+  /** Saved profile: opens directly on the client config step with a stable principal id. */
+  existingProfile?: AgentProfile | null;
+}>();
+
+const emit = defineEmits<{ close: []; saved: [profile: AgentProfile] }>();
+
+const STEPS = [
+  { label: "命名与客户端", hint: "选择客户端并起个名字" },
+  { label: "配置客户端", hint: "复制或写入配置" },
+] as const;
+
+const step = ref<0 | 1>(0);
+const presetId = ref(MCP_CLIENT_PRESETS[0]?.id ?? "dsh");
+const name = ref("");
+const nameTouched = ref(false);
+const principalId = ref("");
+const editingExisting = ref(false);
+const createdAt = ref("");
+const profileId = ref("");
+const savedProfile = ref<AgentProfile | null>(null);
+const namingError = ref("");
+const saveError = ref<ApiError | null>(null);
+const saving = ref(false);
+
+const info = ref<DesktopInfo | null>(null);
+const infoError = ref<ApiError | null>(null);
+const infoLoading = ref(false);
+const mcpBin = ref("");
+const mcpBinEdited = ref(false);
+
+const copied = ref(false);
+const savedPath = ref<string | null>(null);
+const savingFile = ref(false);
+const actionError = ref<ApiError | null>(null);
+
+const installTarget = ref<string | null>(null);
+const installing = ref(false);
+const installResult = ref<McpConfigInstallResult | null>(null);
+const installError = ref<ApiError | null>(null);
+
+const preset = computed<McpClientPreset>(
+  () => findMcpClientPreset(presetId.value) ?? MCP_CLIENT_PRESETS[MCP_CLIENT_PRESETS.length - 1],
+);
+const runtimeDir = computed(() => connection.runtimeDir.trim());
+const configInput = computed(() => ({
+  mcpBin: mcpBin.value.trim(),
+  runtimeDir: runtimeDir.value,
+  principalId: principalId.value,
+  displayName: name.value.trim() || savedProfile.value?.name || "",
+  clientName: preset.value.id,
+}));
+const config = computed(() => buildMcpConfigDocument(configInput.value));
+const configJson = computed(() => config.value.jsonText);
+const configReady = computed(
+  () => Boolean(configInput.value.mcpBin && configInput.value.runtimeDir && configInput.value.principalId),
+);
+const mcpBinMissing = computed(() => info.value?.mcp_bin_exists === false);
+const configPathHint = computed(
+  () =>
+    preset.value.configPathHint ??
+    info.value?.config_paths?.[preset.value.id] ??
+    (preset.value.id === "dsh" ? info.value?.dsh_config_path : undefined),
+);
+
+function otherProfileIds(): string[] {
+  const currentId = editingExisting.value ? profileId.value : "";
+  return preferences.agents
+    .filter((profile) => profile.id !== currentId && profile.principal_id !== currentId)
+    .map((profile) => profile.id);
+}
+
+function recomputePrincipalId(): void {
+  if (editingExisting.value) return;
+  principalId.value = suggestPrincipalId(name.value.trim(), otherProfileIds());
+}
+
+watch(name, () => recomputePrincipalId());
+
+watch(presetId, () => {
+  if (nameTouched.value || editingExisting.value) return;
+  name.value = suggestAgentName(
+    preset.value.label,
+    preferences.agents.map((profile) => profile.name),
+  );
+});
+
+function resetTransient(): void {
+  namingError.value = "";
+  saveError.value = null;
+  copied.value = false;
+  savedPath.value = null;
+  actionError.value = null;
+  installTarget.value = null;
+  installResult.value = null;
+  installError.value = null;
+}
+
+function initialize(): void {
+  resetTransient();
+  const profile = props.existingProfile ?? null;
+  if (profile) {
+    presetId.value = findMcpClientPreset(profile.client_preset)?.id ?? "generic";
+    name.value = profile.name;
+    nameTouched.value = true;
+    principalId.value = profile.principal_id;
+    editingExisting.value = true;
+    createdAt.value = profile.created_at;
+    profileId.value = profile.id;
+    savedProfile.value = profile;
+    step.value = 1;
+  } else {
+    const base = MCP_CLIENT_PRESETS[0];
+    presetId.value = base?.id ?? "dsh";
+    nameTouched.value = false;
+    const suggested = suggestAgentName(
+      base?.label,
+      preferences.agents.map((entry) => entry.name),
+    );
+    name.value = suggested;
+    principalId.value = suggestPrincipalId(suggested, otherProfileIds());
+    editingExisting.value = false;
+    createdAt.value = "";
+    profileId.value = "";
+    savedProfile.value = null;
+    step.value = 0;
+  }
+  mcpBinEdited.value = false;
+  if (info.value?.mcp_bin) mcpBin.value = info.value.mcp_bin;
+}
+
+async function loadDesktopInfo(): Promise<void> {
+  infoError.value = null;
+  if (!isDesktopAvailable()) {
+    infoError.value = desktopUnavailableError(
+      "当前环境不能读取桌面信息；请手动填写 MCP 程序路径，并确认已粘贴运行时目录。",
+    );
+    return;
+  }
+  infoLoading.value = true;
+  try {
+    const loaded = await desktopInfo();
+    info.value = loaded;
+    if (!mcpBinEdited.value) mcpBin.value = loaded.mcp_bin || "";
+  } catch (caught) {
+    infoError.value = normalizeError(caught);
+  } finally {
+    infoLoading.value = false;
+  }
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (!isOpen) return;
+    initialize();
+    void loadDesktopInfo();
+  },
+  { immediate: true },
+);
+
+function close(): void {
+  if (saving.value || installing.value || savingFile.value) return;
+  emit("close");
+}
+
+async function saveNaming(): Promise<void> {
+  namingError.value = "";
+  saveError.value = null;
+  const trimmed = name.value.trim();
+  if (!trimmed) {
+    namingError.value = "请填写智能体名称。";
+    return;
+  }
+  const current = savedProfile.value ?? props.existingProfile ?? null;
+  const id = current?.id || principalId.value || suggestPrincipalId(trimmed, otherProfileIds());
+  const pid = current?.principal_id || principalId.value || id;
+  const profile: AgentProfile = {
+    id,
+    name: trimmed,
+    principal_id: pid,
+    client_preset: presetId.value,
+    created_at: current?.created_at || createdAt.value || new Date().toISOString(),
+  };
+  saving.value = true;
+  try {
+    await upsertAgentProfile(profile);
+    savedProfile.value = profile;
+    profileId.value = profile.id;
+    principalId.value = profile.principal_id;
+    createdAt.value = profile.created_at;
+    editingExisting.value = true;
+    nameTouched.value = true;
+    name.value = profile.name;
+    step.value = 1;
+    notify({ kind: "success", title: current ? "已更新智能体信息" : "已保存智能体信息" });
+    emit("saved", profile);
+  } catch (caught) {
+    saveError.value = normalizeError(caught);
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function chooseMcpBin(): Promise<void> {
+  actionError.value = null;
+  if (!isDesktopAvailable()) {
+    notify({ kind: "warning", title: "当前环境无法打开文件选择器，请直接填写程序路径" });
+    return;
+  }
+  try {
+    const picked = await pickFile({ title: "选择 shiori-mcp 可执行文件" });
+    if (picked) {
+      mcpBin.value = picked;
+      mcpBinEdited.value = true;
+    }
+  } catch (caught) {
+    actionError.value = normalizeError(caught);
+  }
+}
+
+async function copyConfig(): Promise<void> {
+  if (!configReady.value) return;
+  actionError.value = null;
+  try {
+    await navigator.clipboard.writeText(configJson.value);
+    copied.value = true;
+    notify({ kind: "success", title: "已复制 MCP 配置" });
+  } catch {
+    copied.value = false;
+    notify({ kind: "warning", title: "复制失败，请手动选中配置内容复制" });
+  }
+}
+
+async function saveConfigFile(): Promise<void> {
+  if (!configReady.value) return;
+  actionError.value = null;
+  savedPath.value = null;
+  if (!isDesktopAvailable()) {
+    notify({ kind: "warning", title: "当前环境无法保存本地文件，请手动复制配置" });
+    return;
+  }
+  savingFile.value = true;
+  try {
+    const path = await saveTextFile({
+      defaultName: `shiori-mcp-${principalId.value || "agent"}.json`,
+      contents: configJson.value,
+      extensions: ["json"],
+    });
+    if (path) {
+      savedPath.value = path;
+      notify({ kind: "success", title: `已保存配置到 ${path}` });
+    }
+  } catch (caught) {
+    actionError.value = normalizeError(caught);
+    notifyError("保存配置失败", caught);
+  } finally {
+    savingFile.value = false;
+  }
+}
+
+const installMessage = computed(() => {
+  const target = installTarget.value ?? "";
+  return `将把 mcpServers.shiori 合并到以下配置文件：\n${target}\n\n只合并 shiori 这一项，其他已有配置会保留；修改前会自动备份原文件。`;
+});
+
+async function chooseInstallTarget(): Promise<void> {
+  if (!configReady.value || !preset.value.supportsJsonMerge) return;
+  actionError.value = null;
+  installError.value = null;
+  if (!isDesktopAvailable()) {
+    notify({ kind: "warning", title: "当前环境无法打开文件选择器，请在桌面应用中使用" });
+    return;
+  }
+  try {
+    const path = await pickFile({
+      title: "选择客户端的 MCP 配置文件",
+      extensions: ["json"],
+    });
+    if (path) {
+      installResult.value = null;
+      installTarget.value = path;
+    }
+  } catch (caught) {
+    actionError.value = normalizeError(caught);
+  }
+}
+
+async function installConfirmed(): Promise<void> {
+  const target = installTarget.value;
+  if (!target) return;
+  installTarget.value = null;
+  installing.value = true;
+  installError.value = null;
+  actionError.value = null;
+  const entry =
+    config.value.document.mcpServers[config.value.serverKey] ?? buildMcpServerEntry(configInput.value);
+  try {
+    const result = await mcpConfigInstall({ configPath: target, entry });
+    installResult.value = result;
+    notify({ kind: "success", title: `已写入配置文件 ${result.config_path}` });
+  } catch (caught) {
+    installError.value = normalizeError(caught);
+    notifyError("写入配置文件失败", caught);
+  } finally {
+    installing.value = false;
+  }
+}
+</script>
+
+<template>
+  <dialog class="modal" :class="{ 'modal-open': open }">
+    <div class="modal-box max-h-[90vh] max-w-2xl overflow-y-auto">
+      <div class="flex flex-wrap items-start justify-between gap-2">
+        <div class="min-w-0">
+          <h3 class="text-lg font-semibold">{{ existingProfile ? "连接配置" : "连接 AI" }}</h3>
+          <p class="mt-1 text-xs text-base-content/60">
+            生成 MCP 客户端配置。配置只包含程序路径与运行时目录，不包含任何令牌；客户端连接后会自动以只读方式打开会话。
+          </p>
+        </div>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs"
+          :disabled="saving || installing || savingFile"
+          @click="close"
+        >
+          关闭
+        </button>
+      </div>
+
+      <div class="mt-3">
+        <StepIndicator :steps="STEPS" :current="step" />
+      </div>
+
+      <template v-if="step === 0">
+        <div class="mt-4 flex flex-col gap-3">
+          <div>
+            <div class="mb-1 text-xs font-medium text-base-content/70">选择客户端</div>
+            <div class="grid gap-2 sm:grid-cols-2">
+              <button
+                v-for="option in MCP_CLIENT_PRESETS"
+                :key="option.id"
+                type="button"
+                class="btn h-auto min-h-0 flex-col items-start gap-1 p-3 text-left whitespace-normal"
+                :class="presetId === option.id ? 'btn-primary' : 'btn-outline'"
+                :aria-pressed="presetId === option.id"
+                @click="presetId = option.id"
+              >
+                <span class="text-sm font-semibold">{{ option.label }}</span>
+                <span class="text-xs font-normal opacity-80">{{ option.description }}</span>
+              </button>
+            </div>
+          </div>
+
+          <label class="form-control">
+            <span class="mb-1 text-xs text-base-content/60">智能体名称（必填）</span>
+            <input
+              v-model="name"
+              class="input input-sm w-full"
+              maxlength="64"
+              placeholder="例如：素材整理助手"
+              @input="nameTouched = true"
+            />
+            <span v-if="namingError" class="mt-1 text-xs text-error">{{ namingError }}</span>
+          </label>
+
+          <div class="rounded-box border border-base-300 bg-base-200/60 p-2 text-xs">
+            <span class="text-base-content/60">内部标识：</span>
+            <span class="break-all font-mono">{{ principalId || "（由名称生成）" }}</span>
+            <span class="ml-1 text-base-content/50">保存后固定，用于把客户端的连接归到这张卡片。</span>
+          </div>
+
+          <ErrorNotice v-if="saveError" :error="saveError" title="保存智能体信息失败" compact />
+
+          <div class="modal-action mt-2">
+            <button type="button" class="btn btn-ghost btn-sm" :disabled="saving" @click="close">取消</button>
+            <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="saveNaming">
+              <span v-if="saving" class="loading loading-spinner loading-xs"></span>
+              {{ editingExisting ? "保存并返回配置" : "下一步：配置客户端" }}
+            </button>
+          </div>
+        </div>
+      </template>
+
+      <template v-else>
+        <div class="mt-4 flex flex-col gap-3">
+          <div class="flex flex-wrap items-center gap-2 text-sm">
+            <span class="font-medium">{{ name || savedProfile?.name }}</span>
+            <span class="badge badge-ghost badge-sm">{{ preset.label }}</span>
+            <span class="font-mono text-[11px] text-base-content/50">{{ principalId }}</span>
+          </div>
+
+          <div class="rounded-box border border-base-300 p-2 text-xs">
+            <span class="text-base-content/60">运行时目录：</span>
+            <span v-if="runtimeDir" class="break-all font-mono">{{ runtimeDir }}</span>
+            <span v-else class="text-warning">尚未连接素材库，缺少运行时目录</span>
+          </div>
+
+          <div v-if="infoLoading" class="flex items-center gap-2 text-xs text-base-content/60">
+            <span class="loading loading-spinner loading-xs"></span>
+            正在检查本机 MCP 程序路径…
+          </div>
+          <ErrorNotice v-if="infoError" :error="infoError" title="无法读取本机桌面信息" compact />
+
+          <div v-if="mcpBinMissing" class="alert alert-warning alert-soft text-xs">
+            <div class="flex min-w-0 flex-col gap-2">
+              <div>没有在桌面程序同目录找到 shiori-mcp；请手动选择或填写 shiori-mcp 程序路径，否则客户端无法启动。</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <input
+                  v-model="mcpBin"
+                  class="input input-xs min-w-48 flex-1 font-mono"
+                  placeholder="shiori-mcp 可执行文件路径"
+                  @input="mcpBinEdited = true"
+                />
+                <button type="button" class="btn btn-xs" @click="chooseMcpBin">选择程序…</button>
+              </div>
+            </div>
+          </div>
+          <details v-else class="rounded-box border border-base-300 px-3 py-2 text-xs">
+            <summary class="cursor-pointer select-none text-base-content/70">
+              技术：MCP 程序路径
+              <span v-if="mcpBin" class="ml-1 font-mono text-[11px] text-base-content/50">{{ mcpBin }}</span>
+            </summary>
+            <div class="mt-2 flex flex-wrap items-center gap-2">
+              <input
+                v-model="mcpBin"
+                class="input input-xs min-w-48 flex-1 font-mono"
+                placeholder="shiori-mcp 可执行文件路径"
+                @input="mcpBinEdited = true"
+              />
+              <button type="button" class="btn btn-xs" @click="chooseMcpBin">选择程序…</button>
+            </div>
+          </details>
+
+          <div class="rounded-box bg-base-200 p-3 text-sm text-base-content/80">{{ preset.guidance }}</div>
+
+          <div v-if="configPathHint" class="text-xs text-base-content/60">
+            参考配置路径：<span class="break-all font-mono">{{ configPathHint }}</span>
+          </div>
+
+          <div>
+            <div class="mb-1 flex items-center justify-between text-xs text-base-content/60">
+              <span>生成的配置（mcpServers JSON）</span>
+              <span>不含任何令牌</span>
+            </div>
+            <pre class="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-box bg-base-200 p-3 font-mono text-xs">{{ configJson }}</pre>
+          </div>
+
+          <div
+            v-if="!configReady"
+            class="alert alert-warning alert-soft text-xs"
+          >
+            请先连接素材库并补全 MCP 程序路径，再复制或写入配置。
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="!configReady"
+              @click="copyConfig"
+            >
+              {{ copied ? "已复制" : "复制配置" }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="!configReady || savingFile"
+              @click="saveConfigFile"
+            >
+              <span v-if="savingFile" class="loading loading-spinner loading-xs"></span>
+              保存为文件…
+            </button>
+            <button
+              v-if="preset.supportsJsonMerge"
+              type="button"
+              class="btn btn-sm"
+              :disabled="!configReady || installing"
+              @click="chooseInstallTarget"
+            >
+              <span v-if="installing" class="loading loading-spinner loading-xs"></span>
+              写入已有配置文件…
+            </button>
+          </div>
+
+          <div v-if="savedPath" class="alert alert-success alert-soft text-xs">
+            <span class="break-all">配置已保存到：<span class="font-mono">{{ savedPath }}</span></span>
+          </div>
+          <ErrorNotice v-if="actionError" :error="actionError" title="操作失败" compact />
+          <ErrorNotice v-if="installError" :error="installError" title="写入配置文件失败" compact />
+          <div v-if="installResult" class="alert alert-success alert-soft text-xs">
+            <div class="flex min-w-0 flex-col gap-1">
+              <div>
+                已写入：<span class="break-all font-mono">{{ installResult.config_path }}</span>
+              </div>
+              <div>
+                {{ installResult.created ? "已新建配置文件" : installResult.changed ? "已更新配置" : "配置已是最新，无需改动" }}
+                <template v-if="installResult.backup_path">
+                  · 原文件备份：<span class="break-all font-mono">{{ installResult.backup_path }}</span>
+                </template>
+              </div>
+            </div>
+          </div>
+
+          <div class="rounded-box border border-base-300 bg-base-100 p-3 text-xs text-base-content/70">
+            <div class="mb-1 text-sm font-medium text-base-content">接下来</div>
+            <ol class="list-decimal space-y-0.5 pl-4">
+              <li>启动或重启 {{ preset.label }} 客户端，让它读取新配置。</li>
+              <li>客户端首次连接后会以“只读”权限出现在“智能体”列表。</li>
+              <li>回到“智能体”卡片，按需调整权限与允许导出的目录。</li>
+            </ol>
+          </div>
+
+          <div class="modal-action mt-2">
+            <button type="button" class="btn btn-ghost btn-sm" :disabled="installing" @click="step = 0">
+              上一步
+            </button>
+            <button type="button" class="btn btn-primary btn-sm" :disabled="saving || installing" @click="close">
+              完成
+            </button>
+          </div>
+        </div>
+      </template>
+    </div>
+    <div class="modal-backdrop" @click="close"></div>
+  </dialog>
+
+  <ConfirmDialog
+    :open="installTarget !== null"
+    title="写入 MCP 配置文件"
+    :message="installMessage"
+    confirm-label="写入配置"
+    :busy="installing"
+    @confirm="installConfirmed"
+    @cancel="installTarget = null"
+  />
+</template>

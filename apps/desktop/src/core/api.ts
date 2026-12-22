@@ -106,6 +106,8 @@ import type {
   SetFrameStructureResult,
   TagPromotion,
   TagPromotionPolicy,
+  TrashListParams,
+  TrashListResult,
   UpdateMetadataParams,
   UpdateMetadataResult,
 } from "./types.ts";
@@ -279,4 +281,6 @@ export const api = {
     call("admin.maintenance.rebuild_index", params, key),
   adminJobsDiagnose: (params: DiagnoseJobsParams = {}): Promise<JobDiagnoseResult> =>
     call("admin.jobs.diagnose", params),
+  adminTrashList: (params: TrashListParams = {}): Promise<TrashListResult> =>
+    call("admin.trash.list", params),
 };

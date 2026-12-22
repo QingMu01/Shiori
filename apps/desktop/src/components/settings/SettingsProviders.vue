@@ -139,14 +139,15 @@ onMounted(() => {
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
         <div class="flex items-center justify-between">
-          <h2 class="card-title text-base">提供方</h2>
+          <h2 class="card-title text-base">模型提供方</h2>
           <button type="button" class="btn btn-ghost btn-xs" :disabled="loader.loading.value" @click="load">刷新</button>
         </div>
         <div class="text-xs text-base-content/60">
-          Core 只保存环境变量名 <code class="rounded bg-base-200 px-1">api_key_env</code>，调用时才读取变量值；密钥本身从不进入库、日志或这个界面。
+          模型分析需要先在这里登记本机或内网的模型服务。Core 只保存 API 密钥的环境变量名
+          <code class="rounded bg-base-200 px-1">api_key_env</code>，调用时才读取变量值；密钥本身不会进入素材库、日志或这个界面。
         </div>
         <ErrorNotice v-if="loader.error.value" :error="loader.error.value" title="读取提供方失败" />
-        <div v-if="providers.length === 0 && !loader.loading.value" class="text-sm text-base-content/60">还没有配置提供方。</div>
+        <div v-if="providers.length === 0 && !loader.loading.value" class="text-sm text-base-content/60">还没有配置模型提供方。</div>
         <div v-else class="overflow-x-auto">
           <table class="table table-sm">
             <thead>
@@ -192,10 +193,10 @@ onMounted(() => {
 
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
-        <h2 class="card-title text-base">{{ editingId ? `编辑提供方 ${editingId}` : "新增提供方" }}</h2>
+        <h2 class="card-title text-base">{{ editingId ? `编辑模型提供方 ${editingId}` : "新增模型提供方" }}</h2>
         <form class="flex flex-col gap-2 text-sm" @submit.prevent="save">
           <label class="form-control">
-            <span class="mb-1 text-xs text-base-content/60">提供方 ID</span>
+            <span class="mb-1 text-xs text-base-content/60">提供方 ID（唯一名称，保存后不可修改）</span>
             <input v-model="form.provider_id" class="input input-sm font-mono" :disabled="editingId !== null" placeholder="local-vlm" />
           </label>
           <label class="form-control">
@@ -203,7 +204,7 @@ onMounted(() => {
             <input :value="form.kind" class="input input-sm" readonly />
           </label>
           <label class="form-control">
-            <span class="mb-1 text-xs text-base-content/60">端点（仅 http://，本机或内网服务）</span>
+            <span class="mb-1 text-xs text-base-content/60">服务地址（仅 http://，本机或内网服务）</span>
             <input v-model="form.endpoint" class="input input-sm font-mono" placeholder="http://127.0.0.1:8080/v1" />
           </label>
           <div class="grid grid-cols-2 gap-2">
@@ -237,8 +238,7 @@ onMounted(() => {
           <label class="form-control">
             <span class="mb-1 text-xs text-base-content/60">API 密钥的环境变量名（例如 SHIORI_PROVIDER_KEY；不要填写密钥值）</span>
             <input v-model="form.api_key_env" class="input input-sm font-mono" pattern="[A-Za-z_][A-Za-z0-9_]*" />
-          </label>
-          <label class="flex items-center gap-2">
+          </label>          <label class="flex items-center gap-2">
             <input v-model="form.enabled" type="checkbox" class="checkbox checkbox-xs" />
             启用
           </label>

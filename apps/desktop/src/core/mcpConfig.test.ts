@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  MCP_CLIENT_PRESETS,
+  buildMcpConfigDocument,
+  buildMcpInstallCommand,
+  buildMcpServerEntry,
+  findMcpClientPreset,
+  mergeMcpConfigJson,
+  suggestAgentName,
+  suggestPrincipalId,
+} from "./mcpConfig.ts";
+
+const input = {
+  mcpBin: "/opt/shiori/bin/shiori-mcp",
+  runtimeDir: "/run/user/1000/shiori",
+  principalId: "agent-helper",
+  displayName: "素材助手",
+  clientName: "DSH",
+};
+
+test("client presets expose DSH and generic MCP without third-party brand names", () => {
+  const labels = MCP_CLIENT_PRESETS.map((preset) => preset.label);
+  assert.ok(labels.includes("DSH"));
+  assert.ok(labels.includes("通用 MCP 客户端"));
+  assert.equal(findMcpClientPreset("dsh")?.configFormat, "mcpServers");
+  assert.equal(findMcpClientPreset("generic")?.supportsJsonMerge, false);
+  for (const preset of MCP_CLIENT_PRESETS) {
+    assert.equal(/claude|cursor/i.test(JSON.stringify(preset)), false);
+  }
+});
+
+test("server entries carry exact env keys and never a session token", () => {
+  const entry = buildMcpServerEntry(input);
+  assert.deepEqual(entry, {
+    command: "/opt/shiori/bin/shiori-mcp",
+    args: [],
+    env: {
+      SHIORI_RUNTIME_DIR: "/run/user/1000/shiori",
+      SHIORI_PRINCIPAL_ID: "agent-helper",
+      SHIORI_PRINCIPAL_DISPLAY_NAME: "素材助手",
+      SHIORI_CLIENT_NAME: "DSH",
+      SHIORI_ADAPTER: "mcp",
+    },
+  });
+  assert.equal("SHIORI_SESSION_TOKEN" in entry.env, false);
+  const minimal = buildMcpServerEntry({
+    mcpBin: "C:\\Program Files\\Shiori\\shiori-mcp.exe",
+    runtimeDir: "C:\\Users\\me\\AppData\\Local\\Shiori\\runtime",
+    principalId: "agent-a",
+  });
+  assert.deepEqual(Object.keys(minimal.env), ["SHIORI_RUNTIME_DIR", "SHIORI_PRINCIPAL_ID", "SHIORI_ADAPTER"]);
+  assert.equal(minimal.command, "C:\\Program Files\\Shiori\\shiori-mcp.exe");
+});
+
+test("config documents are pretty mcpServers JSON without tokens", () => {
+  const result = buildMcpConfigDocument(input);
+  assert.equal(result.serverKey, "shiori");
+  assert.deepEqual(result.document.mcpServers.shiori, buildMcpServerEntry(input));
+  assert.equal(result.jsonText, `${JSON.stringify(result.document, null, 2)}\n`);
+  assert.equal(result.jsonText.includes("TOKEN"), false);
+  const custom = buildMcpConfigDocument(input, "  local  ");
+  assert.equal(custom.serverKey, "local");
+  assert.ok(custom.document.mcpServers.local);
+});
+
+test("install command prefixes env and never includes a token", () => {
+  const command = buildMcpInstallCommand(input);
+  assert.match(command, /^SHIORI_RUNTIME_DIR='\/run\/user\/1000\/shiori' /);
+  assert.match(command, /SHIORI_ADAPTER='mcp'/);
+  assert.match(command, /'\/opt\/shiori\/bin\/shiori-mcp'$/);
+  assert.equal(command.includes("SHIORI_SESSION_TOKEN"), false);
+  const quoted = buildMcpInstallCommand({ ...input, displayName: "O'Reilly" });
+  assert.match(quoted, /SHIORI_PRINCIPAL_DISPLAY_NAME='O'\\''Reilly'/);
+});
+
+test("principal id suggestion is readable, stable and unique", () => {
+  assert.equal(suggestPrincipalId("Helper Bot"), "agent-helper-bot");
+  assert.equal(suggestPrincipalId("素材助手"), "agent");
+  assert.equal(suggestPrincipalId("素材助手", ["agent"]), "agent-2");
+  assert.equal(suggestPrincipalId("Helper Bot", ["agent-helper-bot"]), "agent-helper-bot-2");
+  assert.equal(suggestPrincipalId("agent-helper", ["agent-helper"]), "agent-helper-2");
+  assert.equal(suggestPrincipalId("Héllo"), "agent-hello");
+});
+
+test("agent name suggestion is friendly and unique", () => {
+  assert.equal(suggestAgentName(), "智能体");
+  assert.equal(suggestAgentName("DSH"), "DSH 智能体");
+  assert.equal(suggestAgentName("DSH", ["DSH 智能体"]), "DSH 智能体 2");
+  assert.equal(suggestAgentName("DSH", ["DSH 智能体", "DSH 智能体 2"]), "DSH 智能体 3");
+});
+
+test("merge preserves other servers and top-level keys", () => {
+  const entry = buildMcpServerEntry(input);
+  const existing = JSON.stringify(
+    {
+      theme: "dark",
+      mcpServers: {
+        other: { command: "/bin/other", args: ["--stdio"], env: {} },
+      },
+    },
+    null,
+    2,
+  );
+  const merged = mergeMcpConfigJson(existing, "shiori", entry);
+  assert.equal(merged.error, undefined);
+  assert.equal(merged.created, false);
+  assert.equal(merged.changed, true);
+  const parsed = JSON.parse(merged.text) as {
+    theme: string;
+    mcpServers: Record<string, { command: string }>;
+  };
+  assert.equal(parsed.theme, "dark");
+  assert.equal(parsed.mcpServers.other.command, "/bin/other");
+  assert.equal(parsed.mcpServers.shiori.command, "/opt/shiori/bin/shiori-mcp");
+  assert.ok(merged.text.endsWith("\n"));
+});
+
+test("merge reports unchanged entries and new documents", () => {
+  const entry = buildMcpServerEntry(input);
+  const fresh = mergeMcpConfigJson("", "shiori", entry);
+  assert.equal(fresh.created, true);
+  assert.equal(fresh.changed, true);
+  assert.deepEqual(JSON.parse(fresh.text), { mcpServers: { shiori: entry } });
+
+  const again = mergeMcpConfigJson(fresh.text, "shiori", entry);
+  assert.equal(again.created, false);
+  assert.equal(again.changed, false);
+
+  const addedRoot = mergeMcpConfigJson('{"theme":"light"}', "shiori", entry);
+  assert.equal(addedRoot.created, false);
+  assert.equal(addedRoot.changed, true);
+  assert.equal(JSON.parse(addedRoot.text).theme, "light");
+});
+
+test("merge rejects invalid JSON and non-object roots", () => {
+  const entry = buildMcpServerEntry(input);
+  const invalid = mergeMcpConfigJson("{not json", "shiori", entry);
+  assert.match(invalid.error ?? "", /不是合法的 JSON/);
+  assert.equal(invalid.changed, false);
+  assert.equal(invalid.text, "{not json");
+
+  const arrayRoot = mergeMcpConfigJson("[]", "shiori", entry);
+  assert.match(arrayRoot.error ?? "", /根节点/);
+  const badServers = mergeMcpConfigJson('{"mcpServers":[]}', "shiori", entry);
+  assert.match(badServers.error ?? "", /mcpServers/);
+});

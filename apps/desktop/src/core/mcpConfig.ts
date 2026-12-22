@@ -1,0 +1,221 @@
+/**
+ * Pure MCP client presets, stdio configuration and JSON merge helpers. The
+ * generated entries never contain session tokens: shiori-mcp opens its own
+ * read-only session on first use.
+ */
+
+export interface McpClientPreset {
+  id: string;
+  label: string;
+  description: string;
+  configFormat: string;
+  guidance: string;
+  configPathHint?: string;
+  supportsJsonMerge?: boolean;
+}
+
+export const MCP_CLIENT_PRESETS: readonly McpClientPreset[] = [
+  {
+    id: "dsh",
+    label: "DSH",
+    description: "开源 AI 智能体示例：通过本地 stdio MCP 连接素材库。",
+    configFormat: "mcpServers",
+    guidance: "在 DSH 的 MCP 配置文件中加入下方 mcpServers 条目；写入现有文件前会先备份原配置。",
+    supportsJsonMerge: true,
+  },
+  {
+    id: "generic",
+    label: "通用 MCP 客户端",
+    description: "任何支持 stdio 的 MCP 客户端（使用标准 mcpServers JSON 配置）。",
+    configFormat: "mcpServers",
+    guidance: "将下方 JSON 合并到客户端的 mcpServers 配置中；若客户端不使用 JSON，请按说明分别填写 command、args 与 env。",
+    supportsJsonMerge: false,
+  },
+];
+
+export function findMcpClientPreset(id: string): McpClientPreset | undefined {
+  return MCP_CLIENT_PRESETS.find((preset) => preset.id === id);
+}
+
+export interface McpServerEntryInput {
+  mcpBin: string;
+  runtimeDir: string;
+  principalId: string;
+  displayName?: string;
+  clientName?: string;
+}
+
+export interface McpServerEntry {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+}
+
+export interface McpConfigDocument {
+  mcpServers: Record<string, McpServerEntry>;
+}
+
+function slugify(value: string): string {
+  const normalized = value
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  return normalized
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32)
+    .replace(/-+$/g, "");
+}
+
+/** Stable readable `agent-...` principal id, with `-2`, `-3`... when taken. */
+export function suggestPrincipalId(name: string, existingIds: readonly string[] = []): string {
+  const slug = slugify(name ?? "");
+  let base: string;
+  if (!slug) base = "agent";
+  else if (slug === "agent" || slug.startsWith("agent-")) base = slug;
+  else base = `agent-${slug}`;
+  const taken = new Set(existingIds.map((id) => id.trim()).filter(Boolean));
+  if (!taken.has(base)) return base;
+  let suffix = 2;
+  while (taken.has(`${base}-${suffix}`)) suffix += 1;
+  return `${base}-${suffix}`;
+}
+
+/** Friendly default name for the connect wizard, unique among existing profiles. */
+export function suggestAgentName(
+  clientLabel?: string,
+  existingNames: readonly string[] = [],
+): string {
+  const label = (clientLabel ?? "").trim();
+  const base = label ? `${label} 智能体` : "智能体";
+  const taken = new Set(existingNames.map((name) => name.trim()).filter(Boolean));
+  if (!taken.has(base)) return base;
+  let suffix = 2;
+  while (taken.has(`${base} ${suffix}`)) suffix += 1;
+  return `${base} ${suffix}`;
+}
+
+export function buildMcpServerEntry(input: McpServerEntryInput): McpServerEntry {
+  const env: Record<string, string> = {
+    SHIORI_RUNTIME_DIR: input.runtimeDir.trim(),
+    SHIORI_PRINCIPAL_ID: input.principalId.trim(),
+  };
+  const displayName = input.displayName?.trim();
+  if (displayName) env.SHIORI_PRINCIPAL_DISPLAY_NAME = displayName;
+  const clientName = input.clientName?.trim();
+  if (clientName) env.SHIORI_CLIENT_NAME = clientName;
+  env.SHIORI_ADAPTER = "mcp";
+  return {
+    command: input.mcpBin.trim(),
+    args: [],
+    env,
+  };
+}
+
+export function buildMcpConfigDocument(
+  input: McpServerEntryInput,
+  serverKey = "shiori",
+): { serverKey: string; document: McpConfigDocument; jsonText: string } {
+  const key = serverKey.trim() || "shiori";
+  const entry = buildMcpServerEntry(input);
+  const document: McpConfigDocument = { mcpServers: { [key]: entry } };
+  return {
+    serverKey: key,
+    document,
+    jsonText: `${JSON.stringify(document, null, 2)}\n`,
+  };
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * A POSIX-shell stdio invocation for clients that take environment variables
+ * as a command prefix; JSON clients should use `buildMcpConfigDocument`.
+ */
+export function buildMcpInstallCommand(
+  input: McpServerEntryInput,
+  _preset?: McpClientPreset | string,
+): string {
+  const entry = buildMcpServerEntry(input);
+  const envPrefix = Object.entries(entry.env)
+    .map(([key, value]) => `${key}=${shellQuote(value)}`)
+    .join(" ");
+  const command = [shellQuote(entry.command), ...entry.args.map(shellQuote)].join(" ");
+  return `${envPrefix} ${command}`;
+}
+
+export interface McpConfigMergeResult {
+  text: string;
+  changed: boolean;
+  created: boolean;
+  error?: string;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function jsonEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return left.length === right.length && left.every((item, index) => jsonEqual(item, right[index]));
+  }
+  if (isPlainObject(left) && isPlainObject(right)) {
+    const leftKeys = Object.keys(left);
+    const rightKeys = Object.keys(right);
+    if (leftKeys.length !== rightKeys.length) return false;
+    return leftKeys.every((key) => Object.prototype.hasOwnProperty.call(right, key) && jsonEqual(left[key], right[key]));
+  }
+  return false;
+}
+
+/**
+ * Previews merging one server entry into a client's `mcpServers` JSON while
+ * keeping every other key and server. Invalid roots return an `error` instead
+ * of throwing so the dialog can show it beside the preview.
+ */
+export function mergeMcpConfigJson(
+  existingText: string,
+  serverKey: string,
+  entry: McpServerEntry,
+): McpConfigMergeResult {
+  const key = serverKey.trim() || "shiori";
+  const source = existingText ?? "";
+  if (!source.trim()) {
+    const document: McpConfigDocument = { mcpServers: { [key]: entry } };
+    return {
+      text: `${JSON.stringify(document, null, 2)}\n`,
+      changed: true,
+      created: true,
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(source);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return { text: source, changed: false, created: false, error: `现有配置不是合法的 JSON：${detail}` };
+  }
+  if (!isPlainObject(parsed)) {
+    return { text: source, changed: false, created: false, error: "现有配置的根节点必须是 JSON 对象。" };
+  }
+  let servers: Record<string, unknown>;
+  if (parsed.mcpServers === undefined) {
+    servers = {};
+  } else if (isPlainObject(parsed.mcpServers)) {
+    servers = { ...parsed.mcpServers };
+  } else {
+    return { text: source, changed: false, created: false, error: "现有配置中的 mcpServers 必须是 JSON 对象。" };
+  }
+  const existed = Object.prototype.hasOwnProperty.call(servers, key);
+  const unchanged = existed && jsonEqual(servers[key], entry);
+  servers[key] = entry;
+  const document = { ...parsed, mcpServers: servers };
+  return {
+    text: `${JSON.stringify(document, null, 2)}\n`,
+    changed: !unchanged,
+    created: false,
+  };
+}

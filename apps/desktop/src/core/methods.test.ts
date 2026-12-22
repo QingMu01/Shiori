@@ -70,6 +70,7 @@ test("stage 3.2/3.3 delivery, approval and operations methods are allowed", () =
     "admin.backup.restore",
     "admin.maintenance.rebuild_index",
     "admin.jobs.diagnose",
+    "admin.trash.list",
   ];
   for (const method of allowed) {
     assert.equal(isCoreMethod(method), true, method);

@@ -1850,3 +1850,93 @@ export interface GcResult {
   removed_blob_hashes: string[];
   removed_export_staging?: number;
 }
+
+// ---------------------------------------------------------------------------
+// Trash listing (0.2.0)
+// ---------------------------------------------------------------------------
+
+export interface TrashListItem {
+  asset_id: string;
+  version_id: string;
+  asset_class: AssetClass;
+  title?: string;
+  trashed_at: string;
+  purge_after: string;
+  placement: Placement;
+}
+
+export interface TrashListParams {
+  limit?: number;
+  cursor?: string;
+}
+
+export interface TrashListResult {
+  items: TrashListItem[];
+  total: number;
+  has_more: boolean;
+  next_cursor?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Desktop shell, local preferences and MCP setup (0.2.0)
+// ---------------------------------------------------------------------------
+
+export interface RecentLibrary {
+  path: string;
+  name: string;
+  runtime_dir?: string;
+  last_opened_at: string;
+}
+
+export interface AgentProfile {
+  id: string;
+  name: string;
+  principal_id: string;
+  client_preset: string;
+  created_at: string;
+}
+
+export interface Preferences {
+  last_library: string | null;
+  last_runtime_dir: string | null;
+  recent_libraries: RecentLibrary[];
+  agents: AgentProfile[];
+  hints: Record<string, boolean>;
+}
+
+export type PreferencesPatch = Partial<Preferences>;
+
+export interface DesktopInfo {
+  version: string;
+  platform?: string;
+  mcp_bin: string;
+  mcp_bin_exists?: boolean;
+  mcp_bin_source?: string;
+  default_library_parent?: string;
+  config_dir?: string;
+  config_paths?: Record<string, string>;
+  dsh_config_path?: string;
+}
+
+export interface ImportUploadFile {
+  path: string;
+  size_bytes: number;
+  sha256?: string;
+  name?: string;
+}
+
+export interface ImportUploadResult {
+  upload_id: string;
+  files: ImportUploadFile[];
+  target_placement?: Placement;
+  total_bytes?: number;
+  expires_at?: string;
+}
+
+export interface McpConfigInstallResult {
+  config_path: string;
+  changed: boolean;
+  created: boolean;
+  backup_path?: string;
+  written?: boolean;
+}

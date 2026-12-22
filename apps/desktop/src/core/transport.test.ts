@@ -11,6 +11,8 @@ import {
   coreRestart,
   coreStart,
   coreStop,
+  desktopInvoke,
+  desktopTransportAvailable,
   detectTransport,
   isCapabilityMissing,
   isTransportError,
@@ -158,4 +160,17 @@ test("lifecycle commands reject clearly without the Tauri transport", async () =
   await assert.rejects(() => coreStart("/srv/shiori/library"), expected);
   await assert.rejects(() => coreStop(), expected);
   await assert.rejects(() => coreRestart("/srv/shiori/library"), expected);
+});
+
+test("desktop-only invoke reports desktop_unavailable outside the Tauri shell", async () => {
+  assert.equal(desktopTransportAvailable("tauri"), true);
+  assert.equal(desktopTransportAvailable("dev-bridge"), false);
+  assert.equal(desktopTransportAvailable("none"), false);
+  await assert.rejects(
+    () => desktopInvoke("desktop_info"),
+    (error: unknown) => {
+      const apiError = normalizeError(error);
+      return apiError.code === "internal" && apiError.details.reason === "desktop_unavailable";
+    },
+  );
 });

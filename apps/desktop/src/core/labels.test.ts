@@ -8,8 +8,13 @@ import {
   DELIVERY_STATUS_LABELS,
   EVENT_LABELS,
   JOB_KIND_LABELS,
+  TIER_DESCRIPTIONS,
+  TIER_LABELS,
+  AGENT_GROUP_STATUS_LABELS,
+  SETTINGS_SECTION_LABELS,
   describeError,
   label,
+  reasonLabel,
 } from "./labels.ts";
 import { makeError } from "./transport.ts";
 
@@ -164,4 +169,102 @@ test("Core lifecycle errors explain the failure and log hints", () => {
   );
   assert.match(invalid.title, /库目录/);
   assert.match(invalid.title, /绝对路径/);
+});
+
+test("ordinary tier labels and 0.2.0 section/status labels are Chinese", () => {
+  assert.equal(label(TIER_LABELS, "read_only"), "只读");
+  assert.equal(label(TIER_LABELS, "metadata_write"), "可整理元数据");
+  assert.equal(label(TIER_LABELS, "full_content_write"), "可改内容");
+  assert.equal(TIER_DESCRIPTIONS.full_content_write.length > 0, true);
+  assert.equal(label(AGENT_GROUP_STATUS_LABELS, "waiting"), "等待首次连接");
+  assert.equal(label(AGENT_GROUP_STATUS_LABELS, "connected"), "已连接");
+  assert.equal(label(AGENT_GROUP_STATUS_LABELS, "inactive"), "未连接");
+  assert.equal(label(AGENT_GROUP_STATUS_LABELS, "unnamed"), "未命名连接");
+  assert.equal(label(SETTINGS_SECTION_LABELS, "ai"), "AI 与分析");
+  assert.equal(label(SETTINGS_SECTION_LABELS, "delivery"), "导出与交付");
+  assert.equal(label(SETTINGS_SECTION_LABELS, "backup"), "数据与备份");
+  assert.equal(label(SETTINGS_SECTION_LABELS, "rules"), "高级规则与权限");
+  assert.equal(label(SETTINGS_SECTION_LABELS, "diagnostics"), "系统与诊断");
+});
+
+test("bridge and library reasons explain the problem and next step", () => {
+  assert.equal(reasonLabel("not_a_library"), "该文件夹不是 Shiori 素材库");
+  assert.equal(reasonLabel("library_exists"), "该位置已有素材库，请直接打开");
+  assert.equal(reasonLabel("target_not_empty"), "目标文件夹不为空，请选择空文件夹或新建子文件夹");
+  assert.equal(reasonLabel("parent_missing"), "父目录不存在");
+  assert.equal(reasonLabel("unsupported_format"), "仅支持 PNG 图片");
+  assert.equal(reasonLabel("invalid_json"), "文件不是合法的 JSON");
+  assert.equal(reasonLabel("invalid_config"), "配置文件格式不正确");
+  assert.equal(reasonLabel("dialog_unavailable"), "系统文件对话框不可用");
+  const cases: [string, RegExp, RegExp][] = [
+    ["not_a_library", /该文件夹不是 Shiori 素材库/, /素材库|空文件夹/],
+    ["library_exists", /该位置已有素材库，请直接打开/, /直接打开|空文件夹/],
+    ["target_not_empty", /目标文件夹不为空，请选择空文件夹或新建子文件夹/, /空文件夹|子文件夹/],
+    ["parent_missing", /父目录不存在/, /创建|检查/],
+    ["unsupported_format", /仅支持 PNG 图片/, /PNG|png/],
+    ["upload_file_too_large", /上传文件超过大小上限/, /压缩|拆分/],
+    ["upload_limit_exceeded", /上传会话超过文件数量或总大小上限/, /减少|分批/],
+    ["invalid_json", /文件不是合法的 JSON/, /修正|备份/],
+    ["invalid_config", /配置文件格式不正确/, /JSON|mcpServers/],
+  ];
+  for (const [reason, title, nextStep] of cases) {
+    const described = describeError(makeError("invalid_request", "request failed", { reason, field: "library_dir" }));
+    assert.match(described.title, title, reason);
+    assert.match(described.nextStep ?? "", nextStep, reason);
+  }
+
+  const missingParent = describeError(
+    makeError("invalid_request", "parent missing", { reason: "parent_missing", field: "config_path" }),
+  );
+  assert.match(missingParent.title, /配置文件路径/);
+
+  const dialog = describeError(makeError("internal", "dialog failed", { reason: "dialog_unavailable" }));
+  assert.match(dialog.title, /系统文件对话框/);
+  assert.match(dialog.nextStep ?? "", /路径输入框|填写|粘贴/);
+
+  const desktop = describeError(makeError("internal", "desktop only", { reason: "desktop_unavailable" }));
+  assert.match(desktop.title, /当前环境不支持该桌面功能/);
+  assert.match(desktop.nextStep ?? "", /桌面应用/);
+
+  const fileWrite = describeError(makeError("internal", "write failed", { reason: "file_write_failed" }));
+  assert.match(fileWrite.title, /写入文件失败/);
+  assert.match(fileWrite.nextStep ?? "", /可写|空间|位置/);
+
+  const configWrite = describeError(makeError("internal", "write config failed", { reason: "config_write_failed" }));
+  assert.match(configWrite.title, /写入配置文件失败/);
+  assert.match(configWrite.nextStep ?? "", /可写|手动/);
+
+  const disconnected = describeError(
+    makeError("unauthenticated", "not connected to a Core runtime", { reason: "not_connected" }),
+  );
+  assert.match(disconnected.title, /尚未连接到 Core/);
+  assert.match(disconnected.nextStep ?? "", /打开|新建素材库/);
+});
+
+test("cross-page guidance points at the new navigation locations", () => {
+  const approval = describeError(
+    makeError("out_of_scope", "output root not granted", {
+      reason: "output_root_not_granted",
+      approval_id: "appr-1",
+    }),
+  );
+  assert.match(approval.title, /待处理 > 审批/);
+  const noApproval = describeError(
+    makeError("out_of_scope", "output root not granted", { reason: "output_root_not_granted" }),
+  );
+  assert.match(noApproval.nextStep ?? "", /智能体/);
+  const unauthorized = describeError(
+    makeError("out_of_scope", "output root not authorized", { reason: "output_root_not_authorized" }),
+  );
+  assert.match(unauthorized.nextStep ?? "", /设置 > 导出与交付/);
+  const alreadyRunning = describeError(
+    makeError("conflict", "already running", { reason: "already_running" }),
+  );
+  assert.match(alreadyRunning.nextStep ?? "", /设置 > 系统与诊断/);
+  const pending = describeError(
+    makeError("conflict", "approval pending", { reason: "approval_pending" }),
+  );
+  assert.match(pending.nextStep ?? "", /待处理 > 审批/);
+  const failed = describeError(makeError("job_failed", "job failed", {}));
+  assert.match(failed.nextStep ?? "", /待处理 > 任务/);
 });

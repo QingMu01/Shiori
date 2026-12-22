@@ -120,7 +120,7 @@ const CONFIRM_TEXT: Record<Exclude<ConfirmKind, null>, { title: string; message:
   },
   stop_core: {
     title: "停止 Core",
-    message: "将通过管理通道调用 admin.shutdown，等待 Core 结束已提交的请求并退出。停止后界面回到连接页，正在进行的 AI 会话与任务也会中止；Core 是独立进程，不会随桌面窗口退出而停止。确定停止吗？",
+    message: "将通过管理通道调用 admin.shutdown，等待 Core 结束已提交的请求并退出。停止后界面会回到打开素材库的界面，正在进行的 AI 会话与任务也会中止；Core 是独立进程，不会随桌面窗口退出而停止。确定停止吗？",
     label: "停止 Core",
     danger: true,
   },
@@ -275,7 +275,7 @@ const cursorRows = computed(() => [
 </script>
 
 <template>
-  <div class="mx-auto flex max-w-5xl flex-col gap-4">
+  <div class="flex min-w-0 flex-col gap-4">
     <ErrorNotice v-if="loader.error.value" :error="loader.error.value" title="读取服务器信息失败" />
 
     <section class="card bg-base-100 shadow-sm">
@@ -307,8 +307,9 @@ const cursorRows = computed(() => [
       <div class="card-body gap-3">
         <h2 class="card-title text-base">Core 进程</h2>
         <div class="text-xs text-base-content/60">
-          桌面窗口只通过 Core API 访问资产库。停止或重启会经管理通道调用 <code class="rounded bg-base-200 px-1">admin.shutdown</code>
-          并管理独立的 <code class="rounded bg-base-200 px-1">shiori-core</code> 进程，不会直接访问数据库、Blob 或索引；停止后界面回到连接页，可重新启动 Core。
+          Core 是独立进程：关闭桌面窗口后它仍会在后台运行，AI 会话和后台任务不受影响。停止或重启会经管理通道调用
+          <code class="rounded bg-base-200 px-1">admin.shutdown</code> 并管理独立的
+          <code class="rounded bg-base-200 px-1">shiori-core</code> 进程，不会直接访问数据库、Blob 或索引；停止会中断正在进行的 AI 会话与任务，界面会回到打开素材库的界面，可重新启动 Core。
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button
@@ -551,7 +552,7 @@ const cursorRows = computed(() => [
 
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
-        <h2 class="card-title text-base">事件游标</h2>
+        <h2 class="card-title text-base">事件同步</h2>
         <div class="text-sm text-base-content/70">
           每隔 {{ POLL_INTERVAL_MS / 1000 }} 秒用上一游标读取事件流；出现缺口时递增失效代次，各视图据此重读自己的读模型。
         </div>

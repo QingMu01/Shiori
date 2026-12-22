@@ -4,17 +4,11 @@ import { reactive } from "vue";
 
 import type { AnalysisBatchParams } from "../core/types.ts";
 
-export type ViewId =
-  | "status"
-  | "sessions"
-  | "approvals"
-  | "activity"
-  | "jobs"
-  | "import"
-  | "organize"
-  | "collections"
-  | "analysis"
-  | "settings";
+export type ViewId = "library" | "import" | "agents" | "inbox" | "settings";
+export type LibraryTab = "assets" | "trash" | "collections";
+export type AgentsTab = "agents" | "activity";
+export type InboxTab = "approvals" | "jobs";
+export type SettingsSection = "ai" | "delivery" | "backup" | "rules" | "diagnostics";
 
 export interface ViewDefinition {
   id: ViewId;
@@ -23,30 +17,49 @@ export interface ViewDefinition {
 }
 
 export const VIEWS: readonly ViewDefinition[] = [
-  { id: "status", label: "状态", hint: "运行时目录、服务器信息、维护开关与事件游标" },
-  { id: "sessions", label: "会话与授权", hint: "自动只读会话、提权、有效期、撤销与输出根授权" },
-  { id: "approvals", label: "审批", hint: "待审批请求、决定、执行、撤销与过期状态" },
-  { id: "activity", label: "活动与审计", hint: "实时事件流与完整审计" },
-  { id: "jobs", label: "任务", hint: "导入、分析、导出与另存任务的进度及逐项结果" },
-  { id: "import", label: "导入与切分", hint: "选择导入根、自动检测帧结构、预演确认与提交导入" },
-  { id: "organize", label: "整理", hint: "搜索、预览、编辑元数据、复核与回退" },
-  { id: "collections", label: "集合", hint: "虚拟集合与成员管理" },
-  { id: "analysis", label: "分析进度", hint: "覆盖率、批次预演与用量" },
-  { id: "settings", label: "管理设置", hint: "分析策略、提供方、字段策略、词表、输入/输出根、审批策略与备份恢复" },
+  { id: "library", label: "素材库", hint: "浏览、搜索与整理素材，管理回收站和集合" },
+  { id: "import", label: "导入", hint: "选择文件、识别帧结构、预览并提交导入" },
+  { id: "agents", label: "智能体", hint: "连接 AI、管理权限与导出目录、查看活动与审计" },
+  { id: "inbox", label: "待处理", hint: "审批请求与失败任务" },
+  { id: "settings", label: "设置", hint: "AI 与分析、导出与交付、数据备份、规则与系统诊断" },
 ];
 
-interface NavigationState {
+export const LIBRARY_TABS: readonly { id: LibraryTab; label: string }[] = [
+  { id: "assets", label: "素材" },
+  { id: "trash", label: "回收站" },
+  { id: "collections", label: "集合" },
+];
+
+export const AGENTS_TABS: readonly { id: AgentsTab; label: string }[] = [
+  { id: "agents", label: "智能体" },
+  { id: "activity", label: "活动与审计" },
+];
+
+export const INBOX_TABS: readonly { id: InboxTab; label: string }[] = [
+  { id: "approvals", label: "审批" },
+  { id: "jobs", label: "任务" },
+];
+
+export interface NavigationState {
   active: ViewId;
-  /** Job to open in the task drawer; consumed by the Jobs view. */
+  libraryTab: LibraryTab;
+  agentsTab: AgentsTab;
+  inboxTab: InboxTab;
+  settingsSection: SettingsSection;
+  /** Job to open in the inbox task tab; consumed by InboxView. */
   openJobId: string | null;
-  /** Asset to select in the organize view; consumed by the Organize view. */
+  /** Asset to select in the library view; consumed by LibraryView. */
   openAssetId: string | null;
-  /** Prefilled batch form for the analysis view (e.g. retry failed units). */
+  /** Prefilled batch form for the AI analysis settings (e.g. retry failed units). */
   batchPreset: AnalysisBatchParams | null;
 }
 
 export const navigation = reactive<NavigationState>({
-  active: "status",
+  active: "library",
+  libraryTab: "assets",
+  agentsTab: "agents",
+  inboxTab: "approvals",
+  settingsSection: "ai",
   openJobId: null,
   openAssetId: null,
   batchPreset: null,
@@ -58,15 +71,42 @@ export function goTo(view: ViewId): void {
 
 export function openJob(jobId: string): void {
   navigation.openJobId = jobId;
-  navigation.active = "jobs";
+  navigation.inboxTab = "jobs";
+  navigation.active = "inbox";
 }
 
 export function openAsset(assetId: string): void {
   navigation.openAssetId = assetId;
-  navigation.active = "organize";
+  navigation.libraryTab = "assets";
+  navigation.active = "library";
 }
 
 export function presetBatch(params: AnalysisBatchParams): void {
   navigation.batchPreset = params;
-  navigation.active = "analysis";
+  navigation.settingsSection = "ai";
+  navigation.active = "settings";
+}
+
+export function openSettings(section?: SettingsSection): void {
+  if (section) navigation.settingsSection = section;
+  navigation.active = "settings";
+}
+
+export function openImport(): void {
+  navigation.active = "import";
+}
+
+export function openLibrary(tab?: LibraryTab): void {
+  if (tab) navigation.libraryTab = tab;
+  navigation.active = "library";
+}
+
+export function openInbox(tab?: InboxTab): void {
+  if (tab) navigation.inboxTab = tab;
+  navigation.active = "inbox";
+}
+
+export function openAgents(tab?: AgentsTab): void {
+  if (tab) navigation.agentsTab = tab;
+  navigation.active = "agents";
 }
