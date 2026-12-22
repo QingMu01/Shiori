@@ -304,7 +304,10 @@ fn validate_upload_paths(
     if resolved.len() > MAX_UPLOAD_FILES_PER_SESSION {
         return Err(too_many_files_error());
     }
-    resolved.sort_by(|(left, _), (right, _)| left.to_string_lossy().cmp(&right.to_string_lossy()));
+    // Canonical paths share one prefix and separator style on every platform;
+    // sorting raw paths mixes canonical folder entries with user-supplied file
+    // spellings (e.g. Windows `\\?\` prefixes) and makes order unstable.
+    resolved.sort_by(|(_, left), (_, right)| left.cmp(right));
 
     let mut total_bytes = 0u64;
     let mut prepared = Vec::with_capacity(resolved.len());
@@ -744,9 +747,9 @@ mod tests {
         assert_eq!(paths, sorted);
         assert_eq!(paths.len(), 3);
         assert!(paths.iter().all(|path| !path.contains("readme")));
-        assert!(paths[0].ends_with("explicit.png"));
-        assert!(paths[1].ends_with("sub/y.png"));
-        assert!(paths[2].ends_with("z.png"));
+        assert!(Path::new(&paths[0]).ends_with("explicit.png"));
+        assert!(Path::new(&paths[1]).ends_with(Path::new("sub").join("y.png")));
+        assert!(Path::new(&paths[2]).ends_with("z.png"));
         assert_eq!(prepared[0].upload_path, "0001-explicit.png");
         assert_eq!(prepared[0].name, "explicit.png");
         assert_eq!(prepared[0].size_bytes, 1);
