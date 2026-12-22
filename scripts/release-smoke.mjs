@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 在干净临时库 + 独立 Core 上运行发布冒烟：
-// 导入合成 PNG → 首个搜索 → asset get → stdio MCP（6 个只读工具 + search_assets）
+// 导入合成 PNG → 首个搜索 → asset get → stdio MCP（7 个只读工具 + search_assets）
 // → 回环 HTTP MCP（initialize/tools/list/search_assets + 错误 Host 403）→ core stop。
 //
 // 用法：
@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const READ_ONLY_TOOLS = [
+  "export_assets",
   "get_assets",
   "get_job",
   "get_previews",
@@ -30,7 +31,7 @@ const READ_ONLY_TOOLS = [
 ];
 const SEARCH_TOKEN = "smokeprobe";
 const EXPECTED_TOOL_COUNT = 15;
-const EXPECTED_TIER_COUNTS = { read_only: 6, metadata_write: 8, full_content_write: 15 };
+const EXPECTED_TIER_COUNTS = { read_only: 7, metadata_write: 9, full_content_write: 15 };
 
 const USAGE = `用法:
   node scripts/release-smoke.mjs --bin-dir <DIR> [选项]
@@ -939,9 +940,12 @@ async function main() {
       "stdio tools/list",
     );
     const stdioNames = (toolsStdio.tools ?? []).map((tool) => tool.name).sort();
-    if (stdioNames.length !== 6 || stdioNames.some((name, index) => name !== READ_ONLY_TOOLS[index])) {
+    if (
+      stdioNames.length !== READ_ONLY_TOOLS.length ||
+      stdioNames.some((name, index) => name !== READ_ONLY_TOOLS[index])
+    ) {
       throw new Error(
-        `read_only stdio tools/list 应为 6 个只读工具，实际: ${stdioNames.join(",") || "空"}`,
+        `read_only stdio tools/list 应为 ${READ_ONLY_TOOLS.length} 个只读工具，实际: ${stdioNames.join(",") || "空"}`,
       );
     }
     const stdioSearch = expectRpcResult(
@@ -1085,9 +1089,12 @@ async function main() {
       );
       const httpResult = expectRpcResult(toolsHttp, "HTTP tools/list");
       const httpNames = (httpResult.tools ?? []).map((tool) => tool.name).sort();
-      if (httpNames.length !== 6 || httpNames.some((name, index) => name !== READ_ONLY_TOOLS[index])) {
+      if (
+        httpNames.length !== READ_ONLY_TOOLS.length ||
+        httpNames.some((name, index) => name !== READ_ONLY_TOOLS[index])
+      ) {
         throw new Error(
-          `read_only HTTP tools/list 应为 6 个只读工具，实际: ${httpNames.join(",") || "空"}`,
+          `read_only HTTP tools/list 应为 ${READ_ONLY_TOOLS.length} 个只读工具，实际: ${httpNames.join(",") || "空"}`,
         );
       }
       const searchHttp = parseHttpRpcResponse(

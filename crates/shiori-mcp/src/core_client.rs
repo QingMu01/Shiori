@@ -435,10 +435,9 @@ fn write_cached_token(path: &Path, token: &str) {
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp_path);
-        return;
     }
     #[cfg(unix)]
-    {
+    if result.is_ok() {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }

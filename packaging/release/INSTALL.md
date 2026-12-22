@@ -115,7 +115,7 @@ node scripts/release-smoke.mjs --bin-dir <解压后的顶层目录> --platform l
 node scripts/release-smoke.mjs --bin-dir <解压后的顶层目录> --platform windows
 ```
 
-`release-smoke.mjs` 会在临时库上启动独立 Core，生成合成 PNG、导入、执行首个搜索与 `asset get`，再启动 stdio MCP（只读会话应为 6 个工具并命中搜索）和回环 HTTP MCP（错误 Host 返回 403，initialize/tools/list/search_assets 通过）。正式发布不应使用 `--skip-http`。
+`release-smoke.mjs` 会在临时库上启动独立 Core，生成合成 PNG、导入、执行首个搜索与 `asset get`，再启动 stdio MCP（只读会话应为 7 个工具并命中搜索）和回环 HTTP MCP（错误 Host 返回 403，initialize/tools/list/search_assets 通过）。正式发布不应使用 `--skip-http`。
 
 ## 4. 快速开始：启动 Core、导入与首次选材
 

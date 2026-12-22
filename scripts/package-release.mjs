@@ -21,8 +21,8 @@ const RELEASE_SCHEMA = "shiori.release.v1";
 const TARGETS = ["linux-x64", "windows-x64"];
 const EXPECTED_TOOL_COUNT = 15;
 const EXPECTED_TIER_COUNTS = {
-  read_only: 6,
-  metadata_write: 8,
+  read_only: 7,
+  metadata_write: 9,
   full_content_write: 15,
 };
 const REQUIRED_CONTRACT_KEYS = ["core_api", "mcp", "design", "implementation"];
