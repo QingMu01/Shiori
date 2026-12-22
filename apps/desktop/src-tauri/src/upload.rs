@@ -14,7 +14,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Serialize;
 use serde_json::Value;
 use shiori_api::{
-    ApiClient, ClientError, CreateUploadSessionParams, ErrorCode, MAX_UPLOAD_FILE_BYTES,
+    ApiClient, ApiError, ClientError, CreateUploadSessionParams, ErrorCode, MAX_UPLOAD_FILE_BYTES,
     MAX_UPLOAD_FILES_PER_SESSION, MAX_UPLOAD_SESSION_BYTES, Placement, UploadCancelParams,
     UploadPutParams, UploadSealParams,
 };
@@ -44,6 +44,7 @@ pub(crate) struct ImportUploadFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct ImportUploadResult {
     pub upload_id: String,
+    pub expires_at: String,
     pub files: Vec<ImportUploadFile>,
 }
 
@@ -419,6 +420,11 @@ fn placement_from_path(raw: &str) -> Result<Placement, shiori_api::ApiError> {
     })
 }
 
+fn cancelled_error() -> shiori_api::ApiError {
+    ApiError::new(ErrorCode::Conflict, "import upload was cancelled")
+        .with_detail("reason", "upload_cancelled")
+}
+
 fn map_read_error(name: &str, error: io::Error) -> shiori_api::ApiError {
     if error.kind() == ErrorKind::UnexpectedEof {
         invalid_request(
@@ -442,6 +448,7 @@ fn upload_file_chunks<F>(
     done_bytes: &mut u64,
     total_bytes: u64,
     progress: &mut F,
+    should_cancel: &dyn Fn() -> bool,
 ) -> Result<(), shiori_api::ApiError>
 where
     F: FnMut(ImportUploadProgress),
@@ -469,6 +476,9 @@ where
     }
     let mut buffer = vec![0u8; UPLOAD_CHUNK_BYTES];
     for (offset, length) in chunk_ranges(file.size_bytes, UPLOAD_CHUNK_BYTES) {
+        if should_cancel() {
+            return Err(cancelled_error());
+        }
         let length = usize::try_from(length)
             .map_err(|_| internal_error("upload_chunk", "上传分块大小超出范围。"))?;
         handle
@@ -524,14 +534,16 @@ fn cancel_best_effort(runtime_dir: &Path, upload_id: &str) {
     }
 }
 
-pub(crate) fn upload_prepare_blocking<F>(
+pub(crate) fn upload_prepare_blocking<F, C>(
     runtime_dir: &Path,
     paths: &[String],
     placement: Placement,
     mut progress: F,
+    should_cancel: C,
 ) -> Result<ImportUploadResult, shiori_api::ApiError>
 where
     F: FnMut(ImportUploadProgress),
+    C: Fn() -> bool,
 {
     let files = validate_upload_paths(paths)?;
     let total_bytes: u64 = files.iter().map(|file| file.size_bytes).sum();
@@ -550,6 +562,7 @@ where
         .admin_upload_session_create(&create_params, None)
         .map_err(transport_error)?;
     let upload_id = created.upload_id;
+    let expires_at = created.expires_at;
     let upload_result = (|| -> Result<(), shiori_api::ApiError> {
         progress(ImportUploadProgress {
             stage: "uploading",
@@ -558,6 +571,9 @@ where
         });
         let mut done_bytes = 0u64;
         for file in &files {
+            if should_cancel() {
+                return Err(cancelled_error());
+            }
             upload_file_chunks(
                 &mut client,
                 &upload_id,
@@ -565,7 +581,11 @@ where
                 &mut done_bytes,
                 total_bytes,
                 &mut progress,
+                &should_cancel,
             )?;
+        }
+        if should_cancel() {
+            return Err(cancelled_error());
         }
         progress(ImportUploadProgress {
             stage: "sealing",
@@ -588,6 +608,7 @@ where
     }
     Ok(ImportUploadResult {
         upload_id,
+        expires_at,
         files: files
             .iter()
             .map(|file| ImportUploadFile {

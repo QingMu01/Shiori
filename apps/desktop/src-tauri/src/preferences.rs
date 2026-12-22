@@ -248,7 +248,9 @@ impl PreferencesStore {
                 RecentLibrary {
                     path: library.to_string(),
                     name,
-                    runtime_dir: existing_runtime,
+                    runtime_dir: (!runtime.is_empty())
+                        .then(|| runtime.to_string())
+                        .or(existing_runtime),
                     last_opened_at: opened_at,
                 },
             );
@@ -564,6 +566,10 @@ mod tests {
         assert_eq!(first.last_runtime_dir.as_deref(), Some("/run/demo"));
         assert_eq!(first.recent_libraries.len(), 1);
         assert_eq!(first.recent_libraries[0].name, "demo");
+        assert_eq!(
+            first.recent_libraries[0].runtime_dir.as_deref(),
+            Some("/run/demo")
+        );
         assert!(!first.recent_libraries[0].last_opened_at.is_empty());
         assert!(parse_rfc3339_seconds(&first.recent_libraries[0].last_opened_at).is_some());
 
@@ -576,6 +582,10 @@ mod tests {
         assert_eq!(again.recent_libraries.len(), 2);
         assert_eq!(again.recent_libraries[0].path, "/libs/demo");
         assert_eq!(again.recent_libraries[0].name, "demo");
+        assert_eq!(
+            again.recent_libraries[0].runtime_dir.as_deref(),
+            Some("/run/demo2")
+        );
         assert_eq!(again.last_runtime_dir.as_deref(), Some("/run/demo2"));
 
         let runtime_only = store.record_runtime("/run/only").unwrap();

@@ -18,11 +18,13 @@ mod test_support;
 mod timeutil;
 mod upload;
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -145,6 +147,8 @@ struct CoreState {
     runtime_dir: Arc<RwLock<Option<PathBuf>>>,
     lifecycle: Arc<Mutex<()>>,
     preferences: Arc<PreferencesStore>,
+    mcp_config_targets: Arc<Mutex<HashSet<PathBuf>>>,
+    upload_cancel: Arc<AtomicU64>,
 }
 
 impl CoreState {
@@ -153,6 +157,8 @@ impl CoreState {
             runtime_dir: Arc::new(RwLock::new(None)),
             lifecycle: Arc::new(Mutex::new(())),
             preferences: Arc::new(preferences),
+            mcp_config_targets: Arc::new(Mutex::new(HashSet::new())),
+            upload_cancel: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -367,6 +373,33 @@ async fn desktop_pick_file(
     dialogs::pick_file(app, title, extensions).await
 }
 
+/// Picks a JSON config file and remembers it as the only allowed target for
+/// MCP config preview/install; arbitrary WebView-supplied paths are rejected.
+#[tauri::command]
+async fn desktop_pick_mcp_config(
+    app: tauri::AppHandle,
+    state: State<'_, CoreState>,
+    title: Option<String>,
+) -> Result<Option<String>, ApiError> {
+    let picked = dialogs::pick_file(
+        app,
+        title.or_else(|| Some("选择客户端的 MCP 配置文件".to_string())),
+        Some(vec!["json".to_string()]),
+    )
+    .await?;
+    if let Some(path) = &picked {
+        let mut targets = state
+            .mcp_config_targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if targets.len() >= 16 {
+            targets.clear();
+        }
+        targets.insert(PathBuf::from(path));
+    }
+    Ok(picked)
+}
+
 #[tauri::command]
 async fn desktop_save_text_file(
     app: tauri::AppHandle,
@@ -489,13 +522,27 @@ async fn import_upload_prepare(
         .with_detail("reason", "not_connected"));
     };
     let placement = upload::parse_upload_placement(target_placement.as_ref())?;
+    let generation = state.upload_cancel.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+    let cancel = state.upload_cancel.clone();
     spawn_blocking(move || {
-        upload::upload_prepare_blocking(&dir, &paths, placement, |progress| {
-            let _ = app.emit("import-upload-progress", progress);
-        })
+        upload::upload_prepare_blocking(
+            &dir,
+            &paths,
+            placement,
+            |progress| {
+                let _ = app.emit("import-upload-progress", progress);
+            },
+            move || cancel.load(AtomicOrdering::SeqCst) != generation,
+        )
     })
     .await
     .unwrap_or_else(|error| Err(worker_error("prepare import upload", error)))
+}
+
+#[tauri::command]
+async fn import_upload_abort(state: State<'_, CoreState>) -> Result<(), ApiError> {
+    state.upload_cancel.fetch_add(1, AtomicOrdering::SeqCst);
+    Ok(())
 }
 
 #[tauri::command]
@@ -515,18 +562,56 @@ async fn import_upload_cancel(
         .unwrap_or_else(|error| Err(worker_error("cancel import upload", error)))
 }
 
+fn selected_mcp_config_target(
+    state: &State<'_, CoreState>,
+    config_path: &str,
+) -> Result<PathBuf, ApiError> {
+    let path = PathBuf::from(config_path.trim());
+    let targets = state
+        .mcp_config_targets
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !targets.contains(&path) {
+        return Err(invalid_request(
+            "config_not_selected",
+            "config_path",
+            "请先通过文件选择器选择要修改的 MCP 配置文件。",
+        ));
+    }
+    Ok(path)
+}
+
+#[tauri::command]
+async fn mcp_config_preview(
+    config_path: String,
+    entry: Value,
+    state: State<'_, CoreState>,
+) -> Result<mcp::McpConfigPreviewResult, ApiError> {
+    let path = selected_mcp_config_target(&state, &config_path)?;
+    spawn_blocking(move || mcp::preview_mcp_config_at(&path, &entry))
+        .await
+        .unwrap_or_else(|error| Err(worker_error("preview MCP config", error)))
+}
+
 #[tauri::command]
 async fn mcp_config_install(
     config_path: String,
     entry: Value,
+    state: State<'_, CoreState>,
 ) -> Result<mcp::McpConfigInstallResult, ApiError> {
-    spawn_blocking(move || {
-        let path = PathBuf::from(config_path.trim());
+    let path = selected_mcp_config_target(&state, &config_path)?;
+    let result = spawn_blocking(move || {
         let timestamp = timeutil::now_unix_seconds();
         mcp::install_mcp_config_at(&path, &entry, timestamp)
     })
     .await
-    .unwrap_or_else(|error| Err(worker_error("install MCP config", error)))
+    .unwrap_or_else(|error| Err(worker_error("install MCP config", error)))?;
+    let mut targets = state
+        .mcp_config_targets
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    targets.remove(&PathBuf::from(config_path.trim()));
+    Ok(result)
 }
 
 fn call_core(
@@ -1548,6 +1633,7 @@ pub fn run() {
             desktop_pick_directory,
             desktop_pick_files,
             desktop_pick_file,
+            desktop_pick_mcp_config,
             desktop_save_text_file,
             desktop_preferences_get,
             desktop_preferences_save,
@@ -1555,7 +1641,9 @@ pub fn run() {
             library_open,
             library_create,
             import_upload_prepare,
+            import_upload_abort,
             import_upload_cancel,
+            mcp_config_preview,
             mcp_config_install
         ])
         .run(tauri::generate_context!())
@@ -1850,9 +1938,11 @@ mod tests {
             ],
             placement,
             |progress| stages.push(progress.stage),
+            || false,
         )
         .expect("upload prepare");
         assert!(!result.upload_id.is_empty());
+        assert!(!result.expires_at.is_empty());
         assert_eq!(result.files.len(), 2);
         assert_eq!(result.files[0].path, "0001-second.PNG");
         assert_eq!(result.files[0].name, "second.PNG");

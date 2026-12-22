@@ -1914,6 +1914,8 @@ export interface DesktopInfo {
   mcp_bin_source?: string;
   default_library_parent?: string;
   config_dir?: string;
+  config_path?: string;
+  home_dir?: string;
   config_paths?: Record<string, string>;
   dsh_config_path?: string;
 }
@@ -1939,4 +1941,11 @@ export interface McpConfigInstallResult {
   created: boolean;
   backup_path?: string;
   written?: boolean;
+}
+
+export interface McpConfigPreviewResult {
+  config_path: string;
+  merged_text: string;
+  changed: boolean;
+  created: boolean;
 }

@@ -24,6 +24,7 @@ import type {
   DesktopInfo,
   ImportUploadResult,
   McpConfigInstallResult,
+  McpConfigPreviewResult,
   Placement,
   Preferences,
 } from "./types.ts";
@@ -107,6 +108,10 @@ function normalizeDesktopInfo(value: unknown): DesktopInfo {
   if (parent) info.default_library_parent = parent;
   const configDir = text(raw.config_dir) ?? text(raw.configDir);
   if (configDir) info.config_dir = configDir;
+  const configPath = text(raw.config_path) ?? text(raw.configPath);
+  if (configPath) info.config_path = configPath;
+  const homeDir = text(raw.home_dir) ?? text(raw.homeDir);
+  if (homeDir) info.home_dir = homeDir;
   const dshConfigPath = text(raw.dsh_config_path) ?? text(raw.dshConfigPath);
   if (dshConfigPath) info.dsh_config_path = dshConfigPath;
   const configPaths = asRecord(raw.config_paths ?? raw.configPaths);
@@ -178,6 +183,15 @@ export async function pickFile(options: PickFileOptions = {}): Promise<string | 
   return typeof result === "string" && result.trim() ? result : null;
 }
 
+/** Picks an existing JSON config and remembers it as a valid MCP write target. */
+export async function pickMcpConfigTarget(options: PickFileOptions = {}): Promise<string | null> {
+  if (!isDesktopAvailable()) return null;
+  const result = await desktopInvoke<string | null>("desktop_pick_mcp_config", {
+    title: options.title ?? null,
+  });
+  return typeof result === "string" && result.trim() ? result : null;
+}
+
 export async function saveTextFile(options: SaveTextFileOptions): Promise<string | null> {
   if (!isDesktopAvailable()) return null;
   const result = await desktopInvoke<string | null>("desktop_save_text_file", {
@@ -231,6 +245,11 @@ export async function importUploadPrepare(options: ImportUploadPrepareOptions): 
     paths: options.paths,
     targetPlacement: options.targetPlacement ?? null,
   });
+}
+
+export async function importUploadAbort(): Promise<void> {
+  if (!isDesktopAvailable()) return;
+  await desktopInvoke<unknown>("import_upload_abort");
 }
 
 export async function importUploadCancel(uploadId: string): Promise<void> {
@@ -288,6 +307,30 @@ function normalizeInstallResult(value: unknown, fallbackPath: string): McpConfig
   if (backup) result.backup_path = backup;
   if (typeof raw.written === "boolean") result.written = raw.written;
   return result;
+}
+
+export async function mcpConfigPreview(input: McpConfigInstallInput): Promise<McpConfigPreviewResult> {
+  if (!isDesktopAvailable()) {
+    throw desktopUnavailableError("当前环境不能预览本地 MCP 配置；请使用桌面应用。");
+  }
+  const configPath = input.configPath.trim();
+  if (!configPath) {
+    throw makeError("invalid_request", "请填写 MCP 配置文件路径。", {
+      field: "configPath",
+      reason: "missing_field",
+    });
+  }
+  const raw = await desktopInvoke<unknown>("mcp_config_preview", {
+    configPath,
+    entry: input.entry,
+  });
+  const record = asRecord(raw) ?? {};
+  return {
+    config_path: text(record.config_path) ?? configPath,
+    merged_text: typeof record.merged_text === "string" ? record.merged_text : "",
+    changed: record.changed === true,
+    created: record.created === true,
+  };
 }
 
 export async function mcpConfigInstall(input: McpConfigInstallInput): Promise<McpConfigInstallResult> {

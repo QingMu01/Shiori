@@ -313,9 +313,18 @@ onDeactivated(() => {
           </p>
         </div>
         <div v-if="wizard.uploading" class="flex flex-col gap-2 rounded border border-base-300 p-3">
-          <div class="flex flex-wrap items-center gap-2 text-xs">
-            <span class="loading loading-spinner loading-xs"></span>
-            <span>{{ uploadProgressText }}</span>
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="loading loading-spinner loading-xs"></span>
+              <span>{{ uploadProgressText }}</span>
+            </div>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs"
+              @click="wizard.resetWizard({ cancelUpload: true })"
+            >
+              取消上传
+            </button>
           </div>
           <progress
             class="progress progress-primary h-1.5 w-full"

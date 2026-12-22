@@ -4,6 +4,7 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, reactive, ref, w
 
 import { api } from "../../core/api.ts";
 import {
+  importUploadAbort,
   importUploadCancel,
   importUploadPrepare,
   subscribeImportUploadProgress,
@@ -483,12 +484,14 @@ export function useImportWizard() {
       !uploadCommitted.value &&
       !commitAttempted.value &&
       !committing.value;
+    const uploadingNow = uploading.value;
     uploadGeneration += 1;
     uploadRequestGeneration += 1;
     planGeneration += 1;
     jobGeneration += 1;
     clearAutoPlanTimer();
     stopJobTimer();
+    if (uploadingNow) void importUploadAbort().catch(() => undefined);
     if (shouldCancel && id) cancelUploadBestEffort(id);
     step.value = 0;
     items.value = [];

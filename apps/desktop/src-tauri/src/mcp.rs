@@ -27,6 +27,14 @@ pub(crate) struct McpConfigInstallResult {
     pub written: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct McpConfigPreviewResult {
+    pub config_path: String,
+    pub merged_text: String,
+    pub changed: bool,
+    pub created: bool,
+}
+
 pub(crate) fn mcp_binary_name() -> &'static str {
     if cfg!(windows) {
         "shiori-mcp.exe"
@@ -256,6 +264,55 @@ fn create_backup(config_path: &Path, bytes: &[u8], timestamp: i64) -> Result<Pat
     ))
 }
 
+pub(crate) fn preview_mcp_config_at(
+    config_path: &Path,
+    entry: &Value,
+) -> Result<McpConfigPreviewResult, ApiError> {
+    validate_config_path(config_path)?;
+    if !entry.is_object() {
+        return Err(invalid_request(
+            "invalid_type",
+            "entry",
+            "MCP 服务器配置必须是 JSON 对象。",
+        ));
+    }
+    let display_path = path_to_string(config_path);
+    match read_existing_config(config_path)? {
+        None => {
+            let document = build_new_document(entry);
+            let merged_text = encode_document(&document)?;
+            Ok(McpConfigPreviewResult {
+                config_path: display_path,
+                merged_text,
+                changed: true,
+                created: true,
+            })
+        }
+        Some((bytes, _permissions)) => {
+            let text = std::str::from_utf8(&bytes).map_err(|_| {
+                invalid_request("invalid_json", "config_path", "现有配置不是合法的 JSON。")
+            })?;
+            let existing_value: Value = serde_json::from_str(text).map_err(|_| {
+                invalid_request("invalid_json", "config_path", "现有配置不是合法的 JSON。")
+            })?;
+            let merged = merge_existing_document(&existing_value, entry)?;
+            let changed = merged != existing_value;
+            let merged_text = if changed {
+                encode_document(&merged)?
+            } else {
+                // Keep the byte-for-byte existing document when nothing changes.
+                text.to_string()
+            };
+            Ok(McpConfigPreviewResult {
+                config_path: display_path,
+                merged_text,
+                changed,
+                created: false,
+            })
+        }
+    }
+}
+
 pub(crate) fn install_mcp_config_at(
     config_path: &Path,
     entry: &Value,
@@ -464,6 +521,31 @@ mod tests {
         assert!(!noop.changed);
         assert_eq!(noop.backup_path, None);
         assert_eq!(fs::read_to_string(&compact).unwrap(), compact_text);
+    }
+
+    #[test]
+    fn preview_merges_without_writing_and_matches_install() {
+        let dir = TempDir::new("mcp-preview");
+        let config = dir.path().join("settings.json");
+        let original =
+            "{\"theme\":\"dark\",\"mcpServers\":{\"other\":{\"command\":\"/bin/other\"}}}\n";
+        fs::write(&config, original).unwrap();
+        let entry = json!({"command": "/opt/shiori/bin/shiori-mcp", "args": [], "env": {}});
+        let preview = preview_mcp_config_at(&config, &entry).unwrap();
+        assert_eq!(preview.config_path, config.to_string_lossy());
+        assert!(preview.changed);
+        assert!(!preview.created);
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        let parsed: Value = serde_json::from_str(&preview.merged_text).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["mcpServers"]["other"]["command"], "/bin/other");
+        assert_eq!(parsed["mcpServers"]["shiori"], entry);
+
+        let missing = dir.path().join("new.json");
+        let created_preview = preview_mcp_config_at(&missing, &entry).unwrap();
+        assert!(created_preview.changed);
+        assert!(created_preview.created);
+        assert!(!missing.exists());
     }
 
     #[test]

@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 
-import ConfirmDialog from "../ConfirmDialog.vue";
 import ErrorNotice from "../ErrorNotice.vue";
 import StepIndicator from "../StepIndicator.vue";
 import {
   desktopInfo,
   isDesktopAvailable,
   mcpConfigInstall,
+  mcpConfigPreview,
   pickFile,
+  pickMcpConfigTarget,
   saveTextFile,
 } from "../../core/desktop.ts";
 import {
@@ -29,6 +30,7 @@ import type {
   ApiError,
   DesktopInfo,
   McpConfigInstallResult,
+  McpConfigPreviewResult,
 } from "../../core/types.ts";
 import { connection } from "../../stores/connection.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
@@ -71,7 +73,8 @@ const savedPath = ref<string | null>(null);
 const savingFile = ref(false);
 const actionError = ref<ApiError | null>(null);
 
-const installTarget = ref<string | null>(null);
+const installPreview = ref<McpConfigPreviewResult | null>(null);
+const previewingInstall = ref(false);
 const installing = ref(false);
 const installResult = ref<McpConfigInstallResult | null>(null);
 const installError = ref<ApiError | null>(null);
@@ -128,7 +131,7 @@ function resetTransient(): void {
   copied.value = false;
   savedPath.value = null;
   actionError.value = null;
-  installTarget.value = null;
+  installPreview.value = null;
   installResult.value = null;
   installError.value = null;
 }
@@ -296,45 +299,41 @@ async function saveConfigFile(): Promise<void> {
   }
 }
 
-const installMessage = computed(() => {
-  const target = installTarget.value ?? "";
-  return `将把 mcpServers.shiori 合并到以下配置文件：\n${target}\n\n只合并 shiori 这一项，其他已有配置会保留；修改前会自动备份原文件。`;
-});
-
 async function chooseInstallTarget(): Promise<void> {
-  if (!configReady.value || !preset.value.supportsJsonMerge) return;
+  if (!configReady.value || !preset.value.supportsJsonMerge || installing.value || previewingInstall.value) return;
   actionError.value = null;
   installError.value = null;
+  installResult.value = null;
   if (!isDesktopAvailable()) {
     notify({ kind: "warning", title: "当前环境无法打开文件选择器，请在桌面应用中使用" });
     return;
   }
+  previewingInstall.value = true;
   try {
-    const path = await pickFile({
-      title: "选择客户端的 MCP 配置文件",
-      extensions: ["json"],
-    });
-    if (path) {
-      installResult.value = null;
-      installTarget.value = path;
-    }
+    const path = await pickMcpConfigTarget({ title: "选择客户端的 MCP 配置文件" });
+    if (!path) return;
+    const entry =
+      config.value.document.mcpServers[config.value.serverKey] ?? buildMcpServerEntry(configInput.value);
+    installPreview.value = await mcpConfigPreview({ configPath: path, entry });
   } catch (caught) {
     actionError.value = normalizeError(caught);
+  } finally {
+    previewingInstall.value = false;
   }
 }
 
 async function installConfirmed(): Promise<void> {
-  const target = installTarget.value;
-  if (!target) return;
-  installTarget.value = null;
+  const preview = installPreview.value;
+  if (!preview || installing.value) return;
   installing.value = true;
   installError.value = null;
   actionError.value = null;
   const entry =
     config.value.document.mcpServers[config.value.serverKey] ?? buildMcpServerEntry(configInput.value);
   try {
-    const result = await mcpConfigInstall({ configPath: target, entry });
+    const result = await mcpConfigInstall({ configPath: preview.config_path, entry });
     installResult.value = result;
+    installPreview.value = null;
     notify({ kind: "success", title: `已写入配置文件 ${result.config_path}` });
   } catch (caught) {
     installError.value = normalizeError(caught);
@@ -512,12 +511,53 @@ async function installConfirmed(): Promise<void> {
               v-if="preset.supportsJsonMerge"
               type="button"
               class="btn btn-sm"
-              :disabled="!configReady || installing"
+              :disabled="!configReady || installing || previewingInstall"
               @click="chooseInstallTarget"
             >
-              <span v-if="installing" class="loading loading-spinner loading-xs"></span>
-              写入已有配置文件…
+              <span v-if="previewingInstall || installing" class="loading loading-spinner loading-xs"></span>
+              {{ previewingInstall ? "正在读取配置…" : "写入已有配置文件…" }}
             </button>
+          </div>
+
+          <div
+            v-if="installPreview"
+            class="flex flex-col gap-2 rounded-box border border-warning/50 bg-warning/5 p-3 text-xs"
+          >
+            <div class="text-sm font-medium">
+              {{ installPreview.changed ? "确认写入配置文件" : "配置已是最新" }}
+            </div>
+            <div class="break-all font-mono text-base-content/70">{{ installPreview.config_path }}</div>
+            <div class="text-base-content/70">
+              {{
+                installPreview.created
+                  ? "将新建配置文件。"
+                  : installPreview.changed
+                    ? "只会合并 mcpServers.shiori，其他配置保持不变；写入前会自动备份原文件。"
+                    : "现有配置已包含相同条目，无需写入。"
+              }}
+            </div>
+            <div v-if="installPreview.changed" class="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-box bg-base-200 p-2 font-mono">
+              {{ installPreview.merged_text }}
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class="btn btn-primary btn-xs"
+                :disabled="!installPreview.changed || installing"
+                @click="installConfirmed"
+              >
+                <span v-if="installing" class="loading loading-spinner loading-xs"></span>
+                确认写入
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                :disabled="installing"
+                @click="installPreview = null"
+              >
+                取消
+              </button>
+            </div>
           </div>
 
           <div v-if="savedPath" class="alert alert-success alert-soft text-xs">
@@ -561,14 +601,4 @@ async function installConfirmed(): Promise<void> {
     </div>
     <div class="modal-backdrop" @click="close"></div>
   </dialog>
-
-  <ConfirmDialog
-    :open="installTarget !== null"
-    title="写入 MCP 配置文件"
-    :message="installMessage"
-    confirm-label="写入配置"
-    :busy="installing"
-    @confirm="installConfirmed"
-    @cancel="installTarget = null"
-  />
 </template>
