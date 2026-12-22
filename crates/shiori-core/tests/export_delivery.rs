@@ -459,7 +459,8 @@ fn export_target_validation_read_only_session_and_no_output_root_grant() {
     fs::create_dir_all(&library_inside).unwrap();
     let runtime_inside = workspace.runtime.join("inside-target");
     fs::create_dir_all(&runtime_inside).unwrap();
-    let mut forbidden_targets = vec![
+    let mut forbidden_targets = Vec::new();
+    forbidden_targets.extend([
         (
             file_path.to_string_lossy().into_owned(),
             "not_directory".to_string(),
@@ -484,7 +485,7 @@ fn export_target_validation_read_only_session_and_no_output_root_grant() {
             runtime_inside.to_string_lossy().into_owned(),
             "path_not_allowed".to_string(),
         ),
-    ];
+    ]);
     #[cfg(unix)]
     {
         let link = workspace.out_roots.join("target-link");
