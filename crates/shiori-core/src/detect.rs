@@ -4,9 +4,9 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use shiori_api::{
-    ApiError, DetectFrameStructureCandidate, DetectFrameStructureParams,
+    ApiError, AssetClass, DetectFrameStructureCandidate, DetectFrameStructureParams,
     DetectFrameStructureResult, ErrorCode, FileRole, FrameOrder, FrameSpec,
     FrameStructureCandidateSource, FrameStructureMode, FrameStructureSpec, FrameStructureSummary,
     GridSpec, ImportWarning, Rect, SequenceSpec, Size,
@@ -95,7 +95,24 @@ fn detect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result
 
     let source_path = source_context.resolve(state, &parsed.source)?;
     source_context.verify_existing_file(&source_path, &parsed.source, FileRole::Primary, 0)?;
-    let decoded = media::read_and_decode_source(&source_path)?;
+    let (source_bytes, source_sha, source_size) = media::read_source_bytes(&source_path)?;
+    let source_mime = crate::content::mime_for_path_and_bytes(&parsed.source, &source_bytes);
+    if source_mime != "image/png" {
+        return detect_non_png(
+            state,
+            &parsed.source,
+            &source_path,
+            source_bytes,
+            source_sha,
+            source_size,
+            source_mime,
+        );
+    }
+    let decoded = media::DecodedSource {
+        sha256: source_sha,
+        size_bytes: source_size,
+        pixels: media::decode_png_bytes(&source_bytes)?,
+    };
     source_context.check_upload_content(
         &parsed.source,
         &decoded.sha256,
@@ -140,6 +157,205 @@ fn detect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result
         candidates: final_candidates,
     };
     serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+}
+
+fn detect_non_png(
+    state: &CoreState,
+    source: &str,
+    source_path: &std::path::Path,
+    source_bytes: Vec<u8>,
+    source_sha: String,
+    source_size: u64,
+    source_mime: String,
+) -> Result<Value, ApiError> {
+    let source_name = crate::import::basename_or_default(source);
+    let relative =
+        crate::content::normalize_reference(source).unwrap_or_else(|| source.to_string());
+    let facts = crate::content::neutral_facts(source_mime.clone(), source_size, source_sha.clone());
+    let primary = crate::content::PackageFile {
+        role: FileRole::Primary,
+        ordinal: 0,
+        relative_path: relative.clone(),
+        name: source_name,
+        mime: source_mime.clone(),
+        bytes: source_bytes,
+        sha256: source_sha.clone(),
+        size_bytes: source_size,
+        technical_facts: facts.clone(),
+        pixels: None,
+    };
+    let descriptor = crate::content::detect_format(&primary, &[]);
+    let unsupported = |format_id: &str,
+                       asset_class: AssetClass,
+                       parse_state: &str,
+                       message: &str| {
+        ApiError::new(
+            ErrorCode::UnsupportedType,
+            "frame structure detection is not available for this asset class",
+        )
+        .with_detail("reason", "unsupported_asset_class")
+        .with_detail("asset_class", crate::assets::asset_class_as_str(asset_class))
+        .with_detail(
+            "capability",
+            json!({
+                "supported": format_id != "opaque",
+                "asset_class": crate::assets::asset_class_as_str(asset_class),
+                "format_id": format_id,
+                "parse_state": parse_state,
+                "preview_via": if asset_class == AssetClass::Opaque || asset_class == AssetClass::Bundle || asset_class == AssetClass::Document { json!("content.preview") } else { Value::Null },
+                "message": message,
+            }),
+        )
+    };
+    if !descriptor.capabilities.frames {
+        return Err(unsupported(
+            descriptor.format_id,
+            descriptor.asset_class,
+            if descriptor.format_id == "opaque" {
+                "unsupported"
+            } else {
+                "parsed"
+            },
+            "use content.preview/content.inspect for document or bundle assets",
+        ));
+    }
+    // Build a sibling file package for descriptor packages (atlas/engine).
+    let mut siblings: Vec<crate::content::PackageFile> = Vec::new();
+    if let Some(parent) = source_path.parent() {
+        let dir_prefix = source
+            .rsplit_once('/')
+            .map(|(dir, _)| format!("{dir}/"))
+            .unwrap_or_default();
+        let mut texture_ordinal = 0u32;
+        let mut attachment_ordinal = 0u32;
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                if siblings.len() + 1 >= crate::content::MAX_CONTENT_PACKAGE_FILES {
+                    break;
+                }
+                let path = entry.path();
+                if path == source_path {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                    continue;
+                }
+                let Ok((bytes, sha, size)) = media::read_source_bytes(&path) else {
+                    continue;
+                };
+                let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let rel_path = format!("{dir_prefix}{file_name}");
+                let mime = crate::content::mime_for_path_and_bytes(&rel_path, &bytes);
+                let pixels = if mime == "image/png" {
+                    media::decode_png_bytes(&bytes).ok()
+                } else {
+                    None
+                };
+                let (role, ordinal, file_facts) = if let Some(pixels) = &pixels {
+                    let ordinal = texture_ordinal;
+                    texture_ordinal += 1;
+                    (
+                        FileRole::Texture,
+                        ordinal,
+                        pixels.image().technical_facts(sha.clone(), size),
+                    )
+                } else {
+                    let ordinal = attachment_ordinal;
+                    attachment_ordinal += 1;
+                    (
+                        FileRole::Attachment,
+                        ordinal,
+                        crate::content::neutral_facts(mime.clone(), size, sha.clone()),
+                    )
+                };
+                siblings.push(crate::content::PackageFile {
+                    role,
+                    ordinal,
+                    relative_path: rel_path,
+                    name: file_name.to_string(),
+                    mime,
+                    bytes,
+                    sha256: sha,
+                    size_bytes: size,
+                    technical_facts: file_facts,
+                    pixels,
+                });
+            }
+        }
+    }
+    let descriptor = crate::content::detect_format(&primary, &siblings);
+    let temp_dir = state.library.root().join("tmp").join("content");
+    match crate::content::parse_package(&primary, &siblings, &temp_dir) {
+        Ok(parsed)
+            if parsed.frame_map.mode != FrameStructureMode::None
+                && !parsed.frame_map.frames.is_empty() =>
+        {
+            let spec =
+                frames::frame_structure_from_normalized(&parsed.frame_map, &parsed.sequences)?;
+            let warnings: Vec<ImportWarning> = parsed
+                .warnings
+                .iter()
+                .map(|warning| ImportWarning {
+                    code: warning.code.clone(),
+                    message: warning.message.clone(),
+                    details: warning.details.clone(),
+                })
+                .collect();
+            let candidate = DetectFrameStructureCandidate {
+                candidate_id: "description".to_string(),
+                source_kind: FrameStructureCandidateSource::AtlasDescription,
+                label: format!("{} description", descriptor.display_name),
+                confidence: 0.9,
+                frame_structure: spec,
+                frame_structure_summary: parsed.frame_structure_summary,
+                warnings,
+            };
+            let result = DetectFrameStructureResult {
+                source: source.to_string(),
+                source_width: 0,
+                source_height: 0,
+                source_sha256: source_sha,
+                candidates: vec![candidate],
+            };
+            serde_json::to_value(&result)
+                .map_err(|error| db::internal_error("result encode", error))
+        }
+        Ok(_) => Err(unsupported(
+            descriptor.format_id,
+            descriptor.asset_class,
+            "parsed",
+            "package has no frame content",
+        )),
+        Err(error) => {
+            let mut details = json!({
+                "supported": true,
+                "asset_class": crate::assets::asset_class_as_str(descriptor.asset_class),
+                "format_id": descriptor.format_id,
+                "parse_state": "failed",
+                "preview_via": "previews.get",
+                "message": "package could not be parsed for frame structure detection",
+            });
+            if let Some(reason) = error.details.get("reason") {
+                details["reason"] = reason.clone();
+            }
+            if let Some(dependency) = error.details.get("dependency") {
+                details["dependency"] = dependency.clone();
+            }
+            Err(ApiError::new(
+                ErrorCode::UnsupportedType,
+                "frame structure detection could not parse the descriptor package",
+            )
+            .with_detail("reason", "format_package_unavailable")
+            .with_detail("capability", details))
+        }
+    }
 }
 
 enum CandidateKind {

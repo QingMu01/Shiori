@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 在干净临时库 + 独立 Core 上运行发布冒烟：
-// 导入合成 PNG → 首个搜索 → asset get → stdio MCP（12 个只读工具 + search_assets）
+// 导入合成 PNG → 首个搜索 → asset get → stdio MCP（13 个只读工具 + search_assets）
 // → 回环 HTTP MCP（initialize/tools/list/search_assets + 错误 Host 403）→ core stop。
 //
 // 用法：
@@ -29,14 +29,15 @@ const READ_ONLY_TOOLS = [
   "get_job",
   "get_previews",
   "get_rights",
+  "inspect_content",
   "list_facets",
   "manage_candidates",
   "read_content",
   "search_assets",
 ];
 const SEARCH_TOKEN = "smokeprobe";
-const EXPECTED_TOOL_COUNT = 20;
-const EXPECTED_TIER_COUNTS = { read_only: 12, metadata_write: 14, full_content_write: 20 };
+const EXPECTED_TOOL_COUNT = 21;
+const EXPECTED_TIER_COUNTS = { read_only: 13, metadata_write: 15, full_content_write: 21 };
 
 const USAGE = `用法:
   node scripts/release-smoke.mjs --bin-dir <DIR> [选项]

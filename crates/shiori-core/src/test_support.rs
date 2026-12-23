@@ -112,6 +112,7 @@ pub fn seed_imported_asset(
             mime: "image/png".to_string(),
             blob_sha256: placed.sha256.clone(),
             size_bytes: placed.size_bytes,
+            relative_path: None,
             technical_facts: Some(factual.clone()),
         }];
         {
@@ -212,6 +213,11 @@ pub fn asset_class_str(class: AssetClass) -> &'static str {
     match class {
         AssetClass::StaticImage => "static_image",
         AssetClass::FrameSequence => "frame_sequence",
+        AssetClass::Document => "document",
+        AssetClass::TimedMedia => "timed_media",
+        AssetClass::Model => "model",
+        AssetClass::Bundle => "bundle",
+        AssetClass::Opaque => "opaque",
     }
 }
 

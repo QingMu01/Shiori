@@ -949,7 +949,17 @@ fn upload_import_plan_commit_preview_options_and_placement() {
     );
     assert_eq!(
         plan.items[2].error.as_ref().unwrap().code,
-        ErrorCode::UnsupportedType
+        ErrorCode::InvalidRequest
+    );
+    assert_eq!(
+        plan.items[2]
+            .error
+            .as_ref()
+            .unwrap()
+            .details
+            .get("reason")
+            .and_then(Value::as_str),
+        Some("frame_structure_not_applicable")
     );
     let last_item = &plan.items[0];
 
@@ -1063,7 +1073,7 @@ fn upload_import_plan_commit_preview_options_and_placement() {
     assert!(!result.items[2].ok);
     assert_eq!(
         result.items[2].error.as_ref().map(|error| error.code),
-        Some(ErrorCode::UnsupportedType)
+        Some(ErrorCode::InvalidRequest)
     );
     let asset_id = result.items[0].asset_id.clone().unwrap();
     let asset = get_asset(&mut admin, &asset_id);
@@ -4391,7 +4401,19 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
              DROP TABLE IF EXISTS asset_rights;
              DROP TABLE IF EXISTS access_rules;
              DELETE FROM settings WHERE key = \'access_generation\';
-             DELETE FROM schema_migrations WHERE version IN (12, 13, 14, 15, 16, 17);",
+             DROP TABLE IF EXISTS content_units;
+             DROP TABLE IF EXISTS content_profiles;
+             CREATE TABLE assets_downgraded AS SELECT * FROM assets;
+             CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
+             DROP TABLE assets;
+             ALTER TABLE assets_downgraded RENAME TO assets;
+             CREATE INDEX IF NOT EXISTS idx_assets_lifecycle ON assets(lifecycle, purge_after_epoch);
+             CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
+             DROP TABLE IF EXISTS asset_classes;
+             ALTER TABLE version_file_refs DROP COLUMN relative_path;
+             ALTER TABLE search_documents DROP COLUMN content_json;
+             DELETE FROM settings WHERE key = 'search_documents_reconcile';
+             DELETE FROM schema_migrations WHERE version IN (12, 13, 14, 15, 16, 17, 18);",
         )
         .expect("downgrade schema to v11");
     }
@@ -4408,7 +4430,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
     );
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        17
+        18
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -4423,7 +4445,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
         .to_string_lossy()
         .to_string();
     assert!(
-        backup_name.starts_with("migration-v11-to-v17-"),
+        backup_name.starts_with("migration-v11-to-v18-"),
         "{backup_name}"
     );
     {

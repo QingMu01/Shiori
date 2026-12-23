@@ -190,7 +190,7 @@ fn trial_handoff_cli_import_two_mcp_clients_restart_and_validator() {
     let token2 = session2["token"].as_str().unwrap().to_string();
     wait_index_ready(&runtime, 4);
 
-    // Two independent stdio MCP clients (two sessions) see the same twelve read-only tools.
+    // Two independent stdio MCP clients (two sessions) see the same thirteen read-only tools.
     let mut client1 = McpClient::start(&runtime, &token1);
     client1.initialize_and_notify();
     let mut client2 = McpClient::start(&runtime, &token2);
@@ -217,7 +217,8 @@ fn trial_handoff_cli_import_two_mcp_clients_restart_and_validator() {
                 "manage_candidates",
                 "cancel_job",
                 "get_capabilities",
-                "get_rights"
+                "get_rights",
+                "inspect_content"
             ]
         );
     }

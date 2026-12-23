@@ -2666,7 +2666,8 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
     {
         let db = open_db(&workspace.library);
         db.execute_batch(
-            "DROP TABLE IF EXISTS collection_members;
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE IF EXISTS collection_members;
              DROP TABLE IF EXISTS collections;
              DROP TABLE IF EXISTS asset_relations;
              DROP TABLE IF EXISTS tag_promotions;
@@ -2697,7 +2698,19 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
              DROP TABLE IF EXISTS asset_rights;
              DROP TABLE IF EXISTS access_rules;
              DELETE FROM settings WHERE key = \'access_generation\';
-             DELETE FROM schema_migrations WHERE version IN (11, 12, 13, 14, 15, 16, 17);",
+             DROP TABLE IF EXISTS content_units;
+             DROP TABLE IF EXISTS content_profiles;
+             CREATE TABLE assets_downgraded AS SELECT * FROM assets;
+             CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
+             DROP TABLE assets;
+             ALTER TABLE assets_downgraded RENAME TO assets;
+             CREATE INDEX IF NOT EXISTS idx_assets_lifecycle ON assets(lifecycle, purge_after_epoch);
+             CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
+             DROP TABLE IF EXISTS asset_classes;
+             ALTER TABLE version_file_refs DROP COLUMN relative_path;
+             ALTER TABLE search_documents DROP COLUMN content_json;
+             DELETE FROM settings WHERE key = 'search_documents_reconcile';
+             DELETE FROM schema_migrations WHERE version IN (11, 12, 13, 14, 15, 16, 17, 18);",
         )
         .expect("downgrade schema to v10");
     }
@@ -2712,7 +2725,7 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        17
+        18
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -2726,7 +2739,7 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v10-to-v17-")
+            .starts_with("migration-v10-to-v18-")
     );
 
     let policies = admin.admin_field_policy_list().expect("policies");
@@ -3197,7 +3210,8 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
         )
         .expect("seed promotion");
         db.execute_batch(
-            "DROP TABLE IF EXISTS tag_promotion_tags;
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE IF EXISTS tag_promotion_tags;
              DROP TABLE IF EXISTS candidate_items;
              DROP TABLE IF EXISTS candidate_sets;
              DROP TABLE IF EXISTS job_history;
@@ -3216,7 +3230,19 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
              DROP TABLE IF EXISTS asset_rights;
              DROP TABLE IF EXISTS access_rules;
              DELETE FROM settings WHERE key = \'access_generation\';
-             DELETE FROM schema_migrations WHERE version IN (13, 14, 15, 16, 17);",
+             DROP TABLE IF EXISTS content_units;
+             DROP TABLE IF EXISTS content_profiles;
+             CREATE TABLE assets_downgraded AS SELECT * FROM assets;
+             CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
+             DROP TABLE assets;
+             ALTER TABLE assets_downgraded RENAME TO assets;
+             CREATE INDEX IF NOT EXISTS idx_assets_lifecycle ON assets(lifecycle, purge_after_epoch);
+             CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
+             DROP TABLE IF EXISTS asset_classes;
+             ALTER TABLE version_file_refs DROP COLUMN relative_path;
+             ALTER TABLE search_documents DROP COLUMN content_json;
+             DELETE FROM settings WHERE key = 'search_documents_reconcile';
+             DELETE FROM schema_migrations WHERE version IN (13, 14, 15, 16, 17, 18);",
         )
         .expect("downgrade schema to v12");
     }
@@ -3228,7 +3254,7 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
     let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        17
+        18
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -3243,7 +3269,7 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
         .to_string_lossy()
         .to_string();
     assert!(
-        backup_name.starts_with("migration-v12-to-v17-"),
+        backup_name.starts_with("migration-v12-to-v18-"),
         "{backup_name}"
     );
     {

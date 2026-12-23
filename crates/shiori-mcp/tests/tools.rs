@@ -103,6 +103,7 @@ fn tools_list_schema_visibility_and_session_restart() {
         "cancel_job",
         "get_capabilities",
         "get_rights",
+        "inspect_content",
     ];
     let write_names = [
         "search_assets",
@@ -119,6 +120,7 @@ fn tools_list_schema_visibility_and_session_restart() {
         "cancel_job",
         "get_capabilities",
         "get_rights",
+        "inspect_content",
     ];
     let content_names = [
         "import_assets",
@@ -140,6 +142,7 @@ fn tools_list_schema_visibility_and_session_restart() {
                 "cancel_job",
                 "get_capabilities",
                 "get_rights",
+                "inspect_content",
             ]
             .iter(),
         )
@@ -238,6 +241,8 @@ fn tools_list_schema_visibility_and_session_restart() {
             "rights_license_scope",
             "rights_responsible_party",
             "rights_missing_fields",
+            "format_id",
+            "format_subtype",
         ] {
             assert!(filter_props.contains(&key), "search filters missing {key}");
         }
@@ -248,11 +253,19 @@ fn tools_list_schema_visibility_and_session_restart() {
         );
         assert_eq!(
             filters["properties"]["asset_class"]["enum"],
-            json!(["static_image", "frame_sequence"])
+            json!([
+                "static_image",
+                "frame_sequence",
+                "document",
+                "timed_media",
+                "model",
+                "bundle",
+                "opaque"
+            ])
         );
         assert_eq!(
             filters["properties"]["frame_structure_mode"]["enum"],
-            json!(["single", "grid", "explicit", "files"])
+            json!(["single", "grid", "explicit", "files", "none"])
         );
         assert_eq!(
             filters["properties"]["missing_fields"]["items"]["enum"]
@@ -296,7 +309,14 @@ fn tools_list_schema_visibility_and_session_restart() {
                 "atlas_metadata",
                 "texture",
                 "skeleton",
-                "other"
+                "other",
+                "manifest",
+                "subtitle",
+                "model",
+                "material",
+                "animation",
+                "motion",
+                "expression"
             ])
         );
         assert_eq!(
@@ -324,6 +344,8 @@ fn tools_list_schema_visibility_and_session_restart() {
                 "series",
                 "collection",
                 "completeness",
+                "format_id",
+                "format_subtype",
                 "rights_status",
                 "rights_review_status",
                 "rights_license_scope",
@@ -348,7 +370,7 @@ fn tools_list_schema_visibility_and_session_restart() {
                 json!(["operations"])
             );
         }
-        if expected_names.len() == 20 {
+        if expected_names.len() == 21 {
             let import_assets = by_name("import_assets");
             assert!(import_assets["inputSchema"].get("required").is_none());
             let replace = by_name("replace_asset_content");
@@ -413,12 +435,12 @@ fn tools_list_schema_visibility_and_session_restart() {
     let mut first = McpClient::start(&fixture.runtime, &mw.token);
     first.initialize_and_notify();
     let first_list = first.request("tools/list", json!({}));
-    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 15);
     drop(first);
     let mut second = McpClient::start(&fixture.runtime, &mw.token);
     second.initialize_and_notify();
     let second_list = second.request("tools/list", json!({}));
-    assert_eq!(second_list["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(second_list["result"]["tools"].as_array().unwrap().len(), 15);
     drop(second);
 
     fixture.stop();

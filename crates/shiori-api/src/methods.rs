@@ -1422,6 +1422,13 @@ pub struct SearchFilters {
     pub asset_class: Option<AssetClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime: Option<String>,
+    /// Exact content-profile format identifier (for example `csv` or
+    /// `aseprite_json`). Assets without a content profile never match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_id: Option<String>,
+    /// Exact content-profile subtype. Assets without a profile never match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_subtype: Option<String>,
     /// Source image width (`source_width`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
@@ -1640,6 +1647,7 @@ pub enum HitReasonKind {
     Frame,
     Rerank,
     Similar,
+    Content,
     /// Forward-compatible catch-all for newer protocol-compatible values.
     Unknown,
 }
@@ -1656,6 +1664,7 @@ impl HitReasonKind {
             HitReasonKind::Frame => "frame",
             HitReasonKind::Rerank => "rerank",
             HitReasonKind::Similar => "similar",
+            HitReasonKind::Content => "content",
             HitReasonKind::Unknown => "unknown",
         }
     }
@@ -1677,6 +1686,7 @@ impl<'de> Deserialize<'de> for HitReasonKind {
             "frame" => HitReasonKind::Frame,
             "rerank" => HitReasonKind::Rerank,
             "similar" => HitReasonKind::Similar,
+            "content" => HitReasonKind::Content,
             _ => HitReasonKind::Unknown,
         })
     }
@@ -1758,6 +1768,26 @@ pub struct SearchCard {
     pub inline_preview: Option<InlinePreview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub similar_reference: Option<SimilarReferenceMatch>,
+    /// Locatable document/bundle content hits (unit id, locator and snippet).
+    /// Present only when document content matched the query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_locations: Option<Vec<ContentLocation>>,
+}
+
+/// One locatable hit inside a document or bundle content unit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentLocation {
+    pub unit_id: String,
+    pub kind: String,
+    pub locator: Value,
+    pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_sha256: Option<String>,
+    pub file_role: FileRole,
+    #[serde(default, skip_serializing_if = "crate::model::is_zero_u32")]
+    pub ordinal: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
 }
 
 /// Reference match metadata attached to `find_similar` cards.
@@ -1989,6 +2019,385 @@ pub struct ContentReadResult {
     pub truncated: bool,
     pub encoding: String,
     pub data_base64: String,
+}
+
+// ---------------------------------------------------------------------------
+// content formats, profiles, units and controlled preview (phase 5.1)
+// ---------------------------------------------------------------------------
+
+/// Default number of text characters returned by `content.read_unit` and
+/// `content.preview` excerpts.
+pub const DEFAULT_CONTENT_TEXT_CHARS: u32 = 4096;
+/// Maximum characters accepted by `content.read_unit` and `content.preview`.
+pub const MAX_CONTENT_TEXT_CHARS: u32 = 65_536;
+/// Default page size for `content.units` and inline `content.inspect` units.
+pub const DEFAULT_CONTENT_UNITS_LIMIT: u32 = 50;
+/// Maximum page size for `content.units` and inline `content.inspect` units.
+pub const MAX_CONTENT_UNITS_LIMIT: u32 = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentParseState {
+    Parsed,
+    Partial,
+    Unsupported,
+    ToolMissing,
+    Failed,
+}
+
+impl ContentParseState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ContentParseState::Parsed => "parsed",
+            ContentParseState::Partial => "partial",
+            ContentParseState::Unsupported => "unsupported",
+            ContentParseState::ToolMissing => "tool_missing",
+            ContentParseState::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentPreviewState {
+    Ready,
+    Partial,
+    Unsupported,
+    ToolMissing,
+    Failed,
+}
+
+impl ContentPreviewState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ContentPreviewState::Ready => "ready",
+            ContentPreviewState::Partial => "partial",
+            ContentPreviewState::Unsupported => "unsupported",
+            ContentPreviewState::ToolMissing => "tool_missing",
+            ContentPreviewState::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentWarning {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub details: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentToolView {
+    pub id: String,
+    pub required: bool,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentDependency {
+    pub kind: String,
+    pub path: String,
+    pub present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_role: Option<FileRole>,
+    #[serde(default, skip_serializing_if = "crate::model::is_zero_u32")]
+    pub file_ordinal: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentProfileView {
+    pub format_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+    pub parser_id: String,
+    pub parser_version: String,
+    pub parse_state: ContentParseState,
+    pub preview_state: ContentPreviewState,
+    #[serde(default)]
+    pub statistics: Value,
+    #[serde(default)]
+    pub warnings: Vec<ContentWarning>,
+    #[serde(default)]
+    pub dependencies: Vec<ContentDependency>,
+    #[serde(default)]
+    pub tools: Vec<ContentToolView>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentCapabilityView {
+    pub supported: bool,
+    pub asset_class: AssetClass,
+    pub format_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+    pub parse_state: ContentParseState,
+    pub preview_state: ContentPreviewState,
+    pub supported_versions: Vec<String>,
+    #[serde(default)]
+    pub limitations: Vec<String>,
+    #[serde(default)]
+    pub tools: Vec<ContentToolView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_via: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentFormatCapabilities {
+    pub parse: bool,
+    pub preview: bool,
+    pub frames: bool,
+    pub locations: bool,
+    pub export_source: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentFormatInfo {
+    pub format_id: String,
+    pub display_name: String,
+    pub asset_class: AssetClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+    pub supported_versions: Vec<String>,
+    pub extensions: Vec<String>,
+    pub mime_types: Vec<String>,
+    pub parser: ProcessorRef,
+    pub capabilities: ContentFormatCapabilities,
+    pub tools: Vec<ContentToolView>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentClassInfo {
+    pub class_id: String,
+    pub label: String,
+    pub supported: bool,
+    pub frame_based: bool,
+    pub description: String,
+    pub formats: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentFormatsResult {
+    pub formats: Vec<ContentFormatInfo>,
+    pub asset_classes: Vec<ContentClassInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentInspectParams {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_units: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentUnitsSummary {
+    pub total: u32,
+    pub text_units: u32,
+    #[serde(default)]
+    pub kinds: BTreeMap<String, u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentUnitView {
+    pub unit_id: String,
+    pub kind: String,
+    pub order_index: u32,
+    pub file_role: FileRole,
+    #[serde(default, skip_serializing_if = "crate::model::is_zero_u32")]
+    pub ordinal: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    pub locator: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_preview: Option<String>,
+    pub text_length: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentUnitsPage {
+    pub asset_id: String,
+    pub version_id: String,
+    pub items: Vec<ContentUnitView>,
+    pub total: u32,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentInspectResult {
+    pub asset_id: String,
+    pub version_id: String,
+    pub capability: ContentCapabilityView,
+    pub profile: ContentProfileView,
+    pub units_summary: ContentUnitsSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<ContentUnitsPage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentUnitsParams {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentReadUnitParams {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    pub unit_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentReadUnitResult {
+    pub asset_id: String,
+    pub version_id: String,
+    pub unit_id: String,
+    pub kind: String,
+    pub locator: Value,
+    pub file_role: FileRole,
+    #[serde(default, skip_serializing_if = "crate::model::is_zero_u32")]
+    pub ordinal: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    pub offset: u32,
+    pub chars_returned: u32,
+    pub total_chars: u32,
+    pub truncated: bool,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentPreviewKind {
+    DocumentText,
+    Table,
+    Subtitles,
+    ArchiveEntries,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentPreviewParams {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentPreviewBlock {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id: Option<String>,
+    pub kind: String,
+    pub locator: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentPreviewSheet {
+    pub name: String,
+    pub columns: u32,
+    pub rows: Vec<Vec<String>>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentPreviewCue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id: Option<String>,
+    pub locator: Value,
+    pub start_ms: u32,
+    pub end_ms: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentPreviewEntry {
+    pub path: String,
+    pub directory: bool,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressed_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentPreviewResult {
+    pub asset_id: String,
+    pub version_id: String,
+    pub format_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+    pub parse_state: ContentParseState,
+    pub preview_state: ContentPreviewState,
+    pub kind: ContentPreviewKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<ContentPreviewBlock>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheets: Vec<ContentPreviewSheet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cues: Vec<ContentPreviewCue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<ContentPreviewEntry>,
+    pub truncated: bool,
+    #[serde(default)]
+    pub warnings: Vec<ContentWarning>,
+    pub capability: ContentCapabilityView,
 }
 
 // ---------------------------------------------------------------------------
@@ -4396,7 +4805,23 @@ pub struct ExportManifestItem {
     pub frame_map: ExportManifestFrameMap,
     pub sequences: Vec<ExportManifestSequence>,
     pub processor: ExportManifestProcessor,
+    /// Format/parser identity of the exported version when a content profile
+    /// is available. Omitted for legacy PNG frame packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_format: Option<ExportSourceFormat>,
     pub outputs: Vec<ExportManifestOutput>,
+}
+
+/// Format and parser identity recorded in a package export manifest item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportSourceFormat {
+    pub format_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+    pub parser_id: String,
+    pub parser_version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4420,6 +4845,10 @@ pub struct ExportManifestSourceFile {
     pub size_bytes: u64,
     pub source_width: u32,
     pub source_height: u32,
+    /// Package-relative path used by package (`source_files`) exports of
+    /// non-PNG/multi-file packages. Omitted by legacy PNG exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

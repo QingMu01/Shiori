@@ -521,3 +521,29 @@ pub fn sha256_of_reader(mut reader: impl Read) -> std::io::Result<(String, u64)>
 pub fn sha256_hex_of(data: &[u8]) -> String {
     sha256_hex(data)
 }
+
+/// Reads a source file once bounded by the 64 MiB limit without decoding it.
+pub fn read_source_bytes(path: &Path) -> Result<(Vec<u8>, String, u64), ApiError> {
+    let mut file =
+        File::open(path).map_err(|_| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|_| ApiError::new(ErrorCode::Internal, "failed to read source file"))?;
+        if read == 0 {
+            break;
+        }
+        if bytes.len() as u64 + read as u64 > MAX_SOURCE_BYTES {
+            return Err(file_too_large_error());
+        }
+        hasher.update(&buffer[..read]);
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    let size_bytes = bytes.len() as u64;
+    let sha256 = hex::encode(hasher.finalize());
+    Ok((bytes, sha256, size_bytes))
+}

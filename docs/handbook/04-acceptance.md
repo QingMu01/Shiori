@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.19 |
+| 版本 | v0.20 |
 | 日期 | 2026-12-23 |
-| 依据 | [设计书 v0.22](../DESIGN.md) · [实现与交付计划 v0.24](../IMPLEMENTATION.md) |
+| 依据 | [设计书 v0.23](../DESIGN.md) · [实现与交付计划 v0.25](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -87,10 +87,11 @@
 | `find_similar` | 4.1 | `read_only` | 参考资产/帧或候选集项校验（`invalid_reference`），无提供方/无索引稳定错误，成功排序、同源/近似副本、帧级、编号预览与游标绑定 |
 | `manage_candidates` | 4.1 | `read_only` | 六种动作严格按动作校验字段；会话隔离、解析状态与提示、捕获版本预览、捕获修订写回与过期/不存在不泄露 |
 | `cancel_job` | 4.1 | `read_only` | 排队取消、执行中请求、已取消幂等、终态保留已发布输出摘要；所有权与不可见任务不泄露 |
-| `get_capabilities` | 4.1 | `read_only` | 有效档位、`visible_tools`（12/14/20）、任务范围、候选集限额与大小上限；不泄露令牌 |
+| `get_capabilities` | 4.1 | `read_only` | 有效档位、`visible_tools`（阶段 4.1 为 11/13/19，4.3 为 12/14/20，5.1 起为 13/15/21）、任务范围、候选集限额与大小上限；不泄露令牌 |
 | `get_rights` | 4.3 | `read_only` | 已知/未知字段、派生状态、复核值、来源与可选历史；字段过滤、隐藏资产 `not_found`、不可读字段 `out_of_scope`，不泄露不可读字段；未知字段/非法参数 schema 拒绝 |
+| `inspect_content` | 5.1 | `read_only` | `formats`/`inspect`/`units`/`read_unit`/`preview` 按动作严格校验；返回 Core `content.*` DTO 与格式/解析状态/工具版本/定位符/截断摘要；HTML/SVG 只输出静态文本；隐藏资产/版本/单元 `not_found`；非帧 `get_previews` 保持 `unsupported_type` 且不伪造预览 |
 
-在 v1 完整授权条件下，三档分别可见 7、9、15 个工具；阶段 4.1 起三档分别可见 11、13、19 个工具（新增 4 个只读工具，且 `get_assets`/`get_previews`/`update_metadata` 增加向后兼容的候选引用模式）；阶段 4.3 起三档分别可见 12、14、20 个工具（新增只读 `get_rights`，`search_assets`/`list_facets` 支持权利过滤字段）。验证能力变动通知、旧列表调用、短期资源、分页及批量部分成功。对写命令重放相同幂等请求，检查重复效果、跨会话隔离和并发冲突。HTTP 传输除工具矩阵外，核对回环绑定、Host/Origin/Authorization 校验、4 MiB/媒体类型/方法/路径拒绝、batch 与 SSE 通知顺序、202 无体和无 GET/DELETE 端点（见 [MCP 契约 §8](../contracts/mcp.md)）。完整版按新增契约扩展这张表，并复测 v1 客户端。
+在 v1 完整授权条件下，三档分别可见 7、9、15 个工具；阶段 4.1 起三档分别可见 11、13、19 个工具（新增 4 个只读工具，且 `get_assets`/`get_previews`/`update_metadata` 增加向后兼容的候选引用模式）；阶段 4.3 起三档分别可见 12、14、20 个工具（新增只读 `get_rights`，`search_assets`/`list_facets` 支持权利过滤字段）；阶段 5.1 起三档分别可见 13、15、21 个工具（新增只读 `inspect_content`，`search_assets` 支持 `format_id`/`format_subtype` 与 `content_locations` 定位提示，`list_facets` 显式支持格式字段）。验证能力变动通知、旧列表调用、短期资源、分页及批量部分成功。对写命令重放相同幂等请求，检查重复效果、跨会话隔离和并发冲突。HTTP 传输除工具矩阵外，核对回环绑定、Host/Origin/Authorization 校验、4 MiB/媒体类型/方法/路径拒绝、batch 与 SSE 通知顺序、202 无体和无 GET/DELETE 端点（见 [MCP 契约 §8](../contracts/mcp.md)）。完整版按新增契约扩展这张表，并复测 v1 客户端。
 
 按设计书 §7.4 逐族复验错误与调用者的下一步。检查参数修正、重新读取、申请授权、退避和终止的提示是否对应。记录错误码、重试属性与允许披露的资源信息。
 
@@ -145,15 +146,15 @@
 | §5.6 引用与失效 | 1.2、3.1 | 同名帧换版、旧版显式读取与过期当前引用反馈 |
 | §5.7 能力边界 | 2、3.1 | 语义标注与播放参数分别进行三档执行检查 |
 | §5.8 扩展类型 | 5.1、5.2、5.3 | 各类文件包、渲染与定位、缺失能力提示和目标运行时复验 |
-| §6.1 三档能力 | 0.2、3.3、4.1、4.3 | 全工具权限矩阵及独立管理员入口验证；阶段 3.3 与本地 `mcp_http_matrix.py` 验证当时 15 工具矩阵与撤销；阶段 4.1 `crates/shiori-mcp/tests/phase4_1.rs` 与 `crates/shiori-cli/tests/phase4_1.rs` 验证 19 工具矩阵（档位 11/13/19）；阶段 4.3 `crates/shiori-mcp/tests/http_transport.rs::http_and_stdio_20_tool_matrix_permissions_idempotency_revocation` 与 `phase4_3.rs` 验证 20 工具矩阵（档位 12/14/20）、撤销与权利/访问边界 |
+| §6.1 三档能力 | 0.2、3.3、4.1、4.3 | 全工具权限矩阵及独立管理员入口验证；阶段 3.3 与本地 `mcp_http_matrix.py` 验证当时 15 工具矩阵与撤销；阶段 4.1 `crates/shiori-mcp/tests/phase4_1.rs` 与 `crates/shiori-cli/tests/phase4_1.rs` 验证 19 工具矩阵（档位 11/13/19）；阶段 4.3 `crates/shiori-mcp/tests/phase4_3.rs` 验证当时 20 工具矩阵（档位 12/14/20）、撤销与权利/访问边界；阶段 5.1 `crates/shiori-mcp/tests/http_transport.rs::http_and_stdio_21_tool_matrix_permissions_idempotency_revocation`、`phase5_1.rs` 与 `crates/shiori-cli/tests/phase5_1.rs` 验证 21 工具矩阵（档位 13/15/21）及内容查询/格式过滤/受限访问 |
 | §6.2 按效果裁定 | 2、3.1、3.2 | 集合与位置、标注与结构、读取与导出的成对测试；阶段 3.2 `export_delivery.rs`、`approvals.rs`、`mcp_http_matrix.py` 与 `auto_approval.py` |
 | §6.3 会话与范围 | 0.2、3.2、4.1、4.3 | 默认只读、续期、撤销、直接导出目标路径安全、候选集会话隔离与任务所有权；阶段 3.2/0.2.0 `export_delivery.rs::export_target_validation_read_only_session_and_no_output_root_grant`、`crates/shiori-cli/tests/delivery.rs::cli_export_save_as_and_job_commands`、本地 `delivery_e2e.py`；阶段 4.1 `phase4_1.rs` 候选集跨会话 `not_found` 与任务自有/可见非自有/不可见区分 |
 | §6.4 工具执行 | 1.2、3.3 | 列表变更、隐藏工具与资源读取经过 Core 校验的记录；阶段 3.3 `http_transport.rs` 9 项、本地 `mcp_http_matrix.py` 与前端 `methods.test.ts` 白名单一致性测试（含于 87 项） |
 | §6.5 审批 | 3.2 | 授权内自动操作、例外审批、审批过期及换版后重查；阶段 3.2 `crates/shiori-core/tests/approvals.rs`（9 项，含 `approval_request_target_session_id_rules`、`approval_id_metadata_requests_reject_multiple_items`）、`crates/shiori-cli/tests/approval.rs`、`crates/shiori-mcp/tests/approval_tools.rs`、`apps/desktop/src/core/approval.test.ts`，本地 `auto_approval.py` 与 `delivery_e2e.py` 的批量审批/测试时钟过期通过 |
 | §6.6 审计与配额 | 0.3、3.3 | 变更差异、追加记录、会话限流、分页和截断反馈；阶段 3.3 `http_transport.rs::http_jsonrpc_batch_errors_and_core_rate_limit_stay_200` 与本地 `mcp_http_matrix.py` |
 | §6.7 内容安全 | 1.1、1.3、5.1 | 带指令文字的资产按内容展示，超限媒体有逐项失败结果 |
-| §7.1 工具设计 | 1.2、3.3、4.1、4.3 | 任务级工具发现、短说明、规范资源与响应大小记录；阶段 3.3 双传输 15 工具矩阵与本地 `mcp_http_matrix.py`；阶段 4.1/4.3 双传输工具矩阵（当前 `http_transport.rs::http_and_stdio_20_tool_matrix_permissions_idempotency_revocation`）与阶段 4.3 `get_rights`/搜索权利过滤 schema 校验 |
-| §7.2 工具面 | 1.2、2、3.3、4.1、4.3、6.1 | 阶段 3.3 为 15 个工具，阶段 4.1 扩展为 19 个工具，阶段 4.3 扩展为 20 个工具（新增只读 `get_rights` 与搜索/facet 权利过滤；`find_similar`/`manage_candidates`/`cancel_job`/`get_capabilities` 及候选引用写回保持）；证据为 `crates/shiori-mcp/tests/phase4_1.rs`、`crates/shiori-mcp/tests/phase4_3.rs`、`http_transport.rs::http_and_stdio_20_tool_matrix_permissions_idempotency_revocation`、`scripts/check-versions.mjs`（20/12/14/20）与本地 `mcp_http_matrix.py` |
+| §7.1 工具设计 | 1.2、3.3、4.1、4.3 | 任务级工具发现、短说明、规范资源与响应大小记录；阶段 3.3 双传输 15 工具矩阵与本地 `mcp_http_matrix.py`；阶段 4.1/4.3/5.1 双传输工具矩阵（当前 `http_transport.rs::http_and_stdio_21_tool_matrix_permissions_idempotency_revocation`）与阶段 4.3 `get_rights`/搜索权利过滤、阶段 5.1 `inspect_content`/搜索格式过滤/facet schema 校验 |
+| §7.2 工具面 | 1.2、2、3.3、4.1、4.3、6.1 | 阶段 3.3 为 15 个工具，阶段 4.1 扩展为 19 个工具，阶段 4.3 扩展为 20 个工具（新增只读 `get_rights` 与搜索/facet 权利过滤；`find_similar`/`manage_candidates`/`cancel_job`/`get_capabilities` 及候选引用写回保持），阶段 5.1 扩展为 21 个工具（新增只读 `inspect_content`、搜索格式过滤/`content_locations` 与 facet 格式字段）；证据为 `crates/shiori-mcp/tests/phase4_1.rs`、`phase4_3.rs`、`phase5_1.rs`、`http_transport.rs::http_and_stdio_21_tool_matrix_permissions_idempotency_revocation`、`scripts/check-versions.mjs`（21/13/15/21）与本地 `mcp_http_matrix.py` |
 | §7.3 参数与结果 | 1.2、3.3 | 预览模式、条件回显、预演、幂等与部分成功样例；阶段 3.2/3.3 `export_tools.rs`、`approval_tools.rs`、`content_tools.rs` 与本地 `delivery_e2e.py`/`regressions.py`（混合导入部分失败重放） |
 | §7.4 错误语义 | 0.1、3.3 | 所有错误族、可重试性和权限范围内的反馈样例；阶段 3.2/3.3 `http_transport.rs`、`export_tools.rs`、`approval_tools.rs`、`crates/shiori-cli/tests/approval.rs`/`delivery.rs`/`ops.rs`，本地 `mcp_http_matrix.py` 启动退出码与审批错误 |
 | §7.5 内容与上传 | 1.2、3.1、5.1 | 资源期限、受控上传、原始内容与文本范围读取 |
@@ -175,7 +176,8 @@
 |---|---|---|
 | 会话候选集与 `find_similar` | 4.1 | 参考帧、候选顺序、换版与撤销后的读写结果 |
 | 外部、本地和混合模型 | 4.2 | 纯本地选材记录、索引切换和源版本对照 |
-| 具体权利字段及访问控制 | 4.3 | 旧库补录、字段修订、独立范围和审计记录；阶段 4.3 `crates/shiori-core/tests/phase4_3.rs`（10 项）、CLI/MCP `phase4_3`（2/3 项）与搜索/facet 权利过滤 |
+| 具体权利字段及访问控制 | 4.3 | 旧库补录、字段修订、独立范围和审计记录；阶段 4.3 `crates/shiori-core/tests/phase4_3.rs`、CLI/MCP `phase4_3`（2/3 项）与搜索/facet 权利过滤 |
+| 格式适配与内容定位 | 5.1 | 格式矩阵、正常/缺件/换版/损坏样本、工具缺失降级、内容定位搜索与受控预览；阶段 5.1 Core `phase5_1`（11 项）、CLI/MCP `phase5_1`（2/3 项）、MCP 21 工具矩阵与验收记录见[阶段 5.1 实测验收记录](#阶段-51-实测验收记录2026-12-23) |
 | 多库选择与跨库移动 | 6.1 | 两端提交记录、恢复后的可用副本及身份映射 |
 | 多主机、远程与多租户 | 6.2 | 各租户结果清单、服务接管、单租户恢复记录 |
 | 多人实时协作 | 6.3 | 两人和两个 AI 会话的断线重连、合并与撤销记录 |
@@ -592,7 +594,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 | 阶段 4.3 Core（既有） | `crates/shiori-core/tests/phase4_3.rs`（10 项） | v16→v17 迁移与种子、权利修订/校验/状态/幂等/审计/元数据隔离、补录/回退/搜索过滤/facet、访问规则 CRUD/代次/游标/主体隔离、字段/集合过滤与写边界、预览/事件/任务/交付/导出发布复核、候选/相似/覆盖率、备份 v17 与负向校验、机器建议/OCR 隐藏、跨主体相似过滤 |
 | 阶段 4.3 CLI | `crates/shiori-cli/tests/phase4_3.rs`（2 项） | `rights get` 种子/字段过滤/历史/人类输出；`revise` 幂等、键复用冲突、非法时间 `invalid_time_format`、值不允许、未知字段、`stale_revision`、非法 `--fields` 退出码 2；`backfill` 预演不写、仅补未知并跳过已知、批次来源、原子回滚；`revert` 恢复显式未知与字段范围、`stale_revision`；`search --filters` 权利过滤；`access-rule set/list/get/delete` 幂等、作用域与字段校验、`missing_field`/`stale_revision`/`not_found`、`--limit`、JSON 文件输入 |
 | 阶段 4.3 MCP | `crates/shiori-mcp/tests/phase4_3.rs`（3 项） | 工具数 12/14/20 与 20 工具 schema（`get_rights` 字段枚举、搜索权利过滤、facet 权利字段）；`get_rights` 全量/字段过滤/历史/来源、非法字段与未知参数 schema 拒绝、受限主体仅见可读字段（`status = unknown` 且文本不泄露隐藏字段）、显式不可读字段 `out_of_scope`、隐藏资产 `not_found`；搜索 5 类权利过滤与 facet 统计；受限主体搜索/facet 越权字段错误与可见过滤；stdio 与 HTTP `tools/list` 名称与数量一致 |
-| 20 工具双传输矩阵 | `crates/shiori-mcp/tests/http_transport.rs::http_and_stdio_20_tool_matrix_permissions_idempotency_revocation` | 三档 `tools/list` 12/14/20；20 个工具 stdio/HTTP 响应一致（含 `get_rights`）、隐藏工具 `capability_required`、未知工具、撤销与 SSE 通知 |
+| 20 工具双传输矩阵 | `crates/shiori-mcp/tests/http_transport.rs::http_and_stdio_21_tool_matrix_permissions_idempotency_revocation`（阶段 4.3 时名为 20 工具矩阵，阶段 5.1 更名并扩展） | 阶段 4.3 时三档 `tools/list` 12/14/20、20 个工具 stdio/HTTP 响应一致（含 `get_rights`）；阶段 5.1 起 13/15/21 与 21 个工具一致、隐藏工具、未知工具、撤销与 SSE 通知 |
 
 ### 自动验证结果
 
@@ -612,6 +614,85 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 - 本地复现命令：`cargo test -p shiori-cli --test phase4_3 --locked`、`cargo test -p shiori-mcp --test phase4_3 --locked`、`cargo test --workspace --locked`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`node scripts/check-versions.mjs --json`、`pnpm --dir apps/desktop test`、`pnpm --dir apps/desktop build`。CLI 典型流程：`shiori rights get --asset-id <ID> --json` → `shiori rights revise --asset-id <ID> --expected-revision 1 --updates <file> --idempotency-key k --json` → `shiori rights backfill --items <file> --dry-run --json` → `shiori access-rule set --rule <file> --json` → `shiori access-rule list --json`.
 - 本轮 MCP/CLI 测试均使用真实临时库与真实 `shiori-core`/`shiori-cli`/`shiori-mcp` 进程（MCP 另起真实回环 HTTP 适配器进程）；固定测试时钟 `2026-12-23T12:00:00Z` 验证期限派生状态与过期边界；未调用外部模型。
 - 未验证项沿用：Windows 原生运行与构建、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制、原生 GUI 交互与真实外部模型供应商仍未验证，不得以本地 Linux 自动测试替代；桌面端阶段 4.3 仅同步桥接白名单、薄 API 包装与白名单测试，未新增权利/访问控制 UI 页面，因此未执行新的桌面手工走查。
+
+## 阶段 5.1 实测验收记录（2026-12-23）
+
+2026-12-23 在本地 Linux 完成阶段 5.1 格式适配与内容定位适配与验收（应用版本仍为 0.2.0；Core API v0.34、MCP v0.27、设计书 v0.23、实现与交付计划 v0.25；库 schema v18；MCP 21 工具与档位 13/15/21）。环境：Linux 7.3.9-1-cachyos x86_64（CachyOS）；`rustc 1.100.1`、`cargo 1.100.1`、Node.js v24.22.3、pnpm 12.29.0；本机外部工具 `pdftotext 26.12.0`（Poppler）与 `unzip 6.00`（Info-ZIP）。
+
+### 范围
+
+- **Core/API/存储（随本轮工作树实现，由本轮适配与验收覆盖）**：库 schema v18——`asset_classes` 注册表（`static_image`/`frame_sequence`/`document`/`timed_media`/`model`/`bundle`/`opaque`，支持状态由运行时给出）、`version_file_refs.relative_path` 与新文件角色（`manifest`/`subtitle`/`model`/`material`/`animation`/`motion`/`expression`）、`content_profiles`/`content_units` 派生表、`search_documents.content_json`、`assets.asset_class` 外键；`FrameStructureMode::None` 非帧资产空 FrameMap；非 PNG 并行内容管线（Aseprite/TexturePacker/LibGDX/Spine 图集、Godot `.tres`、Unity `.meta`、文本/JSON/Markdown/CSV/TSV/SRT/WebVTT/ASS/HTML/SVG/PDF/ZIP 与 opaque）；`content.formats/inspect/units/read_unit/preview`（阶段 5.1 的 5 个只读 Core 方法，隐藏资产 `not_found`、字段级 deny 不隐藏内容、懒重建 profile/units）；搜索 `content_locations` 与 `format_id`/`format_subtype` 过滤、facet 格式字段；源包导出 `shiori-export-package` v1 与清单可选 `source_format`/`relative_path`；非帧 `assets.save_as`/frames 导出拒绝；v18 备份校验/恢复清空内容派生并懒重建、索引重建修复内容派生；`assets.frame_structure.detect` 对图集/引擎返回候选、对非帧返回能力信息。
+- **MCP（工具面 20→21）**：新增只读 `inspect_content`（`ReadOnly` 档位；`action` 枚举 `formats`/`inspect`/`units`/`read_unit`/`preview` 按动作严格校验并分别映射 `content.formats/inspect/units/read_unit/preview`；`structuredContent` 为对应 Core DTO 原样对象；文本摘要展示格式能力/支持版本/外部工具可用性与版本、解析与预览状态、parser 版本、warnings/dependencies、单元定位符与截断、受控预览 blocks/sheets/cues/entries；HTML/SVG 不输出脚本、事件属性或外部引用；隐藏资产/版本/单元/缺少依赖统一 `not_found`）；`search_assets` 过滤 schema/透传支持 `format_id`/`format_subtype`（`asset_class` 扩展全部注册类别、`frame_structure_mode` 增加 `none`），卡片 `content_locations` 原样透传并在文本卡块逐条提示 `unit_id`/定位符/片段；`list_facets` `fields` 显式支持 `format_id`/`format_subtype`；`read_content` 支持非图片文档字节范围与新增文件角色；非帧资产 `get_previews` 由 Core 返回稳定 `unsupported_type`（`details.reason = "unsupported_asset_class"`、`details.preview_method = "content.preview"`）并由适配器原样透传、不伪造预览，引导改用 `inspect_content` 的 `preview`。工具数 21（只读 13、`metadata_write` 15、`full_content_write` 21），stdio 与回环 HTTP `tools/list` 一致，`initialize` instructions 与 `get_capabilities.visible_tools` 同步。
+- **CLI**：新增 `shiori content formats`、`content inspect --asset-id ID [--version-id VID] [--include-units] [--units-limit N] [--units-cursor C]`、`content units --asset-id ID [--version-id VID] [--kind KIND] [--limit N] [--cursor C]`、`content read-unit --asset-id ID --unit-id U [--version-id VID] [--offset N] [--max-chars N]`、`content preview --asset-id ID [--version-id VID] [--unit-id U] [--page N] [--time-ms MS] [--max-chars N] [--limit N]`；统一 `--json`（输出 Core DTO 原样字段）与稳定文本输出（不输出脚本/主动内容或库内路径），参数错误退出码 2、Core 错误非零退出；导入 manifest/plan/commit 支持非 PNG 文本/表格/字幕/HTML/SVG 文件包（`frame_structure` 省略或 `none`），`search` 文本输出 `content_locations` 定位行。
+- **桌面端最小同步**：`apps/desktop/src/core/methods.ts`、`apps/desktop/src-tauri/src/lib.rs` 的 `ALLOWED_METHODS`、`apps/desktop/src/core/api.ts` 薄包装与 `apps/desktop/src/core/methods.test.ts` 加入 `content.formats/inspect/units/read_unit/preview`；未新增内容格式/单元 UI 页面或手工走查。
+- **契约与文档**：`docs/contracts/mcp.md` v0.27（§2.1/§2.2/§2.3、§3.1/§3.3–§3.5/§3.16/§3.19/§3.21、§4–§9），`docs/IMPLEMENTATION.md` v0.25 同版本补充，`AGENTS.md`、`README.md`、`packaging/release/INSTALL.md`、`docs/handbook/03-full.md` 与 `scripts/check-versions.mjs`/`package-release.mjs`/`release-smoke.mjs` 工具面计数更新为 21/13/15/21。
+
+### 格式能力矩阵（`content.formats` 实测输出）
+
+本机 `content.formats` 返回 19 个格式条目与 7 个类别行；`asset_classes` 中 `static_image`/`frame_sequence`/`document`/`bundle`/`opaque` 为 `supported = true`，`timed_media`/`model` 为保留行（`supported = false`）。`parse_state` 取值 `parsed`/`partial`/`unsupported`/`tool_missing`/`failed`，`preview_state` 取值 `ready`/`partial`/`unsupported`/`tool_missing`/`failed`；外部工具在调用时探测并返回实际版本。
+
+| format_id | 类别 | 支持版本 | 解析器 | 外部工具（本机实测） | 能力 |
+|---|---|---|---|---|---|
+| `png` | `static_image` | `1.0` | `shiori-png-frames@1` | — | parse/preview/frames/export_source |
+| `aseprite_json` | `frame_sequence` | `1.x` | `shiori-aseprite-json@1` | — | parse/preview/frames/export_source |
+| `texture_packer_json` | `frame_sequence` | `1.x` | `shiori-texture-packer-json@1` | — | parse/preview/frames/export_source |
+| `libgdx_atlas` | `frame_sequence` | `classic`, `9-patch` | `shiori-libgdx-atlas@1` | — | parse/preview/frames/export_source |
+| `spine_atlas` | `frame_sequence` | `3.8`, `4.x` | `shiori-spine-atlas@1` | — | parse/preview/frames/export_source |
+| `godot_tres` | `frame_sequence` | `3`, `4` | `shiori-godot-tres@1` | — | parse/preview/frames/export_source |
+| `unity_meta` | `frame_sequence` | `2019.4+` | `shiori-unity-meta@1` | — | parse/preview/frames/export_source |
+| `plain_text` | `document` | `utf-8`, `utf-16le`, `utf-16be` | `shiori-plain-text@1` | — | parse/preview/locations/export_source |
+| `json_document` | `document` | `utf-8`, `utf-16` | `shiori-json-document@1` | — | parse/preview/locations/export_source |
+| `markdown` | `document` | `commonmark-subset` | `shiori-markdown@1` | — | parse/preview/locations/export_source |
+| `csv` | `document` | `rfc4180` | `shiori-csv@1` | — | parse/preview/locations/export_source |
+| `tsv` | `document` | `1` | `shiori-tsv@1` | — | parse/preview/locations/export_source |
+| `srt` | `document` | `srt` | `shiori-srt@1` | — | parse/preview/locations/export_source |
+| `webvtt` | `document` | `vtt` | `shiori-webvtt@1` | — | parse/preview/locations/export_source |
+| `ass` | `document` | `v4+`, `v4.00+` | `shiori-ass@1` | — | parse/preview/locations/export_source |
+| `html` | `document` | `html5-subset` | `shiori-html@1` | — | parse/preview/locations/export_source |
+| `svg` | `document` | `1.1`, `2.0` | `shiori-svg@1` | — | parse/preview/locations/export_source |
+| `pdf` | `document` | `1.4`, `1.5`, `1.6`, `1.7`, `2.0` | `shiori-pdf@1` | `pdftotext`（可用，`26.12.0`；必需，缺失为 `tool_missing`） | parse/preview/locations/export_source |
+| `zip` | `bundle` | `zip`, `zip64` | `shiori-zip@1` | `unzip`（可用，`6.00`；文本条目提取必需，缺失时条目列表仍可用） | parse/preview/locations/export_source |
+| `opaque` | `opaque` | — | `shiori-opaque@1` | — | export_source（`parse_state = unsupported`） |
+
+### 各格式族样本与降级证据
+
+| 格式族 | 正常样本 | 缺件 / 换版 / 损坏 / 降级 | 证据与结果 |
+|---|---|---|---|
+| 图集：Aseprite、TexturePacker、LibGDX、Spine | 合成 32×16 纹理 + 2 帧描述（旋转/裁边/pivot/时长/命名 Tags/多页）；`atlas_formats_parse_geometry_sequences_and_missing_dependencies` 导入 4 种描述成功，跨格式源矩形/`rotated`/`trim`/`pivot` 与播放顺序一致；Spine 多页重复区域名生成 `reg`/`reg#2` 且记录 `texture` 角色文件相对路径 | Spine 包缺页依赖（多页只给一页）→ 逐项 `invalid_request` + `details.reason = "missing_dependency"`，同批其余 5 项仍成功（`partial`）；Aseprite 缺纹理同样 `missing_dependency`；源包 `assets.export`（`source_files`）导出后用 `shiori-export-package` v1 清单回读并重新解析成功 | Core `crates/shiori-core/tests/phase5_1.rs::atlas_formats_parse_geometry_sequences_and_missing_dependencies`；MCP `phase5_1` 导入 Aseprite+纹理并 `inspect_content inspect` 返回 `format_id = aseprite_json`、`preview_via = previews.get`、单元数 0、`preview` 返回 `kind = unsupported` |
+| 引擎：Godot `.tres`、Unity `.meta` | Godot 3/4 `AtlasTexture`/`SpriteFrames` 与 Unity 2019.4+ `TextureImporter` 精灵表描述（含依赖纹理与 ext_resource）解析为 FrameMap/Sequence，保留源描述文件 | 缺依赖纹理 → 逐项 `missing_dependency` 且不影响同批；换版：`assets.replace_content` 替换描述包后重新解析 profile/units 并生成新版本 FrameMap（旧版本保留）；`assets.frame_structure.detect` 对图集描述返回候选、对文档返回 `unsupported_type` + 能力 | Core `phase5_1.rs::godot_and_unity_descriptions_parse_dependencies_and_reparse_on_replace`、`detect_and_previews_capability_for_non_frame_and_atlas` |
+| 文本/表格/字幕：plain_text（含 UTF-16LE BOM）、Markdown、CSV、TSV、SRT、WebVTT、ASS | 合成文本、标题/段落、RFC 4180 CSV（含 CRLF）、UTF-16LE 中文、SRT 两段 cue、WebVTT、ASS（含 `{\b1}` 覆盖标签）；`inspect`/`units` 返回确定性 `unit_id` 与定位符（heading/paragraph 行列/时间码/单元格），`read_unit` 按 `offset`/`max_chars` 截断并报告 `total_chars`；CSV 两处 `alpha` 在搜索中返回 `content_locations` 两个单元格（B2/A4），SRT 返回 1000/5000 两段 cue；`content.preview` 返回 `table`/`subtitles` 受控摘要 | 文档族无外部依赖，缺件不适用；换版由阶段 5.1 版本不可变与 `replace_content` 非 PNG 重解析语义覆盖（Core `documents...` 与 `backup/restore` 懒重建）；不支持的旧格式/损坏由 PDF 版本与 ZIP 损坏样本、未知格式 `opaque` 及超限预算覆盖；CLI `phase5_1` 通过 CLI manifest 导入 Markdown/CSV/SRT/HTML/SVG/文本并验证 `inspect`/`units`/`read-unit`/`preview`/搜索定位/错误退出（隐藏版本 `not_found`、越界 `offset` `out_of_range`、游标不匹配 `invalid_cursor`）；MCP `phase5_1` 验证同样动作与 schema 校验 | Core `phase5_1.rs::documents_tables_subtitles_locations_search_and_acl`；CLI `crates/shiori-cli/tests/phase5_1.rs`（2 项）；MCP `crates/shiori-mcp/tests/phase5_1.rs`（3 项） |
+| HTML/SVG | 含 `<script>`、`onclick`、外部链接与事件属性的合成 HTML 与 SVG；解析只保留静态文本/元素定位符（`h1`/`p`/`a` 文本、SVG `title`/`text`/`desc`），`content.preview` 的 `blocks`/文本摘要与 `units` 均不含 `evil`/`alert`/`onclick`/`https://`/`<script` | 主动内容隔离由 Core 清洗；CLI/MCP `phase5_1` 分别断言文本摘要/预览/结构化块不泄露脚本、事件或外部引用；`content.preview` 标记 `truncated` 且受 `max_chars` 约束 | Core `phase5_1.rs::documents...`；MCP/CLI `phase5_1` 的 `page.html`、`vector.svg` 断言 |
+| PDF、ZIP、opaque 与工具缺失 | 合成 PDF 1.4 两页（`AlphaKeyword`/`SharedTerm`）与 ZIP（`folder/note.txt` + 二进制条目）；本机 `pdftotext`/`unzip` 可用时 PDF 解析 2 页段落、搜索返回两页定位，ZIP 列出条目并索引文本条目，`content.preview` 返回 `document_text`/`archive_entries`；未知格式 `unknown.bin` 保存为 `opaque`，`parse_state = unsupported`、`capability.supported = false`，源字节仍可读取与导出 | 损坏/拒绝样本：加密 PDF → `encrypted_pdf`；PDF 1.2 → `unsupported_type`/`unsupported_format_version`；ZIP 路径穿越 → `zip_path_traversal`、符号链接 → `zip_unsafe_entry`、加密 → `encrypted_zip`、嵌套归档 → `nested_archive`、损坏字节 → `invalid_zip`、超高压缩比 → `content_limit_exceeded`；单包失败不影响同批成功项（`partial`）。工具缺失：CLI `phase5_1` 以空 `PATH` 启动 Core（`pdftotext`/`unzip` 探测为 `available=false`），PDF/ZIP 仍导入成功并可读源字节，`content.inspect` 返回 `parse_state = tool_missing`、`preview_state = tool_missing`、`warnings` 含 `tool_missing`；PDF `preview` 为空 `blocks`，ZIP `preview` 仍列出条目但文本条目无 `text`；MCP `phase5_1` 按 `which(pdftotext)`/`which(unzip)` 分支断言 `parsed` 或 `tool_missing` | Core `phase5_1.rs::pdf_zip_opaque_formats_limits_and_tool_missing`（本机工具存在走正常分支；核心分支另由工具缺失逻辑与 CLI 空 PATH 实测覆盖）；CLI `phase5_1::cli_content_tool_missing_degrades_pdf_import_and_inspect`；MCP `phase5_1::inspect_content_actions_formats_units_preview_and_errors` |
+| 非帧预览与备份/恢复边界 | 非帧文档 `previews.get` 返回 `unsupported_type`（`reason = unsupported_asset_class`、`preview_method = content.preview` 并附能力），`content.preview` 返回 `document_text`；帧包/PNG 帧继续走 `previews.get`，`content.preview` 返回 `unsupported` 且 `capability.preview_via = previews.get` | v18 备份负向校验（缺表/列/外键孤儿拒绝）、恢复到新库路径后内容派生清空，首次 `content.inspect` 按权威文件包懒重建（CSV 等）；索引重建修复缺失 profile/units 并重建检索文档 | Core `phase5_1.rs::detect_and_previews_capability_for_non_frame_and_atlas`、`schema_v18_migration_backup_restore_and_content_rebuild`；MCP `phase5_1` 非帧 `get_previews` 稳定错误断言与 `inspect_content preview unsupported` 断言 |
+
+### 关键测试证据
+
+| 项目 | 证据 | 覆盖 |
+|---|---|---|
+| 阶段 5.1 Core | `crates/shiori-core/tests/phase5_1.rs`（11 项） | v18 迁移/备份负向校验/恢复重建；图集 4 格式几何/序列/缺件/跨格式对比/旋转角度与 LibGDX index 序列/源包导出复验；Godot/Unity 解析/缺件/换版重解析与替换单源快照；文本/表格/字幕/HTML/SVG 定位、搜索多处定位、Unicode/大小写搜索、ACL 隐藏与错误形状；预览标题字段访问、表格预算、字幕过滤与 Unicode 搜索；PDF/ZIP/opaque 限制、损坏/加密/穿越/嵌套/不安全条目/临时 ZIP 清理与工具缺失分支；非帧检测与预览能力错误；内容预算逐级拒绝 |
+| 阶段 5.1 CLI | `crates/shiori-cli/tests/phase5_1.rs`（2 项） | 真实临时 Core/CLI：非 PNG manifest 导入 6 个文档；`content formats` 能力/工具输出；`inspect`（含/不含 units、错误）；`units` 分页/类型过滤/游标绑定；`read-unit` 字符范围/截断/越界/隐藏版本；`preview` 表格/字幕时间过滤/单单元/HTML/SVG 清洗；`search --filters` 格式过滤与 `content_locations`；`content.read` 非图片字节范围；空 `PATH` 下 PDF/ZIP `tool_missing` 降级且源文件可读 |
+| 阶段 5.1 MCP | `crates/shiori-mcp/tests/phase5_1.rs`（3 项） | 21 工具与 13/15/21 档位、`get_capabilities.visible_tools`、`inspect_content`/搜索格式过滤/facet schema；`inspect_content` 全部五动作正常结果与文本摘要、参数/动作/范围/游标/offset 错误；非帧 `get_previews` 保持 `unsupported_type` 不伪造预览；PDF/ZIP 按工具存在性断言；隐藏资产/受限访问下 `inspect`/`units`/`read_unit`/`preview` 统一 `not_found` 且不泄露，限制主体搜索只返回允许资产；`read_content` 非图片文档范围/全文 |
+| 21 工具双传输矩阵 | `crates/shiori-mcp/tests/http_transport.rs::http_and_stdio_21_tool_matrix_permissions_idempotency_revocation` | 三档 `tools/list` 13/15/21；21 个工具 stdio 与 HTTP 响应一致（含 `inspect_content`）、隐藏工具 `capability_required`、未知工具、撤销与 SSE 通知 |
+| 桌面白名单/薄包装 | `apps/desktop/src/core/methods.ts`、`src-tauri/src/lib.rs`、`api.ts`、`methods.test.ts` | `content.formats/inspect/units/read_unit/preview` 进入前后端一致白名单并有 `methods.test.ts` 用例；提供薄 API 包装（返回 `Params`），未新增 UI |
+
+### 自动验证结果
+
+| 项目 | 命令 | 实际结果 |
+|---|---|---|
+| 版本/契约/工具面/schema 对齐 | `node scripts/check-versions.mjs --json` | `ok: true`，37 项检查全部通过；应用版本 0.2.0；Core API v0.34、MCP v0.27、设计书 v0.23、实现计划 v0.25、本记录 v0.20；库 schema v18；MCP 工具 21 个（13/15/21） |
+| 格式检查 | `cargo fmt --all -- --check` | 通过（退出码 0） |
+| 静态检查 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过（退出码 0，无警告） |
+| 全量 workspace 测试 | `cargo test --workspace --locked` | 通过：453 项，0 失败（`shiori-api` 30；`shiori-cli` 28（单元 1；`analysis` 2、`approval` 1、`content` 4、`delivery` 1、`import_preview` 1、`lifecycle` 1、`metadata_admin` 1、`ops` 4、`phase4_1` 3、`phase4_2` 4、`phase4_3` 2、`phase5_1` 2、`search` 1）；`shiori-core` 291（单元 19；`analysis` 37、`approvals` 9、`content_stage3` 19、`export_delivery` 11、`frame_modes` 9、`hybrid_search` 17、`import_preview` 12、`metadata_stage2` 8、`ops` 18、`phase4_1` 15、`phase4_2` 18、`phase4_3` 18、`phase5_1` 11、`runtime` 10、`samples` 5、`search` 13、`search_1_3c_regression` 7、`semantic_long` 2、`storage` 33）；`shiori-desktop` 46；`shiori-mcp` 58（单元 1；`approval_tools` 1、`content_tools` 8、`end_to_end` 2、`export_tools` 1、`http_transport` 11、`library_autostart` 7、`metadata_tools` 5、`phase4_1` 3、`phase4_3` 3、`phase5_1` 3、`stdio` 5、`tools` 8））；doc-tests 0 |
+| 阶段 5.1 CLI 测试 | `cargo test -p shiori-cli --test phase5_1 --locked` | 2 项通过（见上） |
+| 阶段 5.1 MCP 测试 | `cargo test -p shiori-mcp --test phase5_1 --locked` | 3 项通过（见上） |
+| 前端测试与构建 | `pnpm --dir apps/desktop test`；`pnpm --dir apps/desktop build` | 135 项通过（新增阶段 5.1 白名单测试 1 项），0 失败；`vue-tsc --noEmit` 与 Vite 构建通过（仅 >500 kB chunk 提示） |
+| 桌面 Rust 测试 | `cargo test -p shiori-desktop --locked`（含于 workspace） | 46 项通过；白名单与 `methods.test.ts` 保持一致 |
+
+### 实测命令与待验证项
+
+- 本地复现命令：`cargo test -p shiori-core --test phase5_1 --locked`、`cargo test -p shiori-cli --test phase5_1 --locked`、`cargo test -p shiori-mcp --test phase5_1 --locked`、`cargo test --workspace --locked`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`node scripts/check-versions.mjs --json`、`pnpm --dir apps/desktop test`、`pnpm --dir apps/desktop build`。CLI 典型流程：写入非 PNG manifest → `shiori import plan/commit` → `shiori content formats` → `shiori content inspect --asset-id ID --include-units --json` → `shiori content units --asset-id ID --kind paragraph --limit 1 --json` → `shiori content read-unit --asset-id ID --unit-id U --offset 0 --max-chars 64 --json` → `shiori content preview --asset-id ID --time-ms 1500 --json` → `shiori search alpha --filters '{"format_id":"csv"}' --json`。
+- 本轮 Core/CLI/MCP 测试均使用真实临时库与真实 `shiori-core`/`shiori-cli`/`shiori-mcp` 进程（MCP 另起真实回环 HTTP 适配器进程）；工具版本来自本机 `pdftotext 26.12.0` 与 `unzip 6.00`，PDF/ZIP 工具缺失场景通过 CLI 测试以空 `PATH` 启动 Core 实测（同时验证 `available=false`、`tool_missing` 状态与源文件可读/条目列表保留）；未调用外部模型。
+- 未验证项沿用：Windows 原生运行与构建、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制、原生 GUI 交互与真实外部模型供应商仍未验证，不得以本地 Linux 自动测试结果替代；桌面端阶段 5.1 仅同步桥接白名单、薄 API 包装与白名单测试，未新增内容格式/单元 UI 页面，因此未执行新的桌面手工走查。纯文档族（非 HTML/SVG）的损坏/非法 UTF-8 解析失败样本与引擎描述损坏样本未单独构造，当前损坏/拒绝证据由 PDF/ZIP/opaque 与超限预算覆盖；后续格式族（5.2 视频/音频、5.3 模型/骨骼动画）尚未实现。
 
 ## 发布检查
 
@@ -651,6 +732,7 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.20 | 2026-12-23 | 阶段 5.1 实测验收记录：格式适配与内容定位（schema v18、Core API v0.34、MCP v0.27、设计书 v0.23、实现计划 v0.25）；MCP 工具面 20→21（新增只读 `inspect_content`，搜索格式过滤/`content_locations` 与 facet 格式字段，档位 13/15/21，双传输一致）、CLI `content formats/inspect/units/read-unit/preview` 与非 PNG 导入、桌面白名单/薄包装同步；格式能力矩阵（19 格式/7 类别、支持版本/解析器/本机工具 `pdftotext 26.12.0` 与 `unzip 6.00`）、各格式族正常/缺件/换版/损坏/工具缺失证据、Core `phase5_1` 11 项、CLI `phase5_1` 2 项、MCP `phase5_1` 3 项、workspace 453 项、前端 135 项与构建、桌面 Rust 46 项、版本检查 37 项、fmt/clippy 通过；MCP 能力矩阵新增 `inspect_content` 行与 21/13/15/21；同步设计书 v0.23、实现计划 v0.25、Core API v0.34、MCP v0.27；未验证项沿用并说明未新增格式 UI 与未单独构造的损坏样本。 |
 | v0.19 | 2026-12-23 | 阶段 4.3 实测验收记录：权利事实与独立读取访问控制能力、MCP 工具面 19→20（新增 `get_rights` 与搜索/facet 权利过滤、档位 12/14/20、双传输一致）、CLI `rights get/revise/backfill/revert` 与 `access-rule list/get/set/delete`、桌面白名单/薄包装同步；Core `phase4_3` 10 项、CLI `phase4_3` 2 项、MCP `phase4_3` 3 项、workspace 425 项、前端 134 项与构建、桌面 Rust 46 项、版本检查 37 项、fmt/clippy 通过；MCP 能力矩阵新增 `get_rights` 行与 20/12/14/20；同步设计书 v0.22、实现计划 v0.24、Core API v0.33、MCP v0.25；库 schema v17；未验证项沿用并说明未新增权利/访问 UI。 |
 | v0.18 | 2026-12-23 | 阶段 4.2 实测验收记录：Core `phase4_2` 18 项、Core `ops` 备份 v16 校验 1 项与 CLI `phase4_2` 4 项（提供方部署局部性/能力矩阵、切换预演/提交/激活/回滚、两代覆盖/费用、取消批次、冻结样本比较与错误路径）；新增/扩展 CLI `provider set`、`analysis capabilities`、`analysis switch`、`analysis index` 命令；workspace 410 项、版本检查 37 项、fmt/clippy 通过；MCP 工具面保持 19/11/13/19，桌面端新方法桥接未改；同步设计书 v0.21、实现计划 v0.23、Core API v0.32；库 schema v16；未验证项沿用。 |
 | v0.17 | 2026-12-23 | 阶段 4.1 实测验收记录：新增阶段 4.1 Core/CLI/MCP 测试证据（Core `phase4_1` 15 项、CLI `phase4_1` 3 项、MCP `phase4_1` 3 项，全部 workspace 387 项、前端 133 项与构建、桌面 Rust 46 项、版本检查 37 项、fmt/clippy）、MCP 能力矩阵新增 4 个只读工具与档位 11/13/19、候选引用模式与桌面白名单同步说明、待验证项；同步设计书 v0.20、实现计划 v0.22、Core API v0.31、MCP v0.23；库 schema v15。 |

@@ -201,7 +201,7 @@ fn stdio_library_starts_detached_core_reuses_it_and_accepts_cli_flag() {
     let init = client.initialize();
     assert!(init.get("error").is_none(), "initialize failed: {init}");
     let listed = client.request("tools/list", json!({}));
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 13);
     assert_eq!(client.close_and_wait().code(), Some(0));
     assert!(!token_cache_files(&state_root).is_empty());
 
@@ -412,7 +412,7 @@ fn library_mode_custom_runtime_override_and_mismatch_hint() {
     let init = client.initialize();
     assert!(init.get("error").is_none(), "initialize failed: {init}");
     let listed = client.request("tools/list", json!({}));
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 13);
     let _ = client.close_and_wait();
 
     // Without the override library mode only probes the default runtime, hits

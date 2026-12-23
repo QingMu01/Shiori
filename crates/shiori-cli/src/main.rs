@@ -32,35 +32,38 @@ use shiori_api::{
     CandidatesGetParams, CandidatesListParams, CandidatesPreviewParams, CandidatesPreviewResult,
     CandidatesUpdateMetadataParams, CandidatesUpdateParams, CapabilityTier, ClientError,
     CollectionOperation, CollectionOperationKind, CollectionsListParams, CollectionsListResult,
-    CollectionsUpdateParams, CollectionsUpdateResult, ControlledTermSetParams,
-    CreateUploadSessionParams, DeliveriesGetParams, DeliveriesListParams, DeliveryStatus,
-    DeliverySummary, DeliveryView, DetectFrameStructureParams, DetectFrameStructureResult,
-    DiagnoseJobsParams, ExportSubmitResult, FieldPolicyMode, FieldPolicySetParams, FileSpec,
-    FindSimilarGranularity, FindSimilarParams, FindSimilarReference, FindSimilarResult,
-    FrameStructureCandidateSource, FrameStructureDiff, FrameStructureMode, FrameStructureSpec,
-    FrameStructureSummary, GetAnalysisPolicyParams, GetFieldPolicyParams, GetJobParams,
-    ImportCommitParams, ImportCommitResult, ImportManifest, ImportPlanParams, ImportPlanResult,
-    ImportPreviewOptions, IndexHeadView, IssueSessionParams, JobCancelResult, JobDiagnoseResult,
-    JobKind, JobResult, JobStatus, JobView, JobsListParams, JobsListResult, LifecycleBatchParams,
-    LifecycleBatchResult, LifecycleItemRequest, LifecycleItemStatus, LifecycleState,
-    ListUploadSessionsParams, MachineSuggestions, MetadataUpdateMode, MoveAssetItem,
-    MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult, Placement, PlannedVersion,
-    PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams, PreviewReadResult,
-    PreviewsGetParams, PrincipalKind, PrincipalRef, PurgeBatchResult, PurgeItemStatus,
-    PurgeRetentionItem, PurgeRetentionParams, RebuildIndexParams, RebuildIndexResult,
-    RebuildIndexScope, RefreshSessionParams, RemoveAnalysisProviderParams, RemoveImportRootParams,
-    ReplaceContentParams, ReplaceContentResult, RestoreResult, RestoreVersionParams,
-    RestoreVersionResult, RestoreVersionStatus, RetentionPolicy, RevertMetadataItem,
-    RevertMetadataParams, ReviewItemStatus, ReviewMetadataItem, ReviewMetadataParams,
-    RevokeSessionParams, RightsField, RightsFieldUpdate, RightsGetParams, RightsHistoryEntry,
-    RightsSource, RightsView, SaveAsSubmitResult, SearchFilters, SearchPreviewRequest,
-    SessionListParams, SessionStatus, SetAnalysisProviderParams, SetAnalysisSettingsParams,
-    SetFrameStructureParams, SetFrameStructureResult, SetFrameStructureStatus,
-    SetRetentionPolicyParams, SetTierParams, TagPromotionListParams, TagPromotionListResult,
-    TagPromotionPolicy, TagPromotionRevertParams, TagPromotionRevertResult, TagPromotionSetParams,
-    TaskKind, UpdateMetadataItem, UpdateMetadataParams, UpdateMetadataResult, UploadCancelParams,
-    UploadPutParams, UploadPutResult, UploadSealParams, UploadSessionInfo, UploadSessionStatus,
-    VersionOrigin, VersionView,
+    CollectionsUpdateParams, CollectionsUpdateResult, ContentCapabilityView, ContentFormatsResult,
+    ContentInspectParams, ContentInspectResult, ContentParseState, ContentPreviewKind,
+    ContentPreviewParams, ContentPreviewResult, ContentPreviewState, ContentProfileView,
+    ContentReadUnitParams, ContentReadUnitResult, ContentToolView, ContentUnitView,
+    ContentUnitsPage, ContentUnitsParams, ControlledTermSetParams, CreateUploadSessionParams,
+    DeliveriesGetParams, DeliveriesListParams, DeliveryStatus, DeliverySummary, DeliveryView,
+    DetectFrameStructureParams, DetectFrameStructureResult, DiagnoseJobsParams, ExportSubmitResult,
+    FieldPolicyMode, FieldPolicySetParams, FileSpec, FindSimilarGranularity, FindSimilarParams,
+    FindSimilarReference, FindSimilarResult, FrameStructureCandidateSource, FrameStructureDiff,
+    FrameStructureMode, FrameStructureSpec, FrameStructureSummary, GetAnalysisPolicyParams,
+    GetFieldPolicyParams, GetJobParams, ImportCommitParams, ImportCommitResult, ImportManifest,
+    ImportPlanParams, ImportPlanResult, ImportPreviewOptions, IndexHeadView, IssueSessionParams,
+    JobCancelResult, JobDiagnoseResult, JobKind, JobResult, JobStatus, JobView, JobsListParams,
+    JobsListResult, LifecycleBatchParams, LifecycleBatchResult, LifecycleItemRequest,
+    LifecycleItemStatus, LifecycleState, ListUploadSessionsParams, MachineSuggestions,
+    MetadataUpdateMode, MoveAssetItem, MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult,
+    Placement, PlannedVersion, PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams,
+    PreviewReadResult, PreviewsGetParams, PrincipalKind, PrincipalRef, PurgeBatchResult,
+    PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams, RebuildIndexParams,
+    RebuildIndexResult, RebuildIndexScope, RefreshSessionParams, RemoveAnalysisProviderParams,
+    RemoveImportRootParams, ReplaceContentParams, ReplaceContentResult, RestoreResult,
+    RestoreVersionParams, RestoreVersionResult, RestoreVersionStatus, RetentionPolicy,
+    RevertMetadataItem, RevertMetadataParams, ReviewItemStatus, ReviewMetadataItem,
+    ReviewMetadataParams, RevokeSessionParams, RightsField, RightsFieldUpdate, RightsGetParams,
+    RightsHistoryEntry, RightsSource, RightsView, SaveAsSubmitResult, SearchFilters,
+    SearchPreviewRequest, SessionListParams, SessionStatus, SetAnalysisProviderParams,
+    SetAnalysisSettingsParams, SetFrameStructureParams, SetFrameStructureResult,
+    SetFrameStructureStatus, SetRetentionPolicyParams, SetTierParams, TagPromotionListParams,
+    TagPromotionListResult, TagPromotionPolicy, TagPromotionRevertParams, TagPromotionRevertResult,
+    TagPromotionSetParams, TaskKind, UpdateMetadataItem, UpdateMetadataParams,
+    UpdateMetadataResult, UploadCancelParams, UploadPutParams, UploadPutResult, UploadSealParams,
+    UploadSessionInfo, UploadSessionStatus, VersionOrigin, VersionView,
 };
 
 #[derive(Parser)]
@@ -120,6 +123,11 @@ enum Commands {
     Preview {
         #[command(subcommand)]
         command: PreviewCommands,
+    },
+    /// Inspect content formats, units and controlled previews
+    Content {
+        #[command(subcommand)]
+        command: ContentCommands,
     },
     /// Query the current channel capabilities
     Capabilities,
@@ -846,7 +854,7 @@ enum ExportCommands {
 
 #[derive(Subcommand)]
 enum ImportCommands {
-    /// Validate a manifest, render draft previews and create an import draft
+    /// Validate a manifest (PNG frame packages or non-PNG file packages), render draft previews and create an import draft
     Plan {
         #[arg(
             long,
@@ -1543,6 +1551,68 @@ enum PreviewCommands {
     },
 }
 
+#[derive(Subcommand)]
+enum ContentCommands {
+    /// List supported content formats, asset classes and external tool availability
+    Formats,
+    /// Inspect one asset's content format profile, capability and optional units
+    Inspect {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        version_id: Option<String>,
+        #[arg(long)]
+        include_units: bool,
+        #[arg(long)]
+        units_limit: Option<u32>,
+        #[arg(long)]
+        units_cursor: Option<String>,
+    },
+    /// List paginated content units with stable locators
+    Units {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        version_id: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Read a character range of one content unit
+    ReadUnit {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        version_id: Option<String>,
+        #[arg(long)]
+        unit_id: String,
+        #[arg(long)]
+        offset: Option<u32>,
+        #[arg(long)]
+        max_chars: Option<u32>,
+    },
+    /// Render a controlled content preview (document text, table, subtitles or archive entries)
+    Preview {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        version_id: Option<String>,
+        #[arg(long)]
+        unit_id: Option<String>,
+        #[arg(long)]
+        page: Option<u32>,
+        #[arg(long)]
+        time_ms: Option<u32>,
+        #[arg(long)]
+        max_chars: Option<u32>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+}
+
 struct CliError {
     message: String,
     exit_code: u8,
@@ -1767,6 +1837,7 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
                 cmd_preview_read(&runtime_dir, cli.json, preview_id, output)
             }
         },
+        Commands::Content { command } => cmd_content(&runtime_dir, cli.json, command),
         Commands::Session { command } => match command {
             SessionCommands::Issue {
                 subject,
@@ -2663,6 +2734,11 @@ fn asset_class_name(class: AssetClass) -> &'static str {
     match class {
         AssetClass::StaticImage => "static_image",
         AssetClass::FrameSequence => "frame_sequence",
+        AssetClass::Document => "document",
+        AssetClass::TimedMedia => "timed_media",
+        AssetClass::Model => "model",
+        AssetClass::Bundle => "bundle",
+        AssetClass::Opaque => "opaque",
     }
 }
 
@@ -3299,6 +3375,513 @@ fn preview_manifest_human(manifest: &PreviewManifest) {
             frame.preview_rect.height
         );
     }
+}
+
+fn content_parse_state_name(state: ContentParseState) -> &'static str {
+    state.as_str()
+}
+
+fn content_preview_state_name(state: ContentPreviewState) -> &'static str {
+    state.as_str()
+}
+
+fn content_preview_kind_name(kind: ContentPreviewKind) -> &'static str {
+    match kind {
+        ContentPreviewKind::DocumentText => "document_text",
+        ContentPreviewKind::Table => "table",
+        ContentPreviewKind::Subtitles => "subtitles",
+        ContentPreviewKind::ArchiveEntries => "archive_entries",
+        ContentPreviewKind::Unsupported => "unsupported",
+    }
+}
+
+fn content_compact_json(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+}
+
+fn content_single_line(text: &str) -> String {
+    text.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+fn content_file_role_name(role: shiori_api::FileRole) -> &'static str {
+    match role {
+        shiori_api::FileRole::Primary => "primary",
+        shiori_api::FileRole::Attachment => "attachment",
+        shiori_api::FileRole::AtlasMetadata => "atlas_metadata",
+        shiori_api::FileRole::Texture => "texture",
+        shiori_api::FileRole::Skeleton => "skeleton",
+        shiori_api::FileRole::Other => "other",
+        shiori_api::FileRole::Manifest => "manifest",
+        shiori_api::FileRole::Subtitle => "subtitle",
+        shiori_api::FileRole::Model => "model",
+        shiori_api::FileRole::Material => "material",
+        shiori_api::FileRole::Animation => "animation",
+        shiori_api::FileRole::Motion => "motion",
+        shiori_api::FileRole::Expression => "expression",
+    }
+}
+
+fn content_tool_text(tool: &ContentToolView) -> String {
+    let mut text = format!(
+        "{} required={} available={}",
+        tool.id, tool.required, tool.available
+    );
+    if let Some(version) = &tool.version {
+        text.push_str(&format!(" version={version}"));
+    }
+    text
+}
+
+fn content_tools_text(tools: &[ContentToolView]) -> String {
+    if tools.is_empty() {
+        return "-".to_string();
+    }
+    tools
+        .iter()
+        .map(content_tool_text)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn content_capability_text(capability: &ContentCapabilityView) -> String {
+    format!(
+        "supported={} asset_class={} format_id={} format_version={} subtype={} parse_state={} preview_state={} supported_versions=[{}] preview_via={} tools=[{}] limitations=[{}] message={}",
+        capability.supported,
+        asset_class_name(capability.asset_class),
+        capability.format_id,
+        capability.format_version.as_deref().unwrap_or("-"),
+        capability.subtype.as_deref().unwrap_or("-"),
+        content_parse_state_name(capability.parse_state),
+        content_preview_state_name(capability.preview_state),
+        capability.supported_versions.join(","),
+        capability.preview_via.as_deref().unwrap_or("-"),
+        content_tools_text(&capability.tools),
+        capability.limitations.join("; "),
+        capability.message
+    )
+}
+
+fn content_profile_lines(profile: &ContentProfileView) -> Vec<String> {
+    let mut lines = vec![
+        format!("  format_id: {}", profile.format_id),
+        format!(
+            "  format_version: {}",
+            profile.format_version.as_deref().unwrap_or("-")
+        ),
+        format!("  subtype: {}", profile.subtype.as_deref().unwrap_or("-")),
+        format!("  parser: {}@{}", profile.parser_id, profile.parser_version),
+        format!(
+            "  parse_state: {}",
+            content_parse_state_name(profile.parse_state)
+        ),
+        format!(
+            "  preview_state: {}",
+            content_preview_state_name(profile.preview_state)
+        ),
+        format!(
+            "  statistics: {}",
+            content_compact_json(&profile.statistics)
+        ),
+        format!(
+            "  warnings: {}",
+            if profile.warnings.is_empty() {
+                "-".to_string()
+            } else {
+                profile
+                    .warnings
+                    .iter()
+                    .map(|warning| warning.code.clone())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+        ),
+        format!("  tools: {}", content_tools_text(&profile.tools)),
+    ];
+    if profile.dependencies.is_empty() {
+        lines.push("  dependencies: -".to_string());
+    } else {
+        for dependency in &profile.dependencies {
+            let mut line = format!(
+                "  dependency: kind={} path={} present={}",
+                dependency.kind, dependency.path, dependency.present
+            );
+            if let Some(role) = dependency.file_role {
+                line.push_str(&format!(" file_role={}", content_file_role_name(role)));
+            }
+            if dependency.file_ordinal != 0 {
+                line.push_str(&format!(" file_ordinal={}", dependency.file_ordinal));
+            }
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+fn content_unit_line(index: usize, unit: &ContentUnitView) -> String {
+    let mut line = format!(
+        "[{index}] unit_id={} kind={} order_index={} file_role={} text_length={} locator={}",
+        unit.unit_id,
+        unit.kind,
+        unit.order_index,
+        content_file_role_name(unit.file_role),
+        unit.text_length,
+        content_compact_json(&unit.locator)
+    );
+    if unit.ordinal != 0 {
+        line.push_str(&format!(" ordinal={}", unit.ordinal));
+    }
+    if let Some(relative_path) = &unit.relative_path {
+        line.push_str(&format!(" relative_path={relative_path}"));
+    }
+    if let Some(preview) = &unit.text_preview {
+        line.push_str(&format!(" text_preview={}", content_single_line(preview)));
+    }
+    if let Some(text_sha256) = &unit.text_sha256 {
+        line.push_str(&format!(" text_sha256={text_sha256}"));
+    }
+    line
+}
+
+fn print_content_units_page(page: &ContentUnitsPage) {
+    println!("Asset: {}", page.asset_id);
+    println!("Version: {}", page.version_id);
+    println!(
+        "Units: total={} returned={} has_more={} next_cursor={}",
+        page.total,
+        page.items.len(),
+        page.has_more,
+        page.next_cursor.as_deref().unwrap_or("-")
+    );
+    for (index, unit) in page.items.iter().enumerate() {
+        println!("{}", content_unit_line(index, unit));
+    }
+}
+
+fn print_content_formats_human(result: &ContentFormatsResult) {
+    println!("Formats: {}", result.formats.len());
+    for format in &result.formats {
+        println!(
+            "  format_id={} display_name=\"{}\" class={} subtype={} supported_versions=[{}] extensions=[{}] mime_types=[{}]",
+            format.format_id,
+            content_single_line(&format.display_name),
+            asset_class_name(format.asset_class),
+            format.subtype.as_deref().unwrap_or("-"),
+            format.supported_versions.join(","),
+            format.extensions.join(","),
+            format.mime_types.join(",")
+        );
+        println!(
+            "    parser={}@{} capabilities=parse:{},preview:{},frames:{},locations:{},export_source:{} tools=[{}] limitations=[{}]",
+            format.parser.id,
+            format.parser.version,
+            format.capabilities.parse,
+            format.capabilities.preview,
+            format.capabilities.frames,
+            format.capabilities.locations,
+            format.capabilities.export_source,
+            content_tools_text(&format.tools),
+            format.limitations.join("; ")
+        );
+    }
+    println!("Asset classes: {}", result.asset_classes.len());
+    for class in &result.asset_classes {
+        println!(
+            "  class_id={} label=\"{}\" supported={} frame_based={} formats=[{}] description=\"{}\"",
+            class.class_id,
+            content_single_line(&class.label),
+            class.supported,
+            class.frame_based,
+            class.formats.join(","),
+            content_single_line(&class.description)
+        );
+    }
+}
+
+fn print_content_inspect_human(result: &ContentInspectResult) {
+    println!("Asset: {}", result.asset_id);
+    println!("Version: {}", result.version_id);
+    println!(
+        "Capability: {}",
+        content_capability_text(&result.capability)
+    );
+    println!("Profile:");
+    for line in content_profile_lines(&result.profile) {
+        println!("{line}");
+    }
+    println!(
+        "Units summary: total={} text_units={} kinds={}",
+        result.units_summary.total,
+        result.units_summary.text_units,
+        if result.units_summary.kinds.is_empty() {
+            "-".to_string()
+        } else {
+            result
+                .units_summary
+                .kinds
+                .iter()
+                .map(|(kind, count)| format!("{kind}:{count}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    );
+    if let Some(page) = &result.units {
+        print_content_units_page(page);
+    }
+}
+
+fn print_content_read_unit_human(result: &ContentReadUnitResult) {
+    println!("Asset: {}", result.asset_id);
+    println!("Version: {}", result.version_id);
+    println!("Unit: {} kind={}", result.unit_id, result.kind);
+    println!("Locator: {}", content_compact_json(&result.locator));
+    print!("File: role={}", content_file_role_name(result.file_role));
+    if result.ordinal != 0 {
+        print!(" ordinal={}", result.ordinal);
+    }
+    if let Some(relative_path) = &result.relative_path {
+        print!(" relative_path={relative_path}");
+    }
+    println!();
+    println!(
+        "Range: offset={} chars_returned={} total_chars={} truncated={} sha256={}",
+        result.offset,
+        result.chars_returned,
+        result.total_chars,
+        result.truncated,
+        result.text_sha256.as_deref().unwrap_or("-")
+    );
+    println!("Text:");
+    println!("{}", result.text);
+}
+
+fn print_content_preview_human(result: &ContentPreviewResult) {
+    println!("Asset: {}", result.asset_id);
+    println!("Version: {}", result.version_id);
+    println!(
+        "Format: {} subtype={} parse_state={} preview_state={} kind={} title={} truncated={}",
+        result.format_id,
+        result.subtype.as_deref().unwrap_or("-"),
+        content_parse_state_name(result.parse_state),
+        content_preview_state_name(result.preview_state),
+        content_preview_kind_name(result.kind),
+        result
+            .title
+            .as_deref()
+            .map(content_single_line)
+            .unwrap_or_else(|| "-".to_string()),
+        result.truncated
+    );
+    println!(
+        "Warnings: {}",
+        if result.warnings.is_empty() {
+            "-".to_string()
+        } else {
+            result
+                .warnings
+                .iter()
+                .map(|warning| warning.code.clone())
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    );
+    println!(
+        "Capability: {}",
+        content_capability_text(&result.capability)
+    );
+    if let Some(text) = &result.text {
+        println!("Text: {}", content_single_line(text));
+    }
+    println!("Blocks: {}", result.blocks.len());
+    for (index, block) in result.blocks.iter().enumerate() {
+        let mut line = format!(
+            "  [{index}] kind={} locator={} text={}",
+            block.kind,
+            content_compact_json(&block.locator),
+            content_single_line(&block.text)
+        );
+        if let Some(unit_id) = &block.unit_id {
+            line.push_str(&format!(" unit_id={unit_id}"));
+        }
+        if let Some(page) = block.page {
+            line.push_str(&format!(" page={page}"));
+        }
+        println!("{line}");
+    }
+    println!("Sheets: {}", result.sheets.len());
+    for (index, sheet) in result.sheets.iter().enumerate() {
+        println!(
+            "  [{index}] name={} columns={} rows={} truncated={}",
+            content_single_line(&sheet.name),
+            sheet.columns,
+            sheet.rows.len(),
+            sheet.truncated
+        );
+        for (row_index, row) in sheet.rows.iter().enumerate() {
+            println!(
+                "    row[{row_index}]: {}",
+                row.iter()
+                    .map(|cell| content_single_line(cell))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+        }
+    }
+    println!("Cues: {}", result.cues.len());
+    for (index, cue) in result.cues.iter().enumerate() {
+        let mut line = format!(
+            "  [{index}] start_ms={} end_ms={} locator={} text={}",
+            cue.start_ms,
+            cue.end_ms,
+            content_compact_json(&cue.locator),
+            content_single_line(&cue.text)
+        );
+        if let Some(unit_id) = &cue.unit_id {
+            line.push_str(&format!(" unit_id={unit_id}"));
+        }
+        println!("{line}");
+    }
+    println!("Entries: {}", result.entries.len());
+    for (index, entry) in result.entries.iter().enumerate() {
+        let mut line = format!(
+            "  [{index}] path={} directory={} size_bytes={}",
+            content_single_line(&entry.path),
+            entry.directory,
+            entry.size_bytes
+        );
+        if let Some(compressed_size) = entry.compressed_size {
+            line.push_str(&format!(" compressed_size={compressed_size}"));
+        }
+        if let Some(compression) = &entry.compression {
+            line.push_str(&format!(" compression={compression}"));
+        }
+        if let Some(text) = &entry.text {
+            line.push_str(&format!(" text={}", content_single_line(text)));
+        }
+        println!("{line}");
+    }
+}
+
+fn cmd_content(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: ContentCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        ContentCommands::Formats => {
+            let result = client
+                .content_formats()
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_content_formats_human(&result);
+            }
+        }
+        ContentCommands::Inspect {
+            asset_id,
+            version_id,
+            include_units,
+            units_limit,
+            units_cursor,
+        } => {
+            let result = client
+                .content_inspect(&ContentInspectParams {
+                    asset_id,
+                    version_id,
+                    include_units: include_units.then_some(true),
+                    units_limit,
+                    units_cursor,
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_content_inspect_human(&result);
+            }
+        }
+        ContentCommands::Units {
+            asset_id,
+            version_id,
+            kind,
+            limit,
+            cursor,
+        } => {
+            let result = client
+                .content_units(&ContentUnitsParams {
+                    asset_id,
+                    version_id,
+                    kind,
+                    limit,
+                    cursor,
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_content_units_page(&result);
+            }
+        }
+        ContentCommands::ReadUnit {
+            asset_id,
+            version_id,
+            unit_id,
+            offset,
+            max_chars,
+        } => {
+            let result = client
+                .content_read_unit(&ContentReadUnitParams {
+                    asset_id,
+                    version_id,
+                    unit_id,
+                    offset,
+                    max_chars,
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_content_read_unit_human(&result);
+            }
+        }
+        ContentCommands::Preview {
+            asset_id,
+            version_id,
+            unit_id,
+            page,
+            time_ms,
+            max_chars,
+            limit,
+        } => {
+            let result = client
+                .content_preview(&ContentPreviewParams {
+                    asset_id,
+                    version_id,
+                    unit_id,
+                    page,
+                    time_ms,
+                    max_chars,
+                    limit,
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_content_preview_human(&result);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cmd_preview_get(
@@ -4903,6 +5486,25 @@ fn cmd_search(runtime_dir: &Path, json_output: bool, args: SearchArgs) -> Result
         if let Some(preview) = &card.preview_ref {
             println!("     preview: {}", preview.preview_id);
         }
+        if let Some(locations) = &card.content_locations {
+            for location in locations {
+                let mut line = format!(
+                    "     content_location: unit_id={} kind={} locator={} snippet={} file_role={}",
+                    location.unit_id,
+                    location.kind,
+                    content_compact_json(&location.locator),
+                    content_single_line(&location.snippet),
+                    content_file_role_name(location.file_role)
+                );
+                if location.ordinal != 0 {
+                    line.push_str(&format!(" ordinal={}", location.ordinal));
+                }
+                if let Some(relative_path) = &location.relative_path {
+                    line.push_str(&format!(" relative_path={relative_path}"));
+                }
+                println!("{line}");
+            }
+        }
     }
     for suggestion in &result.suggestions {
         println!("Suggestion: {suggestion}");
@@ -6039,6 +6641,7 @@ fn frame_structure_mode_name(mode: FrameStructureMode) -> &'static str {
         FrameStructureMode::Grid => "grid",
         FrameStructureMode::Explicit => "explicit",
         FrameStructureMode::Files => "files",
+        FrameStructureMode::None => "none",
     }
 }
 

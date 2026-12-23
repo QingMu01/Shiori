@@ -61,7 +61,13 @@ impl CoreState {
             event_seq: Some(event_seq),
             index_generation,
             derived_paused,
-            supported_asset_classes: vec![AssetClass::StaticImage, AssetClass::FrameSequence],
+            supported_asset_classes: vec![
+                AssetClass::StaticImage,
+                AssetClass::FrameSequence,
+                AssetClass::Document,
+                AssetClass::Bundle,
+                AssetClass::Opaque,
+            ],
             supported_preview_kinds: vec![
                 PreviewKind::Frame,
                 PreviewKind::ContactSheet,

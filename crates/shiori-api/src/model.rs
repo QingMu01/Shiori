@@ -14,6 +14,11 @@ use serde_json::Value;
 pub enum AssetClass {
     StaticImage,
     FrameSequence,
+    Document,
+    TimedMedia,
+    Model,
+    Bundle,
+    Opaque,
 }
 
 /// FrameMap modes.
@@ -24,6 +29,9 @@ pub enum FrameStructureMode {
     Grid,
     Explicit,
     Files,
+    /// Non-frame assets (documents, bundles, opaque content, ...): an empty
+    /// FrameMap with zero slots and no sequences.
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -42,6 +50,13 @@ pub enum FileRole {
     Texture,
     Skeleton,
     Other,
+    Manifest,
+    Subtitle,
+    Model,
+    Material,
+    Animation,
+    Motion,
+    Expression,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -225,6 +240,10 @@ pub struct FileRefView {
     pub mime: String,
     pub blob_sha256: String,
     pub size_bytes: u64,
+    /// Package-relative path of this file inside the version package. New
+    /// versions populate it; old rows may omit it and fall back to `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
     /// Per-file technical facts. New versions populate this for every file
     /// ref; old versions omit it and fall back to the version-level facts.
     #[serde(default, skip_serializing_if = "Option::is_none")]

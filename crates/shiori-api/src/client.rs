@@ -659,6 +659,38 @@ impl ApiClient {
         self.call("content.read", params)
     }
 
+    pub fn content_formats(&mut self) -> Result<ContentFormatsResult, ClientError> {
+        self.call("content.formats", &EmptyParams::default())
+    }
+
+    pub fn content_inspect(
+        &mut self,
+        params: &ContentInspectParams,
+    ) -> Result<ContentInspectResult, ClientError> {
+        self.call("content.inspect", params)
+    }
+
+    pub fn content_units(
+        &mut self,
+        params: &ContentUnitsParams,
+    ) -> Result<ContentUnitsPage, ClientError> {
+        self.call("content.units", params)
+    }
+
+    pub fn content_read_unit(
+        &mut self,
+        params: &ContentReadUnitParams,
+    ) -> Result<ContentReadUnitResult, ClientError> {
+        self.call("content.read_unit", params)
+    }
+
+    pub fn content_preview(
+        &mut self,
+        params: &ContentPreviewParams,
+    ) -> Result<ContentPreviewResult, ClientError> {
+        self.call("content.preview", params)
+    }
+
     pub fn jobs_get(&mut self, params: &GetJobParams) -> Result<JobView, ClientError> {
         self.call("jobs.get", params)
     }

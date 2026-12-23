@@ -77,12 +77,18 @@ pub fn compute_version_parts(
             .ok_or_else(|| internal("version references a missing source file"))
     };
 
+    let package_mode = is_package_version(version);
     let source_files = version
         .file_refs
         .iter()
         .map(|file_ref| {
-            let file = find_file(file_ref.role, file_ref.ordinal)?;
             let facts = preview::file_ref_facts(version, file_ref);
+            let (fallback_width, fallback_height) = if facts.is_none() {
+                let file = find_file(file_ref.role, file_ref.ordinal)?;
+                (file.info.width, file.info.height)
+            } else {
+                (0, 0)
+            };
             Ok(ExportManifestSourceFile {
                 role: file_ref.role,
                 ordinal: file_ref.ordinal,
@@ -92,10 +98,20 @@ pub fn compute_version_parts(
                 size_bytes: file_ref.size_bytes,
                 source_width: facts
                     .map(|facts| facts.source_width)
-                    .unwrap_or(file.info.width),
+                    .unwrap_or(fallback_width),
                 source_height: facts
                     .map(|facts| facts.source_height)
-                    .unwrap_or(file.info.height),
+                    .unwrap_or(fallback_height),
+                relative_path: if package_mode {
+                    Some(
+                        file_ref
+                            .relative_path
+                            .clone()
+                            .unwrap_or_else(|| file_ref.name.clone()),
+                    )
+                } else {
+                    None
+                },
             })
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
@@ -606,6 +622,45 @@ pub fn frame_output_path(item_index: u32, output_index: u32, output_count: u32) 
 /// Output path for one source file in `source_files` mode.
 pub fn source_output_path(item_index: u32, file_ref_index: u32) -> String {
     format!("items/{item_index:04}/source/file-{file_ref_index:04}.png")
+}
+
+/// True when the version is a non-PNG package or carries multiple files with
+/// non-image roles; package exports copy files preserving relative paths.
+pub fn is_package_version(version: &VersionRow) -> bool {
+    version
+        .file_refs
+        .iter()
+        .any(|file_ref| file_ref.mime != "image/png")
+}
+
+/// Relative output path for a package (`source_files`) export: preserves the
+/// package-relative path under `items/<index>/source/`.
+pub fn package_output_path(item_index: u32, relative_path: &str) -> Result<String, ApiError> {
+    let normalized = crate::content::normalize_reference(relative_path).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::Internal,
+            "invalid package relative path for export",
+        )
+    })?;
+    if normalized
+        .split('/')
+        .any(|segment| segment == ".." || segment.is_empty())
+    {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "invalid package relative path for export",
+        ));
+    }
+    Ok(format!("items/{item_index:04}/source/{normalized}"))
+}
+
+pub fn package_processor(params: Value) -> ExportManifestProcessor {
+    ExportManifestProcessor {
+        id: "shiori-export-package".to_string(),
+        version: "1".to_string(),
+        params,
+        tools: None,
+    }
 }
 
 pub fn processor_ref() -> shiori_api::ProcessorRef {

@@ -26,8 +26,10 @@ fn search_filters_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-            "asset_class": { "type": "string", "enum": ["static_image", "frame_sequence"] },
+            "asset_class": { "type": "string", "enum": ["static_image", "frame_sequence", "document", "timed_media", "model", "bundle", "opaque"] },
             "mime": { "type": "string" },
+            "format_id": { "type": "string", "minLength": 1 },
+            "format_subtype": { "type": "string", "minLength": 1 },
             "width": { "type": "integer", "minimum": 1 },
             "height": { "type": "integer", "minimum": 1 },
             "cell_size": {
@@ -41,7 +43,7 @@ fn search_filters_schema() -> Value {
             },
             "transparent": { "type": "boolean" },
             "has_alpha_channel": { "type": "boolean" },
-            "frame_structure_mode": { "type": "string", "enum": ["single", "grid", "explicit", "files"] },
+            "frame_structure_mode": { "type": "string", "enum": ["single", "grid", "explicit", "files", "none"] },
             "slot_count": { "type": "integer", "minimum": 1 },
             "playback_frame_count": { "type": "integer", "minimum": 1 },
             "fps": { "type": "number", "exclusiveMinimum": 0 },
@@ -226,7 +228,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "properties": {
                     "asset_id": { "type": "string" },
                     "version_id": { "type": "string" },
-                    "file_role": { "type": "string", "enum": ["primary", "attachment", "atlas_metadata", "texture", "skeleton", "other"] },
+                    "file_role": { "type": "string", "enum": ["primary", "attachment", "atlas_metadata", "texture", "skeleton", "other", "manifest", "subtitle", "model", "material", "animation", "motion", "expression"] },
                     "ordinal": { "type": "integer", "minimum": 0 },
                     "offset": { "type": "integer", "minimum": 0 },
                     "max_bytes": { "type": "integer", "minimum": 1, "maximum": 16777216 }
@@ -251,6 +253,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                                 "asset_class", "mime", "frame_structure_mode", "transparent",
                                 "has_alpha_channel", "slot_count", "playback_frame_count",
                                 "fps", "loop", "tags", "series", "collection", "completeness",
+                                "format_id", "format_subtype",
                                 "rights_status", "rights_review_status", "rights_license_scope",
                                 "rights_responsible_party"
                             ]
@@ -691,6 +694,35 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     "include_history": { "type": "boolean" }
                 },
                 "required": ["asset_id"]
+            }),
+        },
+        ToolDef {
+            name: "inspect_content",
+            description: "Inspect content format capabilities, parsed profiles, locatable text units and controlled document previews.",
+            min_tier: CapabilityTier::ReadOnly,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["formats", "inspect", "units", "read_unit", "preview"]
+                    },
+                    "asset_id": { "type": "string" },
+                    "version_id": { "type": "string" },
+                    "include_units": { "type": "boolean" },
+                    "units_limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "units_cursor": { "type": "string" },
+                    "kind": { "type": "string", "minLength": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "cursor": { "type": "string" },
+                    "unit_id": { "type": "string" },
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "max_chars": { "type": "integer", "minimum": 1, "maximum": 65536 },
+                    "page": { "type": "integer", "minimum": 1 },
+                    "time_ms": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["action"]
             }),
         },
     ]
@@ -1422,6 +1454,71 @@ fn validate_replace_asset_content(arguments: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn validate_inspect_content(arguments: &Value) -> Result<(), ApiError> {
+    let Some(object) = arguments.as_object() else {
+        return Ok(());
+    };
+    let Some(action) = object.get("action").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let allowed: &[&str] = match action {
+        "formats" => &["action"],
+        "inspect" => &[
+            "action",
+            "asset_id",
+            "version_id",
+            "include_units",
+            "units_limit",
+            "units_cursor",
+        ],
+        "units" => &[
+            "action",
+            "asset_id",
+            "version_id",
+            "kind",
+            "limit",
+            "cursor",
+        ],
+        "read_unit" => &[
+            "action",
+            "asset_id",
+            "version_id",
+            "unit_id",
+            "offset",
+            "max_chars",
+        ],
+        "preview" => &[
+            "action",
+            "asset_id",
+            "version_id",
+            "unit_id",
+            "page",
+            "time_ms",
+            "max_chars",
+            "limit",
+        ],
+        _ => return Ok(()),
+    };
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(invalid(
+                format!("unknown argument `{key}` for `{action}`"),
+                key,
+                "unknown_field",
+            ));
+        }
+    }
+    match action {
+        "inspect" | "units" | "preview" => require_field(object, "asset_id", "")?,
+        "read_unit" => {
+            require_field(object, "asset_id", "")?;
+            require_field(object, "unit_id", "")?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn validate_tool_arguments(tool: &str, arguments: &Value) -> Result<(), ApiError> {
     let Some(schema) = tool_schema(tool) else {
         return Err(
@@ -1447,6 +1544,7 @@ pub fn validate_tool_arguments(tool: &str, arguments: &Value) -> Result<(), ApiE
         "update_collections" => validate_update_collections(arguments),
         "import_assets" => validate_import_assets(arguments),
         "replace_asset_content" => validate_replace_asset_content(arguments),
+        "inspect_content" => validate_inspect_content(arguments),
         "set_frame_structure"
         | "move_assets"
         | "delete_assets"

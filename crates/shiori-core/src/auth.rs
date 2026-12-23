@@ -109,6 +109,11 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "previews.get"
         | "previews.read"
         | "content.read"
+        | "content.formats"
+        | "content.inspect"
+        | "content.units"
+        | "content.read_unit"
+        | "content.preview"
         | "jobs.get"
         | "jobs.list"
         | "jobs.cancel"
@@ -234,6 +239,11 @@ pub const ALL_METHOD_NAMES: &[&str] = &[
     "previews.get",
     "previews.read",
     "content.read",
+    "content.formats",
+    "content.inspect",
+    "content.units",
+    "content.read_unit",
+    "content.preview",
     "jobs.get",
     "jobs.list",
     "jobs.cancel",

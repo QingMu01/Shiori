@@ -41,6 +41,13 @@ fn role_str(role: FileRole) -> &'static str {
         FileRole::Texture => "texture",
         FileRole::Skeleton => "skeleton",
         FileRole::Other => "other",
+        FileRole::Manifest => "manifest",
+        FileRole::Subtitle => "subtitle",
+        FileRole::Model => "model",
+        FileRole::Material => "material",
+        FileRole::Animation => "animation",
+        FileRole::Motion => "motion",
+        FileRole::Expression => "expression",
     }
 }
 
@@ -50,6 +57,7 @@ fn mode_str(mode: FrameStructureMode) -> &'static str {
         FrameStructureMode::Grid => "grid",
         FrameStructureMode::Explicit => "explicit",
         FrameStructureMode::Files => "files",
+        FrameStructureMode::None => "none",
     }
 }
 
@@ -110,6 +118,13 @@ pub fn frame_structure_from_normalized(
                 },
             })
         }
+        FrameStructureMode::None => Ok(FrameStructureSpec {
+            mode: FrameStructureMode::None,
+            grid: None,
+            empty_keys: None,
+            frames: None,
+            sequences: None,
+        }),
         FrameStructureMode::Explicit | FrameStructureMode::Files => Ok(FrameStructureSpec {
             mode: frame_map.mode,
             grid: None,
@@ -175,7 +190,30 @@ pub fn normalize_frame_structure_with_files(
         }
         FrameStructureMode::Explicit => normalize_explicit_or_files(spec, files, false),
         FrameStructureMode::Files => normalize_explicit_or_files(spec, files, true),
+        FrameStructureMode::None => Err(invalid(
+            "frame structure mode none is not applicable to frame content",
+            "frame_structure.mode",
+            "frame_structure_not_applicable",
+        )),
     }
+}
+
+/// Empty FrameMap/Sequence structure for non-frame asset classes.
+pub fn empty_non_frame_structure(
+    mode: FrameStructureMode,
+) -> (
+    FrameMapView,
+    Vec<SequenceView>,
+    Option<String>,
+    FrameStructureSummary,
+) {
+    let frame_map = FrameMapView {
+        mode,
+        grid: None,
+        frames: Vec::new(),
+    };
+    let summary = summarize(&frame_map, &[], None);
+    (frame_map, Vec::new(), None, summary)
 }
 
 fn primary_size(files: &[SourceFileInfo]) -> Result<(u32, u32), ApiError> {

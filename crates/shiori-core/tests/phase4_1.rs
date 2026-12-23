@@ -752,7 +752,7 @@ fn schema_v15_new_library_and_v14_migration() {
     let mut ws = Workspace::start();
     let (asset_id, version_id) = ws.import_sample(SampleCode::D);
     let info = ws.admin.server_info().expect("server info");
-    assert_eq!(info.library_schema_version, 17);
+    assert_eq!(info.library_schema_version, 18);
     {
         let db = open_db(&ws.library);
         for table in ["candidate_sets", "candidate_items", "job_history"] {
@@ -781,7 +781,8 @@ fn schema_v15_new_library_and_v14_migration() {
     {
         let db = open_db(&library);
         db.execute_batch(
-            "DROP TABLE IF EXISTS candidate_items;
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE IF EXISTS candidate_items;
              DROP TABLE IF EXISTS candidate_sets;
              DROP TABLE IF EXISTS job_history;
              ALTER TABLE jobs DROP COLUMN cancel_requested_at;
@@ -799,7 +800,19 @@ fn schema_v15_new_library_and_v14_migration() {
              DROP TABLE IF EXISTS asset_rights;
              DROP TABLE IF EXISTS access_rules;
              DELETE FROM settings WHERE key = \'access_generation\';
-             DELETE FROM schema_migrations WHERE version IN (15, 16, 17);",
+             DROP TABLE IF EXISTS content_units;
+             DROP TABLE IF EXISTS content_profiles;
+             CREATE TABLE assets_downgraded AS SELECT * FROM assets;
+             CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
+             DROP TABLE assets;
+             ALTER TABLE assets_downgraded RENAME TO assets;
+             CREATE INDEX IF NOT EXISTS idx_assets_lifecycle ON assets(lifecycle, purge_after_epoch);
+             CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
+             DROP TABLE IF EXISTS asset_classes;
+             ALTER TABLE version_file_refs DROP COLUMN relative_path;
+             ALTER TABLE search_documents DROP COLUMN content_json;
+             DELETE FROM settings WHERE key = 'search_documents_reconcile';
+             DELETE FROM schema_migrations WHERE version IN (15, 16, 17, 18);",
         )
         .expect("downgrade to v14");
     }
@@ -813,7 +826,7 @@ fn schema_v15_new_library_and_v14_migration() {
     let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &[]);
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        17
+        18
     );
     let backups: Vec<String> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -823,7 +836,7 @@ fn schema_v15_new_library_and_v14_migration() {
         .collect();
     assert_eq!(backups.len(), 1);
     assert!(
-        backups[0].starts_with("migration-v14-to-v17-"),
+        backups[0].starts_with("migration-v14-to-v18-"),
         "{backups:?}"
     );
     let asset = admin

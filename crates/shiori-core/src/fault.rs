@@ -124,6 +124,12 @@ pub fn http_timeout_override() -> Option<Duration> {
     }
 }
 
+/// Optional delay between reading a replacement source file and staging its
+/// bytes, used by tests to simulate concurrent source changes.
+pub fn content_source_delay() -> Duration {
+    env_ms("SHIORI_TEST_CONTENT_SOURCE_DELAY_MS")
+}
+
 /// Artificial delay after staging copied and closed its temp file, only
 /// honoured in debug fault-enabled test runs. Lets tests trigger GC while a
 /// staging request is still in flight.

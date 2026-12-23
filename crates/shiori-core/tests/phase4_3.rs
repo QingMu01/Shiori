@@ -507,7 +507,19 @@ fn schema_v16_to_v17_migration_seeds_rights_and_new_assets_are_seeded() {
              DROP TABLE asset_rights;
              DROP TABLE access_rules;
              DELETE FROM settings WHERE key = 'access_generation';
-             DELETE FROM schema_migrations WHERE version = 17;",
+             DROP TABLE IF EXISTS content_units;
+             DROP TABLE IF EXISTS content_profiles;
+             CREATE TABLE assets_downgraded AS SELECT * FROM assets;
+             CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
+             DROP TABLE assets;
+             ALTER TABLE assets_downgraded RENAME TO assets;
+             CREATE INDEX IF NOT EXISTS idx_assets_lifecycle ON assets(lifecycle, purge_after_epoch);
+             CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
+             DROP TABLE IF EXISTS asset_classes;
+             ALTER TABLE version_file_refs DROP COLUMN relative_path;
+             ALTER TABLE search_documents DROP COLUMN content_json;
+             DELETE FROM settings WHERE key = 'search_documents_reconcile';
+             DELETE FROM schema_migrations WHERE version IN (17, 18);",
         )
         .expect("downgrade to v16");
     }
@@ -516,7 +528,7 @@ fn schema_v16_to_v17_migration_seeds_rights_and_new_assets_are_seeded() {
     meta["schema_version"] = json!(16);
     fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
     ws.restart();
-    assert_eq!(ws.admin.server_info().unwrap().library_schema_version, 17);
+    assert_eq!(ws.admin.server_info().unwrap().library_schema_version, 18);
     let migrated = ws
         .admin
         .admin_rights_get(&AdminRightsGetParams {
@@ -569,7 +581,7 @@ fn schema_v16_to_v17_migration_seeds_rights_and_new_assets_are_seeded() {
     assert!(
         backups
             .iter()
-            .any(|name| name.starts_with("migration-v16-to-v17-")),
+            .any(|name| name.starts_with("migration-v16-to-v18-")),
         "{backups:?}"
     );
 
@@ -3054,7 +3066,7 @@ fn backup_v17_preserves_rights_and_rules_and_rejects_missing_objects() {
             None,
         )
         .expect("backup");
-    assert_eq!(info.library_schema_version, 17);
+    assert_eq!(info.library_schema_version, 18);
     let backup_path = PathBuf::from(&info.path);
     let verified = ws
         .admin
@@ -3077,7 +3089,7 @@ fn backup_v17_preserves_rights_and_rules_and_rejects_missing_objects() {
             None,
         )
         .expect("restore");
-    assert_eq!(restored.library_schema_version, 17);
+    assert_eq!(restored.library_schema_version, 18);
     {
         let db = open_db(&target);
         let (license, known, revision): (Option<String>, i64, i64) = db

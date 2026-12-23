@@ -63,6 +63,8 @@ const MISSING_FIELD_NAMES: &[&str] = &[
 const FACET_FIELD_NAMES: &[&str] = &[
     "asset_class",
     "mime",
+    "format_id",
+    "format_subtype",
     "frame_structure_mode",
     "transparent",
     "has_alpha_channel",
@@ -142,6 +144,7 @@ pub(crate) struct LexicalDoc {
     semantic_tags: Vec<String>,
     semantic_scenes: Vec<String>,
     ocr: Vec<analysis::OcrTextEntry>,
+    content: Vec<crate::content::ContentDocEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +161,8 @@ pub(crate) struct Candidate {
     pub(crate) text_vector: Option<Vec<f32>>,
     pub(crate) visual_vectors: Vec<(String, Vec<f32>)>,
     pub(crate) placement_path: String,
+    pub(crate) format_id: Option<String>,
+    pub(crate) format_subtype: Option<String>,
     pub(crate) rights: rights::RightsState,
     /// `None` when the principal has unrestricted read access; restricted
     /// candidates record exactly which access fields are readable.
@@ -315,6 +320,7 @@ struct IndexedSearchDoc {
     aliases_json: String,
     semantic_json: String,
     ocr_json: String,
+    content_json: String,
 }
 
 fn canonical_json_opt(raw: &str) -> String {
@@ -389,6 +395,7 @@ fn build_lexical_doc(
         semantic_tags: Vec::new(),
         semantic_scenes: Vec::new(),
         ocr: Vec::new(),
+        content: Vec::new(),
     }
 }
 
@@ -594,12 +601,13 @@ pub(crate) fn load_snapshot_with_overrides(
         String,
         String,
         String,
+        String,
     )> = {
         let mut statement = db::map_db(
             "search documents prepare",
             conn.prepare(
                 "SELECT asset_id, version_id, metadata_revision, filename, title, summary,
-                        description, tags_json, aliases_json, semantic_json, ocr_json
+                        description, tags_json, aliases_json, semantic_json, ocr_json, content_json
                  FROM search_documents ORDER BY asset_id ASC",
             ),
         )?;
@@ -617,6 +625,7 @@ pub(crate) fn load_snapshot_with_overrides(
                     row.get(8)?,
                     row.get(9)?,
                     row.get(10)?,
+                    row.get(11)?,
                 ))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
@@ -636,12 +645,14 @@ pub(crate) fn load_snapshot_with_overrides(
         aliases_json,
         semantic_json,
         ocr_json,
+        content_json,
     ) in index_rows
     {
         let tags: Vec<String> = serde_json::from_str(&tags_json)
             .map_err(|error| db::internal_error("search tags decode", error))?;
         let doc_aliases: Vec<String> = serde_json::from_str(&aliases_json)
             .map_err(|error| db::internal_error("search aliases decode", error))?;
+        let content_entries = crate::content::parse_content_doc_json(&content_json)?;
         index_docs.insert(
             asset_id,
             IndexedSearchDoc {
@@ -659,10 +670,12 @@ pub(crate) fn load_snapshot_with_overrides(
                     semantic_tags: Vec::new(),
                     semantic_scenes: Vec::new(),
                     ocr: Vec::new(),
+                    content: content_entries,
                 },
                 aliases_json,
                 semantic_json,
                 ocr_json,
+                content_json,
             },
         );
     }
@@ -702,6 +715,7 @@ pub(crate) fn load_snapshot_with_overrides(
             .map_err(|error| db::internal_error("search aliases encode", error))?;
         let expected_semantic_json = semantic_doc_json(semantic.as_ref())?;
         let expected_ocr_json = ocr_doc_json(&ocr_entries)?;
+        let expected_content_json = crate::content::content_doc_json(conn, &version.version_id)?;
         let mut fresh_index = false;
         let base_doc = match index_docs.get(asset_id) {
             Some(indexed)
@@ -717,17 +731,22 @@ pub(crate) fn load_snapshot_with_overrides(
                     && canonical_json_opt(&indexed.semantic_json)
                         == canonical_json_opt(&expected_semantic_json)
                     && canonical_json_opt(&indexed.ocr_json)
-                        == canonical_json_opt(&expected_ocr_json) =>
+                        == canonical_json_opt(&expected_ocr_json)
+                    && canonical_json_opt(&indexed.content_json)
+                        == canonical_json_opt(&expected_content_json) =>
             {
                 fresh_index = true;
                 indexed.doc.clone()
             }
             _ => authoritative_doc.clone(),
         };
-        let doc = apply_ocr_to_doc(
+        let mut doc = apply_ocr_to_doc(
             apply_semantic_to_doc(base_doc, semantic.as_ref()),
             &ocr_entries,
         );
+        if !fresh_index {
+            doc.content = crate::content::parse_content_doc_json(&expected_content_json)?;
+        }
         if fresh_index {
             lexical_indexed += 1;
         }
@@ -739,6 +758,7 @@ pub(crate) fn load_snapshot_with_overrides(
             ProcessingState::Missing
         };
         let rights_state = rights::load_state_or_unknown(conn, asset_id)?;
+        let (format_id, format_subtype) = crate::content::search_format_identity(conn, &version)?;
         let derived_features = load_candidate_derived(conn, &version.version_id)?;
         if derived_features.is_some() {
             derived_features_indexed += 1;
@@ -784,6 +804,8 @@ pub(crate) fn load_snapshot_with_overrides(
             asset_id: asset_id.clone(),
             asset_class: asset.asset_class,
             placement_path: asset.placement_path.clone(),
+            format_id,
+            format_subtype,
             metadata: asset.metadata,
             metadata_revision: asset.metadata_revision,
             version,
@@ -870,8 +892,12 @@ pub(crate) fn apply_access_to_snapshot(
         }
         scope.filter_metadata_fields(conn, &asset_id, &placement, &mut candidate.metadata)?;
         let original_ocr = std::mem::take(&mut candidate.doc.ocr);
+        let original_content = std::mem::take(&mut candidate.doc.content);
         let filename = candidate.doc.filename.clone();
         let mut doc = build_lexical_doc(filename, &candidate.metadata, &aliases);
+        // Document/bundle content text is part of the readable resource, not
+        // an optional metadata field; field-scoped deny rules do not hide it.
+        doc.content = original_content;
         if readable.contains("machine_suggestions") {
             doc = apply_semantic_to_doc(doc, candidate.semantic.as_ref());
         } else {
@@ -1087,6 +1113,8 @@ pub(crate) fn parse_filters(raw: &Value) -> Result<SearchFilters, ApiError> {
             key.as_str(),
             "asset_class"
                 | "mime"
+                | "format_id"
+                | "format_subtype"
                 | "width"
                 | "height"
                 | "cell_size"
@@ -1130,6 +1158,28 @@ pub(crate) fn parse_filters(raw: &Value) -> Result<SearchFilters, ApiError> {
             return Err(invalid("mime must not be empty", "mime", "invalid_value"));
         }
         filters.mime = Some(text.to_string());
+    }
+    for (key, slot) in [
+        ("format_id", &mut filters.format_id),
+        ("format_subtype", &mut filters.format_subtype),
+    ] {
+        if let Some(value) = object.get(key) {
+            let Some(text) = value.as_str() else {
+                return Err(invalid(
+                    format!("{key} must be a string"),
+                    key,
+                    "invalid_type",
+                ));
+            };
+            if text.is_empty() {
+                return Err(invalid(
+                    format!("{key} must not be empty"),
+                    key,
+                    "invalid_value",
+                ));
+            }
+            *slot = Some(text.to_string());
+        }
     }
     if let Some(value) = object.get("width") {
         filters.width = Some(parse_positive_u32(value, "width")?);
@@ -1394,6 +1444,7 @@ pub(crate) fn evaluate_filters(
 ) -> FilterOutcome {
     let facts = &candidate.version.technical_facts;
     let summary = &candidate.version.summary;
+    let is_frame_asset = candidate.version.frame_map.mode != FrameStructureMode::None;
     let mut reasons = Vec::new();
 
     if let Some(expected) = filters.asset_class {
@@ -1419,8 +1470,34 @@ pub(crate) fn evaluate_filters(
         }
         reasons.push(filter_reason("mime", format!("mime is {expected}")));
     }
+    if let Some(expected) = &filters.format_id {
+        if candidate.format_id.as_deref() != Some(expected.as_str()) {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        reasons.push(filter_reason(
+            "format_id",
+            format!("format_id is {expected}"),
+        ));
+    }
+    if let Some(expected) = &filters.format_subtype {
+        if candidate.format_subtype.as_deref() != Some(expected.as_str()) {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        reasons.push(filter_reason(
+            "format_subtype",
+            format!("format_subtype is {expected}"),
+        ));
+    }
     if let Some(expected) = filters.width {
-        if facts.source_width != expected {
+        if !is_frame_asset || facts.source_width != expected {
             return FilterOutcome {
                 matched: false,
                 matched_sequence: None,
@@ -1433,7 +1510,7 @@ pub(crate) fn evaluate_filters(
         ));
     }
     if let Some(expected) = filters.height {
-        if facts.source_height != expected {
+        if !is_frame_asset || facts.source_height != expected {
             return FilterOutcome {
                 matched: false,
                 matched_sequence: None,
@@ -1446,7 +1523,10 @@ pub(crate) fn evaluate_filters(
         ));
     }
     if let Some(cell) = filters.cell_size {
-        if summary.cell_width != Some(cell.width) || summary.cell_height != Some(cell.height) {
+        if !is_frame_asset
+            || summary.cell_width != Some(cell.width)
+            || summary.cell_height != Some(cell.height)
+        {
             return FilterOutcome {
                 matched: false,
                 matched_sequence: None,
@@ -1459,6 +1539,13 @@ pub(crate) fn evaluate_filters(
         ));
     }
     if let Some(expected) = filters.transparent {
+        if !is_frame_asset {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
         let has_transparency = facts.transparent_pixel_count > 0;
         if has_transparency != expected {
             return FilterOutcome {
@@ -1478,7 +1565,7 @@ pub(crate) fn evaluate_filters(
         reasons.push(filter_reason("transparent", detail));
     }
     if let Some(expected) = filters.has_alpha_channel {
-        if facts.has_alpha_channel != expected {
+        if !is_frame_asset || facts.has_alpha_channel != expected {
             return FilterOutcome {
                 matched: false,
                 matched_sequence: None,
@@ -1491,6 +1578,13 @@ pub(crate) fn evaluate_filters(
         ));
     }
     if let Some(expected) = filters.frame_structure_mode {
+        if expected != FrameStructureMode::None && !is_frame_asset {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
         if summary.mode != expected {
             return FilterOutcome {
                 matched: false,
@@ -1503,6 +1597,7 @@ pub(crate) fn evaluate_filters(
             FrameStructureMode::Grid => "grid",
             FrameStructureMode::Explicit => "explicit",
             FrameStructureMode::Files => "files",
+            FrameStructureMode::None => "none",
         };
         reasons.push(filter_reason(
             "frame_structure_mode",
@@ -1510,7 +1605,7 @@ pub(crate) fn evaluate_filters(
         ));
     }
     if let Some(expected) = filters.slot_count {
-        if summary.slot_count != expected {
+        if !is_frame_asset || summary.slot_count != expected {
             return FilterOutcome {
                 matched: false,
                 matched_sequence: None,
@@ -1930,6 +2025,7 @@ struct LexicalHit {
     ocr_reasons: Vec<HitReason>,
     ocr_by_frame: HashMap<String, OcrHit>,
     best_ocr_frame: Option<String>,
+    content_locations: Vec<shiori_api::ContentLocation>,
 }
 
 fn evaluate_lexical(
@@ -1998,6 +2094,8 @@ fn evaluate_lexical(
     let mut matched: Vec<Option<Vec<String>>> = vec![None; fields.len()];
     let mut ocr_matched: Vec<Vec<String>> = vec![Vec::new(); doc.ocr.len()];
     let mut ocr_scores: Vec<i64> = vec![0; doc.ocr.len()];
+    let mut content_matched: Vec<Vec<String>> = vec![Vec::new(); doc.content.len()];
+    let mut content_scores: Vec<i64> = vec![0; doc.content.len()];
     let mut score: i64 = 0;
     for unit in &units {
         for (index, (_, field_text, weight, _)) in fields.iter().enumerate() {
@@ -2026,6 +2124,22 @@ fn evaluate_lexical(
                 let entry = &mut ocr_matched[ocr_index];
                 if !entry.contains(&unit.needle) && entry.len() < 3 {
                     entry.push(unit.needle.clone());
+                }
+            }
+        }
+        for (content_index, entry) in doc.content.iter().enumerate() {
+            let field_text = normalize_text(&entry.text);
+            if field_text.is_empty() {
+                continue;
+            }
+            if field_text.contains(&unit.needle) {
+                let occurrences = field_text.matches(&unit.needle).count() as i64;
+                let entry_score = 3 * unit.factor + occurrences.min(4) * 3 * 10;
+                score += entry_score;
+                content_scores[content_index] += entry_score;
+                let needles = &mut content_matched[content_index];
+                if !needles.contains(&unit.needle) && needles.len() < 3 {
+                    needles.push(unit.needle.clone());
                 }
             }
         }
@@ -2103,12 +2217,147 @@ fn evaluate_lexical(
         }
         frame.reasons.push(reason);
     }
+    let mut content_order: Vec<usize> = (0..doc.content.len())
+        .filter(|index| !content_matched[*index].is_empty())
+        .collect();
+    content_order.sort_by(|left, right| {
+        content_scores[*right]
+            .cmp(&content_scores[*left])
+            .then_with(|| {
+                doc.content[*left]
+                    .order_index
+                    .cmp(&doc.content[*right].order_index)
+            })
+            .then_with(|| doc.content[*left].unit_id.cmp(&doc.content[*right].unit_id))
+    });
+    for content_index in content_order.into_iter().take(32) {
+        let entry = &doc.content[content_index];
+        let needles = &content_matched[content_index];
+        let snippet = content_snippet(
+            &entry.text,
+            needles.first().map(String::as_str).unwrap_or(""),
+        );
+        hit.content_locations.push(shiori_api::ContentLocation {
+            unit_id: entry.unit_id.clone(),
+            kind: entry.kind.clone(),
+            locator: entry.locator.clone(),
+            snippet,
+            text_sha256: entry.text_sha256.clone(),
+            file_role: entry.file_role,
+            ordinal: entry.ordinal,
+            relative_path: entry.relative_path.clone(),
+        });
+        if hit.shared_reasons.len() < 32 {
+            hit.shared_reasons.push(HitReason {
+                kind: HitReasonKind::Content,
+                field: format!("content:{}", entry.kind),
+                detail: format!(
+                    "content {} at {} matches {}",
+                    entry.kind,
+                    locator_summary(&entry.locator),
+                    needles.join(", ")
+                ),
+            });
+        }
+    }
     hit.best_ocr_frame = hit
         .ocr_by_frame
         .iter()
         .max_by(|(key_a, a), (key_b, b)| a.score.cmp(&b.score).then_with(|| key_b.cmp(key_a)))
         .map(|(key, _)| key.clone());
     hit
+}
+
+fn locator_summary(locator: &Value) -> String {
+    let Some(object) = locator.as_object() else {
+        return "{}".to_string();
+    };
+    let mut parts = Vec::new();
+    for key in [
+        "kind",
+        "page",
+        "paragraph",
+        "sheet",
+        "row",
+        "column",
+        "cell",
+        "index",
+        "start_ms",
+        "end_ms",
+        "path",
+        "tag",
+        "entry_index",
+        "line",
+        "line_start",
+        "line_end",
+        "level",
+    ] {
+        if let Some(value) = object.get(key) {
+            let text = match value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            let text: String = text.chars().take(48).collect();
+            parts.push(format!("{key}={text}"));
+        }
+    }
+    if parts.is_empty() {
+        "{}".to_string()
+    } else {
+        format!("({})", parts.join(", "))
+    }
+}
+
+/// Finds `needle` case-insensitively and returns the starting Unicode scalar
+/// index in the original text. Lowercasing can expand or shrink UTF-8 byte
+/// lengths (for example `İ` and `K`), so offsets from the folded text cannot
+/// be used to slice the original.
+fn find_case_insensitive_char_index(text: &str, needle: &str) -> Option<usize> {
+    let needle_lower = needle.to_lowercase();
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let mut folded = String::with_capacity(text.len());
+    for ch in text.chars() {
+        for lower in ch.to_lowercase() {
+            folded.push(lower);
+        }
+    }
+    let byte_index = folded.find(&needle_lower)?;
+    let mut folded_bytes = 0usize;
+    for (orig_index, ch) in text.chars().enumerate() {
+        if folded_bytes >= byte_index {
+            return Some(orig_index);
+        }
+        for lower in ch.to_lowercase() {
+            let next = folded_bytes + lower.len_utf8();
+            if byte_index < next {
+                return Some(orig_index);
+            }
+            folded_bytes = next;
+        }
+    }
+    None
+}
+
+fn content_snippet(text: &str, needle: &str) -> String {
+    let max_chars = 240usize;
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        return text.to_string();
+    }
+    let start_char = match find_case_insensitive_char_index(text, needle) {
+        Some(char_index) => char_index.saturating_sub(60),
+        None => 0,
+    };
+    let snippet: String = text.chars().skip(start_char).take(max_chars).collect();
+    if start_char > 0 {
+        format!("…{snippet}")
+    } else if total_chars > max_chars {
+        format!("{snippet}…")
+    } else {
+        snippet
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3365,6 +3614,8 @@ fn merge_filters(explicit: SearchFilters, parsed: SearchFilters) -> SearchFilter
     SearchFilters {
         asset_class: explicit.asset_class.or(parsed.asset_class),
         mime: explicit.mime.or(parsed.mime),
+        format_id: explicit.format_id.or(parsed.format_id),
+        format_subtype: explicit.format_subtype.or(parsed.format_subtype),
         width: explicit.width.or(parsed.width),
         height: explicit.height.or(parsed.height),
         cell_size: explicit.cell_size.or(parsed.cell_size),
@@ -4671,6 +4922,7 @@ pub(crate) struct ScoredAsset {
     pub(crate) matched_sequence: Option<String>,
     pub(crate) matched_frame_key: Option<String>,
     pub(crate) reasons: Vec<HitReason>,
+    pub(crate) content_locations: Option<Vec<shiori_api::ContentLocation>>,
 }
 
 struct ScoredFrame {
@@ -5587,6 +5839,7 @@ pub(crate) fn build_asset_card(
         preview_ref: None,
         inline_preview: None,
         similar_reference: None,
+        content_locations: None,
     };
     CardWork {
         candidate_index,
@@ -5637,6 +5890,7 @@ pub(crate) fn build_frame_card(
         preview_ref: None,
         inline_preview: None,
         similar_reference: None,
+        content_locations: None,
     };
     CardWork {
         candidate_index,
@@ -6331,6 +6585,9 @@ fn search_snapshot(
                 matched_sequence,
                 matched_frame_key: chosen_frame,
                 reasons,
+                content_locations: lexical
+                    .filter(|hit| !hit.content_locations.is_empty())
+                    .map(|hit| hit.content_locations.clone()),
             });
         }
         if structured_search {
@@ -6774,14 +7031,16 @@ fn search_snapshot(
     if result_level == SearchResultLevel::Asset {
         for scored in &scored_assets[start..end] {
             let candidate = &snapshot.candidates[scored.candidate_index];
-            cards.push(build_asset_card(
+            let mut work = build_asset_card(
                 candidate,
                 scored.candidate_index,
                 scored.matched_sequence.clone(),
                 scored.matched_frame_key.clone(),
                 scored.reasons.clone(),
                 derived_paused,
-            ));
+            );
+            work.card.content_locations = scored.content_locations.clone();
+            cards.push(work);
             top_lexical_score = top_lexical_score.max(scored.lexical_score);
         }
     } else {
@@ -7052,6 +7311,8 @@ fn facet_value_type(name: &str) -> FacetValueType {
     match name {
         "asset_class"
         | "mime"
+        | "format_id"
+        | "format_subtype"
         | "frame_structure_mode"
         | "series"
         | "collection"
@@ -7234,26 +7495,51 @@ fn facets_inner(
                 "mime" => {
                     *counts.entry(facts.mime.clone()).or_insert(0) += 1;
                 }
+                "format_id" => match &candidate.format_id {
+                    Some(value) => {
+                        *counts.entry(value.clone()).or_insert(0) += 1;
+                    }
+                    None => unknown_count += 1,
+                },
+                "format_subtype" => match &candidate.format_subtype {
+                    Some(value) => {
+                        *counts.entry(value.clone()).or_insert(0) += 1;
+                    }
+                    None => unknown_count += 1,
+                },
                 "frame_structure_mode" => {
                     let mode = match summary.mode {
                         FrameStructureMode::Single => "single",
                         FrameStructureMode::Grid => "grid",
                         FrameStructureMode::Explicit => "explicit",
                         FrameStructureMode::Files => "files",
+                        FrameStructureMode::None => "none",
                     };
                     *counts.entry(mode.to_string()).or_insert(0) += 1;
                 }
                 "transparent" => {
-                    let value = facts.transparent_pixel_count > 0;
-                    *counts.entry(value.to_string()).or_insert(0) += 1;
+                    if summary.mode == FrameStructureMode::None {
+                        unknown_count += 1;
+                    } else {
+                        let value = facts.transparent_pixel_count > 0;
+                        *counts.entry(value.to_string()).or_insert(0) += 1;
+                    }
                 }
                 "has_alpha_channel" => {
-                    *counts
-                        .entry(facts.has_alpha_channel.to_string())
-                        .or_insert(0) += 1;
+                    if summary.mode == FrameStructureMode::None {
+                        unknown_count += 1;
+                    } else {
+                        *counts
+                            .entry(facts.has_alpha_channel.to_string())
+                            .or_insert(0) += 1;
+                    }
                 }
                 "slot_count" => {
-                    *counts.entry(summary.slot_count.to_string()).or_insert(0) += 1;
+                    if summary.mode == FrameStructureMode::None {
+                        unknown_count += 1;
+                    } else {
+                        *counts.entry(summary.slot_count.to_string()).or_insert(0) += 1;
+                    }
                 }
                 "playback_frame_count" => {
                     let sequence_facts = facts_for(candidate, outcome.matched_sequence.as_deref());
@@ -7452,6 +7738,7 @@ fn upsert_search_document_from_authority(
     let semantic_json = semantic_doc_json(semantic.as_ref())?;
     let ocr_entries = analysis::current_ocr_entries(conn, asset_id, &version)?;
     let ocr_json = ocr_doc_json(&ocr_entries)?;
+    let content_json = crate::content::content_doc_json(conn, &version_id)?;
     let tags_json = serde_json::to_string(&doc.tags)
         .map_err(|error| db::internal_error("search tags encode", error))?;
     let aliases_json = serde_json::to_string(&doc.aliases)
@@ -7461,8 +7748,9 @@ fn upsert_search_document_from_authority(
         conn.execute(
             "INSERT INTO search_documents(
                 asset_id, version_id, metadata_revision, filename, title, summary,
-                description, tags_json, aliases_json, indexed_at, semantic_json, ocr_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                description, tags_json, aliases_json, indexed_at, semantic_json, ocr_json,
+                content_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(asset_id) DO UPDATE SET
                 version_id = excluded.version_id,
                 metadata_revision = excluded.metadata_revision,
@@ -7474,7 +7762,8 @@ fn upsert_search_document_from_authority(
                 aliases_json = excluded.aliases_json,
                 indexed_at = excluded.indexed_at,
                 semantic_json = excluded.semantic_json,
-                ocr_json = excluded.ocr_json",
+                ocr_json = excluded.ocr_json,
+                content_json = excluded.content_json",
             params![
                 asset_id,
                 version.version_id,
@@ -7488,6 +7777,7 @@ fn upsert_search_document_from_authority(
                 now_text,
                 semantic_json,
                 ocr_json,
+                content_json,
             ],
         ),
     )?;
@@ -7555,12 +7845,13 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
         String,
         String,
         String,
+        String,
     )> = {
         let mut statement = db::map_db(
             "search index drift documents prepare",
             conn.prepare(
                 "SELECT asset_id, version_id, metadata_revision, filename, title, summary,
-                        description, tags_json, aliases_json, semantic_json, ocr_json
+                        description, tags_json, aliases_json, semantic_json, ocr_json, content_json
                  FROM search_documents ORDER BY asset_id ASC",
             ),
         )?;
@@ -7578,6 +7869,7 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
                     row.get(8)?,
                     row.get(9)?,
                     row.get(10)?,
+                    row.get(11)?,
                 ))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
@@ -7595,6 +7887,7 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
         aliases_json,
         semantic_json,
         ocr_json,
+        content_json,
     ) in stored
     {
         let Some(asset) = assets::load_asset(conn, &asset_id)? else {
@@ -7613,6 +7906,7 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
         let expected_semantic_json = semantic_doc_json(semantic.as_ref())?;
         let ocr_entries = analysis::current_ocr_entries(conn, &asset_id, &version)?;
         let expected_ocr_json = ocr_doc_json(&ocr_entries)?;
+        let expected_content_json = crate::content::content_doc_json(conn, &version_id)?;
         let drift = metadata_revision.max(0) as u64 != asset.metadata_revision
             || filename != expected_doc.filename
             || title != expected_doc.title
@@ -7621,7 +7915,8 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
             || canonical_json_opt(&tags_json) != canonical_list_json(&expected_doc.tags)
             || canonical_json_opt(&aliases_json) != canonical_list_json(&expected_doc.aliases)
             || canonical_json_opt(&semantic_json) != canonical_json_opt(&expected_semantic_json)
-            || canonical_json_opt(&ocr_json) != canonical_json_opt(&expected_ocr_json);
+            || canonical_json_opt(&ocr_json) != canonical_json_opt(&expected_ocr_json)
+            || canonical_json_opt(&content_json) != canonical_json_opt(&expected_content_json);
         if drift {
             return Ok(true);
         }
@@ -7838,5 +8133,30 @@ mod tests {
         assert_eq!(stage.frame_direction.as_deref(), Some("up"));
         assert!(stage.terms.iter().any(|term| term == "灰白"));
         assert!(stage.terms.iter().any(|term| term == "burst"));
+    }
+
+    #[test]
+    fn content_snippet_handles_case_folding_byte_length_changes() {
+        let mut text = "K".repeat(120);
+        text.push_str(&"İ".repeat(60));
+        text.push_str("多字节中文关键词目标");
+        text.push_str(&"尾".repeat(200));
+        let snippet = content_snippet(&text, "关键词目标");
+        assert!(snippet.contains("关键词目标"), "snippet: {snippet}");
+        assert!(snippet.chars().count() <= 241);
+
+        let kelvin_text = format!("{}kNeedle", "K".repeat(300));
+        let snippet = content_snippet(&kelvin_text, "kneedle");
+        assert!(
+            snippet.trim_start_matches('…').starts_with('K'),
+            "snippet: {snippet}"
+        );
+
+        let dotted = format!("{}iNeedle", "İ".repeat(300));
+        let snippet = content_snippet(&dotted, "ineedle");
+        assert!(
+            snippet.trim_start_matches('…').starts_with('İ'),
+            "snippet: {snippet}"
+        );
     }
 }

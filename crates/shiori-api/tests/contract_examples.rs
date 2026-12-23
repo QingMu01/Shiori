@@ -194,11 +194,11 @@ fn admin_session_and_server_dtos() {
         "api_version": "1",
         "server_version": "0.1.0",
         "library_id": "018f4c2a-0000-7000-8000-0000000000ff",
-        "library_schema_version": 15,
+        "library_schema_version": 18,
         "started_at": "2026-12-17T10:00:00Z",
         "index_generation": 7,
         "derived_paused": false,
-        "supported_asset_classes": ["static_image", "frame_sequence"],
+        "supported_asset_classes": ["static_image", "frame_sequence", "document", "bundle", "opaque"],
         "supported_preview_kinds": ["frame", "contact_sheet", "filmstrip", "slot_overlay"],
         "max_request_bytes": 4194304,
         "max_response_bytes": 67108864
@@ -211,11 +211,11 @@ fn admin_session_and_server_dtos() {
             "api_version": "1",
             "server_version": "0.1.0",
             "library_id": "018f4c2a-0000-7000-8000-0000000000ff",
-            "library_schema_version": 15,
+            "library_schema_version": 18,
             "started_at": "2026-12-17T10:00:00Z",
             "index_generation": 0,
             "derived_paused": false,
-            "supported_asset_classes": ["static_image", "frame_sequence"],
+            "supported_asset_classes": ["static_image", "frame_sequence", "document", "bundle", "opaque"],
             "supported_preview_kinds": ["frame", "contact_sheet", "filmstrip", "slot_overlay"],
             "max_request_bytes": 4194304,
             "max_response_bytes": 67108864
@@ -2839,7 +2839,7 @@ fn session_capabilities_and_candidate_dtos_roundtrip() {
             "max_ttl_seconds": 604800,
             "default_ttl_seconds": 86400
         },
-        "supported_asset_classes": ["static_image", "frame_sequence"],
+        "supported_asset_classes": ["static_image", "frame_sequence", "document", "bundle", "opaque"],
         "supported_preview_kinds": ["frame", "contact_sheet", "filmstrip", "slot_overlay"],
         "max_request_bytes": 4194304,
         "max_response_bytes": 67108864,
@@ -2964,4 +2964,168 @@ fn find_similar_and_job_cancel_dtos_roundtrip() {
         "detail": { "total": 1 }
     }));
     assert_eq!(history.kind, "queued");
+}
+
+#[test]
+fn content_format_profile_units_preview_dtos_roundtrip() {
+    let formats = ContentFormatsResult {
+        formats: vec![ContentFormatInfo {
+            format_id: "csv".to_string(),
+            display_name: "CSV table (RFC 4180)".to_string(),
+            asset_class: AssetClass::Document,
+            subtype: Some("csv".to_string()),
+            supported_versions: vec!["rfc4180".to_string()],
+            extensions: vec!["csv".to_string()],
+            mime_types: vec!["text/csv".to_string()],
+            parser: ProcessorRef {
+                id: "shiori-csv".to_string(),
+                version: "1".to_string(),
+            },
+            capabilities: ContentFormatCapabilities {
+                parse: true,
+                preview: true,
+                frames: false,
+                locations: true,
+                export_source: true,
+            },
+            tools: vec![],
+            limitations: vec!["cells are located by sheet, row and column indices".to_string()],
+        }],
+        asset_classes: vec![ContentClassInfo {
+            class_id: "document".to_string(),
+            label: "Document".to_string(),
+            supported: true,
+            frame_based: false,
+            description: "document".to_string(),
+            formats: vec!["csv".to_string()],
+        }],
+    };
+    let json = serde_json::to_value(&formats).unwrap();
+    let decoded: ContentFormatsResult = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.formats[0].format_id, "csv");
+    assert_eq!(decoded.formats[0].asset_class, AssetClass::Document);
+
+    let profile = ContentProfileView {
+        format_id: "csv".to_string(),
+        format_version: Some("rfc4180".to_string()),
+        subtype: Some("csv".to_string()),
+        parser_id: "shiori-csv".to_string(),
+        parser_version: "1".to_string(),
+        parse_state: ContentParseState::Parsed,
+        preview_state: ContentPreviewState::Ready,
+        statistics: json!({"row_count": 2}),
+        warnings: vec![],
+        dependencies: vec![],
+        tools: vec![],
+        created_at: "2026-12-23T10:00:00Z".to_string(),
+        updated_at: "2026-12-23T10:00:00Z".to_string(),
+    };
+    let location = ContentLocation {
+        unit_id: "cu_0123456789abcdef01234567".to_string(),
+        kind: "table_cell".to_string(),
+        locator: json!({"kind": "cell", "sheet": "default", "row": 1, "column": 1, "cell": "B2"}),
+        snippet: "alpha".to_string(),
+        text_sha256: Some("a".repeat(64)),
+        file_role: FileRole::Primary,
+        ordinal: 0,
+        relative_path: Some("docs/data.csv".to_string()),
+    };
+    let card = SearchCard {
+        asset_id: "018f4c2a-0000-7000-8000-000000000001".to_string(),
+        version_id: "018f4c2a-0000-7000-8000-000000000002".to_string(),
+        asset_class: AssetClass::Document,
+        title: None,
+        summary: None,
+        series: None,
+        tags: vec![],
+        relations: vec![],
+        facts: SearchFacts {
+            source_width: 0,
+            source_height: 0,
+            cell_width: None,
+            cell_height: None,
+            frame_structure_mode: FrameStructureMode::None,
+            slot_count: 0,
+            empty_slot_count: 0,
+            playback_frame_count: None,
+            fps: None,
+            frame_durations_ms: None,
+            total_duration_ms: None,
+            loop_play: None,
+            has_alpha_channel: false,
+            transparent_pixel_count: 0,
+            is_fully_opaque: false,
+        },
+        matched_sequence: None,
+        matched_frame_key: None,
+        result_level: None,
+        frame_key: None,
+        sequence: None,
+        frame_index: None,
+        frame_label: None,
+        time_ms: None,
+        reasons: vec![HitReason {
+            kind: HitReasonKind::Content,
+            field: "content:table_cell".to_string(),
+            detail: "cell B2 matches alpha".to_string(),
+        }],
+        processing: ProcessingStatus {
+            previews: ProcessingState::Ready,
+            search_index: ProcessingState::Ready,
+            derived_paused: false,
+        },
+        preview_ref: None,
+        inline_preview: None,
+        similar_reference: None,
+        content_locations: Some(vec![location.clone()]),
+    };
+    let card_json = serde_json::to_value(&card).unwrap();
+    assert_eq!(
+        card_json["content_locations"][0]["unit_id"],
+        json!("cu_0123456789abcdef01234567")
+    );
+    assert_eq!(card_json["facts"]["frame_structure_mode"], json!("none"));
+    let card_decoded: SearchCard = serde_json::from_value(card_json).unwrap();
+    assert_eq!(card_decoded.content_locations.unwrap().len(), 1);
+
+    let preview = ContentPreviewResult {
+        asset_id: card.asset_id.clone(),
+        version_id: card.version_id.clone(),
+        format_id: "csv".to_string(),
+        subtype: Some("csv".to_string()),
+        parse_state: ContentParseState::Parsed,
+        preview_state: ContentPreviewState::Ready,
+        kind: ContentPreviewKind::Table,
+        title: Some("Table".to_string()),
+        text: None,
+        blocks: vec![],
+        sheets: vec![ContentPreviewSheet {
+            name: "default".to_string(),
+            columns: 2,
+            rows: vec![vec!["key".to_string(), "value".to_string()]],
+            truncated: false,
+        }],
+        cues: vec![],
+        entries: vec![],
+        truncated: false,
+        warnings: vec![],
+        capability: ContentCapabilityView {
+            supported: true,
+            asset_class: AssetClass::Document,
+            format_id: "csv".to_string(),
+            format_version: None,
+            subtype: Some("csv".to_string()),
+            parse_state: ContentParseState::Parsed,
+            preview_state: ContentPreviewState::Ready,
+            supported_versions: vec!["rfc4180".to_string()],
+            limitations: vec![],
+            tools: vec![],
+            preview_via: None,
+            message: "format parsed with locatable content".to_string(),
+        },
+    };
+    let preview_json = serde_json::to_value(&preview).unwrap();
+    let preview_decoded: ContentPreviewResult = serde_json::from_value(preview_json).unwrap();
+    assert_eq!(preview_decoded.kind, ContentPreviewKind::Table);
+    let _ = profile;
 }

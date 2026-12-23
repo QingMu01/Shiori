@@ -1064,6 +1064,11 @@ pub fn version_preview_file_infos(version: &VersionRow) -> Result<Vec<PreviewFil
                 "file ref is missing technical facts",
             ));
         };
+        // Non-raster package files (descriptors, manifests, ...) are not
+        // decoded for frame previews; only PNG pages/textures participate.
+        if file_ref.mime != "image/png" && facts.mime != "image/png" {
+            continue;
+        }
         infos.push(PreviewFileInfo {
             role: file_ref.role,
             ordinal: file_ref.ordinal,
@@ -1113,6 +1118,8 @@ pub(crate) fn get(
 
 struct LoadedPreviewSource {
     asset_id: String,
+    asset_class: shiori_api::AssetClass,
+    capability: Option<shiori_api::ContentCapabilityView>,
     version: VersionRow,
 }
 
@@ -1163,11 +1170,52 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
         {
             return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
         }
+        let capability = crate::content::load_profile_view(&conn, &version.version_id)?
+            .map(|stored| crate::content::profile_capability_from_stored(&stored));
         LoadedPreviewSource {
             asset_id: asset.asset_id.clone(),
+            asset_class: asset.asset_class,
+            capability,
             version,
         }
     };
+    if source.version.frame_map.mode == shiori_api::FrameStructureMode::None
+        || source.version.frame_map.frames.is_empty()
+    {
+        let mut details = serde_json::Map::new();
+        details.insert(
+            "reason".to_string(),
+            serde_json::json!("unsupported_asset_class"),
+        );
+        details.insert(
+            "asset_class".to_string(),
+            serde_json::json!(crate::assets::asset_class_as_str(source.asset_class)),
+        );
+        details.insert(
+            "preview_method".to_string(),
+            serde_json::json!("content.preview"),
+        );
+        if let Some(capability) = source.capability {
+            details.insert(
+                "capability".to_string(),
+                serde_json::to_value(capability).unwrap_or(serde_json::Value::Null),
+            );
+        }
+        let mut error = shiori_api::ApiError::new(
+            shiori_api::ErrorCode::UnsupportedType,
+            "previews.get is only supported for frame assets; use content.preview",
+        )
+        .with_detail("reason", "unsupported_asset_class")
+        .with_detail(
+            "asset_class",
+            crate::assets::asset_class_as_str(source.asset_class),
+        )
+        .with_detail("preview_method", "content.preview");
+        if let Some(capability) = details.get("capability") {
+            error = error.with_detail("capability", capability.clone());
+        }
+        return Err(error);
+    }
     let manifest = build_manifest(
         state,
         &source.asset_id,

@@ -151,6 +151,12 @@ export const api = {
   candidatesUpdateMetadata: (params: Params, key?: string): Promise<Params> =>
     call("candidates.update_metadata", params, key),
 
+  contentFormats: (): Promise<Params> => call("content.formats"),
+  contentInspect: (params: Params): Promise<Params> => call("content.inspect", params),
+  contentUnits: (params: Params): Promise<Params> => call("content.units", params),
+  contentReadUnit: (params: Params): Promise<Params> => call("content.read_unit", params),
+  contentPreview: (params: Params): Promise<Params> => call("content.preview", params),
+
   previewsGet: (params: Params): Promise<PreviewManifest> => call("previews.get", params),
   previewsRead: (previewId: string): Promise<PreviewReadResult> =>
     call("previews.read", { preview_id: previewId }),

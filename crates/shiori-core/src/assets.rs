@@ -14,15 +14,16 @@ use shiori_api::{
     DEFAULT_CONTENT_READ_BYTES, ErrorCode, FieldSource, FileRefView, FileRole, FileSpec,
     FrameMapView, FrameStructureDiff, FrameStructureFrameChange, FrameStructureMode,
     FrameStructureSequenceChange, FrameStructureSpec, FrameStructureSummary,
-    IDEMPOTENCY_RETENTION_SECONDS, LifecycleBatchResult, LifecycleInfo, LifecycleItemResult,
-    LifecycleItemStatus, LifecycleState, MAX_BATCH_ITEMS, MAX_CONTENT_READ_BYTES,
-    MachineSuggestions, MetadataChange, MetadataFields, MetadataRevisionEntry, MetadataUpdateMode,
-    MetadataView, MoveAssetItemResult, MoveAssetItemStatus, MoveAssetsResult, Placement,
-    PlannedVersion, RelationKind, RelationRef, ReplaceContentResult, RestoreVersionParams,
-    RestoreVersionResult, RestoreVersionStatus, SemanticSuggestion, SequenceView,
-    SetFrameStructureParams, SetFrameStructureResult, SetFrameStructureStatus,
-    SuggestionCoverageState, SuggestionSource, TechnicalFacts, UpdateMetadataItemResult,
-    UpdateMetadataItemStatus, UpdateMetadataResult, VersionOrigin, VersionView,
+    IDEMPOTENCY_RETENTION_SECONDS, ImportWarning, LifecycleBatchResult, LifecycleInfo,
+    LifecycleItemResult, LifecycleItemStatus, LifecycleState, MAX_BATCH_ITEMS,
+    MAX_CONTENT_READ_BYTES, MachineSuggestions, MetadataChange, MetadataFields,
+    MetadataRevisionEntry, MetadataUpdateMode, MetadataView, MoveAssetItemResult,
+    MoveAssetItemStatus, MoveAssetsResult, Placement, PlannedVersion, RelationKind, RelationRef,
+    ReplaceContentResult, RestoreVersionParams, RestoreVersionResult, RestoreVersionStatus,
+    SemanticSuggestion, SequenceView, SetFrameStructureParams, SetFrameStructureResult,
+    SetFrameStructureStatus, SuggestionCoverageState, SuggestionSource, TechnicalFacts,
+    UpdateMetadataItemResult, UpdateMetadataItemStatus, UpdateMetadataResult, VersionOrigin,
+    VersionView,
 };
 
 use crate::blob::{self, PlacedBlob};
@@ -88,6 +89,13 @@ pub fn role_as_str(role: FileRole) -> &'static str {
         FileRole::Texture => "texture",
         FileRole::Skeleton => "skeleton",
         FileRole::Other => "other",
+        FileRole::Manifest => "manifest",
+        FileRole::Subtitle => "subtitle",
+        FileRole::Model => "model",
+        FileRole::Material => "material",
+        FileRole::Animation => "animation",
+        FileRole::Motion => "motion",
+        FileRole::Expression => "expression",
     }
 }
 
@@ -99,6 +107,13 @@ pub fn parse_role(value: &str) -> Option<FileRole> {
         "texture" => Some(FileRole::Texture),
         "skeleton" => Some(FileRole::Skeleton),
         "other" => Some(FileRole::Other),
+        "manifest" => Some(FileRole::Manifest),
+        "subtitle" => Some(FileRole::Subtitle),
+        "model" => Some(FileRole::Model),
+        "material" => Some(FileRole::Material),
+        "animation" => Some(FileRole::Animation),
+        "motion" => Some(FileRole::Motion),
+        "expression" => Some(FileRole::Expression),
         _ => None,
     }
 }
@@ -107,6 +122,11 @@ pub fn asset_class_as_str(class: AssetClass) -> &'static str {
     match class {
         AssetClass::StaticImage => "static_image",
         AssetClass::FrameSequence => "frame_sequence",
+        AssetClass::Document => "document",
+        AssetClass::TimedMedia => "timed_media",
+        AssetClass::Model => "model",
+        AssetClass::Bundle => "bundle",
+        AssetClass::Opaque => "opaque",
     }
 }
 
@@ -114,6 +134,11 @@ pub fn parse_asset_class(value: &str) -> Option<AssetClass> {
     match value {
         "static_image" => Some(AssetClass::StaticImage),
         "frame_sequence" => Some(AssetClass::FrameSequence),
+        "document" => Some(AssetClass::Document),
+        "timed_media" => Some(AssetClass::TimedMedia),
+        "model" => Some(AssetClass::Model),
+        "bundle" => Some(AssetClass::Bundle),
+        "opaque" => Some(AssetClass::Opaque),
         _ => None,
     }
 }
@@ -462,7 +487,8 @@ pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<Versio
     let mut statement = db::map_db(
         "file refs prepare",
         conn.prepare(
-            "SELECT role, ordinal, name, mime, blob_sha256, size_bytes, technical_facts_json
+            "SELECT role, ordinal, name, mime, blob_sha256, size_bytes, technical_facts_json,
+                    relative_path
              FROM version_file_refs WHERE version_id = ?1 ORDER BY position ASC",
         ),
     )?;
@@ -476,12 +502,15 @@ pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<Versio
                 row.get::<_, String>(4)?,
                 row.get::<_, i64>(5)?,
                 row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
             ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
     let ref_rows = db::map_db("file refs query", ref_rows)?;
     let mut file_refs = Vec::with_capacity(ref_rows.len());
-    for (role_text, ordinal, name, mime, blob_sha256, size_bytes, facts_json) in ref_rows {
+    for (role_text, ordinal, name, mime, blob_sha256, size_bytes, facts_json, relative_path) in
+        ref_rows
+    {
         let Some(role) = parse_role(&role_text) else {
             return Err(ApiError::new(ErrorCode::Internal, "invalid file role"));
         };
@@ -499,6 +528,7 @@ pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<Versio
             mime,
             blob_sha256,
             size_bytes: size_bytes.max(0) as u64,
+            relative_path,
             technical_facts,
         });
     }
@@ -1542,6 +1572,54 @@ struct ReplacePrecheck {
     context: crate::import::SourceContext,
 }
 
+enum ReplaceStaged {
+    Png(blob::StagedBlob),
+    Raw(blob::RawStagedBlob),
+}
+
+impl ReplaceStaged {
+    fn sha256(&self) -> &str {
+        match self {
+            ReplaceStaged::Png(staged) => &staged.sha256,
+            ReplaceStaged::Raw(staged) => &staged.sha256,
+        }
+    }
+
+    fn size_bytes(&self) -> u64 {
+        match self {
+            ReplaceStaged::Png(staged) => staged.size_bytes,
+            ReplaceStaged::Raw(staged) => staged.size_bytes,
+        }
+    }
+
+    fn finalize(self) -> Result<PlacedBlob, ApiError> {
+        match self {
+            ReplaceStaged::Png(staged) => staged.finalize(),
+            ReplaceStaged::Raw(staged) => staged.finalize(),
+        }
+    }
+}
+
+struct ReplaceFileInput {
+    role: FileRole,
+    ordinal: u32,
+    name: String,
+    mime: String,
+    relative_path: Option<String>,
+    technical_facts: TechnicalFacts,
+    staged: ReplaceStaged,
+}
+
+struct PlacedReplaceFile {
+    role: FileRole,
+    ordinal: u32,
+    name: String,
+    mime: String,
+    relative_path: Option<String>,
+    technical_facts: TechnicalFacts,
+    placed: PlacedBlob,
+}
+
 fn replace_content_inner(
     state: &CoreState,
     auth: &AuthContext,
@@ -1629,97 +1707,311 @@ fn replace_content_inner(
     precheck
         .context
         .verify_existing_file(&source_path, &parsed.source, FileRole::Primary, 0)?;
-    let primary_staged =
-        blob::stage_source_file(state.library.root(), &source_path, source_name.clone())?;
-    check_upload_staged(
-        &precheck.context,
-        &parsed.source,
-        &primary_staged,
-        FileRole::Primary,
-        0,
-    )?;
-    let mut staged_files: Vec<(FileRole, u32, String, String, blob::StagedBlob)> = vec![(
-        FileRole::Primary,
-        0,
-        source_name,
-        parsed.source.clone(),
-        primary_staged,
-    )];
-    for spec in validated_files {
-        let path = precheck
-            .context
-            .resolve(state, &spec.source)
-            .map_err(|error| {
-                crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
-            })?;
-        precheck
-            .context
-            .verify_existing_file(&path, &spec.source, spec.role, spec.ordinal)
-            .map_err(|error| {
-                crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
-            })?;
-        let staged = blob::stage_source_file(state.library.root(), &path, spec.name.clone())
-            .map_err(|error| {
-                crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
-            })?;
+    let (primary_peek, primary_peek_sha, primary_peek_size) =
+        media::read_source_bytes(&source_path)?;
+    let primary_mime = crate::content::mime_for_path_and_bytes(&parsed.source, &primary_peek);
+    let primary_is_png = primary_mime == "image/png";
+
+    let mut replace_files: Vec<ReplaceFileInput> = Vec::with_capacity(1 + validated_files.len());
+    let normalized_asset_class: AssetClass;
+    let normalized_frame_map: FrameMapView;
+    let normalized_sequences: Vec<SequenceView>;
+    let normalized_default_sequence: Option<String>;
+    let normalized_summary: FrameStructureSummary;
+    let warnings: Vec<ImportWarning>;
+    let mut content: Option<crate::content::ParsedContent> = None;
+
+    if primary_is_png {
+        let primary_staged =
+            blob::stage_source_file(state.library.root(), &source_path, source_name.clone())?;
         check_upload_staged(
             &precheck.context,
-            &spec.source,
-            &staged,
-            spec.role,
-            spec.ordinal,
+            &parsed.source,
+            &primary_staged,
+            FileRole::Primary,
+            0,
         )?;
-        staged_files.push((spec.role, spec.ordinal, spec.name, spec.source, staged));
-    }
-    let file_infos: Vec<frames::SourceFileInfo> = staged_files
-        .iter()
-        .map(|(role, ordinal, _, _, staged)| frames::SourceFileInfo {
-            role: *role,
-            ordinal: *ordinal,
-            width: staged.decoded.width,
-            height: staged.decoded.height,
-        })
-        .collect();
-    let normalized: NormalizedFrameStructure = if parsed.reuse_frame_structure {
-        let spec = frames::frame_structure_from_normalized(
-            &precheck.current_version.frame_map,
-            &precheck.current_version.sequences,
-        )?;
-        frames::normalize_frame_structure_with_files(&spec, &file_infos)?
-    } else {
-        let spec = parsed
-            .frame_structure
-            .clone()
-            .unwrap_or(FrameStructureSpec {
-                mode: FrameStructureMode::Single,
-                grid: None,
-                empty_keys: None,
-                frames: None,
-                sequences: None,
-            });
-        frames::normalize_frame_structure_with_files(&spec, &file_infos)?
-    };
-
-    if dry_run {
-        let file_refs: Vec<FileRefView> = staged_files
-            .iter()
-            .map(|(role, ordinal, name, _, staged)| FileRefView {
-                role: *role,
-                ordinal: *ordinal,
-                name: name.clone(),
+        let primary_facts = primary_staged.technical_facts();
+        replace_files.push(ReplaceFileInput {
+            role: FileRole::Primary,
+            ordinal: 0,
+            name: source_name.clone(),
+            mime: "image/png".to_string(),
+            relative_path: None,
+            technical_facts: primary_facts,
+            staged: ReplaceStaged::Png(primary_staged),
+        });
+        for spec in validated_files {
+            let path = precheck
+                .context
+                .resolve(state, &spec.source)
+                .map_err(|error| {
+                    crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
+                })?;
+            precheck
+                .context
+                .verify_existing_file(&path, &spec.source, spec.role, spec.ordinal)
+                .map_err(|error| {
+                    crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
+                })?;
+            let staged = blob::stage_source_file(state.library.root(), &path, spec.name.clone())
+                .map_err(|error| {
+                    crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
+                })?;
+            check_upload_staged(
+                &precheck.context,
+                &spec.source,
+                &staged,
+                spec.role,
+                spec.ordinal,
+            )?;
+            let facts = staged.technical_facts();
+            replace_files.push(ReplaceFileInput {
+                role: spec.role,
+                ordinal: spec.ordinal,
+                name: spec.name.clone(),
                 mime: "image/png".to_string(),
-                blob_sha256: staged.sha256.clone(),
-                size_bytes: staged.size_bytes,
-                technical_facts: Some(staged.technical_facts()),
+                relative_path: None,
+                technical_facts: facts,
+                staged: ReplaceStaged::Png(staged),
+            });
+        }
+        let file_infos: Vec<frames::SourceFileInfo> = replace_files
+            .iter()
+            .map(|file| match &file.staged {
+                ReplaceStaged::Png(staged) => frames::SourceFileInfo {
+                    role: file.role,
+                    ordinal: file.ordinal,
+                    width: staged.decoded.width,
+                    height: staged.decoded.height,
+                },
+                ReplaceStaged::Raw(_) => unreachable!("png package"),
             })
             .collect();
+        let normalized: NormalizedFrameStructure = if parsed.reuse_frame_structure {
+            let spec = frames::frame_structure_from_normalized(
+                &precheck.current_version.frame_map,
+                &precheck.current_version.sequences,
+            )?;
+            frames::normalize_frame_structure_with_files(&spec, &file_infos)?
+        } else {
+            let spec = parsed
+                .frame_structure
+                .clone()
+                .unwrap_or(FrameStructureSpec {
+                    mode: FrameStructureMode::Single,
+                    grid: None,
+                    empty_keys: None,
+                    frames: None,
+                    sequences: None,
+                });
+            frames::normalize_frame_structure_with_files(&spec, &file_infos)?
+        };
+        normalized_asset_class = normalized.asset_class;
+        normalized_frame_map = normalized.frame_map;
+        normalized_sequences = normalized.sequences;
+        normalized_default_sequence = normalized.default_sequence;
+        normalized_summary = normalized.summary;
+        warnings = normalized.warnings;
+    } else {
+        if parsed.reuse_frame_structure {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "reuse_frame_structure is not applicable to non-PNG packages",
+            )
+            .with_detail("field", "reuse_frame_structure")
+            .with_detail("reason", "frame_structure_not_applicable"));
+        }
+        if let Some(spec) = &parsed.frame_structure
+            && spec.mode != FrameStructureMode::None
+        {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "explicit frame_structure is not applicable to non-PNG packages",
+            )
+            .with_detail("field", "frame_structure")
+            .with_detail("reason", "frame_structure_not_applicable"));
+        }
+        if 1 + validated_files.len() > crate::content::MAX_CONTENT_PACKAGE_FILES {
+            return Err(crate::content::limit_error(
+                "package_files",
+                "file package exceeds the file count limit",
+                crate::content::MAX_CONTENT_PACKAGE_FILES,
+            ));
+        }
+        let source_delay = crate::fault::content_source_delay();
+        if !source_delay.is_zero() {
+            std::thread::sleep(source_delay);
+        }
+        let primary_staged = blob::stage_raw_bytes(
+            state.library.root(),
+            &primary_peek,
+            source_name.clone(),
+            primary_mime.clone(),
+        )?;
+        let primary_sha256 = primary_staged.sha256.clone();
+        let primary_size_bytes = primary_staged.size_bytes;
+        if primary_sha256 != primary_peek_sha || primary_size_bytes != primary_peek_size {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "staged source digest does not match read snapshot",
+            ));
+        }
+        precheck.context.check_upload_content(
+            &parsed.source,
+            &primary_sha256,
+            primary_size_bytes,
+            FileRole::Primary,
+            0,
+        )?;
+        let primary_relative = crate::content::normalize_reference(&parsed.source)
+            .unwrap_or_else(|| parsed.source.clone());
+        let primary_facts = crate::content::neutral_facts(
+            primary_mime.clone(),
+            primary_size_bytes,
+            primary_sha256.clone(),
+        );
+        let mut package_files: Vec<crate::content::PackageFile> =
+            Vec::with_capacity(1 + validated_files.len());
+        package_files.push(crate::content::PackageFile {
+            role: FileRole::Primary,
+            ordinal: 0,
+            relative_path: primary_relative.clone(),
+            name: source_name.clone(),
+            mime: primary_mime.clone(),
+            bytes: primary_peek,
+            sha256: primary_sha256.clone(),
+            size_bytes: primary_size_bytes,
+            technical_facts: primary_facts.clone(),
+            pixels: None,
+        });
+        let mut extra_inputs = Vec::with_capacity(validated_files.len());
+        for spec in validated_files {
+            let path = precheck
+                .context
+                .resolve(state, &spec.source)
+                .map_err(|error| {
+                    crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
+                })?;
+            precheck
+                .context
+                .verify_existing_file(&path, &spec.source, spec.role, spec.ordinal)
+                .map_err(|error| {
+                    crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
+                })?;
+            let (bytes, _, _) = media::read_source_bytes(&path).map_err(|error| {
+                crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
+            })?;
+            let source_delay = crate::fault::content_source_delay();
+            if !source_delay.is_zero() {
+                std::thread::sleep(source_delay);
+            }
+            let mime = crate::content::mime_for_path_and_bytes(&spec.source, &bytes);
+            let staged = blob::stage_raw_bytes(
+                state.library.root(),
+                &bytes,
+                spec.name.clone(),
+                mime.clone(),
+            )
+            .map_err(|error| {
+                crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
+            })?;
+            let sha256 = staged.sha256.clone();
+            let size_bytes = staged.size_bytes;
+            precheck.context.check_upload_content(
+                &spec.source,
+                &sha256,
+                size_bytes,
+                spec.role,
+                spec.ordinal,
+            )?;
+            let pixels = if mime == "image/png" {
+                Some(media::decode_png_bytes(&bytes).map_err(|error| {
+                    crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
+                })?)
+            } else {
+                None
+            };
+            let facts = match &pixels {
+                Some(pixels) => pixels.image().technical_facts(sha256.clone(), size_bytes),
+                None => crate::content::neutral_facts(mime.clone(), size_bytes, sha256.clone()),
+            };
+            let relative_path = crate::content::normalize_reference(&spec.source)
+                .unwrap_or_else(|| spec.source.clone());
+            package_files.push(crate::content::PackageFile {
+                role: spec.role,
+                ordinal: spec.ordinal,
+                relative_path: relative_path.clone(),
+                name: spec.name.clone(),
+                mime: mime.clone(),
+                bytes,
+                sha256: sha256.clone(),
+                size_bytes,
+                technical_facts: facts.clone(),
+                pixels,
+            });
+            extra_inputs.push(ReplaceFileInput {
+                role: spec.role,
+                ordinal: spec.ordinal,
+                name: spec.name,
+                mime,
+                relative_path: Some(relative_path),
+                technical_facts: facts,
+                staged: ReplaceStaged::Raw(staged),
+            });
+        }
+        let temp_dir = state.library.root().join("tmp").join("content");
+        let parsed_content =
+            crate::content::parse_package(&package_files[0], &package_files[1..], &temp_dir)?;
+        normalized_asset_class = parsed_content.asset_class;
+        normalized_frame_map = parsed_content.frame_map.clone();
+        normalized_sequences = parsed_content.sequences.clone();
+        normalized_default_sequence = parsed_content.default_sequence.clone();
+        normalized_summary = parsed_content.frame_structure_summary.clone();
+        warnings = parsed_content
+            .warnings
+            .iter()
+            .map(|warning| ImportWarning {
+                code: warning.code.clone(),
+                message: warning.message.clone(),
+                details: warning.details.clone(),
+            })
+            .collect();
+        content = Some(parsed_content);
+        replace_files.push(ReplaceFileInput {
+            role: FileRole::Primary,
+            ordinal: 0,
+            name: source_name,
+            mime: primary_mime,
+            relative_path: Some(primary_relative),
+            technical_facts: primary_facts,
+            staged: ReplaceStaged::Raw(primary_staged),
+        });
+        replace_files.extend(extra_inputs);
+    }
+
+    if dry_run {
+        let file_refs: Vec<FileRefView> = replace_files
+            .iter()
+            .map(|file| FileRefView {
+                role: file.role,
+                ordinal: file.ordinal,
+                name: file.name.clone(),
+                mime: file.mime.clone(),
+                blob_sha256: file.staged.sha256().to_string(),
+                size_bytes: file.staged.size_bytes(),
+                relative_path: file.relative_path.clone(),
+                technical_facts: Some(file.technical_facts.clone()),
+            })
+            .collect();
+        let technical_facts = replace_files[0].technical_facts.clone();
         let plan = PlannedVersion {
-            asset_class: normalized.asset_class,
-            technical_facts: staged_files[0].4.technical_facts(),
+            asset_class: normalized_asset_class,
+            technical_facts,
             file_refs,
-            frame_map: normalized.frame_map,
-            sequences: normalized.sequences,
-            frame_structure_summary: normalized.summary,
+            frame_map: normalized_frame_map,
+            sequences: normalized_sequences,
+            frame_structure_summary: normalized_summary,
         };
         let result = ReplaceContentResult {
             asset_id: parsed.asset_id,
@@ -1730,18 +2022,25 @@ fn replace_content_inner(
             new_version_id: None,
             version: None,
             plan: Some(plan),
-            warnings: normalized.warnings,
+            warnings,
         };
         let value = serde_json::to_value(&result)
             .map_err(|error| db::internal_error("result encode", error))?;
-        // Staged blobs drop at scope end and remove their temp files.
         return Ok(value);
     }
 
-    let mut placed_files: Vec<(FileRole, u32, String, PlacedBlob)> =
-        Vec::with_capacity(staged_files.len());
-    for (role, ordinal, name, _source, staged) in staged_files {
-        placed_files.push((role, ordinal, name, staged.finalize()?));
+    let mut placed_files: Vec<PlacedReplaceFile> = Vec::with_capacity(replace_files.len());
+    for file in replace_files {
+        let placed = file.staged.finalize()?;
+        placed_files.push(PlacedReplaceFile {
+            role: file.role,
+            ordinal: file.ordinal,
+            name: file.name,
+            mime: file.mime,
+            relative_path: file.relative_path,
+            technical_facts: file.technical_facts,
+            placed,
+        });
     }
 
     let principal = auth.idempotency_principal();
@@ -1789,20 +2088,21 @@ fn replace_content_inner(
     let version_number = next_version_number.max(1) as u32;
     let version_id = uuid::Uuid::new_v4().to_string();
     let created_by = auth.actor_ref();
-    let technical_facts = placed_files[0].3.technical_facts.clone();
+    let technical_facts = placed_files[0].technical_facts.clone();
     let file_refs: Vec<FileRefView> = placed_files
         .iter()
-        .map(|(role, ordinal, name, placed)| FileRefView {
-            role: *role,
-            ordinal: *ordinal,
-            name: name.clone(),
-            mime: "image/png".to_string(),
-            blob_sha256: placed.sha256.clone(),
-            size_bytes: placed.size_bytes,
-            technical_facts: Some(placed.technical_facts.clone()),
+        .map(|file| FileRefView {
+            role: file.role,
+            ordinal: file.ordinal,
+            name: file.name.clone(),
+            mime: file.mime.clone(),
+            blob_sha256: file.placed.sha256.clone(),
+            size_bytes: file.placed.size_bytes,
+            relative_path: file.relative_path.clone(),
+            technical_facts: Some(file.technical_facts.clone()),
         })
         .collect();
-    let primary_blob_sha256 = placed_files[0].3.sha256.clone();
+    let primary_blob_sha256 = placed_files[0].placed.sha256.clone();
     insert_version_row(
         &tx,
         &version_id,
@@ -1813,10 +2113,10 @@ fn replace_content_inner(
         &created_by,
         &file_refs,
         &technical_facts,
-        &normalized.frame_map,
-        &normalized.sequences,
-        normalized.default_sequence.as_deref(),
-        &normalized.summary,
+        &normalized_frame_map,
+        &normalized_sequences,
+        normalized_default_sequence.as_deref(),
+        &normalized_summary,
     )?;
     db::map_db(
         "asset current version update",
@@ -1825,7 +2125,7 @@ fn replace_content_inner(
              SET asset_class = ?1, current_version_id = ?2, updated_at = ?3
              WHERE asset_id = ?4",
             params![
-                asset_class_as_str(normalized.asset_class),
+                asset_class_as_str(normalized_asset_class),
                 version_id,
                 now_text,
                 parsed.asset_id
@@ -1839,8 +2139,20 @@ fn replace_content_inner(
     // based on the new current version.
     let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
     metadata_commands::invalidate_on_version_change_tx(&tx, &asset, &version_id, &now_text)?;
-    for (_, _, _, placed) in &placed_files {
-        ensure_blob_row(&tx, &placed.sha256, placed.size_bytes, &now_text)?;
+    for file in &placed_files {
+        ensure_blob_row(&tx, &file.placed.sha256, file.placed.size_bytes, &now_text)?;
+    }
+    // Old versions' content profiles/units are derived data and are cleaned
+    // on content replacement; new content is stored with the new version.
+    crate::content::delete_content_for_asset_except(&tx, &parsed.asset_id, &version_id)?;
+    if let Some(parsed_content) = &content {
+        crate::content::insert_parsed_content_tx(
+            &tx,
+            &version_id,
+            &parsed.asset_id,
+            parsed_content,
+            &now_text,
+        )?;
     }
     let version_view = VersionRow {
         version_id: version_id.clone(),
@@ -1851,10 +2163,10 @@ fn replace_content_inner(
         created_by,
         file_refs,
         technical_facts,
-        frame_map: normalized.frame_map.clone(),
-        sequences: normalized.sequences.clone(),
-        default_sequence: normalized.default_sequence.clone(),
-        summary: normalized.summary.clone(),
+        frame_map: normalized_frame_map.clone(),
+        sequences: normalized_sequences.clone(),
+        default_sequence: normalized_default_sequence.clone(),
+        summary: normalized_summary.clone(),
     }
     .view();
     let resource = format!("asset:{}", parsed.asset_id);
@@ -1865,8 +2177,14 @@ fn replace_content_inner(
     audit_detail.insert("blob_sha256".to_string(), json!(primary_blob_sha256));
     audit_detail.insert(
         "asset_class".to_string(),
-        json!(asset_class_as_str(normalized.asset_class)),
+        json!(asset_class_as_str(normalized_asset_class)),
     );
+    if let Some(parsed_content) = &content {
+        audit_detail.insert(
+            "content_format".to_string(),
+            json!(parsed_content.format_id),
+        );
+    }
     if parsed.reuse_frame_structure {
         audit_detail.insert("reused_frame_structure".to_string(), json!(true));
     }
@@ -1921,7 +2239,7 @@ fn replace_content_inner(
         new_version_id: Some(version_id),
         version: Some(version_view),
         plan: None,
-        warnings: normalized.warnings,
+        warnings,
     };
     let value = serde_json::to_value(&result)
         .map_err(|error| db::internal_error("result encode", error))?;
@@ -3770,10 +4088,10 @@ pub(crate) fn restore_version(
 }
 
 pub(crate) fn asset_class_for_frame_map(frame_map: &FrameMapView) -> AssetClass {
-    if frame_map.mode == FrameStructureMode::Single {
-        AssetClass::StaticImage
-    } else {
-        AssetClass::FrameSequence
+    match frame_map.mode {
+        FrameStructureMode::Single => AssetClass::StaticImage,
+        FrameStructureMode::None => AssetClass::Opaque,
+        _ => AssetClass::FrameSequence,
     }
 }
 
@@ -4178,8 +4496,8 @@ pub fn insert_version_row(
             conn.execute(
                 "INSERT INTO version_file_refs(
                     version_id, role, ordinal, position, name, mime, blob_sha256, size_bytes,
-                    technical_facts_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    technical_facts_json, relative_path
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     version_id,
                     role_as_str(file_ref.role),
@@ -4190,6 +4508,7 @@ pub fn insert_version_row(
                     file_ref.blob_sha256,
                     file_ref.size_bytes as i64,
                     facts_json,
+                    file_ref.relative_path,
                 ],
             ),
         )?;

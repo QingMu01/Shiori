@@ -1,5 +1,5 @@
 //! Phase 4.3 MCP tests: rights reads, search/facet rights filters and the
-//! 20-tool surface across stdio and loopback HTTP.
+//! 20-tool surface (updated to 21 in phase 5.1) across stdio and loopback HTTP.
 
 mod common;
 
@@ -245,13 +245,13 @@ fn tools_surface_counts_http_parity_and_rights_schema() {
         CapabilityTier::FullContentWrite,
     );
 
-    for (session, expected) in [(&ro, 12usize), (&mw, 14), (&fw, 20)] {
+    for (session, expected) in [(&ro, 13usize), (&mw, 15), (&fw, 21)] {
         let mut client = McpClient::start(&fixture.runtime, &session.token);
         client.initialize_and_notify();
         let names = tool_names(&mut client);
         assert_eq!(names.len(), expected, "tool surface: {names:?}");
         assert!(names.iter().any(|name| name == "get_rights"));
-        if expected == 12 {
+        if expected == 13 {
             let listed = client.request("tools/list", json!({}));
             let tools = listed["result"]["tools"].as_array().unwrap();
             let get_rights = tools
@@ -339,7 +339,7 @@ fn tools_surface_counts_http_parity_and_rights_schema() {
         .map(|tool| tool["name"].as_str().expect("name").to_string())
         .collect();
     assert_eq!(stdio_names, http_names);
-    assert_eq!(http_names.len(), 12);
+    assert_eq!(http_names.len(), 13);
     assert_eq!(
         http.rpc(&json!({
             "jsonrpc": "2.0",

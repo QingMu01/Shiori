@@ -1016,6 +1016,31 @@ fn submit_inner(
     let version = assets::load_version(&tx, &version_id)?
         .filter(|version| version.asset_id == raw.asset_id)
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
+    if version.frame_map.mode == FrameStructureMode::None {
+        let mut error = ApiError::new(
+            ErrorCode::UnsupportedType,
+            "save_as is only supported for frame assets",
+        )
+        .with_detail("reason", "unsupported_asset_class")
+        .with_detail("asset_class", assets::asset_class_as_str(asset.asset_class))
+        .with_detail("capability", {
+            let mut capability = serde_json::json!({
+                "supported": false,
+                "asset_class": assets::asset_class_as_str(asset.asset_class),
+                "preview_via": "content.preview",
+                "message": "non-frame assets cannot be materialized as frame sequences",
+            });
+            if let Some(stored) = crate::content::load_profile_view(&tx, &version.version_id)? {
+                capability["format_id"] = serde_json::json!(stored.profile.format_id);
+                capability["parse_state"] = serde_json::json!(stored.profile.parse_state.as_str());
+            }
+            capability
+        });
+        if let Some(capability) = error.details.get("capability").cloned() {
+            error = error.with_detail("capability", capability);
+        }
+        return Err(error);
+    }
     let resolved_selection = resolve_save_as_selection(raw.selection.as_ref(), &version)?;
     let selection_value = resolved_selection.selection_json();
     let selection_json = canonical_json_string(&selection_value)
@@ -1624,6 +1649,7 @@ fn build_save_as_files(
             mime: "image/png".to_string(),
             blob_sha256: placed.sha256.clone(),
             size_bytes: placed.size_bytes,
+            relative_path: None,
             technical_facts: Some(placed.technical_facts.clone()),
         });
         placed_blobs.push(placed);

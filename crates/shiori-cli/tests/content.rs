@@ -1368,7 +1368,11 @@ fn cli_mixed_direct_import_preserves_precheck_failures_and_replay() {
     assert_eq!(plan["success_count"], json!(1));
     assert_eq!(plan["failure_count"], json!(1));
     assert_eq!(plan["items"][0]["index"], json!(0));
-    assert_eq!(plan["items"][0]["error"]["code"], json!("unsupported_type"));
+    assert_eq!(plan["items"][0]["error"]["code"], json!("invalid_request"));
+    assert_eq!(
+        plan["items"][0]["error"]["details"]["reason"],
+        json!("frame_structure_not_applicable")
+    );
     assert_eq!(plan["items"][1]["index"], json!(1));
     assert_eq!(plan["items"][1]["ok"], json!(true));
     let draft_id = plan["draft_id"].as_str().unwrap().to_string();
@@ -1396,7 +1400,7 @@ fn cli_mixed_direct_import_preserves_precheck_failures_and_replay() {
     assert_eq!(items[0]["index"], json!(0));
     assert_eq!(items[0]["source"], json!("notes.txt"));
     assert_eq!(items[0]["ok"], json!(false));
-    assert_eq!(items[0]["error"]["code"], json!("unsupported_type"));
+    assert_eq!(items[0]["error"]["code"], json!("invalid_request"));
     assert_eq!(items[1]["index"], json!(1));
     assert_eq!(items[1]["source"], json!("idle.png"));
     assert_eq!(items[1]["ok"], json!(true));

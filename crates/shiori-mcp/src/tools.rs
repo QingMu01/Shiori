@@ -6,13 +6,16 @@ use shiori_api::{
     ApiError, AssetClass, AssetGetItemResult, AssetView, AssetsGetResult, BatchStatus,
     CandidateDeleteResult, CandidateItemView, CandidateSetListResult, CandidateSetSummary,
     CandidateSetView, CandidateUpdateMetadataResult, CandidatesPreviewResult, CapabilityTier,
-    CollectionOperationKind, CollectionOperationStatus, CollectionsUpdateResult, ContentReadResult,
-    ErrorCode, ExportSubmitResult, FacetField, FacetsListResult, FileRole, FindSimilarResult,
-    FrameStructureDiff, FrameStructureMode, FrameStructureSummary, HitReason, ImportCommitResult,
-    ImportPlanResult, ImportWarning, JobCancelResult, JobResult, JobView, LifecycleBatchResult,
-    LifecycleItemStatus, MoveAssetItemStatus, MoveAssetsResult, PlannedVersion, PreviewFrame,
-    PreviewManifest, PreviewReadResult, ProcessingState, Rect, ReplaceContentResult, RightsField,
-    RightsFieldValue, RightsSource, RightsView, SearchCard, SearchResult, SessionCapabilities,
+    CollectionOperationKind, CollectionOperationStatus, CollectionsUpdateResult,
+    ContentCapabilityView, ContentFormatsResult, ContentInspectResult, ContentPreviewKind,
+    ContentPreviewResult, ContentProfileView, ContentReadResult, ContentReadUnitResult,
+    ContentToolView, ContentUnitView, ContentUnitsPage, ErrorCode, ExportSubmitResult, FacetField,
+    FacetsListResult, FileRole, FindSimilarResult, FrameStructureDiff, FrameStructureMode,
+    FrameStructureSummary, HitReason, ImportCommitResult, ImportPlanResult, ImportWarning,
+    JobCancelResult, JobResult, JobView, LifecycleBatchResult, LifecycleItemStatus,
+    MoveAssetItemStatus, MoveAssetsResult, PlannedVersion, PreviewFrame, PreviewManifest,
+    PreviewReadResult, ProcessingState, Rect, ReplaceContentResult, RightsField, RightsFieldValue,
+    RightsSource, RightsView, SearchCard, SearchResult, SessionCapabilities,
     SetFrameStructureResult, SetFrameStructureStatus, SimilarReferenceInfo, TechnicalFacts,
     UpdateMetadataItemStatus, UpdateMetadataResult, VersionOrigin, VersionView,
 };
@@ -86,6 +89,7 @@ pub fn execute_tool(
         "cancel_job" => cancel_job(config, arguments),
         "get_capabilities" => get_capabilities(config, arguments),
         "get_rights" => get_rights(config, arguments),
+        "inspect_content" => inspect_content(config, arguments),
         _ => Err(CoreError::Api(unknown_tool_error(name))),
     }
 }
@@ -98,6 +102,13 @@ fn file_role_str(role: FileRole) -> &'static str {
         FileRole::Texture => "texture",
         FileRole::Skeleton => "skeleton",
         FileRole::Other => "other",
+        FileRole::Manifest => "manifest",
+        FileRole::Subtitle => "subtitle",
+        FileRole::Model => "model",
+        FileRole::Material => "material",
+        FileRole::Animation => "animation",
+        FileRole::Motion => "motion",
+        FileRole::Expression => "expression",
     }
 }
 
@@ -267,6 +278,29 @@ fn format_card(index: usize, card: &SearchCard) -> String {
             format_inline_mapping(&inline.preview)
         ));
     }
+    if let Some(locations) = &card.content_locations {
+        for (index, location) in locations.iter().enumerate() {
+            let mut line = format!(
+                "content_location[{}]: unit_id={} kind={} locator={} snippet={}",
+                index,
+                location.unit_id,
+                location.kind,
+                compact_json(&location.locator),
+                single_line(&location.snippet)
+            );
+            line.push_str(&format!(" file_role={}", file_role_str(location.file_role)));
+            if location.ordinal != 0 {
+                line.push_str(&format!(" ordinal={}", location.ordinal));
+            }
+            if let Some(relative_path) = &location.relative_path {
+                line.push_str(&format!(" relative_path={relative_path}"));
+            }
+            if let Some(text_sha256) = &location.text_sha256 {
+                line.push_str(&format!(" text_sha256={text_sha256}"));
+            }
+            lines.push(line);
+        }
+    }
     lines.join("\n")
 }
 
@@ -274,6 +308,11 @@ fn class_str(class: shiori_api::AssetClass) -> &'static str {
     match class {
         shiori_api::AssetClass::StaticImage => "static_image",
         shiori_api::AssetClass::FrameSequence => "frame_sequence",
+        shiori_api::AssetClass::Document => "document",
+        shiori_api::AssetClass::TimedMedia => "timed_media",
+        shiori_api::AssetClass::Model => "model",
+        shiori_api::AssetClass::Bundle => "bundle",
+        shiori_api::AssetClass::Opaque => "opaque",
     }
 }
 
@@ -1417,6 +1456,7 @@ fn class_from_summary(summary: &FrameStructureSummary) -> AssetClass {
         FrameStructureMode::Grid | FrameStructureMode::Explicit | FrameStructureMode::Files => {
             AssetClass::FrameSequence
         }
+        FrameStructureMode::None => AssetClass::Opaque,
     }
 }
 
@@ -2532,6 +2572,474 @@ fn format_rights_view_text(view: &RightsView) -> String {
         }
     }
     lines.join("\n")
+}
+
+fn compact_json(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+}
+
+fn single_line(text: &str) -> String {
+    text.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+fn content_parse_state_str(state: shiori_api::ContentParseState) -> &'static str {
+    state.as_str()
+}
+
+fn content_preview_state_str(state: shiori_api::ContentPreviewState) -> &'static str {
+    state.as_str()
+}
+
+fn content_preview_kind_str(kind: ContentPreviewKind) -> &'static str {
+    match kind {
+        ContentPreviewKind::DocumentText => "document_text",
+        ContentPreviewKind::Table => "table",
+        ContentPreviewKind::Subtitles => "subtitles",
+        ContentPreviewKind::ArchiveEntries => "archive_entries",
+        ContentPreviewKind::Unsupported => "unsupported",
+    }
+}
+
+fn format_content_tool(tool: &ContentToolView) -> String {
+    let mut text = format!(
+        "{} required={} available={}",
+        tool.id, tool.required, tool.available
+    );
+    if let Some(version) = &tool.version {
+        text.push_str(&format!(" version={version}"));
+    }
+    text
+}
+
+fn format_content_tools(tools: &[ContentToolView]) -> String {
+    if tools.is_empty() {
+        return "-".to_string();
+    }
+    tools
+        .iter()
+        .map(format_content_tool)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn format_content_capability(capability: &ContentCapabilityView) -> String {
+    format!(
+        "supported={} asset_class={} format_id={} format_version={} subtype={} parse_state={} preview_state={} supported_versions=[{}] preview_via={} tools=[{}] limitations=[{}] message={}",
+        capability.supported,
+        class_str(capability.asset_class),
+        capability.format_id,
+        capability.format_version.as_deref().unwrap_or("-"),
+        capability.subtype.as_deref().unwrap_or("-"),
+        content_parse_state_str(capability.parse_state),
+        content_preview_state_str(capability.preview_state),
+        capability.supported_versions.join(","),
+        capability.preview_via.as_deref().unwrap_or("-"),
+        format_content_tools(&capability.tools),
+        capability.limitations.join("; "),
+        capability.message
+    )
+}
+
+fn format_content_profile(profile: &ContentProfileView) -> String {
+    let mut text = format!(
+        "format_id: {}\nformat_version: {}\nsubtype: {}\nparser: {}@{}",
+        profile.format_id,
+        profile.format_version.as_deref().unwrap_or("-"),
+        profile.subtype.as_deref().unwrap_or("-"),
+        profile.parser_id,
+        profile.parser_version
+    );
+    text.push_str(&format!(
+        "\nparse_state: {}\npreview_state: {}\nstatistics: {}\nwarnings: {}\ntools: {}",
+        content_parse_state_str(profile.parse_state),
+        content_preview_state_str(profile.preview_state),
+        compact_json(&profile.statistics),
+        if profile.warnings.is_empty() {
+            "-".to_string()
+        } else {
+            profile
+                .warnings
+                .iter()
+                .map(|warning| warning.code.clone())
+                .collect::<Vec<_>>()
+                .join(",")
+        },
+        format_content_tools(&profile.tools)
+    ));
+    if profile.dependencies.is_empty() {
+        text.push_str("\ndependencies: -");
+    } else {
+        for dependency in &profile.dependencies {
+            let mut line = format!(
+                "\ndependency: kind={} path={} present={}",
+                dependency.kind, dependency.path, dependency.present
+            );
+            if let Some(role) = dependency.file_role {
+                line.push_str(&format!(" file_role={}", file_role_str(role)));
+            }
+            if dependency.file_ordinal != 0 {
+                line.push_str(&format!(" file_ordinal={}", dependency.file_ordinal));
+            }
+            text.push_str(&line);
+        }
+    }
+    text
+}
+
+fn format_content_unit(index: usize, unit: &ContentUnitView) -> String {
+    let mut line = format!(
+        "[{index}] unit_id={} kind={} order_index={} file_role={} text_length={} locator={}",
+        unit.unit_id,
+        unit.kind,
+        unit.order_index,
+        file_role_str(unit.file_role),
+        unit.text_length,
+        compact_json(&unit.locator)
+    );
+    if unit.ordinal != 0 {
+        line.push_str(&format!(" ordinal={}", unit.ordinal));
+    }
+    if let Some(relative_path) = &unit.relative_path {
+        line.push_str(&format!(" relative_path={relative_path}"));
+    }
+    if let Some(preview) = &unit.text_preview {
+        line.push_str(&format!(" text_preview={}", single_line(preview)));
+    }
+    if let Some(text_sha256) = &unit.text_sha256 {
+        line.push_str(&format!(" text_sha256={text_sha256}"));
+    }
+    line
+}
+
+fn format_content_units_page(page: &ContentUnitsPage, indent: &str) -> String {
+    let mut lines = vec![format!(
+        "{indent}units: asset_id={} version_id={} total={} returned={} has_more={} next_cursor={}",
+        page.asset_id,
+        page.version_id,
+        page.total,
+        page.items.len(),
+        page.has_more,
+        page.next_cursor.as_deref().unwrap_or("-")
+    )];
+    for (index, unit) in page.items.iter().enumerate() {
+        lines.push(format!("{indent}{}", format_content_unit(index, unit)));
+    }
+    lines.join("\n")
+}
+
+fn format_content_formats_text(result: &ContentFormatsResult) -> String {
+    let mut lines = vec![format!(
+        "formats: {}\nasset_classes: {}",
+        result.formats.len(),
+        result.asset_classes.len()
+    )];
+    for format in &result.formats {
+        lines.push(format!(
+            "format: format_id={} display_name={} class={} subtype={} supported_versions=[{}] extensions=[{}] mime_types=[{}] parser={}@{} capabilities=parse:{},preview:{},frames:{},locations:{},export_source:{} tools=[{}] limitations=[{}]",
+            format.format_id,
+            single_line(&format.display_name),
+            class_str(format.asset_class),
+            format.subtype.as_deref().unwrap_or("-"),
+            format.supported_versions.join(","),
+            format.extensions.join(","),
+            format.mime_types.join(","),
+            format.parser.id,
+            format.parser.version,
+            format.capabilities.parse,
+            format.capabilities.preview,
+            format.capabilities.frames,
+            format.capabilities.locations,
+            format.capabilities.export_source,
+            format_content_tools(&format.tools),
+            format.limitations.join("; ")
+        ));
+    }
+    for class in &result.asset_classes {
+        lines.push(format!(
+            "class: class_id={} label={} supported={} frame_based={} formats=[{}] description={}",
+            class.class_id,
+            single_line(&class.label),
+            class.supported,
+            class.frame_based,
+            class.formats.join(","),
+            single_line(&class.description)
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_content_inspect_text(result: &ContentInspectResult) -> String {
+    let mut lines = vec![
+        format!("asset_id: {}", result.asset_id),
+        format!("version_id: {}", result.version_id),
+        format!(
+            "capability: {}",
+            format_content_capability(&result.capability)
+        ),
+        format!(
+            "profile: {}",
+            format_content_profile(&result.profile).replace('\n', "\n  ")
+        ),
+        format!(
+            "units_summary: total={} text_units={} kinds={}",
+            result.units_summary.total,
+            result.units_summary.text_units,
+            if result.units_summary.kinds.is_empty() {
+                "-".to_string()
+            } else {
+                result
+                    .units_summary
+                    .kinds
+                    .iter()
+                    .map(|(kind, count)| format!("{kind}:{count}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+        ),
+    ];
+    if let Some(page) = &result.units {
+        lines.push(format_content_units_page(page, ""));
+    }
+    lines.join("\n")
+}
+
+fn format_content_units_text(page: &ContentUnitsPage) -> String {
+    format_content_units_page(page, "")
+}
+
+fn format_content_read_unit_text(result: &ContentReadUnitResult) -> String {
+    let mut lines = vec![
+        format!("asset_id: {}", result.asset_id),
+        format!("version_id: {}", result.version_id),
+        format!("unit_id: {}", result.unit_id),
+        format!("kind: {}", result.kind),
+        format!("locator: {}", compact_json(&result.locator)),
+        format!("file_role: {}", file_role_str(result.file_role)),
+    ];
+    if result.ordinal != 0 {
+        lines.push(format!("ordinal: {}", result.ordinal));
+    }
+    if let Some(relative_path) = &result.relative_path {
+        lines.push(format!("relative_path: {relative_path}"));
+    }
+    lines.push(format!(
+        "offset: {}\nchars_returned: {}\ntotal_chars: {}\ntruncated: {}\ntext_sha256: {}",
+        result.offset,
+        result.chars_returned,
+        result.total_chars,
+        result.truncated,
+        result.text_sha256.as_deref().unwrap_or("-")
+    ));
+    let mut text = lines.join("\n");
+    text.push_str("\ntext:\n");
+    text.push_str(&result.text);
+    text
+}
+
+fn format_content_preview_text(result: &ContentPreviewResult) -> String {
+    let mut lines = vec![
+        format!("asset_id: {}", result.asset_id),
+        format!("version_id: {}", result.version_id),
+        format!(
+            "format_id: {}\nsubtype: {}\nparse_state: {}\npreview_state: {}\nkind: {}\ntitle: {}\ntruncated: {}",
+            result.format_id,
+            result.subtype.as_deref().unwrap_or("-"),
+            content_parse_state_str(result.parse_state),
+            content_preview_state_str(result.preview_state),
+            content_preview_kind_str(result.kind),
+            result
+                .title
+                .as_deref()
+                .map(single_line)
+                .unwrap_or_else(|| "-".to_string()),
+            result.truncated
+        ),
+        format!(
+            "warnings: {}",
+            if result.warnings.is_empty() {
+                "-".to_string()
+            } else {
+                result
+                    .warnings
+                    .iter()
+                    .map(|warning| warning.code.clone())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+        ),
+        format!(
+            "capability: {}",
+            format_content_capability(&result.capability)
+        ),
+    ];
+    if let Some(text) = &result.text {
+        lines.push(format!("text: {}", single_line(text)));
+    }
+    lines.push(format!("blocks: {}", result.blocks.len()));
+    for (index, block) in result.blocks.iter().enumerate() {
+        let mut line = format!(
+            "  [{index}] kind={} locator={} text={}",
+            block.kind,
+            compact_json(&block.locator),
+            single_line(&block.text)
+        );
+        if let Some(unit_id) = &block.unit_id {
+            line.push_str(&format!(" unit_id={unit_id}"));
+        }
+        if let Some(page) = block.page {
+            line.push_str(&format!(" page={page}"));
+        }
+        lines.push(line);
+    }
+    lines.push(format!("sheets: {}", result.sheets.len()));
+    for (index, sheet) in result.sheets.iter().enumerate() {
+        lines.push(format!(
+            "  [{index}] name={} columns={} rows={} truncated={}",
+            single_line(&sheet.name),
+            sheet.columns,
+            sheet.rows.len(),
+            sheet.truncated
+        ));
+        for (row_index, row) in sheet.rows.iter().enumerate() {
+            lines.push(format!(
+                "    row[{row_index}]: {}",
+                row.iter()
+                    .map(|cell| single_line(cell))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ));
+        }
+    }
+    lines.push(format!("cues: {}", result.cues.len()));
+    for (index, cue) in result.cues.iter().enumerate() {
+        let mut line = format!(
+            "  [{index}] start_ms={} end_ms={} locator={} text={}",
+            cue.start_ms,
+            cue.end_ms,
+            compact_json(&cue.locator),
+            single_line(&cue.text)
+        );
+        if let Some(unit_id) = &cue.unit_id {
+            line.push_str(&format!(" unit_id={unit_id}"));
+        }
+        lines.push(line);
+    }
+    lines.push(format!("entries: {}", result.entries.len()));
+    for (index, entry) in result.entries.iter().enumerate() {
+        let mut line = format!(
+            "  [{index}] path={} directory={} size_bytes={}",
+            single_line(&entry.path),
+            entry.directory,
+            entry.size_bytes
+        );
+        if let Some(compressed_size) = entry.compressed_size {
+            line.push_str(&format!(" compressed_size={compressed_size}"));
+        }
+        if let Some(compression) = &entry.compression {
+            line.push_str(&format!(" compression={compression}"));
+        }
+        if let Some(text) = &entry.text {
+            line.push_str(&format!(" text={}", single_line(text)));
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+fn action_params(arguments: &Value, keys: &[&str]) -> Value {
+    let mut params = Map::new();
+    if let Some(object) = arguments.as_object() {
+        for key in keys {
+            if let Some(value) = object.get(*key) {
+                params.insert((*key).to_string(), value.clone());
+            }
+        }
+    }
+    Value::Object(params)
+}
+
+fn inspect_content(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match action {
+        "formats" => {
+            let raw = config.call_value("content.formats", json!({}))?;
+            let result: ContentFormatsResult = parse_result(raw.clone())?;
+            Ok(ToolOutput {
+                content: vec![text_block(format_content_formats_text(&result))],
+                structured: raw,
+            })
+        }
+        "inspect" => {
+            let params = action_params(
+                arguments,
+                &[
+                    "asset_id",
+                    "version_id",
+                    "include_units",
+                    "units_limit",
+                    "units_cursor",
+                ],
+            );
+            let raw = config.call_value("content.inspect", params)?;
+            let result: ContentInspectResult = parse_result(raw.clone())?;
+            Ok(ToolOutput {
+                content: vec![text_block(format_content_inspect_text(&result))],
+                structured: raw,
+            })
+        }
+        "units" => {
+            let params = action_params(
+                arguments,
+                &["asset_id", "version_id", "kind", "limit", "cursor"],
+            );
+            let raw = config.call_value("content.units", params)?;
+            let result: ContentUnitsPage = parse_result(raw.clone())?;
+            Ok(ToolOutput {
+                content: vec![text_block(format_content_units_text(&result))],
+                structured: raw,
+            })
+        }
+        "read_unit" => {
+            let params = action_params(
+                arguments,
+                &["asset_id", "version_id", "unit_id", "offset", "max_chars"],
+            );
+            let raw = config.call_value("content.read_unit", params)?;
+            let result: ContentReadUnitResult = parse_result(raw.clone())?;
+            Ok(ToolOutput {
+                content: vec![text_block(format_content_read_unit_text(&result))],
+                structured: raw,
+            })
+        }
+        "preview" => {
+            let params = action_params(
+                arguments,
+                &[
+                    "asset_id",
+                    "version_id",
+                    "unit_id",
+                    "page",
+                    "time_ms",
+                    "max_chars",
+                    "limit",
+                ],
+            );
+            let raw = config.call_value("content.preview", params)?;
+            let result: ContentPreviewResult = parse_result(raw.clone())?;
+            Ok(ToolOutput {
+                content: vec![text_block(format_content_preview_text(&result))],
+                structured: raw,
+            })
+        }
+        _ => Err(CoreError::Api(
+            ApiError::new(ErrorCode::InvalidRequest, "unknown inspect_content action")
+                .with_detail("field", "action")
+                .with_detail("reason", "invalid_value"),
+        )),
+    }
 }
 
 fn get_rights(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {

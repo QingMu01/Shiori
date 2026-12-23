@@ -12,81 +12,106 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 17;
+pub const CURRENT_SCHEMA_VERSION: u32 = 18;
 
 struct Migration {
     version: u32,
     sql: &'static str,
+    /// Table rebuilds that replace a referenced table require foreign key
+    /// enforcement to be suspended around the migration transaction.
+    requires_foreign_keys_off: bool,
 }
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
         sql: V1_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 2,
         sql: V2_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 3,
         sql: V3_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 4,
         sql: V4_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 5,
         sql: V5_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 6,
         sql: V6_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 7,
         sql: V7_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 8,
         sql: V8_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 9,
         sql: V9_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 10,
         sql: V10_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 11,
         sql: V11_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 12,
         sql: V12_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 13,
         sql: V13_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 14,
         sql: V14_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 15,
         sql: V15_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 16,
         sql: V16_SCHEMA,
+        requires_foreign_keys_off: false,
     },
     Migration {
         version: 17,
         sql: V17_SCHEMA,
+        requires_foreign_keys_off: false,
+    },
+    Migration {
+        version: 18,
+        sql: V18_SCHEMA,
+        requires_foreign_keys_off: true,
     },
 ];
 
@@ -1190,6 +1215,124 @@ SELECT
 FROM assets;
 "#;
 
+const V18_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS asset_classes (
+    class_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    support_status TEXT NOT NULL DEFAULT 'supported'
+        CHECK (support_status IN ('supported', 'reserved')),
+    frame_based INTEGER NOT NULL DEFAULT 0 CHECK (frame_based IN (0, 1)),
+    description TEXT,
+    introduced_schema INTEGER NOT NULL DEFAULT 18
+);
+
+INSERT OR IGNORE INTO asset_classes(class_id, label, support_status, frame_based, description, introduced_schema)
+VALUES
+    ('static_image', 'Static image', 'supported', 1, 'Single static raster image with one whole-image frame.', 18),
+    ('frame_sequence', 'Frame sequence', 'supported', 1, 'Animated sequence described by a FrameMap and sequences.', 18),
+    ('document', 'Document', 'supported', 0, 'Textual or structured document with locatable content units.', 18),
+    ('timed_media', 'Timed media', 'reserved', 0, 'Reserved for video and audio assets (phase 5.2).', 18),
+    ('model', 'Model', 'reserved', 0, 'Reserved for 3D, Spine and Live2D model packages (phase 5.3).', 18),
+    ('bundle', 'Bundle', 'supported', 0, 'Multi-file archive package whose entries are listed as content units.', 18),
+    ('opaque', 'Opaque', 'supported', 0, 'Unsupported or unknown file format kept readable and exportable.', 18);
+
+CREATE TABLE assets_v18 (
+    asset_id TEXT PRIMARY KEY,
+    asset_class TEXT NOT NULL REFERENCES asset_classes(class_id),
+    lifecycle TEXT NOT NULL DEFAULT 'active'
+        CHECK (lifecycle IN ('active', 'trashed', 'purged')),
+    placement_path TEXT NOT NULL DEFAULT '/',
+    current_version_id TEXT,
+    metadata_revision INTEGER NOT NULL DEFAULT 1 CHECK (metadata_revision >= 1),
+    title TEXT,
+    summary TEXT,
+    description TEXT,
+    category TEXT,
+    series TEXT,
+    applicable_scenes_json TEXT NOT NULL DEFAULT '[]',
+    avoid_scenes_json TEXT NOT NULL DEFAULT '[]',
+    notes TEXT,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    trashed_at TEXT,
+    purge_after TEXT,
+    purge_after_epoch INTEGER,
+    created_by_json TEXT NOT NULL DEFAULT '{}',
+    trashed_at_epoch INTEGER
+);
+INSERT INTO assets_v18(
+    asset_id, asset_class, lifecycle, placement_path, current_version_id,
+    metadata_revision, title, summary, description, category, series,
+    applicable_scenes_json, avoid_scenes_json, notes, tags_json, created_at,
+    updated_at, trashed_at, purge_after, purge_after_epoch, created_by_json,
+    trashed_at_epoch
+)
+SELECT
+    asset_id, asset_class, lifecycle, placement_path, current_version_id,
+    metadata_revision, title, summary, description, category, series,
+    applicable_scenes_json, avoid_scenes_json, notes, tags_json, created_at,
+    updated_at, trashed_at, purge_after, purge_after_epoch, created_by_json,
+    trashed_at_epoch
+FROM assets;
+DROP TABLE assets;
+ALTER TABLE assets_v18 RENAME TO assets;
+CREATE INDEX IF NOT EXISTS idx_assets_lifecycle ON assets(lifecycle, purge_after_epoch);
+CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
+
+ALTER TABLE version_file_refs ADD COLUMN relative_path TEXT;
+
+CREATE TABLE IF NOT EXISTS content_profiles (
+    version_id TEXT PRIMARY KEY REFERENCES asset_versions(version_id) ON DELETE CASCADE,
+    asset_id TEXT REFERENCES assets(asset_id) ON DELETE CASCADE,
+    format_id TEXT NOT NULL,
+    format_version TEXT,
+    subtype TEXT,
+    parser_id TEXT NOT NULL,
+    parser_version TEXT NOT NULL,
+    parse_state TEXT NOT NULL
+        CHECK (parse_state IN ('parsed', 'partial', 'unsupported', 'tool_missing', 'failed')),
+    preview_state TEXT NOT NULL
+        CHECK (preview_state IN ('ready', 'partial', 'unsupported', 'tool_missing', 'failed')),
+    statistics_json TEXT NOT NULL DEFAULT '{}',
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    dependencies_json TEXT NOT NULL DEFAULT '[]',
+    tools_json TEXT NOT NULL DEFAULT '[]',
+    limitations_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_content_profiles_asset
+    ON content_profiles(asset_id, version_id);
+CREATE INDEX IF NOT EXISTS idx_content_profiles_format
+    ON content_profiles(format_id, subtype);
+
+CREATE TABLE IF NOT EXISTS content_units (
+    unit_id TEXT PRIMARY KEY,
+    version_id TEXT NOT NULL REFERENCES asset_versions(version_id) ON DELETE CASCADE,
+    asset_id TEXT REFERENCES assets(asset_id) ON DELETE CASCADE,
+    file_role TEXT NOT NULL,
+    ordinal INTEGER NOT NULL DEFAULT 0 CHECK (ordinal >= 0),
+    relative_path TEXT,
+    unit_kind TEXT NOT NULL,
+    locator_json TEXT NOT NULL DEFAULT '{}',
+    text TEXT,
+    text_sha256 TEXT,
+    order_index INTEGER NOT NULL CHECK (order_index >= 0),
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_content_units_version_order
+    ON content_units(version_id, order_index, unit_id);
+CREATE INDEX IF NOT EXISTS idx_content_units_asset
+    ON content_units(asset_id, version_id);
+CREATE INDEX IF NOT EXISTS idx_content_units_kind
+    ON content_units(version_id, unit_kind);
+
+ALTER TABLE search_documents ADD COLUMN content_json TEXT NOT NULL DEFAULT '[]';
+INSERT OR REPLACE INTO settings(key, value) VALUES ('search_documents_reconcile', 'true');
+"#;
+
 pub struct Database {
     conn: Mutex<Connection>,
 }
@@ -1243,6 +1386,56 @@ pub fn migrate(conn: &mut Connection) -> Result<u32, StartupError> {
             std::io::Error::other(error.to_string()),
         )
     };
+    let schema_table_exists: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master
+             WHERE type = 'table' AND name = 'schema_migrations'",
+            [],
+            |row| row.get::<_, i64>(0).map(|value| value > 0),
+        )
+        .map_err(|error| map_err("failed to inspect schema_migrations", error))?;
+    let pre_current = if schema_table_exists {
+        applied_schema_version(conn)?
+    } else {
+        0
+    };
+    if pre_current > CURRENT_SCHEMA_VERSION {
+        return Err(StartupError::new(
+            StartupErrorKind::IncompatibleLibrary,
+            format!(
+                "library schema version {pre_current} is newer than supported version {CURRENT_SCHEMA_VERSION}; upgrade Shiori Core"
+            ),
+        ));
+    }
+    let needs_fk_off = MIGRATIONS
+        .iter()
+        .any(|migration| migration.version > pre_current && migration.requires_foreign_keys_off);
+    // Rebuilding a table referenced by foreign keys requires enforcement to be
+    // suspended outside the transaction; `foreign_key_check` below validates
+    // every reference before the migration commits.
+    if needs_fk_off {
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .map_err(|error| map_err("failed to suspend foreign keys", error))?;
+    }
+    let result = migrate_inner(conn, pre_current, needs_fk_off);
+    if needs_fk_off {
+        let _ = conn.pragma_update(None, "foreign_keys", "ON");
+    }
+    result
+}
+
+fn migrate_inner(
+    conn: &mut Connection,
+    pre_current: u32,
+    check_foreign_keys: bool,
+) -> Result<u32, StartupError> {
+    let map_err = |context: &'static str, error: rusqlite::Error| {
+        StartupError::with_source(
+            StartupErrorKind::Runtime,
+            context,
+            std::io::Error::other(error.to_string()),
+        )
+    };
     // All pending migrations share one transaction so a failure in a later
     // step cannot leave the catalog half-migrated relative to library.json.
     let tx = conn
@@ -1262,6 +1455,12 @@ pub fn migrate(conn: &mut Connection) -> Result<u32, StartupError> {
         })
         .map_err(|error| map_err("failed to read schema version", error))?;
     let mut current = applied.unwrap_or(0).max(0) as u32;
+    if current != pre_current {
+        return Err(StartupError::new(
+            StartupErrorKind::Runtime,
+            "library schema changed while migration transaction was starting",
+        ));
+    }
     if current > CURRENT_SCHEMA_VERSION {
         return Err(StartupError::new(
             StartupErrorKind::IncompatibleLibrary,
@@ -1294,6 +1493,42 @@ pub fn migrate(conn: &mut Connection) -> Result<u32, StartupError> {
         .map_err(|error| map_err("failed to record library migration", error))?;
         current = migration.version;
         pending = true;
+    }
+    if pending && check_foreign_keys {
+        let violations: rusqlite::Result<Vec<()>> = tx
+            .prepare("PRAGMA foreign_key_check")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |_row| Ok(()))
+                    .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            });
+        match violations {
+            Ok(rows) if rows.is_empty() => {}
+            Ok(rows) => {
+                return Err(StartupError::new(
+                    StartupErrorKind::Runtime,
+                    format!("migration produced {} foreign key violations", rows.len()),
+                ));
+            }
+            Err(error) => return Err(map_err("failed to verify migrated foreign keys", error)),
+        }
+        let integrity: rusqlite::Result<Vec<String>> = tx
+            .prepare("PRAGMA integrity_check")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            });
+        match integrity {
+            Ok(rows) if rows.len() == 1 && rows[0] == "ok" => {}
+            Ok(rows) => {
+                return Err(StartupError::new(
+                    StartupErrorKind::Runtime,
+                    format!("migration integrity check failed: {}", rows.join("; ")),
+                ));
+            }
+            Err(error) => return Err(map_err("failed to verify migrated integrity", error)),
+        }
     }
     if pending {
         tx.commit()

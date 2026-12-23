@@ -512,8 +512,9 @@ fn load_export_plans(
     params: &ExportParams,
     spec: &ParsedSpec,
     scope: &crate::access::AccessScope,
-) -> Result<(Vec<ExportItemPlan>, Option<u64>), ApiError> {
+) -> Result<(Vec<ExportItemPlan>, Option<u64>, bool), ApiError> {
     let mut plans = Vec::with_capacity(params.items.len());
+    let mut package_source_files = false;
     let mut total_outputs: u64 = 0;
     let mut total_source_bytes: u64 = 0;
     let mut source_bytes_present = false;
@@ -577,6 +578,19 @@ fn load_export_plans(
         let asset_class = assets::asset_class_for_frame_map(&version.frame_map);
         let (selection_json, output_count, output_bytes) = match spec.mode {
             ExportMode::Frames => {
+                if version.frame_map.mode == shiori_api::FrameStructureMode::None {
+                    return Err(with_item_context(
+                        ApiError::new(
+                            ErrorCode::UnsupportedType,
+                            "frame export is not supported for non-frame assets",
+                        )
+                        .with_detail("reason", "unsupported_asset_class")
+                        .with_detail("asset_class", assets::asset_class_as_str(asset_class))
+                        .with_detail("preview_method", "content.preview"),
+                        index_u32,
+                        &item.asset_id,
+                    ));
+                }
                 let resolved = export_manifest::resolve_export_selection(
                     ExportMode::Frames,
                     spec.selection.as_ref(),
@@ -600,20 +614,10 @@ fn load_export_plans(
                 )
                 .map_err(|error| with_item_context(error, index_u32, &item.asset_id))?;
                 let mut bytes = 0u64;
+                if export_manifest::is_package_version(&version) {
+                    package_source_files = true;
+                }
                 for file_ref in &version.file_refs {
-                    if file_ref.mime != "image/png" {
-                        return Err(with_item_context(
-                            ApiError::new(
-                                ErrorCode::UnsupportedType,
-                                "only PNG files are supported for source_files export",
-                            )
-                            .with_detail("mime", file_ref.mime.clone())
-                            .with_detail("file_role", assets::role_as_str(file_ref.role))
-                            .with_detail("file_ordinal", file_ref.ordinal),
-                            index_u32,
-                            &item.asset_id,
-                        ));
-                    }
                     if file_ref.size_bytes > MAX_EXPORT_OUTPUT_FILE_BYTES {
                         return Err(with_item_context(
                             ApiError::new(
@@ -668,7 +672,11 @@ fn load_export_plans(
             output_bytes,
         });
     }
-    Ok((plans, source_bytes_present.then_some(total_source_bytes)))
+    Ok((
+        plans,
+        source_bytes_present.then_some(total_source_bytes),
+        package_source_files,
+    ))
 }
 
 fn check_replay(
@@ -820,10 +828,15 @@ fn submit_inner(
 
     let canonical_target_dir = validate_export_target_dir(state, &params.target_dir)?;
     let target_path = resolve_target_path(&canonical_target_dir, &relative_dir)?;
-    let (plans, _total_source_bytes) = {
+    let (plans, _total_source_bytes, package_source_files) = {
         let mut conn = state.db.lock();
         let scope = crate::access::AccessScope::load(&conn, auth)?;
         load_export_plans(&mut conn, &params, &spec, &scope)?
+    };
+    let submit_processor = if package_source_files {
+        ("shiori-export-package", "1")
+    } else {
+        (EXPORT_PROCESSOR_ID, EXPORT_PROCESSOR_VERSION)
     };
 
     let owner_kind = match auth {
@@ -878,8 +891,8 @@ fn submit_inner(
                 "",
                 target_path_text,
                 target_path_text,
-                EXPORT_PROCESSOR_ID,
-                EXPORT_PROCESSOR_VERSION,
+                submit_processor.0,
+                submit_processor.1,
                 plans.len() as i64,
                 now_text,
             ],
@@ -986,8 +999,8 @@ fn submit_inner(
         status: JobStatus::Queued,
         target_path: target_path_text,
         processor: ProcessorRef {
-            id: EXPORT_PROCESSOR_ID.to_string(),
-            version: EXPORT_PROCESSOR_VERSION.to_string(),
+            id: submit_processor.0.to_string(),
+            version: submit_processor.1.to_string(),
         },
         items: plans
             .iter()
@@ -1759,7 +1772,7 @@ fn process_export_item_inner(
 ) -> Result<ItemOutcome, ApiError> {
     budget.check(item)?;
     budget.delay_for_test(item)?;
-    let (version, asset_class) = {
+    let (version, asset_class, content_profile) = {
         let conn = state.db.lock();
         let asset = assets::load_asset(&conn, &item.asset_id)?
             .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
@@ -1789,10 +1802,16 @@ fn process_export_item_inner(
             .filter(|version| version.asset_id == item.asset_id)
             .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
         let class = assets::asset_class_for_frame_map(&version.frame_map);
-        (version, class)
+        let profile = crate::content::load_profile_view(&conn, &version.version_id)?;
+        (version, class, profile)
     };
+    let package_mode = export_manifest::is_package_version(&version);
 
-    let files = preview::load_version_preview_files(state.library.root(), &version)?;
+    let files = if version.frame_map.mode == shiori_api::FrameStructureMode::None {
+        Vec::new()
+    } else {
+        preview::load_version_preview_files(state.library.root(), &version)?
+    };
     let parts: VersionManifestParts = export_manifest::compute_version_parts(&version, &files)?;
     let mut outputs: Vec<ExportManifestOutput> = Vec::new();
     let mut item_output_bytes = 0u64;
@@ -1889,13 +1908,6 @@ fn process_export_item_inner(
         ExportMode::SourceFiles => {
             for (file_ref_index, file_ref) in version.file_refs.iter().enumerate() {
                 budget.check(item)?;
-                if file_ref.mime != "image/png" {
-                    return Err(ApiError::new(
-                        ErrorCode::UnsupportedType,
-                        "only PNG files are supported for source_files export",
-                    )
-                    .with_detail("mime", file_ref.mime.clone()));
-                }
                 if file_ref.size_bytes > MAX_EXPORT_OUTPUT_FILE_BYTES {
                     return Err(ApiError::new(
                         ErrorCode::InvalidRequest,
@@ -1911,14 +1923,27 @@ fn process_export_item_inner(
                 })?;
                 let size_bytes = bytes.len() as u64;
                 let sha256 = sha256_hex(&bytes);
+                let path = if package_mode {
+                    let relative = file_ref
+                        .relative_path
+                        .clone()
+                        .unwrap_or_else(|| file_ref.name.clone());
+                    let path = export_manifest::package_output_path(item.index, &relative)?;
+                    if outputs.iter().any(|existing| existing.path == path) {
+                        return Err(ApiError::new(
+                            ErrorCode::InvalidRequest,
+                            "package export produced duplicate relative paths",
+                        )
+                        .with_detail("reason", "duplicate_package_path")
+                        .with_detail("path", path));
+                    }
+                    path
+                } else {
+                    export_manifest::source_output_path(item.index, file_ref_index as u32)
+                };
                 if size_bytes != file_ref.size_bytes || sha256 != file_ref.blob_sha256 {
-                    return Err(verification_error(
-                        item,
-                        &export_manifest::source_output_path(item.index, file_ref_index as u32),
-                        "sha256",
-                    ));
+                    return Err(verification_error(item, &path, "sha256"));
                 }
-                let path = export_manifest::source_output_path(item.index, file_ref_index as u32);
                 let candidate_path = outputs_dir.join(&path);
                 write_candidate_file(&candidate_path, &bytes)?;
                 let disk_bytes = fs::read(&candidate_path).map_err(|error| {
@@ -1950,10 +1975,36 @@ fn process_export_item_inner(
                 next_output_index = next_output_index.saturating_add(1);
                 item_output_bytes = item_output_bytes.saturating_add(size_bytes);
             }
-            export_manifest::frame_processor(json!({
-                "format": ExportFormat::Png.as_str(),
-                "mode": ExportMode::SourceFiles.as_str(),
-            }))
+            if package_mode {
+                let mut processor = export_manifest::package_processor(json!({
+                    "format": "package",
+                    "mode": ExportMode::SourceFiles.as_str(),
+                }));
+                if let Some(profile) = &content_profile {
+                    let tools: Vec<shiori_api::ExportToolRef> = profile
+                        .profile
+                        .tools
+                        .iter()
+                        .filter_map(|tool| {
+                            tool.version
+                                .as_ref()
+                                .map(|version| shiori_api::ExportToolRef {
+                                    id: tool.id.clone(),
+                                    version: version.clone(),
+                                })
+                        })
+                        .collect();
+                    if !tools.is_empty() {
+                        processor.tools = Some(tools);
+                    }
+                }
+                processor
+            } else {
+                export_manifest::frame_processor(json!({
+                    "format": ExportFormat::Png.as_str(),
+                    "mode": ExportMode::SourceFiles.as_str(),
+                }))
+            }
         }
     };
     let source = export_manifest::manifest_source(&item.asset_id, &version, asset_class);
@@ -1961,6 +2012,15 @@ fn process_export_item_inner(
         index: item.index,
         source,
         source_files: parts.source_files,
+        source_format: content_profile
+            .as_ref()
+            .map(|stored| shiori_api::ExportSourceFormat {
+                format_id: stored.profile.format_id.clone(),
+                format_version: stored.profile.format_version.clone(),
+                subtype: stored.profile.subtype.clone(),
+                parser_id: stored.profile.parser_id.clone(),
+                parser_version: stored.profile.parser_version.clone(),
+            }),
         frame_map: parts.frame_map,
         sequences: parts.sequences,
         processor,

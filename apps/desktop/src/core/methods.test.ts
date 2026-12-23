@@ -107,6 +107,19 @@ test("stage 4.3 rights and access-rule methods are allowed", () => {
   }
 });
 
+test("stage 5.1 content query methods are allowed", () => {
+  const allowed = [
+    "content.formats",
+    "content.inspect",
+    "content.units",
+    "content.read_unit",
+    "content.preview",
+  ];
+  for (const method of allowed) {
+    assert.equal(isCoreMethod(method), true, method);
+  }
+});
+
 test("shutdown and unexposed upload methods stay out of the whitelist", () => {
   const forbidden = [
     "admin.shutdown",

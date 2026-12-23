@@ -5586,7 +5586,8 @@ fn schema_v8_to_v9_upgrade_backfills_v2_derived_stats_and_rebuilds_documents() {
         db.execute("ALTER TABLE search_documents DROP COLUMN semantic_json", [])
             .expect("drop v9 column");
         db.execute_batch(
-            "DROP TABLE IF EXISTS upload_files;
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE IF EXISTS upload_files;
              DROP TABLE IF EXISTS upload_sessions;
              DROP TABLE IF EXISTS tag_promotion_tags;
              DROP TABLE IF EXISTS collection_members;
@@ -5616,6 +5617,18 @@ fn schema_v8_to_v9_upgrade_backfills_v2_derived_stats_and_rebuilds_documents() {
              DROP TABLE IF EXISTS asset_rights;
              DROP TABLE IF EXISTS access_rules;
              DELETE FROM settings WHERE key = 'access_generation';
+             DROP TABLE IF EXISTS content_units;
+             DROP TABLE IF EXISTS content_profiles;
+             CREATE TABLE assets_downgraded AS SELECT * FROM assets;
+             CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
+             DROP TABLE assets;
+             ALTER TABLE assets_downgraded RENAME TO assets;
+             CREATE INDEX IF NOT EXISTS idx_assets_lifecycle ON assets(lifecycle, purge_after_epoch);
+             CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
+             DROP TABLE IF EXISTS asset_classes;
+             ALTER TABLE version_file_refs DROP COLUMN relative_path;
+             ALTER TABLE search_documents DROP COLUMN content_json;
+             DELETE FROM settings WHERE key = 'search_documents_reconcile';
 ",
         )
         .expect("drop post-v8 schema additions");

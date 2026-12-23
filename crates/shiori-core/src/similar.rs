@@ -823,6 +823,7 @@ fn compute_similar(
                     matched_sequence: info.as_ref().and_then(|info| info.sequence.clone()),
                     matched_frame_key: Some(candidate_frame_key),
                     reasons,
+                    content_locations: None,
                 },
                 reference_frame_key,
                 reference_sequence,

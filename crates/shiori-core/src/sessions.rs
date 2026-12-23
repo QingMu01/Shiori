@@ -226,6 +226,9 @@ pub(crate) fn capabilities(
         supported_asset_classes: vec![
             shiori_api::AssetClass::StaticImage,
             shiori_api::AssetClass::FrameSequence,
+            shiori_api::AssetClass::Document,
+            shiori_api::AssetClass::Bundle,
+            shiori_api::AssetClass::Opaque,
         ],
         supported_preview_kinds: vec![
             shiori_api::PreviewKind::Frame,

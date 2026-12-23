@@ -270,9 +270,11 @@ pub fn reconcile_version_stats(state: &CoreState) -> Result<bool, ApiError> {
         let mut statement = db::map_db(
             "derived reconcile active prepare",
             conn.prepare(
-                "SELECT asset_id, current_version_id FROM assets
-                 WHERE lifecycle = 'active' AND current_version_id IS NOT NULL
-                 ORDER BY asset_id ASC",
+                "SELECT a.asset_id, a.current_version_id FROM assets a
+                 JOIN asset_versions v ON v.version_id = a.current_version_id
+                 WHERE a.lifecycle = 'active' AND a.current_version_id IS NOT NULL
+                   AND COALESCE(json_extract(v.frame_map_json, '$.mode'), 'single') != 'none'
+                 ORDER BY a.asset_id ASC",
             ),
         )?;
         let rows = statement
@@ -354,9 +356,11 @@ pub fn reconcile_previews(state: &CoreState) -> Result<bool, ApiError> {
         let mut statement = db::map_db(
             "preview reconcile active prepare",
             conn.prepare(
-                "SELECT asset_id, current_version_id FROM assets
-                 WHERE lifecycle = 'active' AND current_version_id IS NOT NULL
-                 ORDER BY asset_id ASC",
+                "SELECT a.asset_id, a.current_version_id FROM assets a
+                 JOIN asset_versions v ON v.version_id = a.current_version_id
+                 WHERE a.lifecycle = 'active' AND a.current_version_id IS NOT NULL
+                   AND COALESCE(json_extract(v.frame_map_json, '$.mode'), 'single') != 'none'
+                 ORDER BY a.asset_id ASC",
             ),
         )?;
         let rows = statement
@@ -518,6 +522,9 @@ fn compute_preview_outputs(
     let Some(version) = load_version_for_preview(state, &version_id)? else {
         return Ok(Vec::new());
     };
+    if version.frame_map.mode == FrameStructureMode::None || version.frame_map.frames.is_empty() {
+        return Ok(Vec::new());
+    }
     let files = preview::load_version_preview_files(state.library.root(), &version)?;
     let mut selections: Vec<(PreviewKind, PreviewSelection)> = Vec::new();
     match version.frame_map.mode {

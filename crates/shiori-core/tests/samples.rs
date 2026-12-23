@@ -168,6 +168,11 @@ fn samples_are_deterministic_and_match_source_expectations() {
             match sample_asset_class(code) {
                 shiori_api::AssetClass::StaticImage => "static_image",
                 shiori_api::AssetClass::FrameSequence => "frame_sequence",
+                shiori_api::AssetClass::Document => "document",
+                shiori_api::AssetClass::TimedMedia => "timed_media",
+                shiori_api::AssetClass::Model => "model",
+                shiori_api::AssetClass::Bundle => "bundle",
+                shiori_api::AssetClass::Opaque => "opaque",
             }
         );
         hashes.insert(sample.code.clone(), sha256_hex(&png));

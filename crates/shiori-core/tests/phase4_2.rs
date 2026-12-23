@@ -2518,7 +2518,14 @@ fn switch_cancel_queued_and_running_pinned_work() {
                     |row| row.get(0),
                 )
                 .unwrap();
-            (running >= 1).then_some(())
+            let job_running: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE job_id = ?1 AND status = 'running'",
+                    [&running_job_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (running >= 1 && job_running == 1).then_some(())
         },
     );
     let cancel_running = ws
@@ -4049,7 +4056,19 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
              DROP TABLE IF EXISTS asset_rights;
              DROP TABLE IF EXISTS access_rules;
              DELETE FROM settings WHERE key = \'access_generation\';
-             DELETE FROM schema_migrations WHERE version IN (16, 17);",
+             DROP TABLE IF EXISTS content_units;
+             DROP TABLE IF EXISTS content_profiles;
+             CREATE TABLE assets_downgraded AS SELECT * FROM assets;
+             CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
+             DROP TABLE assets;
+             ALTER TABLE assets_downgraded RENAME TO assets;
+             CREATE INDEX IF NOT EXISTS idx_assets_lifecycle ON assets(lifecycle, purge_after_epoch);
+             CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
+             DROP TABLE IF EXISTS asset_classes;
+             ALTER TABLE version_file_refs DROP COLUMN relative_path;
+             ALTER TABLE search_documents DROP COLUMN content_json;
+             DELETE FROM settings WHERE key = 'search_documents_reconcile';
+             DELETE FROM schema_migrations WHERE version IN (16, 17, 18);",
         )
         .expect("downgrade catalog to v15");
         db.execute(
@@ -4108,7 +4127,7 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        17
+        18
     );
     let backups: Vec<PathBuf> = std::fs::read_dir(ws.library.join("backups"))
         .expect("backups")
@@ -4122,7 +4141,7 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v15-to-v17-")
+            .starts_with("migration-v15-to-v18-")
     );
     let db = open_db(&ws.library);
     let provider: (String, String, i64, String) = db

@@ -818,6 +818,11 @@ fn dispatch_authenticated(
             crate::save_as::submit(state, auth, params_value, idempotency_key, request_id)
         }
         "content.read" => crate::assets::content_read(state, auth, params_value),
+        "content.formats" => crate::content::formats(state, auth, params_value),
+        "content.inspect" => crate::content::inspect(state, auth, params_value),
+        "content.units" => crate::content::units(state, auth, params_value),
+        "content.read_unit" => crate::content::read_unit(state, auth, params_value),
+        "content.preview" => crate::content::preview(state, auth, params_value),
         "jobs.get" => crate::jobs::get(state, auth, params_value),
         "admin.analysis.provider.set" => {
             crate::analysis::provider_set(state, auth, params_value, idempotency_key, request_id)

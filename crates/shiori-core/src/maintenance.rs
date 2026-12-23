@@ -304,6 +304,10 @@ fn rebuild_index_inner(
         drop(tx);
     }
 
+    // Repair missing derived content profiles/units from authoritative
+    // packages before rebuilding search documents so content indexing is
+    // restored as well (parsing runs outside any database lock).
+    crate::content::repair_missing_content(state)?;
     let preview_cache_files = collect_preview_cache_files(state.library.root());
     let removed_preview_files = preview_cache_files.len() as u64;
 

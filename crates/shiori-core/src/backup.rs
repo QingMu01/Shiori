@@ -36,6 +36,56 @@ const PENDING_PUBLICATION_SETTING_PREFIX: &str = "backup_pending_publication:";
 const STALE_ORPHAN_MARKER_AGE_SECONDS: u64 = 86_400;
 const EXCLUDES: &[&str] = &["backups", "core.lock", "derived", "tmp"];
 const SCHEMA_V17_TABLES: [&str; 3] = ["asset_rights", "asset_rights_history", "access_rules"];
+const SCHEMA_V18_TABLES: [&str; 3] = ["asset_classes", "content_profiles", "content_units"];
+const SCHEMA_V18_COLUMNS: &[(&str, &str)] = &[
+    ("assets", "asset_class"),
+    ("version_file_refs", "relative_path"),
+    ("asset_classes", "class_id"),
+    ("asset_classes", "label"),
+    ("asset_classes", "support_status"),
+    ("asset_classes", "frame_based"),
+    ("asset_classes", "description"),
+    ("asset_classes", "introduced_schema"),
+    ("content_profiles", "version_id"),
+    ("content_profiles", "asset_id"),
+    ("content_profiles", "format_id"),
+    ("content_profiles", "format_version"),
+    ("content_profiles", "subtype"),
+    ("content_profiles", "parser_id"),
+    ("content_profiles", "parser_version"),
+    ("content_profiles", "parse_state"),
+    ("content_profiles", "preview_state"),
+    ("content_profiles", "statistics_json"),
+    ("content_profiles", "warnings_json"),
+    ("content_profiles", "dependencies_json"),
+    ("content_profiles", "tools_json"),
+    ("content_profiles", "limitations_json"),
+    ("content_profiles", "created_at"),
+    ("content_profiles", "updated_at"),
+    ("content_units", "unit_id"),
+    ("content_units", "version_id"),
+    ("content_units", "asset_id"),
+    ("content_units", "file_role"),
+    ("content_units", "ordinal"),
+    ("content_units", "relative_path"),
+    ("content_units", "unit_kind"),
+    ("content_units", "locator_json"),
+    ("content_units", "text"),
+    ("content_units", "text_sha256"),
+    ("content_units", "order_index"),
+    ("content_units", "metadata_json"),
+    ("content_units", "created_at"),
+    ("search_documents", "content_json"),
+];
+const SCHEMA_V18_ASSET_CLASSES: [&str; 7] = [
+    "static_image",
+    "frame_sequence",
+    "document",
+    "timed_media",
+    "model",
+    "bundle",
+    "opaque",
+];
 const SCHEMA_V17_COLUMNS: &[(&str, &str)] = &[
     ("asset_rights", "source_credential_known"),
     ("asset_rights", "source_credential"),
@@ -2213,6 +2263,59 @@ fn inspect_catalog(
         }
     }
 
+    if db_schema.is_some_and(|version| version >= 18) {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_v18: Vec<&'static str> = SCHEMA_V18_TABLES
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        let missing_columns: Vec<String> = SCHEMA_V18_COLUMNS
+            .iter()
+            .filter(|(table, column)| !column_exists(table, column))
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        if !missing_v18.is_empty() || !missing_columns.is_empty() {
+            let mut missing_parts: Vec<String> = Vec::new();
+            missing_parts.extend(missing_v18.iter().map(|name| (*name).to_string()));
+            missing_parts.extend(missing_columns);
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(format!(
+                    "catalog is missing required schema v18 tables/columns: {}",
+                    missing_parts.join(", ")
+                )),
+            );
+        } else {
+            for class_id in SCHEMA_V18_ASSET_CLASSES {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT COUNT(*) > 0 FROM asset_classes WHERE class_id = ?1",
+                        params![class_id],
+                        |row| row.get::<_, i64>(0).map(|value| value > 0),
+                    )
+                    .unwrap_or(false);
+                if !exists {
+                    push_issue(
+                        issues,
+                        "catalog_integrity_failed",
+                        Some(format!(
+                            "catalog is missing required asset class `{class_id}`"
+                        )),
+                    );
+                }
+            }
+        }
+    }
+
     if let Some(manifest) = manifest
         && (missing.is_empty() || !legacy_v1)
     {
@@ -3176,6 +3279,8 @@ fn apply_restore_postprocessing(
         "analysis_vectors",
         "candidate_items",
         "candidate_sets",
+        "content_units",
+        "content_profiles",
     ] {
         db::map_db(
             "restore clear table",
@@ -3501,6 +3606,53 @@ fn validate_restored_catalog(
                     missing_parts.join(", ")
                 ),
             });
+        }
+    }
+    if schema >= 18 {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_tables: Vec<&'static str> = SCHEMA_V18_TABLES
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        let missing_columns: Vec<String> = SCHEMA_V18_COLUMNS
+            .iter()
+            .filter(|(table, column)| !column_exists(table, column))
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        if !missing_tables.is_empty() || !missing_columns.is_empty() {
+            let mut missing_parts: Vec<String> = Vec::new();
+            missing_parts.extend(missing_tables.iter().map(|name| (*name).to_string()));
+            missing_parts.extend(missing_columns);
+            return Err(ValidationFailure {
+                code: "catalog_integrity_failed",
+                detail: format!(
+                    "staged catalog is missing required schema v18 tables/columns: {}",
+                    missing_parts.join(", ")
+                ),
+            });
+        }
+        for class_id in SCHEMA_V18_ASSET_CLASSES {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM asset_classes WHERE class_id = ?1",
+                    params![class_id],
+                    |row| row.get::<_, i64>(0).map(|value| value > 0),
+                )
+                .unwrap_or(false);
+            if !exists {
+                return Err(ValidationFailure {
+                    code: "catalog_integrity_failed",
+                    detail: format!("staged catalog is missing required asset class `{class_id}`"),
+                });
+            }
         }
     }
 
@@ -4032,9 +4184,9 @@ struct VersionValidation {
 
 fn parse_file_role(value: &str) -> Option<String> {
     match value {
-        "primary" | "attachment" | "atlas_metadata" | "texture" | "skeleton" | "other" => {
-            Some(value.to_string())
-        }
+        "primary" | "attachment" | "atlas_metadata" | "texture" | "skeleton" | "other"
+        | "manifest" | "subtitle" | "model" | "material" | "animation" | "motion"
+        | "expression" => Some(value.to_string()),
         _ => None,
     }
 }
@@ -4047,6 +4199,13 @@ fn file_role_as_str(role: shiori_api::FileRole) -> &'static str {
         shiori_api::FileRole::Texture => "texture",
         shiori_api::FileRole::Skeleton => "skeleton",
         shiori_api::FileRole::Other => "other",
+        shiori_api::FileRole::Manifest => "manifest",
+        shiori_api::FileRole::Subtitle => "subtitle",
+        shiori_api::FileRole::Model => "model",
+        shiori_api::FileRole::Material => "material",
+        shiori_api::FileRole::Animation => "animation",
+        shiori_api::FileRole::Motion => "motion",
+        shiori_api::FileRole::Expression => "expression",
     }
 }
 

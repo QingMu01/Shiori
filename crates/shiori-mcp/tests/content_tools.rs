@@ -190,7 +190,7 @@ fn content_tool_visibility_hidden_calls_and_unknown_tool() {
         CapabilityTier::FullContentWrite,
     );
 
-    for (session, expected_count) in [(&ro, 12usize), (&mw, 14), (&fw, 20)] {
+    for (session, expected_count) in [(&ro, 13usize), (&mw, 15), (&fw, 21)] {
         let mut client = McpClient::start(&fixture.runtime, &session.token);
         client.initialize_and_notify();
         let response = client.request("tools/list", json!({}));
@@ -201,7 +201,7 @@ fn content_tool_visibility_hidden_calls_and_unknown_tool() {
             let present = tools.iter().any(|tool| tool["name"] == json!(name));
             assert_eq!(
                 present,
-                expected_count == 20,
+                expected_count == 21,
                 "tool {name} presence for {expected_count} tools"
             );
         }
@@ -1808,7 +1808,11 @@ fn import_assets_direct_mixed_upload_preserves_precheck_failures_and_replay() {
     assert_eq!(plan["failure_count"], json!(1));
     assert_eq!(plan["items"][0]["index"], json!(0));
     assert_eq!(plan["items"][0]["ok"], json!(false));
-    assert_eq!(plan["items"][0]["error"]["code"], json!("unsupported_type"));
+    assert_eq!(plan["items"][0]["error"]["code"], json!("invalid_request"));
+    assert_eq!(
+        plan["items"][0]["error"]["details"]["reason"],
+        json!("frame_structure_not_applicable")
+    );
     assert_eq!(plan["items"][1]["index"], json!(1));
     assert_eq!(plan["items"][1]["ok"], json!(true));
 
@@ -1843,7 +1847,7 @@ fn import_assets_direct_mixed_upload_preserves_precheck_failures_and_replay() {
     assert_eq!(items[0]["index"], json!(0));
     assert_eq!(items[0]["source"], json!("info.txt"));
     assert_eq!(items[0]["ok"], json!(false));
-    assert_eq!(items[0]["error"]["code"], json!("unsupported_type"));
+    assert_eq!(items[0]["error"]["code"], json!("invalid_request"));
     assert_eq!(items[1]["index"], json!(1));
     assert_eq!(items[1]["source"], json!("anim.png"));
     assert_eq!(items[1]["ok"], json!(true));

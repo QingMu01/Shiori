@@ -334,6 +334,264 @@ pub fn stage_source_file(
     result
 }
 
+/// Raw-file variant of `stage_source_file` for non-raster package files.
+/// Bytes are copied and hashed without PNG decoding; technical facts are
+/// neutral (zero geometry) and carry the detected MIME.
+pub struct RawStagedBlob {
+    library_root: PathBuf,
+    temp_path: PathBuf,
+    temp_registered: bool,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub source_name: String,
+    pub mime: String,
+}
+
+impl RawStagedBlob {
+    pub fn temp_path(&self) -> &Path {
+        &self.temp_path
+    }
+
+    pub fn finalize(mut self) -> Result<PlacedBlob, ApiError> {
+        let dest = blob_path(&self.library_root, &self.sha256);
+        let parent = dest
+            .parent()
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal, "invalid blob destination path"))?;
+        ensure_private_dir(parent)?;
+        {
+            let mut state = lock_registry();
+            *state.blob_refs.entry(self.sha256.clone()).or_insert(0) += 1;
+        }
+        let mut created = false;
+        let placement: Result<(), ApiError> = (|| {
+            if dest.exists() {
+                match media::file_sha256(&dest) {
+                    Ok((existing_hash, existing_size))
+                        if existing_hash == self.sha256 && existing_size == self.size_bytes =>
+                    {
+                        let _ = fs::remove_file(&self.temp_path);
+                        set_file_private(&dest);
+                        sync_parent_dir(parent);
+                        return Ok(());
+                    }
+                    _ => {
+                        let _ = fs::remove_file(&dest);
+                    }
+                }
+            }
+            created = true;
+            if let Err(error) = fs::rename(&self.temp_path, &dest) {
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    || error.kind() == io::ErrorKind::PermissionDenied
+                {
+                    let _ = fs::remove_file(&dest);
+                    fs::rename(&self.temp_path, &dest)
+                        .map_err(|_| ApiError::new(ErrorCode::Internal, "failed to place blob"))?;
+                } else {
+                    return Err(ApiError::new(ErrorCode::Internal, "failed to place blob"));
+                }
+            }
+            set_file_private(&dest);
+            sync_parent_dir(parent);
+            Ok(())
+        })();
+        match placement {
+            Ok(()) => {
+                if self.temp_registered {
+                    self.temp_registered = false;
+                    let mut state = lock_registry();
+                    state.tmp_paths.remove(&self.temp_path);
+                }
+                let technical_facts = crate::content::neutral_facts(
+                    self.mime.clone(),
+                    self.size_bytes,
+                    self.sha256.clone(),
+                );
+                let finalize_delay = fault::blob_finalize_delay();
+                if !finalize_delay.is_zero() {
+                    std::thread::sleep(finalize_delay);
+                }
+                fault::trigger("import.after_blob_staged_before_tx");
+                Ok(PlacedBlob {
+                    sha256: self.sha256.clone(),
+                    size_bytes: self.size_bytes,
+                    technical_facts,
+                    blob_path: dest,
+                    created,
+                    active: true,
+                })
+            }
+            Err(error) => {
+                let mut state = lock_registry();
+                if let Some(count) = state.blob_refs.get_mut(&self.sha256) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        state.blob_refs.remove(&self.sha256);
+                    }
+                }
+                drop(state);
+                if self.temp_registered {
+                    let _ = fs::remove_file(&self.temp_path);
+                    let mut state = lock_registry();
+                    state.tmp_paths.remove(&self.temp_path);
+                    self.temp_registered = false;
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for RawStagedBlob {
+    fn drop(&mut self) {
+        if self.temp_registered {
+            let _ = fs::remove_file(&self.temp_path);
+            let mut state = lock_registry();
+            state.tmp_paths.remove(&self.temp_path);
+        }
+    }
+}
+
+pub fn stage_raw_source_file(
+    library_root: &Path,
+    source_path: &Path,
+    source_name: String,
+    mime: String,
+) -> Result<RawStagedBlob, ApiError> {
+    let tmp_dir = library_root.join("tmp");
+    ensure_private_dir(&tmp_dir)?;
+    let temp_path = reserve_temp_path(&tmp_dir)?;
+    let result = (|| -> Result<RawStagedBlob, ApiError> {
+        let mut source = File::open(source_path)
+            .map_err(|_| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut temp = options.open(&temp_path).map_err(|error| {
+            crate::log::error(
+                "temp_blob_create_failed",
+                &[("detail", serde_json::Value::String(error.to_string()))],
+            );
+            ApiError::new(ErrorCode::Internal, "failed to stage source file")
+        })?;
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut size_bytes = 0u64;
+        loop {
+            let read = source
+                .read(&mut buffer)
+                .map_err(|_| ApiError::new(ErrorCode::Internal, "failed to read source file"))?;
+            if read == 0 {
+                break;
+            }
+            size_bytes += read as u64;
+            if size_bytes > MAX_SOURCE_BYTES {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "source file exceeds 64 MiB limit",
+                )
+                .with_detail("reason", "file_too_large")
+                .with_detail("field", "source")
+                .with_detail("max_bytes", MAX_SOURCE_BYTES));
+            }
+            hasher.update(&buffer[..read]);
+            temp.write_all(&buffer[..read])
+                .map_err(|_| ApiError::new(ErrorCode::Internal, "failed to stage source file"))?;
+        }
+        temp.sync_all()
+            .map_err(|_| ApiError::new(ErrorCode::Internal, "failed to stage source file"))?;
+        drop(temp);
+        let sha256 = hex::encode(hasher.finalize());
+        let staging_delay = fault::blob_staging_delay();
+        if !staging_delay.is_zero() {
+            std::thread::sleep(staging_delay);
+        }
+        Ok(RawStagedBlob {
+            library_root: library_root.to_path_buf(),
+            temp_path: temp_path.clone(),
+            temp_registered: true,
+            sha256,
+            size_bytes,
+            source_name,
+            mime,
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+        let mut state = lock_registry();
+        state.tmp_paths.remove(&temp_path);
+    }
+    result
+}
+
+/// Stages raw file bytes already read by the caller so the parsed content and
+/// the committed blob are guaranteed to come from the same byte snapshot.
+pub fn stage_raw_bytes(
+    library_root: &Path,
+    bytes: &[u8],
+    source_name: String,
+    mime: String,
+) -> Result<RawStagedBlob, ApiError> {
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "source file exceeds 64 MiB limit",
+        )
+        .with_detail("reason", "file_too_large")
+        .with_detail("field", "source")
+        .with_detail("max_bytes", MAX_SOURCE_BYTES));
+    }
+    let tmp_dir = library_root.join("tmp");
+    ensure_private_dir(&tmp_dir)?;
+    let temp_path = reserve_temp_path(&tmp_dir)?;
+    let result = (|| -> Result<RawStagedBlob, ApiError> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut temp = options.open(&temp_path).map_err(|error| {
+            crate::log::error(
+                "temp_blob_create_failed",
+                &[("detail", serde_json::Value::String(error.to_string()))],
+            );
+            ApiError::new(ErrorCode::Internal, "failed to stage source file")
+        })?;
+        temp.write_all(bytes)
+            .map_err(|_| ApiError::new(ErrorCode::Internal, "failed to stage source file"))?;
+        temp.sync_all()
+            .map_err(|_| ApiError::new(ErrorCode::Internal, "failed to stage source file"))?;
+        drop(temp);
+        let sha256 = sha256_hex(bytes);
+        let staging_delay = fault::blob_staging_delay();
+        if !staging_delay.is_zero() {
+            std::thread::sleep(staging_delay);
+        }
+        Ok(RawStagedBlob {
+            library_root: library_root.to_path_buf(),
+            temp_path: temp_path.clone(),
+            temp_registered: true,
+            sha256,
+            size_bytes: bytes.len() as u64,
+            source_name,
+            mime,
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+        let mut state = lock_registry();
+        state.tmp_paths.remove(&temp_path);
+    }
+    result
+}
+
 fn reserve_temp_path(tmp_dir: &Path) -> Result<PathBuf, ApiError> {
     let counter = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
     let name = format!(
