@@ -72,6 +72,7 @@ pub mod tag_promotion;
 pub mod test_support;
 pub mod time;
 pub mod timed;
+pub mod transfer;
 pub mod upload;
 pub mod worker;
 

@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 21;
+pub const CURRENT_SCHEMA_VERSION: u32 = 22;
 
 struct Migration {
     version: u32,
@@ -126,6 +126,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 21,
         sql: V21_SCHEMA,
+        requires_foreign_keys_off: false,
+    },
+    Migration {
+        version: 22,
+        sql: V22_SCHEMA,
         requires_foreign_keys_off: false,
     },
 ];
@@ -1608,6 +1613,25 @@ UPDATE asset_classes
 SET support_status = 'supported',
     description = '3D models, Spine skeletons and Live2D model packages with structural parsing and built-in preview rendering.'
 WHERE class_id = 'model';
+"#;
+
+const V22_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS transfer_receipts (
+    transfer_id TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('export', 'import')),
+    peer_library_id TEXT NOT NULL,
+    asset_id TEXT NOT NULL,
+    source_version_id TEXT,
+    metadata_revision INTEGER CHECK (metadata_revision IS NULL OR metadata_revision >= 1),
+    package_digest TEXT,
+    state TEXT NOT NULL CHECK (state IN ('exported', 'imported', 'finalized')),
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (transfer_id, direction)
+);
+CREATE INDEX IF NOT EXISTS idx_transfer_receipts_asset
+    ON transfer_receipts(asset_id, direction);
 "#;
 
 pub struct Database {

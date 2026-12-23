@@ -600,7 +600,7 @@ pub(crate) fn load_metadata_view(
 }
 
 #[allow(clippy::type_complexity)]
-fn load_asset_derivation(
+pub(crate) fn load_asset_derivation(
     conn: &Connection,
     asset_id: &str,
 ) -> Result<Option<AssetDerivationView>, ApiError> {

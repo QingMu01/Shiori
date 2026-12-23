@@ -1142,6 +1142,44 @@ impl ApiClient {
     ) -> Result<AccessRuleDeleteResult, ClientError> {
         self.call_with_key("admin.access.rule.delete", params, idempotency_key)
     }
+
+    pub fn admin_transfer_preflight(
+        &mut self,
+        params: &TransferPreflightParams,
+    ) -> Result<TransferPreflightResult, ClientError> {
+        self.call("admin.transfer.preflight", params)
+    }
+
+    pub fn admin_transfer_export(
+        &mut self,
+        params: &TransferExportParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<TransferExportResult, ClientError> {
+        self.call_with_key("admin.transfer.export", params, idempotency_key)
+    }
+
+    pub fn admin_transfer_import(
+        &mut self,
+        params: &TransferImportParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<TransferImportResult, ClientError> {
+        self.call_with_key("admin.transfer.import", params, idempotency_key)
+    }
+
+    pub fn admin_transfer_finalize(
+        &mut self,
+        params: &TransferFinalizeParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<TransferFinalizeResult, ClientError> {
+        self.call_with_key("admin.transfer.finalize", params, idempotency_key)
+    }
+
+    pub fn admin_transfer_status(
+        &mut self,
+        params: &TransferStatusParams,
+    ) -> Result<TransferStatusResult, ClientError> {
+        self.call("admin.transfer.status", params)
+    }
 }
 
 fn read_admin_token(runtime_dir: &Path) -> Result<String, ClientError> {

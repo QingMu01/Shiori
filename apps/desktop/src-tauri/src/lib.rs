@@ -10,6 +10,7 @@
 
 mod dialogs;
 mod fsutil;
+mod hub;
 mod library;
 mod mcp;
 mod mcp_http;
@@ -152,6 +153,11 @@ const ALLOWED_METHODS: &[&str] = &[
     "admin.access.rule.list",
     "admin.access.rule.set",
     "admin.access.rule.delete",
+    "admin.transfer.preflight",
+    "admin.transfer.export",
+    "admin.transfer.import",
+    "admin.transfer.finalize",
+    "admin.transfer.status",
 ];
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1746,7 +1752,9 @@ pub fn run() {
             mcp_http_start,
             mcp_http_status,
             mcp_http_stop,
-            mcp_http_stop_all
+            mcp_http_stop_all,
+            hub::hub_libraries,
+            hub::hub_search
         ])
         .run(tauri::generate_context!())
         .expect("error while running Shiori");

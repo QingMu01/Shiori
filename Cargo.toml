@@ -5,6 +5,7 @@ members = [
     "crates/shiori-api",
     "crates/shiori-core",
     "crates/shiori-cli",
+    "crates/shiori-hub",
     "crates/shiori-mcp",
 ]
 

@@ -548,6 +548,8 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "admin.rights.get"
             | "admin.access.rule.get"
             | "admin.access.rule.list"
+            | "admin.transfer.preflight"
+            | "admin.transfer.status"
     )
 }
 
@@ -710,6 +712,17 @@ fn dispatch_authenticated(
         "admin.access.rule.delete" => {
             crate::access::rule_delete(state, auth, params_value, idempotency_key, request_id)
         }
+        "admin.transfer.preflight" => crate::transfer::preflight(state, params_value),
+        "admin.transfer.export" => {
+            crate::transfer::export(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.transfer.import" => {
+            crate::transfer::import(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.transfer.finalize" => {
+            crate::transfer::finalize(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.transfer.status" => crate::transfer::status(state, params_value),
         "assets.import.plan" => {
             crate::import::plan(state, auth, params_value, idempotency_key, request_id)
         }

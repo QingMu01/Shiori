@@ -523,7 +523,7 @@ fn schema_v16_to_v17_migration_seeds_rights_and_new_assets_are_seeded() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
-             DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 20, 21);",
+             DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 20, 21, 22);",
         )
         .expect("downgrade to v16");
     }
@@ -532,7 +532,7 @@ fn schema_v16_to_v17_migration_seeds_rights_and_new_assets_are_seeded() {
     meta["schema_version"] = json!(16);
     fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
     ws.restart();
-    assert_eq!(ws.admin.server_info().unwrap().library_schema_version, 21);
+    assert_eq!(ws.admin.server_info().unwrap().library_schema_version, 22);
     let migrated = ws
         .admin
         .admin_rights_get(&AdminRightsGetParams {
@@ -585,7 +585,7 @@ fn schema_v16_to_v17_migration_seeds_rights_and_new_assets_are_seeded() {
     assert!(
         backups
             .iter()
-            .any(|name| name.starts_with("migration-v16-to-v21-")),
+            .any(|name| name.starts_with("migration-v16-to-v22-")),
         "{backups:?}"
     );
 
@@ -3074,7 +3074,7 @@ fn backup_v17_preserves_rights_and_rules_and_rejects_missing_objects() {
             None,
         )
         .expect("backup");
-    assert_eq!(info.library_schema_version, 21);
+    assert_eq!(info.library_schema_version, 22);
     let backup_path = PathBuf::from(&info.path);
     let verified = ws
         .admin
@@ -3097,7 +3097,7 @@ fn backup_v17_preserves_rights_and_rules_and_rejects_missing_objects() {
             None,
         )
         .expect("restore");
-    assert_eq!(restored.library_schema_version, 21);
+    assert_eq!(restored.library_schema_version, 22);
     {
         let db = open_db(&target);
         let (license, known, revision): (Option<String>, i64, i64) = db

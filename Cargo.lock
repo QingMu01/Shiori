@@ -3007,8 +3007,10 @@ dependencies = [
  "clap",
  "libc",
  "rusqlite",
+ "serde",
  "serde_json",
  "shiori-api",
+ "shiori-hub",
  "tempfile",
  "windows-sys 0.59.0",
 ]
@@ -3043,9 +3045,24 @@ dependencies = [
  "serde",
  "serde_json",
  "shiori-api",
+ "shiori-hub",
  "tauri",
  "tauri-build",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "shiori-hub"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shiori-api",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

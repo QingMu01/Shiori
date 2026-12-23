@@ -79,6 +79,20 @@ const SCHEMA_V18_COLUMNS: &[(&str, &str)] = &[
 ];
 const SCHEMA_V19_TABLES: [&str; 3] = ["timed_tracks", "media_frames", "media_checkpoints"];
 const SCHEMA_V20_TABLES: [&str; 1] = ["media_index_state"];
+const SCHEMA_V22_TABLES: [&str; 1] = ["transfer_receipts"];
+const SCHEMA_V22_COLUMNS: &[(&str, &str)] = &[
+    ("transfer_receipts", "transfer_id"),
+    ("transfer_receipts", "direction"),
+    ("transfer_receipts", "peer_library_id"),
+    ("transfer_receipts", "asset_id"),
+    ("transfer_receipts", "source_version_id"),
+    ("transfer_receipts", "metadata_revision"),
+    ("transfer_receipts", "package_digest"),
+    ("transfer_receipts", "state"),
+    ("transfer_receipts", "detail_json"),
+    ("transfer_receipts", "created_at"),
+    ("transfer_receipts", "updated_at"),
+];
 const SCHEMA_V20_COLUMNS: &[(&str, &str)] = &[
     ("media_index_state", "version_id"),
     ("media_index_state", "asset_id"),
@@ -2449,6 +2463,49 @@ fn inspect_catalog(
         }
     }
 
+    if db_schema.is_some_and(|version| version >= 22) {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_tables: Vec<&'static str> = SCHEMA_V22_TABLES
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        let missing_columns: Vec<String> = SCHEMA_V22_COLUMNS
+            .iter()
+            .filter(|(table, column)| !column_exists(table, column))
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        if !missing_tables.is_empty() || !missing_columns.is_empty() {
+            let mut missing_parts: Vec<String> = Vec::new();
+            missing_parts.extend(missing_tables.iter().map(|name| (*name).to_string()));
+            missing_parts.extend(missing_columns);
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(format!(
+                    "catalog is missing required schema v22 tables/columns: {}",
+                    missing_parts.join(", ")
+                )),
+            );
+        } else if let Err(problems) = validate_transfer_receipt_rows(conn) {
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(format!(
+                    "catalog has invalid transfer_receipts rows: {}",
+                    problems.join("; ")
+                )),
+            );
+        }
+    }
+
     if db_schema.is_some_and(|version| version >= 19) {
         let column_exists = |table: &str, column: &str| -> bool {
             conn.query_row(
@@ -3640,6 +3697,99 @@ fn reference_failure(detail: impl Into<String>) -> ValidationFailure {
     }
 }
 
+/// Validates transfer receipt rows independently of SQLite CHECK constraints
+/// so restored/backup catalogs cannot carry forged state or malformed JSON.
+fn validate_transfer_receipt_rows(conn: &Connection) -> Result<(), Vec<String>> {
+    let mut statement = conn
+        .prepare(
+            "SELECT transfer_id, direction, peer_library_id, asset_id, source_version_id,
+                    metadata_revision, package_digest, state, detail_json, created_at, updated_at
+             FROM transfer_receipts ORDER BY transfer_id, direction",
+        )
+        .map_err(|error| vec![format!("query failed: {error}")])?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(|error| vec![format!("query failed: {error}")])?;
+    let mut problems = Vec::new();
+    for (
+        transfer_id,
+        direction,
+        peer_library_id,
+        asset_id,
+        source_version_id,
+        metadata_revision,
+        package_digest,
+        state,
+        detail_json,
+        created_at,
+        updated_at,
+    ) in rows
+    {
+        let label = format!("{transfer_id}/{direction}");
+        if transfer_id.is_empty()
+            || transfer_id.len() > 128
+            || transfer_id.chars().any(|ch| ch.is_control())
+        {
+            problems.push(format!("{label}: invalid transfer_id"));
+        }
+        if peer_library_id.is_empty() || asset_id.is_empty() {
+            problems.push(format!("{label}: empty peer_library_id or asset_id"));
+        }
+        if source_version_id.as_deref().is_some_and(str::is_empty) {
+            problems.push(format!("{label}: empty source_version_id"));
+        }
+        if metadata_revision.is_some_and(|value| value < 1) {
+            problems.push(format!("{label}: invalid metadata_revision"));
+        }
+        match package_digest.as_deref() {
+            Some(digest)
+                if digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => {}
+            _ => problems.push(format!("{label}: invalid package_digest")),
+        }
+        let pairing = matches!(
+            (direction.as_str(), state.as_str()),
+            ("export", "exported") | ("export", "finalized") | ("import", "imported")
+        );
+        if !pairing {
+            problems.push(format!("{label}: invalid direction/state pair"));
+        }
+        match serde_json::from_str::<Value>(&detail_json) {
+            Ok(Value::Object(_)) => {}
+            _ => problems.push(format!("{label}: invalid detail_json")),
+        }
+        if created_at.is_empty() || updated_at.is_empty() {
+            problems.push(format!("{label}: empty timestamps"));
+        } else if chrono::DateTime::parse_from_rfc3339(&created_at).is_err()
+            || chrono::DateTime::parse_from_rfc3339(&updated_at).is_err()
+        {
+            problems.push(format!("{label}: invalid RFC3339 timestamps"));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
+    }
+}
+
 fn validate_restored_catalog(
     conn: &Connection,
     manifest_blobs: &BTreeMap<String, u64>,
@@ -3917,6 +4067,48 @@ fn validate_restored_catalog(
                 code: "catalog_integrity_failed",
                 detail: "staged catalog is missing required schema v21 model asset class support"
                     .to_string(),
+            });
+        }
+    }
+
+    if schema >= 22 {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_tables: Vec<&'static str> = SCHEMA_V22_TABLES
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        let missing_columns: Vec<String> = SCHEMA_V22_COLUMNS
+            .iter()
+            .filter(|(table, column)| !column_exists(table, column))
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        if !missing_tables.is_empty() || !missing_columns.is_empty() {
+            let mut missing_parts: Vec<String> = Vec::new();
+            missing_parts.extend(missing_tables.iter().map(|name| (*name).to_string()));
+            missing_parts.extend(missing_columns);
+            return Err(ValidationFailure {
+                code: "catalog_integrity_failed",
+                detail: format!(
+                    "staged catalog is missing required schema v22 tables/columns: {}",
+                    missing_parts.join(", ")
+                ),
+            });
+        }
+        if let Err(problems) = validate_transfer_receipt_rows(conn) {
+            return Err(ValidationFailure {
+                code: "catalog_integrity_failed",
+                detail: format!(
+                    "staged catalog has invalid transfer_receipts rows: {}",
+                    problems.join("; ")
+                ),
             });
         }
     }

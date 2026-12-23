@@ -14,6 +14,7 @@ Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版
 - **格式适配与内容定位**：PNG 之外的图集/引擎描述（Aseprite、TexturePacker、LibGDX、Spine、Godot、Unity）与文档/表格/字幕（文本、Markdown、CSV/TSV、SRT/WebVTT/ASS、HTML、SVG、PDF、ZIP）以文件包保存为不可变版本，解析为可重建的内容 profile 与带稳定定位符（页、段落、单元格、cue 时间、归档条目、HTML/SVG 静态元素）的内容单元；`content.*` 查询提供格式能力与外部工具版本、解析/预览状态、单元分页、字符范围读取与受控预览，HTML/SVG 只输出静态文本、不执行或返回脚本；搜索支持 `format_id`/`format_subtype` 过滤并返回 `content_locations` 多处定位，PDF/ZIP 缺外部工具时以 `tool_missing` 降级且源文件仍可读取与导出。
 - **时间媒体与 FFmpeg**：视频/音频容器以不可变文件包保存为 `timed_media`，由受控 `ffprobe`/`ffmpeg` 探测轨道、时间基、显示几何与逐帧时间戳；共享有理数采样计划驱动定时帧条/联络表预览、`timed_frames` 导出与序列帧另存（`frame_sequence` + FileRefs/FrameMap/Sequence/`derived_from`）；`media_index` 任务索引侧载/内嵌字幕与故事板帧，支持 OCR、转写与画面相似检索、受控 WAV 试听 `content.audition` 及起止时间定位（`timed_match`/`content_locations`）；工具缺失/损坏/纯音频/静音以 `tool_missing`/`no_video_track` 降级且源文件仍可读可导出。
 - **模型与骨骼动画**：3D glTF/GLB 与 OBJ/MTL、Spine 3.8/4.x 骨架+图集包与 Live2D model3 包以不可变文件包保存为 `model`，独立二进制模型包（`spine_skel`/`moc3`/`fbx`/`blend`）只做识别与头部报告；解析为可重建的模型摘要与 `model_*`/`spine_*`/`live2d_*` 内容单元，内置确定性渲染器（`shiori-model-raster`/`shiori-spine-collage`/`shiori-live2d-sheet`）提供多视图/皮肤/动作/贴图页预览，渲染器禁用时以 `shiori-texture-thumb` 降级并保留源文件可读可导出；搜索支持 `model_family`/`model_action`/`model_skin`/`model_expression`/`model_material`/`model_motion_group` 过滤与显式 facet，`content.*`/`previews.model` 可按版本复验换版、历史与导出包。
+- **多库与跨库移动**：每个素材库由独立权威 Core 拥有；独立协调器 `shiori-hub` 只保存库注册表、传输进度与协调审计并通过 Core API 工作。跨库检索由各库在自身权限与生命周期范围内召回，按库排名 RRF 合并（`weight/(60+rank)`，不比较不同模型空间的原始分数）、按 FileRef 内容指纹去重、使用绑定各库索引代次的分页游标，并在结果卡保留库归属以便预览/内容读取路由回原库；离线库在覆盖率中说明且不影响其他在线库。跨库移动采用自包含文件包与 export/import/finalize/status 回执：先校验摘要/Blob/引用并原子发布，目标库接收并校验后才将源资产移入回收站（保留版本与恢复），支持位置覆盖、目标冲突与 `source_changed` 保护，协调器 `plan/commit/resume` 在步骤间中断或状态未保存时按两端回执恢复。
 - **面向 AI 的检索**：结构化过滤、词法检索、文本与视觉向量、帧级索引和渐进式预览相结合；模型输出只进入可重建的派生层。
 - **模型切换与索引代次**：提供方声明外部、本地或混合部署及本地任务能力；切换查询使用的索引代次前可预演重建范围、提交固定目标批次、比较冻结样本并回滚到上一代或策略解析，权威资产与旧空间数据保留。
 - **权利事实与独立读取访问控制**：每个资产保存可区分已知/未知的来源凭据、许可范围、适用期限、负责主体、复核状态与备注，修订、仅补未知补录与按历史回退只经受保护的管理通道并保留历史与来源；访问规则按主体绑定资源、字段与集合可见范围，无规则主体保持全库读取，配置规则后默认拒绝、`allow` 并集、`deny` 优先，在检索、详情、预览、内容、集合、导出、任务与事件全路径生效，与元数据写策略和三档能力相互独立。
@@ -32,8 +33,8 @@ AI 客户端 ──MCP──> MCP 适配器 ─┐
 
 - **Core**：常驻权威进程，持有库目录、SQLite 目录、内容寻址 Blob、审计、任务与 outbox，并维护可重建的检索与预览派生数据。
 - **MCP 适配器**：独立进程，提供本机 stdio 与鉴权回环 HTTP 两种传输，按会话档位暴露只读、元数据写和内容写工具（当前 21 个，档位可见 13/15/21，含内容检查/试听/模型摘要与选择器 `inspect_content`、定时与模型预览 `get_previews`、时间参考 `find_similar`、权利读取 `get_rights`、搜索格式/模型过滤/facet 与 `content_locations`/时间定位提示）；可直接以素材库目录（`SHIORI_LIBRARY_DIR`/`--library`）为入口，由适配器按默认运行时（或显式提供的运行时覆盖）启动或复用独立 Core 并核验库身份；桌面端“连接 AI”向导生成的 stdio 配置在默认运行时只包含素材库目录与主体 ID（Core 使用自定义运行时则附带相同运行时覆盖），也可托管本地回环 HTTP MCP 服务并生成对应配置。
-- **CLI**：面向脚本与管理员的 Core 生命周期、库管理、检索、内容（含 `content formats/inspect/units/read-unit/preview/audition`、`preview timed`、`preview model`、`media index submit`、非 PNG/时间媒体/模型文件包导入/解析与转录分析）、权利与访问规则管理、交付、审批、模型分析/索引切换与运维命令入口。
-- **桌面 UI**：Tauri 2 桌面界面，围绕素材库、导入、智能体、待处理与设置五个视图支持普通用户流程；不直接访问数据库、Blob 或派生索引，只通过 Core API 工作。
+- **CLI**：面向脚本与管理员的 Core 生命周期、库管理、检索、内容（含 `content formats/inspect/units/read-unit/preview/audition`、`preview timed`、`preview model`、`media index submit`、非 PNG/时间媒体/模型文件包导入/解析与转录分析）、权利与访问规则管理、交付、审批、模型分析/索引切换、多库协调（`shiori hub ...`）与运维命令入口。
+- **桌面 UI**：Tauri 2 桌面界面，围绕素材库、导入、智能体、待处理与设置五个视图支持普通用户流程；素材库页提供只读“多库”标签展示 Hub 已注册库的在线/离线、身份与 schema 状态，并可跨库检索并查看结果来源库、重复来源与覆盖说明（不提供库注册或跨库移动 UI）。桌面不直接访问数据库、Blob 或派生索引，只通过 Core API 与 Hub 协调器工作。
 
 ## 技术栈
 
@@ -50,6 +51,7 @@ crates/
   shiori-api/    Core API 契约类型、协议信封与同步客户端
   shiori-core/   Core 库与 shiori-core 常驻进程
   shiori-cli/    CLI 可执行文件 shiori
+  shiori-hub/    多库协调器库（库注册/探测、跨库检索合并去重、跨库移动状态机）
   shiori-mcp/    MCP 适配器可执行文件 shiori-mcp
 apps/desktop/    Tauri 2 + Vue 3 桌面界面与桌面壳
 packaging/       Arch Linux 打包配方与发布安装说明
@@ -70,6 +72,37 @@ docs/            设计书、实现计划、接口契约、验收手册、发布
 | [验收手册](docs/handbook/04-acceptance.md) | 各交付点的验收范围、结果与设计覆盖表 |
 | [混合检索评估报告](docs/reports/v1-retrieval-eval.md) | 词法基线与混合检索的指标、阈值断言与复现方式 |
 | [AGENTS.md](AGENTS.md) | 仓库开发约定、实现与测试命令、注释与 Git 约定 |
+
+## 多库协调（CLI 与桌面）
+
+协调器不替代各库，Core 仍是唯一权威。每个库用独立 `shiori-core` 启动并保持运行时目录；CLI 通过 `--hub-dir`（或 `SHIORI_HUB_DIR`）指定协调器状态目录，所有 `hub` 命令支持全局 `--json`：
+
+```bash
+# 注册两个正在运行的库（别名可重复用于检索/移动）
+shiori hub library add --alias library-a --library /data/lib-a --runtime-dir /run/user/1000/shiori/a
+shiori hub library add --alias library-b --library /data/lib-b --runtime-dir /run/user/1000/shiori/b
+shiori hub library list
+shiori hub library probe --alias library-a   # 在线/离线、库 ID、schema 与身份核对
+
+# 跨库检索：结果带 library_alias/library_id 与 duplicate_sources，coverage 说明离线库
+shiori hub search "向上爆发" --library library-a --library library-b --limit 10 --json
+shiori hub search "向上爆发" --cursor "<next_cursor>" --json
+shiori hub asset get --library library-a --asset-id <asset_id> --json
+shiori hub preview get --library library-a --asset-id <asset_id> --kind frame --json
+shiori hub preview read --library library-a --preview-id <preview_id> --output preview.png
+shiori hub content read --library library-a --asset-id <asset_id> --output asset.bin
+shiori hub content inspect --library library-a --asset-id <asset_id> --json
+
+# 跨库移动：先预演，再提交；--stop-after 可模拟中断，resume 按 Core 回执恢复
+shiori hub transfer plan --source library-a --target library-b --asset-id <asset_id> --json
+shiori hub transfer commit --transfer-id <transfer_id> --stop-after export --json
+shiori hub transfer resume --transfer-id <transfer_id> --json
+shiori hub transfer resume --all --json
+shiori hub transfer status --transfer-id <transfer_id> --json
+shiori hub transfer list --json
+```
+
+跨库检索在合并前由各库执行权限、生命周期和过滤；内容指纹去重只比较文件引用（角色/序号/哈希/大小），协调器不读取 Blob 字节。移动按 `export → import → finalize` 顺序执行，目标库验证包与引用后才移入回收站源资产；回执与审计保留在两端 Core 与协调器状态中，备份校验/恢复保留 `transfer_receipts`。MCP 工具面保持 21 个与档位 13/15/21（MCP 为单库绑定，不新增多库工具；多库由协调器 CLI/桌面只读多库视图提供）；库 schema 为 v22。桌面端“素材库 > 多库”使用同一 Hub 状态目录（`SHIORI_HUB_DIR` 或平台用户状态默认）展示已注册库并跨库检索；库注册与跨库移动仍使用 CLI。
 
 ## 开发
 

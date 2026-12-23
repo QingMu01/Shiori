@@ -742,7 +742,7 @@ fn downgrade_to_v18(library: &Path) {
          SET support_status = 'reserved', description = 'Reserved for video and audio assets (phase 5.2).'
          WHERE class_id = 'timed_media';
          DELETE FROM analysis_policies WHERE task_kind = 'transcription';
-         DELETE FROM schema_migrations WHERE version IN (19, 20, 21);",
+         DELETE FROM schema_migrations WHERE version IN (19, 20, 21, 22);",
     )
     .expect("downgrade to v18");
     conn.pragma_update(None, "foreign_keys", "ON").unwrap();
@@ -763,7 +763,7 @@ fn schema_v19_migration_backup_restore_and_lazy_rebuild() {
     downgrade_to_v18(&ws.library);
     ws.restart();
     let info = ws.admin.admin_server_info().expect("server info");
-    assert_eq!(info.server.library_schema_version, 21);
+    assert_eq!(info.server.library_schema_version, 22);
     let backups: Vec<String> = fs::read_dir(ws.library.join("backups"))
         .unwrap()
         .flatten()
@@ -773,7 +773,7 @@ fn schema_v19_migration_backup_restore_and_lazy_rebuild() {
     assert!(
         backups
             .iter()
-            .any(|name| name.starts_with("migration-v18-to-v21-")),
+            .any(|name| name.starts_with("migration-v18-to-v22-")),
         "{backups:?}"
     );
     // Existing asset, version and content units survived; new tables are empty.
@@ -803,7 +803,7 @@ fn schema_v19_migration_backup_restore_and_lazy_rebuild() {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(schema, 21);
+        assert_eq!(schema, 22);
         for table in ["timed_tracks", "media_frames", "media_checkpoints"] {
             let count: i64 = db
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -870,7 +870,7 @@ fn schema_v19_migration_backup_restore_and_lazy_rebuild() {
             Some("backup-v19"),
         )
         .expect("create backup");
-    assert_eq!(backup.library_schema_version, 21);
+    assert_eq!(backup.library_schema_version, 22);
     let verified = ws
         .admin
         .admin_backup_verify(&BackupVerifyParams {
@@ -878,7 +878,7 @@ fn schema_v19_migration_backup_restore_and_lazy_rebuild() {
         })
         .expect("verify backup");
     assert!(verified.valid, "{verified:?}");
-    assert_eq!(verified.library_schema_version, Some(21));
+    assert_eq!(verified.library_schema_version, Some(22));
 
     let backup_path = PathBuf::from(&backup.path);
     let missing_table = ws._tmp.path().join("bad-missing-timed-table");
@@ -952,7 +952,7 @@ fn schema_v19_migration_backup_restore_and_lazy_rebuild() {
             Some("restore-v19"),
         )
         .expect("restore");
-    assert_eq!(restore.library_schema_version, 21);
+    assert_eq!(restore.library_schema_version, 22);
     assert!(restore.derived_cleared);
     {
         let db = Connection::open(restore_target.join("catalog.db")).unwrap();

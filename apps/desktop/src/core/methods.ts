@@ -113,6 +113,11 @@ export const CORE_METHODS = [
   "admin.access.rule.list",
   "admin.access.rule.set",
   "admin.access.rule.delete",
+  "admin.transfer.preflight",
+  "admin.transfer.export",
+  "admin.transfer.import",
+  "admin.transfer.finalize",
+  "admin.transfer.status",
 ] as const;
 
 export type CoreMethod = (typeof CORE_METHODS)[number];

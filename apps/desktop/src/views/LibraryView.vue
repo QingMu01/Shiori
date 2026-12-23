@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import LibraryAssetsTab from "../components/library/LibraryAssetsTab.vue";
+import LibraryHubTab from "../components/library/LibraryHubTab.vue";
 import LibraryTrashTab from "../components/library/LibraryTrashTab.vue";
 import { LIBRARY_TABS, navigation } from "../stores/navigation.ts";
 import CollectionsView from "./CollectionsView.vue";
@@ -30,7 +31,8 @@ import CollectionsView from "./CollectionsView.vue";
       <KeepAlive>
         <LibraryAssetsTab v-if="navigation.libraryTab === 'assets'" />
         <LibraryTrashTab v-else-if="navigation.libraryTab === 'trash'" />
-        <CollectionsView v-else />
+        <CollectionsView v-else-if="navigation.libraryTab === 'collections'" />
+        <LibraryHubTab v-else />
       </KeepAlive>
     </div>
   </div>

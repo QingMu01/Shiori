@@ -262,7 +262,10 @@ pub fn load_state_or_unknown(conn: &Connection, asset_id: &str) -> Result<Rights
     Ok(load_state(conn, asset_id)?.unwrap_or_else(|| RightsState::unknown(1)))
 }
 
-fn load_history(conn: &Connection, asset_id: &str) -> Result<Vec<RightsHistoryEntry>, ApiError> {
+pub(crate) fn load_history(
+    conn: &Connection,
+    asset_id: &str,
+) -> Result<Vec<RightsHistoryEntry>, ApiError> {
     let mut statement = db::map_db(
         "rights history prepare",
         conn.prepare(

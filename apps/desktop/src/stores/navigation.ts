@@ -5,7 +5,7 @@ import { reactive } from "vue";
 import type { AnalysisBatchParams } from "../core/types.ts";
 
 export type ViewId = "library" | "import" | "agents" | "inbox" | "settings";
-export type LibraryTab = "assets" | "trash" | "collections";
+export type LibraryTab = "assets" | "trash" | "collections" | "hub";
 export type AgentsTab = "agents" | "activity";
 export type InboxTab = "approvals" | "jobs";
 export type SettingsSection = "ai" | "delivery" | "backup" | "rules" | "diagnostics";
@@ -17,7 +17,7 @@ export interface ViewDefinition {
 }
 
 export const VIEWS: readonly ViewDefinition[] = [
-  { id: "library", label: "素材库", hint: "浏览、搜索与整理素材，管理回收站和集合" },
+  { id: "library", label: "素材库", hint: "浏览、搜索与整理素材，管理回收站、集合与多库（只读）" },
   { id: "import", label: "导入", hint: "选择文件、识别帧结构、预览并提交导入" },
   { id: "agents", label: "智能体", hint: "连接 AI、管理权限、查看活动与审计" },
   { id: "inbox", label: "待处理", hint: "审批请求与失败任务" },
@@ -28,6 +28,7 @@ export const LIBRARY_TABS: readonly { id: LibraryTab; label: string }[] = [
   { id: "assets", label: "素材" },
   { id: "trash", label: "回收站" },
   { id: "collections", label: "集合" },
+  { id: "hub", label: "多库" },
 ];
 
 export const AGENTS_TABS: readonly { id: AgentsTab; label: string }[] = [

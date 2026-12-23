@@ -307,4 +307,15 @@ export const api = {
     call("admin.access.rule.set", params, key),
   adminAccessRuleDelete: (params: Params, key?: string): Promise<Params> =>
     call("admin.access.rule.delete", params, key),
+
+  adminTransferPreflight: (params: Params): Promise<Params> =>
+    call("admin.transfer.preflight", params),
+  adminTransferExport: (params: Params, key?: string): Promise<Params> =>
+    call("admin.transfer.export", params, key),
+  adminTransferImport: (params: Params, key?: string): Promise<Params> =>
+    call("admin.transfer.import", params, key),
+  adminTransferFinalize: (params: Params, key?: string): Promise<Params> =>
+    call("admin.transfer.finalize", params, key),
+  adminTransferStatus: (params: Params): Promise<Params> =>
+    call("admin.transfer.status", params),
 };

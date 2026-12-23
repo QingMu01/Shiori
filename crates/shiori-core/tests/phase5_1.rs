@@ -2378,7 +2378,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
-             DELETE FROM schema_migrations WHERE version IN (18, 19, 20, 21);
+             DELETE FROM schema_migrations WHERE version IN (18, 19, 20, 21, 22);
              INSERT INTO approvals(
                 approval_id, action, requester_kind, requester_principal_id, params_json,
                 payload_digest, preview_digest, status, created_at, expires_at, expires_epoch
@@ -2398,7 +2398,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
     ws.restart();
     assert_eq!(
         ws.admin.server_info().expect("info").library_schema_version,
-        21
+        22
     );
     let backups: Vec<String> = fs::read_dir(ws.library.join("backups"))
         .expect("backups")
@@ -2409,7 +2409,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
     assert!(
         backups
             .iter()
-            .any(|name| name.starts_with("migration-v17-to-v21-")),
+            .any(|name| name.starts_with("migration-v17-to-v22-")),
         "{backups:?}"
     );
     // v17 data (assets, versions, metadata, relations, collections, approvals)
@@ -2565,7 +2565,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
             Some("backup-v18"),
         )
         .expect("create backup");
-    assert_eq!(info.library_schema_version, 21);
+    assert_eq!(info.library_schema_version, 22);
     let verified = ws
         .admin
         .admin_backup_verify(&BackupVerifyParams {
@@ -2573,7 +2573,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
         })
         .expect("verify backup");
     assert!(verified.valid, "{verified:?}");
-    assert_eq!(verified.library_schema_version, Some(21));
+    assert_eq!(verified.library_schema_version, Some(22));
 
     let backup_path = PathBuf::from(&info.path);
     // Missing content_units table must invalidate the backup.
@@ -2723,7 +2723,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
             Some("restore-v18"),
         )
         .expect("restore");
-    assert_eq!(restore.library_schema_version, 21);
+    assert_eq!(restore.library_schema_version, 22);
     assert!(restore.derived_cleared);
     let restore_runtime = ws._tmp.path().join("restored-runtime");
     let restore_log = ws._tmp.path().join("restored-core.log");

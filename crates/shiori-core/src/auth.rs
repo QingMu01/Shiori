@@ -176,7 +176,9 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.jobs.diagnose"
         | "admin.rights.get"
         | "admin.access.rule.get"
-        | "admin.access.rule.list" => MethodSpec::admin(false),
+        | "admin.access.rule.list"
+        | "admin.transfer.preflight"
+        | "admin.transfer.status" => MethodSpec::admin(false),
         "approval.request" => MethodSpec::regular(CapabilityTier::ReadOnly, true),
         "admin.approval.policy.get" | "admin.approval.list" | "admin.approval.get" => {
             MethodSpec::admin(false)
@@ -222,7 +224,10 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.rights.backfill"
         | "admin.rights.revert"
         | "admin.access.rule.set"
-        | "admin.access.rule.delete" => MethodSpec::admin(true),
+        | "admin.access.rule.delete"
+        | "admin.transfer.export"
+        | "admin.transfer.import"
+        | "admin.transfer.finalize" => MethodSpec::admin(true),
         _ => return None,
     };
     Some(spec)
@@ -355,6 +360,11 @@ pub const ALL_METHOD_NAMES: &[&str] = &[
     "admin.access.rule.list",
     "admin.access.rule.set",
     "admin.access.rule.delete",
+    "admin.transfer.preflight",
+    "admin.transfer.export",
+    "admin.transfer.import",
+    "admin.transfer.finalize",
+    "admin.transfer.status",
 ];
 
 pub fn capability_error(

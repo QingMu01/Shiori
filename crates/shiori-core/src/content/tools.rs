@@ -1105,11 +1105,15 @@ mod tests {
     }
 
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        // Publish via rename so concurrent fork/exec in other tests cannot
+        // inherit a write descriptor for the final executable path.
+        let temp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
         let path = dir.join(name);
-        std::fs::write(&path, body).expect("write script");
-        let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
+        std::fs::write(&temp, body).expect("write script");
+        let mut permissions = std::fs::metadata(&temp).expect("metadata").permissions();
         permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).expect("chmod");
+        std::fs::set_permissions(&temp, permissions).expect("chmod");
+        std::fs::rename(&temp, &path).expect("publish script");
         path
     }
 

@@ -22,7 +22,7 @@ Linux 与 Windows 原生工件按以下名称生成：
 - `SHA256SUMS`：归档内除自身外所有文件（含 `RELEASE.json`）的 SHA-256，格式为 `<hash>  <相对路径>`
 - Linux 额外包含 `share/applications/shiori.desktop` 与 `share/icons/hicolor/*/apps/shiori.png`
 
-`RELEASE.json` 的 `artifacts` 只列出可执行文件、说明与桌面资源；`RELEASE.json` 自身与 `SHA256SUMS` 不列入 `artifacts`，归档整体哈希由旁边的 `.sha256` 文件记录。
+`RELEASE.json` 的 `artifacts` 只列出可执行文件、说明与桌面资源；`RELEASE.json` 自身与 `SHA256SUMS` 不列入 `artifacts`，归档整体哈希由旁边的 `.sha256` 文件记录。多库协调器 `shiori-hub` 是链接进 `shiori` CLI 的库，不单独发布为可执行文件；多库状态保存在用户的 Hub 状态目录（`SHIORI_HUB_DIR` 或平台默认如 `~/.local/state/shiori-hub`）。
 
 ### 校验
 
@@ -220,7 +220,7 @@ shiori --runtime-dir "$RUNTIME" approval revoke --approval-id <APPROVAL_ID> --re
 
 桌面端首次打开进入欢迎页：可创建新素材库、打开已有素材库或从最近使用的素材库直接打开，并自动连接或启动独立 Core（默认使用与 `shiori-desktop` 同目录的 `shiori-core`；调试构建可用 `SHIORI_CORE_BIN` 覆盖，日志写入运行时目录 `core.log`）；切换素材库会先停止当前 Core。主界面按 **素材库 / 导入 / 智能体 / 待处理 / 设置** 五个视图组织：
 
-- **素材库**：浏览、搜索与整理素材；回收站分页浏览，支持单选/批量恢复与目标位置冲突处理（保留期配置与提前清除在“设置 → 数据与备份”中管理）；管理集合。
+- **素材库**：浏览、搜索与整理素材；回收站分页浏览，支持单选/批量恢复与目标位置冲突处理（保留期配置与提前清除在“设置 → 数据与备份”中管理）；管理集合；“多库”标签只读展示 Hub 已注册库的在线/离线、身份与 schema 状态，并可跨库检索与查看结果来源库、重复来源与覆盖说明（库注册与跨库移动使用 CLI `shiori hub`）。
 - **导入**：拖拽或选择文件/文件夹，经受控上传会话上传，自动检测帧结构，在预览中修正帧结构/序列与元数据后提交导入任务。
 - **智能体**：按主体查看和管理连接（档位、有效期、撤销连接），并可在卡片上直接“删除智能体/连接”（移除本机档案并撤销当前有效会话）；“连接 AI”向导支持 DSH 与通用 MCP 客户端预设，并可选 **本地 stdio**（生成含素材库目录 `SHIORI_LIBRARY_DIR` 与主体 ID、不含令牌的配置；适配器按需启动或复用 Core，桌面未运行时网关也可用）或 **回环 HTTP**（桌面启动 `shiori-mcp http`，展示本机 URL 与只读会话 Bearer 令牌并生成含 `Authorization` 头的配置，可手动停止）。两种方式都可复制、另存 JSON，或选择已有配置文件后先查看合并预览（HTTP 隐藏令牌），再自动备份原文件并合并写入。
 - **待处理**：集中展示审批卡片（区分“批准并执行”与“批准，等待 AI 重试”）以及失败/部分成功任务；侧边栏显示待处理计数徽标。
@@ -316,6 +316,27 @@ shiori-mcp http \
 - `Host` 必须匹配实际监听的 loopback authority，否则 `403`（`host_not_allowed`）；缺少/错误 token 返回 `401`（`unauthenticated`）；不提供 `GET`/`DELETE` 会话端点，不启用 CORS 预检。
 - 错误 Host/Origin、请求体超限（4 MiB）、非法方法/路径/媒体类型均有固定 HTTP 错误码，详见 `docs/contracts/mcp.md` §1.3。
 
+### 多库协调（`shiori hub`）
+
+每个素材库仍由独立 Core 服务。`shiori` CLI 内置 `hub` 子命令，默认使用用户状态目录（Linux：`$XDG_STATE_HOME/shiori-hub` 或 `~/.local/state/shiori-hub`；Windows：`%LOCALAPPDATA%\Shiori\hub`），也可用全局 `--hub-dir` 或 `SHIORI_HUB_DIR` 指定；所有 `hub` 命令支持 `--json`。协调器只保存库注册表、传输进度和协调审计，不打开库数据库或 Blob。
+
+```bash
+shiori hub library add --alias a --library /path/lib-a --runtime-dir /run/user/1000/shiori-a
+shiori hub library add --alias b --library /path/lib-b --runtime-dir /run/user/1000/shiori-b
+shiori hub library probe
+shiori hub search "关键词" --library a --library b --limit 10 --json
+shiori hub asset get --library a --asset-id <ID> --json
+shiori hub preview get --library a --asset-id <ID> --kind frame --json
+shiori hub content read --library a --asset-id <ID> --output asset.bin
+shiori hub content inspect --library a --asset-id <ID> --json
+shiori hub transfer plan --source a --target b --asset-id <ID> --json
+shiori hub transfer commit --transfer-id <TID> [--stop-after export|import|finalize] --json
+shiori hub transfer resume --transfer-id <TID> --json
+shiori hub transfer status --transfer-id <TID> --json
+```
+
+跨库检索由各库按自身权限/生命周期过滤和召回，协调器以库权重 RRF 合并、按内容指纹去重并绑定各库索引代次分页；离线库在 `coverage` 中说明。跨库移动按 `export → import → finalize` 执行：目标库先校验自包含包（`transfer.json` + `blobs/<sha256>`）并接收，源库随后在版本/元数据修订核对一致后移入回收站（版本与 Blob 保留，可用 `asset restore` 恢复）。MCP 保持单库绑定与 21 个工具（档位 13/15/21），多库操作不经 MCP。
+
 ## 6. 升级、迁移与备份恢复
 
 > 下列 `core restart`、`core upgrade`、`backup`、`approval`、`maintenance rebuild-index`、`job diagnose`、`export`、`asset save-as` 入口均已包含在当前构建中；具体参数以 `shiori --help` / `shiori <命令> --help` 为准。`backup create` 的 `--destination` 支持兼容别名 `--dest`；`backup restore` 的 `--backup-path`/`--target-path`/`--expected-snapshot-sha256` 分别支持 `--from`/`--to`/`--expected-sha256` 别名。
@@ -401,7 +422,7 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 ## 8. 已知限制与能力边界
 
 - 当前 0.2.0 测试版运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）、文档/表格/字幕/归档文件包、`timed_media` 视频/音频容器（受控 FFmpeg/ffprobe），以及模型/骨骼动画文件包（glTF/GLB、OBJ/MTL、Spine 3.8/4.x 骨架+图集、Live2D model3；`spine_skel`/`moc3`/`fbx`/`blend` 仅识别与头部报告，不在内置渲染器中解码，专用运行时加载未验证）。模型预览使用内置确定性渲染器，不等同于完整 3D/Spine/Live2D 运行时（不模拟 IK/约束/网格变形或 moc3 姿态）。
-- 单机单库：同一 Core 服务一个本地库；多库、远程多租户、多人实时协作不在当前测试版范围。
+- 单机多库：每个 Core 仍只服务一个本地库；可通过 `shiori hub` 向协调器注册多个独立 Core、跨库检索与跨库移动，桌面“素材库 > 多库”提供只读库状态与跨库检索（不含库注册或跨库移动 UI）。远程多租户、多人实时协作不在当前测试版范围。
 - 权限为三档会话能力 + 字段策略 + 直接导出目标路径安全 + 人工审批；不实现集合/字段级 ACL（Collection/Tag 是元数据，不参与访问控制）。
 - 会话候选集持续引用、参考帧相似检索（`find_similar`）与具体权利/合规字段为当前版本暂缓能力。
 - 模型提供方当前通过 HTTP 接口接入；真实外部模型未在发布冒烟中验证，需按实际配置评估。

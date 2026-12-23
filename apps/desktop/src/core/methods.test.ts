@@ -135,6 +135,19 @@ test("stage 5.3 model preview method is allowed", () => {
   assert.equal(isCoreMethod("previews.model"), true);
 });
 
+test("stage 6.1 transfer methods are allowed", () => {
+  const allowed = [
+    "admin.transfer.preflight",
+    "admin.transfer.export",
+    "admin.transfer.import",
+    "admin.transfer.finalize",
+    "admin.transfer.status",
+  ];
+  for (const method of allowed) {
+    assert.equal(isCoreMethod(method), true, method);
+  }
+});
+
 test("shutdown and unexposed upload methods stay out of the whitelist", () => {
   const forbidden = [
     "admin.shutdown",

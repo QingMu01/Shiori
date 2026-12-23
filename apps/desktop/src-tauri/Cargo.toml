@@ -20,6 +20,9 @@ tauri = { version = "~2.12.4", features = [] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 shiori-api = { path = "../../../crates/shiori-api" }
+# The hub coordinator only reads its user state file and talks to Cores through
+# shiori-api; the desktop shell still never opens a library database or Blob.
+shiori-hub = { path = "../../../crates/shiori-hub" }
 # Upload chunks are base64 encoded on the admin channel; reuse the workspace version.
 base64 = "0.23.1"
 # Native file dialogs are called directly rather than through tauri-plugin-dialog
