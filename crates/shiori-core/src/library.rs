@@ -173,6 +173,7 @@ impl Library {
             AssetClass::FrameSequence,
             AssetClass::Document,
             AssetClass::TimedMedia,
+            AssetClass::Model,
             AssetClass::Bundle,
             AssetClass::Opaque,
         ]

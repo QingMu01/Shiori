@@ -1006,7 +1006,7 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
              DELETE FROM analysis_units WHERE unit_id = 50;
              DROP TABLE IF EXISTS media_index_state;
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
-             DELETE FROM schema_migrations WHERE version = 20;",
+             DELETE FROM schema_migrations WHERE version IN (20, 21);",
         )
         .unwrap();
     }
@@ -1017,7 +1017,7 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
 
     ws.restart();
     let info = ws.admin.admin_server_info().expect("info after migration");
-    assert_eq!(info.server.library_schema_version, 20);
+    assert_eq!(info.server.library_schema_version, 21);
     let policies = ws.admin.analysis_policy_list().expect("policies");
     let ocr = policies
         .policies
@@ -1042,7 +1042,7 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
     assert!(
         backups
             .iter()
-            .any(|name| name.starts_with("migration-v19-to-v20-")),
+            .any(|name| name.starts_with("migration-v19-to-v21-")),
         "{backups:?}"
     );
     {
@@ -1107,7 +1107,7 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
             Some("backup-v20"),
         )
         .expect("create backup");
-    assert_eq!(backup.library_schema_version, 20);
+    assert_eq!(backup.library_schema_version, 21);
     let verified = ws
         .admin
         .admin_backup_verify(&BackupVerifyParams {
@@ -1115,7 +1115,7 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
         })
         .expect("verify");
     assert!(verified.valid, "{verified:?}");
-    assert_eq!(verified.library_schema_version, Some(20));
+    assert_eq!(verified.library_schema_version, Some(21));
 
     let missing_table = ws._tmp.path().join("bad-v20-table");
     copy_dir_recursive(Path::new(&backup.path), &missing_table);
@@ -1215,7 +1215,7 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
             Some("restore-v20"),
         )
         .expect("restore");
-    assert_eq!(restore.library_schema_version, 20);
+    assert_eq!(restore.library_schema_version, 21);
     assert!(restore.derived_cleared);
     {
         let db = Connection::open(restore_target.join("catalog.db")).unwrap();
@@ -1362,6 +1362,7 @@ fn media_index_subtitles_transcription_ocr_search_audition_and_version_isolation
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("timeline preview");
     let timeline = preview.timed.expect("timed timeline");
@@ -3809,6 +3810,7 @@ fn content_preview_timed_filters_by_unit_and_time_and_capabilities_omit_transcri
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("preview by unit");
     assert_eq!(preview_unit.blocks.len(), 1, "{:?}", preview_unit.blocks);
@@ -3828,6 +3830,7 @@ fn content_preview_timed_filters_by_unit_and_time_and_capabilities_omit_transcri
             time_ms: Some(700),
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("preview by time");
     let timed_blocks: Vec<_> = preview_time
@@ -3849,6 +3852,7 @@ fn content_preview_timed_filters_by_unit_and_time_and_capabilities_omit_transcri
             time_ms: Some(1500),
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("preview gap");
     assert!(preview_gap.blocks.is_empty(), "{:?}", preview_gap.blocks);
@@ -3860,6 +3864,7 @@ fn content_preview_timed_filters_by_unit_and_time_and_capabilities_omit_transcri
         time_ms: None,
         max_chars: None,
         limit: None,
+        ..Default::default()
     }));
     assert_eq!(missing_unit.code, ErrorCode::NotFound);
 

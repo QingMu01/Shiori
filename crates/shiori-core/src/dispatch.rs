@@ -509,6 +509,7 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "previews.get"
             | "previews.read"
             | "previews.timed"
+            | "previews.model"
             | "content.read"
             | "content.audition"
             | "jobs.get"
@@ -718,6 +719,7 @@ fn dispatch_authenticated(
         "previews.get" => crate::preview::get(state, auth, params_value),
         "previews.read" => crate::preview::read(state, auth, params_value),
         "previews.timed" => crate::timed::previews_timed(state, auth, params_value),
+        "previews.model" => crate::content::previews_model(state, auth, params_value),
         "assets.get" => crate::assets::get(state, auth, params_value),
         "assets.search" => crate::search::search_for_session(state, params_value, auth),
         "facets.list" => crate::search::facets_for_auth(state, auth, params_value),

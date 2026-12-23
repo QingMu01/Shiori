@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.21 |
+| 版本 | v0.22 |
 | 日期 | 2026-12-24 |
-| 依据 | [设计书 v0.26](../DESIGN.md) · [实现与交付计划 v0.27](../IMPLEMENTATION.md) |
+| 依据 | [设计书 v0.28](../DESIGN.md) · [实现与交付计划 v0.28](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -69,11 +69,11 @@
 
 | 工具 | 首次交付 | 最低档位 | 逐项判定 |
 |---|---|---|---|
-| `search_assets` | 1.2 | `read_only` | 显式条件优先，过滤先于 Top-K，联络表与卡片编号一致。阶段 2 验证仅按缺失字段分页；阶段 5.2 文本卡片展示 `timed_match`/`timed_matches` 与带 `track_id`/`start_ms`/`end_ms` 的 `content_locations`（过滤字段与 facet 集合不变） |
+| `search_assets` | 1.2 | `read_only` | 显式条件优先，过滤先于 Top-K，联络表与卡片编号一致。阶段 2 验证仅按缺失字段分页；阶段 5.2 文本卡片展示 `timed_match`/`timed_matches` 与带 `track_id`/`start_ms`/`end_ms` 的 `content_locations`（过滤字段与 facet 集合不变）；阶段 5.3 过滤 schema/透传 `model_family`/`model_action`/`model_skin`/`model_expression`/`model_material`/`model_motion_group`，卡片 `content_locations`（`model_*`/`spine_*`/`live2d_*`）在文本中输出 `asset_class` 与 `kind`/定位符/摘要 |
 | `get_assets` | 1.2 | `read_only` | 批量读取的版本、修订和帧摘要与选中项对应 |
-| `get_previews` | 1.2 | `read_only` | 预览与帧指纹可回查，缓存重建后可复现；阶段 5.2 支持可选 `timed`（帧条/联络表，`track_id/start_ms/end_ms/sample_rate_hz/playback_fps`）映射 `previews.timed`，拒绝与候选/序列/帧键混用及非法 kind，文本列出目标时刻/源 PTS/源帧键/轨道 |
+| `get_previews` | 1.2 | `read_only` | 预览与帧指纹可回查，缓存重建后可复现；阶段 5.2 支持可选 `timed`（帧条/联络表，`track_id/start_ms/end_ms/sample_rate_hz/playback_fps`）映射 `previews.timed`，拒绝与候选/序列/帧键混用及非法 kind，文本列出目标时刻/源 PTS/源帧键/轨道；阶段 5.3 支持模型模式（`kind = "model"` 或 `model` 选择器，与 `timed`/候选/序列/帧键互斥，`view`/`views` 与 `time_ms`/`sample_ms` 别名互斥），映射 `previews.model` + `previews.read`，返回 `PreviewManifest.model`/PNG/资源链接并展示 family/渲染器/主渲染器/fallback/规范化 selector/警告与降级原因 |
 | `read_content` | 1.2 | `read_only` | 指定版本字节摘要一致，资源期限和范围生效，文本截断有标记 |
-| `list_facets` | 1.2 | `read_only` | 受控取值、别名和统计与有效候选一致 |
+| `list_facets` | 1.2 | `read_only` | 受控取值、别名和统计与有效候选一致；阶段 5.3 显式字段支持 `model_family`/`model_action`/`model_skin`/`model_expression`/`model_material`/`model_motion_group`（默认 12 项不变，未知/非模型计入 `unknown_count`，隐式访问范围裁剪一致） |
 | `get_job` | 1.2 | `read_only` | 进度可追踪，终态稳定，按会话隔离；阶段 5.2 摘要 `media_index` 任务状态、阶段与检查点（不泄露隐藏资产） |
 | `update_metadata` | 2 | `metadata_write` | 核对补标的版本与修订前提、人工值保护、幂等重试、受限字段、逐项冲突和回滚 |
 | `update_collections` | 2 | `metadata_write` | 集合增删改与成员变更可审计，内容位置和访问范围独立 |
@@ -89,9 +89,9 @@
 | `cancel_job` | 4.1 | `read_only` | 排队取消、执行中请求、已取消幂等、终态保留已发布输出摘要；所有权与不可见任务不泄露 |
 | `get_capabilities` | 4.1 | `read_only` | 有效档位、`visible_tools`（阶段 4.1 为 11/13/19，4.3 为 12/14/20，5.1 起为 13/15/21）、任务范围、候选集限额与大小上限；不泄露令牌 |
 | `get_rights` | 4.3 | `read_only` | 已知/未知字段、派生状态、复核值、来源与可选历史；字段过滤、隐藏资产 `not_found`、不可读字段 `out_of_scope`，不泄露不可读字段；未知字段/非法参数 schema 拒绝 |
-| `inspect_content` | 5.1 | `read_only` | `formats`/`inspect`/`units`/`read_unit`/`preview` 按动作严格校验；返回 Core `content.*` DTO 与格式/解析状态/工具版本/定位符/截断摘要；HTML/SVG 只输出静态文本；隐藏资产/版本/单元 `not_found`；非帧 `get_previews` 保持 `unsupported_type` 且不伪造预览；阶段 5.2 增加 `audition`（映射 `content.audition`，音频 base64 仅在 `structuredContent.data_base64`、文本不回显大对象），`inspect`/`units`/`preview` 展示轨道、`timed_index`、时间线与时间定位（`tool_missing`/`no_audio_track`/`unsupported_asset_class` 原样透传） |
+| `inspect_content` | 5.1 | `read_only` | `formats`/`inspect`/`units`/`read_unit`/`preview` 按动作严格校验；返回 Core `content.*` DTO 与格式/解析状态/工具版本/定位符/截断摘要；HTML/SVG 只输出静态文本；隐藏资产/版本/单元 `not_found`；非帧 `get_previews` 保持 `unsupported_type` 且不伪造预览；阶段 5.2 增加 `audition`（映射 `content.audition`，音频 base64 仅在 `structuredContent.data_base64`、文本不回显大对象），`inspect`/`units`/`preview` 展示轨道、`timed_index`、时间线与时间定位（`tool_missing`/`no_audio_track`/`unsupported_asset_class` 原样透传）；阶段 5.3 扩展 `formats` 渲染器可用性/降级、`inspect` 模型摘要/`render_state`/材质/动作/皮肤/表情/动作组/贴图/依赖文本、`units` 按模型 kind 过滤、`preview` 的 `kind = "model"`/`selector`（返回摘要与 `previews[]` 引用、不内嵌图片；非模型提供 `selector` 稳定 `selector_not_supported`） |
 
-在 v1 完整授权条件下，三档分别可见 7、9、15 个工具；阶段 4.1 起三档分别可见 11、13、19 个工具（新增 4 个只读工具，且 `get_assets`/`get_previews`/`update_metadata` 增加向后兼容的候选引用模式）；阶段 4.3 起三档分别可见 12、14、20 个工具（新增只读 `get_rights`，`search_assets`/`list_facets` 支持权利过滤字段）；阶段 5.1 起三档分别可见 13、15、21 个工具（新增只读 `inspect_content`，`search_assets` 支持 `format_id`/`format_subtype` 与 `content_locations` 定位提示，`list_facets` 显式支持格式字段）。阶段 5.2 保持 13/15/21 与 21 个工具，不新增工具或过滤/facet 字段：扩展 `inspect_content`（`audition` 试听与时间线/轨道/索引输出）、`get_previews`（可选 `timed` 定时预览）、`export_assets`（`timed_frames`/`timed`）、`find_similar`（时间参考与 `timed_match(s)`）、`search_assets`（时间定位文本）与 `get_job`（`media_index` 摘要）。验证能力变动通知、旧列表调用、短期资源、分页及批量部分成功。对写命令重放相同幂等请求，检查重复效果、跨会话隔离和并发冲突。HTTP 传输除工具矩阵外，核对回环绑定、Host/Origin/Authorization 校验、4 MiB/媒体类型/方法/路径拒绝、batch 与 SSE 通知顺序、202 无体和无 GET/DELETE 端点（见 [MCP 契约 §8](../contracts/mcp.md)）。完整版按新增契约扩展这张表，并复测 v1 客户端。
+在 v1 完整授权条件下，三档分别可见 7、9、15 个工具；阶段 4.1 起三档分别可见 11、13、19 个工具（新增 4 个只读工具，且 `get_assets`/`get_previews`/`update_metadata` 增加向后兼容的候选引用模式）；阶段 4.3 起三档分别可见 12、14、20 个工具（新增只读 `get_rights`，`search_assets`/`list_facets` 支持权利过滤字段）；阶段 5.1 起三档分别可见 13、15、21 个工具（新增只读 `inspect_content`，`search_assets` 支持 `format_id`/`format_subtype` 与 `content_locations` 定位提示，`list_facets` 显式支持格式字段）。阶段 5.2 保持 13/15/21 与 21 个工具，不新增工具或过滤/facet 字段：扩展 `inspect_content`（`audition` 试听与时间线/轨道/索引输出）、`get_previews`（可选 `timed` 定时预览）、`export_assets`（`timed_frames`/`timed`）、`find_similar`（时间参考与 `timed_match(s)`）、`search_assets`（时间定位文本）与 `get_job`（`media_index` 摘要）。阶段 5.3 保持 13/15/21 与 21 个工具，不新增工具：扩展 `get_previews`（模型模式与 `ModelPreviewSelector`）、`inspect_content`（`formats` 渲染器、`inspect` 模型摘要、`units` 模型 kind、`preview` `kind = "model"`/`selector`）、`search_assets`（六个模型过滤字段与模型 `content_locations` 文本）与 `list_facets`（六个显式模型 facet，默认 12 项不变）。验证能力变动通知、旧列表调用、短期资源、分页及批量部分成功。对写命令重放相同幂等请求，检查重复效果、跨会话隔离和并发冲突。HTTP 传输除工具矩阵外，核对回环绑定、Host/Origin/Authorization 校验、4 MiB/媒体类型/方法/路径拒绝、batch 与 SSE 通知顺序、202 无体和无 GET/DELETE 端点（见 [MCP 契约 §8](../contracts/mcp.md)）。完整版按新增契约扩展这张表，并复测 v1 客户端。
 
 按设计书 §7.4 逐族复验错误与调用者的下一步。检查参数修正、重新读取、申请授权、退避和终止的提示是否对应。记录错误码、重试属性与允许披露的资源信息。
 
@@ -115,6 +115,8 @@
 | 5.2 | 在缺少视频处理器的环境请求视频抽帧，再请求图集预览 | 视频抽帧报告能力缺失，图集预览正常返回 |
 | 5.2 | 仅升级 FFmpeg，重启后用相同参数再次生成火花帧条并导出 | 新请求按新工具版本生成缓存，两次交付清单各自记录实际工具版本 |
 | 5.2 | 对照火花片段的预览、PNG 序列和实际源帧时间戳，另用可变帧率样本复测 | 12 个采样位置逐一对应。只改播放 FPS 时，源帧映射相同，播放时长随之改变 |
+| 5.3 | 禁用模型主渲染器后对带贴图与无贴图模型分别请求预览与内容预览 | 带贴图模型返回 `shiori-texture-thumb` 降级清单（`fallback = "texture_thumb"`、保留 `primary_renderer` 与 `model_renderer_fallback` 警告）且源文件可读；无贴图模型 `previews.model` 返回 `unsupported_type`/`renderer_unavailable`，`content.preview` 仍返回 `renderable = false` 与 `render_state.state = "unsupported"` |
+| 5.3 | 对三类模型各执行导入、检索、预览、仅换贴图/仅改动作换版、历史版本预览与源包导出复导入 | 历史封面与源文件来自同一版本；同名贴图按包内 role/ordinal 解析；导出包保留 FileRef 角色/路径/哈希并复导入得到相同模型摘要与确定性预览字节 |
 
 ## 设计覆盖表
 
@@ -145,7 +147,7 @@
 | §5.5 导出与另存为新资产 | 3.2、5.2 | 原子导出清单、视频采样与播放时间、独立资产及来源关系；阶段 3.2 `crates/shiori-core/tests/export_delivery.rs`（7 项）、`crates/shiori-mcp/tests/export_tools.rs`、`crates/shiori-cli/tests/delivery.rs`（2 项）与本地 `delivery_e2e.py` 的导出/另存检查通过（视频采样待阶段 5.2） |
 | §5.6 引用与失效 | 1.2、3.1 | 同名帧换版、旧版显式读取与过期当前引用反馈 |
 | §5.7 能力边界 | 2、3.1 | 语义标注与播放参数分别进行三档执行检查 |
-| §5.8 扩展类型 | 5.1、5.2、5.3 | 各类文件包、渲染与定位、缺失能力提示和目标运行时复验 |
+| §5.8 扩展类型 | 5.1、5.2、5.3 | 各类文件包、渲染与定位、缺失能力提示和目标运行时复验；阶段 5.3 模型文件包解析/依赖闭合/内容单元/渲染器降级/搜索 facet/换版/历史/导出复验证据见[阶段 5.3 实测验收记录](#阶段-53-实测验收记录2026-12-24)（专用运行时加载未验证） |
 | §6.1 三档能力 | 0.2、3.3、4.1、4.3 | 全工具权限矩阵及独立管理员入口验证；阶段 3.3 与本地 `mcp_http_matrix.py` 验证当时 15 工具矩阵与撤销；阶段 4.1 `crates/shiori-mcp/tests/phase4_1.rs` 与 `crates/shiori-cli/tests/phase4_1.rs` 验证 19 工具矩阵（档位 11/13/19）；阶段 4.3 `crates/shiori-mcp/tests/phase4_3.rs` 验证当时 20 工具矩阵（档位 12/14/20）、撤销与权利/访问边界；阶段 5.1 `crates/shiori-mcp/tests/http_transport.rs::http_and_stdio_21_tool_matrix_permissions_idempotency_revocation`、`phase5_1.rs` 与 `crates/shiori-cli/tests/phase5_1.rs` 验证 21 工具矩阵（档位 13/15/21）及内容查询/格式过滤/受限访问 |
 | §6.2 按效果裁定 | 2、3.1、3.2 | 集合与位置、标注与结构、读取与导出的成对测试；阶段 3.2 `export_delivery.rs`、`approvals.rs`、`mcp_http_matrix.py` 与 `auto_approval.py` |
 | §6.3 会话与范围 | 0.2、3.2、4.1、4.3 | 默认只读、续期、撤销、直接导出目标路径安全、候选集会话隔离与任务所有权；阶段 3.2/0.2.0 `export_delivery.rs::export_target_validation_read_only_session_and_no_output_root_grant`、`crates/shiori-cli/tests/delivery.rs::cli_export_save_as_and_job_commands`、本地 `delivery_e2e.py`；阶段 4.1 `phase4_1.rs` 候选集跨会话 `not_found` 与任务自有/可见非自有/不可见区分 |
@@ -154,7 +156,7 @@
 | §6.6 审计与配额 | 0.3、3.3 | 变更差异、追加记录、会话限流、分页和截断反馈；阶段 3.3 `http_transport.rs::http_jsonrpc_batch_errors_and_core_rate_limit_stay_200` 与本地 `mcp_http_matrix.py` |
 | §6.7 内容安全 | 1.1、1.3、5.1 | 带指令文字的资产按内容展示，超限媒体有逐项失败结果 |
 | §7.1 工具设计 | 1.2、3.3、4.1、4.3 | 任务级工具发现、短说明、规范资源与响应大小记录；阶段 3.3 双传输 15 工具矩阵与本地 `mcp_http_matrix.py`；阶段 4.1/4.3/5.1 双传输工具矩阵（当前 `http_transport.rs::http_and_stdio_21_tool_matrix_permissions_idempotency_revocation`）与阶段 4.3 `get_rights`/搜索权利过滤、阶段 5.1 `inspect_content`/搜索格式过滤/facet schema 校验 |
-| §7.2 工具面 | 1.2、2、3.3、4.1、4.3、6.1 | 阶段 3.3 为 15 个工具，阶段 4.1 扩展为 19 个工具，阶段 4.3 扩展为 20 个工具（新增只读 `get_rights` 与搜索/facet 权利过滤；`find_similar`/`manage_candidates`/`cancel_job`/`get_capabilities` 及候选引用写回保持），阶段 5.1 扩展为 21 个工具（新增只读 `inspect_content`、搜索格式过滤/`content_locations` 与 facet 格式字段）；证据为 `crates/shiori-mcp/tests/phase4_1.rs`、`phase4_3.rs`、`phase5_1.rs`、`http_transport.rs::http_and_stdio_21_tool_matrix_permissions_idempotency_revocation`、`scripts/check-versions.mjs`（21/13/15/21）与本地 `mcp_http_matrix.py` |
+| §7.2 工具面 | 1.2、2、3.3、4.1、4.3、6.1 | 阶段 3.3 为 15 个工具，阶段 4.1 扩展为 19 个工具，阶段 4.3 扩展为 20 个工具（新增只读 `get_rights` 与搜索/facet 权利过滤；`find_similar`/`manage_candidates`/`cancel_job`/`get_capabilities` 及候选引用写回保持），阶段 5.1 扩展为 21 个工具（新增只读 `inspect_content`、搜索格式过滤/`content_locations` 与 facet 格式字段），阶段 5.2/5.3 保持 21 个工具与 13/15/21 档位并扩展 `get_previews`/`inspect_content`/`search_assets`/`list_facets` 的模型参数与输出；证据为 `crates/shiori-mcp/tests/phase4_1.rs`、`phase4_3.rs`、`phase5_1.rs`、`phase5_2.rs`、`phase5_3.rs`、`http_transport.rs::http_and_stdio_21_tool_matrix_permissions_idempotency_revocation`、`scripts/check-versions.mjs`（21/13/15/21）与本地 `mcp_http_matrix.py` |
 | §7.3 参数与结果 | 1.2、3.3 | 预览模式、条件回显、预演、幂等与部分成功样例；阶段 3.2/3.3 `export_tools.rs`、`approval_tools.rs`、`content_tools.rs` 与本地 `delivery_e2e.py`/`regressions.py`（混合导入部分失败重放） |
 | §7.4 错误语义 | 0.1、3.3 | 所有错误族、可重试性和权限范围内的反馈样例；阶段 3.2/3.3 `http_transport.rs`、`export_tools.rs`、`approval_tools.rs`、`crates/shiori-cli/tests/approval.rs`/`delivery.rs`/`ops.rs`，本地 `mcp_http_matrix.py` 启动退出码与审批错误 |
 | §7.5 内容与上传 | 1.2、3.1、5.1 | 资源期限、受控上传、原始内容与文本范围读取 |
@@ -745,6 +747,69 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 - **条件 FFmpeg 测试说明**：Core/CLI/MCP 的 FFmpeg 用例统一调用 helper；`ffmpeg`/`ffprobe` 可执行时正常执行，缺失时输出稳定 `SHIORI_TEST_SKIP reason=ffmpeg_tools_unavailable` 并跳过；设置 `SHIORI_REQUIRE_FFMPEG_TESTS=1` 时缺失直接失败。本机 `ffmpeg`/`ffprobe` 均为 `n9.1`，所有条件用例均实际执行（无跳过）；空 `PATH` 用例通过为 Core 进程设置受限环境验证 `tool_missing` 路径。
 - **未验证项（如实标注）**：真实外部模型供应商未调用（转写/语义/OCR/视觉相似均使用本地确定性 stub 或 Core 测试桩）；Windows 原生运行/构建、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制与原生 GUI 交互仍未验证；真实内嵌字幕容器样本（当前 CLI/MCP 使用侧载 SRT，Core 逻辑与响应校验已实现但未构造真实内嵌字幕轨容器样本）、真实旋转/SAR 编码容器样本（当前以纯函数与几何测试覆盖，未构造带 rotation/SAR 元数据的真实容器文件）及真实 VFR 容器样本（当前以帧时间辅助函数测试覆盖）未纳入本机端到端实测；桌面端仅同步白名单、薄 API 包装与白名单测试，未新增时间媒体 UI 页面，因此未执行新的桌面手工走查；阶段 5.3 及之后的完整版能力尚未实现。
 
+## 阶段 5.3 实测验收记录（2026-12-24）
+
+2026-12-24 在本地 Linux 完成阶段 5.3 模型与骨骼动画适配与验收（应用版本仍为 0.2.0；Core API v0.38、MCP v0.31、设计书 v0.28、实现与交付计划 v0.28；库 schema v21；MCP 工具 21 个与档位 13/15/21 保持不变）。环境：Linux 7.3.9-1-cachyos x86_64（CachyOS）；`rustc 1.100.1`、`cargo 1.100.1`、Node.js v24.22.3、pnpm 12.29.0；模型解析与内置渲染均为纯 Rust 实现，不依赖外部 3D/Spine/Live2D 运行时或模型服务。
+
+### 范围
+
+- **Core/API/存储（5.3 Core/API 已随工作树实现）**：库 schema v21 仅将 `asset_classes.model` 更新为 `supported`（备份 v21 校验、恢复清空派生后懒重建、索引重建修复）；`content.formats`/`asset_classes` 登记 `model` 类别与 glTF/GLB、OBJ、Spine 3.8/4.x、Live2D model3 及独立二进制包报告格式 `spine_skel`/`moc3`/`fbx`/`blend`；模型文件包使用既有 FileRef 角色与 `relative_path`，依赖闭合拒绝绝对路径/URL/盘符/`..`，硬依赖缺失逐项错误、软依赖缺失 partial 警告并隔离同批其他包；`model_*`/`spine_*`/`live2d_*` 内容单元与稳定 JSON 路径定位符；内置 `shiori-model-raster@1`（固定 front/right/back/top 正交 z-buffer、平面光照、最近邻贴图）、`shiori-spine-collage@1`（皮肤槽位/附件 atlas 拼贴，不模拟 IK/约束/网格变形）、`shiori-live2d-sheet@1`（贴图页+动作/表情标签，不解码 moc3 姿态）与始终可用的 `shiori-texture-thumb@1` 降级；`previews.model` 选择器/清单 `model` 元数据/缓存与 `previews.read` 重建（`SHIORI_DISABLE_MODEL_RENDERER=1` 降级、`SHIORI_TEST_MODEL_RENDER_FAIL=1` 失败不改权威）；`content.preview kind=model`、`content.inspect` 模型摘要与能力降级、`content.formats` 渲染器可用性；搜索 `model_family`/`model_action`/`model_skin`/`model_expression`/`model_material`/`model_motion_group` 过滤与显式 facet（默认 12 项不变）、模型 `content_locations`；换版/历史/导出包复验/备份恢复/索引重建/ACL。
+- **MCP（工具面保持 21，档位 13/15/21）**：`get_previews` 增加模型模式（`kind = "model"` 或 `model` 选择器，与 `timed`/候选/序列/帧键互斥；`view`/`views` 与 `time_ms`/`sample_ms` 别名互斥）映射 `previews.model` + `previews.read`，返回 `PreviewManifest.model`、PNG 与资源链接，文本展示 family/渲染器/主渲染器/fallback/规范化 selector/警告/降级原因；`inspect_content` 扩展 `formats` 渲染器能力、`inspect` 模型摘要与 `render_state`（统计/材质/动作/皮肤/表情/动作组/贴图/依赖文本）、`units` 按 `model_*`/`spine_*`/`live2d_*` kind 过滤、`preview` 的 `kind = "model"`/`selector`（`structuredContent` 返回摘要与 `previews[]` 引用、不内嵌图片）；`search_assets` 过滤 schema/校验/透传六个模型字段并在卡片文本输出 `asset_class` 与模型 `content_locations`；`list_facets` 显式字段支持六个模型 facet（默认 12 项保持）；禁用渲染器时存在贴图返回 `shiori-texture-thumb` 降级清单、无贴图返回 `unsupported_type`/`renderer_unavailable`，隐藏模型统一通用 `not_found`；stdio 与回环 HTTP 工具数一致（`http_transport` 21 工具矩阵继续通过）。
+- **CLI**：新增 `shiori preview model`（`--view` 可重复/逗号、`--skin`/`--animation`/`--expression`/`--time-ms`/`--background`/`--width`/`--height`/`--columns`/`--inline`/`--output`/`--json`）；`content preview` 支持 `--kind model`、`--selector <JSON_OR_FILE>` 或平铺 `--skin/--animation/--expression/--view/--time-ms` 等；`content formats` 文本展示渲染器可用性/降级，`content inspect` 文本/JSON 展示模型摘要、`render_state`/actions/skins/expressions/materials/textures/dependencies，`content preview` 展示模型摘要与 `previews[]` 引用；`content units --kind` 支持模型单元；`search --filters` 透传模型字段并在文本卡片显示 `asset_class` 与模型 `content_locations`；`preview model --output` 写 PNG 并以 `--json` 返回 manifest（文本不打印 base64）；`export create --spec '{"mode":"source_files"}'` 与 `export get --include-manifest` 复验模型源包。
+- **桌面端最小同步**：`apps/desktop/src/core/methods.ts`、`apps/desktop/src-tauri/src/lib.rs` 的 `ALLOWED_METHODS`、`apps/desktop/src/core/api.ts` 薄包装（`previewsModel`）与 `apps/desktop/src/core/methods.test.ts` 加入 `previews.model`；未新增模型 UI 页面或手工走查。
+- **契约与文档**：`docs/contracts/mcp.md` v0.31（文头/§2.2/§2.3/§3.1/§3.3/§3.5/§3.21/§4–§9 与变更记录）、`docs/IMPLEMENTATION.md` v0.28 同版本补充、`AGENTS.md`、`README.md`、`packaging/release/INSTALL.md` 与 `docs/handbook/03-full.md` 同步阶段 5.3 状态；`scripts/check-versions.mjs`/`package-release.mjs`/`release-smoke.mjs` 工具面保持 21/13/15/21。
+
+### 支持格式、解析器与渲染器
+
+| 格式 | 类别/子类型 | 支持版本 | 解析器 | 主渲染器 | 能力与限制 |
+|---|---|---|---|---|---|
+| `gltf_json` | `model` / `gltf` | `2.0` | `shiori-gltf@1` | `shiori-model-raster@1` | 外部 buffer 为硬依赖、缺失贴图为软警告；Draco/meshopt 等扩展仅告警不解析；预览仅基础色与 PNG 贴图光栅化 |
+| `glb` | `model` / `gltf` | `2.0` | `shiori-gltf@1` | `shiori-model-raster@1` | 校验 GLB JSON/BIN 块边界、accessor 范围与 buffer 长度；同样不解析 Draco/meshopt |
+| `obj` | `model` / `obj` | `wavefront-obj` | `shiori-obj@1` | `shiori-model-raster@1` | 多边形按扇形三角化；支持 PNG `map_Kd`；缺 MTL/贴图为软警告；坏索引跳过并告警 |
+| `spine_skeleton` | `model` / `spine` | `3.8`,`4.x` | `shiori-spine-skeleton@1` | `shiori-spine-collage@1` | atlas 描述与页面贴图为硬依赖；缺失 atlas 区域为软警告；按皮肤槽位/附件拼贴，不模拟 IK/约束/网格变形 |
+| `live2d_model3` | `model` / `live2d` | `3`,`4` | `shiori-live2d@1` | `shiori-live2d-sheet@1` | moc3 与贴图为硬依赖，表情/动作文件缺失为软警告；moc3 仅校验合成头 magic/版本/声明大小/body SHA-256，不解码姿态；预览输出贴图页与动作/表情标签 |
+| `spine_skel`/`moc3`/`fbx`/`blend` | `model` | 仅识别/头部报告 | `shiori-spine-skel`/`shiori-moc3`/`shiori-fbx`/`shiori-blend`@1 | 无主渲染器 | `parse=false`、`preview=false`；`content.preview` 返回 `readable=true`、`renderable=false`、`render_state.state="unsupported"`/`reason="unsupported_format"`；包内有贴图时可作 `texture_thumb` 降级；专用运行时加载未验证 |
+| 降级渲染器 | `model` | — | — | `shiori-texture-thumb@1` | 始终可用；`SHIORI_DISABLE_MODEL_RENDERER=1` 或主渲染不可用且存在贴图时输出贴图缩略清单（`model.fallback="texture_thumb"`、保留 `primary_renderer`） |
+
+### 实测证据
+
+| 项目 | 实测结果与证据 |
+|---|---|
+| 合成 glTF/GLB/OBJ 导入、解析、单元与预览缓存 | Core `phase5_3::gltf_glb_obj_import_preview_units_and_cache`：glTF 2.0（含外部 PNG、skin `hero_rig`、animation `idle`）、GLB（内嵌 BIN 与 PNG）、OBJ+MTL+贴图导入为 `model`（`frame_map.mode = none`）；`content.formats` 返回 `model` 支持与渲染器；`content.inspect` 统计 `family=3d`、`vertex_count=4`、`triangle_count=4`、`node_count=2`、`material_count=1`、`texture_count=1`、`skin_count=1`、`animation_count=1`、包围盒与 `model_node`/`model_mesh`/`model_material`/`model_texture`/`model_skin`/`model_animation` 单元；`previews.model` 多视图清单 `shiori-model-raster@1`、`previews.read` 缓存读取与重建一致、重复渲染同 PNG/帧像素摘要。CLI `phase5_3` 与 MCP `phase5_3` 另验证 `content formats/inspect/units/preview`、`preview model --output` PNG 尺寸与 manifest、MCP 模型模式 PNG/资源链接与选择器规范化 |
+| Spine 与 Live2D 导入、单元、选择器与降级 | Core `phase5_3::spine_and_live2d_import_units_previews_and_selectors`：Spine 4.2 合成骨架含 2 bone/2 slot/2 skin（`default`/`alt`）与 2 animation（`idle`/`walk`），atlas 多页与重复区域名生成 `duplicate_region_name` 警告；`spine_bone`/`spine_slot`/`spine_skin`/`spine_attachment`/`spine_animation` 单元与定位符（`skin_index`/`slot_index`/`attachment_index`）可读；默认与 `alt` 皮肤、`walk@250ms` 选择器生成不同缓存与清单；未知皮肤 `selector.skin`/`unknown_selector_value`、非适用字段 `selector.expression`/`selector_not_supported`。Live2D model3 合成包含合成 moc3 头、2 贴图、表情 `happy`/`sad` 与动作组 `Idle`/`Tap`，生成 `live2d_texture`/`live2d_motion`/`live2d_expression` 单元；预览按贴图页拼贴并写入 `model.labels`。MCP `phase5_3` 与 CLI `phase5_3` 覆盖 Spine 选择器别名（`--view`/`--time-ms`、`--skin`/`--animation`）与文本/JSON 输出 |
+| 模型检索、facet、内容定位与 ACL | Core `phase5_3::model_search_content_locations_filters_facets_and_acl`：按 `walk`/`happy`/`hero_mat`/`hero_quad` 命名或动作/材质/网格检索返回对应模型与 `content_locations`（`spine_animation /animations/1`、`live2d_expression`、`model_material`）；`model_family`（`3d`/`spine`/`live2d`）、`model_action`（`idle`=3、`walk`）、`model_skin`（`hero_rig`/`alt`）、`model_expression`（`happy`）、`model_material`（`hero_mat`）、`model_motion_group`（`Tap`）过滤与未知事实排除；显式六项 facet 计数及非模型 `unknown_count`，默认 facet 仍 12 项且不含 `model_*`；仅允许文档资产的访问规则主体检索/facet/`inspect`/`previews.model`/`content.preview` 隐藏模型（`not_found` 通用消息）。CLI `phase5_3` 验证 `search --filters` 与文本 `asset_class`/`kind=spine_animation`；MCP `phase5_3` 验证 `search_assets`+`list_facets` 与隐藏模型 `not_found` |
+| 换版、历史、导出复验与备份恢复 | Core `phase5_3::model_replace_content_texture_and_animation_versions`：仅替换贴图与仅改变动画描述均产生新版本、旧版本预览/单元仍按旧 FileRef 读取、换版前缓存失效/新缓存生成；`model_export_package_roundtrip_preserves_roles_hashes_and_preview`：Spine 源包导出保留 4 个 FileRef 的角色/ordinal/相对路径/哈希，清单处理器 `shiori-export-package`，复导入新库后统计/单元计数/预览 PNG 字节与像素摘要一致；`model_duplicate_texture_basenames_resolve_by_path_and_role_ordinal` 验证同名贴图按包内路径与 role/ordinal 解析；`schema_v20_to_v21_migration_backup_restore_lazy_rebuild_and_index_rebuild` 验证 v20→v21 迁移、备份负向校验、恢复清空派生后懒重建与索引重建恢复检索/预览。CLI `phase5_3` 通过真实 CLI 导出 Spine 源包 → `export get --include-manifest` 核对 `source_files`/角色/哈希 → 复导入并比较 `file_refs` 哈希、`profile.statistics` 与确定性预览 PNG 字节 |
+| 依赖缺失、坏几何、二进制包与降级 | Core `phase5_3::model_dependencies_missing_soft_partial_paths_and_versions` 覆盖缺失硬/软依赖（逐项 `missing_dependency`、partial 警告与同批隔离）及路径穿越/不支持版本；`model_bad_geometry_limits_duplicates_and_unsupported_extensions` 覆盖坏几何截断/结构预算/同名 `#<n>`/`model_geometry_truncated`/`content_limit_exceeded` 与 Draco 扩展告警；`model_binary_package_reports_and_opaque_unknown` 覆盖 `spine_skel`/`moc3`/`fbx`/`blend` 头部报告、`readable=true`/`renderable=false`、未知格式 opaque；`model_renderer_disabled_fallback_and_readable_degradation` 与 `model_render_failure_keeps_authority_and_reports_failed_state` 覆盖 `SHIORI_DISABLE_MODEL_RENDERER=1` 贴图降级/无贴图 capability 错误与 `SHIORI_TEST_MODEL_RENDER_FAIL=1` 不改权威。审查修复补充用例：`model_dependency_paths_are_strict_and_texture_units_search_by_path`（依赖仅接受精确包内路径/描述父目录拼接，禁止 basename 兜底；贴图单元文本含相对路径并按路径检索）、`spine_bone_cycle_and_atlas_region_bounds_validation`（Spine 父级环与 atlas 区域越界告警）、`disabled_model_fallback_validates_selector_values`（降级渲染仍校验未知皮肤/动作/表情）、`model_cached_primary_preview_refuses_rebuild_when_renderer_disabled`（禁用渲染器时 `previews.read` 重建主渲染清单返回 `renderer_unavailable`）、`model_missing_textures_without_geometry_do_not_claim_fallback`（缺失/无效贴图且无几何不声称 fallback）、`model_text_and_texture_budgets`（GLB/MTL/atlas 文本预算、聚合贴图像素预算与索引值截断）、`model_content_preview_pause_and_internal_errors`（派生暂停返回 `conflict`/`derived_paused`）、`previews_get_model_capability_reflects_disabled_renderer`（`previews.get` 模型错误能力反映动态渲染器状态）与 `restored_search_repairs_content_without_inspect`（恢复后协调器与检索/facet 锁外修复缺失内容）。CLI `phase5_3` 与 MCP `phase5_3` 在禁用渲染器环境启动 Core，验证 `content.formats` 渲染器 `available=false fallback=shiori-texture-thumb`、`inspect` `preview_state=partial`/`renderable=false`/`render_state.reason=renderer_disabled`、`get_previews`/`preview model` 返回 `shiori-texture-thumb` 降级 PNG 与 `model_renderer_fallback`、无贴图 OBJ 返回 `unsupported_type`/`renderer_unavailable` 且 `content.preview` 仍返回摘要/空 `previews` |
+
+### 关键测试证据
+
+| 项目 | 证据 | 覆盖 |
+|---|---|---|
+| 阶段 5.3 Core | `crates/shiori-core/tests/phase5_3.rs`（21 项） | 合成 glTF/GLB/OBJ、Spine/Live2D 全链路解析/单元/选择器/缓存；模型检索/facet/内容定位/ACL；仅换贴图/仅改动作与历史版本；硬/软依赖（精确包内路径）、路径穿越、不支持版本、坏几何/截断/文本与贴图像素预算/同名 `#<n>`/扩展降级、Spine 父级环与 atlas 越界；独立二进制包与 opaque、缺贴图不声称 fallback；禁用渲染器降级（含选择器校验、缓存主预览重建拒绝）与渲染失败；内容预览派生暂停；`previews.get` 动态能力；导出包 roundtrip；v20→v21 迁移/备份负向与恢复懒重建/索引重建（含恢复后无 inspect 的检索修复）；同名贴图 role/ordinal；贴图单元按路径检索 |
+| 阶段 5.3 CLI | `crates/shiori-cli/tests/phase5_3.rs`（2 项） | 真实临时 Core/CLI：合成 glTF/Spine/OBJ+MTL 导入 → `content formats/inspect/units` → `content preview --kind model/--selector/平铺选择器` → `preview model --output` PNG 与 manifest → `search` 模型过滤与内容定位 → 源包 `export create --mode source_files`/`export get`/复导入哈希与预览字节；禁用渲染器 Core 下 `formats/inspect/preview model/content preview` 降级与无贴图 `unsupported_type`/`renderer_unavailable` 错误 |
+| 阶段 5.3 MCP | `crates/shiori-mcp/tests/phase5_3.rs`（3 项） | 21 工具与 13/15/21 档位不变、模型 schema/校验（模式互斥、别名互斥、缺失字段/类型/枚举错误）；glTF/Spine/Live2D 模型 `inspect`/`units`/`preview`/`get_previews` 模型模式 PNG/资源链接/选择器规范化；`search_assets` 过滤与模型 `content_locations`；`list_facets` 显式六字段/默认 12 项；隐藏模型 ACL 统一 `not_found`；禁用渲染器贴图降级与无贴图 capability 错误 |
+| 21 工具双传输矩阵 | `crates/shiori-mcp/tests/http_transport.rs::http_and_stdio_21_tool_matrix_permissions_idempotency_revocation` | 三档 13/15/21；21 个工具 stdio 与 HTTP 响应一致（含模型参数扩展后的 `get_previews`/`inspect_content`/`search_assets`/`list_facets`）、隐藏工具 `capability_required`、未知工具、撤销与 SSE 通知 |
+| 桌面白名单/薄包装 | `apps/desktop/src/core/methods.ts`、`src-tauri/src/lib.rs`、`api.ts`、`methods.test.ts` | `previews.model` 进入前后端一致白名单并有 `methods.test.ts` 用例；提供薄 API 包装 `previewsModel`（返回 `Params`），未新增模型 UI |
+
+### 自动验证结果
+
+| 项目 | 命令 | 实际结果 |
+|---|---|---|
+| 版本/契约/工具面/schema 对齐 | `node scripts/check-versions.mjs --json` | `ok: true`，37 项检查全部通过；应用版本 0.2.0；Core API v0.38、MCP v0.31、设计书 v0.28、实现计划 v0.28、本记录 v0.22；库 schema v21；MCP 工具 21 个（13/15/21） |
+| 格式检查 | `cargo fmt --all -- --check` | 通过（退出码 0） |
+| 静态检查 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过（退出码 0，无警告） |
+| 全量 workspace 测试 | `cargo test --workspace --locked` | 通过：520 项，0 失败（`shiori-api` 30；`shiori-core` 348，含 `phase5_3` 21；`shiori-cli` 32，含 `phase5_3` 2；`shiori-desktop` 46；`shiori-mcp` 64，含 `phase5_3` 3）；doc-tests 0 |
+| 阶段 5.3 CLI 测试 | `cargo test -p shiori-cli --test phase5_3 --locked` | 2 项通过（正常与禁用渲染器场景） |
+| 阶段 5.3 MCP 测试 | `cargo test -p shiori-mcp --test phase5_3 --locked` | 3 项通过（工具面/校验、模型全链路/ACL、禁用渲染器降级） |
+| 前端测试与构建 | `pnpm --dir apps/desktop test`；`pnpm --dir apps/desktop build` | 137 项通过（新增阶段 5.3 白名单测试 1 项），0 失败；`vue-tsc --noEmit` 与 Vite 构建通过 |
+| 桌面 Rust 测试 | `cargo test -p shiori-desktop --locked`（含于 workspace） | 46 项通过；白名单与 `methods.test.ts` 保持一致 |
+
+### 复现命令、限制与未验证项
+
+- 本地复现命令：`cargo test -p shiori-core --test phase5_3 --locked`、`cargo test -p shiori-cli --test phase5_3 --locked`、`cargo test -p shiori-mcp --test phase5_3 --locked`、`cargo test --workspace --locked`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`node scripts/check-versions.mjs --json`、`pnpm --dir apps/desktop test`、`pnpm --dir apps/desktop build`。CLI 典型流程：导入 glTF/Spine/OBJ 模型文件包 → `shiori content formats --json` → `shiori content inspect --asset-id ID --include-units --json` → `shiori content units --asset-id ID --kind model_node --json` → `shiori content preview --asset-id ID --kind model --selector '{"views":["front"],"width":64,"height":64}' --json` → `shiori preview model --asset-id ID --view front --width 64 --height 64 --output model.png --json` → `shiori search --filters '{"model_family":"spine","model_action":"walk"}' --json` → `shiori export create --items '[{"asset_id":"ID"}]' --target-dir <OUTSIDE> --spec '{"mode":"source_files"}' --wait --json` → `shiori export get --delivery-id ID --include-manifest --json`；禁用渲染器场景在启动 Core 时设置 `SHIORI_DISABLE_MODEL_RENDERER=1`。
+- **限制（如实标注）**：内置模型预览为确定性合成/光栅/拼贴渲染，不等同于完整 3D/Spine/Live2D 运行时：Spine 不模拟 IK/约束/网格变形，Live2D 不解码 moc3 姿态，OBJ/glTF 仅基础色与 PNG 贴图；Draco/meshopt 压缩几何与专用骨骼网格变形不在内置解析范围，仅作为告警报告；`spine_skel`/`moc3`/`fbx`/`blend` 仅识别与头部报告，不能解析完整结构或生成主渲染预览。
+- **未验证项**：真实 3D/Spine/Live2D 游戏引擎或专用运行时加载导出包未执行（仅核对包内文件角色/相对路径/哈希与内建预览复现）；模型视觉向量/语义检索与跨模态重排未在阶段 5.3 新增，仅使用内容单元词法检索与结构性过滤/facet；真实外部模型供应商未调用；Windows 原生运行/构建、Arch 实机安装、GitHub Actions 实跑与发布版桌面二进制仍未验证；桌面端仅同步 `previews.model` 白名单、薄 API 包装与白名单测试，未新增模型 UI 页面，未执行新的桌面手工走查；阶段 6.x 及之后的完整版能力尚未实现。
+
 ## 发布检查
 
 在仓库根目录运行现有构建命令。Linux 与 Windows 分别执行，记录 runner、工具链版本、实际执行的测试数和失败项。
@@ -783,6 +848,7 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.22 | 2026-12-24 | 阶段 5.3 实测验收记录：模型与骨骼动画适配与验收（schema v21、Core API v0.38、MCP v0.31、设计书 v0.28、实现计划 v0.28）；MCP 工具面保持 21/13/15/21 并扩展 `get_previews` 模型模式、`inspect_content` 模型摘要/`kind=model`/`selector`、`search_assets` 六个模型过滤字段与模型 `content_locations` 文本、`list_facets` 显式模型 facet；CLI `preview model`、`content preview --kind model`/`--selector`、`content inspect/units` 模型输出、`search --filters` 模型字段与源包导出复验；桌面白名单/薄包装同步 `previews.model`；格式/解析器/渲染器表（glTF/GLB、OBJ/MTL、Spine 3.8/4.x、Live2D model3、独立二进制包报告与 `shiori-texture-thumb` 降级）、合成样本导入/检索/预览/换版/历史/导出复验、禁用渲染器/渲染失败/坏几何/缺件/二进制包降级证据；Core `phase5_3` 21 项、CLI `phase5_3` 2 项、MCP `phase5_3` 3 项、workspace 520 项、前端 137 项与构建、桌面 Rust 46 项、版本检查 37 项、fmt/clippy 通过；未验证项（专用运行时加载、模型视觉向量、真实外部模型、Windows/Arch/CI、模型 UI）如实标注；同步设计书 v0.28、实现计划 v0.28、Core API v0.38、MCP v0.31。 |
 | v0.21 | 2026-12-24 | 阶段 5.2 实测验收记录：时间媒体与采样交付/检索/字幕/转写/试听全链路（schema v20、Core API v0.36、MCP v0.30、设计书 v0.26、实现计划 v0.27）；MCP 工具面保持 21/13/15/21 并扩展 `inspect_content` 试听/时间线、`get_previews` 定时预览、`export_assets` `timed_frames`、`find_similar` 时间参考、`search_assets` 时间定位与 `get_job` `media_index`；CLI `content audition`/`preview timed`/`media index submit`/`transcription` 与 timed 导出另存透传，桌面白名单/薄包装同步；合成火花视频 [3.200,3.700)@24Hz 12 帧预览/导出/另存（24fps 500ms/12fps 1000ms）、侧载字幕/转写/OCR/相似/时间检索、媒体索引检查点/取消/重启恢复与工具缺失/纯音频/静音/VFR/转写失败降级证据；Core `phase5_2a` 13 项、`phase5_2b` 13 项、CLI `phase5_2` 2 项、MCP `phase5_2` 3 项、workspace 494 项、前端 136 项与构建、桌面 Rust 46 项、版本检查 37 项、fmt/clippy 通过；条件 FFmpeg 跳过策略与未验证项（真实内嵌字幕/旋转/SAR/VFR 容器、真实外部模型、Windows/Arch/CI、时间媒体 UI）如实标注；同步设计书 v0.26、实现计划 v0.27、Core API v0.36、MCP v0.30。 |
 | v0.20 | 2026-12-23 | 阶段 5.1 实测验收记录：格式适配与内容定位（schema v18、Core API v0.34、MCP v0.27、设计书 v0.23、实现计划 v0.25）；MCP 工具面 20→21（新增只读 `inspect_content`，搜索格式过滤/`content_locations` 与 facet 格式字段，档位 13/15/21，双传输一致）、CLI `content formats/inspect/units/read-unit/preview` 与非 PNG 导入、桌面白名单/薄包装同步；格式能力矩阵（19 格式/7 类别、支持版本/解析器/本机工具 `pdftotext 26.12.0` 与 `unzip 6.00`）、各格式族正常/缺件/换版/损坏/工具缺失证据、Core `phase5_1` 11 项、CLI `phase5_1` 2 项、MCP `phase5_1` 3 项、workspace 453 项、前端 135 项与构建、桌面 Rust 46 项、版本检查 37 项、fmt/clippy 通过；MCP 能力矩阵新增 `inspect_content` 行与 21/13/15/21；同步设计书 v0.23、实现计划 v0.25、Core API v0.34、MCP v0.27；未验证项沿用并说明未新增格式 UI 与未单独构造的损坏样本。 |
 | v0.19 | 2026-12-23 | 阶段 4.3 实测验收记录：权利事实与独立读取访问控制能力、MCP 工具面 19→20（新增 `get_rights` 与搜索/facet 权利过滤、档位 12/14/20、双传输一致）、CLI `rights get/revise/backfill/revert` 与 `access-rule list/get/set/delete`、桌面白名单/薄包装同步；Core `phase4_3` 10 项、CLI `phase4_3` 2 项、MCP `phase4_3` 3 项、workspace 425 项、前端 134 项与构建、桌面 Rust 46 项、版本检查 37 项、fmt/clippy 通过；MCP 能力矩阵新增 `get_rights` 行与 20/12/14/20；同步设计书 v0.22、实现计划 v0.24、Core API v0.33、MCP v0.25；库 schema v17；未验证项沿用并说明未新增权利/访问 UI。 |

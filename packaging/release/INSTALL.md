@@ -234,11 +234,11 @@ AI 客户端每次调用都由 Core 校验会话档位、范围、资源状态�
 
 | 档位 | MCP 可见工具数 | 能力 |
 |---|---|---|
-| `read_only` | 13 | 搜索、读取资产/预览/内容/权利、内容检查/试听 `inspect_content`（格式能力/解析状态/单元定位/字符读取/受控预览/时间线与 `audition`）、定时预览 `get_previews`、facets、任务查询、直接导出 `export_assets`（含 `timed_frames`）、相似检索 `find_similar`（含时间参考）、候选集管理 `manage_candidates`、任务取消 `cancel_job`、能力查询 `get_capabilities`、权利读取 `get_rights` |
+| `read_only` | 13 | 搜索、读取资产/预览/内容/权利、内容检查/试听/模型摘要与选择器 `inspect_content`（格式能力/解析状态/单元定位/字符读取/受控预览/时间线与 `audition`/模型摘要与预览引用）、定时与模型预览 `get_previews`、facets、任务查询、直接导出 `export_assets`（含 `timed_frames`）、相似检索 `find_similar`（含时间参考）、候选集管理 `manage_candidates`、任务取消 `cancel_job`、能力查询 `get_capabilities`、权利读取 `get_rights` |
 | `metadata_write` | 15 | 追加 `update_metadata`（含候选集引用写回）、`update_collections` |
 | `full_content_write` | 21 | 追加 6 个内容工具（导入、替换、帧结构、移动、删除、恢复） |
 
-完整授权下共 21 个工具；导出属于只读能力，直接写入调用方指定的库外目标目录（不得位于素材库/运行时目录内）并受路径安全约束；超出策略阈值的操作会返回审批字段，需管理员在 UI/管理通道批准后重试。候选集属于创建它的会话，其他会话不可见；`find_similar` 只复用已有视觉索引、不发起外部模型调用；权利读取受独立访问规则字段范围约束，权利修订/补录/回退与访问规则管理仅经 Core API/CLI 管理通道；文档、表格、字幕、HTML/SVG 与图集/引擎包可通过搜索的 `format_id`/`format_subtype` 过滤与 `content_locations` 定位，并用 `inspect_content` 查看格式能力、外部工具版本、解析状态、内容单元和受控预览（PDF/ZIP 缺 `pdftotext`/`unzip` 时以 `tool_missing` 降级，源文件仍可读取/导出）。时间媒体（视频/音频容器）由 `shiori-core` 经受控 `ffmpeg`/`ffprobe` 探测与采样：支持定时帧条/联络表预览、`timed_frames` 导出与序列帧另存、`media_index` 字幕/故事板/转写分析与 `content.audition` WAV 试听；搜索可返回 `timed_match`/`timed_matches` 与带时间定位的 `content_locations`。`ffmpeg`/`ffprobe` 缺失时以 `tool_missing` 降级且源文件仍可读取/导出；转写/OCR/画面分析需配置模型 provider 并在策略中启用（默认转写禁用、手动触发）。CLI 提供 `content audition`、`preview timed`、`media index submit` 与 `analysis` 转录命令。
+完整授权下共 21 个工具；导出属于只读能力，直接写入调用方指定的库外目标目录（不得位于素材库/运行时目录内）并受路径安全约束；超出策略阈值的操作会返回审批字段，需管理员在 UI/管理通道批准后重试。候选集属于创建它的会话，其他会话不可见；`find_similar` 只复用已有视觉索引、不发起外部模型调用；权利读取受独立访问规则字段范围约束，权利修订/补录/回退与访问规则管理仅经 Core API/CLI 管理通道；文档、表格、字幕、HTML/SVG 与图集/引擎包可通过搜索的 `format_id`/`format_subtype` 过滤与 `content_locations` 定位，并用 `inspect_content` 查看格式能力、外部工具版本、解析状态、内容单元和受控预览（PDF/ZIP 缺 `pdftotext`/`unzip` 时以 `tool_missing` 降级，源文件仍可读取/导出）。时间媒体（视频/音频容器）由 `shiori-core` 经受控 `ffmpeg`/`ffprobe` 探测与采样：支持定时帧条/联络表预览、`timed_frames` 导出与序列帧另存、`media_index` 字幕/故事板/转写分析与 `content.audition` WAV 试听；搜索可返回 `timed_match`/`timed_matches` 与带时间定位的 `content_locations`。`ffmpeg`/`ffprobe` 缺失时以 `tool_missing` 降级且源文件仍可读取/导出；转写/OCR/画面分析需配置模型 provider 并在策略中启用（默认转写禁用、手动触发）。3D glTF/GLB、OBJ/MTL、Spine 骨架/图集包与 Live2D model3 以 `model` 文件包导入；可用 `previews.model`/`get_previews` 模型模式（`kind = "model"` 或 `model` 选择器）生成多视图/皮肤/动作/贴图页清单与 PNG，用 `inspect_content` 查看模型摘要/`render_state`/单元，用 `search_assets` 的 `model_family`/`model_action`/`model_skin`/`model_expression`/`model_material`/`model_motion_group` 过滤并读取模型 `content_locations`；`SHIORI_DISABLE_MODEL_RENDERER=1` 时主渲染器禁用，有贴图模型降级为 `shiori-texture-thumb` 贴图缩略清单、无贴图模型返回 `unsupported_type`（`reason = "renderer_unavailable"`），源文件仍可读取/导出。CLI 提供 `content audition`、`preview timed`、`preview model`、`content preview --kind model`、`media index submit` 与 `analysis` 转录命令。
 
 ### 自动只读会话与手动提权
 
@@ -400,7 +400,7 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 
 ## 8. 已知限制与能力边界
 
-- 当前 0.2.0 测试版运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）。视频、音频、3D、Spine/Live2D 尚未接入运行时。
+- 当前 0.2.0 测试版运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）、文档/表格/字幕/归档文件包、`timed_media` 视频/音频容器（受控 FFmpeg/ffprobe），以及模型/骨骼动画文件包（glTF/GLB、OBJ/MTL、Spine 3.8/4.x 骨架+图集、Live2D model3；`spine_skel`/`moc3`/`fbx`/`blend` 仅识别与头部报告，不在内置渲染器中解码，专用运行时加载未验证）。模型预览使用内置确定性渲染器，不等同于完整 3D/Spine/Live2D 运行时（不模拟 IK/约束/网格变形或 moc3 姿态）。
 - 单机单库：同一 Core 服务一个本地库；多库、远程多租户、多人实时协作不在当前测试版范围。
 - 权限为三档会话能力 + 字段策略 + 直接导出目标路径安全 + 人工审批；不实现集合/字段级 ACL（Collection/Tag 是元数据，不参与访问控制）。
 - 会话候选集持续引用、参考帧相似检索（`find_similar`）与具体权利/合规字段为当前版本暂缓能力。

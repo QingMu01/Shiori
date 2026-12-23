@@ -162,6 +162,7 @@ export const api = {
   previewsRead: (previewId: string): Promise<PreviewReadResult> =>
     call("previews.read", { preview_id: previewId }),
   previewsTimed: (params: Params): Promise<Params> => call("previews.timed", params),
+  previewsModel: (params: Params): Promise<Params> => call("previews.model", params),
 
   assetsImportPlan: (params: ImportPlanParams, key?: string): Promise<ImportPlanResult> =>
     call("assets.import.plan", params, key),

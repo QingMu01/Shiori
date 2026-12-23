@@ -631,6 +631,7 @@ pub fn plan_preview(input: &PreviewInput<'_>) -> Result<PreviewPlan, ApiError> {
         processor: descriptor.reference(),
         frames,
         timed: None,
+        model: None,
     };
     Ok(PreviewPlan {
         manifest,
@@ -1178,7 +1179,7 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
             return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
         }
         let capability = crate::content::load_profile_view(&conn, &version.version_id)?
-            .map(|stored| crate::content::profile_capability_from_stored(&stored));
+            .map(|stored| crate::content::capability_for_stored(&stored));
         LoadedPreviewSource {
             asset_id: asset.asset_id.clone(),
             asset_class: asset.asset_class,
@@ -1191,6 +1192,8 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
     {
         let preview_method = if source.asset_class == shiori_api::AssetClass::TimedMedia {
             "previews.timed"
+        } else if source.asset_class == shiori_api::AssetClass::Model {
+            "previews.model"
         } else {
             "content.preview"
         };
@@ -1215,6 +1218,8 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
         }
         let message = if preview_method == "previews.timed" {
             "previews.get is only supported for frame assets; use previews.timed"
+        } else if preview_method == "previews.model" {
+            "previews.get is only supported for frame assets; use previews.model"
         } else {
             "previews.get is only supported for frame assets; use content.preview"
         };
@@ -1479,6 +1484,8 @@ fn read_committed(
     }
     let bytes = if manifest.timed.is_some() {
         crate::timed::render_cached_timed_manifest(state, &manifest, &version)?
+    } else if manifest.model.is_some() {
+        crate::content::model::render::render_cached_model_manifest(state, &manifest, &version)?
     } else {
         let files = load_version_preview_files(state.library.root(), &version)?;
         render_manifest_png(&manifest, &files)?

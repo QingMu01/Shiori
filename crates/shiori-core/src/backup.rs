@@ -2429,6 +2429,26 @@ fn inspect_catalog(
         }
     }
 
+    if db_schema.is_some_and(|version| version >= 21) {
+        let supported: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM asset_classes
+                 WHERE class_id = 'model' AND support_status = 'supported'",
+                [],
+                |row| row.get::<_, i64>(0).map(|value| value > 0),
+            )
+            .unwrap_or(false);
+        if !supported {
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(
+                    "catalog is missing required schema v21 model asset class support".to_string(),
+                ),
+            );
+        }
+    }
+
     if db_schema.is_some_and(|version| version >= 19) {
         let column_exists = |table: &str, column: &str| -> bool {
             conn.query_row(
@@ -3879,6 +3899,24 @@ fn validate_restored_catalog(
                     "staged catalog is missing required schema v20 tables/columns: {}",
                     missing_parts.join(", ")
                 ),
+            });
+        }
+    }
+
+    if schema >= 21 {
+        let supported: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM asset_classes
+                 WHERE class_id = 'model' AND support_status = 'supported'",
+                [],
+                |row| row.get::<_, i64>(0).map(|value| value > 0),
+            )
+            .unwrap_or(false);
+        if !supported {
+            return Err(ValidationFailure {
+                code: "catalog_integrity_failed",
+                detail: "staged catalog is missing required schema v21 model asset class support"
+                    .to_string(),
             });
         }
     }

@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.26 |
+| 版本 | v0.28 |
 | 日期 | 2026-12-24 |
 | 状态 | 设计基准 |
 | 项目 | Shiori |
@@ -77,7 +77,7 @@ AI 所需的普通能力都能通过 MCP 在对应权限档位内完成；人类
 
 - 第一版运行环境为单机、单库，同一 Core 支持多个本地 AI 会话并发。
 - 第一版（v1）不实现集合/字段级读取隔离（ACL），所有会话在单库上按档位授权；阶段 4.3 起由独立的访问规则表实现资源/字段/集合读取隔离（见 §11），与普通元数据策略和档位相互独立。
-- 第一版运行时实现静态图和帧序列；视频、音频、3D 模型、Spine/Live2D 按 5.8 的扩展边界在后续版本接入。
+- 第一版运行时实现静态图和帧序列；视频、音频（§13/§14）、3D 模型、Spine 与 Live2D（§15）按本节扩展边界接入。
 - 编辑能力限定为预览、切分、转码和导出，不含完整的图像、3D 或动画编辑器。
 - MCP 不提供 shell、SQL、任意文件路径或管理员能力。
 - 图集和引擎格式适配器按实际素材逐个接入；第一版不覆盖所有游戏引擎的私有格式。
@@ -473,7 +473,7 @@ Sequence:
 - 视频/音频的时间轴使用派生时间片段、关键帧和转写分析；需要时间帧级编辑时增加新的结构类型。
 - Spine/Live2D/3D 的预览封面由受信任的渲染服务或工具生成，作为派生 rendition；源文件是权威内容。
 - MCP 工具使用资产类型无关的 ID、版本、预览和检索入口；类型特有过滤放在可扩展 facet 中，预览按资产类型返回。
-- 第一版对未实现的 asset_class 返回“不支持”或能力缺失；后续类型复用现有 schema、权限、版本和工具响应结构。阶段 5.1 已按 §12 落地类型注册表、文件包角色与相对路径、格式解析/内容单元/能力信息以及导入、替换、预览、检索、导出与恢复路径；阶段 5.2A 已按 §13 落地 `timed_media` 导入/轨道探测、受控 FFmpeg/ffprobe、共享采样计划、定时预览/导出/另存与能力降级；阶段 5.2B 已按 §14 落地 `media_index` 检查点长任务、字幕/转写/OCR 内容单元、时间媒体检索与相似定位、`content.audition` 与版本隔离；模型/骨骼动画属于 5.3。
+- 第一版对未实现的 asset_class 返回“不支持”或能力缺失；后续类型复用现有 schema、权限、版本和工具响应结构。阶段 5.1 已按 §12 落地类型注册表、文件包角色与相对路径、格式解析/内容单元/能力信息以及导入、替换、预览、检索、导出与恢复路径；阶段 5.2A 已按 §13 落地 `timed_media` 导入/轨道探测、受控 FFmpeg/ffprobe、共享采样计划、定时预览/导出/另存与能力降级；阶段 5.2B 已按 §14 落地 `media_index` 检查点长任务、字幕/转写/OCR 内容单元、时间媒体检索与相似定位、`content.audition` 与版本隔离；阶段 5.3 已按 §15 落地模型类别、文件包解析、内置确定性预览渲染、模型检索/facet、换版与导出复验。
 
 ---
 
@@ -875,7 +875,7 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 
 ### 12.1 资产类别注册表与文件包
 
-- **注册表**：库 schema v18 增加 `asset_classes` 表（`class_id` 主键、标签、支持状态、是否基于帧、说明），写入 `static_image`、`frame_sequence`、`document`、`timed_media`、`model`、`bundle`、`opaque`。`assets.asset_class` 以外键引用注册表而非固定 CHECK；5.2/5.3 接入时只新增类别/格式行，不改主表结构。`supported` 表示当前运行时支持（阶段 5.2A 起为静态图、帧序列、文档、时间媒体、压缩包与不透明类型）；`model` 为保留行，能力查询明确其未支持。
+- **注册表**：库 schema v18 增加 `asset_classes` 表（`class_id` 主键、标签、支持状态、是否基于帧、说明），写入 `static_image`、`frame_sequence`、`document`、`timed_media`、`model`、`bundle`、`opaque`。`assets.asset_class` 以外键引用注册表而非固定 CHECK；5.2/5.3 接入时只新增类别/格式行，不改主表结构。`supported` 表示当前运行时支持（阶段 5.3 起为静态图、帧序列、文档、时间媒体、模型、压缩包与不透明类型）；模型格式、解析与预览限制见 §15。
 - **文件包**：一个 Version 仍是文件包，主文件为 `primary`，其余文件通过 `files[]` 以角色与 ordinal 保存。除既有 `attachment`/`atlas_metadata`/`texture`/`skeleton`/`other` 外，角色可表达 `manifest`、`subtitle`、`model`、`material`、`animation`、`motion`、`expression`。每个 FileRef 保存显示名、MIME、哈希、字节数、逐文件技术事实与可选的包内相对路径 `relative_path`（旧行为 NULL，新非 PNG 包写入规范化源相对路径）。MIME 由扩展名与魔数探测（PNG/JSON/文本/Markdown/HTML/SVG/CSV/TSV/SRT/VTT/ASS/PDF/ZIP/atlas 等），不把非图片硬编码为 PNG。
 - **技术事实**：PNG 主文件仍解码校验尺寸/像素并计算完整技术事实；非图像文件不解码为像素，技术事实使用真实 MIME、字节数、哈希与中性零几何，不触发 PNG 解码失败。
 - **帧结构模式**：`FrameStructureSpec.mode` 增加 `none`，用于无帧资产；非帧版本的 FrameMap 为空、`slot_count = 0`、无序列，搜索中显式帧/图像事实过滤（`slot_count`、播放帧数、FPS、循环、单元格、透明等）将未知事实排除而非按 0 匹配。
@@ -974,10 +974,54 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 
 ---
 
+## 15. 模型与骨骼动画文件包、解析与预览
+
+阶段 5.3 接入 3D、Spine 与 Live2D 模型文件包。库 schema v21 只将 `asset_classes.model` 更新为 `supported` 并更新说明（复用 `content_profiles`/`content_units`/`derived_outputs` 与 `derived/previews` 缓存，不新增表），保持 Asset/Version/Blob 不可变模型与既有 PNG、文档、图集、时间媒体行为不变。
+
+### 15.1 类别、格式与文件包
+
+- **类别与能力**：`asset_classes.model` 为 `supported`，`server.info.supported_asset_classes` 与 `session.capabilities.supported_asset_classes` 包含 `model`。`content.formats` 列出模型格式的 `format_id`、类别/子类型、支持版本、扩展名/MIME、解析器、解析/预览/定位/源包导出能力、外部工具（均为内置解析器，无外部工具）与渲染器注册（可用性、降级渲染器）。模型版本 `FrameMap.mode = "none"`，`slot_count = 0`，无序列，搜索中的帧/图像事实过滤视为未知并排除。
+- **已登记格式**：`gltf_json` 与 `glb`（子类型 `gltf`，支持 2.0，解析器 `shiori-gltf` v1）、`obj`（子类型 `obj`，`wavefront-obj`，`shiori-obj` v1）、`spine_skeleton`（子类型 `spine`，支持 3.8/4.x，`shiori-spine-skeleton` v1）、`live2d_model3`（子类型 `live2d`，支持 3/4，`shiori-live2d` v1）。独立二进制包 `spine_skel`、`moc3`、`fbx`、`blend` 登记为模型格式但 `parse/preview=false`，仅做包识别与头部版本/大小/摘要报告（`parse_state = preview_state = unsupported`），源字节可读可导出，能力信息说明缺少专用运行时；未知扩展名/魔数保持 `opaque`。
+- **文件包角色**：主文件为 `primary`（`.gltf`/`.glb`/`.obj`/骨架或 `model3.json`）；模型、材质、动画、动作、表情、骨架、贴图、图集描述与其它依赖使用既有 `model`/`material`/`animation`/`motion`/`expression`/`skeleton`/`texture`/`atlas_metadata`/`attachment`/`other` 角色与 `ordinal`，每个 FileRef 保存真实 MIME、哈希、字节数与规范化包内 `relative_path`。同名文件按包内相对路径和角色/ordinal 区分；同一文件包内重复 basename 不影响解析与预览帧的源文件绑定。
+- **依赖闭合与安全**：依赖引用必须是包内相对路径；绝对路径、URL（`file:`/`http:`/`https:`）、Windows 盘符路径与任何 `..` 段一律拒绝（`invalid_dependency_path`）。解析只接受规范化后精确的包内路径，或描述文件父目录与引用规范化拼接后的路径，禁止按 basename 或显示名兜底（`textures/missing.png` 不会绑定到 `other/missing.png`）。硬依赖缺失（glTF 外部 buffer；Spine atlas 及页面贴图；Live2D moc3 及贴图）使整包逐项失败（`missing_dependency`），不影响同批其他包；软依赖缺失（glTF 贴图、OBJ MTL/贴图、Spine 缺失区域、Live2D 表情/动作/可选 Physics/Pose/DisplayInfo）产生稳定 warning 并将 `parse_state`/`preview_state` 降为 `partial`。主文件损坏、JSON/GLB 边界或 accessor 越界导致逐项解析错误；同批其他包继续按批次语义成功或失败。
+
+### 15.2 解析器与内容定位
+
+- **glTF 2.0 JSON/GLB**：校验 GLB magic/version/JSON-BIN 块边界与长度；解析 scenes/nodes/meshes/primitives/accessors（组件类型、VEC/矩阵、byteStride、bufferView/buffer 长度与越界、稀疏 accessor 警告）、materials（baseColorFactor/Texture）、textures/images（内嵌 data URI、bufferView 或包内相对文件 PNG）、skins、animations 与 extensionsUsed/Required；支持节点 TRS/矩阵变换并保留确定性实例顺序。Draco/meshopt 等未支持扩展产生 `unsupported_extension` 警告，带压缩扩展的 primitive 被跳过（`unsupported_primitive_extension`），仍可解析其余部分或降级为贴图缩略。统计 vertices/triangles/materials/textures/bounds；accessor 越界为错误，索引越界三角形跳过并警告，顶点/三角形超过预算时截断并警告（`model_geometry_truncated`）。
+- **OBJ/MTL**：解析 `o`/`g` 对象、`v`/`vt`/`vn`、`f`（`v`/`v/vt`/`v//vn`/`v/vt/vn`，负索引与多边形扇形三角化）、`mtllib`、`usemtl`、`newmtl`、`Kd`/`d`/`Tr` 与 `map_Kd` 贴图引用；缺 MTL/贴图为软警告，非法面索引跳过并警告，顶点/三角形预算截断并警告；生成对象/网格/材质/贴图单元、统计与包围盒。
+- **Spine 3.8/4.x 骨架 + atlas**：复用 `spine_atlas` 的区域解析 helper（不改变图集帧包行为），解析 skeleton 版本/hash、bones（父级存在、自引用与任意长度祖先循环校验，循环返回逐项 `invalid_spine_skeleton`）、slots、skins（4.x 数组或 3.8 map，`default`/自定义皮肤）、attachments（region/mesh/linkedmesh/path/point/boundingbox/clipping）、animations/timelines 与约束/物理段。atlas 描述与页面贴图为硬依赖；按页面实际像素尺寸校验 region 矩形，越界 region 产生 `atlas_region_out_of_bounds` 警告且不映射到附件渲染；重复区域名按 `#<n>` 消歧并警告；attachment 引用缺失区域为软警告（`missing_atlas_region`），重复区域名引用取首个并告警；IK/transform/path/physics 约束与 mesh/linkedmesh/deform 标记降级并只生成图集拼图，不模拟完整运行时。
+- **Live2D Cubism 3/4 `model3.json`**：解析 Version（仅 3/4，旧 model.json 或未知版本显式拒绝）、Name、`FileReferences` 的 Moc/Textures/Expressions/Motions/Physics/Pose/DisplayInfo。moc3 仅校验头部 magic `MOC3`、版本（3/4）、声明大小与实际大小一致以及 32 字节 body SHA-256 与 body 一致，从不解码负载；moc3 与贴图为硬依赖，表情/动作/可选文档缺失为软警告并保留单元/依赖项。生成贴图/动作/表情单元，统计 moc 版本/摘要、纹理数、表情数、动作组/动作数；同名动作/表情/贴图以 `#<n>` 消歧并警告。
+- **内容单元**：glTF/OBJ 生成 `model_node`/`model_mesh`/`model_material`/`model_texture`/`model_skin`/`model_animation`（OBJ 额外节点/网格对应对象）；Spine 生成 `spine_bone`/`spine_slot`/`spine_skin`/`spine_attachment`/`spine_animation`；Live2D 生成 `live2d_texture`/`live2d_motion`/`live2d_expression`。定位符为稳定 JSON 路径/索引与角色/序号（如 `/nodes/{i}`、`/skins/{i}/slots/{j}/attachments/{k}`、`/animations/{i}`、`/FileReferences/Textures/{i}`），单元文本包含类型与可检索名称/路径/动作/皮肤/表情/材质/来源文件（`model_texture` 文本同时包含规范化 `relative_path` 与 OBJ 原始引用路径），metadata 保存结构细节（关节数、通道数、区域与贴图映射、present 等）。缺失外部贴图保留声明的规范化相对路径（角色 `texture`，不伪装为 `primary`）。同名项追加 `#<n>` 并产生 `duplicate_name` 警告。
+- **集中预算**：模型文本/JSON 8 MiB（含 GLB JSON chunk、OBJ MTL 与 Spine atlas 描述文本）、二进制 buffer/moc3 64 MiB、单包聚合解码贴图像素 16,777,216（64 MiB RGBA，解码前按 PNG 头尺寸/已解码尺寸增量检查）与聚合纹理源字节 64 MiB（`model_texture_bytes`，覆盖导入预检与懒重建）、聚合索引值 1,500,000（跨 primitive 累计，超出按几何截断）、包文件数 128、顶点 200,000、三角形 500,000、节点/骨骼/槽 10,000、mesh/材质/动画/皮肤/动作/表情/贴图/单位各自上限、单元文本 512 字符等常量在解析前或分配前检查；结构/文本/纹理预算超限返回逐项 `invalid_request`（`reason = "content_limit_exceeded"`、`limit` 与 `limit_value`，纹理聚合 limit 为 `model_texture_pixels`），几何与索引超限按上节截断并警告（`model_geometry_truncated`）。
+
+### 15.3 受控预览与内置渲染器
+
+- **渲染器注册**：3D 使用 `shiori-model-raster@1`（正交 z-buffer 光栅化，固定 `front`/`right`/`back`/`top` 相机、平面光照、最近邻 PNG 贴图、整数/定点核心与固定遍历顺序，支持 `views` 子集和 cell 尺寸/列数）；Spine 使用 `shiori-spine-collage@1`（所选皮肤按槽位/附件拼贴 atlas 区域，支持 `skin`、`animation`、`sample_ms` 元数据与选择器，遇到约束/网格降级为静态拼图并保留 warning）；Live2D 使用 `shiori-live2d-sheet@1`（贴图页拼图，`animation` 校验动作组/动作、`expression` 校验表情，动作/表情标签写入清单 `model` 元数据，不解码 moc3 姿态）；`shiori-texture-thumb@1` 始终可用，作为主渲染器不可用时的贴图缩略图降级渲染器。
+- **选择器与参数**：`ModelPreviewSelector { views?, skin?, animation?, expression?, sample_ms?, background?, width?, height?, columns? }`。cell 尺寸默认 256、范围 16–512，列数 1–16，单次预览最多渲染 32 帧（3D 视图最多 16），超出时截断并产生 `model_preview_frames_truncated` 警告；3D 默认四视角并按视图数/2 列布局，Spine/Live2D 默认最多 4 列；不适用当前类型的字段返回 `invalid_request`（`field = "selector.<field>"`，`reason = "selector_not_supported"`）；未知皮肤/动作/动作组/表情返回 `reason = "unknown_selector_value"`，该值校验按解析后的 scene 执行，渲染器禁用或走贴图 fallback 时同样生效；`sample_ms` 必须配合 Spine `animation`（否则 `animation_required`）。
+- **清单与缓存**：`previews.model`（§8.64）返回兼容 `PreviewManifest`（处理器为实际渲染器、`kind = frame|contact_sheet`、每帧稳定 `frame_key`/编号/源角色与 ordinal/源矩形/`preview_rect`/`pixel_sha256`/指纹）并附加可选 `model: ModelPreviewMeta`（family、实际渲染器、主渲染器、降级标记、规范化 selector、视图/皮肤/动作/表情/标签与 warning）。缓存键包含 family、实际渲染器与版本、规范化 selector、背景/布局、资产/版本、全部 FileRef 的 role/ordinal/relative_path/blob_sha256/mime；`preview_id = pv_<hash>`。PNG 写入 `derived/previews/<preview_id>.png` 并在 `derived_outputs`（`output_kind = "preview"`）记录清单/摘要；`previews.model` 与 `content.preview` 在派生暂停（`derived_paused` 或 `index_paused`）时拒绝写入派生缓存（`conflict`/`derived_paused`）；`previews.read` 缓存命中直接返回并修复摘要，缺失时按清单与不可变版本包确定性重建（派生暂停返回 `conflict`；仅清单本身为主渲染不可用降级时才强制贴图 fallback；主渲染清单在主渲染器被禁用时返回 `unsupported_type`/`reason = "renderer_unavailable"` 且不写缓存）。相同版本、选择器和渲染器重复渲染得到相同 PNG 哈希与帧像素摘要。
+- **能力与降级**：`content.inspect` 返回可选 `model` 摘要（family、格式、统计、依赖、材质/动作/皮肤/表情/动作组/贴图列表、`readable`/`renderable` 与 `render_state {available,state,renderer?,reason?,fallback}`），`content.preview`（`kind = "model"` 或省略 kind）返回同形摘要、`previews` 引用（`preview_id`/`kind`/`selector`/`renderer`/`fallback`）与警告，不内嵌大图。`render_state.state` 取 `ready`/`partial`/`unsupported`/`failed`；`readable` 始终表示源文件包可读取/导出，`renderable` 表示主模型渲染器当前可用且存在可渲染几何/纹理；fallback 与 `preview_state = partial` 只按成功解析（存在且已解码）的贴图计算，全部贴图缺失或无效时不声称 fallback。环境变量 `SHIORI_DISABLE_MODEL_RENDERER=1`（或 `true`）禁用主渲染器：导入仍成功，能力 `preview_state` 依降级可用性降为 `partial` 或 `unsupported`，`render_state` 为 `available=false`、`reason="renderer_disabled"`、有可用贴图时 `fallback="shiori-texture-thumb"`；`previews.model`/`content.preview` 返回贴图缩略清单或明确 `unsupported_type`（无可用贴图时 `reason="renderer_unavailable"`），`previews.get` 返回的模型能力同样应用动态渲染器状态，源内容读取与缓存读取继续可用。渲染失败（含仅测试故障开关 `SHIORI_TEST_MODEL_RENDER_FAIL=1`）不修改权威状态：`content.preview` 返回 `render_state.state="failed"`、`reason="render_failed"`、空预览列表且 `preview_state`/能力为 `failed`，`previews.model` 返回稳定错误；`content.preview` 仅对显式 `invalid_request`/`render_failed` 或 `unsupported_type` 降级，其他错误（如 blob 读取失败的 `internal`）原样传播。
+- **API 语义**：`previews.model` 仅服务模型类别，对其他资产返回 `unsupported_type`（附 `preview_method`）；`previews.get` 对模型返回 `unsupported_type` 且 `preview_method = "previews.model"`；`content.preview` 的 `kind` 对模型仅接受 `model` 或省略，`selector` 仅模型可用；`assets.frame_structure.detect` 对模型返回 `unsupported_type`（`reason = "unsupported_asset_class"`，能力 `preview_via = "content.preview"`），不尝试 PNG 解码；`assets.save_as` 对模型保持非帧 `unsupported_type`。
+
+### 15.4 检索、facet 与内容定位
+
+- 模型内容单元文本进入 `search_documents.content_json`，`assets.search` 按名称/类型/动作/皮肤/表情/材质/贴图路径（含 `model_texture` 单元的规范化相对路径）命中并返回带单元 ID、定位符、片段与文件来源的 `content_locations`；隐藏/越权资产统一不可见，ACL 校验在检索前生效。
+- 硬过滤新增 `model_family`（`3d`/`spine`/`live2d`）、`model_action`、`model_skin`、`model_expression`、`model_material`、`model_motion_group`；显式过滤对未知/非模型事实排除候选。`facets.list` 显式支持同名字段（`model_family` 为 enum，其余为 string），默认 12 项 facet 字段保持不变；非模型或缺少 profile 的候选计入对应 `unknown_count`。`format_id`/`format_subtype` 继续可过滤模型格式。模型封面不承诺视觉向量/相似检索（可后续扩展）。
+
+### 15.5 换版、历史、导出、恢复与重建
+
+- `assets.import.plan/commit` 与 `assets.replace_content` 按文件包保存全部 FileRef 与授权/相对路径；导入草稿不保存模型解析结果（与时间媒体相同延迟到提交重探，提交时仍核对单次读取的哈希/大小一致）。换版仅替换贴图或仅改动作/描述时生成新不可变版本：清理旧版本 profile/units，重新解析写入新单元与统计；旧版本预览缓存与历史读取仍按旧版本 FileRef 与旧贴图重建，默认封面不因仅改动作而改变像素哈希，显式动作选择器因 manifest/selector 变化生成新缓存键与新 `preview_id`。
+- 源包导出（`assets.export` `source_files`）沿用 `shiori-export-package` v1，按包内 `relative_path` 输出全部文件并保留角色/序号/MIME/哈希与 `source_format`；导出的模型包重新导入后解析统计、单元种类与确定性预览 PNG 哈希一致。
+- 备份校验 v21 检查 `asset_classes` 中 `model` 行为 `supported`；恢复清空内容派生/预览派生/搜索文档后按权威文件包懒重建 profile/units；搜索索引协调器在重建搜索文档前（数据库锁外）修复缺失 profile/units，`assets.search`/`facets.list` 在加载快照前同样锁外修复缺失内容，因此恢复后直接检索与模型 facet/过滤无需先 `content.inspect`；`previews.model` 与检索恢复；`admin.maintenance.rebuild_index` 清理搜索文档、派生输出与预览缓存后重新修复内容索引与重建搜索文档；GC 仅清理无引用缓存与 Blob，不删除源模型包。历史版本读取、导出复验与预览绑定版本不变。
+- **限制**：不内嵌 Draco/meshopt 解码与专用 3D/Spine/Live2D 运行时；预览为受控确定性近似（3D 仅 base color/PNG 贴图，Spine 不模拟完整骨骼/约束/网格变形，Live2D 不应用 moc3 姿态）；`moc3` 头部采用本实现约定的合成头校验（魔法/版本/声明大小/body SHA-256），独立二进制包只报告头部信息；不承诺模型视觉向量检索。
+
+---
+
 ## 变更记录
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.28 | 2026-12-24 | 阶段 5.3 审查修复：模型依赖解析仅接受规范化精确包内路径或描述文件父目录拼接（禁止 basename/显示名兜底）；GLB JSON/MTL/atlas 统一 8 MiB 文本上限，聚合贴图像素预算 16,777,216（解码前/增量检查，覆盖导入预检与懒重建）与聚合纹理源字节/索引值上限，缺失/无效贴图不声称 fallback；Spine 父级任意环检测与 atlas region 越界警告/不映射；禁用渲染器时 fallback 前校验 selector 未知值、`previews.read` 主渲染清单重建返回 `renderer_unavailable`、派生暂停拒绝写模型预览缓存；`content.preview` 只降级显式 `render_failed`/`unsupported_type` 并更新 `preview_state=failed`；`previews.get` 模型能力应用动态渲染器状态；纹理单元文本含相对路径、缺失贴图保留声明路径；恢复后搜索协调器及 `assets.search`/`facets.list` 锁外修复缺失内容；同步契约 v0.38。 |
+| v0.27 | 2026-12-24 | 阶段 5.3 模型与骨骼动画：新增 §15（`model` 类别与 glTF/GLB、OBJ、Spine 3.8/4.x、Live2D model3 格式及独立二进制包报告；文件包角色/相对路径与依赖闭合；集中预算与逐项错误/partial；`model_*`/`spine_*`/`live2d_*` 内容单元与稳定定位符；内置 `shiori-model-raster`/`shiori-spine-collage`/`shiori-live2d-sheet` 及 `shiori-texture-thumb` 降级渲染器；`previews.model` 选择器/缓存/读时重建/禁用与失败降级；`content.preview kind=model`/`content.inspect` 模型摘要；模型过滤与显式 facet；换版/历史/导出复验/备份恢复懒重建/索引重建/ACL）；库 schema v21 仅更新 `asset_classes.model` 支持状态；更新 §5.8 与 §12 引用及变更记录。 |
 | v0.26 | 2026-12-24 | 阶段 5.2B 媒体实现审查修复：媒体索引单活跃任务与 `force` 原子重置、检查点错误传播、取消/终态 `done` 边界、关键帧优先采样与帧重探测；时间媒体分析/向量/OCR/检索/相似检索按 `(track_id, frame_key)` 隔离；内容单元局部确定性排序与稳定 ID；音频抽取按 `start_pts * time_base + start_ms` 定位；故事板/时间帧索引预排序复用；重建/恢复清理媒体派生与缓存、试听/预览/媒体缓存命中补齐派生索引、GC 覆盖媒体缓存；`admin.analysis.capabilities`/`switch.*`/`index.status` 统一为五类任务且 `transcription` 无向量空间；§13/§14 与契约 v0.37 同步。 |
 | v0.25 | 2026-12-24 | 阶段 5.2B 时间媒体检索、字幕、转写与试听：新增 §14（`media_index` 分段检查点长任务与取消/重启续跑/幂等/降级、侧载与内嵌字幕 cue、`transcription` 音频分块转写与 provider 校验/局部性、媒体帧 OCR/视觉向量与 `ocr_frame` 单元、`content.audition` 受控 WAV 试听/缓存、时间定位内容单元与 `assets.search` `timed_match`、`assets.find_similar` 时间参考与帧命中、版本/模型空间隔离、隐私与工具缺失降级）；更新摘要、§12 引用、§13.1 schema v20 派生表与变更记录。 |
 | v0.24 | 2026-12-23 | 阶段 5.2A 时间媒体与采样交付：新增 §13（`timed_media` 容器导入/原始文件包、轨道 ID 与有理时间基、schema v19 派生表 `timed_tracks`/`media_frames`/`media_checkpoints` 与 `content_units` 时间列、受控 FFmpeg/ffprobe 探测缓存与调用安全、共享有理采样计划与左闭右开目标生成/显示区间映射/VFR/多目标同源帧、显示几何/旋转/SAR、定时预览 `previews.timed`、定时导出 `timed_frames`、另存序列帧交付与交付清单重抽核对、工具缺失/损坏/纯音频/静音/取消降级、5.2B 后续）；更新 §5.5/§5.8/§12 引用与变更记录。 |

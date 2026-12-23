@@ -1453,6 +1453,63 @@ pub fn parse_spine_atlas(
     parse_unified_atlas(primary, files, true, "spine_atlas")
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct SpineAtlasPageInfo {
+    pub name: String,
+    pub size: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SpineAtlasRegionInfo {
+    pub name: String,
+    pub page_index: usize,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rotated: bool,
+    pub trim: Option<Rect>,
+    pub source_size: Option<Size>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SpineAtlasData {
+    pub pages: Vec<SpineAtlasPageInfo>,
+    pub regions: Vec<SpineAtlasRegionInfo>,
+}
+
+/// Shared Spine atlas region parser used by the phase 5.3 skeleton package
+/// parser; does not change the existing `spine_atlas` frame package behavior.
+pub(crate) fn parse_spine_atlas_data(
+    primary: &PackageFile,
+    text: &str,
+) -> Result<SpineAtlasData, ApiError> {
+    let (pages, regions) = parse_atlas_text(primary, text, true)?;
+    Ok(SpineAtlasData {
+        pages: pages
+            .into_iter()
+            .map(|page| SpineAtlasPageInfo {
+                name: page.name,
+                size: page.size,
+            })
+            .collect(),
+        regions: regions
+            .into_iter()
+            .map(|region| SpineAtlasRegionInfo {
+                name: region.name,
+                page_index: region.page_index,
+                x: region.x,
+                y: region.y,
+                width: region.width,
+                height: region.height,
+                rotated: region.rotated,
+                trim: region.trim,
+                source_size: region.source_size,
+            })
+            .collect(),
+    })
+}
+
 // Keep unused imports referenced for future grid conversion helpers.
 #[allow(dead_code)]
 fn _grid_placeholder(

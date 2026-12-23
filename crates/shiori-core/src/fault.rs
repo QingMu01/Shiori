@@ -37,6 +37,23 @@ pub fn trigger(point: &str) {
     }
 }
 
+/// Test-only switch forcing model preview rendering to fail without touching
+/// authoritative state.
+pub fn model_render_failure() -> bool {
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+    #[cfg(debug_assertions)]
+    {
+        test_faults_allowed()
+            && std::env::var("SHIORI_TEST_MODEL_RENDER_FAIL")
+                .ok()
+                .as_deref()
+                == Some("1")
+    }
+}
+
 /// Artificial delay applied inside the media index frame loop so tests can
 /// cancel or interrupt a running long task between checkpoints.
 pub fn media_index_delay() -> Duration {

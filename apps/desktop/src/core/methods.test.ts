@@ -131,6 +131,10 @@ test("stage 5.2 timed preview, audition and media index methods are allowed", ()
   }
 });
 
+test("stage 5.3 model preview method is allowed", () => {
+  assert.equal(isCoreMethod("previews.model"), true);
+});
+
 test("shutdown and unexposed upload methods stay out of the whitelist", () => {
   const forbidden = [
     "admin.shutdown",

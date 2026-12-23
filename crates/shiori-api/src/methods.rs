@@ -1429,6 +1429,24 @@ pub struct SearchFilters {
     /// Exact content-profile subtype. Assets without a profile never match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_subtype: Option<String>,
+    /// Model package family (`3d`, `spine` or `live2d`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_family: Option<String>,
+    /// Exact model animation/action name (`3d` animations, Spine animations or Live2D motions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_action: Option<String>,
+    /// Exact Spine skin (or glTF skin) name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_skin: Option<String>,
+    /// Exact Live2D expression name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_expression: Option<String>,
+    /// Exact model material name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_material: Option<String>,
+    /// Exact Live2D motion group name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_motion_group: Option<String>,
     /// Source image width (`source_width`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
@@ -2136,6 +2154,109 @@ pub const DEFAULT_CONTENT_UNITS_LIMIT: u32 = 50;
 /// Maximum page size for `content.units` and inline `content.inspect` units.
 pub const MAX_CONTENT_UNITS_LIMIT: u32 = 200;
 
+/// Parameters for `previews.model` (contract §8.64).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewsModelParams {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<ModelPreviewSelector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewsModelResult {
+    pub preview: PreviewManifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<InlinePreview>,
+}
+
+/// Renderer registration reported by `content.formats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentRendererInfo {
+    pub id: String,
+    pub version: String,
+    pub asset_subtype: String,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentModelTextureView {
+    pub file_role: FileRole,
+    #[serde(default, skip_serializing_if = "crate::model::is_zero_u32")]
+    pub ordinal: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    pub present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRenderState {
+    pub available: bool,
+    /// `ready`, `partial`, `unsupported` or `failed`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renderer: Option<ProcessorRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentModelSummary {
+    pub family: String,
+    pub format_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_version: Option<String>,
+    #[serde(default)]
+    pub statistics: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<ContentDependency>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub materials: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expressions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub motion_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub textures: Vec<ContentModelTextureView>,
+    pub readable: bool,
+    pub renderable: bool,
+    pub render_state: ModelRenderState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentModelPreviewRef {
+    pub preview_id: String,
+    pub kind: PreviewKind,
+    pub selector: Value,
+    pub renderer: ProcessorRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentModelPreview {
+    #[serde(flatten)]
+    pub summary: ContentModelSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previews: Vec<ContentModelPreviewRef>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentParseState {
@@ -2275,6 +2396,8 @@ pub struct ContentFormatInfo {
     pub capabilities: ContentFormatCapabilities,
     pub tools: Vec<ContentToolView>,
     pub limitations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renderers: Vec<ContentRendererInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2365,6 +2488,9 @@ pub struct ContentInspectResult {
     /// Media index job state for timed media; omitted before or without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timed_index: Option<MediaIndexStatusView>,
+    /// Model structural summary; omitted for non-model assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ContentModelSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2423,6 +2549,7 @@ pub enum ContentPreviewKind {
     Subtitles,
     ArchiveEntries,
     TimedTimeline,
+    Model,
     Unsupported,
 }
 
@@ -2456,12 +2583,13 @@ impl ContentPreviewKind {
             ContentPreviewKind::Subtitles => "subtitles",
             ContentPreviewKind::ArchiveEntries => "archive_entries",
             ContentPreviewKind::TimedTimeline => "timed_timeline",
+            ContentPreviewKind::Model => "model",
             ContentPreviewKind::Unsupported => "unsupported",
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContentPreviewParams {
     pub asset_id: String,
@@ -2477,6 +2605,12 @@ pub struct ContentPreviewParams {
     pub max_chars: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// Requested preview kind; model assets accept `model` (or omit it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ContentPreviewKind>,
+    /// Optional model preview selector (only valid for model assets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<ModelPreviewSelector>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2545,6 +2679,8 @@ pub struct ContentPreviewResult {
     pub entries: Vec<ContentPreviewEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timed: Option<ContentTimedTimeline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ContentModelPreview>,
     pub truncated: bool,
     #[serde(default)]
     pub warnings: Vec<ContentWarning>,

@@ -228,6 +228,7 @@ pub(crate) fn capabilities(
             shiori_api::AssetClass::FrameSequence,
             shiori_api::AssetClass::Document,
             shiori_api::AssetClass::TimedMedia,
+            shiori_api::AssetClass::Model,
             shiori_api::AssetClass::Bundle,
             shiori_api::AssetClass::Opaque,
         ],

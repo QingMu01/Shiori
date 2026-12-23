@@ -1139,6 +1139,11 @@ fn process_non_png_plan_item(
     }
     let primary_relative =
         crate::content::normalize_reference(&item.source).unwrap_or_else(|| item.source.clone());
+    let model_package = crate::content::model::primary_indicates_model_package(
+        &primary_relative,
+        &primary_mime,
+        &primary_bytes,
+    );
     let primary_facts =
         crate::content::neutral_facts(primary_mime.clone(), primary_size, primary_sha.clone());
     let mut package_files: Vec<crate::content::PackageFile> =
@@ -1155,6 +1160,7 @@ fn process_non_png_plan_item(
         technical_facts: primary_facts.clone(),
         pixels: None,
     });
+    let mut texture_budget = crate::content::model::TextureBudget::new();
     let mut extra_records = Vec::with_capacity(validated_files.len());
     for spec in validated_files {
         let file_path = match context.resolve(state, &spec.source) {
@@ -1196,6 +1202,14 @@ fn process_non_png_plan_item(
         }
         let mime = crate::content::mime_for_path_and_bytes(&spec.source, &bytes);
         let pixels = if mime == "image/png" {
+            if model_package && let Err(error) = texture_budget.reserve_png_bytes(&bytes) {
+                return fail(with_file_context(
+                    error,
+                    &spec.source,
+                    spec.role,
+                    spec.ordinal,
+                ));
+            }
             match media::decode_png_bytes(&bytes) {
                 Ok(pixels) => Some(pixels),
                 Err(error) => {
@@ -1281,7 +1295,10 @@ fn process_non_png_plan_item(
             })
         })
         .collect();
-    let deferred = parsed.asset_class == AssetClass::TimedMedia;
+    let deferred = matches!(
+        parsed.asset_class,
+        AssetClass::TimedMedia | AssetClass::Model
+    );
     let record = DraftItemRecord {
         index,
         source: item.source.clone(),
@@ -2299,6 +2316,8 @@ fn commit_item(
     }
     let deferred_parsed: Option<crate::content::ParsedContent> = if record.content_deferred {
         let parsed = (|| -> Result<crate::content::ParsedContent, ItemFailure> {
+            let model_package = record.asset_class == AssetClass::Model;
+            let mut texture_budget = crate::content::model::TextureBudget::new();
             let mut package_files = Vec::with_capacity(resolved.len());
             for (file, source_path) in &resolved {
                 let (bytes, sha256, size_bytes) = match media::read_source_bytes(source_path) {
@@ -2330,6 +2349,14 @@ fn commit_item(
                     ));
                 }
                 let pixels = if file.mime == "image/png" {
+                    if model_package && let Err(error) = texture_budget.reserve_png_bytes(&bytes) {
+                        return Err(ItemFailure::Deterministic(with_file_context(
+                            error,
+                            &file.source,
+                            file.role,
+                            file.ordinal,
+                        )));
+                    }
                     Some(media::decode_png_bytes(&bytes).map_err(|error| {
                         ItemFailure::Deterministic(with_file_context(
                             error,

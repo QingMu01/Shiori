@@ -659,6 +659,13 @@ impl ApiClient {
         self.call("previews.timed", params)
     }
 
+    pub fn previews_model(
+        &mut self,
+        params: &PreviewsModelParams,
+    ) -> Result<PreviewsModelResult, ClientError> {
+        self.call("previews.model", params)
+    }
+
     pub fn content_read(
         &mut self,
         params: &ContentReadParams,

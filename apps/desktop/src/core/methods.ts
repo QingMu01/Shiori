@@ -13,6 +13,7 @@ export const CORE_METHODS = [
   "previews.get",
   "previews.read",
   "previews.timed",
+  "previews.model",
   "content.read",
   "content.formats",
   "content.inspect",

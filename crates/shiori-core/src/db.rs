@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 20;
+pub const CURRENT_SCHEMA_VERSION: u32 = 21;
 
 struct Migration {
     version: u32,
@@ -121,6 +121,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 20,
         sql: V20_SCHEMA,
+        requires_foreign_keys_off: false,
+    },
+    Migration {
+        version: 21,
+        sql: V21_SCHEMA,
         requires_foreign_keys_off: false,
     },
 ];
@@ -1596,6 +1601,13 @@ CREATE INDEX IF NOT EXISTS idx_media_index_state_asset
     ON media_index_state(asset_id, version_id);
 
 INSERT OR REPLACE INTO settings(key, value) VALUES ('search_documents_reconcile', 'true');
+"#;
+
+const V21_SCHEMA: &str = r#"
+UPDATE asset_classes
+SET support_status = 'supported',
+    description = '3D models, Spine skeletons and Live2D model packages with structural parsing and built-in preview rendering.'
+WHERE class_id = 'model';
 "#;
 
 pub struct Database {

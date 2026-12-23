@@ -1866,6 +1866,11 @@ fn replace_content_inner(
         )?;
         let primary_relative = crate::content::normalize_reference(&parsed.source)
             .unwrap_or_else(|| parsed.source.clone());
+        let model_package = crate::content::model::primary_indicates_model_package(
+            &primary_relative,
+            &primary_mime,
+            &primary_peek,
+        );
         let primary_facts = crate::content::neutral_facts(
             primary_mime.clone(),
             primary_size_bytes,
@@ -1885,6 +1890,7 @@ fn replace_content_inner(
             technical_facts: primary_facts.clone(),
             pixels: None,
         });
+        let mut texture_budget = crate::content::model::TextureBudget::new();
         let mut extra_inputs = Vec::with_capacity(validated_files.len());
         for spec in validated_files {
             let path = precheck
@@ -1907,6 +1913,17 @@ fn replace_content_inner(
                 std::thread::sleep(source_delay);
             }
             let mime = crate::content::mime_for_path_and_bytes(&spec.source, &bytes);
+            if mime == "image/png"
+                && model_package
+                && let Err(error) = texture_budget.reserve_png_bytes(&bytes)
+            {
+                return Err(crate::import::with_file_context(
+                    error,
+                    &spec.source,
+                    spec.role,
+                    spec.ordinal,
+                ));
+            }
             let staged = blob::stage_raw_bytes(
                 state.library.root(),
                 &bytes,

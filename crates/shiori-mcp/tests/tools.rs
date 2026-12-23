@@ -297,7 +297,16 @@ fn tools_list_schema_visibility_and_session_restart() {
         assert_eq!(get_previews["inputSchema"]["required"], json!(["kind"]));
         assert_eq!(
             get_previews["inputSchema"]["properties"]["kind"]["enum"],
-            json!(["frame", "contact_sheet", "filmstrip", "slot_overlay"])
+            json!([
+                "frame",
+                "contact_sheet",
+                "filmstrip",
+                "slot_overlay",
+                "model"
+            ])
+        );
+        assert!(
+            get_previews["inputSchema"]["properties"]["model"]["properties"]["skin"].is_object()
         );
         let read_content = by_name("read_content");
         assert_eq!(read_content["inputSchema"]["required"], json!(["asset_id"]));
@@ -346,6 +355,12 @@ fn tools_list_schema_visibility_and_session_restart() {
                 "completeness",
                 "format_id",
                 "format_subtype",
+                "model_family",
+                "model_action",
+                "model_skin",
+                "model_expression",
+                "model_material",
+                "model_motion_group",
                 "rights_status",
                 "rights_review_status",
                 "rights_license_scope",

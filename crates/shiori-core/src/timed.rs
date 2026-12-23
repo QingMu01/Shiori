@@ -2639,6 +2639,7 @@ fn build_timed_preview_bytes(
         },
         frames,
         timed: Some(meta),
+        model: None,
     };
     let bytes = canvas.encode_png()?;
     Ok((manifest, bytes))

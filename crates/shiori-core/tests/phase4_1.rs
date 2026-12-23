@@ -752,7 +752,7 @@ fn schema_v15_new_library_and_v14_migration() {
     let mut ws = Workspace::start();
     let (asset_id, version_id) = ws.import_sample(SampleCode::D);
     let info = ws.admin.server_info().expect("server info");
-    assert_eq!(info.library_schema_version, 20);
+    assert_eq!(info.library_schema_version, 21);
     {
         let db = open_db(&ws.library);
         for table in ["candidate_sets", "candidate_items", "job_history"] {
@@ -816,7 +816,7 @@ fn schema_v15_new_library_and_v14_migration() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
-             DELETE FROM schema_migrations WHERE version IN (15, 16, 17, 18, 19, 20);",
+             DELETE FROM schema_migrations WHERE version IN (15, 16, 17, 18, 19, 20, 21);",
         )
         .expect("downgrade to v14");
     }
@@ -830,7 +830,7 @@ fn schema_v15_new_library_and_v14_migration() {
     let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &[]);
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        20
+        21
     );
     let backups: Vec<String> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -840,7 +840,7 @@ fn schema_v15_new_library_and_v14_migration() {
         .collect();
     assert_eq!(backups.len(), 1);
     assert!(
-        backups[0].starts_with("migration-v14-to-v20-"),
+        backups[0].starts_with("migration-v14-to-v21-"),
         "{backups:?}"
     );
     let asset = admin
@@ -2862,7 +2862,8 @@ fn jobs_cancel_running_analysis_cooperative_stop() {
             None,
         )
         .expect("submit batch");
-    // Wait until one unit is running (scheduler dispatch delay holds it there).
+    // Wait until one unit is running and the job is marked running (scheduler
+    // dispatch delay holds it there).
     wait_until(Duration::from_secs(5), || {
         let db = open_db(&ws.library);
         let running: i64 = db
@@ -2873,7 +2874,14 @@ fn jobs_cancel_running_analysis_cooperative_stop() {
                 |row| row.get(0),
             )
             .unwrap_or(0);
-        running >= 1
+        let job_running: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE job_id = ?1 AND status = 'running'",
+                rusqlite::params![submit.job_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        running >= 1 && job_running == 1
     });
     let cancel = ws
         .admin

@@ -66,6 +66,12 @@ const FACET_FIELD_NAMES: &[&str] = &[
     "mime",
     "format_id",
     "format_subtype",
+    "model_family",
+    "model_action",
+    "model_skin",
+    "model_expression",
+    "model_material",
+    "model_motion_group",
     "frame_structure_mode",
     "transparent",
     "has_alpha_channel",
@@ -199,6 +205,7 @@ pub(crate) struct Candidate {
     pub(crate) placement_path: String,
     pub(crate) format_id: Option<String>,
     pub(crate) format_subtype: Option<String>,
+    pub(crate) model_facts: Option<crate::content::ModelSearchFacts>,
     pub(crate) rights: rights::RightsState,
     /// `None` when the principal has unrestricted read access; restricted
     /// candidates record exactly which access fields are readable.
@@ -800,6 +807,7 @@ pub(crate) fn load_snapshot_with_overrides(
         };
         let rights_state = rights::load_state_or_unknown(conn, asset_id)?;
         let (format_id, format_subtype) = crate::content::search_format_identity(conn, &version)?;
+        let model_facts = crate::content::load_model_search_facts(conn, &version.version_id)?;
         let derived_features = load_candidate_derived(conn, &version.version_id)?;
         if derived_features.is_some() {
             derived_features_indexed += 1;
@@ -893,6 +901,7 @@ pub(crate) fn load_snapshot_with_overrides(
             placement_path: asset.placement_path.clone(),
             format_id,
             format_subtype,
+            model_facts,
             metadata: asset.metadata,
             metadata_revision: asset.metadata_revision,
             version,
@@ -1207,6 +1216,12 @@ pub(crate) fn parse_filters(raw: &Value) -> Result<SearchFilters, ApiError> {
                 | "mime"
                 | "format_id"
                 | "format_subtype"
+                | "model_family"
+                | "model_action"
+                | "model_skin"
+                | "model_expression"
+                | "model_material"
+                | "model_motion_group"
                 | "width"
                 | "height"
                 | "cell_size"
@@ -1254,6 +1269,12 @@ pub(crate) fn parse_filters(raw: &Value) -> Result<SearchFilters, ApiError> {
     for (key, slot) in [
         ("format_id", &mut filters.format_id),
         ("format_subtype", &mut filters.format_subtype),
+        ("model_family", &mut filters.model_family),
+        ("model_action", &mut filters.model_action),
+        ("model_skin", &mut filters.model_skin),
+        ("model_expression", &mut filters.model_expression),
+        ("model_material", &mut filters.model_material),
+        ("model_motion_group", &mut filters.model_motion_group),
     ] {
         if let Some(value) = object.get(key) {
             let Some(text) = value.as_str() else {
@@ -1587,6 +1608,67 @@ pub(crate) fn evaluate_filters(
             "format_subtype",
             format!("format_subtype is {expected}"),
         ));
+    }
+    if let Some(expected) = &filters.model_family
+        && !candidate
+            .model_facts
+            .as_ref()
+            .is_some_and(|facts| &facts.family == expected)
+    {
+        return FilterOutcome {
+            matched: false,
+            matched_sequence: None,
+            reasons,
+        };
+    }
+    if let Some(expected) = &filters.model_family {
+        reasons.push(filter_reason(
+            "model_family",
+            format!("model_family is {expected}"),
+        ));
+    }
+    for (field, expected, facts_values) in [
+        (
+            "model_action",
+            filters.model_action.as_ref(),
+            candidate.model_facts.as_ref().map(|facts| &facts.actions),
+        ),
+        (
+            "model_skin",
+            filters.model_skin.as_ref(),
+            candidate.model_facts.as_ref().map(|facts| &facts.skins),
+        ),
+        (
+            "model_expression",
+            filters.model_expression.as_ref(),
+            candidate
+                .model_facts
+                .as_ref()
+                .map(|facts| &facts.expressions),
+        ),
+        (
+            "model_material",
+            filters.model_material.as_ref(),
+            candidate.model_facts.as_ref().map(|facts| &facts.materials),
+        ),
+        (
+            "model_motion_group",
+            filters.model_motion_group.as_ref(),
+            candidate
+                .model_facts
+                .as_ref()
+                .map(|facts| &facts.motion_groups),
+        ),
+    ] {
+        let Some(expected) = expected else { continue };
+        if !facts_values.is_some_and(|values| values.iter().any(|value| value == expected)) {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        reasons.push(filter_reason(field, format!("{field} is {expected}")));
     }
     if let Some(expected) = filters.width {
         if !is_frame_asset || facts.source_width != expected {
@@ -3762,6 +3844,12 @@ fn merge_filters(explicit: SearchFilters, parsed: SearchFilters) -> SearchFilter
         mime: explicit.mime.or(parsed.mime),
         format_id: explicit.format_id.or(parsed.format_id),
         format_subtype: explicit.format_subtype.or(parsed.format_subtype),
+        model_family: explicit.model_family.or(parsed.model_family),
+        model_action: explicit.model_action.or(parsed.model_action),
+        model_skin: explicit.model_skin.or(parsed.model_skin),
+        model_expression: explicit.model_expression.or(parsed.model_expression),
+        model_material: explicit.model_material.or(parsed.model_material),
+        model_motion_group: explicit.model_motion_group.or(parsed.model_motion_group),
         width: explicit.width.or(parsed.width),
         height: explicit.height.or(parsed.height),
         cell_size: explicit.cell_size.or(parsed.cell_size),
@@ -6173,6 +6261,7 @@ fn search_inner(
         validate_search_filters_for_access(&conn, &scope, &parsed.filters)?;
         store::access_generation(&conn)?
     };
+    crate::content::repair_missing_content_for_read(state)?;
     // Reject malformed or mismatched cursors before any paid provider calls.
     let cursor = match &parsed.cursor {
         None => SearchCursor::default(),
@@ -7600,6 +7689,7 @@ fn facet_value_type(name: &str) -> FacetValueType {
         | "mime"
         | "format_id"
         | "format_subtype"
+        | "model_family"
         | "frame_structure_mode"
         | "series"
         | "collection"
@@ -7656,6 +7746,16 @@ fn facets_inner(
     let parsed = parse_facets_params(values)?;
     let now = now_epoch();
     let (snapshot, scope, collection_names) = {
+        let conn = state.db.lock();
+        crate::dispatch::recheck_session(
+            &conn,
+            state.library_id(),
+            auth.session().map(|session| session.session_id.as_str()),
+        )?;
+        let scope = AccessScope::load(&conn, auth)?;
+        validate_search_filters_for_access(&conn, &scope, &parsed.filters)?;
+        drop(conn);
+        crate::content::repair_missing_content_for_read(state)?;
         let conn = state.db.lock();
         crate::dispatch::recheck_session(
             &conn,
@@ -7794,6 +7894,33 @@ fn facets_inner(
                     }
                     None => unknown_count += 1,
                 },
+                "model_family" => match candidate.model_facts.as_ref() {
+                    Some(facts) => {
+                        *counts.entry(facts.family.clone()).or_insert(0) += 1;
+                    }
+                    None => unknown_count += 1,
+                },
+                "model_action" | "model_skin" | "model_expression" | "model_material"
+                | "model_motion_group" => {
+                    let values = candidate
+                        .model_facts
+                        .as_ref()
+                        .map(|facts| match name.as_str() {
+                            "model_action" => &facts.actions,
+                            "model_skin" => &facts.skins,
+                            "model_expression" => &facts.expressions,
+                            "model_material" => &facts.materials,
+                            _ => &facts.motion_groups,
+                        });
+                    match values {
+                        Some(values) => {
+                            for value in values {
+                                *counts.entry(value.clone()).or_insert(0) += 1;
+                            }
+                        }
+                        None => unknown_count += 1,
+                    }
+                }
                 "frame_structure_mode" => {
                     let mode = match summary.mode {
                         FrameStructureMode::Single => "single",
@@ -8215,6 +8342,15 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
 /// missing, stale, or has rows for non-active assets. A no-op while derived
 /// processing is paused.
 pub fn reconcile_search_index(state: &CoreState) -> Result<bool, ApiError> {
+    {
+        let conn = state.db.lock();
+        if derived::derived_paused_conn(&conn)? {
+            return Ok(false);
+        }
+    }
+    // Restore and derived cleanup clear content profiles/units; rebuild them
+    // outside any database lock before synthesizing search documents.
+    crate::content::repair_missing_content(state)?;
     let mut conn = state.db.lock();
     if derived::derived_paused_conn(&conn)? {
         return Ok(false);

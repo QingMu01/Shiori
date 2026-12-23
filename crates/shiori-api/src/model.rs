@@ -797,6 +797,67 @@ pub struct TimedPreviewMeta {
     pub tools: Vec<TimedToolRef>,
 }
 
+/// Selector controlling model preview rendering. Unsupported fields for the
+/// resolved model family are rejected with `invalid_request`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPreviewSelector {
+    /// 3D orthographic views (`front`, `right`, `back`, `top`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub views: Option<Vec<String>>,
+    /// Spine skin name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<String>,
+    /// Spine animation name, or Live2D motion group name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation: Option<String>,
+    /// Live2D expression name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    /// Spine animation sample time in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<PreviewBackground>,
+    /// Cell width/height in pixels (16..=1024, default 256).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// Sheet column count (1..=16); defaults depend on the model family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<u32>,
+}
+
+/// Optional model-preview extension attached to a preview manifest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelPreviewMeta {
+    pub family: String,
+    /// Renderer actually used for this manifest (primary or fallback).
+    pub renderer: ProcessorRef,
+    /// Primary family renderer, omitted for fallback-only manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_renderer: Option<ProcessorRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    /// Normalized selector after defaults were applied.
+    pub selector: ModelPreviewSelector,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<crate::methods::ContentWarning>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewKind {
@@ -881,6 +942,8 @@ pub struct PreviewManifest {
     pub frames: Vec<PreviewFrame>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timed: Option<TimedPreviewMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelPreviewMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

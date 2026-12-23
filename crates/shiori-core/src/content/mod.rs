@@ -3,6 +3,7 @@
 
 pub(crate) mod atlas;
 pub(crate) mod engine;
+pub(crate) mod model;
 pub(crate) mod text;
 pub(crate) mod tools;
 
@@ -881,6 +882,226 @@ const ALL_FORMATS: &[FormatDescriptor] = &[
         ],
     },
     FormatDescriptor {
+        format_id: "gltf_json",
+        display_name: "glTF 2.0 JSON model",
+        asset_class: AssetClass::Model,
+        subtype: Some("gltf"),
+        supported_versions: &["2.0"],
+        extensions: &["gltf"],
+        mime_types: &["model/gltf+json"],
+        parser_id: "shiori-gltf",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: true,
+            export_source: true,
+        },
+        tool_ids: &[],
+        required_tools: &[],
+        limitations: &[
+            "glTF external buffers are hard dependencies; missing textures are soft warnings",
+            "Draco/meshopt compression and other extensions are reported as warnings and not decoded",
+            "built-in preview rasterizes triangles with base color and PNG textures only",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "glb",
+        display_name: "glTF 2.0 binary (GLB)",
+        asset_class: AssetClass::Model,
+        subtype: Some("gltf"),
+        supported_versions: &["2.0"],
+        extensions: &["glb"],
+        mime_types: &["model/gltf-binary"],
+        parser_id: "shiori-gltf",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: true,
+            export_source: true,
+        },
+        tool_ids: &[],
+        required_tools: &[],
+        limitations: &[
+            "GLB JSON+BIN chunk boundaries, accessor ranges and buffer lengths are validated",
+            "Draco/meshopt compression and other extensions are reported as warnings and not decoded",
+            "built-in preview rasterizes triangles with base color and PNG textures only",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "obj",
+        display_name: "Wavefront OBJ model",
+        asset_class: AssetClass::Model,
+        subtype: Some("obj"),
+        supported_versions: &["wavefront-obj"],
+        extensions: &["obj"],
+        mime_types: &["model/obj", "text/plain"],
+        parser_id: "shiori-obj",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: true,
+            export_source: true,
+        },
+        tool_ids: &[],
+        required_tools: &[],
+        limitations: &[
+            "polygons are triangulated by fan and PNG map_Kd textures are supported",
+            "missing MTL libraries and missing textures are soft warnings",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "spine_skeleton",
+        display_name: "Spine skeleton JSON + atlas package",
+        asset_class: AssetClass::Model,
+        subtype: Some("spine"),
+        supported_versions: &["3.8", "4.x"],
+        extensions: &["json"],
+        mime_types: &["application/json"],
+        parser_id: "shiori-spine-skeleton",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: true,
+            export_source: true,
+        },
+        tool_ids: &[],
+        required_tools: &[],
+        limitations: &[
+            "the atlas description and page textures are hard package dependencies",
+            "missing atlas regions are soft warnings",
+            "preview composites atlas regions per skin; IK, constraints and mesh deform are not simulated",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "live2d_model3",
+        display_name: "Live2D Cubism 3/4 model3.json package",
+        asset_class: AssetClass::Model,
+        subtype: Some("live2d"),
+        supported_versions: &["3", "4"],
+        extensions: &["json"],
+        mime_types: &["application/json"],
+        parser_id: "shiori-live2d",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: true,
+            export_source: true,
+        },
+        tool_ids: &[],
+        required_tools: &[],
+        limitations: &[
+            "moc3 is validated by header magic/version/declared size/body hash only and is never decoded",
+            "the moc3 file and texture pages are hard dependencies; expression/motion files are soft warnings",
+            "preview renders a texture sheet with motion/expression labels; moc3 pose deformation is not applied",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "spine_skel",
+        display_name: "Spine binary skeleton (package recognition only)",
+        asset_class: AssetClass::Model,
+        subtype: Some("spine"),
+        supported_versions: &[],
+        extensions: &["skel"],
+        mime_types: &["application/octet-stream"],
+        parser_id: "shiori-spine-skel",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: false,
+            preview: false,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &[],
+        required_tools: &[],
+        limitations: &[
+            "recognized as a Spine binary package and reports header information only",
+            "dedicated Spine runtime decoding is not available; source bytes remain readable and exportable",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "moc3",
+        display_name: "Live2D moc3 data (package recognition only)",
+        asset_class: AssetClass::Model,
+        subtype: Some("live2d"),
+        supported_versions: &[],
+        extensions: &["moc3"],
+        mime_types: &["application/octet-stream"],
+        parser_id: "shiori-moc3",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: false,
+            preview: false,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &[],
+        required_tools: &[],
+        limitations: &[
+            "recognized as a Live2D model package and reports header version/size only",
+            "dedicated Live2D runtime decoding is not available; source bytes remain readable and exportable",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "fbx",
+        display_name: "FBX model (package recognition only)",
+        asset_class: AssetClass::Model,
+        subtype: Some("fbx"),
+        supported_versions: &[],
+        extensions: &["fbx"],
+        mime_types: &["application/octet-stream"],
+        parser_id: "shiori-fbx",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: false,
+            preview: false,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &[],
+        required_tools: &[],
+        limitations: &[
+            "recognized as an FBX model package and reports header kind/version only",
+            "dedicated FBX runtime decoding is not available; source bytes remain readable and exportable",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "blend",
+        display_name: "Blender .blend model (package recognition only)",
+        asset_class: AssetClass::Model,
+        subtype: Some("blend"),
+        supported_versions: &[],
+        extensions: &["blend"],
+        mime_types: &["application/octet-stream"],
+        parser_id: "shiori-blend",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: false,
+            preview: false,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &[],
+        required_tools: &[],
+        limitations: &[
+            "recognized as a Blender package and reports header version only",
+            "dedicated Blender runtime decoding is not available; source bytes remain readable and exportable",
+        ],
+    },
+    FormatDescriptor {
         format_id: "opaque",
         display_name: "Unsupported / opaque format",
         asset_class: AssetClass::Opaque,
@@ -937,6 +1158,7 @@ pub(crate) fn asset_class_for_file_ref(
             AssetClass::Document
         }
         "atlas" | "tres" | "meta" => AssetClass::FrameSequence,
+        "gltf" | "glb" | "obj" | "skel" | "moc3" | "fbx" | "blend" => AssetClass::Model,
         "png" => AssetClass::StaticImage,
         _ => {
             if mime.starts_with("video/") || mime.starts_with("audio/") || mime == "application/ogg"
@@ -1017,6 +1239,7 @@ pub fn format_registry(library_root: Option<&Path>) -> Vec<ContentFormatInfo> {
                     .iter()
                     .map(|value| (*value).to_string())
                     .collect(),
+                renderers: model::render::renderers_for_format(format),
             }
         })
         .collect()
@@ -1094,11 +1317,21 @@ pub fn asset_class_registry() -> Vec<ContentClassInfo> {
         ContentClassInfo {
             class_id: "model".to_string(),
             label: "Model".to_string(),
-            supported: false,
+            supported: true,
             frame_based: false,
-            description: "Reserved for 3D, Spine and Live2D model packages (phase 5.3)."
+            description: "3D, Spine and Live2D model packages with structural parsing and built-in preview rendering."
                 .to_string(),
-            formats: vec![],
+            formats: vec![
+                "gltf_json".to_string(),
+                "glb".to_string(),
+                "obj".to_string(),
+                "spine_skeleton".to_string(),
+                "live2d_model3".to_string(),
+                "spine_skel".to_string(),
+                "moc3".to_string(),
+                "fbx".to_string(),
+                "blend".to_string(),
+            ],
         },
         ContentClassInfo {
             class_id: "bundle".to_string(),
@@ -1203,6 +1436,14 @@ fn detect_format_id_by_magic(bytes: &[u8]) -> Option<&'static str> {
             b"qt  " => "mov",
             _ => "mp4",
         })
+    } else if bytes.starts_with(b"glTF") {
+        Some("glb")
+    } else if bytes.starts_with(b"MOC3") {
+        Some("moc3")
+    } else if bytes.starts_with(b"Kaydara FBX Binary  \x00\x1a\x00") {
+        Some("fbx")
+    } else if bytes.starts_with(b"BLENDER") {
+        Some("blend")
     } else {
         None
     }
@@ -1259,6 +1500,10 @@ pub fn mime_for_path_and_bytes(path: &str, bytes: &[u8]) -> String {
         "flac" => "audio/flac",
         "m4a" => "audio/mp4",
         "aac" => "audio/aac",
+        "gltf" => "model/gltf+json",
+        "glb" => "model/gltf-binary",
+        "obj" => "model/obj",
+        "skel" | "moc3" | "fbx" | "blend" => "application/octet-stream",
         "xml" => "application/xml",
         "yaml" | "yml" => "text/yaml",
         _ => {
@@ -1301,6 +1546,9 @@ pub fn detect_format(primary: &PackageFile, files: &[PackageFile]) -> &'static F
             if let Ok(text) = decode_utf8_lossy_json(&primary.bytes)
                 && let Ok(value) = serde_json::from_str::<Value>(&text)
             {
+                if let Some(format_id) = model::model_format_for_json(&value) {
+                    return format_descriptor(format_id).unwrap_or_else(opaque_descriptor);
+                }
                 if atlas::looks_like_aseprite(&value) {
                     return format_descriptor("aseprite_json").unwrap_or_else(opaque_descriptor);
                 }
@@ -1337,6 +1585,13 @@ pub fn detect_format(primary: &PackageFile, files: &[PackageFile]) -> &'static F
         "flac" => format_descriptor("flac").unwrap_or_else(opaque_descriptor),
         "m4a" => format_descriptor("m4a").unwrap_or_else(opaque_descriptor),
         "aac" => format_descriptor("aac").unwrap_or_else(opaque_descriptor),
+        "gltf" => format_descriptor("gltf_json").unwrap_or_else(opaque_descriptor),
+        "glb" => format_descriptor("glb").unwrap_or_else(opaque_descriptor),
+        "obj" => format_descriptor("obj").unwrap_or_else(opaque_descriptor),
+        "skel" => format_descriptor("spine_skel").unwrap_or_else(opaque_descriptor),
+        "moc3" => format_descriptor("moc3").unwrap_or_else(opaque_descriptor),
+        "fbx" => format_descriptor("fbx").unwrap_or_else(opaque_descriptor),
+        "blend" => format_descriptor("blend").unwrap_or_else(opaque_descriptor),
         _ => {
             if let Some(format_id) = detect_format_id_by_magic(&primary.bytes) {
                 if format_id == "png" {
@@ -1469,6 +1724,8 @@ pub fn parse_package(
         "mp4" | "mov" | "webm" | "mkv" | "avi" | "ogg" | "wav" | "mp3" | "flac" | "m4a" | "aac" => {
             crate::timed::parse_timed_media(descriptor, primary, files, temp_dir)
         }
+        "gltf_json" | "glb" | "obj" | "spine_skeleton" | "live2d_model3" | "spine_skel"
+        | "moc3" | "fbx" | "blend" => model::parse_package_model(descriptor, primary, files),
         _ => Ok(opaque_content(primary)),
     }
 }
@@ -1522,6 +1779,12 @@ pub fn capability_for(parsed: &ParsedContent) -> ContentCapabilityView {
                 Some("previews.get".to_string())
             } else if desc.asset_class == AssetClass::TimedMedia {
                 Some("previews.timed".to_string())
+            } else if desc.asset_class == AssetClass::Model {
+                if desc.capabilities.preview {
+                    Some("previews.model".to_string())
+                } else {
+                    Some("content.preview".to_string())
+                }
             } else {
                 None
             };
@@ -2234,6 +2497,12 @@ pub(crate) fn profile_capability_from_stored(
                 Some("previews.get".to_string())
             } else if desc.asset_class == AssetClass::TimedMedia {
                 Some("previews.timed".to_string())
+            } else if desc.asset_class == AssetClass::Model {
+                if desc.capabilities.preview {
+                    Some("previews.model".to_string())
+                } else {
+                    Some("content.preview".to_string())
+                }
             } else {
                 None
             },
@@ -2356,8 +2625,21 @@ pub(crate) fn package_files_for_version(
     state: &CoreState,
     version: &VersionRow,
 ) -> Result<Vec<PackageFile>, ApiError> {
-    let mut files = Vec::with_capacity(version.file_refs.len());
-    for file_ref in &version.file_refs {
+    let count = version.file_refs.len();
+    let primary_index = version
+        .file_refs
+        .iter()
+        .position(|file_ref| file_ref.role == FileRole::Primary);
+    let mut order: Vec<usize> = (0..count).collect();
+    if let Some(primary) = primary_index {
+        order.retain(|index| *index != primary);
+        order.insert(0, primary);
+    }
+    let mut slots: Vec<Option<PackageFile>> = (0..count).map(|_| None).collect();
+    let mut model_package = false;
+    let mut texture_budget = model::TextureBudget::new();
+    for index in order {
+        let file_ref = &version.file_refs[index];
         let path = crate::blob::blob_path(state.library.root(), &file_ref.blob_sha256);
         let bytes = std::fs::read(&path).map_err(|error| {
             ApiError::new(
@@ -2373,34 +2655,39 @@ pub(crate) fn package_files_for_version(
             ));
         }
         let actual_sha = sha256_hex(&bytes);
+        let relative_path = file_ref
+            .relative_path
+            .clone()
+            .unwrap_or_else(|| file_ref.name.clone());
         let mime = if file_ref.mime.is_empty() {
             mime_for_path_and_bytes(&file_ref.name, &bytes)
         } else {
             file_ref.mime.clone()
         };
-        let pixels = if mime == "image/png" {
-            crate::media::decode_png_bytes(&bytes)
-                .map_err(|_| {
-                    ApiError::new(ErrorCode::InvalidRequest, "image file is not a valid PNG")
-                        .with_detail("reason", "invalid_png")
-                        .with_detail("file_role", assets::role_as_str(file_ref.role))
-                        .with_detail("file_ordinal", file_ref.ordinal)
-                })?
-                .into()
-        } else {
-            None
-        };
+        if Some(index) == primary_index {
+            model_package = model::primary_indicates_model_package(&relative_path, &mime, &bytes);
+        }
         let technical_facts = file_ref
             .technical_facts
             .clone()
             .unwrap_or_else(|| neutral_facts(mime.clone(), bytes.len() as u64, actual_sha.clone()));
-        files.push(PackageFile {
+        let pixels = if mime == "image/png" {
+            if model_package {
+                texture_budget.reserve_png_bytes(&bytes)?;
+            }
+            Some(crate::media::decode_png_bytes(&bytes).map_err(|_| {
+                ApiError::new(ErrorCode::InvalidRequest, "image file is not a valid PNG")
+                    .with_detail("reason", "invalid_png")
+                    .with_detail("file_role", assets::role_as_str(file_ref.role))
+                    .with_detail("file_ordinal", file_ref.ordinal)
+            })?)
+        } else {
+            None
+        };
+        slots[index] = Some(PackageFile {
             role: file_ref.role,
             ordinal: file_ref.ordinal,
-            relative_path: file_ref
-                .relative_path
-                .clone()
-                .unwrap_or_else(|| file_ref.name.clone()),
+            relative_path,
             name: file_ref.name.clone(),
             mime,
             bytes,
@@ -2410,7 +2697,7 @@ pub(crate) fn package_files_for_version(
             pixels,
         });
     }
-    Ok(files)
+    Ok(slots.into_iter().flatten().collect())
 }
 
 /// Technical facts for non-raster files: neutral zero geometry, real MIME,
@@ -2429,7 +2716,7 @@ pub fn neutral_facts(mime: String, size_bytes: u64, sha256: String) -> Technical
     }
 }
 
-fn resolve_content_target(
+pub(crate) fn resolve_content_target(
     state: &CoreState,
     auth: &AuthContext,
     asset_id: &str,
@@ -2645,6 +2932,109 @@ pub(crate) fn inspect(
     (inspect_inner(state, auth, values), false)
 }
 
+fn model_summary_for_stored(
+    stored: &StoredContentProfile,
+) -> Option<shiori_api::ContentModelSummary> {
+    let descriptor = format_descriptor(&stored.profile.format_id)?;
+    if descriptor.asset_class != AssetClass::Model {
+        return None;
+    }
+    Some(model::render::model_summary_from_profile(
+        &stored.profile.format_id,
+        stored.profile.format_version.clone(),
+        &stored.profile.statistics,
+        stored.profile.dependencies.clone(),
+        stored.profile.parse_state,
+    ))
+}
+
+pub(crate) fn capability_for_stored(stored: &StoredContentProfile) -> ContentCapabilityView {
+    let mut capability = profile_capability_from_stored(stored);
+    if let Some(summary) = model_summary_for_stored(stored) {
+        let mut profile = stored.profile.clone();
+        apply_model_capability(&mut capability, &mut profile, &summary);
+    }
+    capability
+}
+
+fn derived_paused_conflict() -> ApiError {
+    ApiError::new(ErrorCode::Conflict, "derived processing is paused")
+        .with_detail("reason", "derived_paused")
+}
+
+fn ensure_derived_not_paused(state: &CoreState) -> Result<(), ApiError> {
+    let conn = state.db.lock();
+    if crate::derived::derived_paused_conn(&conn)? {
+        return Err(derived_paused_conflict());
+    }
+    Ok(())
+}
+
+fn effective_model_preview_state(
+    summary: &shiori_api::ContentModelSummary,
+    original: ContentPreviewState,
+) -> ContentPreviewState {
+    if summary.render_state.reason.as_deref() == Some("unsupported_format") {
+        return ContentPreviewState::Unsupported;
+    }
+    if summary.render_state.state == "failed" {
+        return ContentPreviewState::Failed;
+    }
+    match summary.render_state.state.as_str() {
+        "ready" => original,
+        "partial" => {
+            if original == ContentPreviewState::Ready {
+                ContentPreviewState::Partial
+            } else {
+                original
+            }
+        }
+        "unsupported" | "failed" => {
+            if summary.render_state.fallback.is_some() {
+                ContentPreviewState::Partial
+            } else {
+                ContentPreviewState::Unsupported
+            }
+        }
+        _ => original,
+    }
+}
+
+fn apply_model_capability(
+    capability: &mut shiori_api::ContentCapabilityView,
+    profile: &mut shiori_api::ContentProfileView,
+    summary: &shiori_api::ContentModelSummary,
+) {
+    let effective = effective_model_preview_state(summary, capability.preview_state);
+    capability.preview_state = effective;
+    profile.preview_state = effective;
+    if let Some(reason) = &summary.render_state.reason {
+        let limitation = match reason.as_str() {
+            "renderer_disabled" => Some("model_renderer_disabled"),
+            "no_renderable_geometry" => Some("model_no_renderable_geometry"),
+            "unsupported_format" => Some("binary_model_runtime_missing"),
+            "partial_content" => Some("model_preview_partial"),
+            _ => None,
+        };
+        if let Some(limitation) = limitation
+            && !capability.limitations.iter().any(|item| item == limitation)
+        {
+            capability.limitations.push(limitation.to_string());
+        }
+    }
+    if let Some(fallback) = &summary.render_state.fallback
+        && !capability
+            .limitations
+            .iter()
+            .any(|item| item == "texture_thumb_fallback_available")
+    {
+        let _ = fallback;
+        capability
+            .limitations
+            .push("texture_thumb_fallback_available".to_string());
+    }
+}
+
 fn inspect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Value, ApiError> {
     let parsed: ContentInspectParams = params::deserialize(values)?;
     if parsed.asset_id.is_empty() {
@@ -2663,12 +3053,16 @@ fn inspect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
     }
     let (asset, version) =
         resolve_content_target(state, auth, &parsed.asset_id, parsed.version_id.as_deref())?;
-    let (stored, synthesized_png) = ensure_profile(state, &asset, &version)?;
-    let capability = if synthesized_png && stored.profile.format_id == "png" {
+    let (mut stored, synthesized_png) = ensure_profile(state, &asset, &version)?;
+    let mut capability = if synthesized_png && stored.profile.format_id == "png" {
         png_capability(&stored, asset.asset_class)
     } else {
         profile_capability_from_stored(&stored)
     };
+    let model_summary = model_summary_for_stored(&stored);
+    if let Some(summary) = &model_summary {
+        apply_model_capability(&mut capability, &mut stored.profile, summary);
+    }
     let units = if stored.profile.format_id == "png" {
         Vec::new()
     } else {
@@ -2726,6 +3120,7 @@ fn inspect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
         units: units_page,
         tracks,
         timed_index,
+        model: model_summary,
     };
     serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
 }
@@ -3038,6 +3433,128 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
             None
         }
     };
+    if format_descriptor(&format_id)
+        .is_some_and(|descriptor| descriptor.asset_class == AssetClass::Model)
+    {
+        if let Some(kind) = parsed.kind
+            && kind != ContentPreviewKind::Model
+        {
+            return Err(
+                params::invalid_params("model assets only support kind=model")
+                    .with_detail("field", "kind")
+                    .with_detail("reason", "unsupported_preview_kind"),
+            );
+        }
+        ensure_derived_not_paused(state)?;
+        let selector = parsed.selector.clone().unwrap_or_default();
+        let mut stored_for_model = stored.clone();
+        let summary_base = model_summary_for_stored(&stored_for_model)
+            .ok_or_else(|| db::internal_error("model preview", "model summary missing"))?;
+        let mut capability = capability.clone();
+        apply_model_capability(
+            &mut capability,
+            &mut stored_for_model.profile,
+            &summary_base,
+        );
+        let (mut summary, mut previews) = (summary_base.clone(), Vec::new());
+        let mut result_warnings = warnings.clone();
+        match model::render::build_model_preview(
+            state,
+            &asset.asset_id,
+            &version,
+            &selector,
+            None,
+            Some(&format_id),
+        ) {
+            Ok((manifest, bytes)) => {
+                model::render::write_model_preview_cache(state, &manifest, &bytes)?;
+                let normalized_selector = manifest
+                    .model
+                    .as_ref()
+                    .map(|meta| serde_json::to_value(&meta.selector).unwrap_or(Value::Null))
+                    .unwrap_or(Value::Null);
+                let fallback = manifest
+                    .model
+                    .as_ref()
+                    .and_then(|meta| meta.fallback.clone());
+                if let Some(meta) = &manifest.model
+                    && !meta.warnings.is_empty()
+                {
+                    result_warnings = meta.warnings.clone();
+                }
+                previews_out_push(
+                    &mut previews,
+                    manifest.preview_id.clone(),
+                    manifest.kind,
+                    normalized_selector,
+                    manifest.processor.clone(),
+                    fallback,
+                );
+            }
+            Err(error) => {
+                let explicit_reason = error
+                    .details
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let degraded = match error.code {
+                    ErrorCode::InvalidRequest => {
+                        explicit_reason.as_deref() == Some("render_failed")
+                    }
+                    ErrorCode::UnsupportedType => true,
+                    _ => false,
+                };
+                if !degraded {
+                    return Err(error);
+                }
+                let reason = explicit_reason.unwrap_or_else(|| "renderer_unavailable".to_string());
+                let state_name = if error.code == ErrorCode::InvalidRequest {
+                    "failed"
+                } else {
+                    "unsupported"
+                };
+                summary.renderable = false;
+                let fallback = summary.render_state.fallback.clone();
+                summary.render_state = shiori_api::ModelRenderState {
+                    available: false,
+                    state: state_name.to_string(),
+                    renderer: summary.render_state.renderer.clone(),
+                    reason: Some(reason),
+                    fallback,
+                };
+            }
+        }
+        apply_model_capability(&mut capability, &mut stored_for_model.profile, &summary);
+        let result = ContentPreviewResult {
+            asset_id: asset.asset_id.clone(),
+            version_id: version.version_id.clone(),
+            format_id: format_id.clone(),
+            subtype: subtype.clone(),
+            parse_state,
+            preview_state: capability.preview_state,
+            kind: ContentPreviewKind::Model,
+            title: title.clone(),
+            text: None,
+            blocks: Vec::new(),
+            sheets: Vec::new(),
+            cues: Vec::new(),
+            entries: Vec::new(),
+            timed: None,
+            model: Some(shiori_api::ContentModelPreview { summary, previews }),
+            truncated: false,
+            warnings: result_warnings,
+            capability,
+        };
+        return serde_json::to_value(&result)
+            .map_err(|error| db::internal_error("result encode", error));
+    }
+    if parsed.selector.is_some() {
+        return Err(
+            params::invalid_params("selector is only applicable to model assets")
+                .with_detail("field", "selector")
+                .with_detail("reason", "selector_not_supported"),
+        );
+    }
     let frame_format = format_id == "png"
         || matches!(
             format_id.as_str(),
@@ -3063,6 +3580,7 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
         cues: Vec::new(),
         entries: Vec::new(),
         timed: None,
+        model: None,
         truncated: false,
         warnings: warnings.clone(),
         capability,
@@ -3176,6 +3694,7 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
             cues: Vec::new(),
             entries: Vec::new(),
             timed: Some(timeline),
+            model: None,
             truncated,
             warnings,
             capability,
@@ -3294,6 +3813,7 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
                 cues: Vec::new(),
                 entries: Vec::new(),
                 timed: None,
+                model: None,
                 truncated: table_truncated,
                 warnings: warnings.clone(),
                 capability,
@@ -3359,6 +3879,7 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
                 cues,
                 entries: Vec::new(),
                 timed: None,
+                model: None,
                 truncated,
                 warnings: warnings.clone(),
                 capability,
@@ -3441,6 +3962,7 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
                 cues: Vec::new(),
                 entries,
                 timed: None,
+                model: None,
                 truncated,
                 warnings: warnings.clone(),
                 capability,
@@ -3498,6 +4020,7 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
                 cues: Vec::new(),
                 entries: Vec::new(),
                 timed: None,
+                model: None,
                 truncated,
                 warnings: warnings.clone(),
                 capability,
@@ -3505,6 +4028,114 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
         }
     };
     serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+}
+
+pub(crate) fn previews_model(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+) -> (Result<Value, ApiError>, bool) {
+    let result = (|| -> Result<Value, ApiError> {
+        let parsed: shiori_api::PreviewsModelParams = params::deserialize(values)?;
+        if parsed.asset_id.is_empty() {
+            return Err(params::invalid_params("asset_id must not be empty")
+                .with_detail("field", "asset_id")
+                .with_detail("reason", "invalid_value"));
+        }
+        if let Some(version_id) = &parsed.version_id
+            && version_id.is_empty()
+        {
+            return Err(params::invalid_params("version_id must not be empty")
+                .with_detail("field", "version_id")
+                .with_detail("reason", "invalid_value"));
+        }
+        let (asset, version) =
+            resolve_content_target(state, auth, &parsed.asset_id, parsed.version_id.as_deref())?;
+        let descriptor = format_id_for_version_backed(state, &version)?;
+        if descriptor.asset_class != AssetClass::Model {
+            let preview_method = if descriptor.capabilities.frames {
+                "previews.get"
+            } else if descriptor.asset_class == AssetClass::TimedMedia {
+                "previews.timed"
+            } else {
+                "content.preview"
+            };
+            return Err(ApiError::new(
+                ErrorCode::UnsupportedType,
+                "previews.model is only supported for model packages",
+            )
+            .with_detail("reason", "unsupported_asset_class")
+            .with_detail(
+                "asset_class",
+                crate::assets::asset_class_as_str(descriptor.asset_class),
+            )
+            .with_detail("preview_method", preview_method));
+        }
+        ensure_derived_not_paused(state)?;
+        let selector = parsed.selector.unwrap_or_default();
+        let (manifest, bytes) = model::render::build_model_preview(
+            state,
+            &asset.asset_id,
+            &version,
+            &selector,
+            None,
+            Some(descriptor.format_id),
+        )?;
+        let image_sha256 = model::render::write_model_preview_cache(state, &manifest, &bytes)?;
+        let inline = if parsed.inline.unwrap_or(false) {
+            Some(shiori_api::InlinePreview {
+                preview: manifest.clone(),
+                mime: "image/png".to_string(),
+                byte_length: bytes.len() as u64,
+                image_sha256,
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            })
+        } else {
+            None
+        };
+        let result = shiori_api::PreviewsModelResult {
+            preview: manifest,
+            inline,
+        };
+        serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+    })();
+    (result, false)
+}
+
+fn format_id_for_version_backed(
+    state: &CoreState,
+    version: &VersionRow,
+) -> Result<&'static FormatDescriptor, ApiError> {
+    let conn = state.db.lock();
+    if let Some(stored) = load_profile_view(&conn, &version.version_id)?
+        && let Some(descriptor) = format_descriptor(&stored.profile.format_id)
+    {
+        return Ok(descriptor);
+    }
+    drop(conn);
+    let files = package_files_for_version(state, version)?;
+    let primary = files
+        .iter()
+        .find(|file| file.role == FileRole::Primary)
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
+    Ok(detect_format(primary, &files))
+}
+
+fn previews_out_push(
+    previews: &mut Vec<shiori_api::ContentModelPreviewRef>,
+    preview_id: String,
+    kind: shiori_api::PreviewKind,
+    selector: Value,
+    renderer: shiori_api::ProcessorRef,
+    fallback: Option<String>,
+) {
+    previews.push(shiori_api::ContentModelPreviewRef {
+        preview_id,
+        kind,
+        selector,
+        renderer,
+        fallback,
+    });
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
@@ -3547,6 +4178,46 @@ pub(crate) fn search_format_identity(
         return Ok((Some("png".to_string()), Some(subtype.to_string())));
     }
     Ok((None, None))
+}
+
+/// Structural model facts used by search filters and facets.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ModelSearchFacts {
+    pub family: String,
+    pub actions: Vec<String>,
+    pub skins: Vec<String>,
+    pub expressions: Vec<String>,
+    pub materials: Vec<String>,
+    pub motion_groups: Vec<String>,
+}
+
+pub(crate) fn load_model_search_facts(
+    conn: &Connection,
+    version_id: &str,
+) -> Result<Option<ModelSearchFacts>, ApiError> {
+    let Some(stored) = load_profile_view(conn, version_id)? else {
+        return Ok(None);
+    };
+    let Some(descriptor) = format_descriptor(&stored.profile.format_id) else {
+        return Ok(None);
+    };
+    if descriptor.asset_class != AssetClass::Model {
+        return Ok(None);
+    }
+    let statistics = &stored.profile.statistics;
+    let family = statistics
+        .get("family")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| model::family_for_format_id(&stored.profile.format_id).to_string());
+    Ok(Some(ModelSearchFacts {
+        family,
+        actions: model::strings_from_statistics(statistics, "action_names"),
+        skins: model::strings_from_statistics(statistics, "skin_names"),
+        expressions: model::strings_from_statistics(statistics, "expression_names"),
+        materials: model::strings_from_statistics(statistics, "material_names"),
+        motion_groups: model::strings_from_statistics(statistics, "motion_group_names"),
+    }))
 }
 
 /// Serializes content units for the derived lexical search document.
@@ -3662,6 +4333,31 @@ pub(crate) fn parse_content_doc_json(raw: &str) -> Result<Vec<ContentDocEntry>, 
 
 #[allow(dead_code)]
 fn _content_placeholder(_: HashMap<String, String>, _: FileRefView, _: &Path) {}
+
+/// Re-derives missing content profiles/units before read paths that
+/// synthesize search snapshots or facets. Runs entirely outside any database
+/// lock and is a no-op while derived processing is paused.
+pub(crate) fn repair_missing_content_for_read(state: &CoreState) -> Result<u64, ApiError> {
+    {
+        let conn = state.db.lock();
+        if crate::derived::derived_paused_conn(&conn)? {
+            return Ok(0);
+        }
+    }
+    match repair_missing_content(state) {
+        Ok(count) => Ok(count),
+        Err(error) => {
+            crate::log::warn(
+                "content_repair_failed",
+                &[
+                    ("error_code", Value::String(error.code.as_str().to_string())),
+                    ("message", Value::String(error.message.clone())),
+                ],
+            );
+            Ok(0)
+        }
+    }
+}
 
 /// Re-derives content profiles/units for active non-PNG versions whose
 /// derived content rows are missing (for example after manual derived

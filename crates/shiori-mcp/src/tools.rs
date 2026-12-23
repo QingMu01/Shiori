@@ -8,18 +8,20 @@ use shiori_api::{
     CandidateSetView, CandidateUpdateMetadataResult, CandidatesPreviewResult, CapabilityTier,
     CollectionOperationKind, CollectionOperationStatus, CollectionsUpdateResult,
     ContentAuditionResult, ContentCapabilityView, ContentFormatsResult, ContentInspectResult,
-    ContentPreviewKind, ContentPreviewResult, ContentProfileView, ContentReadResult,
-    ContentReadUnitResult, ContentTimedTimeline, ContentToolView, ContentUnitView,
-    ContentUnitsPage, ErrorCode, ExportSubmitResult, FacetField, FacetsListResult, FileRole,
-    FindSimilarResult, FrameStructureDiff, FrameStructureMode, FrameStructureSummary, HitReason,
-    ImportCommitResult, ImportPlanResult, ImportWarning, JobCancelResult, JobResult, JobView,
-    LifecycleBatchResult, LifecycleItemStatus, MediaIndexJobResult, MediaIndexStatusView,
+    ContentModelSummary, ContentModelTextureView, ContentPreviewKind, ContentPreviewResult,
+    ContentProfileView, ContentReadResult, ContentReadUnitResult, ContentTimedTimeline,
+    ContentToolView, ContentUnitView, ContentUnitsPage, ErrorCode, ExportSubmitResult, FacetField,
+    FacetsListResult, FileRole, FindSimilarResult, FrameStructureDiff, FrameStructureMode,
+    FrameStructureSummary, HitReason, ImportCommitResult, ImportPlanResult, ImportWarning,
+    JobCancelResult, JobResult, JobView, LifecycleBatchResult, LifecycleItemStatus,
+    MediaIndexJobResult, MediaIndexStatusView, ModelPreviewMeta, ModelPreviewSelector,
     MoveAssetItemStatus, MoveAssetsResult, PlannedVersion, PreviewFrame, PreviewManifest,
-    PreviewReadResult, PreviewsTimedResult, ProcessingState, Rational, Rect, ReplaceContentResult,
-    RightsField, RightsFieldValue, RightsSource, RightsView, SearchCard, SearchResult,
-    SessionCapabilities, SetFrameStructureResult, SetFrameStructureStatus, SimilarReferenceInfo,
-    TechnicalFacts, TimedMatch, TimedPreviewMeta, TimedToolRef, TimedTrackKind, TimedTrackView,
-    UpdateMetadataItemStatus, UpdateMetadataResult, VersionOrigin, VersionView,
+    PreviewReadResult, PreviewsModelResult, PreviewsTimedResult, ProcessingState, ProcessorRef,
+    Rational, Rect, ReplaceContentResult, RightsField, RightsFieldValue, RightsSource, RightsView,
+    SearchCard, SearchResult, SessionCapabilities, SetFrameStructureResult,
+    SetFrameStructureStatus, SimilarReferenceInfo, TechnicalFacts, TimedMatch, TimedPreviewMeta,
+    TimedToolRef, TimedTrackKind, TimedTrackView, UpdateMetadataItemStatus, UpdateMetadataResult,
+    VersionOrigin, VersionView,
 };
 
 use crate::core_client::{CoreConfig, CoreError, parse_result};
@@ -865,10 +867,209 @@ fn format_preview_manifest(manifest: &PreviewManifest) -> String {
     if let Some(meta) = &manifest.timed {
         lines.extend(format_timed_preview_meta(meta));
     }
+    if let Some(meta) = &manifest.model {
+        lines.extend(format_model_preview_meta(meta));
+    }
     for frame in &manifest.frames {
         lines.push(format_preview_frame(frame));
     }
     lines.join("\n")
+}
+
+fn processor_ref_text(processor: Option<&ProcessorRef>) -> String {
+    processor
+        .map(|processor| format!("{}@{}", processor.id, processor.version))
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn format_model_preview_meta(meta: &ModelPreviewMeta) -> Vec<String> {
+    let mut lines = vec![format!(
+        "model: family={} renderer={}@{} primary_renderer={} fallback={} selector={}",
+        meta.family,
+        meta.renderer.id,
+        meta.renderer.version,
+        processor_ref_text(meta.primary_renderer.as_ref()),
+        meta.fallback.as_deref().unwrap_or("-"),
+        serde_json::to_string(&meta.selector).unwrap_or_else(|_| "{}".to_string())
+    )];
+    if !meta.views.is_empty() {
+        lines.push(format!("model_views: {}", meta.views.join(",")));
+    }
+    if let Some(skin) = &meta.skin {
+        lines.push(format!("model_skin: {skin}"));
+    }
+    if let Some(animation) = &meta.animation {
+        lines.push(format!("model_animation: {animation}"));
+    }
+    if let Some(expression) = &meta.expression {
+        lines.push(format!("model_expression: {expression}"));
+    }
+    if let Some(sample_ms) = meta.sample_ms {
+        lines.push(format!("model_sample_ms: {sample_ms}"));
+    }
+    if !meta.labels.is_empty() {
+        lines.push(format!("model_labels: {}", meta.labels.join(",")));
+    }
+    if !meta.warnings.is_empty() {
+        lines.push(format!(
+            "model_warnings: {}",
+            meta.warnings
+                .iter()
+                .map(|warning| warning.code.clone())
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    lines
+}
+
+fn joined_or_dash(values: &[String]) -> String {
+    if values.is_empty() {
+        "-".to_string()
+    } else {
+        values.join(",")
+    }
+}
+
+fn format_model_texture(texture: &ContentModelTextureView) -> String {
+    let mut line = format!(
+        "texture: file_role={} ordinal={} present={}",
+        file_role_str(texture.file_role),
+        texture.ordinal,
+        texture.present
+    );
+    if let Some(relative_path) = &texture.relative_path {
+        line.push_str(&format!(" relative_path={relative_path}"));
+    }
+    if let (Some(width), Some(height)) = (texture.width, texture.height) {
+        line.push_str(&format!(" size={width}x{height}"));
+    }
+    line
+}
+
+fn format_model_summary_lines(prefix: &str, summary: &ContentModelSummary) -> Vec<String> {
+    let render_state = &summary.render_state;
+    let mut lines = vec![
+        format!(
+            "{prefix}: family={} format_id={} format_version={} readable={} renderable={}",
+            summary.family,
+            summary.format_id,
+            summary.format_version.as_deref().unwrap_or("-"),
+            summary.readable,
+            summary.renderable
+        ),
+        format!(
+            "{prefix}_render_state: available={} state={} renderer={} reason={} fallback={}",
+            render_state.available,
+            render_state.state,
+            processor_ref_text(render_state.renderer.as_ref()),
+            render_state.reason.as_deref().unwrap_or("-"),
+            render_state.fallback.as_deref().unwrap_or("-")
+        ),
+        format!("{prefix}_statistics: {}", compact_json(&summary.statistics)),
+        format!("{prefix}_materials: {}", joined_or_dash(&summary.materials)),
+        format!("{prefix}_actions: {}", joined_or_dash(&summary.actions)),
+        format!("{prefix}_skins: {}", joined_or_dash(&summary.skins)),
+        format!(
+            "{prefix}_expressions: {}",
+            joined_or_dash(&summary.expressions)
+        ),
+        format!(
+            "{prefix}_motion_groups: {}",
+            joined_or_dash(&summary.motion_groups)
+        ),
+        format!("{prefix}_dependencies: {}", summary.dependencies.len()),
+    ];
+    for dependency in &summary.dependencies {
+        let mut line = format!(
+            "{prefix}_dependency: kind={} path={} present={}",
+            dependency.kind, dependency.path, dependency.present
+        );
+        if let Some(role) = dependency.file_role {
+            line.push_str(&format!(" file_role={}", file_role_str(role)));
+        }
+        if dependency.file_ordinal != 0 {
+            line.push_str(&format!(" file_ordinal={}", dependency.file_ordinal));
+        }
+        lines.push(line);
+    }
+    lines.push(format!("{prefix}_textures: {}", summary.textures.len()));
+    for texture in &summary.textures {
+        lines.push(format!("{prefix}_{}", format_model_texture(texture)));
+    }
+    lines
+}
+
+fn format_model_preview_refs(previews: &[shiori_api::ContentModelPreviewRef]) -> Vec<String> {
+    let mut lines = vec![format!("model_previews: {}", previews.len())];
+    for (index, preview) in previews.iter().enumerate() {
+        lines.push(format!(
+            "  [{index}] preview_id={} kind={} renderer={}@{} fallback={} selector={}",
+            preview.preview_id,
+            preview_kind_str(preview.kind),
+            preview.renderer.id,
+            preview.renderer.version,
+            preview.fallback.as_deref().unwrap_or("-"),
+            compact_json(&preview.selector)
+        ));
+    }
+    lines
+}
+
+fn parse_model_selector(
+    raw: Option<&Value>,
+    field: &str,
+) -> Result<ModelPreviewSelector, CoreError> {
+    let Some(value) = raw else {
+        return Ok(ModelPreviewSelector::default());
+    };
+    let Some(object) = value.as_object() else {
+        return Err(CoreError::Api(
+            ApiError::new(
+                ErrorCode::InvalidRequest,
+                "model selector must be an object",
+            )
+            .with_detail("field", field)
+            .with_detail("reason", "invalid_type"),
+        ));
+    };
+    let mut map = object.clone();
+    if let Some(view) = map.remove("view") {
+        if map.contains_key("views") {
+            return Err(CoreError::Api(
+                ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "view cannot be combined with views",
+                )
+                .with_detail("field", format!("{field}.view"))
+                .with_detail("reason", "invalid_value"),
+            ));
+        }
+        map.insert("views".to_string(), json!([view]));
+    }
+    if let Some(time_ms) = map.remove("time_ms") {
+        if map.contains_key("sample_ms") {
+            return Err(CoreError::Api(
+                ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "time_ms cannot be combined with sample_ms",
+                )
+                .with_detail("field", format!("{field}.time_ms"))
+                .with_detail("reason", "invalid_value"),
+            ));
+        }
+        map.insert("sample_ms".to_string(), time_ms);
+    }
+    serde_json::from_value(Value::Object(map)).map_err(|error| {
+        CoreError::Api(
+            ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!("invalid model preview selector: {error}"),
+            )
+            .with_detail("field", field)
+            .with_detail("reason", "invalid_value"),
+        )
+    })
 }
 
 fn capability_tier_str(tier: CapabilityTier) -> &'static str {
@@ -889,6 +1090,54 @@ fn candidate_preview_metadata(result: &CandidatesPreviewResult) -> Value {
 
 fn get_previews(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
     let object = arguments_object(arguments)?;
+    if object.get("kind").and_then(Value::as_str) == Some("model") || object.contains_key("model") {
+        let mut params = Map::new();
+        for key in ["asset_id", "version_id"] {
+            if let Some(value) = object.get(key) {
+                params.insert(key.to_string(), value.clone());
+            }
+        }
+        if object.contains_key("model") {
+            let selector = parse_model_selector(object.get("model"), "model")?;
+            let selector = serde_json::to_value(&selector).map_err(|error| {
+                CoreError::Api(
+                    ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        format!("failed to encode model selector: {error}"),
+                    )
+                    .with_detail("field", "model")
+                    .with_detail("reason", "invalid_value"),
+                )
+            })?;
+            params.insert("selector".to_string(), selector);
+        }
+        let raw = config.call_value("previews.model", Value::Object(params))?;
+        let result: PreviewsModelResult = parse_result(raw)?;
+        let read_raw = config.call_value(
+            "previews.read",
+            json!({ "preview_id": result.preview.preview_id }),
+        )?;
+        let read: PreviewReadResult = parse_result(read_raw)?;
+        let structured = json!({
+            "preview": read.preview,
+            "mime": read.mime,
+            "byte_length": read.byte_length,
+            "image_sha256": read.image_sha256,
+        });
+        let content = vec![
+            text_block(format_preview_manifest(&read.preview)),
+            image_block(read.data_base64.clone(), read.mime.clone()),
+            resource_link(
+                format!("shiori://preview/{}", read.preview.preview_id),
+                format!("preview {}", read.preview.preview_id),
+                "image/png".to_string(),
+            ),
+        ];
+        return Ok(ToolOutput {
+            content,
+            structured,
+        });
+    }
     if let Some(timed) = object.get("timed").and_then(Value::as_object) {
         let mut params = Map::new();
         for key in ["asset_id", "version_id", "kind", "columns", "background"] {
@@ -2935,6 +3184,7 @@ fn content_preview_kind_str(kind: ContentPreviewKind) -> &'static str {
         ContentPreviewKind::Subtitles => "subtitles",
         ContentPreviewKind::ArchiveEntries => "archive_entries",
         ContentPreviewKind::TimedTimeline => "timed_timeline",
+        ContentPreviewKind::Model => "model",
         ContentPreviewKind::Unsupported => "unsupported",
     }
 }
@@ -3075,6 +3325,26 @@ fn format_content_units_page(page: &ContentUnitsPage, indent: &str) -> String {
     lines.join("\n")
 }
 
+fn format_content_renderers(renderers: &[shiori_api::ContentRendererInfo]) -> String {
+    if renderers.is_empty() {
+        return "-".to_string();
+    }
+    renderers
+        .iter()
+        .map(|renderer| {
+            let mut line = format!(
+                "{}@{} subtype={} available={}",
+                renderer.id, renderer.version, renderer.asset_subtype, renderer.available
+            );
+            if let Some(fallback) = &renderer.fallback {
+                line.push_str(&format!(" fallback={fallback}"));
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn format_content_formats_text(result: &ContentFormatsResult) -> String {
     let mut lines = vec![format!(
         "formats: {}\nasset_classes: {}",
@@ -3083,7 +3353,7 @@ fn format_content_formats_text(result: &ContentFormatsResult) -> String {
     )];
     for format in &result.formats {
         lines.push(format!(
-            "format: format_id={} display_name={} class={} subtype={} supported_versions=[{}] extensions=[{}] mime_types=[{}] parser={}@{} capabilities=parse:{},preview:{},frames:{},locations:{},export_source:{} tools=[{}] limitations=[{}]",
+            "format: format_id={} display_name={} class={} subtype={} supported_versions=[{}] extensions=[{}] mime_types=[{}] parser={}@{} capabilities=parse:{},preview:{},frames:{},locations:{},export_source:{} tools=[{}] renderers=[{}] limitations=[{}]",
             format.format_id,
             single_line(&format.display_name),
             class_str(format.asset_class),
@@ -3099,6 +3369,7 @@ fn format_content_formats_text(result: &ContentFormatsResult) -> String {
             format.capabilities.locations,
             format.capabilities.export_source,
             format_content_tools(&format.tools),
+            format_content_renderers(&format.renderers),
             format.limitations.join("; ")
         ));
     }
@@ -3153,6 +3424,9 @@ fn format_content_inspect_text(result: &ContentInspectResult) -> String {
     }
     if let Some(index) = &result.timed_index {
         lines.push(media_index_status_text("timed_index", index));
+    }
+    if let Some(model) = &result.model {
+        lines.extend(format_model_summary_lines("model", model));
     }
     if let Some(page) = &result.units {
         lines.push(format_content_units_page(page, ""));
@@ -3303,6 +3577,10 @@ fn format_content_preview_text(result: &ContentPreviewResult) -> String {
     if let Some(timeline) = &result.timed {
         lines.extend(format_timed_timeline_lines(timeline, ""));
     }
+    if let Some(model) = &result.model {
+        lines.extend(format_model_summary_lines("model", &model.summary));
+        lines.extend(format_model_preview_refs(&model.previews));
+    }
     lines.join("\n")
 }
 
@@ -3375,7 +3653,7 @@ fn inspect_content(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput,
             })
         }
         "preview" => {
-            let params = action_params(
+            let mut params = action_params(
                 arguments,
                 &[
                     "asset_id",
@@ -3385,8 +3663,25 @@ fn inspect_content(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput,
                     "time_ms",
                     "max_chars",
                     "limit",
+                    "kind",
                 ],
             );
+            if arguments.get("selector").is_some() {
+                let selector = parse_model_selector(arguments.get("selector"), "selector")?;
+                let selector = serde_json::to_value(&selector).map_err(|error| {
+                    CoreError::Api(
+                        ApiError::new(
+                            ErrorCode::InvalidRequest,
+                            format!("failed to encode model selector: {error}"),
+                        )
+                        .with_detail("field", "selector")
+                        .with_detail("reason", "invalid_value"),
+                    )
+                })?;
+                if let Some(object) = params.as_object_mut() {
+                    object.insert("selector".to_string(), selector);
+                }
+            }
             let raw = config.call_value("content.preview", params)?;
             let result: ContentPreviewResult = parse_result(raw.clone())?;
             Ok(ToolOutput {

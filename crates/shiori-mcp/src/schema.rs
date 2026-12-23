@@ -1,6 +1,6 @@
 //! MCP tool schemas (docs/contracts/mcp.md §3) and strict argument validation.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use shiori_api::{ApiError, CapabilityTier, ErrorCode};
 
 pub struct ToolDef {
@@ -30,6 +30,12 @@ fn search_filters_schema() -> Value {
             "mime": { "type": "string" },
             "format_id": { "type": "string", "minLength": 1 },
             "format_subtype": { "type": "string", "minLength": 1 },
+            "model_family": { "type": "string", "minLength": 1 },
+            "model_action": { "type": "string", "minLength": 1 },
+            "model_skin": { "type": "string", "minLength": 1 },
+            "model_expression": { "type": "string", "minLength": 1 },
+            "model_material": { "type": "string", "minLength": 1 },
+            "model_motion_group": { "type": "string", "minLength": 1 },
             "width": { "type": "integer", "minimum": 1 },
             "height": { "type": "integer", "minimum": 1 },
             "cell_size": {
@@ -132,6 +138,31 @@ fn search_preview_schema() -> Value {
             "columns": { "type": "integer", "minimum": 1, "maximum": 16 }
         },
         "required": ["kind"]
+    })
+}
+
+fn model_preview_selector_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "views": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": { "type": "string", "enum": ["front", "right", "back", "top"] }
+            },
+            "view": { "type": "string", "enum": ["front", "right", "back", "top"] },
+            "skin": { "type": "string", "minLength": 1 },
+            "animation": { "type": "string", "minLength": 1 },
+            "expression": { "type": "string", "minLength": 1 },
+            "sample_ms": { "type": "integer", "minimum": 0 },
+            "time_ms": { "type": "integer", "minimum": 0 },
+            "background": { "type": "string", "enum": ["checkerboard", "light", "dark"] },
+            "width": { "type": "integer", "minimum": 16, "maximum": 512 },
+            "height": { "type": "integer", "minimum": 16, "maximum": 512 },
+            "columns": { "type": "integer", "minimum": 1, "maximum": 16 }
+        }
     })
 }
 
@@ -241,7 +272,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "get_previews",
-            description: "Generate a numbered frame, contact sheet, filmstrip, timed sampling board or slot overlay preview for a version.",
+            description: "Generate a numbered frame, contact sheet, filmstrip, slot overlay, timed sampling board or model preview for a version.",
             min_tier: CapabilityTier::ReadOnly,
             input_schema: json!({
                 "type": "object",
@@ -249,14 +280,15 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "properties": {
                     "asset_id": { "type": "string" },
                     "version_id": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["frame", "contact_sheet", "filmstrip", "slot_overlay"] },
+                    "kind": { "type": "string", "enum": ["frame", "contact_sheet", "filmstrip", "slot_overlay", "model"] },
                     "sequence": { "type": "string" },
                     "frame_key": { "type": "string" },
                     "background": { "type": "string", "enum": ["checkerboard", "light", "dark"] },
                     "columns": { "type": "integer", "minimum": 1, "maximum": 16 },
                     "candidate_set_id": { "type": "string" },
                     "candidate_index": { "type": "integer", "minimum": 0 },
-                    "timed": timed_preview_schema()
+                    "timed": timed_preview_schema(),
+                    "model": model_preview_selector_schema()
                 },
                 "required": ["kind"]
             }),
@@ -297,6 +329,8 @@ pub fn tool_defs() -> Vec<ToolDef> {
                                 "has_alpha_channel", "slot_count", "playback_frame_count",
                                 "fps", "loop", "tags", "series", "collection", "completeness",
                                 "format_id", "format_subtype",
+                                "model_family", "model_action", "model_skin", "model_expression",
+                                "model_material", "model_motion_group",
                                 "rights_status", "rights_review_status", "rights_license_scope",
                                 "rights_responsible_party"
                             ]
@@ -744,7 +778,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "inspect_content",
-            description: "Inspect content format capabilities, parsed profiles, timed tracks/units, controlled previews and audition clips.",
+            description: "Inspect content format capabilities, parsed profiles, timed tracks/units, controlled previews including model selectors, audition clips and model summaries.",
             min_tier: CapabilityTier::ReadOnly,
             input_schema: json!({
                 "type": "object",
@@ -773,7 +807,8 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     "duration_ms": { "type": "integer", "minimum": 1 },
                     "sample_rate_hz": { "type": "integer", "minimum": 8000, "maximum": 48000 },
                     "channels": { "type": "integer", "minimum": 1, "maximum": 2 },
-                    "inline": { "type": "boolean" }
+                    "inline": { "type": "boolean" },
+                    "selector": model_preview_selector_schema()
                 },
                 "required": ["action"]
             }),
@@ -1116,12 +1151,78 @@ fn validate_get_assets(arguments: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn validate_model_selector_aliases(
+    object: &Map<String, Value>,
+    field: &str,
+) -> Result<(), ApiError> {
+    if object.contains_key("view") && object.contains_key("views") {
+        return Err(invalid(
+            format!("`{field}.view` cannot be combined with `{field}.views`"),
+            &format!("{field}.view"),
+            "invalid_value",
+        ));
+    }
+    if object.contains_key("time_ms") && object.contains_key("sample_ms") {
+        return Err(invalid(
+            format!("`{field}.time_ms` cannot be combined with `{field}.sample_ms`"),
+            &format!("{field}.time_ms"),
+            "invalid_value",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_get_previews(arguments: &Value) -> Result<(), ApiError> {
     let Some(object) = arguments.as_object() else {
         return Ok(());
     };
     let has_candidate_set = object.contains_key("candidate_set_id");
     let has_candidate_index = object.contains_key("candidate_index");
+    let kind = object.get("kind").and_then(Value::as_str);
+    let has_model = object.contains_key("model");
+    if kind == Some("model") || has_model {
+        if kind != Some("model") {
+            return Err(invalid(
+                "model previews require kind=model".to_string(),
+                "kind",
+                "invalid_value",
+            ));
+        }
+        if object.contains_key("timed") {
+            return Err(invalid(
+                "timed and model preview modes are mutually exclusive".to_string(),
+                "timed",
+                "invalid_value",
+            ));
+        }
+        if has_candidate_set || has_candidate_index {
+            return Err(invalid(
+                "model previews require asset_id and cannot use candidate references".to_string(),
+                "candidate_set_id",
+                "invalid_value",
+            ));
+        }
+        for forbidden in ["sequence", "frame_key"] {
+            if object.contains_key(forbidden) {
+                return Err(invalid(
+                    format!("`{forbidden}` is not allowed with model"),
+                    forbidden,
+                    "invalid_value",
+                ));
+            }
+        }
+        if !object.contains_key("asset_id") {
+            return Err(invalid(
+                "missing required argument `asset_id`".to_string(),
+                "asset_id",
+                "missing_field",
+            ));
+        }
+        if let Some(model) = object.get("model").and_then(Value::as_object) {
+            validate_model_selector_aliases(model, "model")?;
+        }
+        return Ok(());
+    }
     if let Some(timed) = object.get("timed").and_then(Value::as_object) {
         if has_candidate_set || has_candidate_index {
             return Err(invalid(
@@ -1146,7 +1247,7 @@ fn validate_get_previews(arguments: &Value) -> Result<(), ApiError> {
                 ));
             }
         }
-        match object.get("kind").and_then(Value::as_str) {
+        match kind {
             Some("filmstrip" | "contact_sheet") => {}
             _ => {
                 return Err(invalid(
@@ -1588,6 +1689,8 @@ fn validate_inspect_content(arguments: &Value) -> Result<(), ApiError> {
             "time_ms",
             "max_chars",
             "limit",
+            "kind",
+            "selector",
         ],
         "audition" => &[
             "action",
@@ -1623,6 +1726,11 @@ fn validate_inspect_content(arguments: &Value) -> Result<(), ApiError> {
             require_field(object, "start_ms", "")?;
         }
         _ => {}
+    }
+    if action == "preview"
+        && let Some(selector) = object.get("selector").and_then(Value::as_object)
+    {
+        validate_model_selector_aliases(selector, "selector")?;
     }
     Ok(())
 }

@@ -194,7 +194,7 @@ fn admin_session_and_server_dtos() {
         "api_version": "1",
         "server_version": "0.1.0",
         "library_id": "018f4c2a-0000-7000-8000-0000000000ff",
-        "library_schema_version": 20,
+        "library_schema_version": 21,
         "started_at": "2026-12-17T10:00:00Z",
         "index_generation": 7,
         "derived_paused": false,
@@ -211,7 +211,7 @@ fn admin_session_and_server_dtos() {
             "api_version": "1",
             "server_version": "0.1.0",
             "library_id": "018f4c2a-0000-7000-8000-0000000000ff",
-            "library_schema_version": 20,
+            "library_schema_version": 21,
             "started_at": "2026-12-17T10:00:00Z",
             "index_generation": 0,
             "derived_paused": false,
@@ -2990,6 +2990,7 @@ fn content_format_profile_units_preview_dtos_roundtrip() {
             },
             tools: vec![],
             limitations: vec!["cells are located by sheet, row and column indices".to_string()],
+            renderers: vec![],
         }],
         asset_classes: vec![ContentClassInfo {
             class_id: "document".to_string(),
@@ -3113,6 +3114,7 @@ fn content_format_profile_units_preview_dtos_roundtrip() {
         cues: vec![],
         entries: vec![],
         timed: None,
+        model: None,
         truncated: false,
         warnings: vec![],
         capability: ContentCapabilityView {

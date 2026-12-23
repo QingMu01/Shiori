@@ -13,6 +13,7 @@ Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版
 - **帧序列模型**：`FrameMap` 与 `Sequence` 描述网格、显式图集和多文件序列；帧是版本化视图，不物理拆分源图。
 - **格式适配与内容定位**：PNG 之外的图集/引擎描述（Aseprite、TexturePacker、LibGDX、Spine、Godot、Unity）与文档/表格/字幕（文本、Markdown、CSV/TSV、SRT/WebVTT/ASS、HTML、SVG、PDF、ZIP）以文件包保存为不可变版本，解析为可重建的内容 profile 与带稳定定位符（页、段落、单元格、cue 时间、归档条目、HTML/SVG 静态元素）的内容单元；`content.*` 查询提供格式能力与外部工具版本、解析/预览状态、单元分页、字符范围读取与受控预览，HTML/SVG 只输出静态文本、不执行或返回脚本；搜索支持 `format_id`/`format_subtype` 过滤并返回 `content_locations` 多处定位，PDF/ZIP 缺外部工具时以 `tool_missing` 降级且源文件仍可读取与导出。
 - **时间媒体与 FFmpeg**：视频/音频容器以不可变文件包保存为 `timed_media`，由受控 `ffprobe`/`ffmpeg` 探测轨道、时间基、显示几何与逐帧时间戳；共享有理数采样计划驱动定时帧条/联络表预览、`timed_frames` 导出与序列帧另存（`frame_sequence` + FileRefs/FrameMap/Sequence/`derived_from`）；`media_index` 任务索引侧载/内嵌字幕与故事板帧，支持 OCR、转写与画面相似检索、受控 WAV 试听 `content.audition` 及起止时间定位（`timed_match`/`content_locations`）；工具缺失/损坏/纯音频/静音以 `tool_missing`/`no_video_track` 降级且源文件仍可读可导出。
+- **模型与骨骼动画**：3D glTF/GLB 与 OBJ/MTL、Spine 3.8/4.x 骨架+图集包与 Live2D model3 包以不可变文件包保存为 `model`，独立二进制模型包（`spine_skel`/`moc3`/`fbx`/`blend`）只做识别与头部报告；解析为可重建的模型摘要与 `model_*`/`spine_*`/`live2d_*` 内容单元，内置确定性渲染器（`shiori-model-raster`/`shiori-spine-collage`/`shiori-live2d-sheet`）提供多视图/皮肤/动作/贴图页预览，渲染器禁用时以 `shiori-texture-thumb` 降级并保留源文件可读可导出；搜索支持 `model_family`/`model_action`/`model_skin`/`model_expression`/`model_material`/`model_motion_group` 过滤与显式 facet，`content.*`/`previews.model` 可按版本复验换版、历史与导出包。
 - **面向 AI 的检索**：结构化过滤、词法检索、文本与视觉向量、帧级索引和渐进式预览相结合；模型输出只进入可重建的派生层。
 - **模型切换与索引代次**：提供方声明外部、本地或混合部署及本地任务能力；切换查询使用的索引代次前可预演重建范围、提交固定目标批次、比较冻结样本并回滚到上一代或策略解析，权威资产与旧空间数据保留。
 - **权利事实与独立读取访问控制**：每个资产保存可区分已知/未知的来源凭据、许可范围、适用期限、负责主体、复核状态与备注，修订、仅补未知补录与按历史回退只经受保护的管理通道并保留历史与来源；访问规则按主体绑定资源、字段与集合可见范围，无规则主体保持全库读取，配置规则后默认拒绝、`allow` 并集、`deny` 优先，在检索、详情、预览、内容、集合、导出、任务与事件全路径生效，与元数据写策略和三档能力相互独立。
@@ -30,8 +31,8 @@ AI 客户端 ──MCP──> MCP 适配器 ─┐
 ```
 
 - **Core**：常驻权威进程，持有库目录、SQLite 目录、内容寻址 Blob、审计、任务与 outbox，并维护可重建的检索与预览派生数据。
-- **MCP 适配器**：独立进程，提供本机 stdio 与鉴权回环 HTTP 两种传输，按会话档位暴露只读、元数据写和内容写工具（当前 21 个，档位可见 13/15/21，含内容检查/试听 `inspect_content`、定时预览 `get_previews`、时间参考 `find_similar`、权利读取 `get_rights`、搜索格式过滤/facet 与 `content_locations`/时间定位提示）；可直接以素材库目录（`SHIORI_LIBRARY_DIR`/`--library`）为入口，由适配器按默认运行时（或显式提供的运行时覆盖）启动或复用独立 Core 并核验库身份；桌面端“连接 AI”向导生成的 stdio 配置在默认运行时只包含素材库目录与主体 ID（Core 使用自定义运行时则附带相同运行时覆盖），也可托管本地回环 HTTP MCP 服务并生成对应配置。
-- **CLI**：面向脚本与管理员的 Core 生命周期、库管理、检索、内容（含 `content formats/inspect/units/read-unit/preview/audition`、`preview timed`、`media index submit`、非 PNG/时间媒体文件包导入/解析与转录分析）、权利与访问规则管理、交付、审批、模型分析/索引切换与运维命令入口。
+- **MCP 适配器**：独立进程，提供本机 stdio 与鉴权回环 HTTP 两种传输，按会话档位暴露只读、元数据写和内容写工具（当前 21 个，档位可见 13/15/21，含内容检查/试听/模型摘要与选择器 `inspect_content`、定时与模型预览 `get_previews`、时间参考 `find_similar`、权利读取 `get_rights`、搜索格式/模型过滤/facet 与 `content_locations`/时间定位提示）；可直接以素材库目录（`SHIORI_LIBRARY_DIR`/`--library`）为入口，由适配器按默认运行时（或显式提供的运行时覆盖）启动或复用独立 Core 并核验库身份；桌面端“连接 AI”向导生成的 stdio 配置在默认运行时只包含素材库目录与主体 ID（Core 使用自定义运行时则附带相同运行时覆盖），也可托管本地回环 HTTP MCP 服务并生成对应配置。
+- **CLI**：面向脚本与管理员的 Core 生命周期、库管理、检索、内容（含 `content formats/inspect/units/read-unit/preview/audition`、`preview timed`、`preview model`、`media index submit`、非 PNG/时间媒体/模型文件包导入/解析与转录分析）、权利与访问规则管理、交付、审批、模型分析/索引切换与运维命令入口。
 - **桌面 UI**：Tauri 2 桌面界面，围绕素材库、导入、智能体、待处理与设置五个视图支持普通用户流程；不直接访问数据库、Blob 或派生索引，只通过 Core API 工作。
 
 ## 技术栈

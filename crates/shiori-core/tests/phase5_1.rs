@@ -816,6 +816,7 @@ fn atlas_formats_parse_geometry_sequences_and_missing_dependencies() {
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("content preview frame");
     assert_eq!(content_preview.kind, ContentPreviewKind::Unsupported);
@@ -1282,6 +1283,7 @@ fn documents_tables_subtitles_locations_search_and_acl() {
             time_ms: None,
             max_chars: Some(64),
             limit: Some(10),
+            ..Default::default()
         })
         .expect("md preview");
     assert_eq!(md_preview.kind, ContentPreviewKind::DocumentText);
@@ -1326,6 +1328,7 @@ fn documents_tables_subtitles_locations_search_and_acl() {
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("csv preview");
     assert_eq!(csv_preview.kind, ContentPreviewKind::Table);
@@ -1377,6 +1380,7 @@ fn documents_tables_subtitles_locations_search_and_acl() {
             time_ms: Some(1500),
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("srt preview");
     assert_eq!(srt_preview.kind, ContentPreviewKind::Subtitles);
@@ -1456,6 +1460,7 @@ fn documents_tables_subtitles_locations_search_and_acl() {
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("html preview");
     assert!(
@@ -1692,6 +1697,7 @@ fn documents_tables_subtitles_locations_search_and_acl() {
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         }))
         .code
             == ErrorCode::NotFound
@@ -1946,6 +1952,7 @@ fn pdf_zip_opaque_formats_limits_and_tool_missing() {
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("zip preview");
     assert_eq!(zip_preview.kind, ContentPreviewKind::ArchiveEntries);
@@ -1981,6 +1988,7 @@ fn pdf_zip_opaque_formats_limits_and_tool_missing() {
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("opaque preview");
     assert_eq!(opaque_preview.kind, ContentPreviewKind::Unsupported);
@@ -2138,6 +2146,7 @@ fn pdf_zip_opaque_formats_limits_and_tool_missing() {
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("tool-missing pdf preview");
     assert_eq!(pdf_preview.kind, ContentPreviewKind::DocumentText);
@@ -2369,7 +2378,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
-             DELETE FROM schema_migrations WHERE version IN (18, 19, 20);
+             DELETE FROM schema_migrations WHERE version IN (18, 19, 20, 21);
              INSERT INTO approvals(
                 approval_id, action, requester_kind, requester_principal_id, params_json,
                 payload_digest, preview_digest, status, created_at, expires_at, expires_epoch
@@ -2389,7 +2398,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
     ws.restart();
     assert_eq!(
         ws.admin.server_info().expect("info").library_schema_version,
-        20
+        21
     );
     let backups: Vec<String> = fs::read_dir(ws.library.join("backups"))
         .expect("backups")
@@ -2400,7 +2409,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
     assert!(
         backups
             .iter()
-            .any(|name| name.starts_with("migration-v17-to-v20-")),
+            .any(|name| name.starts_with("migration-v17-to-v21-")),
         "{backups:?}"
     );
     // v17 data (assets, versions, metadata, relations, collections, approvals)
@@ -2556,7 +2565,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
             Some("backup-v18"),
         )
         .expect("create backup");
-    assert_eq!(info.library_schema_version, 20);
+    assert_eq!(info.library_schema_version, 21);
     let verified = ws
         .admin
         .admin_backup_verify(&BackupVerifyParams {
@@ -2564,7 +2573,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
         })
         .expect("verify backup");
     assert!(verified.valid, "{verified:?}");
-    assert_eq!(verified.library_schema_version, Some(20));
+    assert_eq!(verified.library_schema_version, Some(21));
 
     let backup_path = PathBuf::from(&info.path);
     // Missing content_units table must invalidate the backup.
@@ -2714,7 +2723,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
             Some("restore-v18"),
         )
         .expect("restore");
-    assert_eq!(restore.library_schema_version, 20);
+    assert_eq!(restore.library_schema_version, 21);
     assert!(restore.derived_cleared);
     let restore_runtime = ws._tmp.path().join("restored-runtime");
     let restore_log = ws._tmp.path().join("restored-core.log");
@@ -2752,15 +2761,42 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
         .expect("restored content inspect");
     assert_eq!(restored_inspect.profile.format_id, "csv");
     assert_eq!(restored_inspect.units_summary.total, 4);
-    // Content tables were cleared by restore and lazily re-derived.
-    let conn = Connection::open(Path::new(&restore.library_path).join("catalog.db")).unwrap();
-    let profile_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM content_profiles", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(profile_count, 1);
-    drop(conn);
+    // Content tables were cleared by restore and re-derived from the
+    // authoritative packages: the requested CSV inspect and the background
+    // search reconciler repair all missing active profiles (CSV + note).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let conn = Connection::open(Path::new(&restore.library_path).join("catalog.db")).unwrap();
+        let profile_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM content_profiles", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let distinct_versions: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT version_id) FROM content_profiles",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let per_version_max: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(c), 0) FROM (SELECT COUNT(*) AS c FROM content_profiles GROUP BY version_id)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(per_version_max, 1, "profiles must be unique per version");
+        if profile_count == 2 && distinct_versions == 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "restored content profiles not repaired: {profile_count}/{distinct_versions}"
+        );
+        drop(conn);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     proc.stop();
     ws.stop();
 }
@@ -2838,6 +2874,7 @@ fn detect_and_previews_capability_for_non_frame_and_atlas() {
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("content preview document");
     assert_eq!(content_preview.kind, ContentPreviewKind::DocumentText);
@@ -2890,6 +2927,7 @@ fn content_preview_title_access_table_budget_subtitles_and_unicode_search() {
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("admin preview");
     assert_eq!(admin_preview.title.as_deref(), Some("Secret Title"));
@@ -2906,6 +2944,7 @@ fn content_preview_title_access_table_budget_subtitles_and_unicode_search() {
             time_ms: None,
             max_chars: Some(5),
             limit: None,
+            ..Default::default()
         })
         .expect("table budget preview");
     assert_eq!(table_budget.kind, ContentPreviewKind::Table);
@@ -2935,6 +2974,7 @@ fn content_preview_title_access_table_budget_subtitles_and_unicode_search() {
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("table full preview");
     assert!(!table_full.truncated);
@@ -2956,6 +2996,7 @@ fn content_preview_title_access_table_budget_subtitles_and_unicode_search() {
             time_ms: Some(1500),
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("subs time preview");
     assert_eq!(subs_time.cues.len(), 1);
@@ -2970,6 +3011,7 @@ fn content_preview_title_access_table_budget_subtitles_and_unicode_search() {
             time_ms: None,
             max_chars: None,
             limit: Some(1),
+            ..Default::default()
         })
         .expect("subs limit preview");
     assert_eq!(subs_limit.cues.len(), 1);
@@ -3068,6 +3110,7 @@ fn content_preview_title_access_table_budget_subtitles_and_unicode_search() {
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("ai document preview");
     assert_eq!(ai_doc.title, None);
@@ -3082,6 +3125,7 @@ fn content_preview_title_access_table_budget_subtitles_and_unicode_search() {
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("ai table preview");
     assert_eq!(ai_table.title, None);
@@ -3095,6 +3139,7 @@ fn content_preview_title_access_table_budget_subtitles_and_unicode_search() {
             time_ms: None,
             max_chars: None,
             limit: None,
+            ..Default::default()
         })
         .expect("ai opaque preview");
     assert_eq!(ai_opaque.kind, ContentPreviewKind::Unsupported);

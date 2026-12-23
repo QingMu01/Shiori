@@ -202,7 +202,7 @@ fn detect_non_png(
                 "asset_class": crate::assets::asset_class_as_str(asset_class),
                 "format_id": format_id,
                 "parse_state": parse_state,
-                "preview_via": if asset_class == AssetClass::Opaque || asset_class == AssetClass::Bundle || asset_class == AssetClass::Document { json!("content.preview") } else { Value::Null },
+                "preview_via": if asset_class == AssetClass::Opaque || asset_class == AssetClass::Bundle || asset_class == AssetClass::Document || asset_class == AssetClass::Model { json!("content.preview") } else { Value::Null },
                 "message": message,
             }),
         )
@@ -216,7 +216,11 @@ fn detect_non_png(
             } else {
                 "parsed"
             },
-            "use content.preview/content.inspect for document or bundle assets",
+            if descriptor.asset_class == AssetClass::Model {
+                "use content.preview/content.inspect or previews.model for model packages"
+            } else {
+                "use content.preview/content.inspect for document or bundle assets"
+            },
         ));
     }
     // Build a sibling file package for descriptor packages (atlas/engine).

@@ -34,39 +34,41 @@ use shiori_api::{
     CollectionOperation, CollectionOperationKind, CollectionsListParams, CollectionsListResult,
     CollectionsUpdateParams, CollectionsUpdateResult, ContentAuditionParams, ContentAuditionResult,
     ContentCapabilityView, ContentFormatsResult, ContentInspectParams, ContentInspectResult,
-    ContentParseState, ContentPreviewKind, ContentPreviewParams, ContentPreviewResult,
-    ContentPreviewState, ContentProfileView, ContentReadUnitParams, ContentReadUnitResult,
-    ContentTimedTimeline, ContentToolView, ContentUnitView, ContentUnitsPage, ContentUnitsParams,
-    ControlledTermSetParams, CreateUploadSessionParams, DeliveriesGetParams, DeliveriesListParams,
-    DeliveryStatus, DeliverySummary, DeliveryView, DetectFrameStructureParams,
-    DetectFrameStructureResult, DiagnoseJobsParams, ExportSubmitResult, FieldPolicyMode,
-    FieldPolicySetParams, FileSpec, FindSimilarGranularity, FindSimilarParams,
-    FindSimilarReference, FindSimilarResult, FrameStructureCandidateSource, FrameStructureDiff,
-    FrameStructureMode, FrameStructureSpec, FrameStructureSummary, GetAnalysisPolicyParams,
-    GetFieldPolicyParams, GetJobParams, ImportCommitParams, ImportCommitResult, ImportManifest,
-    ImportPlanParams, ImportPlanResult, ImportPreviewOptions, IndexHeadView, IssueSessionParams,
-    JobCancelResult, JobDiagnoseResult, JobKind, JobResult, JobStatus, JobView, JobsListParams,
-    JobsListResult, LifecycleBatchParams, LifecycleBatchResult, LifecycleItemRequest,
-    LifecycleItemStatus, LifecycleState, ListUploadSessionsParams, MachineSuggestions,
-    MediaIndexCheckpointView, MediaIndexJobResult, MediaIndexStatusView, MediaIndexSubmitParams,
-    MetadataUpdateMode, MoveAssetItem, MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult,
+    ContentModelSummary, ContentModelTextureView, ContentParseState, ContentPreviewKind,
+    ContentPreviewParams, ContentPreviewResult, ContentPreviewState, ContentProfileView,
+    ContentReadUnitParams, ContentReadUnitResult, ContentTimedTimeline, ContentToolView,
+    ContentUnitView, ContentUnitsPage, ContentUnitsParams, ControlledTermSetParams,
+    CreateUploadSessionParams, DeliveriesGetParams, DeliveriesListParams, DeliveryStatus,
+    DeliverySummary, DeliveryView, DetectFrameStructureParams, DetectFrameStructureResult,
+    DiagnoseJobsParams, ExportSubmitResult, FieldPolicyMode, FieldPolicySetParams, FileSpec,
+    FindSimilarGranularity, FindSimilarParams, FindSimilarReference, FindSimilarResult,
+    FrameStructureCandidateSource, FrameStructureDiff, FrameStructureMode, FrameStructureSpec,
+    FrameStructureSummary, GetAnalysisPolicyParams, GetFieldPolicyParams, GetJobParams,
+    ImportCommitParams, ImportCommitResult, ImportManifest, ImportPlanParams, ImportPlanResult,
+    ImportPreviewOptions, IndexHeadView, IssueSessionParams, JobCancelResult, JobDiagnoseResult,
+    JobKind, JobResult, JobStatus, JobView, JobsListParams, JobsListResult, LifecycleBatchParams,
+    LifecycleBatchResult, LifecycleItemRequest, LifecycleItemStatus, LifecycleState,
+    ListUploadSessionsParams, MachineSuggestions, MediaIndexCheckpointView, MediaIndexJobResult,
+    MediaIndexStatusView, MediaIndexSubmitParams, MetadataUpdateMode, ModelPreviewMeta,
+    ModelPreviewSelector, MoveAssetItem, MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult,
     Placement, PlannedVersion, PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams,
-    PreviewReadResult, PreviewsGetParams, PreviewsTimedParams, PreviewsTimedResult, PrincipalKind,
-    PrincipalRef, PurgeBatchResult, PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams,
-    Rational, RebuildIndexParams, RebuildIndexResult, RebuildIndexScope, RefreshSessionParams,
-    RemoveAnalysisProviderParams, RemoveImportRootParams, ReplaceContentParams,
-    ReplaceContentResult, RestoreResult, RestoreVersionParams, RestoreVersionResult,
-    RestoreVersionStatus, RetentionPolicy, RevertMetadataItem, RevertMetadataParams,
-    ReviewItemStatus, ReviewMetadataItem, ReviewMetadataParams, RevokeSessionParams, RightsField,
-    RightsFieldUpdate, RightsGetParams, RightsHistoryEntry, RightsSource, RightsView,
-    SaveAsSubmitResult, SearchFilters, SearchPreviewRequest, SessionListParams, SessionStatus,
-    SetAnalysisProviderParams, SetAnalysisSettingsParams, SetFrameStructureParams,
-    SetFrameStructureResult, SetFrameStructureStatus, SetRetentionPolicyParams, SetTierParams,
-    TagPromotionListParams, TagPromotionListResult, TagPromotionPolicy, TagPromotionRevertParams,
-    TagPromotionRevertResult, TagPromotionSetParams, TaskKind, TimedMatch, TimedPreviewMeta,
-    TimedToolRef, TimedTrackView, UpdateMetadataItem, UpdateMetadataParams, UpdateMetadataResult,
-    UploadCancelParams, UploadPutParams, UploadPutResult, UploadSealParams, UploadSessionInfo,
-    UploadSessionStatus, VersionOrigin, VersionView,
+    PreviewReadResult, PreviewsGetParams, PreviewsModelParams, PreviewsModelResult,
+    PreviewsTimedParams, PreviewsTimedResult, PrincipalKind, PrincipalRef, PurgeBatchResult,
+    PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams, Rational, RebuildIndexParams,
+    RebuildIndexResult, RebuildIndexScope, RefreshSessionParams, RemoveAnalysisProviderParams,
+    RemoveImportRootParams, ReplaceContentParams, ReplaceContentResult, RestoreResult,
+    RestoreVersionParams, RestoreVersionResult, RestoreVersionStatus, RetentionPolicy,
+    RevertMetadataItem, RevertMetadataParams, ReviewItemStatus, ReviewMetadataItem,
+    ReviewMetadataParams, RevokeSessionParams, RightsField, RightsFieldUpdate, RightsGetParams,
+    RightsHistoryEntry, RightsSource, RightsView, SaveAsSubmitResult, SearchFilters,
+    SearchPreviewRequest, SessionListParams, SessionStatus, SetAnalysisProviderParams,
+    SetAnalysisSettingsParams, SetFrameStructureParams, SetFrameStructureResult,
+    SetFrameStructureStatus, SetRetentionPolicyParams, SetTierParams, TagPromotionListParams,
+    TagPromotionListResult, TagPromotionPolicy, TagPromotionRevertParams, TagPromotionRevertResult,
+    TagPromotionSetParams, TaskKind, TimedMatch, TimedPreviewMeta, TimedToolRef, TimedTrackView,
+    UpdateMetadataItem, UpdateMetadataParams, UpdateMetadataResult, UploadCancelParams,
+    UploadPutParams, UploadPutResult, UploadSealParams, UploadSessionInfo, UploadSessionStatus,
+    VersionOrigin, VersionView,
 };
 
 #[derive(Parser)]
@@ -1626,6 +1628,42 @@ enum PreviewCommands {
         #[arg(long, value_name = "FILE")]
         output: Option<PathBuf>,
     },
+    /// Render a numbered model preview for a version
+    Model {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        version_id: Option<String>,
+        /// 3D orthographic view (repeatable or comma-separated)
+        #[arg(
+            long = "view",
+            value_delimiter = ',',
+            value_name = "front|right|back|top"
+        )]
+        views: Vec<String>,
+        #[arg(long, value_name = "NAME")]
+        skin: Option<String>,
+        #[arg(long, value_name = "NAME")]
+        animation: Option<String>,
+        #[arg(long, value_name = "NAME")]
+        expression: Option<String>,
+        /// Spine animation sample time in milliseconds
+        #[arg(long = "time-ms", alias = "sample-ms")]
+        time_ms: Option<u64>,
+        #[arg(long, value_name = "checkerboard|light|dark")]
+        background: Option<String>,
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+        #[arg(long)]
+        columns: Option<u32>,
+        /// Request inline preview bytes in JSON output
+        #[arg(long)]
+        inline: bool,
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1671,7 +1709,7 @@ enum ContentCommands {
         #[arg(long)]
         max_chars: Option<u32>,
     },
-    /// Render a controlled content preview (document text, table, subtitles, timeline or archive entries)
+    /// Render a controlled content preview (document text, table, subtitles, timeline, archive entries or model summary)
     Preview {
         #[arg(long)]
         asset_id: String,
@@ -1682,11 +1720,38 @@ enum ContentCommands {
         #[arg(long)]
         page: Option<u32>,
         #[arg(long)]
-        time_ms: Option<u32>,
+        time_ms: Option<u64>,
         #[arg(long)]
         max_chars: Option<u32>,
         #[arg(long)]
         limit: Option<u32>,
+        /// Preview kind (e.g. model)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Model preview selector as a JSON object, or a path to a JSON file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        selector: Option<String>,
+        #[arg(long, value_name = "NAME")]
+        skin: Option<String>,
+        #[arg(long, value_name = "NAME")]
+        animation: Option<String>,
+        #[arg(long, value_name = "NAME")]
+        expression: Option<String>,
+        /// 3D orthographic view (repeatable or comma-separated)
+        #[arg(
+            long = "view",
+            value_delimiter = ',',
+            value_name = "front|right|back|top"
+        )]
+        views: Vec<String>,
+        #[arg(long, value_name = "checkerboard|light|dark")]
+        background: Option<String>,
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+        #[arg(long)]
+        columns: Option<u32>,
     },
     /// Extract a cached WAV audition clip from a timed-media asset's audio track
     Audition {
@@ -1969,6 +2034,39 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
                     kind,
                     columns,
                     background,
+                    inline,
+                    output,
+                },
+            ),
+            PreviewCommands::Model {
+                asset_id,
+                version_id,
+                views,
+                skin,
+                animation,
+                expression,
+                time_ms,
+                background,
+                width,
+                height,
+                columns,
+                inline,
+                output,
+            } => cmd_preview_model(
+                &runtime_dir,
+                cli.json,
+                PreviewModelArgs {
+                    asset_id,
+                    version_id,
+                    views,
+                    skin,
+                    animation,
+                    expression,
+                    sample_ms: time_ms,
+                    background,
+                    width,
+                    height,
+                    columns,
                     inline,
                     output,
                 },
@@ -3721,6 +3819,11 @@ fn preview_manifest_human(manifest: &PreviewManifest) {
     if let Some(meta) = &manifest.timed {
         print_timed_preview_meta(meta);
     }
+    if let Some(meta) = &manifest.model {
+        for line in model_preview_meta_lines(meta) {
+            println!("{line}");
+        }
+    }
     for frame in &manifest.frames {
         let mut line = format!(
             "  #{} {} empty={} source=({},{},{},{}) preview=({},{},{},{})",
@@ -3776,12 +3879,173 @@ fn content_preview_kind_name(kind: ContentPreviewKind) -> &'static str {
         ContentPreviewKind::Subtitles => "subtitles",
         ContentPreviewKind::ArchiveEntries => "archive_entries",
         ContentPreviewKind::TimedTimeline => "timed_timeline",
+        ContentPreviewKind::Model => "model",
         ContentPreviewKind::Unsupported => "unsupported",
     }
 }
 
 fn content_compact_json(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+}
+
+fn processor_ref_text(processor: Option<&shiori_api::ProcessorRef>) -> String {
+    processor
+        .map(|processor| format!("{}@{}", processor.id, processor.version))
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn content_renderers_text(renderers: &[shiori_api::ContentRendererInfo]) -> String {
+    if renderers.is_empty() {
+        return "-".to_string();
+    }
+    renderers
+        .iter()
+        .map(|renderer| {
+            let mut line = format!(
+                "{}@{} subtype={} available={}",
+                renderer.id, renderer.version, renderer.asset_subtype, renderer.available
+            );
+            if let Some(fallback) = &renderer.fallback {
+                line.push_str(&format!(" fallback={fallback}"));
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn joined_or_dash(values: &[String]) -> String {
+    if values.is_empty() {
+        "-".to_string()
+    } else {
+        values.join(",")
+    }
+}
+
+fn model_preview_meta_lines(meta: &ModelPreviewMeta) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Model: family={} renderer={}@{} primary_renderer={} fallback={} selector={}",
+        meta.family,
+        meta.renderer.id,
+        meta.renderer.version,
+        processor_ref_text(meta.primary_renderer.as_ref()),
+        meta.fallback.as_deref().unwrap_or("-"),
+        content_compact_json(&serde_json::to_value(&meta.selector).unwrap_or(Value::Null))
+    )];
+    if !meta.views.is_empty() {
+        lines.push(format!("  views: {}", meta.views.join(",")));
+    }
+    if let Some(skin) = &meta.skin {
+        lines.push(format!("  skin: {skin}"));
+    }
+    if let Some(animation) = &meta.animation {
+        lines.push(format!("  animation: {animation}"));
+    }
+    if let Some(expression) = &meta.expression {
+        lines.push(format!("  expression: {expression}"));
+    }
+    if let Some(sample_ms) = meta.sample_ms {
+        lines.push(format!("  sample_ms: {sample_ms}"));
+    }
+    if !meta.labels.is_empty() {
+        lines.push(format!("  labels: {}", meta.labels.join(",")));
+    }
+    if !meta.warnings.is_empty() {
+        lines.push(format!(
+            "  warnings: {}",
+            meta.warnings
+                .iter()
+                .map(|warning| warning.code.clone())
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    lines
+}
+
+fn model_texture_line(texture: &ContentModelTextureView) -> String {
+    let mut line = format!(
+        "  texture: role={} ordinal={} present={}",
+        content_file_role_name(texture.file_role),
+        texture.ordinal,
+        texture.present
+    );
+    if let Some(relative_path) = &texture.relative_path {
+        line.push_str(&format!(" relative_path={relative_path}"));
+    }
+    if let (Some(width), Some(height)) = (texture.width, texture.height) {
+        line.push_str(&format!(" size={width}x{height}"));
+    }
+    line
+}
+
+fn model_summary_lines(summary: &ContentModelSummary) -> Vec<String> {
+    let render_state = &summary.render_state;
+    let mut lines = vec![
+        format!(
+            "  family={} format_id={} format_version={} readable={} renderable={}",
+            summary.family,
+            summary.format_id,
+            summary.format_version.as_deref().unwrap_or("-"),
+            summary.readable,
+            summary.renderable
+        ),
+        format!(
+            "  render_state: available={} state={} renderer={} reason={} fallback={}",
+            render_state.available,
+            render_state.state,
+            processor_ref_text(render_state.renderer.as_ref()),
+            render_state.reason.as_deref().unwrap_or("-"),
+            render_state.fallback.as_deref().unwrap_or("-")
+        ),
+        format!(
+            "  statistics: {}",
+            content_compact_json(&summary.statistics)
+        ),
+        format!("  materials: {}", joined_or_dash(&summary.materials)),
+        format!("  actions: {}", joined_or_dash(&summary.actions)),
+        format!("  skins: {}", joined_or_dash(&summary.skins)),
+        format!("  expressions: {}", joined_or_dash(&summary.expressions)),
+        format!(
+            "  motion_groups: {}",
+            joined_or_dash(&summary.motion_groups)
+        ),
+        format!("  dependencies: {}", summary.dependencies.len()),
+    ];
+    for dependency in &summary.dependencies {
+        let mut line = format!(
+            "    dependency: kind={} path={} present={}",
+            dependency.kind, dependency.path, dependency.present
+        );
+        if let Some(role) = dependency.file_role {
+            line.push_str(&format!(" file_role={}", content_file_role_name(role)));
+        }
+        if dependency.file_ordinal != 0 {
+            line.push_str(&format!(" file_ordinal={}", dependency.file_ordinal));
+        }
+        lines.push(line);
+    }
+    lines.push(format!("  textures: {}", summary.textures.len()));
+    for texture in &summary.textures {
+        lines.push(model_texture_line(texture));
+    }
+    lines
+}
+
+fn parse_content_preview_kind(value: &str) -> Result<ContentPreviewKind, CliError> {
+    match value {
+        "document_text" => Ok(ContentPreviewKind::DocumentText),
+        "table" => Ok(ContentPreviewKind::Table),
+        "subtitles" => Ok(ContentPreviewKind::Subtitles),
+        "archive_entries" => Ok(ContentPreviewKind::ArchiveEntries),
+        "timed_timeline" => Ok(ContentPreviewKind::TimedTimeline),
+        "model" => Ok(ContentPreviewKind::Model),
+        "unsupported" => Ok(ContentPreviewKind::Unsupported),
+        other => Err(CliError::with_code(
+            format!("invalid content preview kind `{other}`"),
+            2,
+        )),
+    }
 }
 
 fn content_single_line(text: &str) -> String {
@@ -3965,7 +4229,7 @@ fn print_content_formats_human(result: &ContentFormatsResult) {
             format.mime_types.join(",")
         );
         println!(
-            "    parser={}@{} capabilities=parse:{},preview:{},frames:{},locations:{},export_source:{} tools=[{}] limitations=[{}]",
+            "    parser={}@{} capabilities=parse:{},preview:{},frames:{},locations:{},export_source:{} tools=[{}] renderers=[{}] limitations=[{}]",
             format.parser.id,
             format.parser.version,
             format.capabilities.parse,
@@ -3974,6 +4238,7 @@ fn print_content_formats_human(result: &ContentFormatsResult) {
             format.capabilities.locations,
             format.capabilities.export_source,
             content_tools_text(&format.tools),
+            content_renderers_text(&format.renderers),
             format.limitations.join("; ")
         );
     }
@@ -4026,6 +4291,12 @@ fn print_content_inspect_human(result: &ContentInspectResult) {
     }
     if let Some(index) = &result.timed_index {
         print_timed_index_status("Timed index", index);
+    }
+    if let Some(model) = &result.model {
+        println!("Model:");
+        for line in model_summary_lines(model) {
+            println!("{line}");
+        }
     }
     if let Some(page) = &result.units {
         print_content_units_page(page);
@@ -4165,6 +4436,30 @@ fn print_content_preview_human(result: &ContentPreviewResult) {
     if let Some(timeline) = &result.timed {
         print_timed_timeline(timeline);
     }
+    if let Some(model) = &result.model {
+        println!("Model:");
+        for line in model_summary_lines(&model.summary) {
+            println!("{line}");
+        }
+        println!("  previews: {}", model.previews.len());
+        for (index, preview) in model.previews.iter().enumerate() {
+            let mut line = format!(
+                "    [{index}] preview_id={} kind={} renderer={}@{}",
+                preview.preview_id,
+                preview_kind_name(preview.kind),
+                preview.renderer.id,
+                preview.renderer.version
+            );
+            if let Some(fallback) = &preview.fallback {
+                line.push_str(&format!(" fallback={fallback}"));
+            }
+            line.push_str(&format!(
+                " selector={}",
+                content_compact_json(&preview.selector)
+            ));
+            println!("{line}");
+        }
+    }
 }
 
 fn print_content_audition_human(result: &ContentAuditionResult) {
@@ -4295,16 +4590,91 @@ fn cmd_content(
             time_ms,
             max_chars,
             limit,
+            kind,
+            selector,
+            skin,
+            animation,
+            expression,
+            views,
+            background,
+            width,
+            height,
+            columns,
         } => {
+            let preview_kind = match kind.as_deref() {
+                Some(text) => Some(parse_content_preview_kind(text)?),
+                None => None,
+            };
+            let has_flat_selector = skin.is_some()
+                || animation.is_some()
+                || expression.is_some()
+                || !views.is_empty()
+                || width.is_some()
+                || height.is_some()
+                || columns.is_some();
+            let model_time = preview_kind == Some(ContentPreviewKind::Model) || has_flat_selector;
+            let model_selector = if let Some(raw) = &selector {
+                if has_flat_selector {
+                    return Err(CliError::with_code(
+                        "--selector cannot be combined with --skin/--animation/--expression/--view/--width/--height/--columns",
+                        2,
+                    ));
+                }
+                if model_time && time_ms.is_some() {
+                    return Err(CliError::with_code(
+                        "--selector cannot be combined with --time-ms (put sample_ms inside the selector)",
+                        2,
+                    ));
+                }
+                let value = load_json_or_file(raw, "selector")?;
+                let selector: ModelPreviewSelector = serde_json::from_value(value)
+                    .map_err(|error| CliError::new(format!("invalid model selector: {error}")))?;
+                Some(selector)
+            } else if has_flat_selector || model_time {
+                let background = match background.as_deref() {
+                    Some(text) => Some(parse_preview_background(text)?),
+                    None => None,
+                };
+                Some(ModelPreviewSelector {
+                    views: if views.is_empty() {
+                        None
+                    } else {
+                        Some(views.clone())
+                    },
+                    skin: skin.clone(),
+                    animation: animation.clone(),
+                    expression: expression.clone(),
+                    sample_ms: if model_time { time_ms } else { None },
+                    background,
+                    width,
+                    height,
+                    columns,
+                })
+            } else {
+                None
+            };
+            let content_time_ms = if model_time {
+                None
+            } else {
+                match time_ms {
+                    Some(value) => Some(
+                        u32::try_from(value)
+                            .map_err(|_| CliError::with_code("--time-ms must fit in 32 bits", 2))?,
+                    ),
+                    None => None,
+                }
+            };
             let result = client
                 .content_preview(&ContentPreviewParams {
                     asset_id,
                     version_id,
                     unit_id,
                     page,
-                    time_ms,
+                    time_ms: content_time_ms,
                     max_chars,
                     limit,
+                    kind: preview_kind,
+                    selector: model_selector,
                 })
                 .map_err(|error| CliError::new(client_error_message(error)))?;
             if json_output {
@@ -4518,6 +4888,93 @@ fn cmd_preview_timed(
     };
     let result: PreviewsTimedResult = client
         .previews_timed(&params)
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    let mut wrote = false;
+    if let Some(output) = &args.output {
+        let read = client
+            .previews_read(&PreviewReadParams {
+                preview_id: result.preview.preview_id.clone(),
+            })
+            .map_err(|error| CliError::new(client_error_message(error)))?;
+        let bytes = decode_base64_std(&read.data_base64)?;
+        write_local_file(output, &bytes)?;
+        wrote = true;
+    }
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        preview_manifest_human(&result.preview);
+        if wrote {
+            if let Some(output) = &args.output {
+                println!("Wrote PNG to {}", output.display());
+            }
+        } else {
+            println!("Use --output <path> to save the PNG, or --json for the manifest");
+        }
+    }
+    Ok(())
+}
+
+struct PreviewModelArgs {
+    asset_id: String,
+    version_id: Option<String>,
+    views: Vec<String>,
+    skin: Option<String>,
+    animation: Option<String>,
+    expression: Option<String>,
+    sample_ms: Option<u64>,
+    background: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    columns: Option<u32>,
+    inline: bool,
+    output: Option<PathBuf>,
+}
+
+fn cmd_preview_model(
+    runtime_dir: &Path,
+    json_output: bool,
+    args: PreviewModelArgs,
+) -> Result<(), CliError> {
+    let background = match args.background.as_deref() {
+        Some(text) => Some(parse_preview_background(text)?),
+        None => None,
+    };
+    let has_selector = !args.views.is_empty()
+        || args.skin.is_some()
+        || args.animation.is_some()
+        || args.expression.is_some()
+        || args.sample_ms.is_some()
+        || background.is_some()
+        || args.width.is_some()
+        || args.height.is_some()
+        || args.columns.is_some();
+    let selector = has_selector.then(|| ModelPreviewSelector {
+        views: if args.views.is_empty() {
+            None
+        } else {
+            Some(args.views.clone())
+        },
+        skin: args.skin.clone(),
+        animation: args.animation.clone(),
+        expression: args.expression.clone(),
+        sample_ms: args.sample_ms,
+        background,
+        width: args.width,
+        height: args.height,
+        columns: args.columns,
+    });
+    let mut client = admin_client(runtime_dir)?;
+    let params = PreviewsModelParams {
+        asset_id: args.asset_id,
+        version_id: args.version_id,
+        selector,
+        inline: args.inline.then_some(true),
+    };
+    let result: PreviewsModelResult = client
+        .previews_model(&params)
         .map_err(|error| CliError::new(client_error_message(error)))?;
     let mut wrote = false;
     if let Some(output) = &args.output {
@@ -6064,6 +6521,7 @@ fn cmd_search(runtime_dir: &Path, json_output: bool, args: SearchArgs) -> Result
             identity.push_str(&format!(" time_ms={time_ms}"));
         }
         println!("[{:>2}] {identity}", index + 1);
+        println!("     asset_class: {}", asset_class_name(card.asset_class));
         if let Some(title) = &card.title {
             println!("     title: {title}");
         }
@@ -9669,6 +10127,7 @@ fn print_find_similar_human(result: &FindSimilarResult) {
             identity.push_str(&format!(" sequence={sequence}"));
         }
         println!("[{:>2}] {identity}", index + 1);
+        println!("     asset_class: {}", asset_class_name(card.asset_class));
         if let Some(title) = &card.title {
             println!("     title: {title}");
         }
