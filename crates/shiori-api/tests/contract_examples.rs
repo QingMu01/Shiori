@@ -1544,6 +1544,20 @@ fn analysis_provider_settings_policy_and_batch_dtos_roundtrip() {
         "spent_cents": 4,
         "reserved_cents": 2,
         "remaining_cents": 4,
+        "external_calls": 1,
+        "external_spent_cents": 2,
+        "local_calls": 1,
+        "local_spent_cents": 2,
+        "providers": [{
+            "provider_id": "stub",
+            "model": "vision-model",
+            "model_version": "2026-01",
+            "external_calls": 1,
+            "local_calls": 1,
+            "external_spent_cents": 2,
+            "local_spent_cents": 2,
+            "reserved_cents": 2
+        }],
         "entries": [{
             "job_id": "018f4c2a-0000-7000-8000-0000000000bb",
             "task_kind": "visual_embedding",
@@ -1556,7 +1570,8 @@ fn analysis_provider_settings_policy_and_batch_dtos_roundtrip() {
             "cost_cents": 2,
             "status": "succeeded",
             "created_at": "2026-12-17T10:00:00Z",
-            "settled_at": "2026-12-17T10:00:01Z"
+            "settled_at": "2026-12-17T10:00:01Z",
+            "external": true
         }]
     }));
     assert_eq!(usage.entries.len(), 1);

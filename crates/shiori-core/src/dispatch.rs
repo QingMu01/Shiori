@@ -528,6 +528,9 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "admin.analysis.policy.list"
             | "admin.analysis.batch.preview"
             | "admin.analysis.usage"
+            | "admin.analysis.capabilities"
+            | "admin.analysis.switch.preview"
+            | "admin.analysis.index.status"
             | "admin.field_policy.get"
             | "admin.field_policy.list"
             | "admin.tag_promotion.get"
@@ -819,6 +822,21 @@ fn dispatch_authenticated(
         }
         "analysis.coverage" => crate::analysis::coverage(state, params_value),
         "admin.analysis.usage" => crate::analysis::usage(state, params_value),
+        "admin.analysis.capabilities" => crate::analysis::capabilities(state, params_value),
+        "admin.analysis.switch.preview" => crate::analysis::switch_preview(state, params_value),
+        "admin.analysis.switch.submit" => {
+            crate::analysis::switch_submit(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.analysis.switch.activate" => {
+            crate::analysis::switch_activate(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.analysis.switch.rollback" => {
+            crate::analysis::switch_rollback(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.analysis.index.status" => crate::analysis::index_status(state, params_value),
+        "admin.analysis.index.compare" => {
+            crate::analysis::index_compare(state, auth, params_value, request_id)
+        }
         _ => {
             let _ = channel;
             (

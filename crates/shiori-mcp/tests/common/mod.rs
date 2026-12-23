@@ -14,12 +14,13 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use shiori_api::{
-    AddImportRootParams, AnalysisBatchParams, AnalysisPolicy, AnalysisProviderKind,
-    AnalysisTrigger, ApiClient, CapabilityTier, FrameOrder, FrameStructureMode, FrameStructureSpec,
-    GetJobParams, GridSpec, ImportCommitItemResult, ImportCommitParams, ImportManifest,
-    ImportManifestItem, ImportPlanParams, IssueSessionParams, IssueSessionResult, JobResult,
-    JobStatus, JobView, MetadataFields, PrincipalKind, PrincipalRef, SearchFilters, SearchParams,
-    SequenceSpec, SetAnalysisProviderParams, SetAnalysisSettingsParams, TaskKind,
+    AddImportRootParams, AnalysisBatchParams, AnalysisPolicy, AnalysisProviderDeployment,
+    AnalysisProviderKind, AnalysisTrigger, ApiClient, CapabilityTier, FrameOrder,
+    FrameStructureMode, FrameStructureSpec, GetJobParams, GridSpec, ImportCommitItemResult,
+    ImportCommitParams, ImportManifest, ImportManifestItem, ImportPlanParams, IssueSessionParams,
+    IssueSessionResult, JobResult, JobStatus, JobView, MetadataFields, PrincipalKind, PrincipalRef,
+    SearchFilters, SearchParams, SequenceSpec, SetAnalysisProviderParams,
+    SetAnalysisSettingsParams, TaskKind,
 };
 use tempfile::TempDir;
 
@@ -1011,6 +1012,10 @@ pub fn configure_visual_provider(admin: &mut ApiClient, endpoint: &str) {
                 cost_cents_per_call: 1,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )

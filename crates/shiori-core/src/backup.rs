@@ -2083,6 +2083,60 @@ fn inspect_catalog(
             );
         }
     }
+    if db_schema.is_some_and(|version| version >= 16) {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_v16: Vec<&'static str> = ["analysis_index_heads"]
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        let missing_columns: Vec<&'static str> = [
+            ("analysis_providers", "deployment"),
+            ("analysis_providers", "local_capabilities_json"),
+            ("analysis_providers", "shared_image_text_space"),
+            ("analysis_units", "provider_pinned"),
+            ("analysis_outbound_log", "external"),
+            ("analysis_usage", "external"),
+        ]
+        .into_iter()
+        .filter(|(table, column)| !column_exists(table, column))
+        .map(|(table, column)| {
+            if table == "analysis_providers" {
+                match column {
+                    "deployment" => "analysis_providers.deployment",
+                    "local_capabilities_json" => "analysis_providers.local_capabilities_json",
+                    _ => "analysis_providers.shared_image_text_space",
+                }
+            } else if table == "analysis_units" {
+                "analysis_units.provider_pinned"
+            } else if table == "analysis_outbound_log" {
+                "analysis_outbound_log.external"
+            } else {
+                "analysis_usage.external"
+            }
+        })
+        .collect();
+        if !missing_v16.is_empty() || !missing_columns.is_empty() {
+            let mut missing_parts: Vec<String> = Vec::new();
+            missing_parts.extend(missing_v16.iter().map(|name| (*name).to_string()));
+            missing_parts.extend(missing_columns.iter().map(|name| (*name).to_string()));
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(format!(
+                    "catalog is missing required schema v16 tables/columns: {}",
+                    missing_parts.join(", ")
+                )),
+            );
+        }
+    }
 
     if let Some(manifest) = manifest
         && (missing.is_empty() || !legacy_v1)
@@ -3311,6 +3365,34 @@ fn validate_restored_catalog(
                     "staged catalog is missing required schema v15 tables: {}",
                     missing_v15.join(", ")
                 ),
+            });
+        }
+    }
+    if schema >= 16 {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_table = !table_exists("analysis_index_heads");
+        let missing_columns = [
+            ("analysis_providers", "deployment"),
+            ("analysis_providers", "local_capabilities_json"),
+            ("analysis_providers", "shared_image_text_space"),
+            ("analysis_units", "provider_pinned"),
+            ("analysis_outbound_log", "external"),
+            ("analysis_usage", "external"),
+        ]
+        .into_iter()
+        .any(|(table, column)| !column_exists(table, column));
+        if missing_table || missing_columns {
+            return Err(ValidationFailure {
+                code: "catalog_integrity_failed",
+                detail: "staged catalog is missing required schema v16 tables/columns".to_string(),
             });
         }
     }

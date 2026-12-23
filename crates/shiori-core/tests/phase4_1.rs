@@ -628,6 +628,10 @@ fn configure_visual_provider(ws: &mut Workspace, server: &StubServer, concurrenc
                 cost_cents_per_call: 1,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -748,7 +752,7 @@ fn schema_v15_new_library_and_v14_migration() {
     let mut ws = Workspace::start();
     let (asset_id, version_id) = ws.import_sample(SampleCode::D);
     let info = ws.admin.server_info().expect("server info");
-    assert_eq!(info.library_schema_version, 15);
+    assert_eq!(info.library_schema_version, 16);
     {
         let db = open_db(&ws.library);
         for table in ["candidate_sets", "candidate_items", "job_history"] {
@@ -782,7 +786,16 @@ fn schema_v15_new_library_and_v14_migration() {
              DROP TABLE IF EXISTS job_history;
              ALTER TABLE jobs DROP COLUMN cancel_requested_at;
              ALTER TABLE jobs DROP COLUMN cancel_reason;
-             DELETE FROM schema_migrations WHERE version = 15;",
+             DROP TABLE IF EXISTS analysis_index_heads;
+             DROP INDEX IF EXISTS idx_analysis_units_active_target;
+             DROP INDEX IF EXISTS idx_analysis_units_queued_scope;
+             ALTER TABLE analysis_providers DROP COLUMN deployment;
+             ALTER TABLE analysis_providers DROP COLUMN local_capabilities_json;
+             ALTER TABLE analysis_providers DROP COLUMN shared_image_text_space;
+             ALTER TABLE analysis_units DROP COLUMN provider_pinned;
+             ALTER TABLE analysis_outbound_log DROP COLUMN external;
+             ALTER TABLE analysis_usage DROP COLUMN external;
+             DELETE FROM schema_migrations WHERE version IN (15, 16);",
         )
         .expect("downgrade to v14");
     }
@@ -796,7 +809,7 @@ fn schema_v15_new_library_and_v14_migration() {
     let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &[]);
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        15
+        16
     );
     let backups: Vec<String> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -806,7 +819,7 @@ fn schema_v15_new_library_and_v14_migration() {
         .collect();
     assert_eq!(backups.len(), 1);
     assert!(
-        backups[0].starts_with("migration-v14-to-v15-"),
+        backups[0].starts_with("migration-v14-to-v16-"),
         "{backups:?}"
     );
     let asset = admin

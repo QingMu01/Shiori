@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use shiori_api::{
-    AddImportRootParams, AnalysisBatchParams, AnalysisPolicy, AnalysisProviderKind,
-    AnalysisTrigger, ApiClient, FrameOrder, FrameSpec, FrameStructureMode, FrameStructureSpec,
-    GetJobParams, GridSpec, ImportCommitParams, ImportManifest, ImportManifestItem,
-    ImportPlanParams, JobResult, JobStatus, MetadataFields, Rect, SearchFilters, SearchParams,
-    SearchResult, SearchResultLevel, SequenceSpec, SetAnalysisProviderParams,
-    SetAnalysisSettingsParams, Size, TaskKind,
+    AddImportRootParams, AnalysisBatchParams, AnalysisPolicy, AnalysisProviderDeployment,
+    AnalysisProviderKind, AnalysisTrigger, ApiClient, FrameOrder, FrameSpec, FrameStructureMode,
+    FrameStructureSpec, GetJobParams, GridSpec, ImportCommitParams, ImportManifest,
+    ImportManifestItem, ImportPlanParams, JobResult, JobStatus, MetadataFields, Rect,
+    SearchFilters, SearchParams, SearchResult, SearchResultLevel, SequenceSpec,
+    SetAnalysisProviderParams, SetAnalysisSettingsParams, Size, TaskKind,
 };
 use tempfile::TempDir;
 
@@ -1138,6 +1138,10 @@ fn configure_analysis(admin: &mut ApiClient, server: &StubServer) {
                 cost_cents_per_call: 1,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )

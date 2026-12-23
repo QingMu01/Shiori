@@ -302,6 +302,10 @@ fn configure_visual_analysis(admin: &mut ApiClient, endpoint: &str, asset_ids: &
                 cost_cents_per_call: 1,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )

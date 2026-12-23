@@ -694,9 +694,7 @@ fn find_similar_inner(
         );
         let conn = state.db.lock();
         dispatch::recheck_session(&conn, state.library_id(), session_id)?;
-        if snapshot_ref.revisions == search::active_revisions(&conn)?
-            && snapshot_ref.providers == search::SearchProviders::load(&conn)?
-        {
+        if search::snapshot_state_matches(&conn, snapshot_ref, None)? {
             let value = result?;
             return Ok(value);
         }
@@ -1066,6 +1064,10 @@ fn compute_similar(
             derived_features_indexed,
             text_vector_indexed,
             visual_vector_indexed,
+            text_head_generation: snapshot.providers.text_head_generation,
+            visual_head_generation: snapshot.providers.visual_head_generation,
+            text_space_id: snapshot.providers.text_space_id.clone(),
+            visual_space_id: snapshot.providers.visual_space_id.clone(),
         },
         notes,
     };

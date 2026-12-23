@@ -4,8 +4,8 @@
 |---|---|
 | 版本 | v0.23 |
 | 日期 | 2026-12-23 |
-| 状态 | 接口真源（阶段 1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 `export_assets`、阶段 3.3 回环 HTTP 与阶段 4.1 连续选材与任务控制均已实现，底层 Core API 库 schema v15；工具表覆盖 11 个只读工具（含导出、相似检索、候选集管理、任务取消与能力查询）、2 个元数据写工具与 6 个内容工具，共 19 个） |
-| 设计依据 | [设计书 v0.20](../DESIGN.md) · [Core API 契约](./core-api.md) v0.31 |
+| 状态 | 接口真源（阶段 1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 `export_assets`、阶段 3.3 回环 HTTP 与阶段 4.1 连续选材与任务控制均已实现，底层 Core API 库 schema v16（阶段 4.2 模型切换 Core/API 已实现，本适配器工具面不变）；工具表覆盖 11 个只读工具（含导出、相似检索、候选集管理、任务取消与能力查询）、2 个元数据写工具与 6 个内容工具，共 19 个） |
+| 设计依据 | [设计书 v0.21](../DESIGN.md) · [Core API 契约](./core-api.md) v0.32 · [实现与交付计划 v0.23](../IMPLEMENTATION.md) |
 | 实现位置 | `crates/shiori-mcp`（MCP 适配器，独立进程；19 个工具） |
 
 本文定义 MCP 适配器与 AI 客户端之间的协议、启动配置、本机 stdio 与鉴权回环 HTTP 传输、`initialize`/`tools/list`/`tools/call`/`resources/list`/`resources/read` 行为、19 个工具 schema、资源 URI 与错误映射。底层请求/响应字段以 [Core API 契约](./core-api.md) 和 `crates/shiori-api` 为准。

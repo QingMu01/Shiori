@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 15;
+pub const CURRENT_SCHEMA_VERSION: u32 = 16;
 
 struct Migration {
     version: u32,
@@ -79,6 +79,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 15,
         sql: V15_SCHEMA,
+    },
+    Migration {
+        version: 16,
+        sql: V16_SCHEMA,
     },
 ];
 
@@ -1058,6 +1062,52 @@ CREATE INDEX IF NOT EXISTS idx_job_history_job
 
 ALTER TABLE jobs ADD COLUMN cancel_requested_at TEXT;
 ALTER TABLE jobs ADD COLUMN cancel_reason TEXT;
+"#;
+
+const V16_SCHEMA: &str = r#"
+ALTER TABLE analysis_providers ADD COLUMN deployment TEXT NOT NULL DEFAULT 'external'
+    CHECK (deployment IN ('external', 'local', 'hybrid'));
+ALTER TABLE analysis_providers ADD COLUMN local_capabilities_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE analysis_providers ADD COLUMN shared_image_text_space INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE analysis_units ADD COLUMN provider_pinned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE analysis_outbound_log ADD COLUMN external INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE analysis_usage ADD COLUMN external INTEGER NOT NULL DEFAULT 1;
+
+DROP INDEX IF EXISTS idx_analysis_units_active_target;
+DROP INDEX IF EXISTS idx_analysis_units_queued_scope;
+CREATE UNIQUE INDEX idx_analysis_units_active_target
+    ON analysis_units(
+        task_kind, asset_id, version_id, frame_key, input_digest,
+        COALESCE(provider_id, ''), COALESCE(model, ''), COALESCE(model_version, ''),
+        provider_pinned
+    )
+    WHERE status IN ('queued', 'running');
+CREATE UNIQUE INDEX idx_analysis_units_queued_scope
+    ON analysis_units(
+        task_kind, asset_id, version_id, frame_key,
+        COALESCE(provider_id, ''), COALESCE(model, ''), COALESCE(model_version, ''),
+        provider_pinned
+    )
+    WHERE status = 'queued';
+
+CREATE TABLE IF NOT EXISTS analysis_index_heads (
+    task_kind TEXT PRIMARY KEY
+        CHECK (task_kind IN ('semantic_analysis', 'text_embedding', 'visual_embedding', 'ocr')),
+    provider_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation > 0),
+    space_id TEXT NOT NULL,
+    switch_job_id TEXT,
+    activated_at TEXT NOT NULL,
+    prev_provider_id TEXT,
+    prev_model TEXT,
+    prev_model_version TEXT,
+    prev_generation INTEGER,
+    prev_space_id TEXT,
+    prev_activated_at TEXT
+);
 "#;
 
 pub struct Database {

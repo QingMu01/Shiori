@@ -797,6 +797,10 @@ fn configure_provider(
                 cost_cents_per_call: cost,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -1507,6 +1511,10 @@ fn hybrid_derived_features_and_semantic_derived_search() {
                 cost_cents_per_call: 1,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -1543,6 +1551,10 @@ fn hybrid_derived_features_and_semantic_derived_search() {
                 cost_cents_per_call: 1,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -2176,6 +2188,10 @@ fn hybrid_query_embedding_metering_and_fallback() {
                 cost_cents_per_call: 1,
                 api_key_env: None,
                 enabled: Some(false),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -2211,6 +2227,10 @@ fn hybrid_query_embedding_metering_and_fallback() {
                 cost_cents_per_call: 1,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -5583,6 +5603,15 @@ fn schema_v8_to_v9_upgrade_backfills_v2_derived_stats_and_rebuilds_documents() {
              DROP TABLE IF EXISTS job_history;
              ALTER TABLE jobs DROP COLUMN cancel_requested_at;
              ALTER TABLE jobs DROP COLUMN cancel_reason;
+             DROP TABLE IF EXISTS analysis_index_heads;
+             DROP INDEX IF EXISTS idx_analysis_units_active_target;
+             DROP INDEX IF EXISTS idx_analysis_units_queued_scope;
+             ALTER TABLE analysis_providers DROP COLUMN deployment;
+             ALTER TABLE analysis_providers DROP COLUMN local_capabilities_json;
+             ALTER TABLE analysis_providers DROP COLUMN shared_image_text_space;
+             ALTER TABLE analysis_units DROP COLUMN provider_pinned;
+             ALTER TABLE analysis_outbound_log DROP COLUMN external;
+             ALTER TABLE analysis_usage DROP COLUMN external;
 ",
         )
         .expect("drop post-v8 schema additions");

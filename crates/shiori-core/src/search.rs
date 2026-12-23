@@ -107,7 +107,7 @@ fn invalid(message: impl Into<String>, field: &str, reason: &str) -> ApiError {
         .with_detail("reason", reason)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AliasGroup {
     canonical: String,
     aliases: Vec<String>,
@@ -153,6 +153,19 @@ pub(crate) struct Candidate {
     pub(crate) visual_vectors: Vec<(String, Vec<f32>)>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CompareSpaceOverride {
+    pub(crate) identity: analysis::ProviderIdentity,
+    pub(crate) space_id: String,
+    pub(crate) head_generation: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SnapshotOverrides {
+    pub(crate) text: Option<CompareSpaceOverride>,
+    pub(crate) visual: Option<CompareSpaceOverride>,
+}
+
 #[derive(PartialEq)]
 pub(crate) struct SearchProviders {
     pub(crate) text: Option<analysis::ProviderIdentity>,
@@ -160,17 +173,75 @@ pub(crate) struct SearchProviders {
     pub(crate) semantic: Option<analysis::ProviderIdentity>,
     pub(crate) ocr: Option<analysis::ProviderIdentity>,
     pub(crate) rerank: bool,
+    pub(crate) text_space_id: Option<String>,
+    pub(crate) visual_space_id: Option<String>,
+    pub(crate) text_head_generation: Option<u32>,
+    pub(crate) visual_head_generation: Option<u32>,
+    pub(crate) semantic_space_id: Option<String>,
+    pub(crate) semantic_head_generation: Option<u32>,
+    pub(crate) ocr_space_id: Option<String>,
+    pub(crate) ocr_head_generation: Option<u32>,
+    pub(crate) text_explicit: bool,
+    pub(crate) visual_explicit: bool,
+    pub(crate) text_state: &'static str,
+    pub(crate) visual_state: &'static str,
 }
 
 impl SearchProviders {
-    pub(crate) fn load(conn: &Connection) -> Result<Self, ApiError> {
-        Ok(Self {
-            text: analysis::effective_provider_identity(conn, TaskKind::TextEmbedding)?,
-            visual: analysis::effective_provider_identity(conn, TaskKind::VisualEmbedding)?,
-            semantic: analysis::effective_provider_identity(conn, TaskKind::SemanticAnalysis)?,
-            ocr: analysis::effective_provider_identity(conn, TaskKind::Ocr)?,
+    pub(crate) fn load_with_overrides(
+        conn: &Connection,
+        overrides: Option<&SnapshotOverrides>,
+    ) -> Result<Self, ApiError> {
+        let text_view = analysis::effective_provider_view(conn, TaskKind::TextEmbedding)?;
+        let visual_view = analysis::effective_provider_view(conn, TaskKind::VisualEmbedding)?;
+        let semantic_view = analysis::effective_provider_view(conn, TaskKind::SemanticAnalysis)?;
+        let ocr_view = analysis::effective_provider_view(conn, TaskKind::Ocr)?;
+        let mut providers = Self {
+            text: text_view.identity,
+            visual: visual_view.identity,
+            semantic: semantic_view.identity,
+            ocr: ocr_view.identity,
             rerank: analysis::rerank_enabled(conn)?,
-        })
+            text_space_id: text_view.space_id,
+            visual_space_id: visual_view.space_id,
+            text_head_generation: text_view.head_generation,
+            visual_head_generation: visual_view.head_generation,
+            semantic_space_id: semantic_view.space_id,
+            semantic_head_generation: semantic_view.head_generation,
+            ocr_space_id: ocr_view.space_id,
+            ocr_head_generation: ocr_view.head_generation,
+            text_explicit: false,
+            visual_explicit: false,
+            text_state: text_view.state,
+            visual_state: visual_view.state,
+        };
+        if let Some(overrides) = overrides {
+            if let Some(space) = &overrides.text {
+                providers.text = Some(space.identity.clone());
+                providers.text_space_id = Some(space.space_id.clone());
+                providers.text_head_generation = space.head_generation;
+                providers.text_explicit = true;
+                providers.text_state = analysis::provider_identity_state(
+                    conn,
+                    TaskKind::TextEmbedding,
+                    &space.identity,
+                )?;
+            }
+            if let Some(space) = &overrides.visual {
+                providers.visual = Some(space.identity.clone());
+                providers.visual_space_id = Some(space.space_id.clone());
+                providers.visual_head_generation = space.head_generation;
+                providers.visual_explicit = true;
+                providers.visual_state = analysis::provider_identity_state(
+                    conn,
+                    TaskKind::VisualEmbedding,
+                    &space.identity,
+                )?;
+                providers.rerank =
+                    analysis::identity_supports(conn, TaskKind::MultimodalRerank, &space.identity)?;
+            }
+        }
+        Ok(providers)
     }
 }
 
@@ -205,9 +276,23 @@ pub(crate) struct Snapshot {
     pub(crate) text_vector_indexed: u64,
     pub(crate) visual_vector_indexed: u64,
     pub(crate) providers: SearchProviders,
+    pub(crate) heads: Vec<analysis::IndexHeadRow>,
     pub(crate) revisions: Vec<ActiveRevision>,
-    pub(crate) text_provider_state: &'static str,
-    pub(crate) visual_provider_state: &'static str,
+}
+
+/// Checks the authority/head/alias state a snapshot was built from. Unrelated
+/// derived generation bumps (for example preview caches) do not invalidate a
+/// read-only search snapshot.
+pub(crate) fn snapshot_state_matches(
+    conn: &Connection,
+    snapshot: &Snapshot,
+    overrides: Option<&SnapshotOverrides>,
+) -> Result<bool, ApiError> {
+    Ok(snapshot.revisions == active_revisions(conn)?
+        && snapshot.providers == SearchProviders::load_with_overrides(conn, overrides)?
+        && snapshot.heads == analysis::list_index_heads(conn)?
+        && snapshot.aliases == load_alias_groups(conn)?
+        && snapshot.derived_paused == derived::derived_paused_conn(conn)?)
 }
 
 struct IndexedSearchDoc {
@@ -469,15 +554,21 @@ fn primary_filename(version: &VersionRow) -> String {
 
 #[allow(clippy::type_complexity)]
 pub(crate) fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
+    load_snapshot_with_overrides(conn, None)
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn load_snapshot_with_overrides(
+    conn: &Connection,
+    overrides: Option<&SnapshotOverrides>,
+) -> Result<Snapshot, ApiError> {
     let aliases = load_alias_groups(conn)?;
     let derived_paused = derived::derived_paused_conn(conn)?;
     let index_generation = store::get_setting(conn, "index_generation")?
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
-    let providers = SearchProviders::load(conn)?;
-    let text_provider_state = analysis::embedding_provider_state(conn, TaskKind::TextEmbedding)?;
-    let visual_provider_state =
-        analysis::embedding_provider_state(conn, TaskKind::VisualEmbedding)?;
+    let providers = SearchProviders::load_with_overrides(conn, overrides)?;
+    let heads = analysis::list_index_heads(conn)?;
 
     let index_rows: Vec<(
         String,
@@ -710,9 +801,8 @@ pub(crate) fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
         text_vector_indexed,
         visual_vector_indexed,
         providers,
+        heads,
         revisions,
-        text_provider_state,
-        visual_provider_state,
     })
 }
 
@@ -3858,8 +3948,107 @@ pub(crate) fn search_for_session(
     (search_inner(state, values, session_id), false)
 }
 
+pub(crate) struct CompareQueryOutput {
+    pub(crate) asset_ids: Vec<String>,
+    pub(crate) provider_calls: u64,
+    pub(crate) cost_cents: u64,
+    pub(crate) notes: Vec<String>,
+    pub(crate) hard_constraint_violations: u64,
+}
+
+/// Runs the normal retrieval pipeline with one embedding space overridden for
+/// frozen-sample index comparison. The active index head is never modified.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_compare_query(
+    state: &CoreState,
+    task_kind: TaskKind,
+    space: &CompareSpaceOverride,
+    query: Option<&str>,
+    filters: &SearchFilters,
+    limit: u32,
+    must_exclude: &[String],
+) -> Result<CompareQueryOutput, ApiError> {
+    let overrides = SnapshotOverrides {
+        text: (task_kind == TaskKind::TextEmbedding).then(|| space.clone()),
+        visual: (task_kind == TaskKind::VisualEmbedding).then(|| space.clone()),
+    };
+    let parsed = ParsedSearch {
+        query: query.map(str::to_string),
+        filters: filters.clone(),
+        limit,
+        cursor: None,
+        preview: None,
+        result_level: SearchResultLevel::Asset,
+    };
+    let mut calls = SearchCalls {
+        session_id: None,
+        ..Default::default()
+    };
+    for _ in 0..3 {
+        let mut snapshot = {
+            let conn = state.db.lock();
+            load_snapshot_with_overrides(&conn, Some(&overrides))?
+        };
+        let result = search_snapshot(
+            state,
+            &parsed,
+            &SearchCursor::default(),
+            &mut snapshot,
+            &mut calls,
+        );
+        let stable = {
+            let conn = state.db.lock();
+            snapshot_state_matches(&conn, &snapshot, Some(&overrides))?
+        };
+        if !stable {
+            continue;
+        }
+        let value = result?;
+        let result: SearchResult = serde_json::from_value(value)
+            .map_err(|error| db::internal_error("compare decode", error))?;
+        let must_exclude: HashSet<&str> = must_exclude.iter().map(String::as_str).collect();
+        let mut asset_ids = Vec::with_capacity(result.items.len());
+        let mut violations = 0u64;
+        for card in &result.items {
+            asset_ids.push(card.asset_id.clone());
+            let forbidden = must_exclude.contains(card.asset_id.as_str());
+            let filter_violation = match snapshot
+                .candidates
+                .iter()
+                .find(|candidate| candidate.asset_id == card.asset_id)
+            {
+                Some(candidate) => {
+                    !evaluate_filters(
+                        candidate,
+                        &result.interpretation.effective_filters,
+                        &snapshot.normalizer,
+                    )
+                    .matched
+                }
+                None => true,
+            };
+            if forbidden || filter_violation {
+                violations += 1;
+            }
+        }
+        return Ok(CompareQueryOutput {
+            asset_ids,
+            provider_calls: calls.provider_calls,
+            cost_cents: calls.cost_cents,
+            notes: result.retrieval.notes,
+            hard_constraint_violations: violations,
+        });
+    }
+    Err(
+        ApiError::new(ErrorCode::Conflict, "catalog changed during compare query")
+            .with_detail("reason", "search_snapshot_changed"),
+    )
+}
+
 struct CachedEmbedding {
     provider: analysis::ProviderIdentity,
+    space_id: Option<String>,
+    head_generation: Option<u32>,
     query: String,
     outcome: analysis::QueryOutcome,
 }
@@ -3870,31 +4059,142 @@ struct SearchCalls<'a> {
     text: Option<CachedEmbedding>,
     visual: Option<CachedEmbedding>,
     rerank_attempted: bool,
+    provider_calls: u64,
+    cost_cents: u64,
 }
 
-impl CachedEmbedding {
+fn append_space_context(
+    mut outcome: analysis::QueryOutcome,
+    space_id: Option<&str>,
+    head_generation: Option<u32>,
+) -> analysis::QueryOutcome {
+    let suffix = space_note_suffix(space_id, head_generation);
+    if !suffix.is_empty()
+        && let Some(note) = outcome.note.take()
+    {
+        outcome.note = Some(format!("{note}{suffix}"));
+    }
+    outcome
+}
+
+impl SearchCalls<'_> {
+    fn record_outcome(&mut self, outcome: &analysis::QueryOutcome) {
+        self.provider_calls = self.provider_calls.saturating_add(outcome.provider_calls);
+        self.cost_cents = self.cost_cents.saturating_add(outcome.cost_cents);
+    }
+
     // A retry may change the candidate set, but it must not bill a second call
     // or compare a query vector against a different model's vector space.
-    fn get(
-        slot: &mut Option<Self>,
+    fn embedding(
+        &mut self,
         state: &CoreState,
         modality: analysis::QueryModality,
-        provider: &Option<analysis::ProviderIdentity>,
+        providers: &SearchProviders,
         query: &str,
-        session_id: Option<&str>,
     ) -> analysis::QueryOutcome {
+        let (provider, space_id, head_generation, explicit) = match modality {
+            analysis::QueryModality::Text => (
+                providers.text.as_ref(),
+                providers.text_space_id.as_deref(),
+                providers.text_head_generation,
+                providers.text_explicit,
+            ),
+            analysis::QueryModality::Visual => (
+                providers.visual.as_ref(),
+                providers.visual_space_id.as_deref(),
+                providers.visual_head_generation,
+                providers.visual_explicit,
+            ),
+            analysis::QueryModality::Multimodal => (
+                providers.visual.as_ref(),
+                providers.visual_space_id.as_deref(),
+                providers.visual_head_generation,
+                providers.visual_explicit,
+            ),
+        };
         let Some(provider) = provider else {
             return analysis::QueryOutcome::unavailable(modality, "provider_missing");
         };
-        let cached = slot.get_or_insert_with(|| CachedEmbedding {
-            provider: provider.clone(),
-            query: query.to_owned(),
-            outcome: analysis::query_provider(state, modality, query, provider, session_id, &[]),
-        });
-        if &cached.provider != provider || cached.query != query {
-            return analysis::QueryOutcome::unavailable(modality, "query_input_changed");
+        let (outcome, called) = match modality {
+            analysis::QueryModality::Text => Self::embedding_slot(
+                &mut self.text,
+                state,
+                modality,
+                provider,
+                space_id,
+                head_generation,
+                explicit,
+                query,
+                self.session_id,
+            ),
+            analysis::QueryModality::Visual | analysis::QueryModality::Multimodal => {
+                Self::embedding_slot(
+                    &mut self.visual,
+                    state,
+                    modality,
+                    provider,
+                    space_id,
+                    head_generation,
+                    explicit,
+                    query,
+                    self.session_id,
+                )
+            }
+        };
+        if called {
+            self.record_outcome(&outcome);
         }
-        cached.outcome.clone()
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn embedding_slot(
+        slot: &mut Option<CachedEmbedding>,
+        state: &CoreState,
+        modality: analysis::QueryModality,
+        provider: &analysis::ProviderIdentity,
+        space_id: Option<&str>,
+        head_generation: Option<u32>,
+        explicit: bool,
+        query: &str,
+        session_id: Option<&str>,
+    ) -> (analysis::QueryOutcome, bool) {
+        if let Some(cached) = slot.as_ref() {
+            if &cached.provider != provider
+                || cached.query != query
+                || cached.space_id.as_deref() != space_id
+                || cached.head_generation != head_generation
+            {
+                return (
+                    analysis::QueryOutcome::unavailable(modality, "query_input_changed"),
+                    false,
+                );
+            }
+            return (cached.outcome.clone(), false);
+        }
+        let outcome = append_space_context(
+            analysis::query_provider(
+                state,
+                modality,
+                query,
+                provider,
+                space_id,
+                head_generation,
+                explicit,
+                session_id,
+                &[],
+            ),
+            space_id,
+            head_generation,
+        );
+        *slot = Some(CachedEmbedding {
+            provider: provider.clone(),
+            space_id: space_id.map(str::to_string),
+            head_generation,
+            query: query.to_owned(),
+            outcome: outcome.clone(),
+        });
+        (outcome, true)
     }
 }
 
@@ -4640,31 +4940,79 @@ fn clamp_evidence(score: f64) -> f64 {
     score.clamp(0.0, 1.0)
 }
 
+fn space_note_suffix(space_id: Option<&str>, head_generation: Option<u32>) -> String {
+    match (space_id, head_generation) {
+        (Some(space_id), Some(generation)) => {
+            format!(" (space {space_id}, generation {generation})")
+        }
+        (Some(space_id), None) => format!(" (space {space_id})"),
+        (None, Some(generation)) => format!(" (generation {generation})"),
+        (None, None) => String::new(),
+    }
+}
+
 fn build_understanding_notes(snapshot: &Snapshot, understanding: &Understanding) -> Vec<String> {
     let mut notes = Vec::new();
+    let text_state = snapshot.providers.text_state;
+    let visual_state = snapshot.providers.visual_state;
+    let text_suffix = space_note_suffix(
+        snapshot.providers.text_space_id.as_deref(),
+        snapshot.providers.text_head_generation,
+    );
+    let visual_suffix = space_note_suffix(
+        snapshot.providers.visual_space_id.as_deref(),
+        snapshot.providers.visual_head_generation,
+    );
+    let text_has_head = snapshot.providers.text_head_generation.is_some();
+    let visual_has_head = snapshot.providers.visual_head_generation.is_some();
+    let text_explicit = snapshot.providers.text_explicit;
+    let visual_explicit = snapshot.providers.visual_explicit;
+    let modality_note = |label: &str,
+                         state: &str,
+                         suffix: &str,
+                         has_head: bool,
+                         explicit: bool|
+     -> Option<String> {
+        match state {
+            "identity_mismatch" => Some(format!("{label} unavailable: provider_changed{suffix}")),
+            "disabled" => Some(format!("{label} unavailable: provider_disabled{suffix}")),
+            "missing" if has_head || explicit => {
+                Some(format!("{label} unavailable: provider_missing{suffix}"))
+            }
+            _ => None,
+        }
+    };
+    if let Some(note) = modality_note(
+        "text vector query embedding",
+        text_state,
+        &text_suffix,
+        text_has_head,
+        text_explicit,
+    ) {
+        push_unique(&mut notes, &note);
+    }
+    if let Some(note) = modality_note(
+        "visual vector query embedding",
+        visual_state,
+        &visual_suffix,
+        visual_has_head,
+        visual_explicit,
+    ) {
+        push_unique(&mut notes, &note);
+    }
     if snapshot.providers.text.is_none() && snapshot.providers.visual.is_none() {
-        if snapshot.text_provider_state == "disabled"
-            || snapshot.visual_provider_state == "disabled"
-        {
+        let any_disabled = text_state == "disabled" || visual_state == "disabled";
+        let no_heads = !text_has_head && !visual_has_head && !text_explicit && !visual_explicit;
+        if any_disabled && no_heads {
             push_unique(
                 &mut notes,
-                "vector provider is disabled; vector recall is unavailable",
+                &format!(
+                    "vector provider is disabled; vector recall is unavailable{visual_suffix}"
+                ),
             );
-        } else {
+        } else if text_state == "missing" && visual_state == "missing" && no_heads {
             push_unique(&mut notes, "semantic vectors are not configured");
         }
-    }
-    if snapshot.text_provider_state == "disabled" {
-        push_unique(
-            &mut notes,
-            "text vector query embedding unavailable: provider_disabled",
-        );
-    }
-    if snapshot.visual_provider_state == "disabled" {
-        push_unique(
-            &mut notes,
-            "visual vector query embedding unavailable: provider_disabled",
-        );
     }
     if snapshot.total_active == 0 {
         push_unique(&mut notes, "no active assets in scope");
@@ -4735,7 +5083,7 @@ fn build_understanding_notes(snapshot: &Snapshot, understanding: &Understanding)
     {
         push_unique(
             &mut notes,
-            "no valid text vectors for the current provider and inputs",
+            &format!("no valid text vectors for the current provider and inputs{text_suffix}"),
         );
     }
     if snapshot.providers.visual.is_some()
@@ -4744,7 +5092,7 @@ fn build_understanding_notes(snapshot: &Snapshot, understanding: &Understanding)
     {
         push_unique(
             &mut notes,
-            "no valid visual vectors for the current provider and inputs",
+            &format!("no valid visual vectors for the current provider and inputs{visual_suffix}"),
         );
     }
     notes
@@ -4861,9 +5209,13 @@ struct ShortlistEntry<'a> {
     reasons: &'a mut Vec<HitReason>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rerank_shortlist(
     state: &CoreState,
     provider: &analysis::ProviderIdentity,
+    space_id: Option<&str>,
+    head_generation: Option<u32>,
+    explicit: bool,
     calls: &mut SearchCalls<'_>,
     query: &str,
     shortlist: Vec<ShortlistEntry<'_>>,
@@ -4885,14 +5237,22 @@ fn rerank_shortlist(
         })
         .collect();
     calls.rerank_attempted = true;
-    let outcome = analysis::query_provider(
-        state,
-        analysis::QueryModality::Multimodal,
-        query,
-        provider,
-        calls.session_id,
-        &frames,
+    let outcome = append_space_context(
+        analysis::query_provider(
+            state,
+            analysis::QueryModality::Multimodal,
+            query,
+            provider,
+            space_id,
+            head_generation,
+            explicit,
+            calls.session_id,
+            &frames,
+        ),
+        space_id,
+        head_generation,
     );
+    calls.record_outcome(&outcome);
     if let Some(note) = outcome.note {
         push_unique(notes, &note);
     }
@@ -4945,9 +5305,7 @@ fn search_inner(
         // Model calls and preview rendering run with the catalog unlocked.
         let conn = state.db.lock();
         crate::dispatch::recheck_session(&conn, state.library_id(), session_id)?;
-        if snapshot.revisions == active_revisions(&conn)?
-            && snapshot.providers == SearchProviders::load(&conn)?
-        {
+        if snapshot_state_matches(&conn, &snapshot, None)? {
             return result;
         }
     }
@@ -5068,13 +5426,11 @@ fn search_snapshot(
             .is_some()
     });
     if !query_text.is_empty() && text_candidate_exists {
-        let outcome = CachedEmbedding::get(
-            &mut calls.text,
+        let outcome = calls.embedding(
             state,
             analysis::QueryModality::Text,
-            &snapshot.providers.text,
+            &snapshot.providers,
             &query_text,
-            calls.session_id,
         );
         if let Some(note) = outcome.note {
             push_unique(&mut notes, &note);
@@ -5153,13 +5509,11 @@ fn search_snapshot(
             .any(|(frame_key, _)| allowed.contains(frame_key))
     });
     if !query_text.is_empty() && visual_candidate_exists {
-        let outcome = CachedEmbedding::get(
-            &mut calls.visual,
+        let outcome = calls.embedding(
             state,
             analysis::QueryModality::Visual,
-            &snapshot.providers.visual,
+            &snapshot.providers,
             &query_text,
-            calls.session_id,
         );
         if let Some(note) = outcome.note {
             push_unique(&mut notes, &note);
@@ -5815,7 +6169,17 @@ fn search_snapshot(
                 })
                 .collect()
         };
-        rerank_shortlist(state, provider, calls, &query_text, shortlist, &mut notes);
+        rerank_shortlist(
+            state,
+            provider,
+            snapshot.providers.visual_space_id.as_deref(),
+            snapshot.providers.visual_head_generation,
+            snapshot.providers.visual_explicit,
+            calls,
+            &query_text,
+            shortlist,
+            &mut notes,
+        );
         // Stable sorting keeps the deterministic tie order of the first pass.
         let asset_count = scored_assets.len().min(RERANK_LIMIT);
         let frame_count = scored_frames.len().min(RERANK_LIMIT);
@@ -6048,6 +6412,10 @@ fn search_snapshot(
             derived_features_indexed: snapshot.derived_features_indexed,
             text_vector_indexed: snapshot.text_vector_indexed,
             visual_vector_indexed: snapshot.visual_vector_indexed,
+            text_head_generation: snapshot.providers.text_head_generation,
+            visual_head_generation: snapshot.providers.visual_head_generation,
+            text_space_id: snapshot.providers.text_space_id.clone(),
+            visual_space_id: snapshot.providers.visual_space_id.clone(),
         },
         notes,
     };

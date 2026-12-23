@@ -4378,7 +4378,16 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
              DROP TABLE IF EXISTS job_history;
              ALTER TABLE jobs DROP COLUMN cancel_requested_at;
              ALTER TABLE jobs DROP COLUMN cancel_reason;
-             DELETE FROM schema_migrations WHERE version IN (12, 13, 14, 15);",
+             DROP TABLE IF EXISTS analysis_index_heads;
+             DROP INDEX IF EXISTS idx_analysis_units_active_target;
+             DROP INDEX IF EXISTS idx_analysis_units_queued_scope;
+             ALTER TABLE analysis_providers DROP COLUMN deployment;
+             ALTER TABLE analysis_providers DROP COLUMN local_capabilities_json;
+             ALTER TABLE analysis_providers DROP COLUMN shared_image_text_space;
+             ALTER TABLE analysis_units DROP COLUMN provider_pinned;
+             ALTER TABLE analysis_outbound_log DROP COLUMN external;
+             ALTER TABLE analysis_usage DROP COLUMN external;
+             DELETE FROM schema_migrations WHERE version IN (12, 13, 14, 15, 16);",
         )
         .expect("downgrade schema to v11");
     }
@@ -4395,7 +4404,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
     );
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        15
+        16
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -4410,7 +4419,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
         .to_string_lossy()
         .to_string();
     assert!(
-        backup_name.starts_with("migration-v11-to-v15-"),
+        backup_name.starts_with("migration-v11-to-v16-"),
         "{backup_name}"
     );
     {

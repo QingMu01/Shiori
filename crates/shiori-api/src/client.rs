@@ -769,6 +769,58 @@ impl ApiClient {
         self.call("admin.analysis.usage", params)
     }
 
+    pub fn analysis_capabilities(
+        &mut self,
+        params: &AnalysisCapabilitiesParams,
+    ) -> Result<AnalysisCapabilitiesResult, ClientError> {
+        self.call("admin.analysis.capabilities", params)
+    }
+
+    pub fn analysis_switch_preview(
+        &mut self,
+        params: &AnalysisSwitchParams,
+    ) -> Result<AnalysisSwitchPreviewResult, ClientError> {
+        self.call("admin.analysis.switch.preview", params)
+    }
+
+    pub fn analysis_switch_submit(
+        &mut self,
+        params: &AnalysisSwitchParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<AnalysisSwitchSubmitResult, ClientError> {
+        self.call_with_key("admin.analysis.switch.submit", params, idempotency_key)
+    }
+
+    pub fn analysis_switch_activate(
+        &mut self,
+        params: &AnalysisSwitchActivateParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<IndexHeadView, ClientError> {
+        self.call_with_key("admin.analysis.switch.activate", params, idempotency_key)
+    }
+
+    pub fn analysis_switch_rollback(
+        &mut self,
+        params: &AnalysisSwitchRollbackParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<AnalysisSwitchRollbackResult, ClientError> {
+        self.call_with_key("admin.analysis.switch.rollback", params, idempotency_key)
+    }
+
+    pub fn analysis_index_status(
+        &mut self,
+        params: &AnalysisIndexStatusParams,
+    ) -> Result<AnalysisIndexStatusResult, ClientError> {
+        self.call("admin.analysis.index.status", params)
+    }
+
+    pub fn analysis_index_compare(
+        &mut self,
+        params: &AnalysisCompareParams,
+    ) -> Result<AnalysisIndexCompareResult, ClientError> {
+        self.call("admin.analysis.index.compare", params)
+    }
+
     pub fn admin_field_policy_get(
         &mut self,
         params: &GetFieldPolicyParams,

@@ -405,7 +405,7 @@ fn backup_create_verify_manifest_and_path_guards() {
     let info = ws.backup(&destination, None);
     assert!(uuid::Uuid::parse_str(&info.backup_id).is_ok());
     assert_eq!(info.library_id, ws.admin.server_info().unwrap().library_id);
-    assert_eq!(info.library_schema_version, 15);
+    assert_eq!(info.library_schema_version, 16);
     let canonical_parent = fs::canonicalize(destination.parent().unwrap()).unwrap();
     assert_eq!(
         PathBuf::from(&info.path),
@@ -969,6 +969,10 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
                 cost_cents_per_call: 0,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -1223,7 +1227,7 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
         .admin_backup_restore(&restore_params, Some("restore-key-1"))
         .expect("restore");
     assert_eq!(result.library_id, library_id);
-    assert_eq!(result.library_schema_version, 15);
+    assert_eq!(result.library_schema_version, 16);
     assert_eq!(result.backup_id, info.backup_id);
     assert_eq!(result.snapshot_sha256, info.snapshot_sha256);
     assert_eq!(result.blobs_verified, info.blob_count);
@@ -1472,8 +1476,8 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
         assert_eq!(detail["sessions_revoked"], json!(result.sessions_revoked));
         assert_eq!(detail["derived_cleared"], json!(true));
         assert_eq!(detail["rebuild_required"], json!(true));
-        assert_eq!(detail["previous_schema_version"], json!(15));
-        assert_eq!(detail["library_schema_version"], json!(15));
+        assert_eq!(detail["previous_schema_version"], json!(16));
+        assert_eq!(detail["library_schema_version"], json!(16));
         let (last_type, last_data): (String, String) = db
             .query_row(
                 "SELECT event_type, data_json FROM events ORDER BY seq DESC LIMIT 1",
@@ -1496,7 +1500,7 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
         assert!(dirs_ok, "derived/tmp/backups must be empty dirs");
         let meta: Value =
             serde_json::from_slice(&fs::read(target.join("library.json")).unwrap()).unwrap();
-        assert_eq!(meta["schema_version"], json!(15));
+        assert_eq!(meta["schema_version"], json!(16));
         assert_eq!(meta["library_id"], json!(library_id));
         let _ = audit_before_backup;
     }
@@ -1507,7 +1511,7 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
     let (proc2, mut admin2) = CoreProc::start_clock(&target, &runtime2, &log2, &ws.clock);
     let info2 = admin2.server_info().expect("restored server info");
     assert_eq!(info2.library_id, library_id);
-    assert_eq!(info2.library_schema_version, 15);
+    assert_eq!(info2.library_schema_version, 16);
     let events = admin2
         .events_read(&EventsReadParams {
             after_seq: Some(0),
@@ -1907,7 +1911,16 @@ fn downgrade_to_v13(library: &Path) {
              DROP TABLE IF EXISTS job_history;
              ALTER TABLE jobs DROP COLUMN cancel_requested_at;
              ALTER TABLE jobs DROP COLUMN cancel_reason;
-             DELETE FROM schema_migrations WHERE version IN (14, 15);",
+             DROP TABLE IF EXISTS analysis_index_heads;
+             DROP INDEX IF EXISTS idx_analysis_units_active_target;
+             DROP INDEX IF EXISTS idx_analysis_units_queued_scope;
+             ALTER TABLE analysis_providers DROP COLUMN deployment;
+             ALTER TABLE analysis_providers DROP COLUMN local_capabilities_json;
+             ALTER TABLE analysis_providers DROP COLUMN shared_image_text_space;
+             ALTER TABLE analysis_units DROP COLUMN provider_pinned;
+             ALTER TABLE analysis_outbound_log DROP COLUMN external;
+             ALTER TABLE analysis_usage DROP COLUMN external;
+             DELETE FROM schema_migrations WHERE version IN (14, 15, 16);",
         )
         .expect("downgrade db");
     }
@@ -2045,12 +2058,12 @@ fn backup_restore_migrates_v13_backup_and_cleans_failed_migration() {
         )
         .expect("restore v13");
     assert_eq!(restored.library_id, original_library_id);
-    assert_eq!(restored.library_schema_version, 15);
+    assert_eq!(restored.library_schema_version, 16);
     assert!(
         restored
             .warnings
             .iter()
-            .any(|warning| warning.contains("migrated from v13 to v15")),
+            .any(|warning| warning.contains("migrated from v13 to v16")),
         "{restored:?}"
     );
     {
@@ -2060,7 +2073,7 @@ fn backup_restore_migrates_v13_backup_and_cleans_failed_migration() {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         let policy: String = db
             .query_row(
                 "SELECT value FROM settings WHERE key = 'approval_policy'",
@@ -2079,7 +2092,7 @@ fn backup_restore_migrates_v13_backup_and_cleans_failed_migration() {
         assert_eq!(restored_asset, 1);
         let meta: Value =
             serde_json::from_slice(&fs::read(target.join("library.json")).unwrap()).unwrap();
-        assert_eq!(meta["schema_version"], json!(15));
+        assert_eq!(meta["schema_version"], json!(16));
     }
     let runtime3 = control.tmp_path("runtime-v13");
     let log3 = control.tmp_path("core-v13.log");
@@ -2180,13 +2193,13 @@ fn schema_v13_to_v15_migration_failure_rolls_back_and_retry_succeeds() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(backups.len(), 1);
-    assert!(backups[0].starts_with("migration-v13-to-v15-"));
+    assert!(backups[0].starts_with("migration-v13-to-v16-"));
     drop(proc);
 
     // Retrying succeeds and creates a fresh pre-migration backup.
     let (proc2, mut admin) = CoreProc::start_env(&library, &runtime, &log, &[]);
     let info = admin.server_info().expect("info");
-    assert_eq!(info.library_schema_version, 15);
+    assert_eq!(info.library_schema_version, 16);
     let backups: Vec<String> = fs::read_dir(library.join("backups"))
         .expect("backups")
         .flatten()
@@ -2197,7 +2210,7 @@ fn schema_v13_to_v15_migration_failure_rolls_back_and_retry_succeeds() {
     assert!(
         backups
             .iter()
-            .all(|name| name.starts_with("migration-v13-to-v15-"))
+            .all(|name| name.starts_with("migration-v13-to-v16-"))
     );
     let asset = admin
         .assets_get(&AssetsGetParams {
@@ -2257,6 +2270,10 @@ fn maintenance_rebuild_index_search_and_all_scope() {
                 cost_cents_per_call: 0,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -2611,7 +2628,7 @@ fn jobs_diagnose_findings_limits_and_read_only() {
         .admin
         .admin_jobs_diagnose(&DiagnoseJobsParams::default())
         .expect("clean diagnose");
-    assert_eq!(clean.server.library_schema_version, 15, "{clean:?}");
+    assert_eq!(clean.server.library_schema_version, 16, "{clean:?}");
     assert!(!clean.server.derived_paused);
     assert!(!clean.server.index_paused);
     assert_eq!(
@@ -3546,10 +3563,10 @@ fn migration_committed_catalog_with_stale_library_meta_restarts() {
     );
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        15
+        16
     );
     let meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
-    assert_eq!(meta["schema_version"], json!(15));
+    assert_eq!(meta["schema_version"], json!(16));
     let asset = admin
         .assets_get(&AssetsGetParams {
             items: vec![AssetGetRequest {
@@ -3567,4 +3584,106 @@ fn migration_committed_catalog_with_stale_library_meta_restarts() {
         .expect("asset");
     assert_eq!(asset.current_version_id, version_id);
     proc.stop();
+}
+
+#[test]
+fn backup_verify_and_restore_reject_missing_v16_schema_objects() {
+    let mut ws = Workspace::start();
+    let (_asset, version) = ws.import_sample(SampleCode::A);
+    ws.wait_derived_ready(std::slice::from_ref(&version));
+    let source = ws.tmp_path("backup-missing-v16").join("source");
+    let info = ws.backup(&source, None);
+    let backup_path = PathBuf::from(&info.path);
+    let cases = [
+        (
+            "missing-heads-table",
+            "DROP TABLE analysis_index_heads;",
+            "analysis_index_heads",
+        ),
+        (
+            "missing-provider-deployment",
+            "ALTER TABLE analysis_providers DROP COLUMN deployment;",
+            "analysis_providers.deployment",
+        ),
+        (
+            "missing-provider-local-capabilities",
+            "ALTER TABLE analysis_providers DROP COLUMN local_capabilities_json;",
+            "analysis_providers.local_capabilities_json",
+        ),
+        (
+            "missing-provider-shared-space",
+            "ALTER TABLE analysis_providers DROP COLUMN shared_image_text_space;",
+            "analysis_providers.shared_image_text_space",
+        ),
+        (
+            "missing-unit-pinned",
+            "DROP INDEX idx_analysis_units_active_target;
+             DROP INDEX idx_analysis_units_queued_scope;
+             ALTER TABLE analysis_units DROP COLUMN provider_pinned;",
+            "analysis_units.provider_pinned",
+        ),
+        (
+            "missing-usage-external",
+            "ALTER TABLE analysis_usage DROP COLUMN external;",
+            "analysis_usage.external",
+        ),
+        (
+            "missing-outbound-external",
+            "ALTER TABLE analysis_outbound_log DROP COLUMN external;",
+            "analysis_outbound_log.external",
+        ),
+    ];
+    for (label, sql, expected_part) in cases {
+        let copy = ws.tmp_path("backup-missing-v16").join(label);
+        copy_dir_recursive(&backup_path, &copy);
+        {
+            let db = Connection::open(copy.join("catalog.db")).unwrap();
+            db.execute_batch(&format!("PRAGMA foreign_keys = OFF; {sql}"))
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+        rehash_manifest(&copy, |_| {});
+        let verified = ws
+            .admin
+            .admin_backup_verify(&BackupVerifyParams {
+                path: copy.to_string_lossy().into_owned(),
+            })
+            .expect("verify missing v16 object");
+        assert!(!verified.valid, "{label}: {verified:?}");
+        assert!(
+            verified.issues.iter().any(|issue| {
+                issue.code == "catalog_integrity_failed"
+                    && issue
+                        .detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.contains(expected_part))
+            }),
+            "{label}: {verified:?}"
+        );
+        let target = ws
+            .tmp_path("backup-missing-v16")
+            .join(format!("restore-{label}"));
+        let error = expect_api_error(ws.admin.admin_backup_restore(
+            &BackupRestoreParams {
+                backup_path: copy.to_string_lossy().into_owned(),
+                target_path: target.to_string_lossy().into_owned(),
+                expected_snapshot_sha256: None,
+            },
+            None,
+        ));
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{label}: {error:?}");
+        assert_eq!(error.details["field"], json!("backup_path"), "{label}");
+        assert_eq!(error.details["reason"], json!("backup_invalid"), "{label}");
+        assert!(
+            error.details["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|code| code == "catalog_integrity_failed"),
+            "{label}: {error:?}"
+        );
+        assert!(
+            !target.exists(),
+            "{label}: failed restore must not leave target"
+        );
+    }
 }

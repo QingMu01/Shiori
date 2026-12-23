@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.17 |
+| 版本 | v0.18 |
 | 日期 | 2026-12-23 |
-| 依据 | [设计书 v0.20](../DESIGN.md) · [实现与交付计划 v0.22](../IMPLEMENTATION.md) |
+| 依据 | [设计书 v0.21](../DESIGN.md) · [实现与交付计划 v0.23](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -507,6 +507,71 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 - 新增阶段 4.1 测试均使用真实临时库与真实 `shiori-core`/`shiori-cli`/`shiori-mcp` 进程；MCP/CLI 的相似检索成功路径使用本地常量视觉向量桩（不调用外部模型），排序/游标/预览与预览块在同一真实 Core 上验证。
 - 既有平台与外部验证项不变：Windows 原生运行与构建、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制、原生桌面 GUI 交互与真实外部模型供应商仍未验证，不得以本地 Linux 自动测试结果替代；桌面端阶段 4.1 仅同步桥接白名单与薄 API 包装，未新增 UI 页面，因此未执行新的桌面手工走查。
 
+## 阶段 4.2 实测验收记录（2026-12-23）
+
+2026-12-23 在本地 Linux 完成阶段 4.2 模型切换与索引代次验证（应用版本仍为 0.2.0；Core API v0.32、MCP v0.23、设计书 v0.21、实现与交付计划 v0.23；库 schema 从 v15 单次迁移至 v16，新增部署局部性/固定目标/外部用量列、`analysis_index_heads` 与重建分析唯一索引；MCP 工具面保持 19 个工具与档位 11/13/19）：
+
+### 范围
+
+- **Core / API / 契约（上一轮实现，本轮复核）**：外部/本地/混合部署与任务局部性；本地任务免外调授权但保留启用/策略/窗口/完整派生暂停/预算/并发/提供方就绪约束，用量与出域日志记录 `external` 标志；`space_id` 确定性派生与索引头/代次/回滚；`admin.analysis.capabilities`、`admin.analysis.switch.preview/submit/activate/rollback`、`admin.analysis.index.status` 与 `admin.analysis.index.compare`；固定目标单元调度隔离、`provider_changed`、取消/恢复/重试；提供方身份变更同步活跃索引头；检索按活跃索引头空间加载并报告可选代次/空间字段；冻结样本比较指标、差值、计费与审计且不切换索引头。详见 Core API v0.32 §7.6、§8.14、§8.20–§8.23、§8.51–§8.55 与设计书 v0.21 §10。
+- **CLI**：
+  - 扩展现有 `shiori analysis provider set`：新增 `--deployment external|local|hybrid`（默认 `external`）、可重复/逗号分隔 `--local-capability <TaskKind>` 与 `--shared-image-text-space`；`provider set`/`list` 文本输出追加部署、本地能力与共享空间字段，既有参数与行为兼容；校验错误沿用 Core 的 `invalid_request`/`invalid_value` 与非零退出。
+  - 新增 `shiori analysis capabilities [--json]`：展示提供方部署、本地/外部任务划分、空间与维度、活跃任务解析（提供方状态、局部性、外调要求、活跃索引头代次/空间）、活跃索引头与覆盖摘要；`--json` 输出 `AnalysisCapabilitiesResult`。
+  - 新增 `shiori analysis switch preview|submit|activate|rollback`：
+    - `preview`/`submit` 以 `--targets <JSON_OR_FILE>` 接受目标数组或 `{targets:[...]}`，范围选项沿用批次命令（`--asset-id`、`--asset-class`、`--collection-id`/`--collection`、`--retry-failed`），`submit` 支持 `--idempotency-key`；JSON 输出完整结果，文本输出目标和汇总（job id、单元数、复用数、预计调用/费用、外部/本地调用、等待原因与排除项）。
+    - `activate`/`rollback` 支持 `--task-kind`、`--provider-id`（仅激活）、`--expected-generation`、`--allow-partial`（仅激活）与 `--idempotency-key`；文本输出头部视图或策略回退结果。
+  - 新增 `shiori analysis index status [--task-kind KIND] [--json]`：输出四类任务的活跃/上一代索引头、构建任务进度、两代覆盖、提供方空间（共享空间任务并集、维度一致性、当前/上一代标记、覆盖与全预算日用量费用、外部/本地调用与费用）以及当日外部/本地用量汇总。
+  - 新增 `shiori analysis index compare --task-kind KIND (--provider-ids ID,ID | --from SELECTOR --to SELECTOR) --samples <JSON_OR_FILE> [--limit N] [--json]`：`SELECTOR` 支持 `provider:<id>`、`generation:<N>`、`head:active|previous` 或 JSON/文件形式的 `AnalysisCompareSelector`；样本文件为数组或 `{samples:[...]}`；文本输出两空间、样本哈希、两侧指标、差值与说明；错误保持非零退出与稳定原因。
+- **MCP**：本轮不改工具面与 schema（仍 19 个工具、档位 11/13/19）；`docs/contracts/mcp.md` v0.23 仅维持对 Core API v0.32 与设计书 v0.21/实现计划 v0.23 的引用一致，`check-versions` 通过。
+- **桌面端**：本轮未同步 `admin.analysis.*` 新方法到桌面桥接白名单或界面（按任务以 CLI/Core 验收为准，不做大 UI）；未来模型切换界面接入时再扩展 `apps/desktop/src/core/methods.ts`、`src-tauri/src/lib.rs` 与 `api.ts`。
+- **文档与验收**：新增 `crates/shiori-cli/tests/phase4_2.rs`；更新本记录、`docs/IMPLEMENTATION.md`（v0.23 同版本补充）、`AGENTS.md` 与 `README.md` 的阶段 4.2 状态；`scripts/check-versions.mjs`、`packaging/release/INSTALL.md`、`docs/release/v1.md` 的工具面/版本语义不变。
+
+### 关键测试证据
+
+- **Core `phase4_2`（18 项，`crates/shiori-core/tests/phase4_2.rs`）**：
+  1. `provider_deployment_validation_and_locality_usage`：混合缺本地能力/本地能力非子集/本地与外部声明本地能力/共享空间缺双向量能力的校验；本地任务 `outbound_authorized=false` 可执行且零外部调用。
+  2. `local_selection_and_mixed_search_survive_external_outage`：本地与混合任务局部性、检索在外部提供方不可用时降级。
+  3. `switch_preview_submit_activate_rollback_and_spaces`：切换预演/提交/幂等复用与同键异参冲突、固定单元落库、部分覆盖阻止激活与 `allow_partial`、首次激活回退策略、再次激活形成两代头部、两代覆盖/空间用量与权威指纹不变、回滚交换代次。
+  4. `scheduled_window_mid_switch_partial_coverage_costs_and_resume`：定时窗口中途切换、部分覆盖、费用与续跑。
+  5. `frozen_sample_compare_metrics_billing_audit_and_head_unchanged`：冻结样本指标/差值/查询向量计费与审计、活跃索引头不变。
+  6. `switch_interrupted_recovery_retry_failed_and_old_head`：切换批次中断恢复、`retry_failed` 与旧索引头查询。
+  7. `switch_provider_failure_timeout_and_identity_change`：提供方失败/超时/身份变化与 `provider_changed` 隔离。
+  8. `switch_cancel_queued_and_running_pinned_work`：排队取消跳过固定单元、执行中取消协作停止并保留在途结果、取消后恢复重建与旧头不变。
+  9. `provider_identity_update_synchronizes_active_head_and_degrades_explicitly`：提供方身份更新同步活跃索引头并显式降级。
+  10. `local_provider_recheck_recomputes_locality_and_outbound_logging`：准备延迟期间本地提供方改为外部且未授权，复核拒绝外发、等待原因与用量 `external` 一致，授权后外部调用标志正确。
+  11. `search_notes_report_each_modality_head_degradation`：禁用/删除单一模态索引头提供方时按模态输出 `provider_disabled`/`provider_missing` 说明，词法结果保持可用。
+  12. `index_status_expands_shared_image_text_space_tasks_and_usage`：共享图文空间仅存文本向量时仍列出双任务、维度、覆盖、活跃标记与外部用量并集。
+  13. `retry_failed_creates_new_unit_when_cancelled_target_changed`：取消后提供方身份或输入摘要变化再 `retry_failed` 新建当前目标单元并保留旧跳过行。
+  14. `queued_retarget_matches_provider_identity_when_providers_coexist`：多提供方排队共存时普通批次按身份原地更新，不误改或冲突其他身份队列。
+  15. `pinned_missing_provider_reports_provider_missing_wait_reason`：固定单元目标提供方缺失时优先报告 `provider_missing` 而非错误的外发授权等待。
+  16. `search_retries_when_head_changes_during_query_call`：检索查询向量调用期间索引头身份/代次变化触发快照复核重试。
+  17. `compare_retries_when_head_identity_changes_during_query_call`：冻结样本比较期间索引头身份变化触发快照复核重试并显式说明 `provider_changed`。
+  18. `schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults`：v15→v16 迁移保留既有 provider/unit/usage/outbound 行并填充 `external=1` 与 `provider_pinned=0` 默认值。
+- **CLI `phase4_2`（4 项，`crates/shiori-cli/tests/phase4_2.rs`）**：均使用真实临时 Core、真实 `shiori`/`shiori-core` 二进制与本地 HTTP 提供方桩（不调用真实模型）。
+  1. `cli_provider_deployment_validation_and_capabilities`：`provider set` 的混合/本地/共享空间校验错误（非零退出与稳定原因），外部/本地/混合/共享/禁用提供方的 `analysis capabilities` JSON 与文本输出（部署、局部/外部任务、共享空间、默认策略解析的局部性与状态），本地目标预演 `local_calls=1/external_calls=0`（`outbound_authorized=false`），禁用提供方预演 `restricted_units=1/wait_reason=provider_disabled/零预计调用`。
+  2. `cli_switch_preview_submit_activate_rollback_and_index_status`：基线批次、能力查询、切换预演（JSON 文件与未知资产排除）、提交与幂等重放/同键异参冲突、固定目标批次成功、首次激活与回退策略、两代头部（stub-b → stub-a）的 `index status` 两代覆盖/空间费用/外部调用、文本输出、回滚交换代次与过时代次冲突。
+  3. `cli_switch_cancel_skips_queued_units_and_keeps_head_unset`：阻塞提供方桩使切换批次处于执行中，`job cancel` 返回 `cancel_requested`，释放后在途单元结算、排队单元跳过未派发（仅 1 次调用），任务终态 `cancelled`、索引头未建立、空间覆盖 1 且用量/费用仅 1，重复取消幂等 `already_cancelled`。
+  4. `cli_index_compare_frozen_samples_and_errors`：冻结样本比较（`--provider-ids empty,good` 与 `--from provider:empty --to provider:good` 文本输出）、空空间与已构建空间指标/差值/硬约束违规/费用（`provider_calls=3`、`cost_cents=9`）、查询向量桩调用与用量记账、活跃索引头与策略不变；选择器数量/互斥、无活跃头 `conflict/no_index_head`、非法任务 `invalid_request/invalid_value`、非法样本等错误非零退出。
+
+### 自动验证结果
+
+| 项目 | 命令 | 实际结果 |
+|---|---|---|
+| 版本/契约/工具面/schema 对齐 | `node scripts/check-versions.mjs --json` | `ok: true`，37 项检查全部通过；应用版本 0.2.0；Core API v0.32、MCP v0.23、设计书 v0.21、实现计划 v0.23、本记录 v0.18；库 schema v16；MCP 工具 19 个（11/13/19） |
+| 格式检查 | `cargo fmt --all -- --check` | 通过（退出码 0） |
+| 静态检查 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过（退出码 0，无警告） |
+| 全量 workspace 测试 | `cargo test --workspace --locked` | 通过：410 项，0 失败（`shiori-api` 29；`shiori-cli` 24（单元 1；`analysis` 2、`approval` 1、`content` 4、`delivery` 1、`import_preview` 1、`lifecycle` 1、`metadata_admin` 1、`ops` 4、`phase4_1` 3、`phase4_2` 4、`search` 1）；`shiori-core` 259（单元 16；`analysis` 37、`approvals` 9、`content_stage3` 19、`export_delivery` 11、`frame_modes` 9、`hybrid_search` 17、`import_preview` 12、`metadata_stage2` 8、`ops` 18、`phase4_1` 15、`phase4_2` 18、`runtime` 10、`samples` 5、`search` 13、`search_1_3c_regression` 7、`semantic_long` 2、`storage` 33）；`shiori-desktop` 46；`shiori-mcp` 52（单元 1；`approval_tools` 1、`content_tools` 8、`end_to_end` 2、`export_tools` 1、`http_transport` 11、`library_autostart` 7、`metadata_tools` 5、`phase4_1` 3、`stdio` 5、`tools` 8））；doc-tests 0 |
+| 阶段 4.2 Core 测试 | `cargo test -p shiori-core --test phase4_2 --locked` | 18 项通过（见上；使用真实临时库与本地提供方桩） |
+| 阶段 4.2 备份 v16 校验 | `cargo test -p shiori-core --test ops --locked backup_verify_and_restore_reject_missing_v16_schema_objects` | 通过（缺失 `analysis_index_heads` 或任一 v16 新列时 verify 报 `catalog_integrity_failed`，restore 以 `backup_invalid` 拒绝且不创建目标） |
+| 阶段 4.2 CLI 测试 | `cargo test -p shiori-cli --test phase4_2 --locked` | 4 项通过（见上；覆盖 provider set/capabilities、切换预演/提交/激活/回滚/两代覆盖/费用、取消批次、冻结样本比较与错误路径） |
+| 既有 CLI 回归 | `cargo test -p shiori-cli --locked` | 24 项通过，0 失败（既有 `analysis` 等断言在 DTO 扩展后保持通过） |
+
+### 实测命令与待验证项
+
+- 本地复现命令：`cargo test -p shiori-core --test phase4_2 --locked`、`cargo test -p shiori-cli --test phase4_2 --locked`、`cargo test --workspace --locked`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`node scripts/check-versions.mjs --json`。CLI 典型流程：`shiori analysis provider set ... --deployment local --json` → `shiori analysis capabilities --json` → `shiori analysis switch preview/submit --targets <file>` → `shiori analysis switch activate --task-kind text_embedding --provider-id <id> --expected-generation N --json` → `shiori analysis index status --task-kind text_embedding --json` → `shiori analysis index compare --task-kind text_embedding --provider-ids a,b --samples <file> --json` → `shiori analysis switch rollback ...`.
+- 已验证：本地/外部/混合部署校验与局部性、策略与显式索引头解析、切换预演/固定目标批次/激活/回滚（含首次回退策略与两代交换）、两代覆盖/费用/外部与本地调用、取消（排队与执行中在途结果保留）、冻结样本比较及计费/不切头、CLI 幂等与稳定错误退出；测试均使用本地 HTTP 桩，不触达真实外部模型。
+- 未验证：真实外部模型供应商/本地模型运行时，Windows 原生运行与构建、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制与真实桌面 GUI 交互仍沿用既有未验证项（见[发布记录](../release/v1.md)）；本轮未改桌面端桥接与 UI，也未新增桌面手工走查或模型切换界面验收。
+
 ## 发布检查
 
 在仓库根目录运行现有构建命令。Linux 与 Windows 分别执行，记录 runner、工具链版本、实际执行的测试数和失败项。
@@ -545,6 +610,7 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.18 | 2026-12-23 | 阶段 4.2 实测验收记录：Core `phase4_2` 18 项、Core `ops` 备份 v16 校验 1 项与 CLI `phase4_2` 4 项（提供方部署局部性/能力矩阵、切换预演/提交/激活/回滚、两代覆盖/费用、取消批次、冻结样本比较与错误路径）；新增/扩展 CLI `provider set`、`analysis capabilities`、`analysis switch`、`analysis index` 命令；workspace 410 项、版本检查 37 项、fmt/clippy 通过；MCP 工具面保持 19/11/13/19，桌面端新方法桥接未改；同步设计书 v0.21、实现计划 v0.23、Core API v0.32；库 schema v16；未验证项沿用。 |
 | v0.17 | 2026-12-23 | 阶段 4.1 实测验收记录：新增阶段 4.1 Core/CLI/MCP 测试证据（Core `phase4_1` 15 项、CLI `phase4_1` 3 项、MCP `phase4_1` 3 项，全部 workspace 387 项、前端 133 项与构建、桌面 Rust 46 项、版本检查 37 项、fmt/clippy）、MCP 能力矩阵新增 4 个只读工具与档位 11/13/19、候选引用模式与桌面白名单同步说明、待验证项；同步设计书 v0.20、实现计划 v0.22、Core API v0.31、MCP v0.23；库 schema v15。 |
 | v0.16 | 2026-12-22 | 只读直接导出验收：`export_assets`/`assets.export` 归为只读能力并直接指定库外绝对目标目录，移除输出根登记/授权/会话输出范围及输出根审批动作，桌面移除输出根管理与导出目录授权；更新 MCP 档位工具数为 7/9/15、能力矩阵、设计覆盖引用与 0.2.0 验收记录（版本检查 37 项、前端 132 项、workspace 364 项、桌面 Rust 46 项）；同步设计书 v0.19、实现计划 v0.21、Core API v0.30、MCP v0.22；库 schema 仍为 v14。 |
 | v0.15 | 2026-12-22 | 补充 MCP 库目录优先启动（`SHIORI_LIBRARY_DIR`/`--library` 自动启动/复用 Core、库身份核对、资源读取拒绝、固定 token 跨库、缓存仅在核验后写入、自定义运行时覆盖，以及桌面 stdio 配置按需附带 `SHIORI_RUNTIME_DIR`）的范围、测试结果与复核后修复；自动验证更新为版本检查 37 项、前端 136 项与构建、workspace 365 项、桌面 Rust 46 项、fmt/clippy、Tauri debug 构建；同步设计书 v0.18、实现计划 v0.20、Core API v0.29、MCP v0.21；库 schema 仍为 v14。 |

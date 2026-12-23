@@ -150,6 +150,10 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.analysis.policy.list"
         | "admin.analysis.batch.preview"
         | "admin.analysis.usage"
+        | "admin.analysis.capabilities"
+        | "admin.analysis.switch.preview"
+        | "admin.analysis.index.status"
+        | "admin.analysis.index.compare"
         | "admin.field_policy.get"
         | "admin.field_policy.list"
         | "admin.tag_promotion.get"
@@ -188,6 +192,9 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.analysis.settings.set"
         | "admin.analysis.policy.set"
         | "admin.analysis.batch.submit"
+        | "admin.analysis.switch.submit"
+        | "admin.analysis.switch.activate"
+        | "admin.analysis.switch.rollback"
         | "admin.field_policy.set"
         | "admin.tag_promotion.set"
         | "admin.tag_promotion.revert"
@@ -280,6 +287,13 @@ pub const ALL_METHOD_NAMES: &[&str] = &[
     "admin.analysis.batch.preview",
     "admin.analysis.batch.submit",
     "admin.analysis.usage",
+    "admin.analysis.capabilities",
+    "admin.analysis.switch.preview",
+    "admin.analysis.switch.submit",
+    "admin.analysis.switch.activate",
+    "admin.analysis.switch.rollback",
+    "admin.analysis.index.status",
+    "admin.analysis.index.compare",
     "admin.field_policy.get",
     "admin.field_policy.list",
     "admin.field_policy.set",

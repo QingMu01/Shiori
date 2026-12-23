@@ -8,8 +8,13 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use shiori_api::{
     AddImportRootParams, AdminServerInfo, AnalysisBatchByClassParams, AnalysisBatchParams,
-    AnalysisBatchPreviewResult, AnalysisBatchSubmitResult, AnalysisCoverageParams,
-    AnalysisCoverageResult, AnalysisPolicy, AnalysisPolicyListResult, AnalysisProviderKind,
+    AnalysisBatchPreviewResult, AnalysisBatchSubmitResult, AnalysisCapabilitiesParams,
+    AnalysisCapabilitiesResult, AnalysisCompareParams, AnalysisCompareSample,
+    AnalysisCompareSelector, AnalysisCoverageParams, AnalysisCoverageResult, AnalysisHeadSelector,
+    AnalysisIndexStatusParams, AnalysisIndexStatusResult, AnalysisPolicy, AnalysisPolicyListResult,
+    AnalysisProviderDeployment, AnalysisProviderKind, AnalysisSwitchActivateParams,
+    AnalysisSwitchParams, AnalysisSwitchPreviewResult, AnalysisSwitchRollbackParams,
+    AnalysisSwitchRollbackResult, AnalysisSwitchSubmitResult, AnalysisSwitchTarget,
     AnalysisTrigger, AnalysisUsageParams, AnalysisUsageResult, AnalysisWindow, ApiClient,
     ApprovalDecideParams, ApprovalDecision, ApprovalExecuteParams, ApprovalGetParams,
     ApprovalListParams, ApprovalPolicy, ApprovalPolicySetParams, ApprovalRequestParams,
@@ -30,8 +35,8 @@ use shiori_api::{
     FrameStructureCandidateSource, FrameStructureDiff, FrameStructureMode, FrameStructureSpec,
     FrameStructureSummary, GetAnalysisPolicyParams, GetFieldPolicyParams, GetJobParams,
     ImportCommitParams, ImportCommitResult, ImportManifest, ImportPlanParams, ImportPlanResult,
-    ImportPreviewOptions, IssueSessionParams, JobCancelResult, JobDiagnoseResult, JobKind,
-    JobResult, JobStatus, JobView, JobsListParams, JobsListResult, LifecycleBatchParams,
+    ImportPreviewOptions, IndexHeadView, IssueSessionParams, JobCancelResult, JobDiagnoseResult,
+    JobKind, JobResult, JobStatus, JobView, JobsListParams, JobsListResult, LifecycleBatchParams,
     LifecycleBatchResult, LifecycleItemRequest, LifecycleItemStatus, LifecycleState,
     ListUploadSessionsParams, MachineSuggestions, MetadataUpdateMode, MoveAssetItem,
     MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult, Placement, PlannedVersion,
@@ -1165,32 +1170,153 @@ enum AnalysisCommands {
         #[arg(long, value_name = "YYYY-MM-DD")]
         day: Option<String>,
     },
+    /// Show provider locality, active index heads and coverage summary
+    Capabilities,
+    /// Preview, submit, activate or roll back model index switches
+    Switch {
+        #[command(subcommand)]
+        command: AnalysisSwitchCommands,
+    },
+    /// Inspect index heads, spaces and usage or compare frozen samples
+    Index {
+        #[command(subcommand)]
+        command: AnalysisIndexCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnalysisSwitchCommands {
+    /// Preview a switch build without writing or calling providers
+    Preview {
+        /// JSON array or file with [{task_kind, provider_id}]
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        targets: String,
+        #[arg(long = "asset-id", value_delimiter = ',')]
+        asset_ids: Vec<String>,
+        #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence")]
+        asset_class: Option<AssetClass>,
+        #[arg(long = "collection-id", alias = "collection", conflicts_with_all = ["asset_ids", "asset_class"])]
+        collection_id: Option<String>,
+        #[arg(long)]
+        retry_failed: bool,
+    },
+    /// Submit fixed-provider switch build jobs
+    Submit {
+        /// JSON array or file with [{task_kind, provider_id}]
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        targets: String,
+        #[arg(long = "asset-id", value_delimiter = ',')]
+        asset_ids: Vec<String>,
+        #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence")]
+        asset_class: Option<AssetClass>,
+        #[arg(long = "collection-id", alias = "collection", conflicts_with_all = ["asset_ids", "asset_class"])]
+        collection_id: Option<String>,
+        #[arg(long)]
+        retry_failed: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Activate a built provider space for the query index head
+    Activate {
+        #[arg(
+            long,
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+        )]
+        task_kind: String,
+        #[arg(long)]
+        provider_id: String,
+        #[arg(long)]
+        expected_generation: Option<u32>,
+        #[arg(long)]
+        allow_partial: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Roll back the active index head to the previous generation or policy
+    Rollback {
+        #[arg(
+            long,
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+        )]
+        task_kind: String,
+        #[arg(long)]
+        expected_generation: Option<u32>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnalysisIndexCommands {
+    /// Show index heads, provider spaces, coverage, usage and today's spend
+    Status {
+        #[arg(
+            long,
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+        )]
+        task_kind: Option<String>,
+    },
+    /// Compare frozen samples across two provider spaces without switching heads
+    Compare {
+        #[arg(long, value_name = "text_embedding|visual_embedding")]
+        task_kind: String,
+        /// Two comma-separated provider IDs (from,to); alternative to --from/--to
+        #[arg(long = "provider-ids", value_delimiter = ',', value_name = "ID,ID")]
+        provider_ids: Vec<String>,
+        /// Selector: provider:<id>, generation:<N>, head:active|previous, or JSON/file
+        #[arg(long, value_name = "SELECTOR")]
+        from: Option<String>,
+        /// Selector: provider:<id>, generation:<N>, head:active|previous, or JSON/file
+        #[arg(long, value_name = "SELECTOR")]
+        to: Option<String>,
+        /// JSON array or file with [{query, expected_asset_ids?, filters?, ...}]
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        samples: String,
+        #[arg(long, value_name = "1..50")]
+        limit: Option<u32>,
+    },
+}
+
+#[derive(clap::Args)]
+struct AnalysisProviderSetArgs {
+    #[arg(long)]
+    provider_id: String,
+    #[arg(long, default_value = "http_json")]
+    kind: String,
+    #[arg(long)]
+    endpoint: String,
+    #[arg(long)]
+    model: String,
+    #[arg(long)]
+    version: String,
+    /// Comma-separated tasks. Add multimodal_rerank to visual_embedding to score search frames.
+    #[arg(long, value_delimiter = ',')]
+    capabilities: Vec<String>,
+    #[arg(long)]
+    cost_cents_per_call: u64,
+    #[arg(long)]
+    api_key_env: Option<String>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_name = "true|false")]
+    enabled: Option<bool>,
+    /// Where the provider runs: external (default), local, or hybrid
+    #[arg(long, default_value = "external", value_name = "external|local|hybrid")]
+    deployment: String,
+    /// Tasks executed locally for hybrid providers (repeatable/comma-separated)
+    #[arg(
+        long = "local-capability",
+        value_delimiter = ',',
+        value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+    )]
+    local_capabilities: Vec<String>,
+    /// Text and visual embeddings of this provider share one vector space
+    #[arg(long)]
+    shared_image_text_space: bool,
 }
 
 #[derive(Subcommand)]
 enum AnalysisProviderCommands {
     /// Add or update a provider (API key comes from an environment variable name)
-    Set {
-        #[arg(long)]
-        provider_id: String,
-        #[arg(long, default_value = "http_json")]
-        kind: String,
-        #[arg(long)]
-        endpoint: String,
-        #[arg(long)]
-        model: String,
-        #[arg(long)]
-        version: String,
-        /// Comma-separated tasks. Add multimodal_rerank to visual_embedding to score search frames.
-        #[arg(long, value_delimiter = ',')]
-        capabilities: Vec<String>,
-        #[arg(long)]
-        cost_cents_per_call: u64,
-        #[arg(long)]
-        api_key_env: Option<String>,
-        #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_name = "true|false")]
-        enabled: Option<bool>,
-    },
+    Set(Box<AnalysisProviderSetArgs>),
     /// List configured providers (never returns secret values)
     List,
     /// Remove a provider while keeping existing derived results
@@ -3163,6 +3289,17 @@ fn parse_provider_kind(value: &str) -> Result<AnalysisProviderKind, CliError> {
     }
 }
 
+fn parse_deployment(value: &str) -> Result<AnalysisProviderDeployment, CliError> {
+    match value {
+        "external" => Ok(AnalysisProviderDeployment::External),
+        "local" => Ok(AnalysisProviderDeployment::Local),
+        "hybrid" => Ok(AnalysisProviderDeployment::Hybrid),
+        other => Err(CliError::new(format!(
+            "unknown deployment `{other}`; expected external, local or hybrid"
+        ))),
+    }
+}
+
 fn parse_trigger(value: &str) -> Result<AnalysisTrigger, CliError> {
     match value {
         "auto" => Ok(AnalysisTrigger::Auto),
@@ -3383,23 +3520,31 @@ fn cmd_analysis(
     let mut client = admin_client(runtime_dir)?;
     match command {
         AnalysisCommands::Provider { command } => match command {
-            AnalysisProviderCommands::Set {
-                provider_id,
-                kind,
-                endpoint,
-                model,
-                version,
-                capabilities,
-                cost_cents_per_call,
-                api_key_env,
-                enabled,
-            } => {
+            AnalysisProviderCommands::Set(args) => {
+                let AnalysisProviderSetArgs {
+                    provider_id,
+                    kind,
+                    endpoint,
+                    model,
+                    version,
+                    capabilities,
+                    cost_cents_per_call,
+                    api_key_env,
+                    enabled,
+                    deployment,
+                    local_capabilities,
+                    shared_image_text_space,
+                } = *args;
                 let capabilities = capabilities
                     .iter()
                     .map(|value| match value.as_str() {
                         "multimodal_rerank" => Ok(TaskKind::MultimodalRerank),
                         _ => parse_task_kind_arg(value),
                     })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let local_capabilities = local_capabilities
+                    .iter()
+                    .map(|value| parse_task_kind_arg(value))
                     .collect::<Result<Vec<_>, _>>()?;
                 let params = SetAnalysisProviderParams {
                     provider_id,
@@ -3411,6 +3556,9 @@ fn cmd_analysis(
                     cost_cents_per_call,
                     api_key_env,
                     enabled,
+                    deployment: parse_deployment(&deployment)?,
+                    local_capabilities,
+                    shared_image_text_space,
                 };
                 let result = client
                     .analysis_provider_set(&params, None)
@@ -3420,14 +3568,28 @@ fn cmd_analysis(
                         .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
                     print_json(&value)?;
                 } else {
+                    let local = if result.provider.local_capabilities.is_empty() {
+                        "-".to_string()
+                    } else {
+                        result
+                            .provider
+                            .local_capabilities
+                            .iter()
+                            .map(|task| task.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
                     println!(
-                        "Provider {} configured: {} {}@{} enabled={} cost={}c",
+                        "Provider {} configured: {} {}@{} enabled={} cost={}c deployment={} local_capabilities={} shared_image_text_space={}",
                         result.provider.provider_id,
                         result.provider.kind.as_str(),
                         result.provider.model,
                         result.provider.version,
                         result.provider.enabled,
-                        result.provider.cost_cents_per_call
+                        result.provider.cost_cents_per_call,
+                        result.provider.deployment.as_str(),
+                        local,
+                        result.provider.shared_image_text_space
                     );
                 }
                 Ok(())
@@ -3450,8 +3612,18 @@ fn cmd_analysis(
                             .map(|capability| capability.as_str())
                             .collect::<Vec<_>>()
                             .join(",");
+                        let local = if provider.local_capabilities.is_empty() {
+                            "-".to_string()
+                        } else {
+                            provider
+                                .local_capabilities
+                                .iter()
+                                .map(|task| task.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        };
                         println!(
-                            "{} kind={} {}@{} capabilities={} cost={}c enabled={} api_key_env={}",
+                            "{} kind={} {}@{} capabilities={} cost={}c enabled={} api_key_env={} deployment={} local_capabilities={} shared_image_text_space={}",
                             provider.provider_id,
                             provider.kind.as_str(),
                             provider.model,
@@ -3459,7 +3631,10 @@ fn cmd_analysis(
                             capabilities,
                             provider.cost_cents_per_call,
                             provider.enabled,
-                            provider.api_key_env.as_deref().unwrap_or("-")
+                            provider.api_key_env.as_deref().unwrap_or("-"),
+                            provider.deployment.as_str(),
+                            local,
+                            provider.shared_image_text_space
                         );
                     }
                 }
@@ -3845,6 +4020,558 @@ fn cmd_analysis(
             }
             Ok(())
         }
+        AnalysisCommands::Capabilities => {
+            let result: AnalysisCapabilitiesResult = client
+                .analysis_capabilities(&AnalysisCapabilitiesParams {})
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_analysis_capabilities_human(&result);
+            }
+            Ok(())
+        }
+        AnalysisCommands::Switch { command } => match command {
+            AnalysisSwitchCommands::Preview {
+                targets,
+                asset_ids,
+                asset_class,
+                collection_id,
+                retry_failed,
+            } => {
+                let params = AnalysisSwitchParams {
+                    targets: parse_switch_targets(&targets)?,
+                    asset_ids: (!asset_ids.is_empty()).then_some(asset_ids),
+                    asset_class,
+                    collection_id,
+                    retry_failed: Some(retry_failed),
+                };
+                let result: AnalysisSwitchPreviewResult =
+                    client
+                        .analysis_switch_preview(&params)
+                        .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&result)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    print_switch_preview_human(&result);
+                }
+                Ok(())
+            }
+            AnalysisSwitchCommands::Submit {
+                targets,
+                asset_ids,
+                asset_class,
+                collection_id,
+                retry_failed,
+                idempotency_key,
+            } => {
+                let params = AnalysisSwitchParams {
+                    targets: parse_switch_targets(&targets)?,
+                    asset_ids: (!asset_ids.is_empty()).then_some(asset_ids),
+                    asset_class,
+                    collection_id,
+                    retry_failed: Some(retry_failed),
+                };
+                let result: AnalysisSwitchSubmitResult = client
+                    .analysis_switch_submit(&params, idempotency_key.as_deref())
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&result)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    for target in &result.targets {
+                        let submit = &target.submit;
+                        println!(
+                            "Switch build queued: job={} task={} provider={} model={}@{} space_id={} status={} units={} reused={} estimated={}c",
+                            submit.job_id,
+                            target.task_kind.as_str(),
+                            target.provider_id,
+                            target.model,
+                            target.model_version,
+                            target.space_id,
+                            submit.status.as_str(),
+                            submit.unit_count,
+                            submit.reused_count,
+                            submit.estimated_cost_cents
+                        );
+                    }
+                }
+                Ok(())
+            }
+            AnalysisSwitchCommands::Activate {
+                task_kind,
+                provider_id,
+                expected_generation,
+                allow_partial,
+                idempotency_key,
+            } => {
+                let params = AnalysisSwitchActivateParams {
+                    task_kind: parse_task_kind_arg(&task_kind)?,
+                    provider_id,
+                    expected_generation,
+                    allow_partial: allow_partial.then_some(true),
+                };
+                let result: IndexHeadView = client
+                    .analysis_switch_activate(&params, idempotency_key.as_deref())
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&result)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    print_index_head_human("Head", &result);
+                }
+                Ok(())
+            }
+            AnalysisSwitchCommands::Rollback {
+                task_kind,
+                expected_generation,
+                idempotency_key,
+            } => {
+                let params = AnalysisSwitchRollbackParams {
+                    task_kind: parse_task_kind_arg(&task_kind)?,
+                    expected_generation,
+                };
+                let result: AnalysisSwitchRollbackResult = client
+                    .analysis_switch_rollback(&params, idempotency_key.as_deref())
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&result)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else if let Some(head) = &result.head {
+                    print_index_head_human("Head", head);
+                } else {
+                    println!(
+                        "Rollback task={} fallback_to_policy={} (no active head)",
+                        result.task_kind.as_str(),
+                        result.fallback_to_policy
+                    );
+                }
+                Ok(())
+            }
+        },
+        AnalysisCommands::Index { command } => match command {
+            AnalysisIndexCommands::Status { task_kind } => {
+                let params = AnalysisIndexStatusParams {
+                    task_kind: task_kind.as_deref().map(parse_task_kind_arg).transpose()?,
+                };
+                let result: AnalysisIndexStatusResult = client
+                    .analysis_index_status(&params)
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&result)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    print_index_status_human(&result);
+                }
+                Ok(())
+            }
+            AnalysisIndexCommands::Compare {
+                task_kind,
+                provider_ids,
+                from,
+                to,
+                samples,
+                limit,
+            } => {
+                if !provider_ids.is_empty() && (from.is_some() || to.is_some()) {
+                    return Err(CliError::new(
+                        "--provider-ids cannot be combined with --from/--to",
+                    ));
+                }
+                let (from, to) = if !provider_ids.is_empty() {
+                    if provider_ids.len() != 2 {
+                        return Err(CliError::new(
+                            "--provider-ids requires exactly two IDs (from,to)",
+                        ));
+                    }
+                    (
+                        AnalysisCompareSelector {
+                            provider_id: Some(provider_ids[0].clone()),
+                            generation: None,
+                            head: None,
+                        },
+                        AnalysisCompareSelector {
+                            provider_id: Some(provider_ids[1].clone()),
+                            generation: None,
+                            head: None,
+                        },
+                    )
+                } else {
+                    match (from.as_deref(), to.as_deref()) {
+                        (Some(from), Some(to)) => (
+                            parse_compare_selector(from, "--from")?,
+                            parse_compare_selector(to, "--to")?,
+                        ),
+                        _ => {
+                            return Err(CliError::new(
+                                "specify --provider-ids ID,ID or both --from and --to",
+                            ));
+                        }
+                    }
+                };
+                let params = AnalysisCompareParams {
+                    task_kind: parse_task_kind_arg(&task_kind)?,
+                    from,
+                    to,
+                    samples: parse_compare_samples(&samples)?,
+                    limit,
+                };
+                let result = client
+                    .analysis_index_compare(&params)
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if json_output {
+                    let value = serde_json::to_value(&result)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    print_index_compare_human(&result);
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+fn print_index_head_human(label: &str, head: &IndexHeadView) {
+    let switch_job = head
+        .active
+        .switch_job_id
+        .as_ref()
+        .map(|job_id| format!(" switch_job_id={job_id}"))
+        .unwrap_or_default();
+    println!(
+        "{label} task={} provider={} model={}@{} generation={} space_id={} activated_at={}{}",
+        head.task_kind.as_str(),
+        head.active.provider_id,
+        head.active.model,
+        head.active.model_version,
+        head.active.generation,
+        head.active.space_id,
+        head.active.activated_at,
+        switch_job
+    );
+    if let Some(previous) = &head.previous {
+        println!(
+            "  previous provider={} model={}@{} generation={} space_id={} activated_at={}",
+            previous.provider_id,
+            previous.model,
+            previous.model_version,
+            previous.generation,
+            previous.space_id,
+            previous.activated_at
+        );
+    }
+}
+
+fn print_analysis_capabilities_human(result: &AnalysisCapabilitiesResult) {
+    for provider in &result.providers {
+        let local_tasks = provider
+            .tasks
+            .iter()
+            .filter(|task| task.locality.as_str() == "local")
+            .map(|task| task.task_kind.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let external_tasks = provider
+            .tasks
+            .iter()
+            .filter(|task| task.locality.as_str() == "external")
+            .map(|task| task.task_kind.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "Provider {} deployment={} enabled={} model={}@{} shared_image_text_space={} local_tasks=[{}] external_tasks=[{}]",
+            provider.provider_id,
+            provider.deployment.as_str(),
+            provider.enabled,
+            provider.model,
+            provider.model_version,
+            provider.shared_image_text_space,
+            local_tasks,
+            external_tasks
+        );
+        for task in &provider.tasks {
+            let dimensions = task
+                .dimensions
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            println!(
+                "  task {} locality={} requires_outbound={} space_id={} dimensions=[{}] dimension_consistent={}",
+                task.task_kind.as_str(),
+                task.locality.as_str(),
+                task.requires_outbound,
+                task.space_id.as_deref().unwrap_or("-"),
+                dimensions,
+                task.dimension_consistent
+            );
+        }
+    }
+    for task in &result.tasks {
+        let generation = task
+            .active_head_generation
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "Task {} provider_state={} provider={} model={}@{} space_id={} head_generation={} local={} requires_outbound={}",
+            task.task_kind.as_str(),
+            task.provider_state,
+            task.active_provider_id.as_deref().unwrap_or("-"),
+            task.active_model.as_deref().unwrap_or("-"),
+            task.active_model_version.as_deref().unwrap_or("-"),
+            task.active_space_id.as_deref().unwrap_or("-"),
+            generation,
+            task.local,
+            task.requires_outbound
+        );
+    }
+    for head in &result.active_heads {
+        print_index_head_human("Active head", head);
+    }
+    println!(
+        "Summary: total_active={} semantic_indexed={} text_vector_indexed={} visual_vector_indexed={}",
+        result.summary.total_active,
+        result.summary.semantic_indexed,
+        result.summary.text_vector_indexed,
+        result.summary.visual_vector_indexed
+    );
+    for coverage in &result.summary.task_coverage {
+        println!(
+            "  coverage {} covered={} partial={} waiting={} failed={} pending={} total={}",
+            coverage.task_kind.as_str(),
+            coverage.covered_assets,
+            coverage.partial_assets,
+            coverage.waiting_assets,
+            coverage.failed_assets,
+            coverage.pending_assets,
+            coverage.total_active
+        );
+    }
+}
+
+fn print_switch_preview_human(result: &AnalysisSwitchPreviewResult) {
+    for target in &result.targets {
+        let generation = target
+            .current_generation
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "Target task={} provider={} model={}@{} space_id={} current_generation={} eligible_assets={} pending_units={} reusable_units={} restricted_units={} estimated_calls={} estimated_cost_cents={} external_calls={} local_calls={} wait_reason={}",
+            target.task_kind.as_str(),
+            target.provider_id,
+            target.model,
+            target.model_version,
+            target.space_id,
+            generation,
+            target.eligible_assets,
+            target.pending_units,
+            target.reusable_units,
+            target.restricted_units,
+            target.estimated_calls,
+            target.estimated_cost_cents,
+            target.external_calls,
+            target.local_calls,
+            target.wait_reason.as_deref().unwrap_or("-")
+        );
+        for excluded in &target.excluded {
+            println!("  Excluded {} ({})", excluded.asset_id, excluded.reason);
+        }
+    }
+    println!(
+        "Summary: targets={} eligible_assets={} pending_units={} reusable_units={} restricted_units={} estimated_calls={} estimated_cost_cents={} external_calls={} local_calls={}",
+        result.summary.targets,
+        result.summary.eligible_assets,
+        result.summary.pending_units,
+        result.summary.reusable_units,
+        result.summary.restricted_units,
+        result.summary.estimated_calls,
+        result.summary.estimated_cost_cents,
+        result.summary.external_calls,
+        result.summary.local_calls
+    );
+}
+
+fn print_index_status_human(result: &AnalysisIndexStatusResult) {
+    println!(
+        "Usage today: day={} external_calls={} external_spent_cents={} local_calls={} local_spent_cents={}",
+        result.usage_today.day,
+        result.usage_today.external_calls,
+        result.usage_today.external_spent_cents,
+        result.usage_today.local_calls,
+        result.usage_today.local_spent_cents
+    );
+    for status in &result.heads {
+        match &status.head {
+            Some(head) => print_index_head_human("Head", head),
+            None => println!(
+                "Head task={} none (policy resolution)",
+                status.task_kind.as_str()
+            ),
+        }
+        if let Some(build) = &status.build_job {
+            println!(
+                "  build_job job={} status={} progress={}/{} provider={} model={}@{} space_id={}",
+                build.job_id,
+                build.status.as_str(),
+                build.progress.completed,
+                build.progress.total,
+                build.provider_id,
+                build.model,
+                build.model_version,
+                build.space_id
+            );
+        }
+        if let Some(coverage) = &status.coverage {
+            println!(
+                "  coverage total={} applicable={} covered={} partial={} pending={}",
+                coverage.total_active,
+                coverage.applicable_assets,
+                coverage.covered_assets,
+                coverage.partial_assets,
+                coverage.pending_assets
+            );
+        }
+        if let Some(coverage) = &status.previous_coverage {
+            println!(
+                "  previous_coverage total={} applicable={} covered={} partial={} pending={}",
+                coverage.total_active,
+                coverage.applicable_assets,
+                coverage.covered_assets,
+                coverage.partial_assets,
+                coverage.pending_assets
+            );
+        }
+    }
+    for space in &result.spaces {
+        let tasks = space
+            .tasks
+            .iter()
+            .map(|task| task.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let dimensions = space
+            .dimensions
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "Space {} provider={} model={}@{} tasks=[{}] shared_image_text_space={} active={} previous={} dimensions=[{}] dimension_consistent={}",
+            space.space_id,
+            space.provider_id,
+            space.model,
+            space.model_version,
+            tasks,
+            space.shared_image_text_space,
+            space.active,
+            space.previous,
+            dimensions,
+            space.dimension_consistent
+        );
+        for coverage in &space.coverage {
+            println!(
+                "  coverage {} total={} applicable={} covered={} partial={} pending={}",
+                coverage.task_kind.as_str(),
+                coverage.total_active,
+                coverage.applicable_assets,
+                coverage.covered_assets,
+                coverage.partial_assets,
+                coverage.pending_assets
+            );
+        }
+        let usage = &space.usage;
+        println!(
+            "  usage calls={} succeeded={} failed={} unknown={} reserved={} cost_cents={} external_calls={} local_calls={} external_cost_cents={} local_cost_cents={}",
+            usage.total_calls,
+            usage.succeeded_calls,
+            usage.failed_calls,
+            usage.unknown_calls,
+            usage.reserved_calls,
+            usage.cost_cents,
+            usage.external_calls,
+            usage.local_calls,
+            usage.external_cost_cents,
+            usage.local_cost_cents
+        );
+    }
+}
+
+fn format_metric(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.4}"))
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn print_index_compare_human(result: &shiori_api::AnalysisIndexCompareResult) {
+    let from_generation = result
+        .from
+        .generation
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let to_generation = result
+        .to
+        .generation
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    println!(
+        "Compare task={} k={} sample_hash={}",
+        result.task_kind.as_str(),
+        result.k,
+        result.sample_hash
+    );
+    println!(
+        "From: provider={} model={}@{} space_id={} generation={}",
+        result.from.provider_id,
+        result.from.model,
+        result.from.model_version,
+        result.from.space_id,
+        from_generation
+    );
+    println!(
+        "To: provider={} model={}@{} space_id={} generation={}",
+        result.to.provider_id,
+        result.to.model,
+        result.to.model_version,
+        result.to.space_id,
+        to_generation
+    );
+    for (label, metrics) in [
+        ("From metrics", &result.from_metrics),
+        ("To metrics", &result.to_metrics),
+    ] {
+        println!(
+            "{label}: queries={} recall_at_k={} mrr={} ndcg_at_k={} no_result_accuracy={} hard_constraint_violations={} provider_calls={} cost_cents={}",
+            metrics.queries,
+            format_metric(metrics.recall_at_k),
+            format_metric(Some(metrics.mrr)),
+            format_metric(metrics.ndcg_at_k),
+            format_metric(Some(metrics.no_result_accuracy)),
+            metrics.hard_constraint_violations,
+            metrics.provider_calls,
+            metrics.cost_cents
+        );
+    }
+    println!(
+        "Delta: recall_at_k={} mrr={} ndcg_at_k={} no_result_accuracy={} hard_constraint_violations={} provider_calls={} cost_cents={}",
+        format_metric(result.delta.recall_at_k),
+        format_metric(Some(result.delta.mrr)),
+        format_metric(result.delta.ndcg_at_k),
+        format_metric(Some(result.delta.no_result_accuracy)),
+        result.delta.hard_constraint_violations,
+        result.delta.provider_calls,
+        result.delta.cost_cents
+    );
+    for note in &result.notes {
+        println!("Note: {note}");
     }
 }
 
@@ -4093,6 +4820,89 @@ fn load_items_value(raw: &str, label: &str, key: &str) -> Result<Vec<Value>, Cli
     Err(CliError::new(format!(
         "{label} must be a JSON array or an object with `{key}`"
     )))
+}
+
+fn parse_switch_targets(raw: &str) -> Result<Vec<AnalysisSwitchTarget>, CliError> {
+    load_items_value(raw, "targets", "targets")?
+        .into_iter()
+        .map(|value| {
+            serde_json::from_value::<AnalysisSwitchTarget>(value)
+                .map_err(|error| CliError::new(format!("invalid switch target: {error}")))
+        })
+        .collect()
+}
+
+fn parse_compare_samples(raw: &str) -> Result<Vec<AnalysisCompareSample>, CliError> {
+    load_items_value(raw, "samples", "samples")?
+        .into_iter()
+        .map(|value| {
+            serde_json::from_value::<AnalysisCompareSample>(value)
+                .map_err(|error| CliError::new(format!("invalid compare sample: {error}")))
+        })
+        .collect()
+}
+
+fn parse_compare_selector(raw: &str, flag: &str) -> Result<AnalysisCompareSelector, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::new(format!("{flag} must not be empty")));
+    }
+    if trimmed.starts_with('{') || Path::new(trimmed).is_file() {
+        let value = load_json_or_file(trimmed, flag)?;
+        return serde_json::from_value::<AnalysisCompareSelector>(value)
+            .map_err(|error| CliError::new(format!("{flag} is not a valid selector: {error}")));
+    }
+    if let Some(provider_id) = trimmed.strip_prefix("provider:") {
+        let provider_id = provider_id.trim();
+        if provider_id.is_empty() {
+            return Err(CliError::new(format!(
+                "{flag} provider selector must not be empty"
+            )));
+        }
+        return Ok(AnalysisCompareSelector {
+            provider_id: Some(provider_id.to_string()),
+            generation: None,
+            head: None,
+        });
+    }
+    if let Some(head) = trimmed.strip_prefix("head:") {
+        let head = match head.trim() {
+            "active" => AnalysisHeadSelector::Active,
+            "previous" => AnalysisHeadSelector::Previous,
+            other => {
+                return Err(CliError::new(format!(
+                    "{flag} head selector must be active or previous, got `{other}`"
+                )));
+            }
+        };
+        return Ok(AnalysisCompareSelector {
+            provider_id: None,
+            generation: None,
+            head: Some(head),
+        });
+    }
+    if let Some(generation) = trimmed.strip_prefix("generation:") {
+        let generation = generation.trim().parse::<u32>().map_err(|_| {
+            CliError::new(format!(
+                "{flag} generation selector must be a positive integer"
+            ))
+        })?;
+        if generation == 0 {
+            return Err(CliError::new(format!(
+                "{flag} generation selector must be a positive integer"
+            )));
+        }
+        return Ok(AnalysisCompareSelector {
+            provider_id: None,
+            generation: Some(generation),
+            head: None,
+        });
+    }
+    Ok(AnalysisCompareSelector {
+        provider_id: Some(trimmed.to_string()),
+        generation: None,
+        head: None,
+    })
 }
 
 fn print_update_metadata_human(result: &UpdateMetadataResult) {

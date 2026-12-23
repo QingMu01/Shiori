@@ -481,6 +481,10 @@ fn configure_semantic_provider_version(admin: &mut ApiClient, server: &StubServe
                 cost_cents_per_call: 1,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -2680,7 +2684,16 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
              DROP TABLE IF EXISTS job_history;
              ALTER TABLE jobs DROP COLUMN cancel_requested_at;
              ALTER TABLE jobs DROP COLUMN cancel_reason;
-             DELETE FROM schema_migrations WHERE version IN (11, 12, 13, 14, 15);",
+             DROP TABLE IF EXISTS analysis_index_heads;
+             DROP INDEX IF EXISTS idx_analysis_units_active_target;
+             DROP INDEX IF EXISTS idx_analysis_units_queued_scope;
+             ALTER TABLE analysis_providers DROP COLUMN deployment;
+             ALTER TABLE analysis_providers DROP COLUMN local_capabilities_json;
+             ALTER TABLE analysis_providers DROP COLUMN shared_image_text_space;
+             ALTER TABLE analysis_units DROP COLUMN provider_pinned;
+             ALTER TABLE analysis_outbound_log DROP COLUMN external;
+             ALTER TABLE analysis_usage DROP COLUMN external;
+             DELETE FROM schema_migrations WHERE version IN (11, 12, 13, 14, 15, 16);",
         )
         .expect("downgrade schema to v10");
     }
@@ -2695,7 +2708,7 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        15
+        16
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -2709,7 +2722,7 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v10-to-v15-")
+            .starts_with("migration-v10-to-v16-")
     );
 
     let policies = admin.admin_field_policy_list().expect("policies");
@@ -3186,7 +3199,16 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
              DROP TABLE IF EXISTS job_history;
              ALTER TABLE jobs DROP COLUMN cancel_requested_at;
              ALTER TABLE jobs DROP COLUMN cancel_reason;
-             DELETE FROM schema_migrations WHERE version IN (13, 14, 15);",
+             DROP TABLE IF EXISTS analysis_index_heads;
+             DROP INDEX IF EXISTS idx_analysis_units_active_target;
+             DROP INDEX IF EXISTS idx_analysis_units_queued_scope;
+             ALTER TABLE analysis_providers DROP COLUMN deployment;
+             ALTER TABLE analysis_providers DROP COLUMN local_capabilities_json;
+             ALTER TABLE analysis_providers DROP COLUMN shared_image_text_space;
+             ALTER TABLE analysis_units DROP COLUMN provider_pinned;
+             ALTER TABLE analysis_outbound_log DROP COLUMN external;
+             ALTER TABLE analysis_usage DROP COLUMN external;
+             DELETE FROM schema_migrations WHERE version IN (13, 14, 15, 16);",
         )
         .expect("downgrade schema to v12");
     }
@@ -3198,7 +3220,7 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
     let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        15
+        16
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -3213,7 +3235,7 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
         .to_string_lossy()
         .to_string();
     assert!(
-        backup_name.starts_with("migration-v12-to-v15-"),
+        backup_name.starts_with("migration-v12-to-v16-"),
         "{backup_name}"
     );
     {

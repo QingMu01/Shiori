@@ -608,6 +608,10 @@ fn configure_provider(
                 cost_cents_per_call: cost,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -1458,6 +1462,10 @@ fn visual_batch_partial_retry_and_provider_switch() {
                 cost_cents_per_call: 2,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -1986,6 +1994,10 @@ fn crash_during_call_recovers_unknown_and_retry_failed() {
                 cost_cents_per_call: 2,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -2044,6 +2056,10 @@ fn paused_and_revoked_authorization_never_calls_provider_and_hides_secrets() {
                 cost_cents_per_call: 3,
                 api_key_env: Some("SHIORI_TEST_PROVIDER_KEY".to_string()),
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -2636,6 +2652,10 @@ fn provider_request_schema_auth_and_secret_and_content_leakage() {
                 cost_cents_per_call: 1,
                 api_key_env: Some("SHIORI_TEST_PROVIDER_KEY".to_string()),
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -2929,6 +2949,10 @@ fn provider_schema_failures_and_timeouts_are_stable_reasons() {
                 cost_cents_per_call: 1,
                 api_key_env: Some("SHIORI_TEST_MISSING_KEY_ENV".to_string()),
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -3377,6 +3401,10 @@ fn scheduled_scan_recovers_changed_input_and_respects_failed_state() {
                 cost_cents_per_call: 2,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -3511,6 +3539,10 @@ fn delayed_visual_result_is_stale_after_provider_switch() {
                 cost_cents_per_call: 2,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -3568,6 +3600,10 @@ fn delayed_visual_result_is_stale_after_provider_switch() {
                 cost_cents_per_call: 2,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -4084,6 +4120,10 @@ fn provider_id_validation_and_idempotent_update_audit() {
         cost_cents_per_call: 1,
         api_key_env: None,
         enabled: Some(true),
+
+        deployment: AnalysisProviderDeployment::External,
+        local_capabilities: Vec::new(),
+        shared_image_text_space: false,
     };
     let unicode = admin
         .analysis_provider_set(&base_params("模型一", &server.endpoint), None)
@@ -4226,6 +4266,10 @@ fn dispatch_recheck_applies_provider_and_budget_changes_before_http() {
                 cost_cents_per_call: 2,
                 api_key_env: None,
                 enabled: Some(false),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
@@ -4255,6 +4299,10 @@ fn dispatch_recheck_applies_provider_and_budget_changes_before_http() {
                 cost_cents_per_call: 2,
                 api_key_env: None,
                 enabled: Some(true),
+
+                deployment: AnalysisProviderDeployment::External,
+                local_capabilities: Vec::new(),
+                shared_image_text_space: false,
             },
             None,
         )
