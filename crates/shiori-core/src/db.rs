@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 16;
+pub const CURRENT_SCHEMA_VERSION: u32 = 17;
 
 struct Migration {
     version: u32,
@@ -83,6 +83,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 16,
         sql: V16_SCHEMA,
+    },
+    Migration {
+        version: 17,
+        sql: V17_SCHEMA,
     },
 ];
 
@@ -1108,6 +1112,82 @@ CREATE TABLE IF NOT EXISTS analysis_index_heads (
     prev_space_id TEXT,
     prev_activated_at TEXT
 );
+"#;
+
+const V17_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS asset_rights (
+    asset_id TEXT PRIMARY KEY REFERENCES assets(asset_id) ON DELETE CASCADE,
+    source_credential_known INTEGER NOT NULL DEFAULT 0 CHECK (source_credential_known IN (0, 1)),
+    source_credential TEXT,
+    license_scope_known INTEGER NOT NULL DEFAULT 0 CHECK (license_scope_known IN (0, 1)),
+    license_scope TEXT,
+    valid_from_known INTEGER NOT NULL DEFAULT 0 CHECK (valid_from_known IN (0, 1)),
+    valid_from TEXT,
+    valid_from_epoch INTEGER,
+    valid_until_known INTEGER NOT NULL DEFAULT 0 CHECK (valid_until_known IN (0, 1)),
+    valid_until TEXT,
+    valid_until_epoch INTEGER,
+    responsible_party_known INTEGER NOT NULL DEFAULT 0 CHECK (responsible_party_known IN (0, 1)),
+    responsible_party TEXT,
+    review_status_known INTEGER NOT NULL DEFAULT 0 CHECK (review_status_known IN (0, 1)),
+    review_status TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (review_status IN ('unknown', 'unreviewed', 'accepted', 'rejected')),
+    note_known INTEGER NOT NULL DEFAULT 0 CHECK (note_known IN (0, 1)),
+    note TEXT,
+    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    updated_at TEXT NOT NULL,
+    updated_by_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_asset_rights_review_reported
+    ON asset_rights(review_status, review_status_known);
+
+CREATE TABLE IF NOT EXISTS asset_rights_history (
+    asset_id TEXT NOT NULL REFERENCES assets(asset_id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    at TEXT NOT NULL,
+    source_json TEXT NOT NULL,
+    changes_json TEXT NOT NULL,
+    batch_id TEXT,
+    PRIMARY KEY (asset_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS access_rules (
+    rule_id TEXT PRIMARY KEY,
+    principal_kind TEXT NOT NULL CHECK (principal_kind IN ('ai', 'human')),
+    principal_id TEXT NOT NULL,
+    effect TEXT NOT NULL CHECK (effect IN ('allow', 'deny')),
+    resource_scope TEXT NOT NULL CHECK (resource_scope IN ('all', 'asset_ids', 'placement_prefix')),
+    resource_json TEXT NOT NULL DEFAULT '{}',
+    field_scope TEXT NOT NULL CHECK (field_scope IN ('all', 'names')),
+    fields_json TEXT NOT NULL DEFAULT '[]',
+    collection_scope TEXT NOT NULL CHECK (collection_scope IN ('all', 'ids')),
+    collection_ids_json TEXT NOT NULL DEFAULT '[]',
+    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    updated_by_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_access_rules_principal
+    ON access_rules(principal_kind, principal_id, rule_id);
+
+INSERT OR IGNORE INTO settings(key, value) VALUES ('access_generation', '0');
+
+INSERT INTO asset_rights(
+    asset_id, revision, updated_at, updated_by_json
+)
+SELECT
+    asset_id, 1, '2026-12-23T00:00:00Z',
+    '{"kind":"system","principal_id":"schema_v17_seed"}'
+FROM assets;
+
+INSERT INTO asset_rights_history(
+    asset_id, revision, at, source_json, changes_json, batch_id
+)
+SELECT
+    asset_id, 1, '2026-12-23T00:00:00Z',
+    '{"kind":"system","principal_id":"schema_v17_seed","written_at":"2026-12-23T00:00:00Z","policy":"schema_v17_seed"}',
+    '[]', NULL
+FROM assets;
 "#;
 
 pub struct Database {

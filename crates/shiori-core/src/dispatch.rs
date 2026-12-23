@@ -1,6 +1,6 @@
 //! Envelope validation, authentication, capability checks and method dispatch.
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value};
 use shiori_api::{
     ApiError, ApiResponse, Channel, ErrorCode, Event, EventsReadParams, EventsReadResult,
@@ -533,6 +533,7 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "admin.analysis.index.status"
             | "admin.field_policy.get"
             | "admin.field_policy.list"
+            | "assets.rights.get"
             | "admin.tag_promotion.get"
             | "admin.tag_promotion.list"
             | "admin.controlled_terms.list"
@@ -541,6 +542,9 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "admin.approval.get"
             | "admin.backup.verify"
             | "admin.jobs.diagnose"
+            | "admin.rights.get"
+            | "admin.access.rule.get"
+            | "admin.access.rule.list"
     )
 }
 
@@ -583,7 +587,7 @@ fn dispatch_authenticated(
         ),
         "assets.find_similar" => crate::similar::find_similar(state, auth, params_value),
         "jobs.cancel" => crate::jobs::cancel(state, auth, params_value),
-        "events.read" => (events_read(state, params_value), false),
+        "events.read" => (events_read(state, auth, params_value), false),
         "admin.server.info" => {
             let result = state.admin_server_info().and_then(|info| {
                 serde_json::to_value(info).map_err(|error| db::internal_error("encode", error))
@@ -681,21 +685,36 @@ fn dispatch_authenticated(
             crate::backup::restore(state, auth, params_value, idempotency_key, request_id)
         }
         "admin.jobs.diagnose" => crate::jobs::diagnose(state, params_value),
+        "assets.rights.get" => crate::rights::assets_get(state, auth, params_value),
+        "admin.rights.get" => crate::rights::admin_get(state, params_value),
+        "admin.rights.revise" => {
+            crate::rights::revise(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.rights.backfill" => {
+            crate::rights::backfill(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.rights.revert" => {
+            crate::rights::revert(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.access.rule.get" => crate::access::rule_get(state, params_value),
+        "admin.access.rule.list" => crate::access::rule_list(state, params_value),
+        "admin.access.rule.set" => {
+            crate::access::rule_set(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.access.rule.delete" => {
+            crate::access::rule_delete(state, auth, params_value, idempotency_key, request_id)
+        }
         "assets.import.plan" => {
             crate::import::plan(state, auth, params_value, idempotency_key, request_id)
         }
         "assets.import.commit" => {
             crate::import::commit(state, auth, params_value, idempotency_key, request_id)
         }
-        "previews.get" => crate::preview::get(state, params_value),
+        "previews.get" => crate::preview::get(state, auth, params_value),
         "previews.read" => crate::preview::read(state, auth, params_value),
-        "assets.get" => crate::assets::get(state, params_value),
-        "assets.search" => crate::search::search_for_session(
-            state,
-            params_value,
-            auth.session().map(|session| session.session_id.as_str()),
-        ),
-        "facets.list" => crate::search::facets(state, params_value),
+        "assets.get" => crate::assets::get(state, auth, params_value),
+        "assets.search" => crate::search::search_for_session(state, params_value, auth),
+        "facets.list" => crate::search::facets_for_auth(state, auth, params_value),
         "assets.update_metadata" => {
             crate::assets::update_metadata(state, auth, params_value, idempotency_key, request_id)
         }
@@ -714,7 +733,7 @@ fn dispatch_authenticated(
             request_id,
         ),
         "jobs.list" => crate::jobs::list(state, auth, params_value),
-        "collections.list" => crate::collections::list(state, params_value),
+        "collections.list" => crate::collections::list(state, auth, params_value),
         "collections.update" => {
             crate::collections::update(state, auth, params_value, idempotency_key, request_id)
         }
@@ -798,7 +817,7 @@ fn dispatch_authenticated(
         "assets.save_as" => {
             crate::save_as::submit(state, auth, params_value, idempotency_key, request_id)
         }
-        "content.read" => crate::assets::content_read(state, params_value),
+        "content.read" => crate::assets::content_read(state, auth, params_value),
         "jobs.get" => crate::jobs::get(state, auth, params_value),
         "admin.analysis.provider.set" => {
             crate::analysis::provider_set(state, auth, params_value, idempotency_key, request_id)
@@ -820,7 +839,7 @@ fn dispatch_authenticated(
         "admin.analysis.batch.submit" => {
             crate::analysis::batch_submit(state, auth, params_value, idempotency_key, request_id)
         }
-        "analysis.coverage" => crate::analysis::coverage(state, params_value),
+        "analysis.coverage" => crate::analysis::coverage(state, auth, params_value),
         "admin.analysis.usage" => crate::analysis::usage(state, params_value),
         "admin.analysis.capabilities" => crate::analysis::capabilities(state, params_value),
         "admin.analysis.switch.preview" => crate::analysis::switch_preview(state, params_value),
@@ -879,7 +898,11 @@ fn session_info(auth: &AuthContext) -> Result<Value, ApiError> {
     serde_json::to_value(&result).map_err(|error| db::internal_error("encode", error))
 }
 
-fn events_read(state: &CoreState, params_value: &Value) -> Result<Value, ApiError> {
+fn events_read(
+    state: &CoreState,
+    auth: &AuthContext,
+    params_value: &Value,
+) -> Result<Value, ApiError> {
     params::check_known_keys(params_value, &["after_seq", "limit"], "events.read params")?;
     let object = params_value
         .as_object()
@@ -905,8 +928,13 @@ fn events_read(state: &CoreState, params_value: &Value) -> Result<Value, ApiErro
     };
     let _parsed: EventsReadParams = params::deserialize(params_value)?;
 
+    let conn = state.db.lock();
+    let scope = if auth.is_admin() {
+        crate::access::AccessScope::admin()
+    } else {
+        crate::access::AccessScope::load(&conn, auth)?
+    };
     let (latest_db, oldest, latest_setting) = {
-        let conn = state.db.lock();
         let (latest_db, oldest) = db::map_db(
             "events bounds",
             conn.query_row(
@@ -942,33 +970,44 @@ fn events_read(state: &CoreState, params_value: &Value) -> Result<Value, ApiErro
     } else {
         after_seq.saturating_add(1)
     };
-    let events = if oldest > 0 && start <= latest {
-        let rows = {
-            let conn = state.db.lock();
-            let mut statement = db::map_db(
-                "events query prepare",
-                conn.prepare(
-                    "SELECT seq, event_type, at, data_json FROM events
-                     WHERE seq >= ?1 ORDER BY seq ASC LIMIT ?2",
-                ),
-            )?;
-            let mapped = statement
-                .query_map(params![start as i64, limit], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                })
-                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-            db::map_db("events query", mapped)?
-        };
-        rows.into_iter()
-            .filter_map(|(seq, event_type, at, data_json)| {
+    let mut events: Vec<Event> = Vec::with_capacity(limit.min(64) as usize);
+    let mut last_scanned_seq = after_seq;
+    let mut has_more = false;
+    if oldest > 0 && start <= latest {
+        const EVENT_SCAN_CHUNK: u32 = 256;
+        let mut next_scan = start;
+        'scan: loop {
+            let chunk = {
+                let mut statement = db::map_db(
+                    "events query prepare",
+                    conn.prepare(
+                        "SELECT seq, event_type, at, data_json FROM events
+                         WHERE seq >= ?1 ORDER BY seq ASC LIMIT ?2",
+                    ),
+                )?;
+                let mapped = statement
+                    .query_map(params![next_scan as i64, EVENT_SCAN_CHUNK], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })
+                    .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+                db::map_db("events query", mapped)?
+            };
+            let chunk_len = chunk.len();
+            if chunk_len == 0 {
+                break;
+            }
+            for (seq, event_type, at, data_json) in chunk {
+                let seq_u = (seq.max(0)) as u64;
+                next_scan = seq_u.saturating_add(1);
                 if seq < 0 {
-                    return None;
+                    continue;
                 }
+                last_scanned_seq = seq_u;
                 let data = serde_json::from_str::<Value>(&data_json).unwrap_or_else(|error| {
                     crate::log::error(
                         "event_data_decode_failed",
@@ -979,19 +1018,33 @@ fn events_read(state: &CoreState, params_value: &Value) -> Result<Value, ApiErro
                     );
                     Value::Object(Map::new())
                 });
-                Some(Event {
-                    seq: seq as u64,
+                let mut event = Event {
+                    seq: seq_u,
                     event_type,
                     at,
                     data,
-                })
-            })
-            .collect()
+                };
+                if !event_visible_for_access(&conn, auth, &scope, &mut event)? {
+                    continue;
+                }
+                if events.len() >= limit as usize {
+                    has_more = true;
+                    break 'scan;
+                }
+                events.push(event);
+            }
+            if chunk_len < EVENT_SCAN_CHUNK as usize {
+                break;
+            }
+        }
+    }
+    // When the page is full we only set has_more after finding another
+    // visible event; hidden rows never create a phantom extra page.
+    let next_seq = if has_more {
+        events.last().map(|event| event.seq).unwrap_or(after_seq)
     } else {
-        Vec::new()
+        last_scanned_seq.max(after_seq)
     };
-    let next_seq = events.last().map(|event| event.seq).unwrap_or(after_seq);
-    let has_more = !events.is_empty() && next_seq < latest;
     let result = EventsReadResult {
         events,
         next_seq,
@@ -1001,6 +1054,143 @@ fn events_read(state: &CoreState, params_value: &Value) -> Result<Value, ApiErro
         gap,
     };
     serde_json::to_value(&result).map_err(|error| db::internal_error("encode", error))
+}
+
+fn event_field_readable(
+    conn: &rusqlite::Connection,
+    scope: &crate::access::AccessScope,
+    asset_id: &str,
+    field: &str,
+) -> Result<bool, ApiError> {
+    if scope.is_unrestricted() {
+        return Ok(true);
+    }
+    scope.can_read_field_by_id(conn, asset_id, field)
+}
+
+fn job_visible_to_auth(
+    conn: &rusqlite::Connection,
+    auth: &AuthContext,
+    job_id: &str,
+) -> Result<bool, ApiError> {
+    if auth.is_admin() {
+        return Ok(true);
+    }
+    let row: Option<(String, Option<String>, i64)> = db::map_db(
+        "event job visibility lookup",
+        conn.query_row(
+            "SELECT owner_kind, owner_session_id, library_visible FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?)),
+        )
+        .optional(),
+    )?;
+    let Some((owner_kind, owner_session_id, library_visible)) = row else {
+        return Ok(false);
+    };
+    if library_visible != 0 {
+        return Ok(true);
+    }
+    let Some(session) = auth.session() else {
+        return Ok(false);
+    };
+    Ok(owner_kind == "session" && owner_session_id.as_deref() == Some(session.session_id.as_str()))
+}
+
+fn filter_id_array_for_access(
+    conn: &rusqlite::Connection,
+    scope: &crate::access::AccessScope,
+    value: &Value,
+) -> Result<Value, ApiError> {
+    let Some(items) = value.as_array() else {
+        return Ok(value.clone());
+    };
+    let mut visible = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(asset_id) = item.as_str() else {
+            continue;
+        };
+        if !scope.is_restricted() || scope.can_read_asset_by_id(conn, asset_id)? {
+            visible.push(Value::String(asset_id.to_string()));
+        }
+    }
+    Ok(Value::Array(visible))
+}
+
+/// Filters one event by the caller's read scope. Access rule changes are
+/// never exposed to data sessions; hidden asset/collection/delivery/job
+/// references are dropped and field lists are trimmed to readable fields.
+fn event_visible_for_access(
+    conn: &rusqlite::Connection,
+    auth: &AuthContext,
+    scope: &crate::access::AccessScope,
+    event: &mut Event,
+) -> Result<bool, ApiError> {
+    if !auth.is_admin() && event.event_type.starts_with("access.") {
+        return Ok(false);
+    }
+    if scope.is_unrestricted() {
+        return Ok(true);
+    }
+    let Some(object) = event.data.as_object() else {
+        return Ok(true);
+    };
+    let mut object = object.clone();
+    if let Some(Value::String(asset_id)) = object.get("asset_id").cloned() {
+        if !scope.can_read_asset_by_id(conn, &asset_id)? {
+            return Ok(false);
+        }
+        for key in ["changed_fields", "fields", "invalidated_fields"] {
+            if let Some(Value::Array(items)) = object.get(key).cloned() {
+                let had_items = !items.is_empty();
+                let mut visible = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(field) = item.as_str() else {
+                        continue;
+                    };
+                    if event_field_readable(conn, scope, &asset_id, field)? {
+                        visible.push(Value::String(field.to_string()));
+                    }
+                }
+                if had_items && visible.is_empty() {
+                    return Ok(false);
+                }
+                object.insert(key.to_string(), Value::Array(visible));
+            }
+        }
+    }
+    if let Some(Value::String(source_asset_id)) = object.get("source_asset_id").cloned()
+        && !scope.can_read_asset_by_id(conn, &source_asset_id)?
+    {
+        object.remove("source_asset_id");
+        object.remove("source_version_id");
+    }
+    if event.event_type.starts_with("collection.") {
+        if let Some(Value::String(collection_id)) = object.get("collection_id")
+            && !scope.can_read_collection(collection_id)
+        {
+            return Ok(false);
+        }
+        for key in ["added", "removed"] {
+            if let Some(value) = object.get(key).cloned() {
+                let filtered = filter_id_array_for_access(conn, scope, &value)?;
+                object.insert(key.to_string(), filtered);
+            }
+        }
+    }
+    if event.event_type.starts_with("export.")
+        && let Some(Value::String(delivery_id)) = object.get("delivery_id")
+        && !crate::export::event_delivery_visible(conn, auth, scope, delivery_id)?
+    {
+        return Ok(false);
+    }
+    if let Some(Value::String(job_id)) = object.get("job_id")
+        && !job_visible_to_auth(conn, auth, job_id)?
+    {
+        return Ok(false);
+    }
+    event.data = Value::Object(object);
+    Ok(true)
 }
 
 fn authenticate(

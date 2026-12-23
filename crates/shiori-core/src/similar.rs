@@ -238,7 +238,7 @@ fn parse_params(values: &Value) -> Result<ParsedSimilar, ApiError> {
 // Cursor binding
 // ---------------------------------------------------------------------------
 
-fn cursor_binding(parsed: &ParsedSimilar) -> Value {
+fn cursor_binding(parsed: &ParsedSimilar, access_generation: u64) -> Value {
     let reference = match (&parsed.reference_asset, &parsed.reference_candidate) {
         (Some(asset), _) => json!({
             "asset_id": asset.asset_id,
@@ -260,6 +260,7 @@ fn cursor_binding(parsed: &ParsedSimilar) -> Value {
         "l": parsed.limit,
         "es": parsed.exclude_same_asset,
         "ii": parsed.include_identical_sources,
+        "ag": access_generation,
     })
 }
 
@@ -377,6 +378,7 @@ fn resolve_reference(
     auth: &AuthContext,
     parsed: &ParsedSimilar,
     visual_identity: Option<&analysis::ProviderIdentity>,
+    scope: &crate::access::AccessScope,
 ) -> Result<ResolvedReference, ApiError> {
     let (asset_id, version_id, sequence_name, frame_key, candidate_info) = if let Some(reference) =
         &parsed.reference_asset
@@ -385,6 +387,9 @@ fn resolve_reference(
             return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
         };
         if asset.lifecycle == LifecycleState::Purged {
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+        }
+        if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
             return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
         }
         let version_id = match &reference.version_id {
@@ -405,7 +410,7 @@ fn resolve_reference(
         let now = now_epoch();
         let _set = candidates::load_accessible_set(conn, auth, &reference.candidate_set_id, now)?;
         let item = candidates::fetch_item(conn, &reference.candidate_set_id, reference.index)?;
-        let resolved = candidates::resolve_item(conn, &item, false)?;
+        let resolved = candidates::resolve_item(conn, &item, false, scope)?;
         match resolved.view.state {
             CandidateItemState::Missing => {
                 return Err(not_found_reason(
@@ -423,10 +428,7 @@ fn resolve_reference(
                 return Err(not_found_reason("sequence_missing"));
             }
             CandidateItemState::Unauthorized => {
-                return Err(
-                    ApiError::new(ErrorCode::OutOfScope, "candidate is not accessible")
-                        .with_detail("reason", "candidate_unauthorized"),
-                );
+                return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
             }
             CandidateItemState::Valid
             | CandidateItemState::VersionChanged
@@ -667,7 +669,13 @@ fn find_similar_inner(
     values: &Value,
 ) -> Result<Value, ApiError> {
     let parsed = parse_params(values)?;
-    let binding = cursor_binding(&parsed);
+    let access_generation = {
+        let conn = state.db.lock();
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
+        search::validate_search_filters_for_access(&conn, &scope, &parsed.filters)?;
+        store::access_generation(&conn)?
+    };
+    let binding = cursor_binding(&parsed, access_generation);
     let offset = match &parsed.cursor {
         None => 0u64,
         Some(cursor) => decode_cursor(state.library_id(), cursor, &binding)?,
@@ -677,9 +685,16 @@ fn find_similar_inner(
         let mut snapshot = {
             let conn = state.db.lock();
             dispatch::recheck_session(&conn, state.library_id(), session_id)?;
-            let snapshot = search::load_snapshot(&conn)?;
-            let reference =
-                resolve_reference(&conn, auth, &parsed, snapshot.providers.visual.as_ref())?;
+            let scope = crate::access::AccessScope::load(&conn, auth)?;
+            let mut snapshot = search::load_snapshot(&conn)?;
+            search::apply_access_to_snapshot(&conn, &mut snapshot, &scope)?;
+            let reference = resolve_reference(
+                &conn,
+                auth,
+                &parsed,
+                snapshot.providers.visual.as_ref(),
+                &scope,
+            )?;
             (snapshot, reference)
         };
         let (snapshot_ref, reference) = (&mut snapshot.0, &snapshot.1);
@@ -1103,4 +1118,9 @@ fn is_empty_filters(filters: &SearchFilters) -> bool {
         && filters.tags.is_none()
         && filters.collection_ids.is_none()
         && filters.series.is_none()
+        && filters.rights_status.is_none()
+        && filters.rights_review_status.is_none()
+        && filters.rights_license_scope.is_none()
+        && filters.rights_responsible_party.is_none()
+        && filters.rights_missing_fields.is_none()
 }

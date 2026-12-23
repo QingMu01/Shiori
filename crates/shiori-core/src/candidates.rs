@@ -333,6 +333,7 @@ struct CapturedItem {
 /// Validates and captures candidate references against the current catalog.
 fn capture_items(
     conn: &Connection,
+    scope: &crate::access::AccessScope,
     raw_items: &[shiori_api::CandidateRefInput],
     capacity: u32,
     now_text: &str,
@@ -385,6 +386,10 @@ fn capture_items(
                 .with_detail("item_index", position as u64)
                 .with_detail("asset_id", raw.asset_id.clone()));
         };
+        if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found")
+                .with_detail("item_index", position as u64));
+        }
         match asset.lifecycle {
             LifecycleState::Purged => {
                 return Err(ApiError::new(ErrorCode::NotFound, "resource not found")
@@ -527,6 +532,7 @@ pub(crate) fn resolve_item(
     conn: &Connection,
     item: &CandidateItemRow,
     include_asset: bool,
+    scope: &crate::access::AccessScope,
 ) -> Result<ResolvedCandidate, ApiError> {
     let asset = assets::load_asset(conn, &item.asset_id)?;
     let (state, state_reason, hint, current_version_id, current_metadata_revision) = match &asset {
@@ -543,6 +549,13 @@ pub(crate) fn resolve_item(
             None,
             asset.current_version_id.clone(),
             Some(asset.metadata_revision),
+        ),
+        Some(asset) if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) => (
+            CandidateItemState::Unauthorized,
+            Some("asset_unauthorized".to_string()),
+            None,
+            None,
+            None,
         ),
         Some(asset) if asset.lifecycle == LifecycleState::Trashed => (
             CandidateItemState::Trashed,
@@ -630,10 +643,35 @@ pub(crate) fn resolve_item(
     };
     let available = state == CandidateItemState::Valid;
     let asset_view = if include_asset
+        && state != CandidateItemState::Unauthorized
         && let Some(asset) = asset.as_ref()
         && asset.lifecycle != LifecycleState::Purged
     {
-        assets::load_asset_view(conn, asset, &item.version_id).ok()
+        match assets::load_asset_view(conn, asset, &item.version_id) {
+            Ok(mut view) => {
+                if scope
+                    .filter_metadata_view(
+                        conn,
+                        &asset.asset_id,
+                        &asset.placement_path,
+                        &mut view.metadata,
+                    )
+                    .is_ok()
+                {
+                    if let Some(derivation) = &view.derivation
+                        && !scope
+                            .can_read_asset_by_id(conn, &derivation.source_asset_id)
+                            .unwrap_or(false)
+                    {
+                        view.derivation = None;
+                    }
+                    Some(view)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        }
     } else {
         None
     };
@@ -660,6 +698,7 @@ pub(crate) fn resolve_item(
 
 fn build_set_view(
     conn: &Connection,
+    scope: &crate::access::AccessScope,
     row: &CandidateSetRow,
     include_assets: bool,
 ) -> Result<CandidateSetView, ApiError> {
@@ -667,7 +706,7 @@ fn build_set_view(
     let mut views = Vec::with_capacity(items.len());
     let mut valid_count = 0u32;
     for item in &items {
-        let resolved = resolve_item(conn, item, include_assets)?;
+        let resolved = resolve_item(conn, item, include_assets, scope)?;
         if resolved.view.state == CandidateItemState::Valid {
             valid_count += 1;
         }
@@ -819,7 +858,8 @@ fn create_inner(
                 .with_detail("max_sets", MAX_CANDIDATE_SETS_PER_OWNER),
         );
     }
-    let captured = capture_items(&tx, &raw_items, capacity, &now_text)?;
+    let scope = crate::access::AccessScope::load(&tx, auth)?;
+    let captured = capture_items(&tx, &scope, &raw_items, capacity, &now_text)?;
     let candidate_set_id = uuid::Uuid::new_v4().to_string();
     let expires_epoch = now + ttl as i64;
     let expires_at = format_epoch(expires_epoch);
@@ -852,7 +892,7 @@ fn create_inner(
     insert_items(&tx, &candidate_set_id, &captured, 0)?;
     let row = load_set_row_full(&tx, &candidate_set_id)?
         .ok_or_else(|| ApiError::new(ErrorCode::Internal, "candidate set missing after insert"))?;
-    let view = build_set_view(&tx, &row, false)?;
+    let view = build_set_view(&tx, &scope, &row, false)?;
     let value = serde_json::to_value(&view)
         .map_err(|error| crate::db::internal_error("result encode", error))?;
     record_idempotency(
@@ -895,7 +935,8 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
     let now = now_epoch();
     let conn = state.db.lock();
     let row = load_accessible_set(&conn, auth, &parsed.candidate_set_id, now)?;
-    let view = build_set_view(&conn, &row, include_assets)?;
+    let scope = crate::access::AccessScope::load(&conn, auth)?;
+    let view = build_set_view(&conn, &scope, &row, include_assets)?;
     serde_json::to_value(&view).map_err(|error| crate::db::internal_error("result encode", error))
 }
 
@@ -997,7 +1038,8 @@ fn update_inner(
         .with_detail("capacity", new_capacity)
         .with_detail("count", existing.len() as u64));
     }
-    let captured = capture_items(&tx, &raw_items, new_capacity, &now_text)?;
+    let scope = crate::access::AccessScope::load(&tx, auth)?;
+    let captured = capture_items(&tx, &scope, &raw_items, new_capacity, &now_text)?;
     if mode == CandidateUpdateMode::Append {
         let total = existing.len() + captured.len();
         if total > new_capacity as usize {
@@ -1087,7 +1129,7 @@ fn update_inner(
     )?;
     let updated = load_set_row_full(&tx, &row.candidate_set_id)?
         .ok_or_else(|| ApiError::new(ErrorCode::Internal, "candidate set missing after update"))?;
-    let view = build_set_view(&tx, &updated, false)?;
+    let view = build_set_view(&tx, &scope, &updated, false)?;
     let value = serde_json::to_value(&view)
         .map_err(|error| crate::db::internal_error("result encode", error))?;
     record_idempotency(
@@ -1284,7 +1326,8 @@ fn list_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<V
             expires_at,
             expires_epoch,
         };
-        let view = build_set_view(&conn, &row, include_assets)?;
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
+        let view = build_set_view(&conn, &scope, &row, include_assets)?;
         sets.push(CandidateSetSummary {
             candidate_set_id: view.candidate_set_id,
             name: view.name,
@@ -1402,8 +1445,9 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
     let (row, state_row, version, asset_id) = {
         let conn = state.db.lock();
         let _set = load_accessible_set(&conn, auth, &parsed.candidate_set_id, now)?;
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
         let item = fetch_item(&conn, &parsed.candidate_set_id, parsed.index)?;
-        let resolved = resolve_item(&conn, &item, false)?;
+        let resolved = resolve_item(&conn, &item, false, &scope)?;
         let asset = resolved.asset.clone();
         match (&asset, resolved.view.state) {
             (None, _) => {
@@ -1411,6 +1455,9 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
             }
             (Some(asset), _) if asset.lifecycle == LifecycleState::Purged => {
                 return Err(not_found_reason("asset_purged"));
+            }
+            (_, CandidateItemState::Unauthorized) => {
+                return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
             }
             (_, CandidateItemState::Missing) => {
                 return Err(not_found_reason("version_missing"));
@@ -1665,8 +1712,8 @@ fn candidate_state_error(
             "sequence_missing",
         )),
         CandidateItemState::Unauthorized => Some(
-            ApiError::new(ErrorCode::OutOfScope, "candidate is not accessible")
-                .with_detail("reason", "candidate_unauthorized"),
+            ApiError::new(ErrorCode::NotFound, "resource not found")
+                .with_detail("reason", "candidate_asset_missing"),
         ),
         CandidateItemState::Unknown => Some(ApiError::new(
             ErrorCode::Internal,
@@ -1677,6 +1724,7 @@ fn candidate_state_error(
 
 fn resolve_candidate_metadata_items(
     conn: &Connection,
+    scope: &crate::access::AccessScope,
     set_id: &str,
     parsed_items: Vec<ParsedCandidateMetadataItem>,
 ) -> Result<Vec<CandidateMetadataPrep>, ApiError> {
@@ -1706,7 +1754,7 @@ fn resolve_candidate_metadata_items(
                 continue;
             }
         };
-        let resolved = resolve_item(conn, &item_row, false)?;
+        let resolved = resolve_item(conn, &item_row, false, scope)?;
         let state_error = candidate_state_error(&item_row, &resolved.view);
         let patch = parsed.patch.and_then(|patch| {
             metadata::check_self_relations(&patch, &item_row.asset_id).map(|()| patch)
@@ -1773,6 +1821,8 @@ fn update_metadata_inner(
             &hash,
             now,
         )? {
+            let replayed =
+                crate::metadata_commands::sanitize_replayed_metadata_result(&tx, auth, replayed)?;
             crate::db::map_db("transaction commit", tx.commit())?;
             return Ok(replayed);
         }
@@ -1781,8 +1831,10 @@ fn update_metadata_inner(
     let (dry_run, atomic, approval_id, preps, normalized_items) = {
         let conn = state.db.lock();
         let _set = load_accessible_set(&conn, auth, &candidate_set_id, now)?;
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
         let envelope = parse_candidate_metadata_envelope(values)?;
-        let preps = resolve_candidate_metadata_items(&conn, &candidate_set_id, envelope.items)?;
+        let preps =
+            resolve_candidate_metadata_items(&conn, &scope, &candidate_set_id, envelope.items)?;
         let normalized_items: Vec<Value> = preps
             .iter()
             .map(|item| item.normalized_item.clone())

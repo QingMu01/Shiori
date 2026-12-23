@@ -2057,6 +2057,15 @@ fn validate_action_params(
                 let (asset_id, expected) = normalize_trash_item_strict(raw)?;
                 items.push((asset_id, expected));
             }
+            let scope = crate::access::AccessScope::load(conn, auth)?;
+            for (asset_id, _) in &items {
+                if let Some(asset) = assets::load_asset(conn, asset_id)?
+                    && asset.lifecycle != LifecycleState::Purged
+                    && !scope.can_read_asset(&asset.asset_id, &asset.placement_path)
+                {
+                    return Err(not_found());
+                }
+            }
             let policy = load_policy(conn)?;
             let simulation = simulate_trash_normalized(conn, &normalized_trash_items(&items))?;
             if simulation.planned_changes <= policy.bulk_delete_threshold {
@@ -2088,14 +2097,29 @@ fn validate_action_params(
                 ));
             }
             let item = normalize_update_item_strict(&raw_items[0])?;
+            let scope = crate::access::AccessScope::load(conn, auth)?;
             let Some(asset) = assets::load_asset(conn, &item.asset_id)? else {
                 return Err(not_found());
             };
+            if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
+                return Err(not_found());
+            }
             if asset.lifecycle == LifecycleState::Purged {
                 return Err(not_found());
             }
             if asset.lifecycle == LifecycleState::Trashed {
                 return Err(assets::asset_not_active_error());
+            }
+            let touched: Vec<String> = item
+                .parsed_patch
+                .touched_fields()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            for field in &touched {
+                if !scope.can_read_field(&asset.asset_id, &asset.placement_path, field) {
+                    return Err(crate::rights::field_out_of_scope(field));
+                }
             }
             if asset.metadata_revision != item.expected_revision {
                 return Err(assets::stale_revision_error(conn, &asset)?);
@@ -2109,12 +2133,6 @@ fn validate_action_params(
                     asset.current_version_id.as_deref().unwrap_or(""),
                 ));
             }
-            let touched: Vec<String> = item
-                .parsed_patch
-                .touched_fields()
-                .into_iter()
-                .map(str::to_string)
-                .collect();
             let requester = requester_from_auth(auth);
             let restricted = restricted_fields_for(conn, &touched, requester.kind.as_str())?;
             if restricted.is_empty() {
@@ -2147,14 +2165,30 @@ fn validate_action_params(
                 ));
             }
             let item = normalize_revert_item_strict(&raw_items[0])?;
+            let scope = crate::access::AccessScope::load(conn, auth)?;
             let Some(asset) = assets::load_asset(conn, &item.asset_id)? else {
                 return Err(not_found());
             };
+            if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
+                return Err(not_found());
+            }
             if asset.lifecycle == LifecycleState::Purged {
                 return Err(not_found());
             }
             if asset.lifecycle == LifecycleState::Trashed {
                 return Err(assets::asset_not_active_error());
+            }
+            let fields: Vec<String> = match &item.fields {
+                Some(fields) => fields.clone(),
+                None => metadata::METADATA_FIELD_ORDER
+                    .iter()
+                    .map(|field| (*field).to_string())
+                    .collect(),
+            };
+            for field in &fields {
+                if !scope.can_read_field(&asset.asset_id, &asset.placement_path, field) {
+                    return Err(crate::rights::field_out_of_scope(field));
+                }
             }
             if asset.metadata_revision != item.expected_revision {
                 return Err(assets::stale_revision_error(conn, &asset)?);
@@ -2166,13 +2200,6 @@ fn validate_action_params(
                     "invalid_to_revision",
                 ));
             }
-            let fields: Vec<String> = match &item.fields {
-                Some(fields) => fields.clone(),
-                None => metadata::METADATA_FIELD_ORDER
-                    .iter()
-                    .map(|field| (*field).to_string())
-                    .collect(),
-            };
             let requester = requester_from_auth(auth);
             let restricted = restricted_fields_for(conn, &fields, requester.kind.as_str())?;
             if restricted.is_empty() {

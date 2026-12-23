@@ -77,7 +77,7 @@ fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
     let mut client = McpClient::start(&fixture.runtime, &ro.token);
     client.initialize_and_notify();
     let names = tool_names(&mut client);
-    assert_eq!(names.len(), 11, "read_only tool surface: {names:?}");
+    assert_eq!(names.len(), 12, "read_only tool surface: {names:?}");
     for new_tool in [
         "find_similar",
         "manage_candidates",
@@ -148,7 +148,7 @@ fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
     assert_eq!(caps["candidate_sets"]["max_sets"], json!(16));
     assert_eq!(caps["candidate_sets"]["max_capacity"], json!(200));
     assert_eq!(caps["candidate_sets"]["min_ttl_seconds"], json!(60));
-    assert_eq!(caps["visible_tools"].as_array().unwrap().len(), 11);
+    assert_eq!(caps["visible_tools"].as_array().unwrap().len(), 12);
     assert!(
         !capabilities.to_string().contains(&ro.token),
         "capabilities must not leak the session token"
@@ -157,7 +157,7 @@ fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
     assert!(caps["session"].get("token").is_none());
 
     // Higher tiers see the same additional tools through tools/list and visible_tools.
-    for (session, expected) in [(&mw, 13usize), (&fw, 19usize)] {
+    for (session, expected) in [(&mw, 14usize), (&fw, 20usize)] {
         let mut tier_client = McpClient::start(&fixture.runtime, &session.token);
         tier_client.initialize_and_notify();
         assert_eq!(tool_names(&mut tier_client).len(), expected);

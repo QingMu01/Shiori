@@ -125,6 +125,7 @@ export const api = {
   assetsGet: (params: Params): Promise<AssetsGetResult> => call("assets.get", params),
   assetsSearch: (params: Params): Promise<SearchResult> => call("assets.search", params),
   assetsFindSimilar: (params: Params): Promise<Params> => call("assets.find_similar", params),
+  assetsRightsGet: (params: Params): Promise<Params> => call("assets.rights.get", params),
   facetsList: (params: Params = {}): Promise<FacetsListResult> => call("facets.list", params),
   updateMetadata: (params: UpdateMetadataParams, key?: string): Promise<UpdateMetadataResult> =>
     call("assets.update_metadata", params, key),
@@ -279,4 +280,20 @@ export const api = {
     call("admin.jobs.diagnose", params),
   adminTrashList: (params: TrashListParams = {}): Promise<TrashListResult> =>
     call("admin.trash.list", params),
+
+  adminRightsGet: (params: Params): Promise<Params> => call("admin.rights.get", params),
+  adminRightsRevise: (params: Params, key?: string): Promise<Params> =>
+    call("admin.rights.revise", params, key),
+  adminRightsBackfill: (params: Params, key?: string): Promise<Params> =>
+    call("admin.rights.backfill", params, key),
+  adminRightsRevert: (params: Params, key?: string): Promise<Params> =>
+    call("admin.rights.revert", params, key),
+
+  adminAccessRuleGet: (params: Params): Promise<Params> => call("admin.access.rule.get", params),
+  adminAccessRuleList: (params: Params = {}): Promise<Params> =>
+    call("admin.access.rule.list", params),
+  adminAccessRuleSet: (params: Params, key?: string): Promise<Params> =>
+    call("admin.access.rule.set", params, key),
+  adminAccessRuleDelete: (params: Params, key?: string): Promise<Params> =>
+    call("admin.access.rule.delete", params, key),
 };

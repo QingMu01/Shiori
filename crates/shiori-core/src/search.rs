@@ -17,11 +17,12 @@ use shiori_api::{
     FacetValueType, FacetsListResult, FileRole, FrameStructureMode, FrameView, HitReason,
     HitReasonKind, InlinePreview, LifecycleState, MAX_SEARCH_LIMIT, MetadataFields,
     PreviewBackground, PreviewKind, PreviewManifest, PreviewRef, ProcessingState, ProcessingStatus,
-    RetrievalCoverage, RetrievalInfo, RetrievalMode, SearchCard, SearchFacts, SearchFilters,
-    SearchInterpretation, SearchParams, SearchResult, SearchResultLevel, SequenceView, SoftIntent,
-    TaskKind,
+    RetrievalCoverage, RetrievalInfo, RetrievalMode, RightsField, RightsReviewStatus, RightsStatus,
+    SearchCard, SearchFacts, SearchFilters, SearchInterpretation, SearchParams, SearchResult,
+    SearchResultLevel, SequenceView, SoftIntent, TaskKind,
 };
 
+use crate::access::AccessScope;
 use crate::analysis;
 use crate::assets::{self, VersionRow};
 use crate::auth::sha256_hex;
@@ -30,9 +31,10 @@ use crate::derived::{self, DerivedFeatures};
 use crate::params;
 use crate::preview::{self, PreviewIdentityInput, PreviewInput};
 use crate::processor;
+use crate::rights;
 use crate::state::CoreState;
 use crate::store;
-use crate::time::now_rfc3339;
+use crate::time::{now_epoch, now_rfc3339};
 
 const SEARCH_CURSOR_VERSION: u32 = 2;
 const RRF_K: f64 = 60.0;
@@ -72,6 +74,10 @@ const FACET_FIELD_NAMES: &[&str] = &[
     "series",
     "collection",
     "completeness",
+    "rights_status",
+    "rights_review_status",
+    "rights_license_scope",
+    "rights_responsible_party",
 ];
 const DEFAULT_FACET_FIELDS: &[&str] = &[
     "asset_class",
@@ -151,6 +157,11 @@ pub(crate) struct Candidate {
     pub(crate) derived: Option<DerivedFeatures>,
     pub(crate) text_vector: Option<Vec<f32>>,
     pub(crate) visual_vectors: Vec<(String, Vec<f32>)>,
+    pub(crate) placement_path: String,
+    pub(crate) rights: rights::RightsState,
+    /// `None` when the principal has unrestricted read access; restricted
+    /// candidates record exactly which access fields are readable.
+    pub(crate) readable_fields: Option<BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -278,6 +289,7 @@ pub(crate) struct Snapshot {
     pub(crate) providers: SearchProviders,
     pub(crate) heads: Vec<analysis::IndexHeadRow>,
     pub(crate) revisions: Vec<ActiveRevision>,
+    pub(crate) access_generation: u64,
 }
 
 /// Checks the authority/head/alias state a snapshot was built from. Unrelated
@@ -292,7 +304,8 @@ pub(crate) fn snapshot_state_matches(
         && snapshot.providers == SearchProviders::load_with_overrides(conn, overrides)?
         && snapshot.heads == analysis::list_index_heads(conn)?
         && snapshot.aliases == load_alias_groups(conn)?
-        && snapshot.derived_paused == derived::derived_paused_conn(conn)?)
+        && snapshot.derived_paused == derived::derived_paused_conn(conn)?
+        && snapshot.access_generation == store::access_generation(conn)?)
 }
 
 struct IndexedSearchDoc {
@@ -564,9 +577,8 @@ pub(crate) fn load_snapshot_with_overrides(
 ) -> Result<Snapshot, ApiError> {
     let aliases = load_alias_groups(conn)?;
     let derived_paused = derived::derived_paused_conn(conn)?;
-    let index_generation = store::get_setting(conn, "index_generation")?
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
+    let index_generation = store::index_generation(conn)?;
+    let access_generation = store::access_generation(conn)?;
     let providers = SearchProviders::load_with_overrides(conn, overrides)?;
     let heads = analysis::list_index_heads(conn)?;
 
@@ -726,6 +738,7 @@ pub(crate) fn load_snapshot_with_overrides(
         } else {
             ProcessingState::Missing
         };
+        let rights_state = rights::load_state_or_unknown(conn, asset_id)?;
         let derived_features = load_candidate_derived(conn, &version.version_id)?;
         if derived_features.is_some() {
             derived_features_indexed += 1;
@@ -770,6 +783,7 @@ pub(crate) fn load_snapshot_with_overrides(
         candidates.push(Candidate {
             asset_id: asset_id.clone(),
             asset_class: asset.asset_class,
+            placement_path: asset.placement_path.clone(),
             metadata: asset.metadata,
             metadata_revision: asset.metadata_revision,
             version,
@@ -779,6 +793,8 @@ pub(crate) fn load_snapshot_with_overrides(
             derived: derived_features,
             text_vector,
             visual_vectors,
+            rights: rights_state,
+            readable_fields: None,
         });
     }
     let total_active = candidates.len() as u64;
@@ -803,7 +819,185 @@ pub(crate) fn load_snapshot_with_overrides(
         providers,
         heads,
         revisions,
+        access_generation,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Independent read access applied to loaded snapshots
+// ---------------------------------------------------------------------------
+
+fn field_out_of_scope(field: &str) -> ApiError {
+    ApiError::new(ErrorCode::OutOfScope, "field is not readable")
+        .with_detail("field", field)
+        .with_detail("reason", "field_out_of_scope")
+}
+
+/// Loads a snapshot from authority rows and filters it by the caller's read
+/// scope. Hidden assets are removed before any route runs; hidden metadata,
+/// derived suggestions and OCR are removed from documents and cards.
+pub(crate) fn apply_access_to_snapshot(
+    conn: &Connection,
+    snapshot: &mut Snapshot,
+    scope: &AccessScope,
+) -> Result<(), ApiError> {
+    snapshot.access_generation = store::access_generation(conn)?;
+    if scope.is_unrestricted() {
+        for candidate in &mut snapshot.candidates {
+            candidate.readable_fields = None;
+        }
+        return Ok(());
+    }
+    let aliases = snapshot.aliases.clone();
+    let mut kept = Vec::with_capacity(snapshot.candidates.len());
+    let mut lexical_indexed = 0u64;
+    let mut semantic_indexed = 0u64;
+    let mut semantic_partial = 0u64;
+    let mut derived_features_indexed = 0u64;
+    let mut text_vector_indexed = 0u64;
+    let mut visual_vector_indexed = 0u64;
+    for mut candidate in snapshot.candidates.drain(..) {
+        let asset_id = candidate.asset_id.clone();
+        let placement = candidate.placement_path.clone();
+        if !scope.can_read_asset(&asset_id, &placement) {
+            continue;
+        }
+        let mut readable = BTreeSet::new();
+        for name in crate::access::ACCESS_FIELD_NAMES {
+            if scope.can_read_field(&asset_id, &placement, name) {
+                readable.insert((*name).to_string());
+            }
+        }
+        scope.filter_metadata_fields(conn, &asset_id, &placement, &mut candidate.metadata)?;
+        let original_ocr = std::mem::take(&mut candidate.doc.ocr);
+        let filename = candidate.doc.filename.clone();
+        let mut doc = build_lexical_doc(filename, &candidate.metadata, &aliases);
+        if readable.contains("machine_suggestions") {
+            doc = apply_semantic_to_doc(doc, candidate.semantic.as_ref());
+        } else {
+            candidate.semantic = None;
+        }
+        if readable.contains("ocr") {
+            doc = apply_ocr_to_doc(doc, &original_ocr);
+        }
+        candidate.doc = doc;
+        let text_dependencies = [
+            "title",
+            "summary",
+            "description",
+            "category",
+            "series",
+            "applicable_scenes",
+            "avoid_scenes",
+            "notes",
+            "tags",
+            "ocr",
+            "machine_suggestions",
+        ];
+        if text_dependencies
+            .iter()
+            .any(|field| !readable.contains(*field))
+        {
+            candidate.text_vector = None;
+        }
+        if candidate.search_index_state == ProcessingState::Ready {
+            lexical_indexed += 1;
+        }
+        if candidate.semantic.is_some() {
+            semantic_indexed += 1;
+            if candidate
+                .semantic
+                .as_ref()
+                .is_some_and(|evidence| !evidence.coverage_complete)
+            {
+                semantic_partial += 1;
+            }
+        }
+        if candidate.derived.is_some() {
+            derived_features_indexed += 1;
+        }
+        if candidate.text_vector.is_some() {
+            text_vector_indexed += 1;
+        }
+        if !candidate.visual_vectors.is_empty() {
+            visual_vector_indexed += 1;
+        }
+        candidate.readable_fields = Some(readable);
+        kept.push(candidate);
+    }
+    snapshot.total_active = kept.len() as u64;
+    snapshot.lexical_indexed = lexical_indexed;
+    snapshot.semantic_indexed = semantic_indexed;
+    snapshot.semantic_partial = semantic_partial;
+    snapshot.derived_features_indexed = derived_features_indexed;
+    snapshot.text_vector_indexed = text_vector_indexed;
+    snapshot.visual_vector_indexed = visual_vector_indexed;
+    snapshot.candidates = kept;
+    Ok(())
+}
+
+/// Validates explicit field-scoped filters against the principal's read
+/// scope before any retrieval route or provider call runs.
+pub(crate) fn validate_search_filters_for_access(
+    conn: &Connection,
+    scope: &AccessScope,
+    filters: &SearchFilters,
+) -> Result<(), ApiError> {
+    if scope.is_unrestricted() {
+        return Ok(());
+    }
+    let require_field = |field: &str| -> Result<(), ApiError> {
+        if scope.field_potentially_readable(field) {
+            Ok(())
+        } else {
+            Err(field_out_of_scope(field))
+        }
+    };
+    if let Some(fields) = &filters.missing_fields {
+        for field in fields {
+            require_field(field)?;
+        }
+    }
+    if filters.tags.is_some() {
+        require_field("tags")?;
+    }
+    if filters.series.is_some() {
+        require_field("series")?;
+    }
+    if let Some(ids) = &filters.collection_ids {
+        if !scope.field_potentially_readable("collections") {
+            return Err(field_out_of_scope("collections"));
+        }
+        for collection_id in ids {
+            if !scope.can_read_collection(collection_id) {
+                return Err(
+                    ApiError::new(ErrorCode::OutOfScope, "collection is not readable")
+                        .with_detail("field", "collection_ids")
+                        .with_detail("reason", "collection_out_of_scope")
+                        .with_detail("collection_id", collection_id.clone()),
+                );
+            }
+        }
+    }
+    if filters.rights_status.is_some() {
+        require_field("valid_until")?;
+    }
+    if filters.rights_review_status.is_some() {
+        require_field("review_status")?;
+    }
+    if filters.rights_license_scope.is_some() {
+        require_field("license_scope")?;
+    }
+    if filters.rights_responsible_party.is_some() {
+        require_field("responsible_party")?;
+    }
+    if let Some(fields) = &filters.rights_missing_fields {
+        for field in fields {
+            require_field(field)?;
+        }
+    }
+    let _ = conn;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -907,6 +1101,11 @@ pub(crate) fn parse_filters(raw: &Value) -> Result<SearchFilters, ApiError> {
                 | "tags"
                 | "collection_ids"
                 | "series"
+                | "rights_status"
+                | "rights_review_status"
+                | "rights_license_scope"
+                | "rights_responsible_party"
+                | "rights_missing_fields"
         ) {
             return Err(ApiError::new(
                 ErrorCode::InvalidRequest,
@@ -1056,6 +1255,88 @@ pub(crate) fn parse_filters(raw: &Value) -> Result<SearchFilters, ApiError> {
             return Err(invalid("series must be a string", "series", "invalid_type"));
         };
         filters.series = Some(text.to_string());
+    }
+    if let Some(value) = object.get("rights_status") {
+        let Some(text) = value.as_str() else {
+            return Err(invalid(
+                "rights_status must be a string",
+                "rights_status",
+                "invalid_type",
+            ));
+        };
+        filters.rights_status = Some(match text {
+            "valid" => RightsStatus::Valid,
+            "expired" => RightsStatus::Expired,
+            "unknown" => RightsStatus::Unknown,
+            _ => {
+                return Err(invalid(
+                    "rights_status must be valid, expired or unknown",
+                    "rights_status",
+                    "invalid_value",
+                ));
+            }
+        });
+    }
+    if let Some(value) = object.get("rights_review_status") {
+        let Some(text) = value.as_str() else {
+            return Err(invalid(
+                "rights_review_status must be a string",
+                "rights_review_status",
+                "invalid_type",
+            ));
+        };
+        filters.rights_review_status = Some(match text {
+            "unknown" => RightsReviewStatus::Unknown,
+            "unreviewed" => RightsReviewStatus::Unreviewed,
+            "accepted" => RightsReviewStatus::Accepted,
+            "rejected" => RightsReviewStatus::Rejected,
+            _ => {
+                return Err(invalid(
+                    "rights_review_status must be unknown, unreviewed, accepted or rejected",
+                    "rights_review_status",
+                    "invalid_value",
+                ));
+            }
+        });
+    }
+    for (key, slot) in [
+        ("rights_license_scope", &mut filters.rights_license_scope),
+        (
+            "rights_responsible_party",
+            &mut filters.rights_responsible_party,
+        ),
+    ] {
+        if let Some(value) = object.get(key) {
+            let Some(text) = value.as_str() else {
+                return Err(invalid(
+                    format!("{key} must be a string"),
+                    key,
+                    "invalid_type",
+                ));
+            };
+            if text.trim().is_empty() {
+                return Err(invalid(
+                    format!("{key} must not be empty"),
+                    key,
+                    "invalid_value",
+                ));
+            }
+            *slot = Some(text.to_string());
+        }
+    }
+    if let Some(value) = object.get("rights_missing_fields") {
+        let names = parse_string_list(value, "rights_missing_fields")?;
+        for name in &names {
+            if RightsField::parse_text(name).is_none() {
+                return Err(invalid(
+                    format!("unknown rights_missing_fields field `{name}`"),
+                    "rights_missing_fields",
+                    "invalid_value",
+                )
+                .with_detail("value", name.clone()));
+            }
+        }
+        filters.rights_missing_fields = Some(names);
     }
     Ok(filters)
 }
@@ -1272,7 +1553,9 @@ pub(crate) fn evaluate_filters(
     }
     if let Some(fields) = &filters.missing_fields {
         for field in fields {
-            if !metadata_field_missing(&candidate.metadata, field) {
+            if !candidate_field_readable(candidate, field)
+                || !metadata_field_missing(&candidate.metadata, field)
+            {
                 return FilterOutcome {
                     matched: false,
                     matched_sequence: None,
@@ -1288,6 +1571,13 @@ pub(crate) fn evaluate_filters(
         }
     }
     if let Some(tags) = &filters.tags {
+        if !candidate_field_readable(candidate, "tags") {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
         let asset_tags: BTreeSet<String> = candidate
             .metadata
             .tags
@@ -1314,6 +1604,13 @@ pub(crate) fn evaluate_filters(
         }
     }
     if let Some(collection_ids) = &filters.collection_ids {
+        if !candidate_field_readable(candidate, "collections") {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
         for collection_id in collection_ids {
             if !candidate
                 .metadata
@@ -1334,6 +1631,13 @@ pub(crate) fn evaluate_filters(
         ));
     }
     if let Some(series) = &filters.series {
+        if !candidate_field_readable(candidate, "series") {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
         let expected = series.trim();
         let actual = candidate
             .metadata
@@ -1350,11 +1654,127 @@ pub(crate) fn evaluate_filters(
         }
         reasons.push(filter_reason("series", format!("series is {expected}")));
     }
+    if let Some(expected) = filters.rights_status {
+        if !candidate_field_readable(candidate, "valid_until") {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        let actual = candidate.rights.status_at(now_epoch());
+        if actual != expected {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        reasons.push(filter_reason(
+            "rights_status",
+            format!("rights status is {}", actual.as_str()),
+        ));
+    }
+    if let Some(expected) = filters.rights_review_status {
+        if !candidate_field_readable(candidate, "review_status") {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        if candidate.rights.review_status() != Some(expected) {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        reasons.push(filter_reason(
+            "rights_review_status",
+            format!("rights review status is {}", expected.as_str()),
+        ));
+    }
+    if let Some(expected) = &filters.rights_license_scope {
+        if !candidate_field_readable(candidate, "license_scope") {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        let actual = candidate.rights.field(RightsField::LicenseScope);
+        if !actual.known || actual.value.as_deref() != Some(expected.as_str()) {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        reasons.push(filter_reason(
+            "rights_license_scope",
+            format!("license scope is {expected}"),
+        ));
+    }
+    if let Some(expected) = &filters.rights_responsible_party {
+        if !candidate_field_readable(candidate, "responsible_party") {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        let actual = candidate.rights.field(RightsField::ResponsibleParty);
+        if !actual.known || actual.value.as_deref() != Some(expected.as_str()) {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        reasons.push(filter_reason(
+            "rights_responsible_party",
+            format!("responsible party is {expected}"),
+        ));
+    }
+    if let Some(fields) = &filters.rights_missing_fields {
+        for field_name in fields {
+            let Some(field) = RightsField::parse_text(field_name) else {
+                return FilterOutcome {
+                    matched: false,
+                    matched_sequence: None,
+                    reasons,
+                };
+            };
+            if !candidate_field_readable(candidate, field.as_str())
+                || candidate.rights.field(field).known
+            {
+                return FilterOutcome {
+                    matched: false,
+                    matched_sequence: None,
+                    reasons,
+                };
+            }
+        }
+        if !fields.is_empty() {
+            reasons.push(filter_reason(
+                "rights_missing_fields",
+                format!("rights fields unknown: {}", fields.join(", ")),
+            ));
+        }
+    }
     FilterOutcome {
         matched: true,
         matched_sequence,
         reasons,
     }
+}
+
+fn candidate_field_readable(candidate: &Candidate, field: &str) -> bool {
+    candidate
+        .readable_fields
+        .as_ref()
+        .is_none_or(|set| set.contains(field))
 }
 
 // ---------------------------------------------------------------------------
@@ -2963,6 +3383,19 @@ fn merge_filters(explicit: SearchFilters, parsed: SearchFilters) -> SearchFilter
         tags: explicit.tags.or(parsed.tags),
         collection_ids: explicit.collection_ids.or(parsed.collection_ids),
         series: explicit.series.or(parsed.series),
+        rights_status: explicit.rights_status.or(parsed.rights_status),
+        rights_review_status: explicit
+            .rights_review_status
+            .or(parsed.rights_review_status),
+        rights_license_scope: explicit
+            .rights_license_scope
+            .or(parsed.rights_license_scope),
+        rights_responsible_party: explicit
+            .rights_responsible_party
+            .or(parsed.rights_responsible_party),
+        rights_missing_fields: explicit
+            .rights_missing_fields
+            .or(parsed.rights_missing_fields),
     }
 }
 
@@ -3408,6 +3841,7 @@ fn cursor_payload(
     limit: u32,
     result_level: SearchResultLevel,
     offset: u64,
+    access_generation: u64,
 ) -> Value {
     json!({
         "v": SEARCH_CURSOR_VERSION,
@@ -3416,6 +3850,7 @@ fn cursor_payload(
         "f": serde_json::to_value(filters).unwrap_or(Value::Null),
         "l": limit,
         "r": serde_json::to_value(result_level).unwrap_or(Value::Null),
+        "g": access_generation,
     })
 }
 
@@ -3436,9 +3871,11 @@ fn keyset_cursor_payload(
     result_level: SearchResultLevel,
     last_asset_id: &str,
     last_frame: Option<(u64, &str)>,
+    access_generation: u64,
 ) -> Value {
     let mut payload = serde_json::Map::new();
     payload.insert("v".to_string(), json!(SEARCH_CURSOR_VERSION));
+    payload.insert("g".to_string(), json!(access_generation));
     payload.insert(
         "q".to_string(),
         serde_json::to_value(query).unwrap_or(Value::Null),
@@ -3461,6 +3898,7 @@ fn keyset_cursor_payload(
     Value::Object(payload)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_cursor(
     library_id: &str,
     cursor: &str,
@@ -3469,6 +3907,7 @@ fn decode_cursor(
     limit: u32,
     result_level: SearchResultLevel,
     keyset_mode: bool,
+    access_generation: u64,
 ) -> Result<SearchCursor, ApiError> {
     let invalid_cursor = || invalid("invalid cursor", "cursor", "invalid_cursor");
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -3516,7 +3955,14 @@ fn decode_cursor(
         .get("r")
         .map(|value| store::canonical_json(value) == store::canonical_json(&result_level_expected))
         .unwrap_or(false);
-    if !query_matches || !filters_match || !limit_matches || !result_level_matches {
+    let access_generation_matches =
+        fields.get("g").and_then(Value::as_u64) == Some(access_generation);
+    if !query_matches
+        || !filters_match
+        || !limit_matches
+        || !result_level_matches
+        || !access_generation_matches
+    {
         return Err(invalid_cursor());
     }
     match fields.get("m").and_then(Value::as_str) {
@@ -3937,15 +4383,15 @@ pub(crate) fn apply_search_previews(
 // ---------------------------------------------------------------------------
 
 pub fn search(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
-    search_for_session(state, values, None)
+    search_for_session(state, values, &crate::dispatch::AuthContext::Admin)
 }
 
 pub(crate) fn search_for_session(
     state: &CoreState,
     values: &Value,
-    session_id: Option<&str>,
+    auth: &crate::dispatch::AuthContext,
 ) -> (Result<Value, ApiError>, bool) {
-    (search_inner(state, values, session_id), false)
+    (search_inner(state, values, auth), false)
 }
 
 pub(crate) struct CompareQueryOutput {
@@ -5274,10 +5720,18 @@ fn rerank_shortlist(
 fn search_inner(
     state: &CoreState,
     values: &Value,
-    session_id: Option<&str>,
+    auth: &crate::dispatch::AuthContext,
 ) -> Result<Value, ApiError> {
     let parsed = parse_search_params(values)?;
+    let session_id = auth.session().map(|row| row.session_id.as_str());
     let keyset_mode = keyset_mode_requested(&parsed.query, &parsed.filters);
+    let access_generation = {
+        let conn = state.db.lock();
+        crate::dispatch::recheck_session(&conn, state.library_id(), session_id)?;
+        let scope = AccessScope::load(&conn, auth)?;
+        validate_search_filters_for_access(&conn, &scope, &parsed.filters)?;
+        store::access_generation(&conn)?
+    };
     // Reject malformed or mismatched cursors before any paid provider calls.
     let cursor = match &parsed.cursor {
         None => SearchCursor::default(),
@@ -5289,6 +5743,7 @@ fn search_inner(
             parsed.limit,
             parsed.result_level,
             keyset_mode,
+            access_generation,
         )?,
     };
     let mut calls = SearchCalls {
@@ -5299,7 +5754,10 @@ fn search_inner(
         let mut snapshot = {
             let conn = state.db.lock();
             crate::dispatch::recheck_session(&conn, state.library_id(), session_id)?;
-            load_snapshot(&conn)?
+            let scope = AccessScope::load(&conn, auth)?;
+            let mut snapshot = load_snapshot(&conn)?;
+            apply_access_to_snapshot(&conn, &mut snapshot, &scope)?;
+            snapshot
         };
         let result = search_snapshot(state, &parsed, &cursor, &mut snapshot, &mut calls);
         // Model calls and preview rendering run with the catalog unlocked.
@@ -6254,6 +6712,7 @@ fn search_snapshot(
                 result_level,
                 &last_asset_id,
                 last_frame,
+                snapshot.access_generation,
             );
             Some(encode_cursor(state.library_id(), &payload))
         } else {
@@ -6298,6 +6757,7 @@ fn search_snapshot(
                 parsed.limit,
                 result_level,
                 end as u64,
+                snapshot.access_generation,
             );
             if query_supplied {
                 payload["p"] = Value::String(prefix_digest(end));
@@ -6506,7 +6966,18 @@ fn build_suggestions(
 // ---------------------------------------------------------------------------
 
 pub fn facets(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
-    match facets_inner(state, values) {
+    match facets_inner(state, values, &crate::dispatch::AuthContext::Admin) {
+        Ok(value) => (Ok(value), false),
+        Err(error) => (Err(error), false),
+    }
+}
+
+pub(crate) fn facets_for_auth(
+    state: &CoreState,
+    auth: &crate::dispatch::AuthContext,
+    values: &Value,
+) -> (Result<Value, ApiError>, bool) {
+    match facets_inner(state, values, auth) {
         Ok(value) => (Ok(value), false),
         Err(error) => (Err(error), false),
     }
@@ -6515,6 +6986,7 @@ pub fn facets(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bo
 struct ParsedFacets {
     filters: SearchFilters,
     fields: Vec<String>,
+    explicit_fields: bool,
 }
 
 fn parse_facets_params(values: &Value) -> Result<ParsedFacets, ApiError> {
@@ -6532,6 +7004,7 @@ fn parse_facets_params(values: &Value) -> Result<ParsedFacets, ApiError> {
         None => SearchFilters::default(),
         Some(value) => parse_filters(value)?,
     };
+    let explicit_fields = object.contains_key("fields");
     let fields = match object.get("fields") {
         None => DEFAULT_FACET_FIELDS
             .iter()
@@ -6568,14 +7041,22 @@ fn parse_facets_params(values: &Value) -> Result<ParsedFacets, ApiError> {
             fields
         }
     };
-    Ok(ParsedFacets { filters, fields })
+    Ok(ParsedFacets {
+        filters,
+        fields,
+        explicit_fields,
+    })
 }
 
 fn facet_value_type(name: &str) -> FacetValueType {
     match name {
-        "asset_class" | "mime" | "frame_structure_mode" | "series" | "collection" => {
-            FacetValueType::Enum
-        }
+        "asset_class"
+        | "mime"
+        | "frame_structure_mode"
+        | "series"
+        | "collection"
+        | "rights_status"
+        | "rights_review_status" => FacetValueType::Enum,
         "transparent" | "has_alpha_channel" | "loop" => FacetValueType::Boolean,
         "slot_count" | "playback_frame_count" => FacetValueType::Integer,
         "fps" => FacetValueType::Number,
@@ -6619,15 +7100,24 @@ fn facet_aliases(value: &str, group: &str, groups: &[AliasGroup]) -> Vec<String>
     aliases
 }
 
-fn facets_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
+fn facets_inner(
+    state: &CoreState,
+    values: &Value,
+    auth: &crate::dispatch::AuthContext,
+) -> Result<Value, ApiError> {
     let parsed = parse_facets_params(values)?;
-    let snapshot = {
+    let now = now_epoch();
+    let (snapshot, scope, collection_names) = {
         let conn = state.db.lock();
-        load_snapshot(&conn)?
-    };
-    let groups = snapshot.aliases.clone();
-    let collection_names: BTreeMap<String, String> = {
-        let conn = state.db.lock();
+        crate::dispatch::recheck_session(
+            &conn,
+            state.library_id(),
+            auth.session().map(|session| session.session_id.as_str()),
+        )?;
+        let scope = AccessScope::load(&conn, auth)?;
+        validate_search_filters_for_access(&conn, &scope, &parsed.filters)?;
+        let mut snapshot = load_snapshot(&conn)?;
+        apply_access_to_snapshot(&conn, &mut snapshot, &scope)?;
         let mut statement = db::map_db(
             "facet collections prepare",
             conn.prepare("SELECT collection_id, name FROM collections ORDER BY collection_id ASC"),
@@ -6637,10 +7127,32 @@ fn facets_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("facet collections query", rows)?
-            .into_iter()
-            .collect()
+        let collection_names: BTreeMap<String, String> =
+            db::map_db("facet collections query", rows)?
+                .into_iter()
+                .collect();
+        (snapshot, scope, collection_names)
     };
+    if parsed.explicit_fields && scope.is_restricted() {
+        for name in &parsed.fields {
+            let required = match name.as_str() {
+                "tags" => Some("tags"),
+                "series" => Some("series"),
+                "collection" => Some("collections"),
+                "rights_status" => Some("valid_until"),
+                "rights_review_status" => Some("review_status"),
+                "rights_license_scope" => Some("license_scope"),
+                "rights_responsible_party" => Some("responsible_party"),
+                _ => None,
+            };
+            if let Some(field) = required
+                && !scope.field_potentially_readable(field)
+            {
+                return Err(field_out_of_scope(field));
+            }
+        }
+    }
+    let groups = snapshot.aliases.clone();
     let filtered: Vec<(&Candidate, FilterOutcome)> = snapshot
         .candidates
         .iter()
@@ -6650,6 +7162,14 @@ fn facets_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
         })
         .collect();
 
+    let field_ok = |candidate: &Candidate, field: &str| -> bool {
+        scope.is_unrestricted()
+            || scope.can_read_field(&candidate.asset_id, &candidate.placement_path, field)
+    };
+    let facet_field_available = |field: &str| -> bool {
+        scope.is_unrestricted() || scope.field_potentially_readable(field)
+    };
+
     let mut result_fields = Vec::with_capacity(parsed.fields.len());
     for name in &parsed.fields {
         if name == "completeness" {
@@ -6657,7 +7177,10 @@ fn facets_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             for field in COMPLETENESS_FIELD_ORDER {
                 let missing = filtered
                     .iter()
-                    .filter(|(candidate, _)| metadata_field_missing(&candidate.metadata, field))
+                    .filter(|(candidate, _)| {
+                        field_ok(candidate, field)
+                            && metadata_field_missing(&candidate.metadata, field)
+                    })
                     .count() as u64;
                 if missing > 0 {
                     values.push(FacetValue {
@@ -6671,6 +7194,27 @@ fn facets_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                 name: name.clone(),
                 value_type: FacetValueType::String,
                 values,
+                unknown_count: 0,
+            });
+            continue;
+        }
+        let required_field = match name.as_str() {
+            "tags" => Some("tags"),
+            "series" => Some("series"),
+            "collection" => Some("collections"),
+            "rights_status" => Some("valid_until"),
+            "rights_review_status" => Some("review_status"),
+            "rights_license_scope" => Some("license_scope"),
+            "rights_responsible_party" => Some("responsible_party"),
+            _ => None,
+        };
+        if let Some(field) = required_field
+            && !facet_field_available(field)
+        {
+            result_fields.push(FacetField {
+                name: name.clone(),
+                value_type: facet_value_type(name),
+                values: Vec::new(),
                 unknown_count: 0,
             });
             continue;
@@ -6739,6 +7283,9 @@ fn facets_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     }
                 }
                 "tags" => {
+                    if !field_ok(candidate, "tags") {
+                        continue;
+                    }
                     let asset_tags: BTreeSet<String> = candidate
                         .metadata
                         .tags
@@ -6751,6 +7298,9 @@ fn facets_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     }
                 }
                 "series" => {
+                    if !field_ok(candidate, "series") {
+                        continue;
+                    }
                     let series = candidate
                         .metadata
                         .series
@@ -6765,6 +7315,9 @@ fn facets_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     }
                 }
                 "collection" => {
+                    if !field_ok(candidate, "collections") {
+                        continue;
+                    }
                     let mut any = false;
                     for collection_id in &candidate.metadata.collections {
                         if collection_names.contains_key(collection_id) {
@@ -6774,6 +7327,55 @@ fn facets_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                     }
                     if !any {
                         unknown_count += 1;
+                    }
+                }
+                "rights_status" => {
+                    if !field_ok(candidate, "valid_until") {
+                        continue;
+                    }
+                    match candidate.rights.status_at(now) {
+                        RightsStatus::Valid => {
+                            *counts.entry("valid".to_string()).or_insert(0) += 1;
+                        }
+                        RightsStatus::Expired => {
+                            *counts.entry("expired".to_string()).or_insert(0) += 1;
+                        }
+                        RightsStatus::Unknown => unknown_count += 1,
+                    }
+                }
+                "rights_review_status" => {
+                    if !field_ok(candidate, "review_status") {
+                        continue;
+                    }
+                    match candidate.rights.review_status() {
+                        Some(status) => {
+                            *counts.entry(status.as_str().to_string()).or_insert(0) += 1;
+                        }
+                        None => unknown_count += 1,
+                    }
+                }
+                "rights_license_scope" => {
+                    if !field_ok(candidate, "license_scope") {
+                        continue;
+                    }
+                    let value = candidate.rights.field(RightsField::LicenseScope);
+                    match value.value.as_deref().filter(|_| value.known) {
+                        Some(text) => {
+                            *counts.entry(text.to_string()).or_insert(0) += 1;
+                        }
+                        None => unknown_count += 1,
+                    }
+                }
+                "rights_responsible_party" => {
+                    if !field_ok(candidate, "responsible_party") {
+                        continue;
+                    }
+                    let value = candidate.rights.field(RightsField::ResponsibleParty);
+                    match value.value.as_deref().filter(|_| value.known) {
+                        Some(text) => {
+                            *counts.entry(text.to_string()).or_insert(0) += 1;
+                        }
+                        None => unknown_count += 1,
                     }
                 }
                 _ => {}

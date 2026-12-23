@@ -777,8 +777,10 @@ fn build_draft_previews(
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_plan_item(
     state: &CoreState,
+    auth: &AuthContext,
     draft_id: &str,
     index: u32,
     context: &SourceContext,
@@ -805,6 +807,20 @@ fn process_plan_item(
             Err(error) => return Ok(fail(error)),
         },
     };
+    {
+        let conn = state.db.lock();
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
+        if scope.is_restricted() && !scope.can_access_placement(&placement.path) {
+            return Ok(fail(
+                ApiError::new(
+                    ErrorCode::OutOfScope,
+                    "placement is outside the allowed read scope",
+                )
+                .with_detail("field", "placement.path")
+                .with_detail("reason", "placement_out_of_scope"),
+            ));
+        }
+    }
     if let Some(target) = context.upload_target_placement()
         && !placement::placement_within_target(&placement.path, &target.path)
     {
@@ -1160,6 +1176,7 @@ fn plan_inner(
     for (index, item) in raw.manifest.items.iter().enumerate() {
         let outcome = process_plan_item(
             state,
+            auth,
             &draft_id,
             index as u32,
             &source_context,

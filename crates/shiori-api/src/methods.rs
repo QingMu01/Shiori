@@ -1462,6 +1462,23 @@ pub struct SearchFilters {
     /// Exact match on the trimmed authoritative `series`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series: Option<String>,
+    /// Derived rights status (`valid`, `expired` or `unknown`, derived from
+    /// the known `valid_until` fact). Unknown facts never match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rights_status: Option<RightsStatus>,
+    /// Exact known `review_status` value (`unknown`, `unreviewed`,
+    /// `accepted` or `rejected`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rights_review_status: Option<RightsReviewStatus>,
+    /// Exact known `license_scope` value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rights_license_scope: Option<String>,
+    /// Exact known `responsible_party` value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rights_responsible_party: Option<String>,
+    /// Every listed rights field must be explicitly unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rights_missing_fields: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4694,4 +4711,425 @@ pub struct JobDiagnoseResult {
     pub jobs_truncated: bool,
     pub jobs: Vec<JobDiagnoseItem>,
     pub findings: Vec<JobDiagnoseFinding>,
+}
+
+// ---------------------------------------------------------------------------
+// Rights facts and independent access control (contract §8.56+)
+// ---------------------------------------------------------------------------
+
+/// Authoritative rights facts attached to an asset. Each field is stored as
+/// an explicit known value or an explicit unknown value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightsField {
+    SourceCredential,
+    LicenseScope,
+    ValidFrom,
+    ValidUntil,
+    ResponsibleParty,
+    ReviewStatus,
+    Note,
+}
+
+impl RightsField {
+    pub const ALL: [RightsField; 7] = [
+        RightsField::SourceCredential,
+        RightsField::LicenseScope,
+        RightsField::ValidFrom,
+        RightsField::ValidUntil,
+        RightsField::ResponsibleParty,
+        RightsField::ReviewStatus,
+        RightsField::Note,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RightsField::SourceCredential => "source_credential",
+            RightsField::LicenseScope => "license_scope",
+            RightsField::ValidFrom => "valid_from",
+            RightsField::ValidUntil => "valid_until",
+            RightsField::ResponsibleParty => "responsible_party",
+            RightsField::ReviewStatus => "review_status",
+            RightsField::Note => "note",
+        }
+    }
+
+    pub fn parse_text(text: &str) -> Option<Self> {
+        match text {
+            "source_credential" => Some(RightsField::SourceCredential),
+            "license_scope" => Some(RightsField::LicenseScope),
+            "valid_from" => Some(RightsField::ValidFrom),
+            "valid_until" => Some(RightsField::ValidUntil),
+            "responsible_party" => Some(RightsField::ResponsibleParty),
+            "review_status" => Some(RightsField::ReviewStatus),
+            "note" => Some(RightsField::Note),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightsStatus {
+    Valid,
+    Expired,
+    Unknown,
+}
+
+impl RightsStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RightsStatus::Valid => "valid",
+            RightsStatus::Expired => "expired",
+            RightsStatus::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightsReviewStatus {
+    Unknown,
+    Unreviewed,
+    Accepted,
+    Rejected,
+}
+
+impl RightsReviewStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RightsReviewStatus::Unknown => "unknown",
+            RightsReviewStatus::Unreviewed => "unreviewed",
+            RightsReviewStatus::Accepted => "accepted",
+            RightsReviewStatus::Rejected => "rejected",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RightsFieldValue {
+    pub known: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RightsSource {
+    pub kind: FieldSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_kind: Option<PrincipalKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    pub written_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RightsFieldChange {
+    pub field: String,
+    pub before: RightsFieldValue,
+    pub after: RightsFieldValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RightsHistoryEntry {
+    pub revision: u64,
+    pub at: String,
+    pub source: RightsSource,
+    #[serde(default)]
+    pub changes: Vec<RightsFieldChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RightsView {
+    pub asset_id: String,
+    pub revision: u64,
+    pub status: RightsStatus,
+    #[serde(default)]
+    pub fields: BTreeMap<String, RightsFieldValue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub field_sources: BTreeMap<String, RightsSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Vec<RightsHistoryEntry>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RightsGetParams {
+    pub asset_id: String,
+    /// Omitted returns every field readable by the caller; an unreadable
+    /// explicitly requested field returns `out_of_scope`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<RightsField>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_history: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminRightsGetParams {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_history: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RightsFieldUpdate {
+    pub known: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminRightsReviseParams {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub updates: BTreeMap<String, RightsFieldUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminRightsBackfillItem {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    pub updates: BTreeMap<String, RightsFieldUpdate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminRightsBackfillParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atomic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    pub items: Vec<AdminRightsBackfillItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightsBackfillItemStatus {
+    Updated,
+    WouldUpdate,
+    Unchanged,
+    WouldUnchanged,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminRightsBackfillItemResult {
+    pub asset_id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+    pub applied: bool,
+    pub status: RightsBackfillItemStatus,
+    #[serde(default)]
+    pub changed_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rights: Option<RightsView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminRightsBackfillResult {
+    pub dry_run: bool,
+    #[serde(default)]
+    pub atomic: bool,
+    pub batch_id: String,
+    pub status: BatchStatus,
+    pub success_count: u32,
+    pub failure_count: u32,
+    pub items: Vec<AdminRightsBackfillItemResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminRightsRevertParams {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub to_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<RightsField>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Independent access rules: admin.access.rule.*
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessEffect {
+    Allow,
+    Deny,
+}
+
+impl AccessEffect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccessEffect::Allow => "allow",
+            AccessEffect::Deny => "deny",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessResourceScope {
+    All,
+    AssetIds,
+    PlacementPrefix,
+}
+
+impl AccessResourceScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccessResourceScope::All => "all",
+            AccessResourceScope::AssetIds => "asset_ids",
+            AccessResourceScope::PlacementPrefix => "placement_prefix",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessFieldScope {
+    All,
+    Names,
+}
+
+impl AccessFieldScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccessFieldScope::All => "all",
+            AccessFieldScope::Names => "names",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessCollectionScope {
+    All,
+    Ids,
+}
+
+impl AccessCollectionScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccessCollectionScope::All => "all",
+            AccessCollectionScope::Ids => "ids",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessRuleView {
+    pub rule_id: String,
+    pub principal_kind: PrincipalKind,
+    pub principal_id: String,
+    pub effect: AccessEffect,
+    pub resource_scope: AccessResourceScope,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asset_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_prefix: Option<String>,
+    pub field_scope: AccessFieldScope,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+    pub collection_scope: AccessCollectionScope,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collection_ids: Vec<String>,
+    pub revision: u64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub updated_by: ActorRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessRuleGetParams {
+    pub rule_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessRuleListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_kind: Option<PrincipalKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessRuleListResult {
+    pub rules: Vec<AccessRuleView>,
+    pub access_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessRuleSetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    pub principal_kind: PrincipalKind,
+    pub principal_id: String,
+    pub effect: AccessEffect,
+    pub resource_scope: AccessResourceScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_prefix: Option<String>,
+    pub field_scope: AccessFieldScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
+    pub collection_scope: AccessCollectionScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessRuleSetResult {
+    pub rule: AccessRuleView,
+    pub created: bool,
+    pub access_generation: u64,
+    pub index_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessRuleDeleteParams {
+    pub rule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessRuleDeleteResult {
+    pub rule_id: String,
+    pub deleted: bool,
+    pub access_generation: u64,
+    pub index_generation: u64,
 }

@@ -4387,7 +4387,11 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
              ALTER TABLE analysis_units DROP COLUMN provider_pinned;
              ALTER TABLE analysis_outbound_log DROP COLUMN external;
              ALTER TABLE analysis_usage DROP COLUMN external;
-             DELETE FROM schema_migrations WHERE version IN (12, 13, 14, 15, 16);",
+             DROP TABLE IF EXISTS asset_rights_history;
+             DROP TABLE IF EXISTS asset_rights;
+             DROP TABLE IF EXISTS access_rules;
+             DELETE FROM settings WHERE key = \'access_generation\';
+             DELETE FROM schema_migrations WHERE version IN (12, 13, 14, 15, 16, 17);",
         )
         .expect("downgrade schema to v11");
     }
@@ -4404,7 +4408,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
     );
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        16
+        17
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -4419,7 +4423,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
         .to_string_lossy()
         .to_string();
     assert!(
-        backup_name.starts_with("migration-v11-to-v16-"),
+        backup_name.starts_with("migration-v11-to-v17-"),
         "{backup_name}"
     );
     {

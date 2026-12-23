@@ -400,6 +400,7 @@ where
         && let Some(key) = idempotency_key
         && let Some(replayed) = store::check_idempotency(&tx, &principal, method, key, &hash, now)?
     {
+        let replayed = sanitize_replayed_metadata_result(&tx, auth, replayed)?;
         db::map_db("transaction commit", tx.commit())?;
         drop(conn);
         return Ok(replayed);
@@ -504,16 +505,173 @@ where
 /// missing or purged → `not_found`, trashed → `asset_not_active`.
 pub(crate) fn load_active_asset(
     conn: &Connection,
+    auth: &AuthContext,
     asset_id: &str,
 ) -> Result<Result<AssetRow, ApiError>, ApiError> {
     let Some(asset) = assets::load_asset(conn, asset_id)? else {
         return Ok(Err(assets::not_found_error()));
     };
+    let scope = crate::access::AccessScope::load(conn, auth)?;
+    if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
+        return Ok(Err(assets::not_found_error()));
+    }
     match asset.lifecycle {
         shiori_api::LifecycleState::Purged => Ok(Err(assets::not_found_error())),
         shiori_api::LifecycleState::Trashed => Ok(Err(assets::asset_not_active_error())),
         shiori_api::LifecycleState::Active => Ok(Ok(asset)),
     }
+}
+
+/// Returns the shared per-item access error: hidden assets report not found
+/// and explicitly touched hidden fields report `field_out_of_scope`.
+pub(crate) fn metadata_access_error(
+    conn: &Connection,
+    auth: &AuthContext,
+    asset: &AssetRow,
+    fields: &[String],
+) -> Result<(), ApiError> {
+    let scope = crate::access::AccessScope::load(conn, auth)?;
+    if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
+        return Err(assets::not_found_error());
+    }
+    for field in fields {
+        if !scope.can_read_field(&asset.asset_id, &asset.placement_path, field) {
+            return Err(crate::rights::field_out_of_scope(field));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load_metadata_view_for_auth(
+    conn: &Connection,
+    auth: &AuthContext,
+    asset: &AssetRow,
+) -> Result<shiori_api::MetadataView, ApiError> {
+    let mut view = assets::load_metadata_view(conn, asset)?;
+    let scope = crate::access::AccessScope::load(conn, auth)?;
+    scope.filter_metadata_view(conn, &asset.asset_id, &asset.placement_path, &mut view)?;
+    Ok(view)
+}
+
+pub(crate) fn sanitize_replayed_metadata_result(
+    conn: &Connection,
+    auth: &AuthContext,
+    mut value: Value,
+) -> Result<Value, ApiError> {
+    if auth.is_admin() {
+        return Ok(value);
+    }
+    let scope = crate::access::AccessScope::load(conn, auth)?;
+    if scope.is_unrestricted() {
+        return Ok(value);
+    }
+    let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) else {
+        return Ok(value);
+    };
+    let not_found = serde_json::to_value(assets::not_found_error())
+        .map_err(|error| db::internal_error("not found encode", error))?;
+    for item in items {
+        let Some(asset_id) = item
+            .get("asset_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let asset = assets::load_asset(conn, &asset_id)?;
+        let visible_asset = match &asset {
+            Some(asset)
+                if asset.lifecycle != shiori_api::LifecycleState::Purged
+                    && scope.can_read_asset(&asset.asset_id, &asset.placement_path) =>
+            {
+                Some(asset)
+            }
+            _ => None,
+        };
+        let Some(asset) = visible_asset else {
+            if let Some(object) = item.as_object_mut() {
+                object.remove("metadata");
+                object.remove("metadata_revision");
+                object.remove("skipped_fields");
+                object.insert("changed_fields".to_string(), json!([]));
+                object.insert("ok".to_string(), json!(false));
+                object.insert("applied".to_string(), json!(false));
+                if object.contains_key("status") {
+                    object.insert("status".to_string(), json!("failed"));
+                }
+                object.insert("error".to_string(), not_found.clone());
+            }
+            continue;
+        };
+        if let Some(object) = item.as_object_mut()
+            && let Some(metadata_value) = object.get("metadata").cloned()
+            && let Ok(mut view) = serde_json::from_value::<shiori_api::MetadataView>(metadata_value)
+        {
+            scope.filter_metadata_view(conn, &asset.asset_id, &asset.placement_path, &mut view)?;
+            object.insert(
+                "metadata".to_string(),
+                serde_json::to_value(view)
+                    .map_err(|error| db::internal_error("metadata encode", error))?,
+            );
+        }
+        if let Some(object) = item.as_object_mut() {
+            for key in ["changed_fields", "skipped_fields"] {
+                let Some(Value::Array(items)) = object.get(key).cloned() else {
+                    continue;
+                };
+                let visible: Vec<Value> = items
+                    .into_iter()
+                    .filter(|field| {
+                        field.as_str().is_some_and(|name| {
+                            scope.can_read_field(&asset.asset_id, &asset.placement_path, name)
+                        })
+                    })
+                    .collect();
+                object.insert(key.to_string(), Value::Array(visible));
+            }
+            if let Some(mut error_value) = object.get("error").cloned()
+                && let Some(current) = error_value
+                    .pointer_mut("/details/current")
+                    .and_then(Value::as_object_mut)
+                && let Some(metadata_value) = current.get("metadata").cloned()
+                && let Ok(mut view) =
+                    serde_json::from_value::<shiori_api::MetadataView>(metadata_value)
+            {
+                scope.filter_metadata_view(
+                    conn,
+                    &asset.asset_id,
+                    &asset.placement_path,
+                    &mut view,
+                )?;
+                current.insert(
+                    "metadata".to_string(),
+                    serde_json::to_value(view)
+                        .map_err(|error| db::internal_error("metadata encode", error))?,
+                );
+                object.insert("error".to_string(), error_value);
+            }
+        }
+    }
+    Ok(value)
+}
+
+pub(crate) fn stale_revision_error_for_auth(
+    conn: &Connection,
+    auth: &AuthContext,
+    asset: &AssetRow,
+) -> Result<ApiError, ApiError> {
+    let metadata = load_metadata_view_for_auth(conn, auth, asset)?;
+    let metadata_value = serde_json::to_value(&metadata)
+        .map_err(|error| db::internal_error("metadata encode", error))?;
+    Ok(
+        ApiError::new(ErrorCode::StaleRevision, "metadata revision changed").with_detail(
+            "current",
+            json!({
+                "metadata_revision": asset.metadata_revision,
+                "metadata": metadata_value,
+            }),
+        ),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -868,14 +1026,17 @@ fn process_revert_item(
         Ok(fields) => fields.clone().unwrap_or_else(all_descriptive_fields),
         Err(error) => return Ok(revert_failed(item, error.clone())),
     };
-    let asset = match load_active_asset(conn, &item.asset_id)? {
+    let asset = match load_active_asset(conn, auth, &item.asset_id)? {
         Ok(asset) => asset,
         Err(error) => return Ok(revert_failed(item, error)),
     };
+    if let Err(error) = metadata_access_error(conn, auth, &asset, &fields) {
+        return Ok(revert_failed(item, error));
+    }
     if asset.metadata_revision != item.expected_revision {
         return Ok(revert_failed(
             item,
-            assets::stale_revision_error(conn, &asset)?,
+            stale_revision_error_for_auth(conn, auth, &asset)?,
         ));
     }
     if item.to_revision < 1 || item.to_revision >= asset.metadata_revision {
@@ -901,7 +1062,7 @@ fn process_revert_item(
         } else {
             UpdateMetadataItemStatus::Unchanged
         };
-        let metadata = assets::load_metadata_view(conn, &asset)?;
+        let metadata = load_metadata_view_for_auth(conn, auth, &asset)?;
         return Ok(revert_succeeded(
             item,
             status,
@@ -940,7 +1101,7 @@ fn process_revert_item(
         return Ok(revert_failed(item, error));
     }
     let dry_metadata = if dry_run {
-        Some(assets::load_metadata_view(conn, &asset)?)
+        Some(load_metadata_view_for_auth(conn, auth, &asset)?)
     } else {
         None
     };
@@ -996,7 +1157,7 @@ fn process_revert_item(
     updated.metadata = diff.fields;
     updated.metadata_revision = commit.revision;
     updated.updated_at = now_text.to_string();
-    let metadata = assets::load_metadata_view(conn, &updated)?;
+    let metadata = load_metadata_view_for_auth(conn, auth, &updated)?;
     *any_changed = true;
     Ok(revert_succeeded(
         item,
@@ -1195,14 +1356,17 @@ fn process_review_item(
     request_id: &str,
     any_changed: &mut bool,
 ) -> Result<BatchItem<ReviewMetadataItemResult>, ApiError> {
-    let asset = match load_active_asset(conn, &item.asset_id)? {
+    let asset = match load_active_asset(conn, auth, &item.asset_id)? {
         Ok(asset) => asset,
         Err(error) => return Ok(review_failed(item, error)),
     };
+    if let Err(error) = metadata_access_error(conn, auth, &asset, &item.fields) {
+        return Ok(review_failed(item, error));
+    }
     if asset.metadata_revision != item.expected_revision {
         return Ok(review_failed(
             item,
-            assets::stale_revision_error(conn, &asset)?,
+            stale_revision_error_for_auth(conn, auth, &asset)?,
         ));
     }
     if is_ai_subject(auth) {

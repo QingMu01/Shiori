@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 在干净临时库 + 独立 Core 上运行发布冒烟：
-// 导入合成 PNG → 首个搜索 → asset get → stdio MCP（11 个只读工具 + search_assets）
+// 导入合成 PNG → 首个搜索 → asset get → stdio MCP（12 个只读工具 + search_assets）
 // → 回环 HTTP MCP（initialize/tools/list/search_assets + 错误 Host 403）→ core stop。
 //
 // 用法：
@@ -28,14 +28,15 @@ const READ_ONLY_TOOLS = [
   "get_capabilities",
   "get_job",
   "get_previews",
+  "get_rights",
   "list_facets",
   "manage_candidates",
   "read_content",
   "search_assets",
 ];
 const SEARCH_TOKEN = "smokeprobe";
-const EXPECTED_TOOL_COUNT = 19;
-const EXPECTED_TIER_COUNTS = { read_only: 11, metadata_write: 13, full_content_write: 19 };
+const EXPECTED_TOOL_COUNT = 20;
+const EXPECTED_TIER_COUNTS = { read_only: 12, metadata_write: 14, full_content_write: 20 };
 
 const USAGE = `用法:
   node scripts/release-smoke.mjs --bin-dir <DIR> [选项]
@@ -968,7 +969,7 @@ async function main() {
       search_hit_asset_id: stdioHit.asset_id,
       search_hit_version_id: stdioHit.version_id ?? null,
     };
-    log("stdio MCP 冒烟通过（6 工具 + search_assets 命中）");
+    log("stdio MCP 冒烟通过（只读工具 + search_assets 命中）");
     await stdioClient.close();
     stdioClient = null;
     if (stdioChild.exitCode === null && !stdioChild.killed) {

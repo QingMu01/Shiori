@@ -35,6 +35,48 @@ const STAGING_MARKER_SUFFIX: &str = ".stage";
 const PENDING_PUBLICATION_SETTING_PREFIX: &str = "backup_pending_publication:";
 const STALE_ORPHAN_MARKER_AGE_SECONDS: u64 = 86_400;
 const EXCLUDES: &[&str] = &["backups", "core.lock", "derived", "tmp"];
+const SCHEMA_V17_TABLES: [&str; 3] = ["asset_rights", "asset_rights_history", "access_rules"];
+const SCHEMA_V17_COLUMNS: &[(&str, &str)] = &[
+    ("asset_rights", "source_credential_known"),
+    ("asset_rights", "source_credential"),
+    ("asset_rights", "license_scope_known"),
+    ("asset_rights", "license_scope"),
+    ("asset_rights", "valid_from_known"),
+    ("asset_rights", "valid_from"),
+    ("asset_rights", "valid_from_epoch"),
+    ("asset_rights", "valid_until_known"),
+    ("asset_rights", "valid_until"),
+    ("asset_rights", "valid_until_epoch"),
+    ("asset_rights", "responsible_party_known"),
+    ("asset_rights", "responsible_party"),
+    ("asset_rights", "review_status_known"),
+    ("asset_rights", "review_status"),
+    ("asset_rights", "note_known"),
+    ("asset_rights", "note"),
+    ("asset_rights", "revision"),
+    ("asset_rights", "updated_at"),
+    ("asset_rights", "updated_by_json"),
+    ("asset_rights_history", "asset_id"),
+    ("asset_rights_history", "revision"),
+    ("asset_rights_history", "at"),
+    ("asset_rights_history", "source_json"),
+    ("asset_rights_history", "changes_json"),
+    ("asset_rights_history", "batch_id"),
+    ("access_rules", "rule_id"),
+    ("access_rules", "principal_kind"),
+    ("access_rules", "principal_id"),
+    ("access_rules", "effect"),
+    ("access_rules", "resource_scope"),
+    ("access_rules", "resource_json"),
+    ("access_rules", "field_scope"),
+    ("access_rules", "fields_json"),
+    ("access_rules", "collection_scope"),
+    ("access_rules", "collection_ids_json"),
+    ("access_rules", "revision"),
+    ("access_rules", "created_at"),
+    ("access_rules", "updated_at"),
+    ("access_rules", "updated_by_json"),
+];
 
 fn ops_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -2137,6 +2179,39 @@ fn inspect_catalog(
             );
         }
     }
+    if db_schema.is_some_and(|version| version >= 17) {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_v17: Vec<&'static str> = SCHEMA_V17_TABLES
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        let missing_columns: Vec<String> = SCHEMA_V17_COLUMNS
+            .iter()
+            .filter(|(table, column)| !column_exists(table, column))
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        if !missing_v17.is_empty() || !missing_columns.is_empty() {
+            let mut missing_parts: Vec<String> = Vec::new();
+            missing_parts.extend(missing_v17.iter().map(|name| (*name).to_string()));
+            missing_parts.extend(missing_columns.iter().map(|name| (*name).to_string()));
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(format!(
+                    "catalog is missing required schema v17 tables/columns: {}",
+                    missing_parts.join(", ")
+                )),
+            );
+        }
+    }
 
     if let Some(manifest) = manifest
         && (missing.is_empty() || !legacy_v1)
@@ -3393,6 +3468,38 @@ fn validate_restored_catalog(
             return Err(ValidationFailure {
                 code: "catalog_integrity_failed",
                 detail: "staged catalog is missing required schema v16 tables/columns".to_string(),
+            });
+        }
+    }
+    if schema >= 17 {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_tables: Vec<&'static str> = SCHEMA_V17_TABLES
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        let missing_columns: Vec<String> = SCHEMA_V17_COLUMNS
+            .iter()
+            .filter(|(table, column)| !column_exists(table, column))
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        if !missing_tables.is_empty() || !missing_columns.is_empty() {
+            let mut missing_parts: Vec<String> = Vec::new();
+            missing_parts.extend(missing_tables.iter().map(|name| (*name).to_string()));
+            missing_parts.extend(missing_columns);
+            return Err(ValidationFailure {
+                code: "catalog_integrity_failed",
+                detail: format!(
+                    "staged catalog is missing required schema v17 tables/columns: {}",
+                    missing_parts.join(", ")
+                ),
             });
         }
     }

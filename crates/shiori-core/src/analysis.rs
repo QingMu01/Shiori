@@ -6184,7 +6184,11 @@ pub(crate) fn capabilities(state: &CoreState, values: &Value) -> (Result<Value, 
                 requires_outbound: !view.local,
             });
         }
-        let coverage = compute_coverage(&conn, &AnalysisCoverageParams::default())?;
+        let coverage = compute_coverage(
+            &conn,
+            &AnalysisCoverageParams::default(),
+            &crate::access::AccessScope::admin(),
+        )?;
         let semantic_indexed = coverage.machine_suggestions.assets_with_suggestions;
         let text_vector_indexed = match effective_provider_view(&conn, TaskKind::TextEmbedding)? {
             EffectiveProviderView {
@@ -6881,12 +6885,22 @@ pub(crate) fn usage(state: &CoreState, values: &Value) -> (Result<Value, ApiErro
 // Coverage
 // ---------------------------------------------------------------------------
 
-pub(crate) fn coverage(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
+pub(crate) fn coverage(
+    state: &CoreState,
+    auth: &crate::dispatch::AuthContext,
+    values: &Value,
+) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
         params::check_known_keys(values, &["asset_ids", "collection_id"], "coverage params")?;
         let parsed: AnalysisCoverageParams = params::deserialize(values)?;
         let conn = state.db.lock();
-        let result = compute_coverage(&conn, &parsed)?;
+        crate::dispatch::recheck_session(
+            &conn,
+            state.library_id(),
+            auth.session().map(|session| session.session_id.as_str()),
+        )?;
+        let access = crate::access::AccessScope::load(&conn, auth)?;
+        let result = compute_coverage(&conn, &parsed, &access)?;
         serde_json::to_value(result).map_err(|error| db::internal_error("result encode", error))
     })();
     (result, false)
@@ -6895,43 +6909,74 @@ pub(crate) fn coverage(state: &CoreState, values: &Value) -> (Result<Value, ApiE
 fn compute_coverage(
     conn: &Connection,
     parsed: &AnalysisCoverageParams,
+    access: &crate::access::AccessScope,
 ) -> Result<AnalysisCoverageResult, ApiError> {
     let (mut scope, _excluded) = resolve_batch_scope(conn, parsed.asset_ids.as_deref())?;
     if let Some(collection_id) = &parsed.collection_id {
+        if access.is_restricted() && !access.can_read_collection(collection_id) {
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+        }
         let members: HashSet<String> = collection_active_asset_ids(conn, collection_id)?
             .into_iter()
             .collect();
         scope.retain(|scope_asset| members.contains(&scope_asset.asset.asset_id));
     }
+    if access.is_restricted() {
+        scope.retain(|scope_asset| {
+            access.can_read_asset(
+                &scope_asset.asset.asset_id,
+                &scope_asset.asset.placement_path,
+            )
+        });
+    }
+    let field_readable = |asset: &AssetRow, field: &str| -> bool {
+        access.is_unrestricted()
+            || access.can_read_field(&asset.asset_id, &asset.placement_path, field)
+    };
     let total_active = scope.len() as u64;
+    let mut description_total = 0u64;
     let mut description_covered = 0u64;
+    let mut tags_total = 0u64;
     let mut tags_covered = 0u64;
     for scope_asset in &scope {
-        if scope_asset
-            .asset
-            .metadata
-            .description
-            .as_deref()
-            .map(|value| !value.trim().is_empty())
-            .unwrap_or(false)
-        {
-            description_covered += 1;
+        if field_readable(&scope_asset.asset, "description") {
+            description_total += 1;
+            if scope_asset
+                .asset
+                .metadata
+                .description
+                .as_deref()
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false)
+            {
+                description_covered += 1;
+            }
         }
-        if scope_asset
-            .asset
-            .metadata
-            .tags
-            .iter()
-            .any(|tag| !tag.trim().is_empty())
-        {
-            tags_covered += 1;
+        if field_readable(&scope_asset.asset, "tags") {
+            tags_total += 1;
+            if scope_asset
+                .asset
+                .metadata
+                .tags
+                .iter()
+                .any(|tag| !tag.trim().is_empty())
+            {
+                tags_covered += 1;
+            }
         }
     }
+    let semantic_total = scope
+        .iter()
+        .filter(|scope_asset| field_readable(&scope_asset.asset, "machine_suggestions"))
+        .count() as u64;
     let semantic_provider = resolve_effective_provider(conn, TaskKind::SemanticAnalysis)?;
     let mut suggestions_covered = 0u64;
     let mut semantic_summaries: BTreeMap<String, SemanticCoverageSummary> = BTreeMap::new();
     if let Some(provider) = semantic_provider.provider() {
         for scope_asset in &scope {
+            if !field_readable(&scope_asset.asset, "machine_suggestions") {
+                continue;
+            }
             if let Some(summary) = semantic_asset_coverage(
                 conn,
                 &scope_asset.asset.asset_id,
@@ -6965,6 +7010,14 @@ fn compute_coverage(
         let mut units_unknown = 0u64;
         let mut units_skipped = 0u64;
         for scope_asset in &scope {
+            if task == TaskKind::SemanticAnalysis
+                && !field_readable(&scope_asset.asset, "machine_suggestions")
+            {
+                continue;
+            }
+            if task == TaskKind::Ocr && !field_readable(&scope_asset.asset, "ocr") {
+                continue;
+            }
             let specs = asset_unit_specs(
                 conn,
                 task,
@@ -7132,15 +7185,15 @@ fn compute_coverage(
         total_active,
         authoritative_descriptions: CoverageFraction {
             covered: description_covered,
-            total: total_active,
+            total: description_total,
         },
         authoritative_tags: CoverageFraction {
             covered: tags_covered,
-            total: total_active,
+            total: tags_total,
         },
         machine_suggestions: SuggestionCoverage {
             assets_with_suggestions: suggestions_covered,
-            total: total_active,
+            total: semantic_total,
         },
         tasks,
         collection_id: parsed.collection_id.clone(),

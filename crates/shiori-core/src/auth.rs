@@ -118,7 +118,8 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "deliveries.get"
         | "candidates.get"
         | "candidates.list"
-        | "candidates.preview" => MethodSpec::regular(CapabilityTier::ReadOnly, false),
+        | "candidates.preview"
+        | "assets.rights.get" => MethodSpec::regular(CapabilityTier::ReadOnly, false),
         "candidates.create" | "candidates.update" | "candidates.delete" => {
             MethodSpec::regular(CapabilityTier::ReadOnly, true)
         }
@@ -164,7 +165,10 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.retention.get"
         | "admin.trash.list"
         | "admin.backup.verify"
-        | "admin.jobs.diagnose" => MethodSpec::admin(false),
+        | "admin.jobs.diagnose"
+        | "admin.rights.get"
+        | "admin.access.rule.get"
+        | "admin.access.rule.list" => MethodSpec::admin(false),
         "approval.request" => MethodSpec::regular(CapabilityTier::ReadOnly, true),
         "admin.approval.policy.get" | "admin.approval.list" | "admin.approval.get" => {
             MethodSpec::admin(false)
@@ -204,7 +208,12 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.upload_session.seal"
         | "admin.upload_session.cancel"
         | "admin.retention.set"
-        | "admin.retention.purge" => MethodSpec::admin(true),
+        | "admin.retention.purge"
+        | "admin.rights.revise"
+        | "admin.rights.backfill"
+        | "admin.rights.revert"
+        | "admin.access.rule.set"
+        | "admin.access.rule.delete" => MethodSpec::admin(true),
         _ => return None,
     };
     Some(spec)
@@ -319,6 +328,15 @@ pub const ALL_METHOD_NAMES: &[&str] = &[
     "admin.import_root.add",
     "admin.import_root.list",
     "admin.import_root.remove",
+    "assets.rights.get",
+    "admin.rights.get",
+    "admin.rights.revise",
+    "admin.rights.backfill",
+    "admin.rights.revert",
+    "admin.access.rule.get",
+    "admin.access.rule.list",
+    "admin.access.rule.set",
+    "admin.access.rule.delete",
 ];
 
 pub fn capability_error(

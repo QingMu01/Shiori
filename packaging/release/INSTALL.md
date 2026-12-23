@@ -115,7 +115,7 @@ node scripts/release-smoke.mjs --bin-dir <解压后的顶层目录> --platform l
 node scripts/release-smoke.mjs --bin-dir <解压后的顶层目录> --platform windows
 ```
 
-`release-smoke.mjs` 会在临时库上启动独立 Core，生成合成 PNG、导入、执行首个搜索与 `asset get`，再启动 stdio MCP（只读会话应为 11 个工具并命中搜索）和回环 HTTP MCP（错误 Host 返回 403，initialize/tools/list/search_assets 通过）。正式发布不应使用 `--skip-http`。
+`release-smoke.mjs` 会在临时库上启动独立 Core，生成合成 PNG、导入、执行首个搜索与 `asset get`，再启动 stdio MCP（只读会话应为 12 个工具并命中搜索）和回环 HTTP MCP（错误 Host 返回 403，initialize/tools/list/search_assets 通过）。正式发布不应使用 `--skip-http`。
 
 ## 4. 快速开始：启动 Core、导入与首次选材
 
@@ -234,11 +234,11 @@ AI 客户端每次调用都由 Core 校验会话档位、范围、资源状态�
 
 | 档位 | MCP 可见工具数 | 能力 |
 |---|---|---|
-| `read_only` | 11 | 搜索、读取资产/预览/内容、facets、任务查询、直接导出 `export_assets`、相似检索 `find_similar`、候选集管理 `manage_candidates`、任务取消 `cancel_job`、能力查询 `get_capabilities` |
-| `metadata_write` | 13 | 追加 `update_metadata`（含候选集引用写回）、`update_collections` |
-| `full_content_write` | 19 | 追加 6 个内容工具（导入、替换、帧结构、移动、删除、恢复） |
+| `read_only` | 12 | 搜索、读取资产/预览/内容/权利、facets、任务查询、直接导出 `export_assets`、相似检索 `find_similar`、候选集管理 `manage_candidates`、任务取消 `cancel_job`、能力查询 `get_capabilities`、权利读取 `get_rights` |
+| `metadata_write` | 14 | 追加 `update_metadata`（含候选集引用写回）、`update_collections` |
+| `full_content_write` | 20 | 追加 6 个内容工具（导入、替换、帧结构、移动、删除、恢复） |
 
-完整授权下共 19 个工具；导出属于只读能力，直接写入调用方指定的库外目标目录（不得位于素材库/运行时目录内）并受路径安全约束；超出策略阈值的操作会返回审批字段，需管理员在 UI/管理通道批准后重试。候选集属于创建它的会话，其他会话不可见；`find_similar` 只复用已有视觉索引、不发起外部模型调用。
+完整授权下共 20 个工具；导出属于只读能力，直接写入调用方指定的库外目标目录（不得位于素材库/运行时目录内）并受路径安全约束；超出策略阈值的操作会返回审批字段，需管理员在 UI/管理通道批准后重试。候选集属于创建它的会话，其他会话不可见；`find_similar` 只复用已有视觉索引、不发起外部模型调用；权利读取受独立访问规则字段范围约束，权利修订/补录/回退与访问规则管理仅经 Core API/CLI 管理通道。
 
 ### 自动只读会话与手动提权
 

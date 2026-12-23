@@ -752,7 +752,7 @@ fn schema_v15_new_library_and_v14_migration() {
     let mut ws = Workspace::start();
     let (asset_id, version_id) = ws.import_sample(SampleCode::D);
     let info = ws.admin.server_info().expect("server info");
-    assert_eq!(info.library_schema_version, 16);
+    assert_eq!(info.library_schema_version, 17);
     {
         let db = open_db(&ws.library);
         for table in ["candidate_sets", "candidate_items", "job_history"] {
@@ -795,7 +795,11 @@ fn schema_v15_new_library_and_v14_migration() {
              ALTER TABLE analysis_units DROP COLUMN provider_pinned;
              ALTER TABLE analysis_outbound_log DROP COLUMN external;
              ALTER TABLE analysis_usage DROP COLUMN external;
-             DELETE FROM schema_migrations WHERE version IN (15, 16);",
+             DROP TABLE IF EXISTS asset_rights_history;
+             DROP TABLE IF EXISTS asset_rights;
+             DROP TABLE IF EXISTS access_rules;
+             DELETE FROM settings WHERE key = \'access_generation\';
+             DELETE FROM schema_migrations WHERE version IN (15, 16, 17);",
         )
         .expect("downgrade to v14");
     }
@@ -809,7 +813,7 @@ fn schema_v15_new_library_and_v14_migration() {
     let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &[]);
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        16
+        17
     );
     let backups: Vec<String> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -819,7 +823,7 @@ fn schema_v15_new_library_and_v14_migration() {
         .collect();
     assert_eq!(backups.len(), 1);
     assert!(
-        backups[0].starts_with("migration-v14-to-v16-"),
+        backups[0].starts_with("migration-v14-to-v17-"),
         "{backups:?}"
     );
     let asset = admin

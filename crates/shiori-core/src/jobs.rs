@@ -781,11 +781,8 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
     let job_id = params::require_string(job_id_value, "job_id", false)?;
     let _: GetJobParams = params::deserialize(values)?;
 
-    let view = {
-        let conn = state.db.lock();
-        load_job_view(&conn, job_id)?
-    };
-    let Some(view) = view else {
+    let conn = state.db.lock();
+    let Some(mut view) = load_job_view(&conn, job_id)? else {
         return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
     };
     if !auth.is_admin() {
@@ -800,8 +797,167 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
         if !visible {
             return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
         }
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
+        filter_job_view_for_access(&conn, &scope, &mut view)?;
     }
     serde_json::to_value(&view).map_err(|error| db::internal_error("result encode", error))
+}
+
+/// Filters job results and history details through the caller's read scope so
+/// hidden assets never leak through task output (contract §8.58).
+pub(crate) fn filter_job_view_for_access(
+    conn: &rusqlite::Connection,
+    scope: &crate::access::AccessScope,
+    view: &mut JobView,
+) -> Result<(), ApiError> {
+    if scope.is_unrestricted() {
+        return Ok(());
+    }
+    if let Some(result) = view.result.take() {
+        let mut keep_result = true;
+        let mut result = result;
+        match &mut result {
+            JobResult::ImportCommit(import) => {
+                let before = import.items.len();
+                let mut visible = Vec::with_capacity(before);
+                for item in import.items.drain(..) {
+                    let keep = match &item.asset_id {
+                        Some(asset_id) => scope.can_read_asset_by_id(conn, asset_id)?,
+                        None => true,
+                    };
+                    if keep {
+                        visible.push(item);
+                    }
+                }
+                import.items = visible;
+                if import.items.len() != before {
+                    import.success_count =
+                        import.items.iter().filter(|item| item.ok).count() as u32;
+                    import.failure_count =
+                        import.items.iter().filter(|item| !item.ok).count() as u32;
+                }
+            }
+            JobResult::AnalysisBatch(batch) => {
+                let before = batch.items.len();
+                let mut visible = Vec::with_capacity(before);
+                for item in batch.items.drain(..) {
+                    if scope.can_read_asset_by_id(conn, &item.asset_id)? {
+                        visible.push(item);
+                    }
+                }
+                batch.items = visible;
+                if batch.items.len() != before {
+                    batch.counts.total = batch.items.len() as u64;
+                    batch.counts.succeeded = batch
+                        .items
+                        .iter()
+                        .filter(|item| item.status == "succeeded")
+                        .count() as u64;
+                    batch.counts.failed = batch
+                        .items
+                        .iter()
+                        .filter(|item| item.status == "failed" || item.status == "unknown")
+                        .count() as u64;
+                    batch.counts.waiting = batch
+                        .items
+                        .iter()
+                        .filter(|item| {
+                            matches!(item.status.as_str(), "queued" | "running" | "skipped")
+                        })
+                        .count() as u64;
+                    batch.counts.reused = batch.counts.reused.min(batch.counts.total);
+                    batch.items_truncated = true;
+                }
+            }
+            JobResult::ExportAssets(export) => {
+                let before = export.items.len();
+                let mut visible = Vec::with_capacity(before);
+                for item in export.items.drain(..) {
+                    if scope.can_read_asset_by_id(conn, &item.asset_id)? {
+                        visible.push(item);
+                    }
+                }
+                export.items = visible;
+                if export.items.len() != before {
+                    export.success_count =
+                        export.items.iter().filter(|item| item.ok).count() as u32;
+                    export.failure_count =
+                        export.items.iter().filter(|item| !item.ok).count() as u32;
+                }
+            }
+            JobResult::SaveAs(save_as) => {
+                if !scope.can_read_asset_by_id(conn, &save_as.asset_id)?
+                    || !scope.can_read_asset_by_id(conn, &save_as.source_asset_id)?
+                {
+                    keep_result = false;
+                }
+            }
+        }
+        if keep_result {
+            view.result = Some(result);
+        }
+    }
+    for entry in &mut view.history {
+        let original = entry.detail.clone();
+        match sanitize_job_detail(conn, scope, &original)? {
+            Some(value) => entry.detail = value,
+            None => entry.detail = Value::Null,
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_job_detail(
+    conn: &rusqlite::Connection,
+    scope: &crate::access::AccessScope,
+    value: &Value,
+) -> Result<Option<Value>, ApiError> {
+    match value {
+        Value::Array(items) => {
+            let mut output = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(sanitized) = sanitize_job_detail(conn, scope, item)? {
+                    output.push(sanitized);
+                }
+            }
+            Ok(Some(Value::Array(output)))
+        }
+        Value::Object(map) => {
+            for key in ["asset_id", "source_asset_id", "child_asset_id"] {
+                if let Some(Value::String(asset_id)) = map.get(key)
+                    && !scope.can_read_asset_by_id(conn, asset_id)?
+                {
+                    if key == "asset_id" && map.contains_key("index") {
+                        return Ok(None);
+                    }
+                    let mut copy = map.clone();
+                    copy.remove(key);
+                    return sanitize_job_detail(conn, scope, &Value::Object(copy));
+                }
+            }
+            if let Some(Value::Array(items)) = map.get("asset_ids") {
+                let mut visible = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Some(asset_id) = item.as_str()
+                        && scope.can_read_asset_by_id(conn, asset_id)?
+                    {
+                        visible.push(Value::String(asset_id.to_string()));
+                    }
+                }
+                let mut copy = map.clone();
+                copy.insert("asset_ids".to_string(), Value::Array(visible));
+                return sanitize_job_detail(conn, scope, &Value::Object(copy));
+            }
+            let mut copy = serde_json::Map::new();
+            for (key, item) in map {
+                if let Some(sanitized) = sanitize_job_detail(conn, scope, item)? {
+                    copy.insert(key.clone(), sanitized);
+                }
+            }
+            Ok(Some(Value::Object(copy)))
+        }
+        other => Ok(Some(other.clone())),
+    }
 }
 
 const JOBS_CURSOR_VERSION: u32 = 1;
@@ -1449,15 +1605,18 @@ pub fn mark_job_cancelled(
 }
 
 fn published_outputs_from_result(
+    conn: &Connection,
+    auth: &AuthContext,
+    scope: &crate::access::AccessScope,
     job_id: &str,
     result: Option<&JobResult>,
-) -> Vec<PublishedJobOutput> {
+) -> Result<Vec<PublishedJobOutput>, ApiError> {
     match result {
         Some(JobResult::ExportAssets(export)) => {
-            if export.aborted {
-                Vec::new()
-            } else {
-                vec![PublishedJobOutput {
+            if !export.aborted
+                && crate::export::event_delivery_visible(conn, auth, scope, &export.delivery_id)?
+            {
+                Ok(vec![PublishedJobOutput {
                     kind: "delivery".to_string(),
                     id: export.delivery_id.clone(),
                     status: "delivered".to_string(),
@@ -1465,30 +1624,49 @@ fn published_outputs_from_result(
                         "target_path={}; outputs={}; manifest_sha256={}",
                         export.target_path, export.success_count, export.manifest_sha256
                     ),
-                }]
+                }])
+            } else {
+                Ok(Vec::new())
             }
         }
-        Some(JobResult::SaveAs(save)) => vec![PublishedJobOutput {
-            kind: "asset".to_string(),
-            id: save.asset_id.clone(),
-            status: "created".to_string(),
-            summary: format!(
-                "version_id={}; source_asset_id={}; frames={}",
-                save.version_id, save.source_asset_id, save.frame_count
-            ),
-        }],
-        Some(JobResult::ImportCommit(import)) => import
-            .items
-            .iter()
-            .filter(|item| item.ok && item.asset_id.is_some())
-            .map(|item| PublishedJobOutput {
-                kind: "asset".to_string(),
-                id: item.asset_id.clone().unwrap_or_default(),
-                status: "imported".to_string(),
-                summary: format!("source={}; index={}", item.source, item.index),
-            })
-            .collect(),
-        Some(JobResult::AnalysisBatch(analysis)) => vec![PublishedJobOutput {
+        Some(JobResult::SaveAs(save)) => {
+            if scope.can_read_asset_by_id(conn, &save.asset_id)?
+                && scope.can_read_asset_by_id(conn, &save.source_asset_id)?
+            {
+                Ok(vec![PublishedJobOutput {
+                    kind: "asset".to_string(),
+                    id: save.asset_id.clone(),
+                    status: "created".to_string(),
+                    summary: format!(
+                        "version_id={}; source_asset_id={}; frames={}",
+                        save.version_id, save.source_asset_id, save.frame_count
+                    ),
+                }])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        Some(JobResult::ImportCommit(import)) => {
+            let mut outputs = Vec::new();
+            for item in &import.items {
+                if !item.ok {
+                    continue;
+                }
+                let Some(asset_id) = &item.asset_id else {
+                    continue;
+                };
+                if scope.can_read_asset_by_id(conn, asset_id)? {
+                    outputs.push(PublishedJobOutput {
+                        kind: "asset".to_string(),
+                        id: asset_id.clone(),
+                        status: "imported".to_string(),
+                        summary: format!("source={}; index={}", item.source, item.index),
+                    });
+                }
+            }
+            Ok(outputs)
+        }
+        Some(JobResult::AnalysisBatch(analysis)) => Ok(vec![PublishedJobOutput {
             kind: "analysis_results".to_string(),
             id: job_id.to_string(),
             status: "completed".to_string(),
@@ -1499,8 +1677,8 @@ fn published_outputs_from_result(
                 analysis.counts.failed,
                 analysis.counts.total
             ),
-        }],
-        None => Vec::new(),
+        }]),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -1609,6 +1787,7 @@ fn cancel_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result
         ),
         None => None,
     };
+    let scope = crate::access::AccessScope::load(&conn, auth)?;
     let tx = db::map_db("transaction begin", conn.transaction())?;
     let (status, outcome, cancelled, reason_out, message) = match previous_status {
         JobStatus::Queued => {
@@ -1804,7 +1983,7 @@ fn cancel_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result
         outcome,
         JobCancelOutcome::AlreadyTerminal | JobCancelOutcome::AlreadyCancelled
     ) {
-        published_outputs_from_result(&parsed.job_id, parsed_result.as_ref())
+        published_outputs_from_result(&tx, auth, &scope, &parsed.job_id, parsed_result.as_ref())?
     } else {
         Vec::new()
     };

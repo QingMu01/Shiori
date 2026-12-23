@@ -64,7 +64,34 @@ fn search_filters_schema() -> Value {
                 "maxItems": 50,
                 "items": { "type": "string" }
             },
-            "series": { "type": "string" }
+            "series": { "type": "string" },
+            "rights_status": { "type": "string", "enum": ["valid", "expired", "unknown"] },
+            "rights_review_status": { "type": "string", "enum": ["unknown", "unreviewed", "accepted", "rejected"] },
+            "rights_license_scope": { "type": "string" },
+            "rights_responsible_party": { "type": "string" },
+            "rights_missing_fields": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": [
+                        "source_credential", "license_scope", "valid_from", "valid_until",
+                        "responsible_party", "review_status", "note"
+                    ]
+                }
+            }
+        }
+    })
+}
+
+fn rights_fields_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": {
+            "type": "string",
+            "enum": [
+                "source_credential", "license_scope", "valid_from", "valid_until",
+                "responsible_party", "review_status", "note"
+            ]
         }
     })
 }
@@ -223,7 +250,9 @@ pub fn tool_defs() -> Vec<ToolDef> {
                             "enum": [
                                 "asset_class", "mime", "frame_structure_mode", "transparent",
                                 "has_alpha_channel", "slot_count", "playback_frame_count",
-                                "fps", "loop", "tags", "series", "collection", "completeness"
+                                "fps", "loop", "tags", "series", "collection", "completeness",
+                                "rights_status", "rights_review_status", "rights_license_scope",
+                                "rights_responsible_party"
                             ]
                         }
                     }
@@ -647,6 +676,21 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {}
+            }),
+        },
+        ToolDef {
+            name: "get_rights",
+            description: "Read authoritative rights facts (known/unknown per field), revision, derived status, sources and optional history for one asset.",
+            min_tier: CapabilityTier::ReadOnly,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "asset_id": { "type": "string" },
+                    "fields": rights_fields_schema(),
+                    "include_history": { "type": "boolean" }
+                },
+                "required": ["asset_id"]
             }),
         },
     ]

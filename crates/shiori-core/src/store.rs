@@ -203,6 +203,12 @@ pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>, ApiEr
     )
 }
 
+pub fn index_generation(conn: &Connection) -> Result<u64, ApiError> {
+    Ok(get_setting(conn, "index_generation")?
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0))
+}
+
 pub fn bump_index_generation(conn: &Connection) -> Result<u64, ApiError> {
     let current = get_setting(conn, "index_generation")?
         .and_then(|value| value.parse::<u64>().ok())
@@ -217,6 +223,28 @@ pub fn bump_index_generation(conn: &Connection) -> Result<u64, ApiError> {
         ),
     )?;
     Ok(next)
+}
+
+pub fn bump_access_generation(conn: &Connection) -> Result<u64, ApiError> {
+    let current = get_setting(conn, "access_generation")?
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let next = current.saturating_add(1);
+    db::map_db(
+        "access generation update",
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES ('access_generation', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![next.to_string()],
+        ),
+    )?;
+    Ok(next)
+}
+
+pub fn access_generation(conn: &Connection) -> Result<u64, ApiError> {
+    Ok(get_setting(conn, "access_generation")?
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0))
 }
 
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), ApiError> {

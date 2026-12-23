@@ -5612,6 +5612,10 @@ fn schema_v8_to_v9_upgrade_backfills_v2_derived_stats_and_rebuilds_documents() {
              ALTER TABLE analysis_units DROP COLUMN provider_pinned;
              ALTER TABLE analysis_outbound_log DROP COLUMN external;
              ALTER TABLE analysis_usage DROP COLUMN external;
+             DROP TABLE IF EXISTS asset_rights_history;
+             DROP TABLE IF EXISTS asset_rights;
+             DROP TABLE IF EXISTS access_rules;
+             DELETE FROM settings WHERE key = 'access_generation';
 ",
         )
         .expect("drop post-v8 schema additions");

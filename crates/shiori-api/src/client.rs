@@ -1013,6 +1013,74 @@ impl ApiClient {
     ) -> Result<JobDiagnoseResult, ClientError> {
         self.call("admin.jobs.diagnose", params)
     }
+
+    pub fn assets_rights_get(
+        &mut self,
+        params: &RightsGetParams,
+    ) -> Result<RightsView, ClientError> {
+        self.call("assets.rights.get", params)
+    }
+
+    pub fn admin_rights_get(
+        &mut self,
+        params: &AdminRightsGetParams,
+    ) -> Result<RightsView, ClientError> {
+        self.call("admin.rights.get", params)
+    }
+
+    pub fn admin_rights_revise(
+        &mut self,
+        params: &AdminRightsReviseParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<RightsView, ClientError> {
+        self.call_with_key("admin.rights.revise", params, idempotency_key)
+    }
+
+    pub fn admin_rights_backfill(
+        &mut self,
+        params: &AdminRightsBackfillParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<AdminRightsBackfillResult, ClientError> {
+        self.call_with_key("admin.rights.backfill", params, idempotency_key)
+    }
+
+    pub fn admin_rights_revert(
+        &mut self,
+        params: &AdminRightsRevertParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<RightsView, ClientError> {
+        self.call_with_key("admin.rights.revert", params, idempotency_key)
+    }
+
+    pub fn admin_access_rule_get(
+        &mut self,
+        params: &AccessRuleGetParams,
+    ) -> Result<AccessRuleView, ClientError> {
+        self.call("admin.access.rule.get", params)
+    }
+
+    pub fn admin_access_rule_list(
+        &mut self,
+        params: &AccessRuleListParams,
+    ) -> Result<AccessRuleListResult, ClientError> {
+        self.call("admin.access.rule.list", params)
+    }
+
+    pub fn admin_access_rule_set(
+        &mut self,
+        params: &AccessRuleSetParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<AccessRuleSetResult, ClientError> {
+        self.call_with_key("admin.access.rule.set", params, idempotency_key)
+    }
+
+    pub fn admin_access_rule_delete(
+        &mut self,
+        params: &AccessRuleDeleteParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<AccessRuleDeleteResult, ClientError> {
+        self.call_with_key("admin.access.rule.delete", params, idempotency_key)
+    }
 }
 
 fn read_admin_token(runtime_dir: &Path) -> Result<String, ClientError> {

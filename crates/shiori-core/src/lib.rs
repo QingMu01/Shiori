@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde_json::Value;
 use shiori_api::Channel;
 
+pub(crate) mod access;
 pub mod analysis;
 pub mod approvals;
 pub mod assets;
@@ -53,6 +54,7 @@ pub mod preview;
 pub mod processor;
 pub mod quota;
 pub mod retention;
+pub(crate) mod rights;
 pub mod runtime;
 pub mod samples;
 pub mod save_as;

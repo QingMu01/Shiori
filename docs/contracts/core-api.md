@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.32 |
+| 版本 | v0.33 |
 | 日期 | 2026-12-23 |
-| 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 交付与运维、阶段 3.3 单机发布、阶段 4.1 连续选材与阶段 4.2 模型切换/索引代次 Core/契约/库 schema 均已实现；库 schema v16 已实现） |
+| 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 交付与运维、阶段 3.3 单机发布、阶段 4.1 连续选材与阶段 4.2 模型切换/索引代次与阶段 4.3 权利事实/独立读取访问控制 Core/契约/库 schema 均已实现；库 schema v17 已实现） |
 | 协议版本 | `1` |
-| 设计依据 | [设计书 v0.21](../DESIGN.md) · [实现与交付计划 v0.23](../IMPLEMENTATION.md) |
+| 设计依据 | [设计书 v0.22](../DESIGN.md) · [实现与交付计划 v0.24](../IMPLEMENTATION.md) |
 | 对应类型 | `crates/shiori-api` |
 
 本文定义 Core daemon 的本地传输、通道鉴权、方法、错误、存储语义、合成样本和预览/指纹规则。接口字段、错误码和信封以本文为准；实现、测试与 `crates/shiori-api` 的 DTO 必须与本文同步。设计行为以设计书为准，交付范围以实现计划为准。
@@ -16,7 +16,7 @@
 - **协议版本**：所有信封带 `protocol_version: "1"`。服务端收到其他值时返回 `invalid_request`，`details.reason = "unsupported_protocol_version"`，并附 `supported_protocol_versions: ["1"]`。客户端不得重试，需升级后重连。
 - **API 版本**：`server.info` 返回 `api_version: "1"`；同一协议版本内只做向后兼容的字段扩展。客户端必须忽略响应中未知字段；服务端拒绝请求中未知字段（`invalid_request`，`details.reason = "unknown_field"`，`details.field` 指出字段）。
 - **枚举扩展与未知值**：同一 API 版本内允许向响应中的字符串枚举追加新值（例如 `HitReasonKind`、`RetrievalMode`、`TaskKind` 已新增的检索理由与 `query_embedding`）。客户端反向解码时必须把无法识别的值映射为安全的 `unknown` 哨兵而不是解码失败或协议错误；适配器/CLI 文本输出使用 snake_case 稳定名称（如 `text_vector`、`query_embedding`），未知值输出 `unknown`。已知值名称与既有 JSON 示例保持不变。请求中的枚举字段仍只接受当前契约列出的值（未知 `task_kind`/能力项等返回 `invalid_request`，`details.reason = "invalid_value"`）。
-- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前契约定为 `16`，当前实现为 `16`；阶段 4.2 实现自 v15 单次迁移至 v16，阶段 4.1 至 v15，阶段 3.2 至 v14，阶段 3.1 及以前的实现为 v13）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留；迁移过程中进程崩溃/断电时，已提交事务保留、未提交事务回滚，下次启动按 `schema_migrations` 当前版本继续（未提交则重新生成备份并重试，已提交则补齐 `library.json`）。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。schema v7 迁移重建 `version_file_refs`，主键改为 `(version_id, role, ordinal)` 并保留请求顺序列；既有行按原顺序保留、`ordinal` 复制为 0；迁移前后的备份与单事务语义不变。schema v8 清理既有重复的活跃分析单元（`queued`/`running` 按规范化目标与 queued 作用域合并到最小 `unit_id`，关联 `job_items.unit_id` 一并重定向）并建立唯一索引 `idx_analysis_units_active_target`（规范化目标，活跃状态）与 `idx_analysis_units_queued_scope`（queued 单元作用域），防止同一输入身份被重复派发。schema v9 为 `search_documents` 增加 `semantic_json`（存储当前有效语义建议的身份与文本，供词法索引重建核对），并扩展 `controlled_terms` 的中英文同义别名（含向上/向下/特效/受击/循环/透明/起始/峰值/消散/角色脚下等）；旧文档的 `semantic_json` 默认为 `{}`，重建时由 Core 从权威字段与当前有效派生建议重新生成。schema v9 迁移同时将 `search_documents_reconcile` 标记为 `true`，后台协调器据此重建搜索文档；协调器还比对当前别名、语义建议与文档字段内容，检测到漂移后重建。旧库中 `processor_version` 为 `1` 或缺少 `manifest_json` 的 `version_stats` 派生输出由后台协调逻辑按当前处理器版本重新入队重建，不修改权威元数据。schema v10 为画面文字 OCR 任务扩展分析实体：重建 `analysis_policies`（`task_kind` CHECK 增加 `ocr`，保留既有策略行并补入默认禁用的 `ocr` 策略）、`analysis_units`（`task_kind` CHECK 增加 `ocr`，保留既有单元并重建既有索引）与 `analysis_results`（`task_kind` CHECK 增加 `ocr`，保留既有语义结果）；为 `search_documents` 增加 `ocr_json`（存储当前有效可定位 OCR 区域文本，供词法索引重建核对，默认 `[]`）；同时将 `search_documents_reconcile` 标记为 `true`，由后台协调器重建搜索文档。v0.15 的语义长序列分段复用既有 `analysis_units`、`analysis_results` 与 `frame_key` 列，不新增迁移，库 schema 仍为 `10`。schema v12 增加受控上传会话（`upload_sessions`、`upload_files`）、为 `assets` 增加 `trashed_at_epoch` 以按调整后的保留期限重算 `purge_after`，并让 `import_drafts` 记录来源类型（`root` 或 `upload`）与上传会话引用；回收站保留秒数保存在 `settings` 键 `trash_retention_seconds`（缺省 604800），无需额外表。既有行保持，导入已提交/草稿行为不变。schema v11 增加集合与成员（`collections`、`collection_members`，成员变化推进资产元数据修订）、字段策略（`field_policies`，为 10 个描述性字段写入默认 `open` 行）、资产关系（`asset_relations`）与标签晋升记录（`tag_promotions`），并以 `settings` 键 `tag_promotion_policy` 保存库级晋升策略（默认 `{"enabled":false,"min_confidence":0.8}`，无需专用表）；既有元数据行不变，字段来源 JSON 新增的复核状态、策略与晋升批次按缺省值补齐（导入、人工与管理员写入视为已复核，AI 写入视为未复核）。schema v13 为标签晋升增加逐标签归属表 `tag_promotion_tags`（`promotion_id`、`asset_id`、`tag`、`batch_key`、`version_id`、`added_at`、`taken_over_at`、`reverted_at`，主键 `(promotion_id, tag)`），用于同一版本多批晋升的独立回滚、换版全部失效与显式重写保护；迁移时从既有 `tag_promotions.tags_json` 回填所有权行，若 tags 字段来源缺失或已不是 `tag_promotion` 则将未回滚行标记为已被显式接管。schema v14 为交付与运维一次迁移新增：`output_roots`（根输出目录）、`session_output_roots`（会话输出根授权）、`export_deliveries` 与 `export_delivery_items`（受控导出交付与逐项记录）、`asset_derivations`（另存为新资产的来源与处理规格）与 `approvals`（人工审批）表及对应索引，并在 `settings` 键 `approval_policy` 写入默认策略 `{"bulk_delete_threshold":10,"approval_ttl_seconds":3600,"restricted_field_approval":true,"max_pending_per_session":20}`；不修改 `sessions`、`asset_versions` 等既有主表结构，会话输出范围通过 `session_output_roots` 关联，另存来源由 `asset_derivations`、`derived_from` 关系与审计记录，资产与版本主表不新增列。既有行保持不变，迁移前备份与单事务语义不变。schema v15 为连续选材与任务控制一次迁移新增：`candidate_sets`（`candidate_set_id`、`owner_kind` 取 `session`/`admin`、`owner_session_id`、`owner_principal_kind`/`owner_principal_id`、`name`、`revision`、`capacity`、`created_at`/`updated_at`/`expires_at`/`expires_epoch`）、`candidate_items`（`candidate_set_id` 外键级联删除、`item_index`、全局唯一 `item_id`、`asset_id`、捕获的 `version_id`、可选 `sequence_name`/`frame_key`、捕获的 `metadata_revision`、`added_at`，主键 `(candidate_set_id, item_index)`）与 `job_history`（`seq` 自增、`job_id`、`at`、`kind`、`detail_json`，索引 `(job_id, seq)`）表及索引，并为 `jobs` 增加 `cancel_requested_at`、`cancel_reason` 列（既有任务行默认为 NULL）；不修改既有表结构或行数据，迁移前备份与单事务语义不变。
+- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前契约定为 `17`，当前实现为 `17`；阶段 4.3 实现自 v16 单次迁移至 v17，阶段 4.2 至 v16，阶段 4.1 至 v15，阶段 3.2 至 v14，阶段 3.1 及以前的实现为 v13）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留；迁移过程中进程崩溃/断电时，已提交事务保留、未提交事务回滚，下次启动按 `schema_migrations` 当前版本继续（未提交则重新生成备份并重试，已提交则补齐 `library.json`）。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。schema v17 新增 `asset_rights`（每资产一行，7 个权利字段各保存 `known` 标志与值，`valid_from`/`valid_until` 并存规范化 UTC RFC3339 与 epoch；`review_status` 默认 `unknown`；含 `revision`/`updated_at`/`updated_by_json`）、`asset_rights_history`（主键 `(asset_id, revision)`，记录 `source_json`、逐字段前后变化 `changes_json` 与可选 `batch_id`）、`access_rules`（按主体绑定的 allow/deny 读取规则，含资源、字段与集合范围）及 `settings.access_generation`（初始 `0`）；既有资产在迁移中种入 revision 1 全部未知权利与 `source.kind = system / policy = schema_v17_seed` 历史，新资产创建路径写入同形种子。schema v7 迁移重建 `version_file_refs`，主键改为 `(version_id, role, ordinal)` 并保留请求顺序列；既有行按原顺序保留、`ordinal` 复制为 0；迁移前后的备份与单事务语义不变。schema v8 清理既有重复的活跃分析单元（`queued`/`running` 按规范化目标与 queued 作用域合并到最小 `unit_id`，关联 `job_items.unit_id` 一并重定向）并建立唯一索引 `idx_analysis_units_active_target`（规范化目标，活跃状态）与 `idx_analysis_units_queued_scope`（queued 单元作用域），防止同一输入身份被重复派发。schema v9 为 `search_documents` 增加 `semantic_json`（存储当前有效语义建议的身份与文本，供词法索引重建核对），并扩展 `controlled_terms` 的中英文同义别名（含向上/向下/特效/受击/循环/透明/起始/峰值/消散/角色脚下等）；旧文档的 `semantic_json` 默认为 `{}`，重建时由 Core 从权威字段与当前有效派生建议重新生成。schema v9 迁移同时将 `search_documents_reconcile` 标记为 `true`，后台协调器据此重建搜索文档；协调器还比对当前别名、语义建议与文档字段内容，检测到漂移后重建。旧库中 `processor_version` 为 `1` 或缺少 `manifest_json` 的 `version_stats` 派生输出由后台协调逻辑按当前处理器版本重新入队重建，不修改权威元数据。schema v10 为画面文字 OCR 任务扩展分析实体：重建 `analysis_policies`（`task_kind` CHECK 增加 `ocr`，保留既有策略行并补入默认禁用的 `ocr` 策略）、`analysis_units`（`task_kind` CHECK 增加 `ocr`，保留既有单元并重建既有索引）与 `analysis_results`（`task_kind` CHECK 增加 `ocr`，保留既有语义结果）；为 `search_documents` 增加 `ocr_json`（存储当前有效可定位 OCR 区域文本，供词法索引重建核对，默认 `[]`）；同时将 `search_documents_reconcile` 标记为 `true`，由后台协调器重建搜索文档。v0.15 的语义长序列分段复用既有 `analysis_units`、`analysis_results` 与 `frame_key` 列，不新增迁移，库 schema 仍为 `10`。schema v12 增加受控上传会话（`upload_sessions`、`upload_files`）、为 `assets` 增加 `trashed_at_epoch` 以按调整后的保留期限重算 `purge_after`，并让 `import_drafts` 记录来源类型（`root` 或 `upload`）与上传会话引用；回收站保留秒数保存在 `settings` 键 `trash_retention_seconds`（缺省 604800），无需额外表。既有行保持，导入已提交/草稿行为不变。schema v11 增加集合与成员（`collections`、`collection_members`，成员变化推进资产元数据修订）、字段策略（`field_policies`，为 10 个描述性字段写入默认 `open` 行）、资产关系（`asset_relations`）与标签晋升记录（`tag_promotions`），并以 `settings` 键 `tag_promotion_policy` 保存库级晋升策略（默认 `{"enabled":false,"min_confidence":0.8}`，无需专用表）；既有元数据行不变，字段来源 JSON 新增的复核状态、策略与晋升批次按缺省值补齐（导入、人工与管理员写入视为已复核，AI 写入视为未复核）。schema v13 为标签晋升增加逐标签归属表 `tag_promotion_tags`（`promotion_id`、`asset_id`、`tag`、`batch_key`、`version_id`、`added_at`、`taken_over_at`、`reverted_at`，主键 `(promotion_id, tag)`），用于同一版本多批晋升的独立回滚、换版全部失效与显式重写保护；迁移时从既有 `tag_promotions.tags_json` 回填所有权行，若 tags 字段来源缺失或已不是 `tag_promotion` 则将未回滚行标记为已被显式接管。schema v14 为交付与运维一次迁移新增：`output_roots`（根输出目录）、`session_output_roots`（会话输出根授权）、`export_deliveries` 与 `export_delivery_items`（受控导出交付与逐项记录）、`asset_derivations`（另存为新资产的来源与处理规格）与 `approvals`（人工审批）表及对应索引，并在 `settings` 键 `approval_policy` 写入默认策略 `{"bulk_delete_threshold":10,"approval_ttl_seconds":3600,"restricted_field_approval":true,"max_pending_per_session":20}`；不修改 `sessions`、`asset_versions` 等既有主表结构，会话输出范围通过 `session_output_roots` 关联，另存来源由 `asset_derivations`、`derived_from` 关系与审计记录，资产与版本主表不新增列。既有行保持不变，迁移前备份与单事务语义不变。schema v15 为连续选材与任务控制一次迁移新增：`candidate_sets`（`candidate_set_id`、`owner_kind` 取 `session`/`admin`、`owner_session_id`、`owner_principal_kind`/`owner_principal_id`、`name`、`revision`、`capacity`、`created_at`/`updated_at`/`expires_at`/`expires_epoch`）、`candidate_items`（`candidate_set_id` 外键级联删除、`item_index`、全局唯一 `item_id`、`asset_id`、捕获的 `version_id`、可选 `sequence_name`/`frame_key`、捕获的 `metadata_revision`、`added_at`，主键 `(candidate_set_id, item_index)`）与 `job_history`（`seq` 自增、`job_id`、`at`、`kind`、`detail_json`，索引 `(job_id, seq)`）表及索引，并为 `jobs` 增加 `cancel_requested_at`、`cancel_reason` 列（既有任务行默认为 NULL）；不修改既有表结构或行数据，迁移前备份与单事务语义不变。
 schema v16 为模型切换与索引代次一次迁移：为 `analysis_providers` 增加 `deployment`（`external`/`local`/`hybrid`，默认 `external`）、`local_capabilities_json`（默认 `[]`）与 `shared_image_text_space`（默认 `0`）；为 `analysis_units` 增加 `provider_pinned`（默认 `0`）；为 `analysis_usage` 与 `analysis_outbound_log` 增加 `external`（默认 `1`）；重建唯一索引 `idx_analysis_units_active_target` 与 `idx_analysis_units_queued_scope`，纳入 `COALESCE(provider_id,'')`、`COALESCE(model,'')`、`COALESCE(model_version,'')` 与 `provider_pinned`，使同一输入可在不同模型空间和固定/普通批次并存；新增 `analysis_index_heads`（`task_kind` 主键（四类任务）、`provider_id`、`model`、`model_version`、`generation > 0`、`space_id`、可选 `switch_job_id`、`activated_at`，以及可选的上一代 `prev_provider_id`/`prev_model`/`prev_model_version`/`prev_generation`/`prev_space_id`/`prev_activated_at`）。既有行使用默认值保持行为，迁移前备份与单事务语义不变。
 - **公共格式**：
   - ID 为小写 UUID 字符串（`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）；`session_id` 用作 token 的一段。
@@ -100,6 +100,7 @@ schema v16 为模型切换与索引代次一次迁移：为 `analysis_providers`
 | `events.read` | data / admin | `read_only` | 忽略 |
 | `assets.get` | data / admin | `read_only` | 忽略 |
 | `assets.search` | data / admin | `read_only` | 忽略 |
+| `assets.rights.get` | data / admin | `read_only` | 忽略 |
 | `facets.list` | data / admin | `read_only` | 忽略 |
 | `previews.get` | data / admin | `read_only` | 忽略 |
 | `previews.read` | data / admin | `read_only` | 忽略 |
@@ -146,6 +147,14 @@ schema v16 为模型切换与索引代次一次迁移：为 `analysis_providers`
 | `admin.backup.restore` | 仅 admin | 管理员 | 支持 |
 | `admin.maintenance.rebuild_index` | 仅 admin | 管理员 | 支持 |
 | `admin.jobs.diagnose` | 仅 admin | 管理员 | 忽略 |
+| `admin.rights.get` | 仅 admin | 管理员 | 忽略 |
+| `admin.rights.revise` | 仅 admin | 管理员 | 支持 |
+| `admin.rights.backfill` | 仅 admin | 管理员 | 支持 |
+| `admin.rights.revert` | 仅 admin | 管理员 | 支持 |
+| `admin.access.rule.get` | 仅 admin | 管理员 | 忽略 |
+| `admin.access.rule.list` | 仅 admin | 管理员 | 忽略 |
+| `admin.access.rule.set` | 仅 admin | 管理员 | 支持 |
+| `admin.access.rule.delete` | 仅 admin | 管理员 | 支持 |
 | `admin.upload_session.create` | 仅 admin | 管理员 | 支持 |
 | `admin.upload_session.list` | 仅 admin | 管理员 | 忽略 |
 | `admin.upload_session.put` | 仅 admin | 管理员 | 支持 |
@@ -425,7 +434,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `api_version` | string | `"1"` |
 | `server_version` | string | Core 构建版本 |
 | `library_id` | string | 当前库 UUID |
-| `library_schema_version` | u32 | 当前库 schema 版本（当前契约为 16） |
+| `library_schema_version` | u32 | 当前库 schema 版本（当前契约为 17） |
 | `started_at` | string | Core 启动时间 |
 | `pid` | u32? | Core 进程 PID（兼容扩展，可省略） |
 | `event_seq` | u64? | 当前已分配的最新事件序号（兼容扩展，可省略） |
@@ -439,7 +448,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 成功示例：
 
 ```json
-{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":16,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
+{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":17,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
 ```
 
 - 失败示例（缺少 token）：
@@ -466,7 +475,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - `admin.shutdown` 参数 `{}`，结果 `ShutdownResult { shutting_down: true }`。Core 停止接受新请求，等待在途写事务完成，关闭连接并退出；不影响已提交状态。调用后连接可能立即关闭。
 
 ```json
-{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":16,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
+{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":17,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
 ```
 
 ```json
@@ -912,6 +921,13 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `tags` | 资产必须包含全部列出的规范化标签（精确匹配，trim 并按 §7.1 归一化后） |
 | `collection_ids` | 资产必须属于列出的每个集合（按 `collection_members`）；1–50 个 ID，空数组或超过 50 个 `invalid_request`；不存在或已删除的集合 ID 使候选为空 |
 | `series` | 精确匹配 `metadata.series`（trim 后相等）；系列缺失的资产被排除 |
+| `rights_status` | `valid` / `expired` / `unknown`；由已知 `valid_until` 与测试时钟 `now_epoch` 派生：`valid_until` 已知且 `now >= valid_until` 为 `expired`，否则 `valid`；`valid_until` 未知为 `unknown`。未知不匹配显式 `valid`/`expired`；显式 `unknown` 仅命中 `valid_until` 未知的资产 |
+| `rights_review_status` | 精确匹配已知的 `review_status`（`unknown`/`unreviewed`/`accepted`/`rejected`）；`review_status` 未知（`known = false`）不匹配 |
+| `rights_license_scope` | 精确匹配已知的 `license_scope` 值；未知不匹配 |
+| `rights_responsible_party` | 精确匹配已知的 `responsible_party` 值；未知不匹配 |
+| `rights_missing_fields` | 列出的权利字段必须全部显式为未知（`known = false`）；字段名为 §8.56 的 7 个权利字段 |
+
+**独立读取访问控制**：任何配置了规则的主体在 Top-K 前应用当前主体的资源、字段与集合可见范围（§8.57）；隐藏资产不进入候选、向量/词法路径或计数；不可读元数据/机器建议/OCR 不进入词法重建、文本向量输入、卡片、命中理由与摘要，卡片/证据/计数只反映可读资产与字段。显式 `missing_fields`、`tags`、`series`、`collection_ids` 或权利过滤字段不可读时返回 `out_of_scope`（字段不可读 `reason = "field_out_of_scope"`，集合不可读 `reason = "collection_out_of_scope"`，`field = "collection_ids"`）；集合成员按可见集合过滤。游标绑定当前 `access_generation`，规则变更后旧游标返回 `invalid_request`（`reason = "invalid_cursor"`）。未配置规则的主体保持既有全库读取。`admin` 通道绕过。
 
 硬过滤通用规则：
 
@@ -987,10 +1003,11 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 - 通道：data/admin；最低档位：`read_only`；只读；仅统计 `active` 资产当前版本。
 - 参数 `FacetsListParams { filters?: SearchFilters, fields?: string[] }`。`filters` 在统计前应用（与搜索相同的硬过滤和未知事实语义）；`fields` 省略时返回全部受控 facet 字段；未知字段名返回 `invalid_request`。
-- 受控字段：`asset_class`（enum）、`mime`（enum）、`frame_structure_mode`（enum）、`transparent`（boolean，按实际透明像素）、`has_alpha_channel`（boolean）、`slot_count`（integer）、`playback_frame_count`（integer）、`fps`（number）、`loop`（boolean）、`tags`（string）、`series`（enum，取值为系列名称，计数为该系列的活跃候选数）、`collection`（enum，`value` 为集合 ID，`aliases` 为 `[集合名称]`，计数为该集合的活跃候选成员数；`unknown_count` 为不属于任何集合的活跃候选数；已删除的集合不出现）。`fields` 省略时返回全部上述字段。
+- 受控字段：`asset_class`（enum）、`mime`（enum）、`frame_structure_mode`（enum）、`transparent`（boolean，按实际透明像素）、`has_alpha_channel`（boolean）、`slot_count`（integer）、`playback_frame_count`（integer）、`fps`（number）、`loop`（boolean）、`tags`（string）、`series`（enum，取值为系列名称，计数为该系列的活跃候选数）、`collection`（enum，`value` 为集合 ID，`aliases` 为 `[集合名称]`，计数为该集合的活跃候选成员数；`unknown_count` 为不属于任何集合的活跃候选数；已删除的集合不出现）。`fields` 省略时返回上述 12 项默认字段；显式可额外请求 `completeness` 与权利 facet `rights_status`（enum，`valid`/`expired`，未知计入 `unknown_count`）、`rights_review_status`（enum，未知计入 `unknown_count`）、`rights_license_scope`（enum，未知计入 `unknown_count`）、`rights_responsible_party`（enum，未知计入 `unknown_count`）。未知 facet 名返回 `invalid_request`。
 - 字段完整性条件：`fields` 显式包含 `completeness` 时返回 `{name: "completeness", value_type: "string", values: [...], unknown_count: 0}`，`values` 按固定字段顺序（`title, summary, description, category, series, applicable_scenes, avoid_scenes, notes, tags, relations, collections`）列出 `count > 0` 的 `{value: <字段名>, aliases: [], count: <该字段缺失的候选数>}`；`fields` 省略时不包含 `completeness`。配合 `filters.missing_fields` 可先统计待补数量再分页补写。
 - 结果 `FacetsListResult { fields: FacetField[], index_generation }`；`FacetField = { name, value_type, values: FacetValue[], unknown_count }`；`FacetValue = { value, aliases, count }`。`value` 一律为字符串（数值为其规范十进制字符串，布尔为 `"true"`/`"false"`）；`aliases` 来自受控词表/别名映射，无则为 `[]`；`values` 仅列计数 >0 的取值，按 `count` 降序、`value` 升序排列；`unknown_count` 为匹配过滤条件但该事实未知的资产数。计数只包含生命周期/范围过滤后的有效候选。
 - 序列派生 facet：当 `filters` 含序列相关条件（`playback_frame_count`、`fps`、`loop` 任一）时，`playback_frame_count`、`fps`、`loop` 三个 facet 按该候选匹配到的同一序列统计；未传序列相关条件时按默认序列/版本摘要统计，与 `assets.search` 卡片的 `facts` 一致。其他 facet 字段仍按版本摘要与技术事实统计。
+- 访问控制：facet 计数只统计当前主体可读的资产与字段；集合 facet 仅列出可见集合与可见成员；隐藏字段默认不泄露（默认 facet 返回空 `values` 且 `unknown_count = 0`；`completeness` 对该资产跳过不可读字段）。显式请求不可读字段对应的 facet（`tags`/`series`/`collection` 或权利 facet）返回 `out_of_scope`（`reason = "field_out_of_scope"`，`field` 为对应字段，权利 `rights_status` 对应 `valid_until`）。`filters` 中的不可读字段同样报错；`admin` 通道绕过。
 
 ```json
 {"protocol_version":"1","id":"r32","ok":true,"result":{"fields":[{"name":"asset_class","value_type":"enum","values":[{"value":"frame_sequence","aliases":[],"count":3},{"value":"static_image","aliases":[],"count":1}],"unknown_count":0}],"index_generation":7}}
@@ -1685,7 +1702,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
   - 写入顺序：在目标父目录内创建同文件系统暂存目录（如 `.shiori-backup-<backup_id>.tmp`）及同前缀伴随标记文件（`.shiori-backup-<backup_id>.stage`，由创建进程持有排他文件锁，内容为本实现写入的版本/操作/标识/时间），写入 `catalog.db`、`library.json`、`blobs/...`（逐文件校验并 fsync），最后写入规范化 `backup.json` 并 fsync；fsync 暂存目录后以原子不覆盖 rename 改名为 `destination`，提交权威记录后删除标记文件。暂存清理只删除名称严格匹配 `<prefix><uuid>.tmp`、带有效匹配标记且标记文件锁可取得（原进程已退出）的自有残留，不删除无标记、未知命名、其他进程活跃持锁或其他用户的同前缀目录；失败/崩溃遗留由下次重试或过期清理处理。不复制 `derived/`、`tmp/`、`backups/`、`core.lock`，也不包含库外运行时目录、令牌、会话密钥、provider 凭据或本机配置。
   - 写审计 `admin.backup.create`（资源 `backup:<backup_id>`，detail 含 `path`、`snapshot_sha256`、`blob_count`、`blob_bytes`、`library_schema_version`）。不写事件（备份不属于库内权威变更）；不修改当前库权威数据或索引代次（崩溃恢复用的临时待记账设置随后续权威事务清理）。
   - 失败/中断：暂存目录残留按上述标记/锁规则由重试/维护清理；目标不存在时重试重建；原子 rename 后若响应未发送，Core 在当前库临时保存待记账发布记录（幂等键/参数哈希、目标、内容哈希、伴随标记与 `BackupInfo` 结果），同幂等键同参重试时校验目标内容与标记确属本次发布后补写审计与幂等结果并清理标记；目标已存在但标记/内容身份不匹配（含用户预先存在的同名目标）返回 `conflict`/`backup_destination_exists`，不认领。
-- `admin.backup.verify`：参数 `{path}`；只读，不写审计或文件。`path` 必须为存在的目录（不存在 `not_found`；非目录/不可读 `invalid_request`，`field = "path"`，`reason = "not_directory"`/`"not_readable"`）。结果 `BackupVerifyResult { valid: bool, backup_id?, library_id?, library_schema_version?, snapshot_sha256?, blob_count?, issues: BackupIssue[] }`，`BackupIssue { code, detail? }`。校验：`backup.json` 存在、可解析、`schema = "shiori-backup-manifest-v1"`、字节为规范化 JSON（`manifest_not_canonical`）、字段类型与必填完整；`snapshot_sha256` 返回实际 `sha256(backup.json 字节)`；`catalog_sha256`/`library_meta_sha256` 与文件匹配；`library.json` 合法且 `library_id`/`schema_version` 与清单一致；清单 `blobs` 按 sha 升序、路径安全（`blobs/<aa>/<bb>/<sha256>`，无符号链接/额外路径）、文件存在且大小与 SHA-256 匹配、`counts` 与实际一致；以只读方式打开 `catalog.db` 做 `PRAGMA integrity_check` 与 `PRAGMA foreign_key_check`、确认 schema 版本不高于当前支持（高于则 `schema_newer_than_supported`），确认当前支持 schema 的核心表 `assets`/`asset_versions`/`version_file_refs` 存在（仅空 schema v1 备份可缺省），schema ≥ v15 时还须存在 `candidate_sets`/`candidate_items`/`job_history`，schema ≥ v16 时还须存在 `analysis_index_heads` 及 `analysis_providers.deployment`/`local_capabilities_json`/`shared_image_text_space`、`analysis_units.provider_pinned`、`analysis_usage.external`、`analysis_outbound_log.external`，缺失时报 `catalog_integrity_failed`/`reference_integrity_failed` 而非跳过；核对非 `purged` 资产引用 Blob 均在清单内且版本/文件引用一致。稳定 `issues[].code` 包括：`manifest_missing`、`manifest_unreadable`、`manifest_invalid_json`、`manifest_schema_unsupported`、`manifest_not_canonical`、`catalog_missing`、`catalog_sha256_mismatch`、`library_meta_missing`、`library_meta_sha256_mismatch`、`library_meta_mismatch`、`blob_missing`、`blob_size_mismatch`、`blob_sha256_mismatch`、`blob_list_mismatch`、`count_mismatch`、`catalog_integrity_failed`、`foreign_key_violation`、`schema_newer_than_supported`、`reference_integrity_failed`。`valid = true` 当且仅当 `issues` 为空；无法解析清单时 `backup_id` 等未知字段省略。验证不修改备份。
+- `admin.backup.verify`：参数 `{path}`；只读，不写审计或文件。`path` 必须为存在的目录（不存在 `not_found`；非目录/不可读 `invalid_request`，`field = "path"`，`reason = "not_directory"`/`"not_readable"`）。结果 `BackupVerifyResult { valid: bool, backup_id?, library_id?, library_schema_version?, snapshot_sha256?, blob_count?, issues: BackupIssue[] }`，`BackupIssue { code, detail? }`。校验：`backup.json` 存在、可解析、`schema = "shiori-backup-manifest-v1"`、字节为规范化 JSON（`manifest_not_canonical`）、字段类型与必填完整；`snapshot_sha256` 返回实际 `sha256(backup.json 字节)`；`catalog_sha256`/`library_meta_sha256` 与文件匹配；`library.json` 合法且 `library_id`/`schema_version` 与清单一致；清单 `blobs` 按 sha 升序、路径安全（`blobs/<aa>/<bb>/<sha256>`，无符号链接/额外路径）、文件存在且大小与 SHA-256 匹配、`counts` 与实际一致；以只读方式打开 `catalog.db` 做 `PRAGMA integrity_check` 与 `PRAGMA foreign_key_check`、确认 schema 版本不高于当前支持（高于则 `schema_newer_than_supported`），确认当前支持 schema 的核心表 `assets`/`asset_versions`/`version_file_refs` 存在（仅空 schema v1 备份可缺省），schema ≥ v15 时还须存在 `candidate_sets`/`candidate_items`/`job_history`，schema ≥ v16 时还须存在 `analysis_index_heads` 及 `analysis_providers.deployment`/`local_capabilities_json`/`shared_image_text_space`、`analysis_units.provider_pinned`、`analysis_usage.external`、`analysis_outbound_log.external`；schema ≥ v17 时还须存在 `asset_rights`（全部权利列）、`asset_rights_history`（含 `batch_id`）与 `access_rules`（全部范围/字段/集合列），缺失时报 `catalog_integrity_failed`/`reference_integrity_failed` 而非跳过；核对非 `purged` 资产引用 Blob 均在清单内且版本/文件引用一致。稳定 `issues[].code` 包括：`manifest_missing`、`manifest_unreadable`、`manifest_invalid_json`、`manifest_schema_unsupported`、`manifest_not_canonical`、`catalog_missing`、`catalog_sha256_mismatch`、`library_meta_missing`、`library_meta_sha256_mismatch`、`library_meta_mismatch`、`blob_missing`、`blob_size_mismatch`、`blob_sha256_mismatch`、`blob_list_mismatch`、`count_mismatch`、`catalog_integrity_failed`、`foreign_key_violation`、`schema_newer_than_supported`、`reference_integrity_failed`。`valid = true` 当且仅当 `issues` 为空；无法解析清单时 `backup_id` 等未知字段省略。验证不修改备份。
 - `admin.backup.restore`：参数 `{backup_path, target_path, expected_snapshot_sha256?}`；结果 `RestoreResult`：
 
 ```ts
@@ -1709,7 +1726,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
   - 恢复流程：恢复保留备份中的 `library_id` 不变，不合并当前服务的库，也不支持多库合并；在 `target_path` 父目录创建同文件系统暂存目录（`.shiori-restore-<uuid>.tmp`）及同前缀伴随标记文件（`.shiori-restore-<uuid>.stage`，创建进程持有排他锁）；复制/解包备份并校验清单规范字节、`snapshot_sha256`（若提供）、文件大小/哈希/路径安全、Blob 完整性；备份 schema 低于当前支持版本时先在该暂存库上执行向前迁移并更新其 `library.json`；随后运行 `verify` 同级完整性与一致性校验并补充（在迁移后的暂存库上）：SQLite 外键、迁移后版本、每个非 `purged` 资产的 `current_version_id` 存在且属于该资产、版本 `version_number` 连续/唯一、`version_file_refs` 指向的 Blob 在备份清单与暂存目录中存在、FrameMap 帧键唯一且引用的 `(source_file, ordinal)` 存在、帧矩形在对应文件边界内、Sequence 引用的帧键存在且计时合法、`metadata_revision` 与修订历史连续（最新历史修订等于 `metadata_revision`）、`asset_relations` 目标存在、`asset_derivations` 的子/来源资产与来源版本存在、交付记录目标路径唯一/状态一致（含 schema v14 旧唯一约束兼容）、`tag_promotion_tags` 归属一致。任一校验失败清理暂存并返回 `invalid_request`（`field = "backup_path"`，`reason = "backup_inconsistent"`，`details.issue` 为稳定原因：`catalog_integrity_failed`、`foreign_key_violation`、`reference_integrity_failed` 或 `migration_failed`，`details.detail?` 附可读细节），不改动当前库或目标。
   - 恢复后处理（仅对暂存恢复库）：
     - 撤销所有未撤销会话：`sessions.status = "revoked"`、记录 `revoked_at`；保留会话行与 `scope` 历史；旧会话 token 失效且不能刷新，需重新打开自动只读会话或由管理员重新签发（`requires_session_reissue = true`）；`sessions_revoked` 为本次撤销数。同时把 `pending`/`approved` 审批置为 `revoked`（`revoked_reason = "library_restored"`），避免旧审批跨恢复执行。
-    - 清空幂等记录表（`idempotency` 相关行），避免跨恢复重放旧响应。
+    - 清空幂等记录表（`idempotency` 相关行），避免跨恢复重放旧响应；保留 `asset_rights`、`asset_rights_history` 与 `access_rules` 权威行及 `settings.access_generation`（不因恢复清空）。
     - 删除派生/搜索/分析运行数据与会话候选集：`derived_outputs`、`search_documents`、`search_documents_reconcile` 重建标记（置为 `true`）、`analysis_units`、`analysis_results`、`analysis_vectors`、`candidate_sets`/`candidate_items`（会话已撤销，候选集不再有效）、库内 `derived/` 全部内容、`tmp/`、`upload_sessions`/`upload_files` 及暂存文件、`import_drafts` 及草稿预览；保留权威内容（资产/版本/元数据/集合/关系/派生来源/交付/审批历史/导入根）、审计、事件、分析配置（settings/providers/policies）、用量与出域日志。清空未确认 outbox；删除暂存库内 `backups/` 旧备份内容并创建空的 `derived/`、`tmp/`、`backups/`。`derived_cleared = true`、`rebuild_required = true`。
     - 把恢复库中 `queued`/`running` 的任何任务（含导入、分析、导出、另存）标记为终态 `failed`，`error_json = {"code":"job_failed","message":"job interrupted by library restore","retryable":false,"details":{"job_id":"…","reason":"library_restored"}}`、`finished_at = now`，其 pending `job_items` 标记失败；对应的 `export_deliveries` `queued`/`running` 记录标记 `failed`（`error_json` 同 `library_restored`，`failed_at = now`）。目标父目录内尚未发布的 `.shiori-export-*.tmp` 不由恢复操作删除。
     - 在恢复库 `settings` 标记搜索索引与派生重建（`search_documents_reconcile = true`；版本特征协调器按缺失派生输出重建；预览按 §5.4 按需/重建）；递增恢复库 `index_generation`；写入恢复审计 `admin.backup.restore`（资源 `library:<library_id>`，detail 含 `backup_id`、`snapshot_sha256`、`blobs_verified`、`sessions_revoked`、`derived_cleared`、`rebuild_required`、`previous_schema_version`、`library_schema_version`）与事件 `library.restored {library_id, backup_id, snapshot_sha256}`。保留恢复库内原审计/事件与 `event_seq` 连续性。
@@ -1783,7 +1800,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - CLI：`shiori job diagnose [--job-id ID] [--stale-after-seconds N] [--limit N]`。
 
 ```json
-{"protocol_version":"1","id":"r55","ok":true,"result":{"server":{"server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":16,"started_at":"2026-12-19T10:00:00Z","derived_paused":false,"index_paused":false,"index_generation":8},"queues":[{"kind":"export_assets","status":"running","count":1,"oldest_age_seconds":420}],"outbox":{"pending":0,"oldest_age_seconds":0},"reconcile":{"search_documents_reconcile":false},"registered_kinds":["analysis_batch","export_assets","import_commit","save_as"],"jobs_truncated":false,"jobs":[{"job_id":"018f4c2a-0000-7000-8000-0000000000ee","kind":"export_assets","status":"running","created_at":"2026-12-19T10:00:00Z","started_at":"2026-12-19T10:00:01Z","age_seconds":420,"stale":true,"attempts":1,"pending_items":1,"progress":{"completed":0,"total":2}}],"findings":[{"code":"stuck_running","count":1}]}}
+{"protocol_version":"1","id":"r55","ok":true,"result":{"server":{"server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":17,"started_at":"2026-12-19T10:00:00Z","derived_paused":false,"index_paused":false,"index_generation":8},"queues":[{"kind":"export_assets","status":"running","count":1,"oldest_age_seconds":420}],"outbox":{"pending":0,"oldest_age_seconds":0},"reconcile":{"search_documents_reconcile":false},"registered_kinds":["analysis_batch","export_assets","import_commit","save_as"],"jobs_truncated":false,"jobs":[{"job_id":"018f4c2a-0000-7000-8000-0000000000ee","kind":"export_assets","status":"running","created_at":"2026-12-19T10:00:00Z","started_at":"2026-12-19T10:00:01Z","age_seconds":420,"stale":true,"attempts":1,"pending_items":1,"progress":{"completed":0,"total":2}}],"findings":[{"code":"stuck_running","count":1}]}}
 ```
 
 ### 8.45 回收站列表：`admin.trash.list`
@@ -2045,6 +2062,130 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 {"protocol_version":"1","id":"r67","ok":true,"result":{"task_kind":"text_embedding","from":{"provider_id":"empty","model":"model-empty","model_version":"1","space_id":"0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7"},"to":{"provider_id":"good","model":"model-good","model_version":"1","space_id":"1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80"},"sample_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","k":5,"from_metrics":{"queries":3,"recall_at_k":0.0,"mrr":0.0,"ndcg_at_k":0.0,"no_result_accuracy":1.0,"hard_constraint_violations":0,"provider_calls":0,"cost_cents":0,"per_query":[]},"to_metrics":{"queries":3,"recall_at_k":1.0,"mrr":1.0,"ndcg_at_k":1.0,"no_result_accuracy":0.0,"hard_constraint_violations":1,"provider_calls":3,"cost_cents":9,"per_query":[]},"delta":{"recall_at_k":1.0,"mrr":1.0,"ndcg_at_k":1.0,"no_result_accuracy":-1.0,"hard_constraint_violations":1,"provider_calls":3,"cost_cents":9},"notes":["frozen-sample compare overrides the text_embedding space only; the active index head is unchanged"]}}
 ```
 
+
+### 8.56 权利事实：`assets.rights.get`、`admin.rights.get` / `revise` / `backfill` / `revert`
+
+权利事实是 Asset 的权威属性，与描述性元数据分离，不能经 `assets.update_metadata`/`assets.revert_metadata`/`assets.review_metadata`、MCP 元数据写工具或内容写命令修改。数据会话只读，受 §8.57 字段读取访问控制；管理方法仅 admin 通道。
+
+**字段与状态**：
+
+| 字段 | 值 | 校验 |
+|---|---|---|
+| `source_credential` | 字符串（trim 后非空，≤512 字符） | 已知时必填 |
+| `license_scope` | 字符串（≤512） | 已知时必填 |
+| `valid_from` | RFC 3339 带时区时间戳，规范化为 UTC `YYYY-MM-DDTHH:MM:SSZ` | 仅接受完整 RFC 3339；date-only/非法格式返回 `invalid_request`（`reason = "invalid_time_format"`）；并存 epoch 秒 |
+| `valid_until` | 同上 | 同上；派生 `status` |
+| `responsible_party` | 字符串（≤512） | 已知时必填 |
+| `review_status` | `unknown` / `unreviewed` / `accepted` / `rejected` | 默认 `unknown`；人工判断，`backfill` 不覆盖已知值 |
+| `note` | 字符串（≤4096） | 已知时非空 |
+
+每个字段保存 `{known: bool, value?: string}`；`known=false` 时省略或 `null` value（`fields` 响应省略 `value`）。`known=true` 必须提供非空合法 value；`known=false` 携带非空 value 返回 `invalid_request`（`reason = "value_not_allowed"`）；未知字段名返回 `invalid_request`（`unknown_field`）。派生 `status`：`valid_until` 已知且 `now_epoch >= valid_until_epoch` 为 `expired`，否则 `valid`；`valid_until` 未知为 `unknown`。时间使用 Core 测试时钟 `now_epoch`，不依赖分析时区。查询过滤只使用已知事实；具体用途是否合法由人工判断，不提供自动合规裁决。
+
+`RightsView`：
+
+```ts
+{
+  asset_id: string;
+  revision: u64;
+  status: "valid" | "expired" | "unknown";
+  fields: Record<RightsField, { known: boolean; value?: string }>;
+  field_sources?: Record<RightsField, RightsSource>; // 仅列出的可读字段
+  history?: RightsHistoryEntry[]; // 仅 include_history=true 时
+}
+RightsSource = {
+  kind: "import" | "ai" | "human" | "admin" | "system";
+  principal_kind?: "ai" | "human";
+  principal_id?: string;
+  session_id?: string;
+  adapter?: string;
+  written_at: string;
+  reason?: string;
+  policy?: string; // rights_revise | rights_backfill | rights_revert | schema_v17_seed
+  batch_id?: string;
+}
+RightsHistoryEntry = {
+  revision: u64;
+  at: string;
+  source: RightsSource;
+  changes: [{ field: RightsField; before: RightsFieldValue; after: RightsFieldValue }];
+}
+```
+
+- `assets.rights.get`：参数 `{asset_id, fields?: RightsField[], include_history?: bool}`。隐藏资产或不存在返回 `not_found`；显式请求不可读字段返回 `out_of_scope`（`reason = "field_out_of_scope"`，`field`）；省略 `fields` 仅返回可读字段，`field_sources`/`history` 按可读字段过滤；`valid_until` 不可读时 `status = "unknown"`。
+- `admin.rights.get`：参数 `{asset_id, include_history?: bool}`；返回全部字段/来源/可选历史（含 `batch_id`、来源、逐字段变化），不删除历史。
+- `admin.rights.revise`：写命令，支持幂等键；参数 `{asset_id, expected_revision, updates: Record<RightsField, {known, value?}>, reason?}`。校验 `expected_revision`，不符返回 `stale_revision` 且 `details.current = {asset_id, revision, status, fields}`；无实际变化保持当前修订并返回当前视图（幂等键仍记录）；有变化时递增 `revision`、写 `asset_rights_history`（来源 `kind = admin`、`policy = rights_revise`、`reason`、逐字段前/后值）、写审计 `admin.rights.revise`（含前后值、字段、原因）、事件 `asset.rights_updated {asset_id, revision, changed_fields, reason}` 并递增 `index_generation`；返回 `RightsView`。
+- `admin.rights.backfill`：写命令，支持幂等键与 `dry_run`；参数 `{dry_run?, atomic?, batch_id?, items: [{asset_id, expected_revision?, updates}]}`。`items` 非空且不超过批量上限（否则 `empty_batch`/`batch_too_large`）；`batch_id` 可省略（生成 UUID）或为 1–128 字符 `A-Za-z0-9._:-`（否则 `invalid_batch_id`）。**仅补当前 `known = false` 的字段**：当前已 known 的字段跳过并列入 `skipped_fields`，从不覆盖已知/已复核值；不存在的资产/失效 `expected_revision` 为逐项失败。结果 `{dry_run, atomic, batch_id, status, success_count, failure_count, items: [{asset_id, ok, error?, applied, status: updated|would_update|unchanged|would_unchanged|failed, changed_fields, skipped_fields?, revision?, rights?}]}`。每项实际变化写审计 `admin.rights.backfill`、事件 `asset.rights_backfilled {asset_id, batch_id, revision, changed_fields}` 与历史来源（`policy = rights_backfill`、`batch_id`），并递增 `index_generation`；`dry_run` 不写权威状态；`atomic=true` 且存在失败时事务整体回滚返回 `conflict`（`reason = "atomic_batch_aborted"`、`failures`）。
+- `admin.rights.revert`：写命令，支持幂等键；参数 `{asset_id, expected_revision, to_revision, fields?, reason?}`。按 `asset_rights_history` 重放到 `to_revision`（`1..=current`；`to_revision` 超出返回 `invalid_request`，`expected_revision` 不符返回 `stale_revision` 带当前）；`fields` 省略回退全部 7 字段，提供时仅回退列出字段且不得为空。目标是未知的字段恢复为 `known=false`；未选择字段保持当前值。新修订追加历史（不删除旧历史），来源 `policy = rights_revert`、可带 `reason`，写审计 `admin.rights.revert`、事件 `asset.rights_reverted {asset_id, to_revision, revision, changed_fields, reason}`、递增 `index_generation`；无变化返回当前视图。错误：`invalid_request`、`not_found`、`stale_revision`、`out_of_scope`（数据读取字段受限）、`capability_required`（数据通道或档位不足）。
+
+示例（`admin.rights.revise` 响应，节选）：
+
+```json
+{"asset_id":"018f4c2a-0000-7000-8000-000000000001","revision":2,"status":"valid","fields":{"license_scope":{"known":true,"value":"commercial"},"valid_until":{"known":true,"value":"2026-12-23T13:00:00Z"},"review_status":{"known":true,"value":"accepted"},"note":{"known":false}},"field_sources":{"license_scope":{"kind":"admin","principal_id":"local-admin","written_at":"2026-12-23T12:00:00Z","reason":"q4 review","policy":"rights_revise"}}}
+```
+
+### 8.57 独立读取访问控制：`admin.access.rule.*`
+
+访问控制由独立授权数据决定，与普通 Collection、Tag、描述字段和元数据写策略相互独立；规则绑定主体 `(principal_kind, principal_id)`，同一主体的所有会话/适配器共享，admin 通道始终绕过。**未配置任何规则的主体保持 v1 全库读取**；主体一旦存在任意规则即默认拒绝，`allow` 规则并集，`deny` 优先于 `allow`。
+
+**规则字段**：
+
+```ts
+AccessRuleView = {
+  rule_id: string;
+  principal_kind: "ai" | "human";
+  principal_id: string;
+  effect: "allow" | "deny";
+  resource_scope: "all" | "asset_ids" | "placement_prefix";
+  asset_ids?: string[];          // resource_scope=asset_ids，非空去重
+  placement_prefix?: string;     // resource_scope=placement_prefix，规范绝对位置路径
+  field_scope: "all" | "names";
+  fields?: string[];             // field_scope=names，非空去重；白名单字段域见下
+  collection_scope: "all" | "ids";
+  collection_ids?: string[];     // collection_scope=ids，非空去重
+  revision: u64;
+  created_at: string;
+  updated_at: string;
+  updated_by: ActorRef;
+}
+```
+
+字段域固定为 20 个访问字段名并校验非法名称（`invalid_request`，`reason = "unknown_field"`）：描述元数据 10 字段（`title`、`summary`、`description`、`category`、`series`、`applicable_scenes`、`avoid_scenes`、`notes`、`tags`、`relations`）、集合成员关系 `collections`、7 个权利字段（`source_credential`、`license_scope`、`valid_from`、`valid_until`、`responsible_party`、`review_status`、`note`）、派生输出 `machine_suggestions` 与 `ocr`。
+
+**判定语义**：
+
+- **资产可见**：对所有资源匹配的规则，存在 `allow` 且不存在 `field_scope = all` 的 `deny`。`field_scope = names` 的 `deny` 仅限制字段，不隐藏资产本身（资产元数据、预览和内容仍可读）；无 `allow` 不可见。
+- **字段可读**：资产可见，且存在同时资源匹配并覆盖该字段的 `allow`（`field_scope = all` 或名称包含），且不存在同时资源匹配并覆盖该字段的 `deny`；`deny` 优先。`allow` 的字段子集仍使资产可见但只开放列出的字段。
+- **集合可见**：对该主体，存在集合范围匹配的 `allow` 且无集合范围匹配的 `deny`（无规则主体全可见）。集合可见性独立于资源/字段规则；隐藏集合从 `collections.list`、`metadata.collections`、搜索过滤/facet、`analysis.coverage` 与事件中剔除，`member_count` 仅统计调用者可见的活跃成员。隐藏集合或隐藏成员资产写入返回 `not_found`/逐项失败，不泄露存在性。
+- **资源范围匹配**：`all` 匹配任意资产/位置；`asset_ids` 精确匹配资产；`placement_prefix` 按位置路径段前缀匹配（根 `/` 匹配全部，`/team` 匹配 `/team` 及 `/team/...`，不匹配 `/teammate`）。
+- **多规则**：`allow` 取并集、`deny` 覆盖所有匹配的 `allow`；同主体多个会话共享规则；规则按 `rule_id` 升序。
+- 普通 Collection、Tag 和描述字段仍由元数据策略管理；改变标签/集合成员不改变访问范围；访问规则也不改变普通元数据写策略与三档能力。
+
+**管理方法**（仅 admin；写命令支持幂等键，写审计与事件 `access.rules_changed`（`events.read` 对 data 会话隐藏全部 `access.*` 事件），递增 `settings.access_generation` 与 `index_generation`）：
+
+- `admin.access.rule.list`：参数 `{principal_kind?, principal_id?}`；按 `rule_id` 升序返回 `{rules: AccessRuleView[], access_generation}`。
+- `admin.access.rule.get`：参数 `{rule_id}`；不存在 `not_found`；返回 `AccessRuleView`。
+- `admin.access.rule.set`：参数 `{rule_id?, expected_revision?, principal_kind, principal_id, effect, resource_scope, asset_ids?, placement_prefix?, field_scope, fields?, collection_scope, collection_ids?}`。`rule_id` 省略创建新 UUID；提供且已存在为更新，**更新必须带 `expected_revision`**（省略 `invalid_request`，`reason = "missing_field"`；不符 `stale_revision` 带 `current`）；提供但不存在则创建。校验 scope 与伴随字段互斥（`all` 不允许对应列表/前缀；`asset_ids`/`placement_prefix`/`names`/`ids` 必须提供非空合法值）、`fields` 必须是字段域名、`placement_prefix` 必须是合法位置路径、`principal_id` 1–128 字符。无实际变化返回当前规则且不递增代次/不写事件。返回 `{rule, created, access_generation, index_generation}`；审计 `admin.access.rule.set` 含前后规则。
+- `admin.access.rule.delete`：参数 `{rule_id, expected_revision?}`；不存在 `not_found`；提供 `expected_revision` 不符返回 `stale_revision` 带当前；返回 `{rule_id, deleted: true, access_generation, index_generation}`；审计 `admin.access.rule.delete` 含被删规则。删除主体最后一条规则后该主体恢复全库读取。
+
+**全路径落地**：
+
+- 检索与 `find_similar`：隐藏资产在候选/计数/向量/词法前剔除；受限主体按可读字段重建词法文档（隐藏 `title`/`summary`/`description`/`tags`/机器建议/OCR 不参与匹配、卡片、摘要或命中理由；隐藏 `ocr` 不匹配 OCR；隐藏 `machine_suggestions` 不输出或用于语义；文本向量依赖字段被隐藏时该资产禁用文本向量路径；可见资产视觉向量仍可用）；`retrieval.coverage.total_active` 与各索引计数只计可读资产与可计数字段；`assets.find_similar` 对隐藏参考资产返回 `not_found`，候选集参考隐藏资产同样收敛为 `not_found`，隐藏结果不返回；游标绑定 `access_generation` 与主体范围，规则变更后旧游标失效（`invalid_cursor`）。
+- `assets.get`：隐藏资产 `not_found`；字段/来源/元数据历史/集合/关系/机器建议按可读性裁剪；历史版本可读但字段仍按当前字段 ACL 过滤。
+- `previews.get` / `previews.read` / `content.read`：隐藏资产 `not_found`，且在校验版本/帧/角色或写入、读取派生缓存前拒绝；`previews.read` 每次按 `preview_id` 对应资产与调用者当前权限复核（`preview_id` 不是跨主体授权令牌），隐藏资产不得因缓存命中而泄露；草稿预览保持会话归属。字段级 `deny` 不隐藏预览/内容字节。
+- `facets.list` / `analysis.coverage`：只统计可读资产与可读字段；`coverage` 的 `authoritative_descriptions`/`authoritative_tags` 在字段不可读时 `{covered:0,total:0}`；`machine_suggestions` 与 OCR 隐藏时对应覆盖/部分序列归零或省略，语义/OCR 任务不把它们计入分母；隐藏 `collection_id` 返回 `not_found`；`asset_ids` 中隐藏资产不计入。
+- `events.read`：data 会话隐藏 `access.*`；资产/集合/交付/任务引用不可见的事件丢弃，元数据/权利事件 `changed_fields`/`fields` 仅保留可读字段（过滤后为空则丢弃），集合事件 `added`/`removed` 仅保留可见资产；隐藏事件不会阻塞游标推进（客户端可推进到 `next_seq`/`latest_seq`，`has_more` 表示仍有可见页剩余）。
+- `jobs.get` / `jobs.list`：保留既有任务可见性（own 或 library_visible）；`jobs.get` 的 `ImportCommit`/`AnalysisBatch`/`ExportAssets` 结果按可见资产过滤并重算计数/截断标记，`SaveAs` 隐藏新资产或来源资产时隐藏结果；任务历史详情中的隐藏资产引用被移除。`jobs.cancel` 的已发布输出摘要同样不泄露隐藏资产引用。
+- `deliveries.list` / `deliveries.get`：沿用既有 owner/library_visible 可见性；受限查看者仅看到含可见资产的交付，`DeliverySummary.item_count`/`output_count`/`total_bytes` 只计可见项，含隐藏项的交付不返回与磁盘不一致的摘要（过滤发生时 `manifest_sha256`/`manifest_size_bytes` 省略）；`manifest_json` 的 `items` 仅保留可见资产；全部项隐藏时按不可见处理（`not_found`/列表省略）。
+- `assets.export`：提交时逐项校验可读（隐藏项 `not_found` 且不泄露）；任务所有者按原主体（admin 或会话主体，会话撤销仍按原主体当前规则）在发布前重新校验资产可见，规则变更/资产移出范围时任务失败为 `asset_out_of_scope` 且不发布目标文件、不写半成品；交付记录同上述查看过滤。
+- 写操作：数据会话对隐藏资产执行元数据/内容/生命周期/移动/帧结构/恢复/候选写回等返回 `not_found`（在版本/修订检查前）；对可读资产写入不可读字段返回 `out_of_scope`（`reason = "field_out_of_scope"`）且先于字段策略校验，字段策略仍独立生效；移动/恢复/导入/另存目标位置不在允许资源范围时拒绝（`out_of_scope`，`reason = "placement_out_of_scope"`，`field = "placement.path"`）；候选集解析隐藏资产为 `state = "unauthorized"`、`available = false` 且不返回摘要/版本/修订，候选预览隐藏资产 `not_found`，候选写回隐藏资产 `not_found`；标签/集合成员变化不改变访问范围。
+- 幂等重放：受限主体的元数据写/候选写回幂等重放结果按当前访问裁剪元数据视图与隐藏字段；导出重放结果过滤不可读条目；管理写方法仅 admin。`admin` 通道完整读取不受规则限制。
+
+### 8.58 事件、幂等与权限补充
+
+- 新增事件类型：`asset.rights_updated`、`asset.rights_backfilled`、`asset.rights_reverted`、`access.rules_changed`（后者及其细节不对 data 会话暴露）。
+- 新增审计命令：`admin.rights.revise`、`admin.rights.backfill`、`admin.rights.revert`、`admin.access.rule.set`、`admin.access.rule.delete`；`admin.rights.get`/`admin.access.rule.get`/`list` 为只读管理读取（不写业务审计，由 admin 通道读记录约定处理）。
+- `assets.rights.get` 属于 `read_only` 普通方法（data/admin），受字段 ACL 约束；`admin.rights.*` 与 `admin.access.rule.*` 仅 admin 通道，写方法要求幂等键支持；数据会话调用返回 `capability_required`。
+- 受限主体使用 `access_generation` 使既有搜索/相似检索游标失效；规则生效即时（删除/回收站/换版/权限与规则变化在下一查询生效），无需等待派生索引重建。
 
 ## 9. 帧结构、样本与预览指纹
 
@@ -2356,6 +2497,7 @@ type ExportManifestItem = {
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.33 | 2026-12-23 | 阶段 4.3 权利事实与独立读取访问控制：库 schema 升级至 v17（`asset_rights`、`asset_rights_history`、`access_rules`、`settings.access_generation`，既有资产迁移种入未知权利与种子历史）；新增 `assets.rights.get`、`admin.rights.get`/`revise`/`backfill`/`revert`、`admin.access.rule.get`/`list`/`set`/`delete` 及能力矩阵/事件/审计/幂等代次语义；§8.14 `SearchFilters` 增加 `rights_status`/`rights_review_status`/`rights_license_scope`/`rights_responsible_party`/`rights_missing_fields` 与访问过滤/游标代次语义；§8.15 增加显式权利 facet 与访问计数约束；§8.42 增加 v17 备份校验与恢复保留权利/规则；新增 §8.56–§8.58（字段/未知/状态派生、修订/补录/回退、规则模型与全路径落地）；同步设计书 v0.22、实现计划 v0.24 与 MCP 文档引用（MCP 工具面留待适配）。 |
 | v0.32 | 2026-12-23 | 阶段 4.2 模型切换与索引代次：库 schema 升级至 v16（`analysis_providers` 增加 `deployment`/`local_capabilities_json`/`shared_image_text_space`，`analysis_units` 增加 `provider_pinned`，`analysis_usage`/`analysis_outbound_log` 增加 `external`，重建分析唯一索引纳入提供方身份与固定标记，新增 `analysis_index_heads`）；`admin.analysis.provider.set/list` 增加部署局部性与共享图文空间能力/校验，身份变化同步活跃索引头并递增代次/事件；`analysis_units` 固定目标调度、取消/恢复/`retry_failed`、`provider_changed` 隔离与旧空间保留；§7.6 增加确定性 `space_id`、索引头解析/降级、本地任务免外调授权与外部/本地用量标记、查询摘要含空间/代次；§8.14 `RetrievalCoverage` 增加可选 `text_head_generation?`/`visual_head_generation?`/`text_space_id?`/`visual_space_id?`；§8.20 查询向量/多模态重排使用活跃索引头身份并记录 `space_id`/`head_generation`；§8.22 固定单元与切换批次隔离、`retry_failed` 含取消跳过单元；§8.23 `admin.analysis.usage` 增加外部/本地汇总、按提供方汇总与条目 `external`；新增 §8.51 `admin.analysis.capabilities`、§8.52 `admin.analysis.switch.preview/submit`、§8.53 `admin.analysis.switch.activate/rollback`、§8.54 `admin.analysis.index.status`、§8.55 `admin.analysis.index.compare`（冻结样本指标/差值/计费/审计/不切换索引头）；同步设计书 v0.21 与实现计划 v0.23；MCP 工具面不变（文档引用同步）。 |
 | v0.31 | 2026-12-23 | 阶段 4.1 连续选材与任务控制：库 schema 升级至 v15（`candidate_sets`、`candidate_items`、`job_history`，`jobs` 增加 `cancel_requested_at`/`cancel_reason`）；能力矩阵与 §4 增加 `session.capabilities`、`candidates.create/get/update/delete/list/preview/update_metadata`、`assets.find_similar`、`jobs.cancel`；新增 §8.46 会话能力查询、§8.47 会话候选集（限额/有效期/捕获/解析状态/隔离/幂等）、§8.48 候选集预览与按捕获版本/修订写回（复用字段策略、审批、人工值保护与修订校验）、§8.49 参考帧相似检索（视觉索引复用、前置过滤、同源/近似副本、编号预览与绑定游标）、§8.50 任务取消与只追加任务历史（排队/执行中/终态语义、分析任务协作取消与在途结算、可见性与所有权）；§8.19 `JobView` 增加 `cancel_requested_at?`/`cancel_reason?`/`history[]`，`SearchCard` 增加 `similar_reference?`，`HitReasonKind` 增加 `similar`；§1 schema 契约/实现更新为 15 并补充 v15 迁移说明；同步设计书 v0.20 与实现计划 v0.22。 |
 | v0.30 | 2026-12-22 | 导出改为只读直接交付：`assets.export` 最低档位降为 `read_only`，请求以必填绝对 `target_dir`（可选 `relative_dir`）取代输出根选择，目标须位于库与运行时目录之外并通过路径安全校验；移除 `admin.output_root.*`、`SessionScope.output_root_ids`、输出范围审批动作与相关事件；`ExportSubmitResult`/`ExportJobResult`/`DeliverySummary` 使用 `target_path`；`deliveries.list` 移除 `root_id` 过滤；schema 仍为 v14，旧输出根表与交付旧列作为历史兼容保留但无 API/授权语义。 |

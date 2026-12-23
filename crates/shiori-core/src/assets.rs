@@ -45,6 +45,36 @@ pub fn not_found_error() -> ApiError {
     ApiError::new(ErrorCode::NotFound, "resource not found")
 }
 
+pub(crate) fn require_access_asset(
+    conn: &Connection,
+    auth: &AuthContext,
+    asset: &AssetRow,
+) -> Result<(), ApiError> {
+    let scope = crate::access::AccessScope::load(conn, auth)?;
+    if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
+        return Err(not_found_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn require_access_placement(
+    conn: &Connection,
+    auth: &AuthContext,
+    placement_path: &str,
+) -> Result<(), ApiError> {
+    let scope = crate::access::AccessScope::load(conn, auth)?;
+    if scope.is_restricted() && !scope.can_access_placement(placement_path) {
+        return Err(ApiError::new(
+            ErrorCode::OutOfScope,
+            "placement is outside the allowed read scope",
+        )
+        .with_detail("field", "placement.path")
+        .with_detail("reason", "placement_out_of_scope")
+        .with_detail("placement", placement_path));
+    }
+    Ok(())
+}
+
 pub(crate) fn asset_not_active_error() -> ApiError {
     ApiError::new(ErrorCode::Conflict, "asset is not active")
         .with_detail("reason", "asset_not_active")
@@ -739,15 +769,19 @@ fn batch_status(success_count: u32, failure_count: u32) -> BatchStatus {
 // assets.get
 // ---------------------------------------------------------------------------
 
-pub fn get(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
-    match get_inner(state, values) {
+pub(crate) fn get(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+) -> (Result<Value, ApiError>, bool) {
+    match get_inner(state, auth, values) {
         Ok(value) => (Ok(value), false),
         Err(error) => (Err(error), false),
     }
 }
 
 #[allow(clippy::type_complexity)]
-fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
+fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Value, ApiError> {
     let items_raw = validate_batch_items(
         values,
         &["items", "include_suggestions"],
@@ -803,12 +837,16 @@ fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
     let mut failure_count = 0u32;
     {
         let conn = state.db.lock();
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
         for (display_id, parsed_item) in requests {
             let outcome = match parsed_item {
                 Err(error) => Err(error),
                 Ok((asset_id, version_id)) => (|| -> Result<AssetView, ApiError> {
                     let asset = load_asset(&conn, &asset_id)?.ok_or_else(not_found_error)?;
                     if asset.lifecycle == LifecycleState::Purged {
+                        return Err(not_found_error());
+                    }
+                    if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
                         return Err(not_found_error());
                     }
                     let selected = match version_id {
@@ -818,13 +856,37 @@ fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
                             .clone()
                             .ok_or_else(not_found_error)?,
                     };
-                    load_asset_view(&conn, &asset, &selected)
+                    let mut view = load_asset_view(&conn, &asset, &selected)?;
+                    scope.filter_metadata_view(
+                        &conn,
+                        &asset.asset_id,
+                        &asset.placement_path,
+                        &mut view.metadata,
+                    )?;
+                    if let Some(derivation) = &view.derivation
+                        && !scope.can_read_asset_by_id(&conn, &derivation.source_asset_id)?
+                    {
+                        view.derivation = None;
+                    } else if let Some(derivation) = &mut view.derivation
+                        && let Some(delivery_id) = &derivation.source_delivery_id
+                        && !crate::export::event_delivery_visible(&conn, auth, &scope, delivery_id)?
+                    {
+                        derivation.source_delivery_id = None;
+                        derivation.source_delivery_item_index = None;
+                    }
+                    Ok(view)
                 })(),
             };
             match outcome {
                 Ok(asset) => {
                     let suggestions = if include_suggestions {
-                        machine_suggestions(&conn, &asset)?
+                        machine_suggestions(&conn, &asset)?.and_then(|suggestions| {
+                            scope.filter_suggestions(
+                                &asset.asset_id,
+                                &asset.placement.path,
+                                Some(suggestions),
+                            )
+                        })
                     } else {
                         None
                     };
@@ -1283,12 +1345,18 @@ pub(crate) fn process_update_metadata_item(
         Ok(resolved) => resolved,
         Err(error) => return Ok(update_failed(item, error)),
     };
-    let asset = match metadata_commands::load_active_asset(conn, &item.asset_id)? {
+    let asset = match metadata_commands::load_active_asset(conn, auth, &item.asset_id)? {
         Ok(asset) => asset,
         Err(error) => return Ok(update_failed(item, error)),
     };
+    if let Err(error) = metadata_commands::metadata_access_error(conn, auth, &asset, &[]) {
+        return Ok(update_failed(item, error));
+    }
     if asset.metadata_revision != item.expected_revision {
-        return Ok(update_failed(item, stale_revision_error(conn, &asset)?));
+        return Ok(update_failed(
+            item,
+            metadata_commands::stale_revision_error_for_auth(conn, auth, &asset)?,
+        ));
     }
     if let Some(expected_version) = &item.expected_version
         && expected_version != asset.current_version_id.as_deref().unwrap_or("")
@@ -1314,6 +1382,9 @@ pub(crate) fn process_update_metadata_item(
         .iter()
         .map(|field| (*field).to_string())
         .collect();
+    if let Err(error) = metadata_commands::metadata_access_error(conn, auth, &asset, &touched) {
+        return Ok(update_failed(item, error));
+    }
     if approval.is_none()
         && let Err(error) = field_policy::check_field_policies(conn, &touched, auth)
     {
@@ -1360,7 +1431,7 @@ pub(crate) fn process_update_metadata_item(
         return Ok(update_failed(item, error));
     }
     if applied.changes.is_empty() {
-        let metadata = load_metadata_view(conn, &asset)?;
+        let metadata = metadata_commands::load_metadata_view_for_auth(conn, auth, &asset)?;
         let status = if dry_run {
             UpdateMetadataItemStatus::WouldUnchanged
         } else {
@@ -1377,7 +1448,9 @@ pub(crate) fn process_update_metadata_item(
         ));
     }
     let dry_metadata = if dry_run {
-        Some(load_metadata_view(conn, &asset)?)
+        Some(metadata_commands::load_metadata_view_for_auth(
+            conn, auth, &asset,
+        )?)
     } else {
         None
     };
@@ -1433,7 +1506,7 @@ pub(crate) fn process_update_metadata_item(
     updated.metadata = applied.fields;
     updated.metadata_revision = commit.revision;
     updated.updated_at = now_text.to_string();
-    let metadata = load_metadata_view(conn, &updated)?;
+    let metadata = metadata_commands::load_metadata_view_for_auth(conn, auth, &updated)?;
     *any_changed = true;
     Ok(update_succeeded(
         item,
@@ -1502,6 +1575,7 @@ fn replace_content_inner(
             return Ok(replayed);
         }
         let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
+        require_access_asset(&tx, auth, &asset)?;
         match asset.lifecycle {
             LifecycleState::Purged => return Err(not_found_error()),
             LifecycleState::Trashed => return Err(asset_not_active_error()),
@@ -1681,6 +1755,7 @@ fn replace_content_inner(
         return Ok(replayed);
     }
     let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
+    require_access_asset(&tx, auth, &asset)?;
     match asset.lifecycle {
         LifecycleState::Purged => return Err(not_found_error()),
         LifecycleState::Trashed => return Err(asset_not_active_error()),
@@ -2378,10 +2453,19 @@ fn process_lifecycle_item(
     let Some(asset) = load_asset(conn, &item.asset_id)? else {
         return Ok(failed(not_found_error()));
     };
+    if let Err(error) = require_access_asset(conn, auth, &asset) {
+        return Ok(failed(error));
+    }
     if asset.lifecycle == LifecycleState::Purged {
         return Ok(failed(
             not_found_error().with_detail("reason", "asset_purged"),
         ));
+    }
+    if op == LifecycleOp::Restore
+        && let Some(placement) = &placement_override
+        && let Err(error) = require_access_placement(conn, auth, &placement.path)
+    {
+        return Ok(failed(error));
     }
     if let Some(expected_version) = &item.expected_version {
         let current = asset.current_version_id.as_deref().unwrap_or("");
@@ -2635,14 +2719,22 @@ fn process_lifecycle_item(
 // content.read
 // ---------------------------------------------------------------------------
 
-pub fn content_read(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
-    match content_read_inner(state, values) {
+pub(crate) fn content_read(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+) -> (Result<Value, ApiError>, bool) {
+    match content_read_inner(state, auth, values) {
         Ok(value) => (Ok(value), false),
         Err(error) => (Err(error), false),
     }
 }
 
-fn content_read_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
+fn content_read_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+) -> Result<Value, ApiError> {
     let object = values
         .as_object()
         .ok_or_else(|| params::invalid_params("params must be an object"))?;
@@ -2728,6 +2820,10 @@ fn content_read_inner(state: &CoreState, values: &Value) -> Result<Value, ApiErr
             return Err(not_found_error());
         };
         if asset.lifecycle == LifecycleState::Purged {
+            return Err(not_found_error());
+        }
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
+        if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
             return Err(not_found_error());
         }
         let selected_version = match version_id {
@@ -3038,6 +3134,7 @@ fn set_frame_structure_inner(
         let Some(asset) = asset else {
             return Err(not_found_error());
         };
+        require_access_asset(&tx, auth, &asset)?;
         match asset.lifecycle {
             LifecycleState::Purged => {
                 return Err(not_found_error().with_detail("reason", "asset_purged"));
@@ -3220,6 +3317,7 @@ fn set_frame_structure_inner(
         ),
     )?;
     let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
+    require_access_asset(&tx, auth, &asset)?;
     metadata_commands::invalidate_on_version_change_tx(&tx, &asset, &version_id, &now_text)?;
     let version_view = VersionRow {
         version_id: version_id.clone(),
@@ -3431,6 +3529,11 @@ fn move_assets_inner(
             results.push(failed(not_found_error()));
             continue;
         };
+        if let Err(error) = require_access_asset(&tx, auth, &asset) {
+            failure_count += 1;
+            results.push(failed(error));
+            continue;
+        }
         match asset.lifecycle {
             LifecycleState::Purged => {
                 failure_count += 1;
@@ -3495,6 +3598,11 @@ fn move_assets_inner(
                 continue;
             }
         };
+        if let Err(error) = require_access_placement(&tx, auth, &target.path) {
+            failure_count += 1;
+            results.push(failed(error));
+            continue;
+        }
         if !placement::is_root(&target.path)
             && let Some(owner) =
                 placement::find_active_placement_owner(&tx, &target.path, Some(&asset.asset_id))?
@@ -3718,6 +3826,7 @@ fn restore_version_inner(
         let Some(asset) = load_asset(&tx, &parsed.asset_id)? else {
             return Err(not_found_error());
         };
+        require_access_asset(&tx, auth, &asset)?;
         match asset.lifecycle {
             LifecycleState::Purged => {
                 return Err(not_found_error().with_detail("reason", "asset_purged"));
@@ -3903,6 +4012,7 @@ fn restore_version_inner(
         ),
     )?;
     let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
+    require_access_asset(&tx, auth, &asset)?;
     metadata_commands::invalidate_on_version_change_tx(&tx, &asset, &version_id, &now_text)?;
     let version_view = VersionRow {
         version_id: version_id.clone(),
@@ -4216,6 +4326,7 @@ pub fn insert_initial_asset(
             params![asset_id, now_text, source_json, changes_json],
         ),
     )?;
+    crate::rights::seed_for_new_asset(conn, asset_id, now_text)?;
     store::insert_outbox(
         conn,
         "derived.version_stats",

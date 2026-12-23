@@ -138,7 +138,11 @@ fn load_member_ids(conn: &Connection, collection_id: &str) -> Result<Vec<String>
     db::map_db("collection members query", rows)
 }
 
-pub(crate) fn list(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
+pub(crate) fn list(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
         params::check_known_keys(values, &["collection_ids"], "collections.list params")?;
         let object = values
@@ -179,6 +183,7 @@ pub(crate) fn list(state: &CoreState, values: &Value) -> (Result<Value, ApiError
         };
         let _: CollectionsListParams = params::deserialize(values)?;
         let conn = state.db.lock();
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
         let mut statement = db::map_db(
             "collections list prepare",
             conn.prepare(
@@ -208,6 +213,37 @@ pub(crate) fn list(state: &CoreState, values: &Value) -> (Result<Value, ApiError
         if let Some(ids) = &requested {
             let wanted: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
             collections.retain(|collection| wanted.contains(collection.collection_id.as_str()));
+        }
+        if scope.is_restricted() {
+            let mut visible = Vec::with_capacity(collections.len());
+            for mut collection in collections {
+                if !scope.can_read_collection(&collection.collection_id) {
+                    continue;
+                }
+                let member_ids: Vec<(String, String)> = {
+                    let mut statement = db::map_db(
+                        "collection visible members prepare",
+                        conn.prepare(
+                            "SELECT m.asset_id, a.placement_path
+                             FROM collection_members m
+                             JOIN assets a ON a.asset_id = m.asset_id
+                             WHERE m.collection_id = ?1 AND a.lifecycle = 'active'",
+                        ),
+                    )?;
+                    let mapped = statement
+                        .query_map(params![collection.collection_id], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+                    db::map_db("collection visible members query", mapped)?
+                };
+                collection.member_count = member_ids
+                    .iter()
+                    .filter(|(asset_id, placement)| scope.can_read_asset(asset_id, placement))
+                    .count() as u64;
+                visible.push(collection);
+            }
+            collections = visible;
         }
         let result = CollectionsListResult { collections };
         serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
@@ -681,6 +717,15 @@ fn process_rename(
     request_id: &str,
     any_changed: &mut bool,
 ) -> Result<CollectionOperationResult, ApiError> {
+    let scope = crate::access::AccessScope::load(conn, auth)?;
+    if !scope.can_read_collection(collection_id) {
+        return Ok(result_failed(
+            index,
+            CollectionOperationKind::Rename,
+            Some(collection_id.to_string()),
+            assets::not_found_error(),
+        ));
+    }
     let Some(current) = load_collection(conn, collection_id)? else {
         return Ok(result_failed(
             index,
@@ -834,6 +879,15 @@ fn process_delete(
     request_id: &str,
     any_changed: &mut bool,
 ) -> Result<CollectionOperationResult, ApiError> {
+    let scope = crate::access::AccessScope::load(conn, auth)?;
+    if !scope.can_read_collection(collection_id) {
+        return Ok(result_failed(
+            index,
+            CollectionOperationKind::Delete,
+            Some(collection_id.to_string()),
+            assets::not_found_error(),
+        ));
+    }
     let Some(current) = load_collection(conn, collection_id)? else {
         return Ok(result_failed(
             index,
@@ -916,6 +970,21 @@ fn process_delete(
         .map_err(|error| db::internal_error("audit insert", error))?;
         *any_changed = true;
     }
+    let visible_removed: Vec<String> = if scope.is_unrestricted() {
+        member_ids
+    } else {
+        member_ids
+            .into_iter()
+            .filter(|asset_id| {
+                assets::load_asset(conn, asset_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|asset| {
+                        scope.can_read_asset(&asset.asset_id, &asset.placement_path)
+                    })
+            })
+            .collect()
+    };
     Ok(CollectionOperationResult {
         index,
         op: CollectionOperationKind::Delete,
@@ -929,7 +998,7 @@ fn process_delete(
             CollectionOperationStatus::Applied
         },
         added: Vec::new(),
-        removed: member_ids,
+        removed: visible_removed,
         unchanged: Vec::new(),
         failed: Vec::new(),
     })
@@ -949,6 +1018,15 @@ fn process_members(
     any_changed: &mut bool,
 ) -> Result<CollectionOperationResult, ApiError> {
     let adding = matches!(op, CollectionOperationKind::AddMembers);
+    let scope = crate::access::AccessScope::load(conn, auth)?;
+    if !scope.can_read_collection(collection_id) {
+        return Ok(result_failed(
+            index,
+            op,
+            Some(collection_id.to_string()),
+            assets::not_found_error(),
+        ));
+    }
     let Some(current) = load_collection(conn, collection_id)? else {
         return Ok(result_failed(
             index,
@@ -979,10 +1057,26 @@ fn process_members(
                 });
                 continue;
             }
+            Some(asset) if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) => {
+                failed.push(CollectionMemberFailure {
+                    asset_id: asset_id.clone(),
+                    error: assets::not_found_error(),
+                });
+                continue;
+            }
             Some(asset) if adding && asset.lifecycle == LifecycleState::Trashed => {
                 failed.push(CollectionMemberFailure {
                     asset_id: asset_id.clone(),
                     error: assets::asset_not_active_error(),
+                });
+                continue;
+            }
+            Some(asset)
+                if !scope.can_read_field(&asset.asset_id, &asset.placement_path, "collections") =>
+            {
+                failed.push(CollectionMemberFailure {
+                    asset_id: asset_id.clone(),
+                    error: crate::rights::field_out_of_scope("collections"),
                 });
                 continue;
             }
@@ -1234,6 +1328,78 @@ fn process_operation(
     }
 }
 
+fn sanitize_replayed_update_result(
+    conn: &Connection,
+    auth: &AuthContext,
+    value: Value,
+) -> Result<Value, ApiError> {
+    if auth.is_admin() {
+        return Ok(value);
+    }
+    let scope = crate::access::AccessScope::load(conn, auth)?;
+    if scope.is_unrestricted() {
+        return Ok(value);
+    }
+    let Ok(mut result) = serde_json::from_value::<CollectionsUpdateResult>(value.clone()) else {
+        return Ok(value);
+    };
+    for operation in &mut result.operations {
+        if let Some(collection_id) = operation.collection_id.as_deref()
+            && !scope.can_read_collection(collection_id)
+        {
+            operation.collection_id = None;
+            operation.revision = None;
+            operation.added.clear();
+            operation.removed.clear();
+            operation.unchanged.clear();
+            operation.failed.clear();
+            operation.ok = false;
+            operation.status = CollectionOperationStatus::Failed;
+            operation.error = Some(assets::not_found_error());
+            continue;
+        }
+        let keep_assets = |asset_ids: &mut Vec<String>| -> Result<(), ApiError> {
+            let mut visible = Vec::with_capacity(asset_ids.len());
+            for asset_id in asset_ids.drain(..) {
+                if scope.can_read_asset_by_id(conn, &asset_id)? {
+                    visible.push(asset_id);
+                }
+            }
+            *asset_ids = visible;
+            Ok(())
+        };
+        keep_assets(&mut operation.added)?;
+        keep_assets(&mut operation.removed)?;
+        keep_assets(&mut operation.unchanged)?;
+        let had_failed = !operation.failed.is_empty();
+        let mut visible_failed = Vec::with_capacity(operation.failed.len());
+        for failure in operation.failed.drain(..) {
+            if scope.can_read_asset_by_id(conn, &failure.asset_id)? {
+                visible_failed.push(failure);
+            }
+        }
+        operation.failed = visible_failed;
+        if had_failed {
+            operation.error = match operation.failed.first() {
+                Some(failure) => Some(failure.error.clone()),
+                None => Some(assets::not_found_error()),
+            };
+        }
+    }
+    let success_count = result.operations.iter().filter(|op| op.ok).count() as u32;
+    let failure_count = (result.operations.len() as u32).saturating_sub(success_count);
+    result.success_count = success_count;
+    result.failure_count = failure_count;
+    result.status = if failure_count == 0 {
+        BatchStatus::Succeeded
+    } else if success_count == 0 {
+        BatchStatus::Failed
+    } else {
+        BatchStatus::Partial
+    };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+}
+
 pub(crate) fn update(
     state: &CoreState,
     auth: &AuthContext,
@@ -1266,6 +1432,7 @@ fn update_inner(
         && let Some(key) = idempotency_key
         && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
+        let replayed = sanitize_replayed_update_result(&tx, auth, replayed)?;
         db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }

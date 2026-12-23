@@ -298,7 +298,7 @@ fn cli_backup_create_verify_restore_ops() {
     );
     let backup_id = info["backup_id"].as_str().expect("backup id");
     let snapshot_sha = info["snapshot_sha256"].as_str().expect("snapshot sha");
-    assert_eq!(info["library_schema_version"], json!(16));
+    assert_eq!(info["library_schema_version"], json!(17));
     assert!(info["blob_count"].as_u64().unwrap() >= 1);
 
     let verify_json = run_json(
@@ -383,7 +383,7 @@ fn cli_backup_create_verify_restore_ops() {
             "--json",
         ],
     );
-    assert_eq!(restored["library_schema_version"], json!(16));
+    assert_eq!(restored["library_schema_version"], json!(17));
     assert_eq!(restored["requires_session_reissue"], json!(true));
     assert_eq!(restored["derived_cleared"], json!(true));
     assert!(target.join("catalog.db").is_file());
@@ -478,7 +478,7 @@ fn cli_maintenance_rebuild_index_and_job_diagnose_ops() {
     assert!(rebuilt["cleared_search_documents"].as_u64().unwrap() >= 1);
 
     let diagnose = run_json(&runtime, &["job", "diagnose", "--json"]);
-    assert_eq!(diagnose["server"]["library_schema_version"], json!(16));
+    assert_eq!(diagnose["server"]["library_schema_version"], json!(17));
     assert_eq!(diagnose["outbox"]["pending"], json!(0));
     assert_eq!(
         diagnose["reconcile"]["search_documents_reconcile"],
@@ -617,7 +617,7 @@ fn cli_core_restart_upgrade_and_failure_exit_codes() {
     assert_eq!(upgraded["started"], json!(true));
     assert_eq!(upgraded["upgraded"], json!(true));
     assert_eq!(upgraded["server"]["library_id"], library_id);
-    assert_eq!(upgraded["server"]["library_schema_version"], json!(16));
+    assert_eq!(upgraded["server"]["library_schema_version"], json!(17));
 
     // Upgrade without --core-bin uses SHIORI_CORE_BIN from the environment.
     let upgraded_env = run_json(&runtime, &["core", "upgrade", "--json"]);

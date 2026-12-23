@@ -991,6 +991,8 @@ fn submit_inner(
 
     let asset = assets::load_asset(&tx, &raw.asset_id)?
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
+    assets::require_access_asset(&tx, auth, &asset)?;
+    assets::require_access_placement(&tx, auth, &placement_path)?;
     match asset.lifecycle {
         shiori_api::LifecycleState::Active => {}
         shiori_api::LifecycleState::Trashed => {
@@ -1279,6 +1281,47 @@ fn save_as_stale_error(conn: &Connection, asset_id: &str, current_version_id: &s
             "version_number": version_number.max(0),
         }),
     )
+}
+
+fn save_as_access_scope(
+    conn: &Connection,
+    actor: &SaveAsActorPayload,
+) -> Result<crate::access::AccessScope, ApiError> {
+    if matches!(actor.field_source_kind, FieldSourceKind::Admin) {
+        return Ok(crate::access::AccessScope::admin());
+    }
+    let kind = match actor.created_by.kind {
+        shiori_api::ActorKind::Ai => shiori_api::PrincipalKind::Ai,
+        _ => shiori_api::PrincipalKind::Human,
+    };
+    match actor.created_by.principal_id.as_deref() {
+        Some(principal_id) => {
+            crate::access::AccessScope::load_for_principal(conn, kind, principal_id)
+        }
+        None => Ok(crate::access::AccessScope::unrestricted()),
+    }
+}
+
+fn save_as_access_reason(
+    conn: &Connection,
+    actor: &SaveAsActorPayload,
+    source_asset_id: &str,
+    placement_path: &str,
+) -> Result<Option<String>, ApiError> {
+    let scope = save_as_access_scope(conn, actor)?;
+    if scope.is_unrestricted() {
+        return Ok(None);
+    }
+    let Some(asset) = assets::load_asset(conn, source_asset_id)? else {
+        return Ok(None);
+    };
+    if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
+        return Ok(Some("asset_out_of_scope".to_string()));
+    }
+    if !scope.can_access_placement(placement_path) {
+        return Ok(Some("placement_out_of_scope".to_string()));
+    }
+    Ok(None)
 }
 
 fn recheck_source_version(
@@ -1822,6 +1865,7 @@ fn insert_save_as_commit(
     for file_ref in &built.file_refs {
         assets::ensure_blob_row(tx, &file_ref.blob_sha256, file_ref.size_bytes, &now_text)?;
     }
+    crate::rights::seed_for_new_asset(tx, &new_asset_id, &now_text)?;
     for field in metadata::METADATA_FIELD_ORDER {
         if metadata::field_value_json(&final_metadata, field).is_some() {
             db::map_db(
@@ -2010,6 +2054,19 @@ fn run_save_as_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, A
     }
     let plan = parse_plan_payload(job)?;
     let _ = fs::remove_dir_all(save_as_derived_dir(state.library.root(), &job.job_id));
+    let access_reason = {
+        let conn = state.db.lock();
+        save_as_access_reason(
+            &conn,
+            &plan.actor,
+            &plan.source_asset_id,
+            &plan.placement_path,
+        )?
+    };
+    if let Some(reason) = access_reason {
+        finalize_save_as_failure(state, job, &reason, None)?;
+        return Ok(Value::Null);
+    }
     let version = {
         let conn = state.db.lock();
         match recheck_source_version(
@@ -2047,6 +2104,21 @@ fn run_save_as_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, A
             return Err(error);
         }
     };
+    let access_reason = {
+        let conn = state.db.lock();
+        save_as_access_reason(
+            &conn,
+            &plan.actor,
+            &plan.source_asset_id,
+            &plan.placement_path,
+        )?
+    };
+    if let Some(reason) = access_reason {
+        drop(built);
+        let _ = fs::remove_dir_all(save_as_derived_dir(state.library.root(), &job.job_id));
+        finalize_save_as_failure(state, job, &reason, None)?;
+        return Ok(Value::Null);
+    }
     let commit_result: Result<Option<SaveAsJobResult>, ApiError> = (|| {
         if jobs::is_cancel_requested(state, &job.job_id) {
             return Err(jobs::job_cancelled_error(&job.job_id));

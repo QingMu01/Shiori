@@ -1100,8 +1100,12 @@ fn preview_unsupported_kind(kind: PreviewKind) -> ApiError {
 // previews.get
 // ---------------------------------------------------------------------------
 
-pub fn get(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
-    match get_inner(state, values) {
+pub(crate) fn get(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+) -> (Result<Value, ApiError>, bool) {
+    match get_inner(state, auth, values) {
         Ok(value) => (Ok(value), false),
         Err(error) => (Err(error), false),
     }
@@ -1112,7 +1116,7 @@ struct LoadedPreviewSource {
     version: VersionRow,
 }
 
-fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
+fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Value, ApiError> {
     let parsed: PreviewsGetParams = params::deserialize(values)?;
     if parsed.asset_id.is_empty() {
         return Err(params::invalid_params("asset_id must not be empty")
@@ -1133,6 +1137,10 @@ fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
         };
         if asset.lifecycle == shiori_api::LifecycleState::Purged {
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+        }
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
+        if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
             return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
         }
         let version_id = match &parsed.version_id {
@@ -1308,7 +1316,7 @@ fn read_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<V
         );
     };
     let (manifest, bytes) = match kind {
-        PreviewIdKind::Committed => read_committed(state, &parsed.preview_id)?,
+        PreviewIdKind::Committed => read_committed(state, auth, &parsed.preview_id)?,
         PreviewIdKind::Draft => read_draft(state, auth, &parsed.preview_id)?,
     };
     let result = preview_read_result(manifest, bytes);
@@ -1330,6 +1338,7 @@ fn preview_read_result(manifest: PreviewManifest, bytes: Vec<u8>) -> PreviewRead
 
 fn read_committed(
     state: &CoreState,
+    auth: &AuthContext,
     preview_id: &str,
 ) -> Result<(PreviewManifest, Vec<u8>), ApiError> {
     let (manifest, version) = {
@@ -1356,6 +1365,10 @@ fn read_committed(
             return Err(not_found());
         };
         if asset.lifecycle == shiori_api::LifecycleState::Purged {
+            return Err(not_found());
+        }
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
+        if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
             return Err(not_found());
         }
         let Some(version) = crate::assets::load_version(&conn, &manifest.version_id)? else {

@@ -102,6 +102,7 @@ fn tools_list_schema_visibility_and_session_restart() {
         "manage_candidates",
         "cancel_job",
         "get_capabilities",
+        "get_rights",
     ];
     let write_names = [
         "search_assets",
@@ -117,6 +118,7 @@ fn tools_list_schema_visibility_and_session_restart() {
         "manage_candidates",
         "cancel_job",
         "get_capabilities",
+        "get_rights",
     ];
     let content_names = [
         "import_assets",
@@ -137,6 +139,7 @@ fn tools_list_schema_visibility_and_session_restart() {
                 "manage_candidates",
                 "cancel_job",
                 "get_capabilities",
+                "get_rights",
             ]
             .iter(),
         )
@@ -230,6 +233,11 @@ fn tools_list_schema_visibility_and_session_restart() {
             "tags",
             "collection_ids",
             "series",
+            "rights_status",
+            "rights_review_status",
+            "rights_license_scope",
+            "rights_responsible_party",
+            "rights_missing_fields",
         ] {
             assert!(filter_props.contains(&key), "search filters missing {key}");
         }
@@ -315,7 +323,11 @@ fn tools_list_schema_visibility_and_session_restart() {
                 "tags",
                 "series",
                 "collection",
-                "completeness"
+                "completeness",
+                "rights_status",
+                "rights_review_status",
+                "rights_license_scope",
+                "rights_responsible_party"
             ])
         );
         assert_eq!(
@@ -336,7 +348,7 @@ fn tools_list_schema_visibility_and_session_restart() {
                 json!(["operations"])
             );
         }
-        if expected_names.len() == 19 {
+        if expected_names.len() == 20 {
             let import_assets = by_name("import_assets");
             assert!(import_assets["inputSchema"].get("required").is_none());
             let replace = by_name("replace_asset_content");
@@ -401,12 +413,12 @@ fn tools_list_schema_visibility_and_session_restart() {
     let mut first = McpClient::start(&fixture.runtime, &mw.token);
     first.initialize_and_notify();
     let first_list = first.request("tools/list", json!({}));
-    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 14);
     drop(first);
     let mut second = McpClient::start(&fixture.runtime, &mw.token);
     second.initialize_and_notify();
     let second_list = second.request("tools/list", json!({}));
-    assert_eq!(second_list["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(second_list["result"]["tools"].as_array().unwrap().len(), 14);
     drop(second);
 
     fixture.stop();

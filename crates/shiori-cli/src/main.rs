@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -7,11 +8,15 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use shiori_api::{
-    AddImportRootParams, AdminServerInfo, AnalysisBatchByClassParams, AnalysisBatchParams,
-    AnalysisBatchPreviewResult, AnalysisBatchSubmitResult, AnalysisCapabilitiesParams,
-    AnalysisCapabilitiesResult, AnalysisCompareParams, AnalysisCompareSample,
-    AnalysisCompareSelector, AnalysisCoverageParams, AnalysisCoverageResult, AnalysisHeadSelector,
-    AnalysisIndexStatusParams, AnalysisIndexStatusResult, AnalysisPolicy, AnalysisPolicyListResult,
+    AccessRuleDeleteParams, AccessRuleDeleteResult, AccessRuleGetParams, AccessRuleListParams,
+    AccessRuleListResult, AccessRuleSetParams, AccessRuleSetResult, AccessRuleView,
+    AddImportRootParams, AdminRightsBackfillItem, AdminRightsBackfillParams,
+    AdminRightsBackfillResult, AdminRightsRevertParams, AdminRightsReviseParams, AdminServerInfo,
+    AnalysisBatchByClassParams, AnalysisBatchParams, AnalysisBatchPreviewResult,
+    AnalysisBatchSubmitResult, AnalysisCapabilitiesParams, AnalysisCapabilitiesResult,
+    AnalysisCompareParams, AnalysisCompareSample, AnalysisCompareSelector, AnalysisCoverageParams,
+    AnalysisCoverageResult, AnalysisHeadSelector, AnalysisIndexStatusParams,
+    AnalysisIndexStatusResult, AnalysisPolicy, AnalysisPolicyListResult,
     AnalysisProviderDeployment, AnalysisProviderKind, AnalysisSwitchActivateParams,
     AnalysisSwitchParams, AnalysisSwitchPreviewResult, AnalysisSwitchRollbackParams,
     AnalysisSwitchRollbackResult, AnalysisSwitchSubmitResult, AnalysisSwitchTarget,
@@ -47,7 +52,8 @@ use shiori_api::{
     ReplaceContentParams, ReplaceContentResult, RestoreResult, RestoreVersionParams,
     RestoreVersionResult, RestoreVersionStatus, RetentionPolicy, RevertMetadataItem,
     RevertMetadataParams, ReviewItemStatus, ReviewMetadataItem, ReviewMetadataParams,
-    RevokeSessionParams, SaveAsSubmitResult, SearchFilters, SearchPreviewRequest,
+    RevokeSessionParams, RightsField, RightsFieldUpdate, RightsGetParams, RightsHistoryEntry,
+    RightsSource, RightsView, SaveAsSubmitResult, SearchFilters, SearchPreviewRequest,
     SessionListParams, SessionStatus, SetAnalysisProviderParams, SetAnalysisSettingsParams,
     SetFrameStructureParams, SetFrameStructureResult, SetFrameStructureStatus,
     SetRetentionPolicyParams, SetTierParams, TagPromotionListParams, TagPromotionListResult,
@@ -242,6 +248,117 @@ enum Commands {
     Backup {
         #[command(subcommand)]
         command: BackupCommands,
+    },
+    /// Read authoritative rights facts and perform admin rights maintenance
+    Rights {
+        #[command(subcommand)]
+        command: RightsCommands,
+    },
+    /// Manage independent read access rules (admin channel)
+    AccessRule {
+        #[command(subcommand)]
+        command: AccessRuleCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum RightsCommands {
+    /// Read authoritative rights facts for one asset
+    Get {
+        #[arg(long)]
+        asset_id: String,
+        /// Rights field names (repeatable, comma-separated)
+        #[arg(long = "fields", value_delimiter = ',')]
+        fields: Vec<String>,
+        /// Include the append-only revision history
+        #[arg(long)]
+        include_history: bool,
+    },
+    /// Revise rights facts with a revision precondition (admin channel)
+    Revise {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        expected_revision: u64,
+        /// Updates object mapping rights field names to {known, value?} as JSON or a file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        updates: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Fill unknown rights fields in a batch without overwriting known values (admin channel)
+    Backfill {
+        /// Items array, or object with `items`, as JSON or a file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        items: String,
+        /// Validate without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Roll back the whole batch if any item fails
+        #[arg(long)]
+        atomic: bool,
+        /// Optional batch identifier (1-128 chars of A-Za-z0-9._:-)
+        #[arg(long)]
+        batch_id: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Revert selected rights fields to an earlier revision (admin channel)
+    Revert {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        expected_revision: u64,
+        #[arg(long)]
+        to_revision: u64,
+        /// Rights field names to revert (repeatable, comma-separated; default all)
+        #[arg(long = "fields", value_delimiter = ',')]
+        fields: Vec<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccessRuleCommands {
+    /// List access rules
+    List {
+        /// Restrict to a principal kind (ai or human)
+        #[arg(long, value_name = "ai|human")]
+        principal_kind: Option<String>,
+        #[arg(long)]
+        principal_id: Option<String>,
+        /// Maximum number of rules to output
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Show one access rule
+    Get {
+        #[arg(long)]
+        rule_id: String,
+    },
+    /// Create or update an access rule from a JSON object or file
+    Set {
+        /// Rule definition as JSON or a file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        rule: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Delete an access rule
+    Delete {
+        #[arg(long)]
+        rule_id: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
     },
 }
 
@@ -1595,6 +1712,8 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
         Commands::Export { command } => cmd_export(&runtime_dir, cli.json, command),
         Commands::Approval { command } => cmd_approval(&runtime_dir, cli.json, command),
         Commands::Backup { command } => cmd_backup(&runtime_dir, cli.json, command),
+        Commands::Rights { command } => cmd_rights(&runtime_dir, cli.json, command),
+        Commands::AccessRule { command } => cmd_access_rule(&runtime_dir, cli.json, command),
         Commands::Search {
             query,
             filters,
@@ -8330,6 +8449,457 @@ fn cmd_job_cancel(
         print_json(&value)?;
     } else {
         print_job_cancel_human(&result);
+    }
+    Ok(())
+}
+
+fn json_enum_text(value: Value) -> String {
+    value
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+macro_rules! enum_text {
+    ($value:expr) => {
+        json_enum_text(serde_json::to_value($value).unwrap_or(Value::Null))
+    };
+}
+
+fn parse_rights_fields(values: &[String]) -> Result<Option<Vec<RightsField>>, CliError> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    let mut fields = Vec::new();
+    for value in values {
+        let text = value.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let Some(field) = RightsField::parse_text(text) else {
+            return Err(CliError::with_code(
+                format!(
+                    "invalid rights field `{text}` (expected source_credential, license_scope, valid_from, valid_until, responsible_party, review_status or note)"
+                ),
+                2,
+            ));
+        };
+        fields.push(field);
+    }
+    Ok(Some(fields))
+}
+
+fn rights_value_text(value: &shiori_api::RightsFieldValue) -> String {
+    if !value.known {
+        return "unknown".to_string();
+    }
+    match value.value.as_deref() {
+        Some(text) if !text.is_empty() => format!("known value={text}"),
+        _ => "known value=-".to_string(),
+    }
+}
+
+fn rights_source_text(source: &RightsSource) -> String {
+    let mut parts = vec![format!("kind={}", enum_text!(&source.kind))];
+    if let Some(kind) = &source.principal_kind {
+        parts.push(format!("principal_kind={}", enum_text!(kind)));
+    }
+    if let Some(id) = &source.principal_id {
+        parts.push(format!("principal_id={id}"));
+    }
+    if let Some(session_id) = &source.session_id {
+        parts.push(format!("session_id={session_id}"));
+    }
+    if let Some(adapter) = &source.adapter {
+        parts.push(format!("adapter={adapter}"));
+    }
+    parts.push(format!("written_at={}", source.written_at));
+    if let Some(reason) = &source.reason {
+        parts.push(format!("reason={reason}"));
+    }
+    if let Some(policy) = &source.policy {
+        parts.push(format!("policy={policy}"));
+    }
+    if let Some(batch_id) = &source.batch_id {
+        parts.push(format!("batch_id={batch_id}"));
+    }
+    parts.join(" ")
+}
+
+fn print_rights_history_entry(entry: &RightsHistoryEntry) {
+    println!(
+        "  revision {} at {} source=[{}] changes={}",
+        entry.revision,
+        entry.at,
+        rights_source_text(&entry.source),
+        entry.changes.len()
+    );
+    for change in &entry.changes {
+        println!(
+            "    {}: {} -> {}",
+            change.field,
+            rights_value_text(&change.before),
+            rights_value_text(&change.after)
+        );
+    }
+}
+
+fn print_rights_view_human(view: &RightsView) {
+    println!("Asset: {}", view.asset_id);
+    println!("Revision: {}", view.revision);
+    println!("Status: {}", view.status.as_str());
+    let mut field_lines = Vec::new();
+    for field in RightsField::ALL {
+        let name = field.as_str();
+        if let Some(value) = view.fields.get(name) {
+            field_lines.push(format!("  {name}: {}", rights_value_text(value)));
+        }
+    }
+    if field_lines.is_empty() {
+        println!("Fields: none readable");
+    } else {
+        println!("Fields: {}", field_lines.len());
+        for line in field_lines {
+            println!("{line}");
+        }
+    }
+    if view.field_sources.is_empty() {
+        println!("Field sources: none");
+    } else {
+        println!("Field sources: {}", view.field_sources.len());
+        for field in RightsField::ALL {
+            if let Some(source) = view.field_sources.get(field.as_str()) {
+                println!("  {}: {}", field.as_str(), rights_source_text(source));
+            }
+        }
+    }
+    match &view.history {
+        None => println!("History: not requested"),
+        Some(history) if history.is_empty() => println!("History: none"),
+        Some(history) => {
+            println!("History: {}", history.len());
+            for entry in history {
+                print_rights_history_entry(entry);
+            }
+        }
+    }
+}
+
+fn parse_rights_updates(raw: &str) -> Result<BTreeMap<String, RightsFieldUpdate>, CliError> {
+    let value = load_json_or_file(raw, "updates")?;
+    let Some(object) = value.as_object() else {
+        return Err(CliError::with_code(
+            "updates must be a JSON object mapping rights fields to {known, value?}",
+            2,
+        ));
+    };
+    let map_value = if object.len() == 1
+        && let Some(inner) = object.get("updates")
+        && inner.is_object()
+    {
+        inner.clone()
+    } else {
+        value
+    };
+    serde_json::from_value::<BTreeMap<String, RightsFieldUpdate>>(map_value)
+        .map_err(|error| CliError::with_code(format!("invalid rights updates: {error}"), 2))
+}
+
+fn cmd_rights(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: RightsCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        RightsCommands::Get {
+            asset_id,
+            fields,
+            include_history,
+        } => {
+            let fields = parse_rights_fields(&fields)?;
+            let view = client
+                .assets_rights_get(&RightsGetParams {
+                    asset_id,
+                    fields,
+                    include_history: Some(include_history),
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&view)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_rights_view_human(&view);
+            }
+        }
+        RightsCommands::Revise {
+            asset_id,
+            expected_revision,
+            updates,
+            reason,
+            idempotency_key,
+        } => {
+            let updates = parse_rights_updates(&updates)?;
+            let view = client
+                .admin_rights_revise(
+                    &AdminRightsReviseParams {
+                        asset_id,
+                        expected_revision,
+                        updates,
+                        reason,
+                    },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&view)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_rights_view_human(&view);
+            }
+        }
+        RightsCommands::Backfill {
+            items,
+            dry_run,
+            atomic,
+            batch_id,
+            idempotency_key,
+        } => {
+            let items = load_items_value(&items, "items", "items")?
+                .into_iter()
+                .map(|value| {
+                    serde_json::from_value::<AdminRightsBackfillItem>(value).map_err(|error| {
+                        CliError::with_code(format!("invalid rights backfill item: {error}"), 2)
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let result = client
+                .admin_rights_backfill(
+                    &AdminRightsBackfillParams {
+                        dry_run: Some(dry_run),
+                        atomic: Some(atomic),
+                        batch_id,
+                        items,
+                    },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_rights_backfill_human(&result);
+            }
+        }
+        RightsCommands::Revert {
+            asset_id,
+            expected_revision,
+            to_revision,
+            fields,
+            reason,
+            idempotency_key,
+        } => {
+            let fields = parse_rights_fields(&fields)?;
+            let view = client
+                .admin_rights_revert(
+                    &AdminRightsRevertParams {
+                        asset_id,
+                        expected_revision,
+                        to_revision,
+                        fields,
+                        reason,
+                    },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&view)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_rights_view_human(&view);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_rights_backfill_human(result: &AdminRightsBackfillResult) {
+    println!(
+        "Backfill batch {} dry_run={} atomic={} status={} success={} failure={}",
+        result.batch_id,
+        result.dry_run,
+        result.atomic,
+        enum_text!(&result.status),
+        result.success_count,
+        result.failure_count
+    );
+    for item in &result.items {
+        println!(
+            "  {} ok={} applied={} status={} revision={} changed=[{}] skipped=[{}]",
+            item.asset_id,
+            item.ok,
+            item.applied,
+            enum_text!(&item.status),
+            item.revision
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            item.changed_fields.join(","),
+            item.skipped_fields.join(",")
+        );
+        if let Some(error) = &item.error {
+            println!("    error={}: {}", error.code, error.message);
+        }
+    }
+}
+
+fn print_access_rule_human(rule: &AccessRuleView) {
+    println!("Rule: {}", rule.rule_id);
+    println!(
+        "  principal: {}:{}",
+        enum_text!(&rule.principal_kind),
+        rule.principal_id
+    );
+    println!(
+        "  effect: {}  resource_scope: {}  placement_prefix: {}  asset_ids: [{}]",
+        enum_text!(&rule.effect),
+        enum_text!(&rule.resource_scope),
+        rule.placement_prefix.as_deref().unwrap_or("-"),
+        rule.asset_ids.join(",")
+    );
+    println!(
+        "  field_scope: {}  fields: [{}]  collection_scope: {}  collection_ids: [{}]",
+        enum_text!(&rule.field_scope),
+        rule.fields.join(","),
+        enum_text!(&rule.collection_scope),
+        rule.collection_ids.join(",")
+    );
+    println!(
+        "  revision: {}  created_at: {}  updated_at: {}  updated_by: {}:{}",
+        rule.revision,
+        rule.created_at,
+        rule.updated_at,
+        enum_text!(&rule.updated_by.kind),
+        rule.updated_by.principal_id.as_deref().unwrap_or("-")
+    );
+}
+
+fn cmd_access_rule(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: AccessRuleCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        AccessRuleCommands::List {
+            principal_kind,
+            principal_id,
+            limit,
+        } => {
+            let principal_kind = principal_kind
+                .as_deref()
+                .map(parse_principal_kind)
+                .transpose()?;
+            let mut result: AccessRuleListResult = client
+                .admin_access_rule_list(&AccessRuleListParams {
+                    principal_kind,
+                    principal_id,
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if let Some(limit) = limit {
+                result.rules.truncate(limit);
+            }
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else if result.rules.is_empty() {
+                println!(
+                    "No access rules (access_generation={})",
+                    result.access_generation
+                );
+            } else {
+                for rule in &result.rules {
+                    print_access_rule_human(rule);
+                }
+                println!("access_generation={}", result.access_generation);
+            }
+        }
+        AccessRuleCommands::Get { rule_id } => {
+            let rule = client
+                .admin_access_rule_get(&AccessRuleGetParams { rule_id })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&rule)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_access_rule_human(&rule);
+            }
+        }
+        AccessRuleCommands::Set {
+            rule,
+            expected_revision,
+            idempotency_key,
+        } => {
+            let mut value = load_json_or_file(&rule, "rule")?;
+            let Some(object) = value.as_object_mut() else {
+                return Err(CliError::with_code("rule must be a JSON object", 2));
+            };
+            if let Some(expected_revision) = expected_revision {
+                object.insert(
+                    "expected_revision".to_string(),
+                    Value::from(expected_revision),
+                );
+            }
+            let params = serde_json::from_value::<AccessRuleSetParams>(value)
+                .map_err(|error| CliError::with_code(format!("invalid access rule: {error}"), 2))?;
+            let result: AccessRuleSetResult = client
+                .admin_access_rule_set(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!(
+                    "Rule {} {} (access_generation={}, index_generation={})",
+                    result.rule.rule_id,
+                    if result.created { "created" } else { "updated" },
+                    result.access_generation,
+                    result.index_generation
+                );
+                print_access_rule_human(&result.rule);
+            }
+        }
+        AccessRuleCommands::Delete {
+            rule_id,
+            expected_revision,
+            idempotency_key,
+        } => {
+            let result: AccessRuleDeleteResult = client
+                .admin_access_rule_delete(
+                    &AccessRuleDeleteParams {
+                        rule_id,
+                        expected_revision,
+                    },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!(
+                    "Rule {} deleted (access_generation={}, index_generation={})",
+                    result.rule_id, result.access_generation, result.index_generation
+                );
+            }
+        }
     }
     Ok(())
 }

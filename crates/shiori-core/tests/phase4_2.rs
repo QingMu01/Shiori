@@ -4045,7 +4045,11 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
              CREATE UNIQUE INDEX idx_analysis_units_queued_scope
                  ON analysis_units(task_kind, asset_id, version_id, frame_key)
                  WHERE status = 'queued';
-             DELETE FROM schema_migrations WHERE version = 16;",
+             DROP TABLE IF EXISTS asset_rights_history;
+             DROP TABLE IF EXISTS asset_rights;
+             DROP TABLE IF EXISTS access_rules;
+             DELETE FROM settings WHERE key = \'access_generation\';
+             DELETE FROM schema_migrations WHERE version IN (16, 17);",
         )
         .expect("downgrade catalog to v15");
         db.execute(
@@ -4104,7 +4108,7 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        16
+        17
     );
     let backups: Vec<PathBuf> = std::fs::read_dir(ws.library.join("backups"))
         .expect("backups")
@@ -4118,7 +4122,7 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v15-to-v16-")
+            .starts_with("migration-v15-to-v17-")
     );
     let db = open_db(&ws.library);
     let provider: (String, String, i64, String) = db

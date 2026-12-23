@@ -511,6 +511,7 @@ fn load_export_plans(
     conn: &mut Connection,
     params: &ExportParams,
     spec: &ParsedSpec,
+    scope: &crate::access::AccessScope,
 ) -> Result<(Vec<ExportItemPlan>, Option<u64>), ApiError> {
     let mut plans = Vec::with_capacity(params.items.len());
     let mut total_outputs: u64 = 0;
@@ -525,6 +526,13 @@ fn load_export_plans(
                 &item.asset_id,
             )
         })?;
+        if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
+            return Err(with_item_context(
+                ApiError::new(ErrorCode::NotFound, "resource not found"),
+                index_u32,
+                &item.asset_id,
+            ));
+        }
         match asset.lifecycle {
             shiori_api::LifecycleState::Active => {}
             shiori_api::LifecycleState::Trashed => {
@@ -675,7 +683,39 @@ fn check_replay(
     store::check_idempotency(conn, principal, method, key, hash, now)
 }
 
-fn recheck_items_for_submit(conn: &Connection, plans: &[ExportItemPlan]) -> Result<(), ApiError> {
+fn sanitize_export_replay(
+    conn: &Connection,
+    auth: &AuthContext,
+    mut value: Value,
+) -> Result<Value, ApiError> {
+    if auth.is_admin() {
+        return Ok(value);
+    }
+    let scope = crate::access::AccessScope::load(conn, auth)?;
+    if scope.is_unrestricted() {
+        return Ok(value);
+    }
+    if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+        let mut visible = Vec::with_capacity(items.len());
+        for item in items.drain(..) {
+            let keep = match item.get("asset_id").and_then(Value::as_str) {
+                Some(asset_id) => scope.can_read_asset_by_id(conn, asset_id)?,
+                None => true,
+            };
+            if keep {
+                visible.push(item);
+            }
+        }
+        *items = visible;
+    }
+    Ok(value)
+}
+
+fn recheck_items_for_submit(
+    conn: &Connection,
+    plans: &[ExportItemPlan],
+    scope: &crate::access::AccessScope,
+) -> Result<(), ApiError> {
     for plan in plans {
         let asset = assets::load_asset(conn, &plan.asset_id)?;
         let Some(asset) = asset else {
@@ -685,6 +725,13 @@ fn recheck_items_for_submit(conn: &Connection, plans: &[ExportItemPlan]) -> Resu
                 &plan.asset_id,
             ));
         };
+        if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
+            return Err(with_item_context(
+                ApiError::new(ErrorCode::NotFound, "resource not found"),
+                plan.index,
+                &plan.asset_id,
+            ));
+        }
         match asset.lifecycle {
             shiori_api::LifecycleState::Active => {}
             shiori_api::LifecycleState::Trashed => {
@@ -756,6 +803,7 @@ fn submit_inner(
         let tx = db::map_db("transaction begin", conn.transaction())?;
         if let Some(replayed) = check_replay(&tx, &principal, METHOD, idempotency_key, &hash, now)?
         {
+            let replayed = sanitize_export_replay(&tx, auth, replayed)?;
             db::map_db("transaction commit", tx.commit())?;
             return Ok((replayed, true));
         }
@@ -774,7 +822,8 @@ fn submit_inner(
     let target_path = resolve_target_path(&canonical_target_dir, &relative_dir)?;
     let (plans, _total_source_bytes) = {
         let mut conn = state.db.lock();
-        load_export_plans(&mut conn, &params, &spec)?
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
+        load_export_plans(&mut conn, &params, &spec, &scope)?
     };
 
     let owner_kind = match auth {
@@ -787,10 +836,12 @@ fn submit_inner(
     let mut conn = state.db.lock();
     let tx = db::map_db("transaction begin", conn.transaction())?;
     if let Some(replayed) = check_replay(&tx, &principal, METHOD, idempotency_key, &hash, now)? {
+        let replayed = sanitize_export_replay(&tx, auth, replayed)?;
         db::map_db("transaction commit", tx.commit())?;
         return Ok((replayed, true));
     }
-    recheck_items_for_submit(&tx, &plans)?;
+    let submit_scope = crate::access::AccessScope::load(&tx, auth)?;
+    recheck_items_for_submit(&tx, &plans, &submit_scope)?;
     let duplicate: Option<String> = db::map_db(
         "export delivery duplicate check",
         tx.query_row(
@@ -1082,6 +1133,32 @@ fn delivery_visible(auth: &AuthContext, row: &DeliveryRow) -> bool {
     row.library_visible
 }
 
+/// Whether an `export.*` event's delivery may be shown to a restricted
+/// viewer. Delivery items are checked so hidden assets are not counted.
+pub(crate) fn event_delivery_visible(
+    conn: &Connection,
+    auth: &AuthContext,
+    scope: &crate::access::AccessScope,
+    delivery_id: &str,
+) -> Result<bool, ApiError> {
+    let Some(row) = load_delivery(conn, delivery_id)? else {
+        return Ok(false);
+    };
+    if !delivery_visible(auth, &row) {
+        return Ok(false);
+    }
+    if scope.is_unrestricted() {
+        return Ok(true);
+    }
+    let items = load_delivery_items(conn, delivery_id)?;
+    for item in &items {
+        if !scope.can_read_asset_by_id(conn, &item.asset_id)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn parse_error_json(text: &str) -> Result<ApiError, ApiError> {
     serde_json::from_str::<ApiError>(text)
         .map_err(|error| db::internal_error("delivery error decode", error))
@@ -1159,6 +1236,80 @@ pub(crate) fn delivery_item_identity(
         )
         .optional(),
     )
+}
+
+fn visible_delivery_summary(
+    conn: &Connection,
+    _auth: &AuthContext,
+    scope: &crate::access::AccessScope,
+    row: &DeliveryRow,
+) -> Result<Option<DeliverySummary>, ApiError> {
+    if scope.is_unrestricted() {
+        return delivery_summary(row).map(Some);
+    }
+    let items = load_delivery_items(conn, &row.delivery_id)?;
+    let mut visible_count = 0u64;
+    let mut output_count = 0u64;
+    let mut total_bytes = 0u64;
+    let mut filtered = false;
+    for item in &items {
+        if scope.can_read_asset_by_id(conn, &item.asset_id)? {
+            visible_count += 1;
+            output_count = output_count.saturating_add(item.output_count.max(0) as u64);
+            total_bytes = total_bytes.saturating_add(item.output_bytes.max(0) as u64);
+        } else {
+            filtered = true;
+        }
+    }
+    if visible_count == 0 {
+        return Ok(None);
+    }
+    if !filtered {
+        return delivery_summary(row).map(Some);
+    }
+    let mut summary = delivery_summary(row)?;
+    summary.item_count = visible_count as u32;
+    summary.output_count = output_count;
+    summary.total_bytes = total_bytes;
+    summary.manifest_sha256 = None;
+    summary.manifest_size_bytes = None;
+    Ok(Some(summary))
+}
+
+fn filtered_manifest_json(
+    conn: &Connection,
+    scope: &crate::access::AccessScope,
+    raw: &str,
+) -> Result<(String, bool), ApiError> {
+    if scope.is_unrestricted() {
+        return Ok((raw.to_string(), false));
+    }
+    let mut value: Value =
+        serde_json::from_str(raw).map_err(|error| db::internal_error("manifest decode", error))?;
+    let mut filtered = false;
+    if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+        let before = items.len();
+        let mut kept = Vec::with_capacity(before);
+        for item in items.drain(..) {
+            let asset_id = item
+                .get("source")
+                .and_then(|source| source.get("asset_id"))
+                .and_then(Value::as_str);
+            match asset_id {
+                Some(asset_id) if scope.can_read_asset_by_id(conn, asset_id)? => {
+                    kept.push(item);
+                }
+                Some(_) => {
+                    filtered = true;
+                }
+                None => kept.push(item),
+            }
+        }
+        *items = kept;
+    }
+    let text = serde_json::to_string(&value)
+        .map_err(|error| db::internal_error("manifest encode", error))?;
+    Ok((text, filtered))
 }
 
 pub(crate) fn deliveries_list(
@@ -1295,23 +1446,43 @@ fn deliveries_list_inner(
             None => sql.push_str(" AND 0"),
         }
     }
-    sql.push_str(" ORDER BY created_at DESC, delivery_id ASC LIMIT ? OFFSET ?");
-    binds.push(rusqlite::types::Value::Integer(limit as i64 + 1));
-    binds.push(rusqlite::types::Value::Integer(offset as i64));
+    let conn = state.db.lock();
+    let scope = crate::access::AccessScope::load(&conn, auth)?;
+    let restricted = scope.is_restricted();
+    if restricted {
+        sql.push_str(" ORDER BY created_at DESC, delivery_id ASC");
+    } else {
+        sql.push_str(" ORDER BY created_at DESC, delivery_id ASC LIMIT ? OFFSET ?");
+        binds.push(rusqlite::types::Value::Integer(limit as i64 + 1));
+        binds.push(rusqlite::types::Value::Integer(offset as i64));
+    }
     let rows = {
-        let conn = state.db.lock();
         let mut statement = db::map_db("deliveries list prepare", conn.prepare(&sql))?;
         let mapped = statement
             .query_map(rusqlite::params_from_iter(binds), delivery_row_from_row)
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
         db::map_db("deliveries list query", mapped)?
     };
-    let has_more = rows.len() > limit as usize;
-    let deliveries = rows
-        .iter()
-        .take(limit as usize)
-        .map(delivery_summary)
-        .collect::<Result<Vec<_>, ApiError>>()?;
+    let (deliveries, has_more) = if restricted {
+        let mut visible = Vec::new();
+        for row in &rows {
+            if let Some(summary) = visible_delivery_summary(&conn, auth, &scope, row)? {
+                visible.push(summary);
+            }
+        }
+        let start = (offset as usize).min(visible.len());
+        let end = (start + limit as usize).min(visible.len());
+        let has_more = end < visible.len();
+        (visible[start..end].to_vec(), has_more)
+    } else {
+        let has_more = rows.len() > limit as usize;
+        let deliveries = rows
+            .iter()
+            .take(limit as usize)
+            .map(delivery_summary)
+            .collect::<Result<Vec<_>, ApiError>>()?;
+        (deliveries, has_more)
+    };
     let next_cursor = if has_more {
         Some(encode_deliveries_cursor(
             state.library_id(),
@@ -1373,20 +1544,30 @@ fn deliveries_get_inner(
         ));
     }
     let parsed: DeliveriesGetParams = params::deserialize(values)?;
-    let row = {
-        let conn = state.db.lock();
-        load_delivery(&conn, delivery_id)?
-    };
-    let Some(row) = row else {
+    let conn = state.db.lock();
+    let Some(row) = load_delivery(&conn, delivery_id)? else {
         return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
     };
     if !delivery_visible(auth, &row) {
         return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
     }
-    let summary = delivery_summary(&row)?;
+    let scope = crate::access::AccessScope::load(&conn, auth)?;
+    let Some(mut summary) = visible_delivery_summary(&conn, auth, &scope, &row)? else {
+        return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+    };
     let manifest_json =
         if parsed.include_manifest.unwrap_or(false) && row.status == DeliveryStatus::Delivered {
-            row.manifest_json.clone()
+            match &row.manifest_json {
+                Some(raw) => {
+                    let (filtered, changed) = filtered_manifest_json(&conn, &scope, raw)?;
+                    if changed {
+                        summary.manifest_sha256 = None;
+                        summary.manifest_size_bytes = None;
+                    }
+                    Some(filtered)
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -2808,6 +2989,22 @@ fn publish_precheck_reason(
     delivery: &DeliveryRow,
 ) -> Result<Option<String>, ApiError> {
     let now = now_epoch();
+    {
+        let conn = state.db.lock();
+        let scope = crate::access::AccessScope::for_delivery_owner(
+            &conn,
+            &delivery.owner_kind,
+            delivery.owner_session_id.as_deref(),
+        )?;
+        if scope.is_restricted() {
+            let items = load_delivery_items(&conn, &delivery.delivery_id)?;
+            for item in &items {
+                if !scope.can_read_asset_by_id(&conn, &item.asset_id)? {
+                    return Ok(Some("asset_out_of_scope".to_string()));
+                }
+            }
+        }
+    }
     if delivery.owner_kind == "session" {
         let conn = state.db.lock();
         let Some(session_id) = delivery.owner_session_id.as_deref() else {
@@ -2865,12 +3062,18 @@ fn publish_precheck_reason(
 
 fn recheck_assets_before_publish(
     state: &CoreState,
+    delivery: &DeliveryRow,
     rows: &[DeliveryItemRow],
     results: &[ExportJobItemResult],
 ) -> Result<Option<Vec<ExportJobItemResult>>, ApiError> {
     let mut updated = results.to_vec();
     let mut changed = false;
     let conn = state.db.lock();
+    let scope = crate::access::AccessScope::for_delivery_owner(
+        &conn,
+        &delivery.owner_kind,
+        delivery.owner_session_id.as_deref(),
+    )?;
     for row in rows {
         let Some(position) = updated.iter().position(|result| result.index == row.index) else {
             continue;
@@ -2880,6 +3083,10 @@ fn recheck_assets_before_publish(
         }
         let error = match assets::load_asset(&conn, &row.asset_id)? {
             None => Some(ApiError::new(ErrorCode::NotFound, "resource not found")),
+            Some(asset) if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) => Some(
+                ApiError::new(ErrorCode::NotFound, "resource not found")
+                    .with_detail("reason", "asset_out_of_scope"),
+            ),
             Some(asset) => match asset.lifecycle {
                 shiori_api::LifecycleState::Active => {
                     if row.bind_current
@@ -3139,7 +3346,7 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
         finalize_export_failure(state, job, &delivery, &reason, results, &fallback)?;
         return Ok(Value::Null);
     }
-    if let Some(updated) = recheck_assets_before_publish(state, &rows, &results)? {
+    if let Some(updated) = recheck_assets_before_publish(state, &delivery, &rows, &results)? {
         let _ = fs::remove_dir_all(&staging);
         cleanup_working_dirs(state, &job.job_id, &delivery);
         finalize_export_failure(state, job, &delivery, "item_failed", updated, &fallback)?;

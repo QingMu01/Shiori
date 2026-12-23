@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.18 |
+| 版本 | v0.19 |
 | 日期 | 2026-12-23 |
-| 依据 | [设计书 v0.21](../DESIGN.md) · [实现与交付计划 v0.23](../IMPLEMENTATION.md) |
+| 依据 | [设计书 v0.22](../DESIGN.md) · [实现与交付计划 v0.24](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -87,9 +87,10 @@
 | `find_similar` | 4.1 | `read_only` | 参考资产/帧或候选集项校验（`invalid_reference`），无提供方/无索引稳定错误，成功排序、同源/近似副本、帧级、编号预览与游标绑定 |
 | `manage_candidates` | 4.1 | `read_only` | 六种动作严格按动作校验字段；会话隔离、解析状态与提示、捕获版本预览、捕获修订写回与过期/不存在不泄露 |
 | `cancel_job` | 4.1 | `read_only` | 排队取消、执行中请求、已取消幂等、终态保留已发布输出摘要；所有权与不可见任务不泄露 |
-| `get_capabilities` | 4.1 | `read_only` | 有效档位、`visible_tools`（11/13/19）、任务范围、候选集限额与大小上限；不泄露令牌 |
+| `get_capabilities` | 4.1 | `read_only` | 有效档位、`visible_tools`（12/14/20）、任务范围、候选集限额与大小上限；不泄露令牌 |
+| `get_rights` | 4.3 | `read_only` | 已知/未知字段、派生状态、复核值、来源与可选历史；字段过滤、隐藏资产 `not_found`、不可读字段 `out_of_scope`，不泄露不可读字段；未知字段/非法参数 schema 拒绝 |
 
-在 v1 完整授权条件下，三档分别可见 7、9、15 个工具；阶段 4.1 起三档分别可见 11、13、19 个工具（新增 4 个只读工具，且 `get_assets`/`get_previews`/`update_metadata` 增加向后兼容的候选引用模式）。验证能力变动通知、旧列表调用、短期资源、分页及批量部分成功。对写命令重放相同幂等请求，检查重复效果、跨会话隔离和并发冲突。HTTP 传输除工具矩阵外，核对回环绑定、Host/Origin/Authorization 校验、4 MiB/媒体类型/方法/路径拒绝、batch 与 SSE 通知顺序、202 无体和无 GET/DELETE 端点（见 [MCP 契约 §8](../contracts/mcp.md)）。完整版按新增契约扩展这张表，并复测 v1 客户端。
+在 v1 完整授权条件下，三档分别可见 7、9、15 个工具；阶段 4.1 起三档分别可见 11、13、19 个工具（新增 4 个只读工具，且 `get_assets`/`get_previews`/`update_metadata` 增加向后兼容的候选引用模式）；阶段 4.3 起三档分别可见 12、14、20 个工具（新增只读 `get_rights`，`search_assets`/`list_facets` 支持权利过滤字段）。验证能力变动通知、旧列表调用、短期资源、分页及批量部分成功。对写命令重放相同幂等请求，检查重复效果、跨会话隔离和并发冲突。HTTP 传输除工具矩阵外，核对回环绑定、Host/Origin/Authorization 校验、4 MiB/媒体类型/方法/路径拒绝、batch 与 SSE 通知顺序、202 无体和无 GET/DELETE 端点（见 [MCP 契约 §8](../contracts/mcp.md)）。完整版按新增契约扩展这张表，并复测 v1 客户端。
 
 按设计书 §7.4 逐族复验错误与调用者的下一步。检查参数修正、重新读取、申请授权、退避和终止的提示是否对应。记录错误码、重试属性与允许披露的资源信息。
 
@@ -144,15 +145,15 @@
 | §5.6 引用与失效 | 1.2、3.1 | 同名帧换版、旧版显式读取与过期当前引用反馈 |
 | §5.7 能力边界 | 2、3.1 | 语义标注与播放参数分别进行三档执行检查 |
 | §5.8 扩展类型 | 5.1、5.2、5.3 | 各类文件包、渲染与定位、缺失能力提示和目标运行时复验 |
-| §6.1 三档能力 | 0.2、3.3、4.1 | 全工具权限矩阵及独立管理员入口验证；阶段 3.3 与本地 `mcp_http_matrix.py` 验证当时 15 工具矩阵与撤销；阶段 4.1 `crates/shiori-mcp/tests/http_transport.rs::http_and_stdio_19_tool_matrix_permissions_idempotency_revocation`、`crates/shiori-mcp/tests/phase4_1.rs` 与 `crates/shiori-cli/tests/phase4_1.rs` 验证 19 工具矩阵（档位 11/13/19）与撤销 |
+| §6.1 三档能力 | 0.2、3.3、4.1、4.3 | 全工具权限矩阵及独立管理员入口验证；阶段 3.3 与本地 `mcp_http_matrix.py` 验证当时 15 工具矩阵与撤销；阶段 4.1 `crates/shiori-mcp/tests/phase4_1.rs` 与 `crates/shiori-cli/tests/phase4_1.rs` 验证 19 工具矩阵（档位 11/13/19）；阶段 4.3 `crates/shiori-mcp/tests/http_transport.rs::http_and_stdio_20_tool_matrix_permissions_idempotency_revocation` 与 `phase4_3.rs` 验证 20 工具矩阵（档位 12/14/20）、撤销与权利/访问边界 |
 | §6.2 按效果裁定 | 2、3.1、3.2 | 集合与位置、标注与结构、读取与导出的成对测试；阶段 3.2 `export_delivery.rs`、`approvals.rs`、`mcp_http_matrix.py` 与 `auto_approval.py` |
 | §6.3 会话与范围 | 0.2、3.2、4.1、4.3 | 默认只读、续期、撤销、直接导出目标路径安全、候选集会话隔离与任务所有权；阶段 3.2/0.2.0 `export_delivery.rs::export_target_validation_read_only_session_and_no_output_root_grant`、`crates/shiori-cli/tests/delivery.rs::cli_export_save_as_and_job_commands`、本地 `delivery_e2e.py`；阶段 4.1 `phase4_1.rs` 候选集跨会话 `not_found` 与任务自有/可见非自有/不可见区分 |
 | §6.4 工具执行 | 1.2、3.3 | 列表变更、隐藏工具与资源读取经过 Core 校验的记录；阶段 3.3 `http_transport.rs` 9 项、本地 `mcp_http_matrix.py` 与前端 `methods.test.ts` 白名单一致性测试（含于 87 项） |
 | §6.5 审批 | 3.2 | 授权内自动操作、例外审批、审批过期及换版后重查；阶段 3.2 `crates/shiori-core/tests/approvals.rs`（9 项，含 `approval_request_target_session_id_rules`、`approval_id_metadata_requests_reject_multiple_items`）、`crates/shiori-cli/tests/approval.rs`、`crates/shiori-mcp/tests/approval_tools.rs`、`apps/desktop/src/core/approval.test.ts`，本地 `auto_approval.py` 与 `delivery_e2e.py` 的批量审批/测试时钟过期通过 |
 | §6.6 审计与配额 | 0.3、3.3 | 变更差异、追加记录、会话限流、分页和截断反馈；阶段 3.3 `http_transport.rs::http_jsonrpc_batch_errors_and_core_rate_limit_stay_200` 与本地 `mcp_http_matrix.py` |
 | §6.7 内容安全 | 1.1、1.3、5.1 | 带指令文字的资产按内容展示，超限媒体有逐项失败结果 |
-| §7.1 工具设计 | 1.2、3.3、4.1 | 任务级工具发现、短说明、规范资源与响应大小记录；阶段 3.3 双传输 15 工具矩阵与本地 `mcp_http_matrix.py`；阶段 4.1 双传输 19 工具矩阵（`http_transport.rs::http_and_stdio_19_tool_matrix_permissions_idempotency_revocation`）与新工具 schema/文本卡片校验 |
-| §7.2 工具面 | 1.2、2、3.3、4.1、6.1 | 阶段 3.3 为 15 个工具，阶段 4.1 扩展为 19 个工具（新增 `find_similar`/`manage_candidates`/`cancel_job`/`get_capabilities`，并支持候选引用写回；选库仍由后续阶段提供）；证据为 `crates/shiori-mcp/tests/phase4_1.rs`、`http_transport.rs::http_and_stdio_19_tool_matrix_permissions_idempotency_revocation`、`scripts/check-versions.mjs`（19/11/13/19）与本地 `mcp_http_matrix.py` |
+| §7.1 工具设计 | 1.2、3.3、4.1、4.3 | 任务级工具发现、短说明、规范资源与响应大小记录；阶段 3.3 双传输 15 工具矩阵与本地 `mcp_http_matrix.py`；阶段 4.1/4.3 双传输工具矩阵（当前 `http_transport.rs::http_and_stdio_20_tool_matrix_permissions_idempotency_revocation`）与阶段 4.3 `get_rights`/搜索权利过滤 schema 校验 |
+| §7.2 工具面 | 1.2、2、3.3、4.1、4.3、6.1 | 阶段 3.3 为 15 个工具，阶段 4.1 扩展为 19 个工具，阶段 4.3 扩展为 20 个工具（新增只读 `get_rights` 与搜索/facet 权利过滤；`find_similar`/`manage_candidates`/`cancel_job`/`get_capabilities` 及候选引用写回保持）；证据为 `crates/shiori-mcp/tests/phase4_1.rs`、`crates/shiori-mcp/tests/phase4_3.rs`、`http_transport.rs::http_and_stdio_20_tool_matrix_permissions_idempotency_revocation`、`scripts/check-versions.mjs`（20/12/14/20）与本地 `mcp_http_matrix.py` |
 | §7.3 参数与结果 | 1.2、3.3 | 预览模式、条件回显、预演、幂等与部分成功样例；阶段 3.2/3.3 `export_tools.rs`、`approval_tools.rs`、`content_tools.rs` 与本地 `delivery_e2e.py`/`regressions.py`（混合导入部分失败重放） |
 | §7.4 错误语义 | 0.1、3.3 | 所有错误族、可重试性和权限范围内的反馈样例；阶段 3.2/3.3 `http_transport.rs`、`export_tools.rs`、`approval_tools.rs`、`crates/shiori-cli/tests/approval.rs`/`delivery.rs`/`ops.rs`，本地 `mcp_http_matrix.py` 启动退出码与审批错误 |
 | §7.5 内容与上传 | 1.2、3.1、5.1 | 资源期限、受控上传、原始内容与文本范围读取 |
@@ -174,7 +175,7 @@
 |---|---|---|
 | 会话候选集与 `find_similar` | 4.1 | 参考帧、候选顺序、换版与撤销后的读写结果 |
 | 外部、本地和混合模型 | 4.2 | 纯本地选材记录、索引切换和源版本对照 |
-| 具体权利字段及访问控制 | 4.3 | 旧库补录、字段修订、独立范围和审计记录 |
+| 具体权利字段及访问控制 | 4.3 | 旧库补录、字段修订、独立范围和审计记录；阶段 4.3 `crates/shiori-core/tests/phase4_3.rs`（10 项）、CLI/MCP `phase4_3`（2/3 项）与搜索/facet 权利过滤 |
 | 多库选择与跨库移动 | 6.1 | 两端提交记录、恢复后的可用副本及身份映射 |
 | 多主机、远程与多租户 | 6.2 | 各租户结果清单、服务接管、单租户恢复记录 |
 | 多人实时协作 | 6.3 | 两人和两个 AI 会话的断线重连、合并与撤销记录 |
@@ -338,7 +339,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 - **跨平台**：Linux 工作区测试、clippy、桌面前端构建与 Tauri debug 构建通过；Windows 原生执行未进行，仅完成四个非桌面 crate 的 Windows GNU 目标静态检查。
 - **桌面原生窗口**：Tauri debug 二进制构建通过；导入/切分与内容操作验证经开发态浏览器桥接完成，原生 WebView 点击和平台文件对话框待发布阶段复验；受控上传的文件写入通过 CLI/管理通道验证，桌面端未提供上传文件选择。
 - **检测质量**：回归图为合成 PNG；真实复杂图集、外部引擎描述格式与真实项目的切分准确率待后续格式适配阶段扩展验证。
-- **后续交付（历史状态）**：阶段 3.1 验收时 MCP 提供 14 个工具（6 只读 + 2 元数据写 + 6 内容写）。受控导出 `export_assets`、审批、备份恢复、单机发布与安装复验已由阶段 3.2–3.3 实现（见下节）；至阶段 3.3 MCP 提供 15 个工具（6 只读 + 2 元数据写 + 7 内容/交付工具），阶段 4.1 起为 19 个工具（11 个只读 + 2 个元数据写 + 6 个内容写）。阶段 4.2 及以后见后续记录。
+- **后续交付（历史状态）**：阶段 3.1 验收时 MCP 提供 14 个工具（6 只读 + 2 元数据写 + 6 内容写）。受控导出 `export_assets`、审批、备份恢复、单机发布与安装复验已由阶段 3.2–3.3 实现（见下节）；至阶段 3.3 MCP 提供 15 个工具（6 只读 + 2 元数据写 + 7 内容/交付工具），阶段 4.1 起为 19 个工具（11 个只读 + 2 个元数据写 + 6 个内容写），阶段 4.3 起为 20 个工具（12 个只读 + 2 个元数据写 + 6 个内容写）。阶段 4.2 及以后见后续记录。
 
 ## 阶段 2 与 3.1 验收缺陷修复记录（6 项）
 
@@ -418,7 +419,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 
 | 能力 | 自动测试/实现证据 | 契约与文档 |
 |---|---|---|
-| MCP 回环 HTTP 传输与校验 | `crates/shiori-mcp/src/http.rs`、`crates/shiori-mcp/src/main.rs`；`crates/shiori-mcp/tests/http_transport.rs`（9 项：`http_startup_config_ready_file_shutdown_and_ipv6`、`http_request_validation_host_origin_auth_media_and_limits`、`http_jsonrpc_batch_errors_and_core_rate_limit_stay_200`、`http_sse_notifications_batch_order_and_accept_negotiation`、`http_and_stdio_19_tool_matrix_permissions_idempotency_revocation`、`http_search_pagination_missing_fields_errors_and_stale_version`、`http_resources_content_preview_errors_and_revocation`、`http_resources_content_too_large_and_ranged_content_read`、`http_shared_server_state_restart_and_concurrent_requests`）；本地 `mcp_http_matrix.py` → `ALL_MCP_HTTP_OK` | MCP v0.17 §1.2–1.4、§8；实现计划 v0.17 §1 |
+| MCP 回环 HTTP 传输与校验 | `crates/shiori-mcp/src/http.rs`、`crates/shiori-mcp/src/main.rs`；`crates/shiori-mcp/tests/http_transport.rs`（9 项：`http_startup_config_ready_file_shutdown_and_ipv6`、`http_request_validation_host_origin_auth_media_and_limits`、`http_jsonrpc_batch_errors_and_core_rate_limit_stay_200`、`http_sse_notifications_batch_order_and_accept_negotiation`、`http_and_stdio_20_tool_matrix_permissions_idempotency_revocation`（阶段 4.3 前为 19 工具矩阵名）、`http_search_pagination_missing_fields_errors_and_stale_version`、`http_resources_content_preview_errors_and_revocation`、`http_resources_content_too_large_and_ranged_content_read`、`http_shared_server_state_restart_and_concurrent_requests`）；本地 `mcp_http_matrix.py` → `ALL_MCP_HTTP_OK` | MCP v0.17 §1.2–1.4、§8；实现计划 v0.17 §1 |
 | 15 工具双传输与权限/审批矩阵 | `http_transport.rs` 9 项；`crates/shiori-mcp/tests/export_tools.rs`、`approval_tools.rs`、`stdio.rs`、`tools.rs`、`content_tools.rs`（8 项）、`metadata_tools.rs`（5 项）；`crates/shiori-mcp/src/schema.rs`（6/8/15）；本地 `mcp_http_matrix.py`（三档 6/8/15、通知、HTTP batch/SSE/撤销、stdio 撤销） | MCP v0.17 §2.2–2.3、§3.1–3.15、§7–8；`scripts/check-versions.mjs` 工具面校验 |
 | 版本对齐、发布打包与干净安装冒烟 | `scripts/check-versions.mjs`（37 项通过）；`scripts/package-release.mjs`（Linux tar.gz/Windows zip 打包、`--verify`、`--extract-dir`、失败场景按预期拒绝）；`scripts/release-smoke.mjs`（Linux 解压目录首搜、`asset get`、stdio 6 工具、HTTP Host 403/initialize/tools/list/search_assets 通过）；`scripts/package-arch.mjs`；`.github/workflows/ci.yml`（静态一致，未执行） | 实现计划 v0.17 §1、§1.3；`packaging/release/INSTALL.md`；`docs/release/v1.md` |
 | 桌面构建与白名单 | `apps/desktop/src/core/methods.test.ts`（白名单与 Rust 桥接一致）、`approval.test.ts`、`delivery.test.ts`、`lifecycle.test.ts`、`transport.test.ts` 等 87 项前端测试；`apps/desktop/src-tauri/src/lib.rs` 8 项 Rust 测试；`pnpm --dir apps/desktop build` 与 `tauri build --debug --no-bundle` 通过 | 实现计划 v0.17 §1.3；`docs/release/v1.md` §3 |
@@ -572,6 +573,46 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 - 已验证：本地/外部/混合部署校验与局部性、策略与显式索引头解析、切换预演/固定目标批次/激活/回滚（含首次回退策略与两代交换）、两代覆盖/费用/外部与本地调用、取消（排队与执行中在途结果保留）、冻结样本比较及计费/不切头、CLI 幂等与稳定错误退出；测试均使用本地 HTTP 桩，不触达真实外部模型。
 - 未验证：真实外部模型供应商/本地模型运行时，Windows 原生运行与构建、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制与真实桌面 GUI 交互仍沿用既有未验证项（见[发布记录](../release/v1.md)）；本轮未改桌面端桥接与 UI，也未新增桌面手工走查或模型切换界面验收。
 
+## 阶段 4.3 实测验收记录（2026-12-23）
+
+2026-12-23 在本地 Linux 完成阶段 4.3 权利事实与独立读取访问控制适配与验收（应用版本仍为 0.2.0；Core API v0.33、MCP v0.25、设计书 v0.22、实现与交付计划 v0.24；库 schema v17；MCP 20 工具与档位 12/14/20）：
+
+### 范围
+
+- **权利事实与独立访问控制（Core/API 已实现，由本轮适配验收）**：每资产 7 个权利字段（`source_credential`、`license_scope`、`valid_from`、`valid_until`、`responsible_party`、`review_status`、`note`）以显式 `known` 标记区分已知/未知，修订/历史/来源与派生 `status`；`assets.rights.get` 数据只读、`admin.rights.get/revise/backfill/revert` 管理写入仅 admin；独立访问规则 `admin.access.rule.get/list/set/delete` 按主体绑定资源（`all`/`asset_ids`/`placement_prefix`）、固定字段域与集合范围，无规则保持全库读取、有规则默认拒绝、`allow` 并集、`deny` 优先，全路径过滤检索/详情/预览/内容/集合/覆盖率/事件/任务/交付/导出与写边界。
+- **MCP（工具面 19→20）**：新增只读 `get_rights`（映射 `assets.rights.get`，`ReadOnly` 档位；返回 Core `RightsView` 结构化结果与紧凑文本摘要——已知/未知字段、状态、复核值、字段来源与可选历史；支持 `fields`/`include_history`；隐藏资产 `not_found`，显式请求不可读字段 `out_of_scope`/`field_out_of_scope`，未知字段/非法参数由 schema 拒绝且不泄露不可读字段）；`search_assets` 过滤与 `list_facets` 显式字段支持 `rights_status`/`rights_review_status`/`rights_license_scope`/`rights_responsible_party`/`rights_missing_fields`（facet 默认 12 项不变）；工具数变为 20，档位裁剪为 12/14/20，stdio 与回环 HTTP 工具列表一致，`initialize` instructions 与 `get_capabilities.visible_tools` 同步；字段过滤与访问拒绝均由 Core 执行，适配器不复制领域规则。
+- **CLI**：新增 `shiori rights get`（`--asset-id`、`--fields`、`--include-history`）、`rights revise`（`--expected-revision`、`--updates`、`--reason`、幂等键）、`rights backfill`（`--items`、`--dry-run`、`--atomic`、`--batch-id`、幂等键）、`rights revert`（`--to-revision`、`--fields`、`--reason`、幂等键），以及 `shiori access-rule list/get/set/delete`（`--rule`、`--expected-revision`、`--rule-id`、`--principal-kind`/`--principal-id`、`--limit`、幂等键）；`search --filters` 可透传权利过滤；统一 `--json`、稳定 snake_case 输出与错误退出。
+- **桌面端最小同步**：`apps/desktop/src/core/methods.ts`、`apps/desktop/src-tauri/src/lib.rs` 的 `ALLOWED_METHODS`、`apps/desktop/src/core/api.ts` 薄包装与 `methods.test.ts` 加入 `assets.rights.get`、`admin.rights.get/revise/backfill/revert` 与 `admin.access.rule.get/list/set/delete`；本轮未新增权利/访问控制 UI 页面或手工走查。
+- **契约与文档**：`docs/contracts/mcp.md` v0.25（§1/§2.2/§2.3、§3.1/§3.5/§3.16/§3.20、§4/§5/§6/§7/§8/§9），`docs/IMPLEMENTATION.md` v0.24 同版本补充，`AGENTS.md`、`README.md`、`packaging/release/INSTALL.md` 与 `scripts/check-versions.mjs`/`package-release.mjs`/`release-smoke.mjs` 工具面计数为 20/12/14/20。
+
+### 关键测试证据
+
+| 项目 | 证据 | 覆盖 |
+|---|---|---|
+| 阶段 4.3 Core（既有） | `crates/shiori-core/tests/phase4_3.rs`（10 项） | v16→v17 迁移与种子、权利修订/校验/状态/幂等/审计/元数据隔离、补录/回退/搜索过滤/facet、访问规则 CRUD/代次/游标/主体隔离、字段/集合过滤与写边界、预览/事件/任务/交付/导出发布复核、候选/相似/覆盖率、备份 v17 与负向校验、机器建议/OCR 隐藏、跨主体相似过滤 |
+| 阶段 4.3 CLI | `crates/shiori-cli/tests/phase4_3.rs`（2 项） | `rights get` 种子/字段过滤/历史/人类输出；`revise` 幂等、键复用冲突、非法时间 `invalid_time_format`、值不允许、未知字段、`stale_revision`、非法 `--fields` 退出码 2；`backfill` 预演不写、仅补未知并跳过已知、批次来源、原子回滚；`revert` 恢复显式未知与字段范围、`stale_revision`；`search --filters` 权利过滤；`access-rule set/list/get/delete` 幂等、作用域与字段校验、`missing_field`/`stale_revision`/`not_found`、`--limit`、JSON 文件输入 |
+| 阶段 4.3 MCP | `crates/shiori-mcp/tests/phase4_3.rs`（3 项） | 工具数 12/14/20 与 20 工具 schema（`get_rights` 字段枚举、搜索权利过滤、facet 权利字段）；`get_rights` 全量/字段过滤/历史/来源、非法字段与未知参数 schema 拒绝、受限主体仅见可读字段（`status = unknown` 且文本不泄露隐藏字段）、显式不可读字段 `out_of_scope`、隐藏资产 `not_found`；搜索 5 类权利过滤与 facet 统计；受限主体搜索/facet 越权字段错误与可见过滤；stdio 与 HTTP `tools/list` 名称与数量一致 |
+| 20 工具双传输矩阵 | `crates/shiori-mcp/tests/http_transport.rs::http_and_stdio_20_tool_matrix_permissions_idempotency_revocation` | 三档 `tools/list` 12/14/20；20 个工具 stdio/HTTP 响应一致（含 `get_rights`）、隐藏工具 `capability_required`、未知工具、撤销与 SSE 通知 |
+
+### 自动验证结果
+
+| 项目 | 命令 | 实际结果 |
+|---|---|---|
+| 版本/契约/工具面/schema 对齐 | `node scripts/check-versions.mjs --json` | `ok: true`，37 项检查全部通过；应用版本 0.2.0；Core API v0.33、MCP v0.25、设计书 v0.22、实现计划 v0.24、本记录 v0.19；库 schema v17；MCP 工具 20 个（12/14/20） |
+| 格式检查 | `cargo fmt --all -- --check` | 通过（退出码 0） |
+| 静态检查 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过（退出码 0，无警告） |
+| 全量 workspace 测试 | `cargo test --workspace --locked` | 通过：425 项，0 失败（`shiori-api` 29；`shiori-cli` 26（单元 1；`analysis` 2、`approval` 1、`content` 4、`delivery` 1、`import_preview` 1、`lifecycle` 1、`metadata_admin` 1、`ops` 4、`phase4_1` 3、`phase4_2` 4、`phase4_3` 2、`search` 1）；`shiori-core` 269（单元 16；`analysis` 37、`approvals` 9、`content_stage3` 19、`export_delivery` 11、`frame_modes` 9、`hybrid_search` 17、`import_preview` 12、`metadata_stage2` 8、`ops` 18、`phase4_1` 15、`phase4_2` 18、`phase4_3` 10、`runtime` 10、`samples` 5、`search` 13、`search_1_3c_regression` 7、`semantic_long` 2、`storage` 33）；`shiori-desktop` 46；`shiori-mcp` 55（单元 1；`approval_tools` 1、`content_tools` 8、`end_to_end` 2、`export_tools` 1、`http_transport` 11、`library_autostart` 7、`metadata_tools` 5、`phase4_1` 3、`phase4_3` 3、`stdio` 5、`tools` 8））；doc-tests 0 |
+| 阶段 4.3 CLI 测试 | `cargo test -p shiori-cli --test phase4_3 --locked` | 2 项通过（见上） |
+| 阶段 4.3 MCP 测试 | `cargo test -p shiori-mcp --test phase4_3 --locked` | 3 项通过（见上） |
+| 前端测试与构建 | `pnpm --dir apps/desktop test`；`pnpm --dir apps/desktop build` | 134 项通过（新增阶段 4.3 白名单测试 1 项），0 失败；`vue-tsc --noEmit` 与 Vite 构建通过（仅 >500 kB chunk 提示） |
+| 桌面 Rust 测试 | `cargo test -p shiori-desktop --locked`（含于 workspace） | 46 项通过；白名单与 `methods.test.ts` 保持一致 |
+
+### 实测命令与待验证项
+
+- 本地复现命令：`cargo test -p shiori-cli --test phase4_3 --locked`、`cargo test -p shiori-mcp --test phase4_3 --locked`、`cargo test --workspace --locked`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`node scripts/check-versions.mjs --json`、`pnpm --dir apps/desktop test`、`pnpm --dir apps/desktop build`。CLI 典型流程：`shiori rights get --asset-id <ID> --json` → `shiori rights revise --asset-id <ID> --expected-revision 1 --updates <file> --idempotency-key k --json` → `shiori rights backfill --items <file> --dry-run --json` → `shiori access-rule set --rule <file> --json` → `shiori access-rule list --json`.
+- 本轮 MCP/CLI 测试均使用真实临时库与真实 `shiori-core`/`shiori-cli`/`shiori-mcp` 进程（MCP 另起真实回环 HTTP 适配器进程）；固定测试时钟 `2026-12-23T12:00:00Z` 验证期限派生状态与过期边界；未调用外部模型。
+- 未验证项沿用：Windows 原生运行与构建、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制、原生 GUI 交互与真实外部模型供应商仍未验证，不得以本地 Linux 自动测试替代；桌面端阶段 4.3 仅同步桥接白名单、薄 API 包装与白名单测试，未新增权利/访问控制 UI 页面，因此未执行新的桌面手工走查。
+
 ## 发布检查
 
 在仓库根目录运行现有构建命令。Linux 与 Windows 分别执行，记录 runner、工具链版本、实际执行的测试数和失败项。
@@ -610,6 +651,7 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.19 | 2026-12-23 | 阶段 4.3 实测验收记录：权利事实与独立读取访问控制能力、MCP 工具面 19→20（新增 `get_rights` 与搜索/facet 权利过滤、档位 12/14/20、双传输一致）、CLI `rights get/revise/backfill/revert` 与 `access-rule list/get/set/delete`、桌面白名单/薄包装同步；Core `phase4_3` 10 项、CLI `phase4_3` 2 项、MCP `phase4_3` 3 项、workspace 425 项、前端 134 项与构建、桌面 Rust 46 项、版本检查 37 项、fmt/clippy 通过；MCP 能力矩阵新增 `get_rights` 行与 20/12/14/20；同步设计书 v0.22、实现计划 v0.24、Core API v0.33、MCP v0.25；库 schema v17；未验证项沿用并说明未新增权利/访问 UI。 |
 | v0.18 | 2026-12-23 | 阶段 4.2 实测验收记录：Core `phase4_2` 18 项、Core `ops` 备份 v16 校验 1 项与 CLI `phase4_2` 4 项（提供方部署局部性/能力矩阵、切换预演/提交/激活/回滚、两代覆盖/费用、取消批次、冻结样本比较与错误路径）；新增/扩展 CLI `provider set`、`analysis capabilities`、`analysis switch`、`analysis index` 命令；workspace 410 项、版本检查 37 项、fmt/clippy 通过；MCP 工具面保持 19/11/13/19，桌面端新方法桥接未改；同步设计书 v0.21、实现计划 v0.23、Core API v0.32；库 schema v16；未验证项沿用。 |
 | v0.17 | 2026-12-23 | 阶段 4.1 实测验收记录：新增阶段 4.1 Core/CLI/MCP 测试证据（Core `phase4_1` 15 项、CLI `phase4_1` 3 项、MCP `phase4_1` 3 项，全部 workspace 387 项、前端 133 项与构建、桌面 Rust 46 项、版本检查 37 项、fmt/clippy）、MCP 能力矩阵新增 4 个只读工具与档位 11/13/19、候选引用模式与桌面白名单同步说明、待验证项；同步设计书 v0.20、实现计划 v0.22、Core API v0.31、MCP v0.23；库 schema v15。 |
 | v0.16 | 2026-12-22 | 只读直接导出验收：`export_assets`/`assets.export` 归为只读能力并直接指定库外绝对目标目录，移除输出根登记/授权/会话输出范围及输出根审批动作，桌面移除输出根管理与导出目录授权；更新 MCP 档位工具数为 7/9/15、能力矩阵、设计覆盖引用与 0.2.0 验收记录（版本检查 37 项、前端 132 项、workspace 364 项、桌面 Rust 46 项）；同步设计书 v0.19、实现计划 v0.21、Core API v0.30、MCP v0.22；库 schema 仍为 v14。 |

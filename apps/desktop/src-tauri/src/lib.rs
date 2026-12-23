@@ -134,6 +134,15 @@ const ALLOWED_METHODS: &[&str] = &[
     "candidates.update_metadata",
     "assets.find_similar",
     "jobs.cancel",
+    "assets.rights.get",
+    "admin.rights.get",
+    "admin.rights.revise",
+    "admin.rights.backfill",
+    "admin.rights.revert",
+    "admin.access.rule.get",
+    "admin.access.rule.list",
+    "admin.access.rule.set",
+    "admin.access.rule.delete",
 ];
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);

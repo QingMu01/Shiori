@@ -11,10 +11,10 @@ use shiori_api::{
     FrameStructureDiff, FrameStructureMode, FrameStructureSummary, HitReason, ImportCommitResult,
     ImportPlanResult, ImportWarning, JobCancelResult, JobResult, JobView, LifecycleBatchResult,
     LifecycleItemStatus, MoveAssetItemStatus, MoveAssetsResult, PlannedVersion, PreviewFrame,
-    PreviewManifest, PreviewReadResult, ProcessingState, Rect, ReplaceContentResult, SearchCard,
-    SearchResult, SessionCapabilities, SetFrameStructureResult, SetFrameStructureStatus,
-    SimilarReferenceInfo, TechnicalFacts, UpdateMetadataItemStatus, UpdateMetadataResult,
-    VersionOrigin, VersionView,
+    PreviewManifest, PreviewReadResult, ProcessingState, Rect, ReplaceContentResult, RightsField,
+    RightsFieldValue, RightsSource, RightsView, SearchCard, SearchResult, SessionCapabilities,
+    SetFrameStructureResult, SetFrameStructureStatus, SimilarReferenceInfo, TechnicalFacts,
+    UpdateMetadataItemStatus, UpdateMetadataResult, VersionOrigin, VersionView,
 };
 
 use crate::core_client::{CoreConfig, CoreError, parse_result};
@@ -85,6 +85,7 @@ pub fn execute_tool(
         "manage_candidates" => manage_candidates(config, arguments),
         "cancel_job" => cancel_job(config, arguments),
         "get_capabilities" => get_capabilities(config, arguments),
+        "get_rights" => get_rights(config, arguments),
         _ => Err(CoreError::Api(unknown_tool_error(name))),
     }
 }
@@ -2426,5 +2427,119 @@ fn get_capabilities(config: &CoreConfig, _arguments: &Value) -> Result<ToolOutpu
     Ok(ToolOutput {
         content: vec![text_block(lines.join("\n"))],
         structured,
+    })
+}
+
+fn serde_enum_text<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn format_rights_field_value(value: &RightsFieldValue) -> String {
+    if !value.known {
+        return "unknown".to_string();
+    }
+    match value.value.as_deref() {
+        Some(text) if !text.is_empty() => format!("known value={text}"),
+        _ => "known value=-".to_string(),
+    }
+}
+
+fn format_rights_source(source: &RightsSource) -> String {
+    let mut parts = vec![format!("kind={}", serde_enum_text(&source.kind))];
+    if let Some(kind) = &source.principal_kind {
+        parts.push(format!("principal_kind={}", serde_enum_text(kind)));
+    }
+    if let Some(id) = &source.principal_id {
+        parts.push(format!("principal_id={id}"));
+    }
+    if let Some(session_id) = &source.session_id {
+        parts.push(format!("session_id={session_id}"));
+    }
+    if let Some(adapter) = &source.adapter {
+        parts.push(format!("adapter={adapter}"));
+    }
+    parts.push(format!("written_at={}", source.written_at));
+    if let Some(reason) = &source.reason {
+        parts.push(format!("reason={reason}"));
+    }
+    if let Some(policy) = &source.policy {
+        parts.push(format!("policy={policy}"));
+    }
+    if let Some(batch_id) = &source.batch_id {
+        parts.push(format!("batch_id={batch_id}"));
+    }
+    parts.join(" ")
+}
+
+fn format_rights_view_text(view: &RightsView) -> String {
+    let mut lines = vec![
+        format!("asset_id: {}", view.asset_id),
+        format!("revision: {}", view.revision),
+        format!("status: {}", view.status.as_str()),
+    ];
+    let mut field_lines = Vec::new();
+    for field in RightsField::ALL {
+        let name = field.as_str();
+        if let Some(value) = view.fields.get(name) {
+            field_lines.push(format!("  {name}: {}", format_rights_field_value(value)));
+        }
+    }
+    if field_lines.is_empty() {
+        lines.push("fields: none readable".to_string());
+    } else {
+        lines.push(format!("fields: {}", field_lines.len()));
+        lines.extend(field_lines);
+    }
+    if view.field_sources.is_empty() {
+        lines.push("field_sources: none".to_string());
+    } else {
+        lines.push(format!("field_sources: {}", view.field_sources.len()));
+        for field in RightsField::ALL {
+            if let Some(source) = view.field_sources.get(field.as_str()) {
+                lines.push(format!(
+                    "  {}: {}",
+                    field.as_str(),
+                    format_rights_source(source)
+                ));
+            }
+        }
+    }
+    match &view.history {
+        None => lines.push("history: not requested".to_string()),
+        Some(history) if history.is_empty() => lines.push("history: none".to_string()),
+        Some(history) => {
+            lines.push(format!("history: {}", history.len()));
+            for entry in history {
+                lines.push(format!(
+                    "  revision {} at {} source=[{}] changes={}",
+                    entry.revision,
+                    entry.at,
+                    format_rights_source(&entry.source),
+                    entry.changes.len()
+                ));
+                for change in &entry.changes {
+                    lines.push(format!(
+                        "    {}: {} -> {}",
+                        change.field,
+                        format_rights_field_value(&change.before),
+                        format_rights_field_value(&change.after)
+                    ));
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn get_rights(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let raw = config.call_value("assets.rights.get", arguments.clone())?;
+    let view: RightsView = parse_result(raw.clone())?;
+    let text = format_rights_view_text(&view);
+    Ok(ToolOutput {
+        content: vec![text_block(text)],
+        structured: raw,
     })
 }

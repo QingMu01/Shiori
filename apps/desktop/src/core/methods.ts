@@ -95,6 +95,15 @@ export const CORE_METHODS = [
   "candidates.update_metadata",
   "assets.find_similar",
   "jobs.cancel",
+  "assets.rights.get",
+  "admin.rights.get",
+  "admin.rights.revise",
+  "admin.rights.backfill",
+  "admin.rights.revert",
+  "admin.access.rule.get",
+  "admin.access.rule.list",
+  "admin.access.rule.set",
+  "admin.access.rule.delete",
 ] as const;
 
 export type CoreMethod = (typeof CORE_METHODS)[number];

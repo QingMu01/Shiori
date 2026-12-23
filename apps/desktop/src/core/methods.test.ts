@@ -90,6 +90,23 @@ test("stage 4.1 capabilities, candidate-set, similarity and job cancel methods a
   }
 });
 
+test("stage 4.3 rights and access-rule methods are allowed", () => {
+  const allowed = [
+    "assets.rights.get",
+    "admin.rights.get",
+    "admin.rights.revise",
+    "admin.rights.backfill",
+    "admin.rights.revert",
+    "admin.access.rule.get",
+    "admin.access.rule.list",
+    "admin.access.rule.set",
+    "admin.access.rule.delete",
+  ];
+  for (const method of allowed) {
+    assert.equal(isCoreMethod(method), true, method);
+  }
+});
+
 test("shutdown and unexposed upload methods stay out of the whitelist", () => {
   const forbidden = [
     "admin.shutdown",
