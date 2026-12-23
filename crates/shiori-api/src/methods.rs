@@ -6195,3 +6195,41 @@ pub struct TransferStatusResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<TransferReceiptView>,
 }
+
+// ---------------------------------------------------------------------------
+// admin.tenant.get / admin.tenant.set / admin.tenant.stats (contract §8.66)
+// ---------------------------------------------------------------------------
+
+/// Validation pattern for tenant ids: `[A-Za-z0-9._-]{1,64}`.
+pub const MAX_TENANT_ID_CHARS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantGetResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantSetParams {
+    pub tenant_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantSetResult {
+    pub tenant_id: String,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantStatsResult {
+    pub library_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    pub library_path: String,
+    pub runtime_dir: String,
+    pub assets: u64,
+    pub jobs: u64,
+    pub audit_events: u64,
+    pub events: u64,
+}

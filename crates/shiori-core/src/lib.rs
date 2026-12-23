@@ -4,6 +4,7 @@
 //! `docs/contracts/core-api.md`. This crate owns authoritative library state,
 //! the local NDJSON server, session management and the capability matrix.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(unix)]
@@ -68,6 +69,7 @@ pub mod similar;
 pub mod state;
 pub mod store;
 pub mod tag_promotion;
+pub mod tenant;
 #[doc(hidden)]
 pub mod test_support;
 pub mod time;
@@ -86,6 +88,9 @@ use crate::state::CoreState;
 pub struct CoreOptions {
     pub library_dir: PathBuf,
     pub runtime_dir: PathBuf,
+    /// Optional TCP listener addresses (`--data-listen` / `--admin-listen`).
+    pub data_listen: Option<SocketAddr>,
+    pub admin_listen: Option<SocketAddr>,
 }
 
 pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
@@ -109,6 +114,12 @@ pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
             error,
         )
     })?;
+    if let Some(addr) = options.admin_listen {
+        endpoint::check_bind_security(addr, Channel::Admin)?;
+    }
+    if let Some(addr) = options.data_listen {
+        endpoint::check_bind_security(addr, Channel::Data)?;
+    }
     if fsutil::paths_overlap(&library_dir, &runtime_dir).map_err(|error| {
         StartupError::with_source(
             StartupErrorKind::Runtime,
@@ -163,6 +174,62 @@ pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
             ));
         }
     };
+    let admin_tcp_listener = match options.admin_listen {
+        Some(addr) => match endpoint::Listener::bind_tcp(addr) {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                endpoint::cleanup_endpoints(runtime.dir());
+                return Err(io_startup_error(
+                    StartupErrorKind::Runtime,
+                    "failed to bind admin TCP endpoint",
+                    error,
+                ));
+            }
+        },
+        None => None,
+    };
+    let data_tcp_listener = match options.data_listen {
+        Some(addr) => match endpoint::Listener::bind_tcp(addr) {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                drop(admin_tcp_listener);
+                endpoint::cleanup_endpoints(runtime.dir());
+                return Err(io_startup_error(
+                    StartupErrorKind::Runtime,
+                    "failed to bind data TCP endpoint",
+                    error,
+                ));
+            }
+        },
+        None => None,
+    };
+    let admin_listen_addr = admin_tcp_listener
+        .as_ref()
+        .and_then(endpoint::Listener::tcp_addr);
+    let data_listen_addr = data_tcp_listener
+        .as_ref()
+        .and_then(endpoint::Listener::tcp_addr);
+    let descriptor_result = (|| -> std::io::Result<()> {
+        if let Some(addr) = admin_listen_addr {
+            endpoint::write_tcp_descriptor(runtime.dir(), Channel::Admin, addr)?;
+        }
+        if let Some(addr) = data_listen_addr {
+            endpoint::write_tcp_descriptor(runtime.dir(), Channel::Data, addr)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = descriptor_result {
+        drop(admin_tcp_listener);
+        drop(data_tcp_listener);
+        endpoint::cleanup_endpoints(runtime.dir());
+        return Err(io_startup_error(
+            StartupErrorKind::Runtime,
+            "failed to write TCP endpoint descriptor",
+            error,
+        ));
+    }
+    let admin_listen = admin_listen_addr.map(|addr| addr.to_string());
+    let data_listen = data_listen_addr.map(|addr| addr.to_string());
 
     install_signal_handlers();
     let shutdown = Arc::new(Shutdown::default());
@@ -174,6 +241,8 @@ pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
         started_at: time::now_rfc3339(),
         shutdown: shutdown.clone(),
         quota: crate::quota::QuotaTracker::default(),
+        data_listen: data_listen.clone(),
+        admin_listen: admin_listen.clone(),
     });
 
     log::info(
@@ -186,6 +255,8 @@ pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
                 "runtime_dir",
                 Value::String(runtime.dir().to_string_lossy().into_owned()),
             ),
+            ("data_listen", admin_optional_value(&data_listen)),
+            ("admin_listen", admin_optional_value(&admin_listen)),
         ],
     );
 
@@ -228,6 +299,12 @@ pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
     };
     server::spawn_accept_loop(state.clone(), Channel::Admin, admin_listener);
     server::spawn_accept_loop(state.clone(), Channel::Data, data_listener);
+    if let Some(listener) = admin_tcp_listener {
+        server::spawn_accept_loop(state.clone(), Channel::Admin, listener);
+    }
+    if let Some(listener) = data_tcp_listener {
+        server::spawn_accept_loop(state.clone(), Channel::Data, listener);
+    }
 
     while !state.shutdown.is_requested() {
         if signal_requested() {
@@ -248,6 +325,13 @@ pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
     endpoint::cleanup_endpoints(runtime.dir());
     log::info("core_stopped", &[("pid", Value::from(std::process::id()))]);
     Ok(())
+}
+
+fn admin_optional_value(value: &Option<String>) -> Value {
+    match value {
+        Some(text) => Value::String(text.clone()),
+        None => Value::Null,
+    }
 }
 
 fn io_startup_error(

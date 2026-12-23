@@ -158,6 +158,8 @@ const ALLOWED_METHODS: &[&str] = &[
     "admin.transfer.import",
     "admin.transfer.finalize",
     "admin.transfer.status",
+    "admin.tenant.get",
+    "admin.tenant.set",
 ];
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);

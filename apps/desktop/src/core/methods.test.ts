@@ -148,6 +148,12 @@ test("stage 6.1 transfer methods are allowed", () => {
   }
 });
 
+test("stage 6.2 tenant methods are allowed", () => {
+  for (const method of ["admin.tenant.get", "admin.tenant.set"]) {
+    assert.equal(isCoreMethod(method), true, method);
+  }
+});
+
 test("shutdown and unexposed upload methods stay out of the whitelist", () => {
   const forbidden = [
     "admin.shutdown",

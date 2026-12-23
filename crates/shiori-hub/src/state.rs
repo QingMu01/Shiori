@@ -13,16 +13,64 @@ use shiori_api::{PrincipalKind, PrincipalRef, TransferBlocker};
 pub const HUB_STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_AUDIT_ENTRIES: usize = 500;
 
+pub fn default_tenant_id() -> String {
+    "default".to_string()
+}
+
+fn default_tenant() -> String {
+    default_tenant_id()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LibraryRecord {
     pub alias: String,
     pub library_id: String,
     pub library_dir: String,
     pub runtime_dir: String,
+    #[serde(default = "default_tenant")]
+    pub tenant_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub weight: f64,
     pub added_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_address: Option<String>,
+    /// Name of an environment variable holding the admin token. Serialized
+    /// without the word "token" so hub state never looks like it stores a
+    /// secret; the value itself is never persisted.
+    #[serde(
+        default,
+        rename = "admin_auth_env",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub admin_token_env: Option<String>,
+    /// Path to a file holding the admin token. Only the path is recorded.
+    #[serde(
+        default,
+        rename = "admin_auth_file",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub admin_token_file: Option<String>,
+}
+
+impl LibraryRecord {
+    pub fn tenant_id_or_default(&self) -> &str {
+        if self.tenant_id.is_empty() {
+            "default"
+        } else {
+            &self.tenant_id
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantQuota {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_libraries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_transfer_bytes: Option<u64>,
 }
 
 impl LibraryRecord {
@@ -63,6 +111,8 @@ pub struct TransferStep {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferRecord {
     pub transfer_id: String,
+    #[serde(default = "default_tenant")]
+    pub tenant_id: String,
     pub source: LibraryRef,
     pub target: LibraryRef,
     pub asset_id: String,
@@ -115,10 +165,22 @@ pub struct TransferRecord {
     pub finalized_at: Option<String>,
 }
 
+impl TransferRecord {
+    pub fn tenant_id_or_default(&self) -> &str {
+        if self.tenant_id.is_empty() {
+            "default"
+        } else {
+            &self.tenant_id
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateAuditEntry {
     pub at: String,
     pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
     #[serde(default)]
     pub detail: Value,
 }
@@ -132,6 +194,8 @@ pub struct HubState {
     #[serde(default)]
     pub transfers: Vec<TransferRecord>,
     #[serde(default)]
+    pub tenant_quotas: std::collections::BTreeMap<String, TenantQuota>,
+    #[serde(default)]
     pub audit: Vec<StateAuditEntry>,
     pub updated_at: String,
 }
@@ -144,6 +208,7 @@ impl Default for HubState {
             principal,
             libraries: Vec::new(),
             transfers: Vec::new(),
+            tenant_quotas: std::collections::BTreeMap::new(),
             audit: Vec::new(),
             updated_at: now_rfc3339(),
         }
@@ -534,6 +599,16 @@ pub fn push_audit(state: &mut HubState, op: &str, detail: Value) {
     state.audit.push(StateAuditEntry {
         at: now_rfc3339(),
         op: op.to_string(),
+        tenant_id: None,
+        detail,
+    });
+}
+
+pub fn push_audit_for_tenant(state: &mut HubState, tenant_id: &str, op: &str, detail: Value) {
+    state.audit.push(StateAuditEntry {
+        at: now_rfc3339(),
+        op: op.to_string(),
+        tenant_id: Some(tenant_id.to_string()),
         detail,
     });
 }

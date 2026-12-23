@@ -422,6 +422,16 @@ fn import_assets_plan_commit_draft_and_upload_flows() {
     assert!(draft_text.starts_with(&format!(
         "phase=queued job_id={draft_job_id} draft_id={draft_id} status=queued"
     )));
+    // Check the committed-draft conflict before the terminal job can be
+    // reclaimed by periodic maintenance (which may remove committed drafts
+    // after their job reaches a terminal state).
+    let conflict_response = client.tools_call(
+        "import_assets",
+        json!({ "draft_id": draft_id, "idempotency_key": "import-draft-commit-2" }),
+    );
+    let error = assert_tool_error(&conflict_response, ErrorCode::Conflict);
+    assert_eq!(error["details"]["reason"], json!("draft_already_committed"));
+    assert_eq!(error["details"]["job_id"], json!(draft_job_id));
     let job = wait_mcp_job(&mut client, &draft_job_id);
     assert_eq!(job["status"], json!("succeeded"));
     let retry_response = client.tools_call(
@@ -433,13 +443,6 @@ fn import_assets_plan_commit_draft_and_upload_flows() {
         retry_result["structuredContent"]["commit"]["job_id"],
         json!(draft_job_id)
     );
-    let conflict_response = client.tools_call(
-        "import_assets",
-        json!({ "draft_id": draft_id, "idempotency_key": "import-draft-commit-2" }),
-    );
-    let error = assert_tool_error(&conflict_response, ErrorCode::Conflict);
-    assert_eq!(error["details"]["reason"], json!("draft_already_committed"));
-    assert_eq!(error["details"]["job_id"], json!(draft_job_id));
 
     // upload_id flow: admin creates and seals a session bound to this session.
     let sample_d = fs::read(fixture.samples.root.join("d/upward_burst.png")).expect("sample d");

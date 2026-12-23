@@ -71,8 +71,8 @@ use shiori_api::{
     UploadSessionStatus, VersionOrigin, VersionView,
 };
 use shiori_hub::{
-    Hub, HubSearchParams, TransferCommitParams, TransferPlanParams, TransferPlanResult,
-    TransferStatusView,
+    Hub, HubSearchParams, LibraryFailoverParams, LibraryTransportOptions, TenantQuota,
+    TransferCommitParams, TransferPlanParams, TransferPlanResult, TransferStatusView,
 };
 
 #[derive(Parser)]
@@ -82,6 +82,9 @@ struct Cli {
     runtime_dir: Option<PathBuf>,
     #[arg(long, global = true, value_name = "DIR")]
     hub_dir: Option<PathBuf>,
+    /// Tenant id used by hub commands (default: default)
+    #[arg(long, global = true, value_name = "ID", default_value = "default")]
+    tenant: String,
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -811,6 +814,35 @@ enum HubCommands {
         #[command(subcommand)]
         command: HubTransferCommands,
     },
+    /// Inspect tenant configuration and quotas
+    Tenant {
+        #[command(subcommand)]
+        command: HubTenantCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum HubTenantCommands {
+    /// List the current tenant (or all configured tenants with --all)
+    List {
+        /// Include every tenant configured in this hub (management metadata)
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show the current tenant's library count and quota
+    Get,
+    /// Set the current tenant's quota (replaces existing quota)
+    SetQuota {
+        /// Maximum number of libraries registered for the tenant (> 0)
+        #[arg(long)]
+        max_libraries: Option<u32>,
+        /// Maximum transfer package size in bytes (0 blocks non-empty transfers)
+        #[arg(long)]
+        max_transfer_bytes: Option<u64>,
+        /// Clear all quota limits for the tenant
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -827,6 +859,18 @@ enum HubLibraryCommands {
         name: Option<String>,
         #[arg(long)]
         weight: Option<f64>,
+        /// Data-channel TCP address (IP:PORT) overriding runtime data.tcp
+        #[arg(long, value_name = "ADDR")]
+        data_address: Option<String>,
+        /// Admin-channel TCP address (IP:PORT) overriding runtime admin.tcp
+        #[arg(long, value_name = "ADDR")]
+        admin_address: Option<String>,
+        /// Environment variable holding the admin token
+        #[arg(long, value_name = "ENV")]
+        admin_token_env: Option<String>,
+        /// File holding the admin token
+        #[arg(long, value_name = "FILE")]
+        admin_token_file: Option<PathBuf>,
     },
     /// List registered libraries
     List,
@@ -839,6 +883,29 @@ enum HubLibraryCommands {
     Probe {
         #[arg(long)]
         alias: Option<String>,
+    },
+    /// Hand a library over to a replacement Core (restored copy / new host)
+    Failover {
+        #[arg(long)]
+        alias: String,
+        #[arg(long, value_name = "DIR")]
+        library: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        runtime_dir: PathBuf,
+        #[arg(long, value_name = "ADDR")]
+        data_address: Option<String>,
+        #[arg(long, value_name = "ADDR")]
+        admin_address: Option<String>,
+        #[arg(long, value_name = "ENV")]
+        admin_token_env: Option<String>,
+        #[arg(long, value_name = "FILE")]
+        admin_token_file: Option<PathBuf>,
+        #[arg(long)]
+        timeout_seconds: Option<u64>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        weight: Option<f64>,
     },
 }
 
@@ -986,6 +1053,12 @@ enum CoreCommands {
         /// Run in the foreground instead of detaching
         #[arg(long)]
         foreground: bool,
+        /// Optional data-channel TCP listener (IP:PORT)
+        #[arg(long, value_name = "ADDR")]
+        data_listen: Option<String>,
+        /// Optional admin-channel TCP listener (IP:PORT)
+        #[arg(long, value_name = "ADDR")]
+        admin_listen: Option<String>,
     },
     /// Show Core server status
     Status,
@@ -2078,13 +2151,23 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli, runtime_dir: PathBuf, hub_dir: PathBuf) -> Result<(), CliError> {
+    let tenant = cli.tenant.clone();
     match cli.command {
-        Commands::Hub { command } => cmd_hub(&hub_dir, cli.json, command),
+        Commands::Hub { command } => cmd_hub(&hub_dir, cli.json, &tenant, command),
         Commands::Core { command } => match command {
             CoreCommands::Start {
                 library,
                 foreground,
-            } => cmd_core_start(&runtime_dir, cli.json, &library, foreground),
+                data_listen,
+                admin_listen,
+            } => cmd_core_start(
+                &runtime_dir,
+                cli.json,
+                &library,
+                foreground,
+                data_listen.as_deref(),
+                admin_listen.as_deref(),
+            ),
             CoreCommands::Status => cmd_core_status(&runtime_dir, cli.json),
             CoreCommands::Stop => cmd_core_stop(&runtime_dir, cli.json),
             CoreCommands::Restart {
@@ -2532,21 +2615,29 @@ fn cmd_core_start(
     json_output: bool,
     library: &Path,
     foreground: bool,
+    data_listen: Option<&str>,
+    admin_listen: Option<&str>,
 ) -> Result<(), CliError> {
     let library = std::path::absolute(library).unwrap_or_else(|_| library.to_path_buf());
     let runtime = std::path::absolute(runtime_dir).unwrap_or_else(|_| runtime_dir.to_path_buf());
     let binary = core_binary()?;
 
     if foreground {
-        let status = Command::new(&binary)
+        let mut command = Command::new(&binary);
+        command
             .arg("--library")
             .arg(&library)
             .arg("--runtime-dir")
-            .arg(&runtime)
-            .status()
-            .map_err(|error| {
-                CliError::new(format!("failed to start Core foreground process: {error}"))
-            })?;
+            .arg(&runtime);
+        if let Some(addr) = data_listen {
+            command.arg("--data-listen").arg(addr);
+        }
+        if let Some(addr) = admin_listen {
+            command.arg("--admin-listen").arg(addr);
+        }
+        let status = command.status().map_err(|error| {
+            CliError::new(format!("failed to start Core foreground process: {error}"))
+        })?;
         if status.success() {
             return Ok(());
         }
@@ -2557,7 +2648,14 @@ fn cmd_core_start(
     }
 
     let log_path = runtime.join("core.log");
-    let mut child = spawn_detached_core(&binary, &library, &runtime, &log_path)?;
+    let mut child = spawn_detached_core(
+        &binary,
+        &library,
+        &runtime,
+        &log_path,
+        data_listen,
+        admin_listen,
+    )?;
     let pid = child.id();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -2790,6 +2888,8 @@ fn spawn_detached_core(
     library: &Path,
     runtime: &Path,
     log_path: &Path,
+    data_listen: Option<&str>,
+    admin_listen: Option<&str>,
 ) -> Result<std::process::Child, CliError> {
     ensure_runtime_dir(runtime)?;
     let mut options = OpenOptions::new();
@@ -2806,7 +2906,14 @@ fn spawn_detached_core(
         .arg("--library")
         .arg(library)
         .arg("--runtime-dir")
-        .arg(runtime)
+        .arg(runtime);
+    if let Some(addr) = data_listen {
+        command.arg("--data-listen").arg(addr);
+    }
+    if let Some(addr) = admin_listen {
+        command.arg("--admin-listen").arg(addr);
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_stdout))
         .stderr(Stdio::from(log_file));
@@ -2953,7 +3060,7 @@ fn wait_core_ready(
 fn stop_running_core(
     runtime_dir: &Path,
     library_override: Option<&Path>,
-) -> Result<(PathBuf, PathBuf), CliError> {
+) -> Result<(PathBuf, PathBuf, Option<String>, Option<String>), CliError> {
     let mut client = ApiClient::connect_admin(runtime_dir).map_err(|error| {
         CliError::new(format!(
             "Core is not running ({})",
@@ -2980,11 +3087,13 @@ fn stop_running_core(
         }
     }
     let runtime = PathBuf::from(&info.runtime_dir);
+    let data_listen = info.data_listen.clone();
+    let admin_listen = info.admin_listen.clone();
     client
         .admin_shutdown()
         .map_err(|error| CliError::new(client_error_message(error)))?;
     wait_core_stopped(&runtime, &library, Duration::from_secs(10))?;
-    Ok((library, runtime))
+    Ok((library, runtime, data_listen, admin_listen))
 }
 
 fn backup_dir_names(library: &Path) -> std::collections::BTreeSet<String> {
@@ -3092,10 +3201,18 @@ fn cmd_core_restart(
     timeout_seconds: Option<u64>,
 ) -> Result<(), CliError> {
     let timeout = Duration::from_secs(timeout_seconds.unwrap_or(10));
-    let (library_path, runtime_path) = stop_running_core(runtime_dir, library.as_deref())?;
+    let (library_path, runtime_path, data_listen, admin_listen) =
+        stop_running_core(runtime_dir, library.as_deref())?;
     let binary = core_binary()?;
     let log_path = runtime_path.join("core.log");
-    let mut child = spawn_detached_core(&binary, &library_path, &runtime_path, &log_path)?;
+    let mut child = spawn_detached_core(
+        &binary,
+        &library_path,
+        &runtime_path,
+        &log_path,
+        data_listen.as_deref(),
+        admin_listen.as_deref(),
+    )?;
     let pid = child.id();
     match wait_core_ready(&mut child, &runtime_path, &log_path, timeout) {
         Ok(info) => print_core_ready_info(&info, json_output, "restarted", pid, None),
@@ -3132,10 +3249,18 @@ fn cmd_core_upgrade(
 ) -> Result<(), CliError> {
     let timeout = Duration::from_secs(timeout_seconds.unwrap_or(10));
     let binary = resolve_upgrade_binary(core_bin.as_deref())?;
-    let (library_path, runtime_path) = stop_running_core(runtime_dir, library.as_deref())?;
+    let (library_path, runtime_path, data_listen, admin_listen) =
+        stop_running_core(runtime_dir, library.as_deref())?;
     let before_backups = backup_dir_names(&library_path);
     let log_path = runtime_path.join("core.log");
-    let mut child = spawn_detached_core(&binary, &library_path, &runtime_path, &log_path)?;
+    let mut child = spawn_detached_core(
+        &binary,
+        &library_path,
+        &runtime_path,
+        &log_path,
+        data_listen.as_deref(),
+        admin_listen.as_deref(),
+    )?;
     let pid = child.id();
     match wait_core_ready(&mut child, &runtime_path, &log_path, timeout) {
         Ok(info) => {
@@ -11020,8 +11145,15 @@ fn parse_hub_file_role(text: &str) -> Result<shiori_api::FileRole, CliError> {
     }
 }
 
-fn cmd_hub(hub_dir: &Path, json_output: bool, command: HubCommands) -> Result<(), CliError> {
-    let hub = Hub::new(hub_dir);
+fn cmd_hub(
+    hub_dir: &Path,
+    json_output: bool,
+    tenant: &str,
+    command: HubCommands,
+) -> Result<(), CliError> {
+    shiori_hub::tenant::validate_tenant_id(tenant)
+        .map_err(|error| CliError::with_code(hub_error_message(&error), 2))?;
+    let hub = Hub::with_tenant(hub_dir, tenant);
     match command {
         HubCommands::Library { command } => match command {
             HubLibraryCommands::Add {
@@ -11030,22 +11162,37 @@ fn cmd_hub(hub_dir: &Path, json_output: bool, command: HubCommands) -> Result<()
                 runtime_dir,
                 name,
                 weight,
+                data_address,
+                admin_address,
+                admin_token_env,
+                admin_token_file,
             } => {
+                let transport = LibraryTransportOptions {
+                    data_address,
+                    admin_address,
+                    admin_token_env,
+                    admin_token_file: admin_token_file
+                        .map(|path| path.to_string_lossy().into_owned()),
+                };
                 let result = hub
-                    .library_add(
+                    .library_add_with_options(
                         &alias,
                         &library.to_string_lossy(),
                         &runtime_dir.to_string_lossy(),
                         name,
                         weight,
+                        &transport,
                     )
                     .map_err(|error| CliError::new(hub_error_message(&error)))?;
                 if json_output {
                     hub_print_json(&result)?;
                 } else {
                     println!(
-                        "Library {} ({}) registered at {}",
-                        result.library.alias, result.library.library_id, result.library.library_dir
+                        "Library {} ({}) registered at {} for tenant {}",
+                        result.library.alias,
+                        result.library.library_id,
+                        result.library.library_dir,
+                        result.library.tenant_id
                     );
                 }
             }
@@ -11107,6 +11254,46 @@ fn cmd_hub(hub_dir: &Path, json_output: bool, command: HubCommands) -> Result<()
                             );
                         }
                     }
+                }
+            }
+            HubLibraryCommands::Failover {
+                alias,
+                library,
+                runtime_dir,
+                data_address,
+                admin_address,
+                admin_token_env,
+                admin_token_file,
+                timeout_seconds,
+                name,
+                weight,
+            } => {
+                let result = hub
+                    .library_failover(LibraryFailoverParams {
+                        alias,
+                        library_dir: library.to_string_lossy().into_owned(),
+                        runtime_dir: runtime_dir.to_string_lossy().into_owned(),
+                        data_address,
+                        admin_address,
+                        admin_token_env,
+                        admin_token_file: admin_token_file
+                            .map(|path| path.to_string_lossy().into_owned()),
+                        timeout_seconds,
+                        name,
+                        weight,
+                    })
+                    .map_err(|error| CliError::new(hub_error_message(&error)))?;
+                if json_output {
+                    hub_print_json(&result)?;
+                } else {
+                    println!(
+                        "Library {} ({}) failed over to {} (old_online={}, shutdown_requested={})",
+                        result.library.alias,
+                        result.library.library_id,
+                        result.library.library_dir,
+                        result.old_online,
+                        result.shutdown_requested
+                    );
                 }
             }
         },
@@ -11424,6 +11611,88 @@ fn cmd_hub(hub_dir: &Path, json_output: bool, command: HubCommands) -> Result<()
                 } else {
                     println!("Library: {} ({})", result.library_alias, result.library_id);
                     print_content_inspect_human(&result.result);
+                }
+            }
+        },
+        HubCommands::Tenant { command } => match command {
+            HubTenantCommands::List { all } => {
+                let result = hub
+                    .tenant_list(all)
+                    .map_err(|error| CliError::new(hub_error_message(&error)))?;
+                if json_output {
+                    hub_print_json(&result)?;
+                } else {
+                    for tenant in &result.tenants {
+                        println!(
+                            "{} libraries={} max_libraries={} max_transfer_bytes={}",
+                            tenant.tenant_id,
+                            tenant.libraries,
+                            tenant
+                                .quota
+                                .max_libraries
+                                .map(|value| value.to_string())
+                                .unwrap_or_else(|| "unlimited".to_string()),
+                            tenant
+                                .quota
+                                .max_transfer_bytes
+                                .map(|value| value.to_string())
+                                .unwrap_or_else(|| "unlimited".to_string())
+                        );
+                    }
+                }
+            }
+            HubTenantCommands::Get => {
+                let result = hub
+                    .tenant_get()
+                    .map_err(|error| CliError::new(hub_error_message(&error)))?;
+                if json_output {
+                    hub_print_json(&result)?;
+                } else {
+                    println!(
+                        "Tenant {} libraries={} max_libraries={} max_transfer_bytes={}",
+                        result.tenant_id,
+                        result.libraries,
+                        result
+                            .quota
+                            .max_libraries
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "unlimited".to_string()),
+                        result
+                            .quota
+                            .max_transfer_bytes
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "unlimited".to_string())
+                    );
+                }
+            }
+            HubTenantCommands::SetQuota {
+                max_libraries,
+                max_transfer_bytes,
+                clear,
+            } => {
+                if clear && (max_libraries.is_some() || max_transfer_bytes.is_some()) {
+                    return Err(CliError::with_code(
+                        "--clear cannot be combined with quota fields",
+                        2,
+                    ));
+                }
+                if !clear && max_libraries.is_none() && max_transfer_bytes.is_none() {
+                    return Err(CliError::with_code(
+                        "set-quota requires --max-libraries, --max-transfer-bytes or --clear",
+                        2,
+                    ));
+                }
+                let quota = TenantQuota {
+                    max_libraries,
+                    max_transfer_bytes,
+                };
+                let result = hub
+                    .tenant_set_quota(quota)
+                    .map_err(|error| CliError::new(hub_error_message(&error)))?;
+                if json_output {
+                    hub_print_json(&result)?;
+                } else {
+                    println!("Tenant {} quota updated", result.tenant_id);
                 }
             }
         },

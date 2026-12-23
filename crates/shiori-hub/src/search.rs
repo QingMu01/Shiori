@@ -14,7 +14,7 @@ use shiori_api::{
 
 use crate::Hub;
 use crate::error::{HubError, core_client_error};
-use crate::library::resolve_library;
+use crate::library::resolve_library_for_tenant;
 use crate::session::open_data_session;
 use crate::state::{HubState, LibraryRecord, LibraryRef};
 
@@ -258,6 +258,7 @@ fn is_unavailable(error: &HubError) -> bool {
 }
 
 fn fingerprint_value(
+    tenant_id: &str,
     principal: &PrincipalRef,
     params: &HubSearchParams,
     limit: u32,
@@ -265,6 +266,7 @@ fn fingerprint_value(
 ) -> String {
     let value = json!({
         "v": CURSOR_VERSION,
+        "tenant": tenant_id,
         "principal": principal,
         "query": params.query,
         "filters": params.filters,
@@ -365,15 +367,23 @@ fn decode_cursor(cursor: &str) -> Result<CursorPayload, HubError> {
 
 fn select_libraries(
     state: &HubState,
+    tenant_id: &str,
     params: &HubSearchParams,
     cursor: Option<&CursorPayload>,
 ) -> Result<(Vec<LibraryRecord>, bool), HubError> {
-    if state.libraries.is_empty() {
+    let tenant_libraries: Vec<LibraryRecord> = state
+        .libraries
+        .iter()
+        .filter(|library| library.tenant_id_or_default() == tenant_id)
+        .cloned()
+        .collect();
+    if tenant_libraries.is_empty() {
         return Err(HubError::new(
             "invalid_request",
-            "no libraries are registered with this hub",
+            "no libraries are registered with this hub for the current tenant",
         )
-        .with_detail("reason", "no_libraries"));
+        .with_detail("reason", "no_libraries")
+        .with_detail("tenant_id", tenant_id.to_string()));
     }
     let explicit = params.libraries.as_ref().filter(|items| !items.is_empty());
     let (records, used_cursor_libs) = match (explicit, cursor) {
@@ -381,7 +391,7 @@ fn select_libraries(
             let mut selected = Vec::new();
             let mut seen = BTreeSet::new();
             for spec in specs {
-                let record = resolve_library(state, spec)?;
+                let record = resolve_library_for_tenant(state, spec, tenant_id)?;
                 if seen.insert(record.library_id.clone()) {
                     selected.push(record.clone());
                 }
@@ -392,7 +402,7 @@ fn select_libraries(
             let mut selected = Vec::new();
             let mut seen = BTreeSet::new();
             for spec in specs {
-                let record = resolve_library(state, spec)?;
+                let record = resolve_library_for_tenant(state, spec, tenant_id)?;
                 if seen.insert(record.library_id.clone()) {
                     selected.push(record.clone());
                 }
@@ -413,7 +423,7 @@ fn select_libraries(
         (None, Some(payload)) => {
             let mut selected = Vec::new();
             for id in &payload.library_ids {
-                let record = resolve_library(state, id)?;
+                let record = resolve_library_for_tenant(state, id, tenant_id)?;
                 selected.push(record.clone());
             }
             (selected, true)
@@ -427,7 +437,7 @@ fn select_libraries(
                 .with_detail("field", "libraries")
                 .with_detail("reason", "empty_selection"));
             }
-            (state.libraries.clone(), false)
+            (tenant_libraries, false)
         }
     };
     if records.is_empty() {
@@ -610,12 +620,13 @@ impl Hub {
             None => None,
             Some(cursor) => Some(decode_cursor(cursor)?),
         };
-        let (selected, _) = select_libraries(&state, &params, decoded_cursor.as_ref())?;
+        let tenant_id = self.tenant_id.clone();
+        let (selected, _) = select_libraries(&state, &tenant_id, &params, decoded_cursor.as_ref())?;
         let library_ids: Vec<String> = selected
             .iter()
             .map(|record| record.library_id.clone())
             .collect();
-        let fingerprint = fingerprint_value(&principal, &params, limit, &library_ids);
+        let fingerprint = fingerprint_value(&tenant_id, &principal, &params, limit, &library_ids);
         let offset = match &decoded_cursor {
             Some(payload) => {
                 if payload.fingerprint != fingerprint || payload.limit != limit {
@@ -931,7 +942,7 @@ impl Hub {
         library_spec: &str,
     ) -> Result<(LibraryRecord, shiori_api::ApiClient), HubError> {
         let state = self.load_state()?;
-        let record = resolve_library(&state, library_spec)?.clone();
+        let record = resolve_library_for_tenant(&state, library_spec, &self.tenant_id)?.clone();
         let client = open_data_session(&record, &state.principal)?;
         Ok((record, client))
     }

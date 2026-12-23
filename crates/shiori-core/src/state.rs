@@ -22,6 +22,8 @@ pub struct CoreState {
     pub started_at: String,
     pub shutdown: Arc<Shutdown>,
     pub quota: QuotaTracker,
+    pub data_listen: Option<String>,
+    pub admin_listen: Option<String>,
 }
 
 impl CoreState {
@@ -81,11 +83,19 @@ impl CoreState {
         })
     }
 
+    pub fn tenant_id(&self) -> Result<Option<String>, shiori_api::ApiError> {
+        let conn = self.db.lock();
+        crate::tenant::read_tenant_id(&conn)
+    }
+
     pub fn admin_server_info(&self) -> Result<AdminServerInfo, shiori_api::ApiError> {
         Ok(AdminServerInfo {
             server: self.server_info()?,
             runtime_dir: self.runtime_dir.to_string_lossy().into_owned(),
             library_path: self.library.root().to_string_lossy().into_owned(),
+            tenant_id: self.tenant_id()?,
+            data_listen: self.data_listen.clone(),
+            admin_listen: self.admin_listen.clone(),
         })
     }
 }

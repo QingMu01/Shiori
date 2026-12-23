@@ -661,7 +661,21 @@ pub struct AdminServerInfo {
     pub server: ServerInfo,
     pub runtime_dir: String,
     pub library_path: String,
+    /// Tenant bound to this library/Core (contract §8.3; omitted when unset
+    /// or when talking to an older Core build).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    /// Actual address of the optional data TCP listener when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_listen: Option<String>,
+    /// Actual address of the optional admin TCP listener when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_listen: Option<String>,
 }
+
+/// Maximum library schema version understood by this build. Hub failover uses
+/// it to reject a new Core serving a newer schema (contract §8.66).
+pub const LATEST_LIBRARY_SCHEMA_VERSION: u32 = 22;
 
 /// Exact rational number used by timed media sampling and track timing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

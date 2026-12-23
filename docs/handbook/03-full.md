@@ -113,7 +113,7 @@ flowchart TD
 
 **验收**　在两个库放入同名不同内容、不同名相同内容和共享历史样本。分别在传输中、目标已提交和源库状态变更后中断。恢复后逐一核对可用副本、身份映射、幂等结果和两端审计。让一个库离线，检查查询覆盖说明和其他库的可用性。
 
-> 阶段 6.1 已落地 Core/API/协调器/CLI、桌面只读多库视图与库 schema v22：`crates/shiori-hub` 协调器（`--hub-dir`/`SHIORI_HUB_DIR` 原子状态、库注册/探测/离线、跨库检索按库 RRF/FileRef 内容指纹去重/绑定索引代次游标/路由读取、transfer `plan`/`commit`/`resume`/`status` 状态机）、Core 仅 admin 的 `admin.transfer.preflight/export/import/finalize/status` 与 `transfer_receipts` 回执表（自包含 `transfer.json`+`blobs/<sha256>` 包、路径安全/摘要/原子发布、幂等与冲突、目标先接收后源移入回收站并保留版本可恢复、两端事件与审计、备份 v22 校验并保留回执）、CLI `shiori hub library/search/asset/preview/content(read/inspect)/transfer` 命令、桌面端 `admin.transfer.*` 白名单/薄包装与素材库页只读“多库”标签（已注册库在线/离线/身份/schema 与跨库检索来源库/重复来源/覆盖说明，无库注册或跨库移动 UI）；MCP 工具面保持 21 与档位 13/15/21（MCP 单库绑定，不新增多库工具）。实现语义见设计书 §16 与 Core API §8.65；真实双 Core 的库探测/离线覆盖/去重/共享版本/分页与索引代次冲突/路由读取/三种中断与恢复/包校验失败与按回执重建/冲突/源恢复/两端与 hub 审计测试见 `crates/shiori-core/tests/phase6_1.rs`、Hub 单元测试与 `crates/shiori-cli/tests/phase6_1.rs`（4 项）；验收记录、测试计数与未验证项（不同模型空间仅验证 RRF 合并说明、Windows/Arch/CI、跨库移动 UI 与真实多库桌面手工走查）见[阶段 6.1 实测验收记录](./04-acceptance.md#阶段-61-实测验收记录2026-12-24)；6.2 远程多租户/6.3 实时协作仍待后续。
+> 阶段 6.1 已落地 Core/API/协调器/CLI、桌面只读多库视图与库 schema v22：`crates/shiori-hub` 协调器（`--hub-dir`/`SHIORI_HUB_DIR` 原子状态、库注册/探测/离线、跨库检索按库 RRF/FileRef 内容指纹去重/绑定索引代次游标/路由读取、transfer `plan`/`commit`/`resume`/`status` 状态机）、Core 仅 admin 的 `admin.transfer.preflight/export/import/finalize/status` 与 `transfer_receipts` 回执表（自包含 `transfer.json`+`blobs/<sha256>` 包、路径安全/摘要/原子发布、幂等与冲突、目标先接收后源移入回收站并保留版本可恢复、两端事件与审计、备份 v22 校验并保留回执）、CLI `shiori hub library/search/asset/preview/content(read/inspect)/transfer` 命令、桌面端 `admin.transfer.*` 白名单/薄包装与素材库页只读“多库”标签（已注册库在线/离线/身份/schema 与跨库检索来源库/重复来源/覆盖说明，无库注册或跨库移动 UI）；MCP 工具面保持 21 与档位 13/15/21（MCP 单库绑定，不新增多库工具）。实现语义见设计书 §16 与 Core API §8.65；真实双 Core 的库探测/离线覆盖/去重/共享版本/分页与索引代次冲突/路由读取/三种中断与恢复/包校验失败与按回执重建/冲突/源恢复/两端与 hub 审计测试见 `crates/shiori-core/tests/phase6_1.rs`、Hub 单元测试与 `crates/shiori-cli/tests/phase6_1.rs`（4 项）；验收记录、测试计数与未验证项（不同模型空间仅验证 RRF 合并说明、Windows/Arch/CI、跨库移动 UI 与真实多库桌面手工走查）见[阶段 6.1 实测验收记录](./04-acceptance.md#阶段-61-实测验收记录2026-12-24)；6.2B 独立只读检索服务/6.3 实时协作仍待后续。
 
 ## 6.2 远程与多租户
 
@@ -123,6 +123,8 @@ flowchart TD
 4. 对多主机部署执行服务重启、网络中断、重连、迁移和单租户恢复。切换库的服务主机时，先验证旧实例已释放写权，再由新实例接管。重放中断的命令和任务，核对审计连续性。
 
 **验收**　在两台主机为两个租户建立同名库、同名资产和相同的搜索任务。核对每个主体看到的列表、计数、预览、任务及结果与预期清单完全一致。恢复其中一方的库，复验另一方正在运行的查询和写入。
+
+> 阶段 6.2A 已落地 Core/API/协调器/CLI 与契约（设计书 v0.31、Core API v0.40、实现计划 v0.30，库 schema 保持 v22 无迁移）：Core 可选环回 TCP 数据/管理监听 `--data-listen`/`--admin-listen`（运行时 `data.tcp`/`admin.tcp` 私有描述符、默认仅字面量环回、非环回 `SHIORI_ALLOW_REMOTE_BIND=1` 显式开关与 TLS 代理/SSH 隧道边界、不内置 TLS）、`admin.tenant.get/set/stats` 与 `admin.server.info` 可选租户/监听地址、`shiori-api` TCP 客户端；Hub 租户归属/配额（`max_libraries`/`max_transfer_bytes`）/全命令租户过滤与跨租户隔离、TCP 地址或描述符与 env/file/default 令牌来源（不泄密）、`library failover`（旧 Core 优雅关机+端点离线+本地锁释放，验证新库标识/租户/schema/数据通道，原子注册更新与 `library.failover` 审计，失败不改注册）与单租户备份恢复接管；CLI 全局 `--tenant`、`shiori hub tenant list/get/set-quota`、`hub library add` 传输参数与 `hub library failover`；桌面同步 `admin.tenant.get/set` 白名单/薄包装，MCP 工具面保持 21/13/15/21（远程经本地运行时或受保护入口，不暴露未认证远程入口）。测试见 `crates/shiori-core/tests/phase6_2a.rs`（3 项）与 `crates/shiori-cli/tests/phase6_2.rs`（3 项）；真实 TLS 终止代理、跨主机网络与 Windows/Arch/CI 实跑留待后续验证。6.2B 独立只读检索服务、6.3 实时协作与阶段 7 尚未实现。
 
 ## 6.3 实时协作
 

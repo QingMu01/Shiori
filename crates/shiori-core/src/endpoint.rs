@@ -1,9 +1,14 @@
-//! Local channel endpoints: Unix domain sockets and Windows named pipes.
+//! Local channel endpoints (Unix sockets / Windows named pipes) and optional
+//! loopback TCP listeners for remote deployments.
 
 use std::io;
+use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 
 use shiori_api::Channel;
+
+use crate::error::{StartupError, StartupErrorKind};
+use crate::shutdown::Shutdown;
 
 pub fn endpoint_path(runtime_dir: &Path, channel: Channel) -> PathBuf {
     match channel {
@@ -20,9 +25,185 @@ pub fn endpoint_path(runtime_dir: &Path, channel: Channel) -> PathBuf {
     }
 }
 
+pub fn tcp_descriptor_path(runtime_dir: &Path, channel: Channel) -> PathBuf {
+    runtime_dir.join(match channel {
+        Channel::Data => "data.tcp",
+        Channel::Admin => "admin.tcp",
+    })
+}
+
+fn channel_name(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Admin => "admin",
+        Channel::Data => "data",
+    }
+}
+
+pub fn write_tcp_descriptor(
+    runtime_dir: &Path,
+    channel: Channel,
+    addr: SocketAddr,
+) -> io::Result<()> {
+    let contents = format!("{addr}\n");
+    crate::fsutil::write_atomic_private(
+        &tcp_descriptor_path(runtime_dir, channel),
+        contents.as_bytes(),
+    )
+}
+
+pub fn remove_tcp_descriptor(runtime_dir: &Path, channel: Channel) {
+    let path = tcp_descriptor_path(runtime_dir, channel);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            crate::log::warn(
+                "tcp_descriptor_remove_failed",
+                &[
+                    (
+                        "channel",
+                        serde_json::Value::String(channel_name(channel).to_string()),
+                    ),
+                    ("detail", serde_json::Value::String(error.to_string())),
+                ],
+            );
+        }
+    }
+}
+
 pub fn cleanup_endpoints(runtime_dir: &Path) {
     for channel in [Channel::Admin, Channel::Data] {
         remove_endpoint(runtime_dir, channel);
+    }
+}
+
+/// Refuses non-loopback TCP binds unless the operator explicitly opted in.
+/// Core does not terminate TLS itself; non-loopback use must sit behind a TLS
+/// terminating proxy, SSH tunnel or other protected transport.
+pub fn check_bind_security(addr: SocketAddr, channel: Channel) -> Result<(), StartupError> {
+    if addr.ip().is_loopback() {
+        return Ok(());
+    }
+    let allowed = std::env::var("SHIORI_ALLOW_REMOTE_BIND")
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false);
+    if allowed {
+        return Ok(());
+    }
+    Err(StartupError::new(
+        StartupErrorKind::Permission,
+        format!(
+            "refusing to bind {} endpoint to non-loopback address {}: set SHIORI_ALLOW_REMOTE_BIND=1 and protect the transport with a TLS proxy, SSH tunnel or equivalent",
+            channel_name(channel),
+            addr
+        ),
+    ))
+}
+
+pub struct TcpListener {
+    listener: StdTcpListener,
+    addr: SocketAddr,
+}
+
+impl TcpListener {
+    pub fn bind(addr: SocketAddr) -> io::Result<Self> {
+        let listener = StdTcpListener::bind(addr)?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        Ok(Self { listener, addr })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn accept(&self, shutdown: &Shutdown) -> Option<Stream> {
+        use std::time::Duration;
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _peer)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_nodelay(true);
+                    return Some(Stream::Tcp(stream));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if shutdown.is_requested() {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    if shutdown.is_requested() {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+}
+
+pub enum Listener {
+    Local(imp::Listener),
+    Tcp(TcpListener),
+}
+
+impl Listener {
+    pub fn bind_local(runtime_dir: &Path, channel: Channel, library_id: &str) -> io::Result<Self> {
+        Ok(Listener::Local(bind_local_listener(
+            runtime_dir,
+            channel,
+            library_id,
+        )?))
+    }
+
+    pub fn bind_tcp(addr: SocketAddr) -> io::Result<Self> {
+        Ok(Listener::Tcp(TcpListener::bind(addr)?))
+    }
+
+    pub fn tcp_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Listener::Local(_) => None,
+            Listener::Tcp(listener) => Some(listener.local_addr()),
+        }
+    }
+
+    pub fn accept(&self, shutdown: &Shutdown) -> Option<Stream> {
+        match self {
+            Listener::Local(listener) => listener.accept(shutdown).map(Stream::Local),
+            Listener::Tcp(listener) => listener.accept(shutdown),
+        }
+    }
+}
+
+pub enum Stream {
+    Local(imp::Stream),
+    Tcp(TcpStream),
+}
+
+impl io::Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Local(stream) => stream.read(buf),
+            Stream::Tcp(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl io::Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Stream::Local(stream) => stream.write(buf),
+            Stream::Tcp(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Stream::Local(stream) => stream.flush(),
+            Stream::Tcp(stream) => stream.flush(),
+        }
     }
 }
 
@@ -339,23 +520,51 @@ mod imp {
     }
 }
 
-pub use imp::{Listener, Stream};
-
 pub fn cleanup_stale(runtime_dir: &Path) -> io::Result<()> {
-    imp::cleanup_stale(runtime_dir)
+    imp::cleanup_stale(runtime_dir)?;
+    // Stale TCP descriptors refer to a previous process; remove them before
+    // binding so discovery never sees an old address.
+    for channel in [Channel::Admin, Channel::Data] {
+        let path = tcp_descriptor_path(runtime_dir, channel);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 pub fn remove_endpoint(runtime_dir: &Path, channel: Channel) {
     imp::remove_endpoint(runtime_dir, channel);
+    remove_tcp_descriptor(runtime_dir, channel);
+}
+
+#[cfg(unix)]
+fn bind_local_listener(
+    runtime_dir: &Path,
+    channel: Channel,
+    _library_id: &str,
+) -> io::Result<imp::Listener> {
+    imp::Listener::bind(runtime_dir, channel)
+}
+
+#[cfg(windows)]
+fn bind_local_listener(
+    runtime_dir: &Path,
+    channel: Channel,
+    library_id: &str,
+) -> io::Result<imp::Listener> {
+    imp::Listener::bind(runtime_dir, channel, library_id)
 }
 
 #[cfg(unix)]
 pub fn bind_listener(
     runtime_dir: &Path,
     channel: Channel,
-    _library_id: &str,
+    library_id: &str,
 ) -> io::Result<Listener> {
-    Listener::bind(runtime_dir, channel)
+    Listener::bind_local(runtime_dir, channel, library_id)
 }
 
 #[cfg(windows)]
@@ -364,5 +573,5 @@ pub fn bind_listener(
     channel: Channel,
     library_id: &str,
 ) -> io::Result<Listener> {
-    Listener::bind(runtime_dir, channel, library_id)
+    Listener::bind_local(runtime_dir, channel, library_id)
 }

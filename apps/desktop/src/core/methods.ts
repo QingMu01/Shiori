@@ -118,6 +118,8 @@ export const CORE_METHODS = [
   "admin.transfer.import",
   "admin.transfer.finalize",
   "admin.transfer.status",
+  "admin.tenant.get",
+  "admin.tenant.set",
 ] as const;
 
 export type CoreMethod = (typeof CORE_METHODS)[number];

@@ -13767,6 +13767,8 @@ mod tests {
             started_at: now_rfc3339(),
             shutdown: Arc::new(Shutdown::default()),
             quota: QuotaTracker::default(),
+            data_listen: None,
+            admin_listen: None,
         };
         let now_text = now_rfc3339();
         let blocked_version_asset = "asset-blocked";

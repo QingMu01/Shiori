@@ -3444,6 +3444,8 @@ fn worker_recovers_jobs_retries_transient_failures_and_fixes_terminal_state() {
         started_at: shiori_core::time::now_rfc3339(),
         shutdown: Arc::new(Shutdown::default()),
         quota: Default::default(),
+        data_listen: None,
+        admin_listen: None,
     });
     let now = shiori_core::time::now_rfc3339();
     let retry_job = uuid::Uuid::new_v4().to_string();
@@ -4646,6 +4648,8 @@ fn committed_draft_survives_expiry_cleanup_and_job_recovers() {
         started_at: shiori_core::time::now_rfc3339(),
         shutdown: Arc::new(Shutdown::default()),
         quota: Default::default(),
+        data_listen: None,
+        admin_listen: None,
     });
     let admin_call = |method: &str, params: Value| -> Value {
         let line = serde_json::to_vec(&json!({

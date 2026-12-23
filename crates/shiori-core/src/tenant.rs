@@ -1,0 +1,176 @@
+//! Tenant ownership of a library (`admin.tenant.*`, contract §8.66).
+//!
+//! Each tenant owns dedicated libraries, Cores, runtime directories and
+//! backups; the Core only records the owning tenant id so the Hub can verify
+//! that a Core serves the tenant that registered it.
+
+use serde_json::Value;
+use shiori_api::{
+    ApiError, ErrorCode, IDEMPOTENCY_RETENTION_SECONDS, TenantGetResult, TenantSetParams,
+    TenantSetResult, TenantStatsResult,
+};
+
+use crate::db;
+use crate::dispatch::AuthContext;
+use crate::params;
+use crate::state::CoreState;
+use crate::store;
+use crate::time::{now_epoch, now_rfc3339};
+
+pub const TENANT_ID_SETTING: &str = "tenant_id";
+
+pub fn validate_tenant_id(raw: &str) -> Result<String, ApiError> {
+    let valid = !raw.is_empty()
+        && raw.chars().count() <= shiori_api::MAX_TENANT_ID_CHARS
+        && raw
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
+    if !valid {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "tenant_id must be 1-64 characters of A-Za-z0-9._-",
+        )
+        .with_detail("field", "tenant_id")
+        .with_detail("reason", "invalid_tenant_id"));
+    }
+    Ok(raw.to_string())
+}
+
+pub fn read_tenant_id(conn: &rusqlite::Connection) -> Result<Option<String>, ApiError> {
+    store::get_setting(conn, TENANT_ID_SETTING)
+}
+
+pub(crate) fn get(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
+    let result = get_inner(state, values);
+    (result, false)
+}
+
+fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
+    params::check_known_keys(values, &[], "tenant get params")?;
+    let conn = state.db.lock();
+    let tenant_id = read_tenant_id(&conn)?;
+    drop(conn);
+    let result = TenantGetResult { tenant_id };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("encode", error))
+}
+
+pub(crate) fn set(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match set_inner(state, auth, values, idempotency_key, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn set_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "admin.tenant.set";
+    params::check_known_keys(values, &["tenant_id"], "tenant set params")?;
+    let parsed: TenantSetParams = params::deserialize(values)?;
+    let tenant_id = validate_tenant_id(&parsed.tenant_id)?;
+
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let principal = auth.idempotency_principal();
+    let hash = store::params_hash(values);
+
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    if let Some(key) = idempotency_key
+        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+    {
+        db::map_db("transaction commit", tx.commit())?;
+        return Ok(replayed);
+    }
+    let previous = read_tenant_id(&tx)?;
+    let changed = previous.as_deref() != Some(tenant_id.as_str());
+    if changed {
+        store::set_setting(&tx, TENANT_ID_SETTING, &tenant_id)?;
+        store::insert_event(
+            &tx,
+            "tenant.changed",
+            &now_text,
+            &serde_json::json!({
+                "tenant_id": tenant_id,
+                "previous": previous,
+            }),
+        )
+        .map_err(|error| db::internal_error("event insert", error))?;
+        let resource = format!("tenant:{tenant_id}");
+        store::insert_audit(
+            &tx,
+            &auth.audit_record(
+                &now_text,
+                request_id,
+                METHOD,
+                Some(&resource),
+                "ok",
+                None,
+                serde_json::json!({
+                    "tenant_id": tenant_id,
+                    "previous": previous,
+                    "changed": true,
+                }),
+            ),
+        )
+        .map_err(|error| db::internal_error("audit insert", error))?;
+    }
+    let result = TenantSetResult { tenant_id, changed };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("result encode", error))?;
+    if let Some(key) = idempotency_key {
+        store::record_idempotency(
+            &tx,
+            &principal,
+            METHOD,
+            key,
+            &hash,
+            &value,
+            &now_text,
+            now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+        )?;
+    }
+    db::map_db("transaction commit", tx.commit())?;
+    Ok(value)
+}
+
+pub(crate) fn stats(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
+    let result = stats_inner(state, values);
+    (result, false)
+}
+
+fn stats_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
+    params::check_known_keys(values, &[], "tenant stats params")?;
+    let conn = state.db.lock();
+    let tenant_id = read_tenant_id(&conn)?;
+    let count = |table: &str| -> Result<u64, ApiError> {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        let value: i64 = db::map_db(
+            "tenant stats count",
+            conn.query_row(&sql, [], |row| row.get(0)),
+        )?;
+        Ok(value.max(0) as u64)
+    };
+    let result = TenantStatsResult {
+        library_id: state.library.library_id().to_string(),
+        tenant_id,
+        library_path: state.library.root().to_string_lossy().into_owned(),
+        runtime_dir: state.runtime_dir.to_string_lossy().into_owned(),
+        assets: count("assets")?,
+        jobs: count("jobs")?,
+        audit_events: count("audit_events")?,
+        events: count("events")?,
+    };
+    drop(conn);
+    serde_json::to_value(&result).map_err(|error| db::internal_error("encode", error))
+}

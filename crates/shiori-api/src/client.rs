@@ -77,28 +77,89 @@ pub enum Channel {
     Admin,
 }
 
+/// Default timeout for establishing a TCP Core connection. Request/response
+/// reads stay untimed because long-running admin commands can take minutes.
+pub const TCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[cfg(unix)]
-type Transport = std::os::unix::net::UnixStream;
+type LocalTransport = std::os::unix::net::UnixStream;
 
 #[cfg(windows)]
-type Transport = win::PipeStream;
+type LocalTransport = win::PipeStream;
+
+enum Transport {
+    Local(LocalTransport),
+    Tcp(std::net::TcpStream),
+}
+
+impl io::Read for Transport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Transport::Local(stream) => stream.read(buf),
+            Transport::Tcp(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl io::Write for Transport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Transport::Local(stream) => stream.write(buf),
+            Transport::Tcp(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Transport::Local(stream) => stream.flush(),
+            Transport::Tcp(stream) => stream.flush(),
+        }
+    }
+}
 
 impl ApiClient {
     pub fn connect_data(runtime_dir: &Path, token: impl Into<String>) -> Result<Self, ClientError> {
-        let transport = connect_transport(runtime_dir, Channel::Data)?;
+        let transport = Transport::Local(connect_transport(runtime_dir, Channel::Data)?);
         Ok(Self::from_parts(transport, token.into(), Channel::Data))
     }
 
     /// Data connection that sends no token; only `session.open` is allowed.
     pub fn connect_data_public(runtime_dir: &Path) -> Result<Self, ClientError> {
-        let transport = connect_transport(runtime_dir, Channel::Data)?;
+        let transport = Transport::Local(connect_transport(runtime_dir, Channel::Data)?);
         Ok(Self::from_parts(transport, String::new(), Channel::Data))
     }
 
     pub fn connect_admin(runtime_dir: &Path) -> Result<Self, ClientError> {
         let token = read_admin_token(runtime_dir)?;
-        let transport = connect_transport(runtime_dir, Channel::Admin)?;
+        let transport = Transport::Local(connect_transport(runtime_dir, Channel::Admin)?);
         Ok(Self::from_parts(transport, token, Channel::Admin))
+    }
+
+    /// Admin connection over a local endpoint with an explicit token.
+    pub fn connect_admin_with_token(
+        runtime_dir: &Path,
+        token: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let transport = Transport::Local(connect_transport(runtime_dir, Channel::Admin)?);
+        Ok(Self::from_parts(transport, token.into(), Channel::Admin))
+    }
+
+    /// Data TCP connection carrying a session token.
+    pub fn connect_data_tcp(addr: &str, token: impl Into<String>) -> Result<Self, ClientError> {
+        let transport = Transport::Tcp(connect_tcp(addr)?);
+        Ok(Self::from_parts(transport, token.into(), Channel::Data))
+    }
+
+    /// Data TCP connection that sends no token; only `session.open` is allowed.
+    pub fn connect_data_tcp_public(addr: &str) -> Result<Self, ClientError> {
+        let transport = Transport::Tcp(connect_tcp(addr)?);
+        Ok(Self::from_parts(transport, String::new(), Channel::Data))
+    }
+
+    /// Admin TCP connection with an explicit admin token.
+    pub fn connect_admin_tcp(addr: &str, token: impl Into<String>) -> Result<Self, ClientError> {
+        let transport = Transport::Tcp(connect_tcp(addr)?);
+        Ok(Self::from_parts(transport, token.into(), Channel::Admin))
     }
 
     fn from_parts(transport: Transport, token: String, channel: Channel) -> Self {
@@ -1180,11 +1241,27 @@ impl ApiClient {
     ) -> Result<TransferStatusResult, ClientError> {
         self.call("admin.transfer.status", params)
     }
+
+    pub fn admin_tenant_get(&mut self) -> Result<TenantGetResult, ClientError> {
+        self.call("admin.tenant.get", &EmptyParams {})
+    }
+
+    pub fn admin_tenant_set(
+        &mut self,
+        params: &TenantSetParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<TenantSetResult, ClientError> {
+        self.call_with_key("admin.tenant.set", params, idempotency_key)
+    }
+
+    pub fn admin_tenant_stats(&mut self) -> Result<TenantStatsResult, ClientError> {
+        self.call("admin.tenant.stats", &EmptyParams {})
+    }
 }
 
-fn read_admin_token(runtime_dir: &Path) -> Result<String, ClientError> {
-    let path = runtime_dir.join("admin.token");
-    let token = std::fs::read_to_string(&path)?;
+/// Reads and trims an admin token from an explicit file path.
+pub fn read_admin_token_file(path: &Path) -> Result<String, ClientError> {
+    let token = std::fs::read_to_string(path)?;
     let token = token.trim().to_string();
     if token.is_empty() {
         return Err(ClientError::Protocol(format!(
@@ -1195,8 +1272,75 @@ fn read_admin_token(runtime_dir: &Path) -> Result<String, ClientError> {
     Ok(token)
 }
 
+fn read_admin_token(runtime_dir: &Path) -> Result<String, ClientError> {
+    read_admin_token_file(&runtime_dir.join("admin.token"))
+}
+
+/// Path of the single-line TCP descriptor written by Core when a TCP listener
+/// is enabled for the channel.
+pub fn tcp_descriptor_path(runtime_dir: &Path, channel: Channel) -> std::path::PathBuf {
+    runtime_dir.join(match channel {
+        Channel::Data => "data.tcp",
+        Channel::Admin => "admin.tcp",
+    })
+}
+
+/// Reads the actual `ip:port` from a runtime TCP descriptor, or `None` when
+/// the descriptor does not exist.
+pub fn read_tcp_descriptor(
+    runtime_dir: &Path,
+    channel: Channel,
+) -> Result<Option<String>, ClientError> {
+    let path = tcp_descriptor_path(runtime_dir, channel);
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(ClientError::Io(error)),
+    };
+    let trimmed = contents.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) || trimmed.contains('\n') {
+        return Err(ClientError::Protocol(format!(
+            "TCP descriptor {} is malformed",
+            path.display()
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn connect_tcp(addr: &str) -> Result<std::net::TcpStream, ClientError> {
+    use std::net::ToSocketAddrs;
+    if addr.trim().is_empty() || addr.trim() != addr {
+        return Err(ClientError::Protocol(
+            "TCP address must not be empty or padded with whitespace".to_string(),
+        ));
+    }
+    let addresses = addr.to_socket_addrs().map_err(ClientError::Io)?;
+    let mut last_error: Option<io::Error> = None;
+    let mut any = false;
+    for socket_addr in addresses {
+        any = true;
+        match std::net::TcpStream::connect_timeout(&socket_addr, TCP_CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(ClientError::Io(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            if any {
+                "failed to connect to TCP address".to_string()
+            } else {
+                format!("TCP address `{addr}` resolved to no socket addresses")
+            },
+        )
+    })))
+}
+
 #[cfg(unix)]
-fn connect_transport(runtime_dir: &Path, channel: Channel) -> Result<Transport, ClientError> {
+fn connect_transport(runtime_dir: &Path, channel: Channel) -> Result<LocalTransport, ClientError> {
     let endpoint = match channel {
         Channel::Data => runtime_dir.join("data.sock"),
         Channel::Admin => runtime_dir.join("admin.sock"),
@@ -1205,7 +1349,7 @@ fn connect_transport(runtime_dir: &Path, channel: Channel) -> Result<Transport, 
 }
 
 #[cfg(windows)]
-fn connect_transport(runtime_dir: &Path, channel: Channel) -> Result<Transport, ClientError> {
+fn connect_transport(runtime_dir: &Path, channel: Channel) -> Result<LocalTransport, ClientError> {
     let descriptor = match channel {
         Channel::Data => runtime_dir.join("data.pipe"),
         Channel::Admin => runtime_dir.join("admin.pipe"),

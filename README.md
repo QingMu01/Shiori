@@ -14,6 +14,7 @@ Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版
 - **格式适配与内容定位**：PNG 之外的图集/引擎描述（Aseprite、TexturePacker、LibGDX、Spine、Godot、Unity）与文档/表格/字幕（文本、Markdown、CSV/TSV、SRT/WebVTT/ASS、HTML、SVG、PDF、ZIP）以文件包保存为不可变版本，解析为可重建的内容 profile 与带稳定定位符（页、段落、单元格、cue 时间、归档条目、HTML/SVG 静态元素）的内容单元；`content.*` 查询提供格式能力与外部工具版本、解析/预览状态、单元分页、字符范围读取与受控预览，HTML/SVG 只输出静态文本、不执行或返回脚本；搜索支持 `format_id`/`format_subtype` 过滤并返回 `content_locations` 多处定位，PDF/ZIP 缺外部工具时以 `tool_missing` 降级且源文件仍可读取与导出。
 - **时间媒体与 FFmpeg**：视频/音频容器以不可变文件包保存为 `timed_media`，由受控 `ffprobe`/`ffmpeg` 探测轨道、时间基、显示几何与逐帧时间戳；共享有理数采样计划驱动定时帧条/联络表预览、`timed_frames` 导出与序列帧另存（`frame_sequence` + FileRefs/FrameMap/Sequence/`derived_from`）；`media_index` 任务索引侧载/内嵌字幕与故事板帧，支持 OCR、转写与画面相似检索、受控 WAV 试听 `content.audition` 及起止时间定位（`timed_match`/`content_locations`）；工具缺失/损坏/纯音频/静音以 `tool_missing`/`no_video_track` 降级且源文件仍可读可导出。
 - **模型与骨骼动画**：3D glTF/GLB 与 OBJ/MTL、Spine 3.8/4.x 骨架+图集包与 Live2D model3 包以不可变文件包保存为 `model`，独立二进制模型包（`spine_skel`/`moc3`/`fbx`/`blend`）只做识别与头部报告；解析为可重建的模型摘要与 `model_*`/`spine_*`/`live2d_*` 内容单元，内置确定性渲染器（`shiori-model-raster`/`shiori-spine-collage`/`shiori-live2d-sheet`）提供多视图/皮肤/动作/贴图页预览，渲染器禁用时以 `shiori-texture-thumb` 降级并保留源文件可读可导出；搜索支持 `model_family`/`model_action`/`model_skin`/`model_expression`/`model_material`/`model_motion_group` 过滤与显式 facet，`content.*`/`previews.model` 可按版本复验换版、历史与导出包。
+- **远程部署与多租户**：每个租户使用专属库、Core、运行时与备份；Core 可选启用环回 TCP 数据/管理监听（实际地址写入运行时 `data.tcp`/`admin.tcp`，默认仅字面量环回，非环回须显式 `SHIORI_ALLOW_REMOTE_BIND=1` 且置于 TLS 终止代理或 SSH 隧道之后，Core 不内置 TLS），`admin.tenant.get/set` 记录库租户归属并由 Hub 校验/配额约束（`max_libraries`/`max_transfer_bytes`）。Hub 所有库、检索、路由与跨库移动操作按租户过滤，跨租户引用不可见/返回 `out_of_scope`；库注册可经 TCP 地址或运行时描述符与 env/文件/默认令牌来源连接，令牌值不落状态/日志/输出。`library failover` 在确认旧 Core 优雅停止并释放写权后验证新 Core 的库标识/租户/schema 并原子更新注册，支持备份恢复到新路径后的主机接管。
 - **多库与跨库移动**：每个素材库由独立权威 Core 拥有；独立协调器 `shiori-hub` 只保存库注册表、传输进度与协调审计并通过 Core API 工作。跨库检索由各库在自身权限与生命周期范围内召回，按库排名 RRF 合并（`weight/(60+rank)`，不比较不同模型空间的原始分数）、按 FileRef 内容指纹去重、使用绑定各库索引代次的分页游标，并在结果卡保留库归属以便预览/内容读取路由回原库；离线库在覆盖率中说明且不影响其他在线库。跨库移动采用自包含文件包与 export/import/finalize/status 回执：先校验摘要/Blob/引用并原子发布，目标库接收并校验后才将源资产移入回收站（保留版本与恢复），支持位置覆盖、目标冲突与 `source_changed` 保护，协调器 `plan/commit/resume` 在步骤间中断或状态未保存时按两端回执恢复。
 - **面向 AI 的检索**：结构化过滤、词法检索、文本与视觉向量、帧级索引和渐进式预览相结合；模型输出只进入可重建的派生层。
 - **模型切换与索引代次**：提供方声明外部、本地或混合部署及本地任务能力；切换查询使用的索引代次前可预演重建范围、提交固定目标批次、比较冻结样本并回滚到上一代或策略解析，权威资产与旧空间数据保留。
@@ -33,7 +34,7 @@ AI 客户端 ──MCP──> MCP 适配器 ─┐
 
 - **Core**：常驻权威进程，持有库目录、SQLite 目录、内容寻址 Blob、审计、任务与 outbox，并维护可重建的检索与预览派生数据。
 - **MCP 适配器**：独立进程，提供本机 stdio 与鉴权回环 HTTP 两种传输，按会话档位暴露只读、元数据写和内容写工具（当前 21 个，档位可见 13/15/21，含内容检查/试听/模型摘要与选择器 `inspect_content`、定时与模型预览 `get_previews`、时间参考 `find_similar`、权利读取 `get_rights`、搜索格式/模型过滤/facet 与 `content_locations`/时间定位提示）；可直接以素材库目录（`SHIORI_LIBRARY_DIR`/`--library`）为入口，由适配器按默认运行时（或显式提供的运行时覆盖）启动或复用独立 Core 并核验库身份；桌面端“连接 AI”向导生成的 stdio 配置在默认运行时只包含素材库目录与主体 ID（Core 使用自定义运行时则附带相同运行时覆盖），也可托管本地回环 HTTP MCP 服务并生成对应配置。
-- **CLI**：面向脚本与管理员的 Core 生命周期、库管理、检索、内容（含 `content formats/inspect/units/read-unit/preview/audition`、`preview timed`、`preview model`、`media index submit`、非 PNG/时间媒体/模型文件包导入/解析与转录分析）、权利与访问规则管理、交付、审批、模型分析/索引切换、多库协调（`shiori hub ...`）与运维命令入口。
+- **CLI**：面向脚本与管理员的 Core 生命周期、库管理、检索、内容（含 `content formats/inspect/units/read-unit/preview/audition`、`preview timed`、`preview model`、`media index submit`、非 PNG/时间媒体/模型文件包导入/解析与转录分析）、权利与访问规则管理、交付、审批、模型分析/索引切换、多库协调（`shiori hub library/search/asset/preview/content/transfer/tenant`）与运维命令入口。
 - **桌面 UI**：Tauri 2 桌面界面，围绕素材库、导入、智能体、待处理与设置五个视图支持普通用户流程；素材库页提供只读“多库”标签展示 Hub 已注册库的在线/离线、身份与 schema 状态，并可跨库检索并查看结果来源库、重复来源与覆盖说明（不提供库注册或跨库移动 UI）。桌面不直接访问数据库、Blob 或派生索引，只通过 Core API 与 Hub 协调器工作。
 
 ## 技术栈
@@ -103,6 +104,26 @@ shiori hub transfer list --json
 ```
 
 跨库检索在合并前由各库执行权限、生命周期和过滤；内容指纹去重只比较文件引用（角色/序号/哈希/大小），协调器不读取 Blob 字节。移动按 `export → import → finalize` 顺序执行，目标库验证包与引用后才移入回收站源资产；回执与审计保留在两端 Core 与协调器状态中，备份校验/恢复保留 `transfer_receipts`。MCP 工具面保持 21 个与档位 13/15/21（MCP 为单库绑定，不新增多库工具；多库由协调器 CLI/桌面只读多库视图提供）；库 schema 为 v22。桌面端“素材库 > 多库”使用同一 Hub 状态目录（`SHIORI_HUB_DIR` 或平台用户状态默认）展示已注册库并跨库检索；库注册与跨库移动仍使用 CLI。
+
+### 多租户、远程 TCP 与主机接管
+
+租户归属保存于各库设置（`admin.tenant.get/set/stats`）；Hub 默认租户为 `default`，CLI 以全局 `--tenant ID` 指定当前租户，所有库/检索/路由/转移操作按租户隔离。Core 保留本地 socket/pipe，同时可用 `--data-listen 127.0.0.1:0 --admin-listen 127.0.0.1:0` 启用环回 TCP，实际地址写入运行时目录 `data.tcp`/`admin.tcp`。非环回绑定需显式设置 `SHIORI_ALLOW_REMOTE_BIND=1`，且必须置于 TLS 终止代理或 SSH/受保护隧道之后；Core 不内置 TLS，不提供未认证远程入口。Hub 直连同样默认仅环回，非环回需 `SHIORI_ALLOW_REMOTE_HUB_CONNECT=1`。
+
+```bash
+# 用环回 TCP 启动 Core（运行时写入 data.tcp / admin.tcp）
+shiori --runtime-dir /run/user/1000/shiori/a core start   --library /data/lib-a --data-listen 127.0.0.1:0 --admin-listen 127.0.0.1:0 --json
+
+# 租户注册与配额；令牌来源可用 env 或文件，默认读取运行时 admin.token，令牌值不入状态/日志/输出
+SHIORI_A_ADMIN_TOKEN=$(cat /run/user/1000/shiori/a/admin.token) shiori --hub-dir /var/lib/shiori-hub --tenant alpha hub library add --alias library-a   --library /data/lib-a --runtime-dir /run/user/1000/shiori/a   --data-address 127.0.0.1:41001 --admin-address 127.0.0.1:41002   --admin-token-env SHIORI_A_ADMIN_TOKEN
+shiori --hub-dir /var/lib/shiori-hub --tenant alpha hub tenant get --json
+shiori --hub-dir /var/lib/shiori-hub --tenant alpha hub tenant set-quota   --max-libraries 4 --max-transfer-bytes 536870912
+shiori --hub-dir /var/lib/shiori-hub --tenant alpha hub search "query" --json
+
+# 备份恢复到新路径并启动新 Core 后接管（旧 Core 需释放写权；失败不改注册）
+shiori --hub-dir /var/lib/shiori-hub --tenant alpha hub library failover --alias library-a   --library /data/lib-a-restored --runtime-dir /run/user/1000/shiori/a-restored --json
+```
+
+隔离边界：目录、内容、索引、任务、输出、配额、事件、审计与备份按租户专属库/Core/运行时/备份隔离，禁止跨租户共享库目录、Blob 或 Core；模型提供方与出域策略按库（即按租户）独立配置。远程 UI/MCP 经本地运行时、受保护隧道或反向代理访问 Core，仍由 Core 校验会话、三档能力、ACL、字段策略与生命周期。
 
 ## 开发
 

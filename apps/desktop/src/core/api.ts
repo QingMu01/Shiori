@@ -318,4 +318,9 @@ export const api = {
     call("admin.transfer.finalize", params, key),
   adminTransferStatus: (params: Params): Promise<Params> =>
     call("admin.transfer.status", params),
+
+  adminTenantGet: (params: Params = {}): Promise<Params> =>
+    call("admin.tenant.get", params),
+  adminTenantSet: (params: Params, key?: string): Promise<Params> =>
+    call("admin.tenant.set", params, key),
 };

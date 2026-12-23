@@ -550,6 +550,8 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "admin.access.rule.list"
             | "admin.transfer.preflight"
             | "admin.transfer.status"
+            | "admin.tenant.get"
+            | "admin.tenant.stats"
     )
 }
 
@@ -723,6 +725,11 @@ fn dispatch_authenticated(
             crate::transfer::finalize(state, auth, params_value, idempotency_key, request_id)
         }
         "admin.transfer.status" => crate::transfer::status(state, params_value),
+        "admin.tenant.get" => crate::tenant::get(state, params_value),
+        "admin.tenant.set" => {
+            crate::tenant::set(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.tenant.stats" => crate::tenant::stats(state, params_value),
         "assets.import.plan" => {
             crate::import::plan(state, auth, params_value, idempotency_key, request_id)
         }

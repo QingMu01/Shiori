@@ -73,6 +73,7 @@ pub(crate) fn hub_status_at(hub_dir: &Path) -> Result<HubStatusResult, ApiError>
     let libraries = state
         .libraries
         .iter()
+        .filter(|record| record.tenant_id_or_default() == hub.tenant_id())
         .map(|record| {
             let probe = probe_library_record(record);
             HubLibraryView {
@@ -181,9 +182,14 @@ mod tests {
             library_id: "lib-alpha".to_string(),
             library_dir: "/nonexistent/library".to_string(),
             runtime_dir: "/nonexistent/runtime".to_string(),
+            tenant_id: "default".to_string(),
             name: Some("Alpha".to_string()),
             weight: 1.5,
             added_at: "2026-12-24T00:00:00Z".to_string(),
+            data_address: None,
+            admin_address: None,
+            admin_token_env: None,
+            admin_token_file: None,
         });
         push_audit(&mut state, "test", json!({}));
         hub.save_state(&mut state).expect("save hub state");
