@@ -10,9 +10,10 @@ use base64::Engine as _;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use shiori_api::{
-    ApiError, CandidateItemState, ErrorCode, FindSimilarGranularity, FindSimilarParams,
+    ApiError, AssetClass, CandidateItemState, ErrorCode, FindSimilarGranularity, FindSimilarParams,
     FindSimilarResult, HitReason, HitReasonKind, LifecycleState, RetrievalCoverage, RetrievalInfo,
     RetrievalMode, SearchCard, SearchFilters, SimilarReferenceInfo, SimilarReferenceMatch,
+    TimedHitBasis, TimedMatch, TimedTrackKind, TimedTrackView,
 };
 
 use crate::analysis;
@@ -63,6 +64,8 @@ struct FindSimilarAssetReference {
     version_id: Option<String>,
     sequence_name: Option<String>,
     frame_key: Option<String>,
+    track_id: Option<String>,
+    time_ms: Option<u64>,
 }
 
 fn parse_params(values: &Value) -> Result<ParsedSimilar, ApiError> {
@@ -99,7 +102,8 @@ fn parse_params(values: &Value) -> Result<ParsedSimilar, ApiError> {
             continue;
         }
         match key.as_str() {
-            "asset_id" | "version_id" | "sequence_name" | "frame_key" | "candidate_set_id" => {
+            "asset_id" | "version_id" | "sequence_name" | "frame_key" | "candidate_set_id"
+            | "track_id" => {
                 let Some(text) = value.as_str() else {
                     return Err(invalid_reference(&format!(
                         "reference.{key} must be a string"
@@ -110,6 +114,13 @@ fn parse_params(values: &Value) -> Result<ParsedSimilar, ApiError> {
                         "reference.{key} must not be empty"
                     )));
                 }
+            }
+            "time_ms" => {
+                let Some(_) = value.as_u64() else {
+                    return Err(invalid_reference(
+                        "reference.time_ms must be a non-negative integer",
+                    ));
+                };
             }
             "index" => {
                 let Some(index) = value.as_u64() else {
@@ -156,12 +167,17 @@ fn parse_params(values: &Value) -> Result<ParsedSimilar, ApiError> {
         if reference.frame_key.as_deref().is_some_and(str::is_empty) {
             return Err(invalid_reference("frame_key must not be empty"));
         }
+        if reference.track_id.as_deref().is_some_and(str::is_empty) {
+            return Err(invalid_reference("track_id must not be empty"));
+        }
         (
             Some(FindSimilarAssetReference {
                 asset_id,
                 version_id: reference.version_id.clone(),
                 sequence_name: reference.sequence_name.clone(),
                 frame_key: reference.frame_key.clone(),
+                track_id: reference.track_id.clone(),
+                time_ms: reference.time_ms,
             }),
             None,
         )
@@ -169,9 +185,11 @@ fn parse_params(values: &Value) -> Result<ParsedSimilar, ApiError> {
         if reference.version_id.is_some()
             || reference.sequence_name.is_some()
             || reference.frame_key.is_some()
+            || reference.track_id.is_some()
+            || reference.time_ms.is_some()
         {
             return Err(invalid_reference(
-                "candidate reference must not include asset or frame fields",
+                "candidate reference must not include asset, track or frame fields",
             ));
         }
         let set_id = reference
@@ -245,6 +263,8 @@ fn cursor_binding(parsed: &ParsedSimilar, access_generation: u64) -> Value {
             "version_id": asset.version_id,
             "sequence_name": asset.sequence_name,
             "frame_key": asset.frame_key,
+            "track_id": asset.track_id,
+            "time_ms": asset.time_ms,
         }),
         (_, Some(candidate)) => json!({
             "candidate_set_id": candidate.candidate_set_id,
@@ -326,10 +346,16 @@ fn decode_cursor(library_id: &str, cursor: &str, binding: &Value) -> Result<u64,
 // Reference resolution
 // ---------------------------------------------------------------------------
 
+struct ReferenceFrame {
+    /// Public frame key exposed in reference metadata.
+    display_key: String,
+    vector: Vec<f32>,
+    sequence: Option<String>,
+}
+
 struct ResolvedReference {
     info: SimilarReferenceInfo,
-    /// Frame key, current visual vector, sequence context.
-    frames: Vec<(String, Vec<f32>, Option<String>)>,
+    frames: Vec<ReferenceFrame>,
     primary_blob: Option<String>,
 }
 
@@ -380,9 +406,15 @@ fn resolve_reference(
     visual_identity: Option<&analysis::ProviderIdentity>,
     scope: &crate::access::AccessScope,
 ) -> Result<ResolvedReference, ApiError> {
-    let (asset_id, version_id, sequence_name, frame_key, candidate_info) = if let Some(reference) =
-        &parsed.reference_asset
-    {
+    let (
+        asset_id,
+        version_id,
+        sequence_name,
+        frame_key,
+        reference_track_id,
+        reference_time_ms,
+        candidate_info,
+    ) = if let Some(reference) = &parsed.reference_asset {
         let Some(asset) = assets::load_asset(conn, &reference.asset_id)? else {
             return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
         };
@@ -404,6 +436,8 @@ fn resolve_reference(
             version_id,
             reference.sequence_name.clone(),
             reference.frame_key.clone(),
+            reference.track_id.clone(),
+            reference.time_ms,
             None,
         )
     } else if let Some(reference) = &parsed.reference_candidate {
@@ -440,6 +474,8 @@ fn resolve_reference(
             item.version_id.clone(),
             item.sequence_name.clone(),
             item.frame_key.clone(),
+            None,
+            None,
             Some((
                 reference.candidate_set_id.clone(),
                 reference.index,
@@ -458,49 +494,172 @@ fn resolve_reference(
     let version = assets::load_version(conn, &version_id)?
         .filter(|version| version.asset_id == asset_id)
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
-    if let Some(sequence_name) = &sequence_name
-        && search::sequence_by_name(&version, sequence_name).is_none()
-    {
-        return Err(not_found_reason("sequence_not_found"));
-    }
-    let frame_keys: Vec<String> = if let Some(frame_key) = &frame_key {
-        let Some(frame) = version
-            .frame_map
-            .frames
-            .iter()
-            .find(|frame| &frame.key == frame_key)
-        else {
-            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
-        };
-        if frame.empty {
+    let asset_row = assets::load_asset(conn, &asset_id)?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
+    let timed = asset_row.asset_class == AssetClass::TimedMedia;
+    let mut timed_track_id: Option<String> = None;
+    let mut timed_time_ms: Option<u64> = None;
+    let mut timed_start_ms: Option<u64> = None;
+    let mut timed_end_ms: Option<u64> = None;
+    let mut timed_video_frames: Vec<(String, crate::timed::StoredMediaFrame, TimedTrackView)> =
+        Vec::new();
+    let frame_keys: Vec<String> = if timed {
+        if reference_sequence_name(sequence_name.as_deref()) {
             return Err(invalid(
-                "empty frames cannot be used as a similarity reference",
-                "reference.frame_key",
-                "empty_frame",
+                "timed media references do not support sequence_name",
+                "reference.sequence_name",
+                "invalid_reference",
             ));
         }
-        vec![frame_key.clone()]
-    } else if let Some(sequence_name) = &sequence_name {
-        let sequence = search::sequence_by_name(&version, sequence_name)
-            .ok_or_else(|| not_found_reason("sequence_not_found"))?;
-        let mut seen = std::collections::HashSet::new();
-        let mut keys = Vec::new();
-        for key in &sequence.frames {
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            if let Some(frame) = search::frame_lookup(&version, key)
-                && !frame.empty
+        let tracks = crate::timed::load_timed_tracks(conn, &version_id)?;
+        let Some(track) = (match &reference_track_id {
+            Some(track_id) => tracks.iter().find(|track| &track.track_id == track_id),
+            None => tracks
+                .iter()
+                .find(|track| track.kind == shiori_api::TimedTrackKind::Video),
+        }) else {
+            return Err(not_found_reason("track_not_found"));
+        };
+        if track.kind != shiori_api::TimedTrackKind::Video {
+            return Err(invalid(
+                "timed reference track must be a video track",
+                "reference.track_id",
+                "track_not_video",
+            ));
+        }
+        let frames = crate::timed::load_media_frames(conn, &version_id, &track.track_id)?;
+        if frames.is_empty() {
+            return Err(conflict_reason(
+                "visual_index_missing",
+                "timed reference has no probed video frames",
+            )
+            .with_detail("hint", "probe the timed media version and retry")
+            .with_detail("asset_id", asset_id.clone())
+            .with_detail("version_id", version_id.clone()));
+        }
+        let index = crate::timed::TimedFrameIndex::new(track, &frames);
+        let selected_keys: Vec<String> = if let Some(frame_key) = &frame_key {
+            let Some(frame) = frames.iter().find(|frame| &frame.frame_key == frame_key) else {
+                return Err(not_found_reason("frame_missing"));
+            };
+            let Some((start_ms, end_ms)) = index.range_for(frame) else {
+                return Err(not_found_reason("frame_missing"));
+            };
+            timed_time_ms = Some(start_ms);
+            timed_start_ms = Some(start_ms);
+            timed_end_ms = Some(end_ms);
+            vec![frame_key.clone()]
+        } else if let Some(time_ms) = reference_time_ms {
+            let Some(frame) = index.at_time(time_ms) else {
+                return Err(not_found_reason("frame_missing"));
+            };
+            let Some((start_ms, end_ms)) = index.range_for(frame) else {
+                return Err(not_found_reason("frame_missing"));
+            };
+            if let Some(duration_ms) = index.effective_duration_ms(track)
+                && time_ms >= duration_ms
             {
-                keys.push(key.clone());
+                return Err(invalid(
+                    "reference.time_ms is outside the video track",
+                    "reference.time_ms",
+                    "out_of_range",
+                ));
+            }
+            timed_time_ms = Some(time_ms);
+            timed_start_ms = Some(start_ms);
+            timed_end_ms = Some(end_ms);
+            vec![frame.frame_key.clone()]
+        } else {
+            let sampled: Vec<String> = analysis::applicable_timed_frames(conn, &version_id)?
+                .into_iter()
+                .filter(|timed| timed.track.track_id == track.track_id)
+                .map(|timed| timed.frame.frame_key)
+                .collect();
+            if sampled.is_empty() {
+                frames
+                    .iter()
+                    .take(1)
+                    .map(|frame| frame.frame_key.clone())
+                    .collect()
+            } else {
+                sampled
+            }
+        };
+        if let Some(first_key) = selected_keys.first() {
+            timed_track_id = Some(track.track_id.clone());
+            if let Some(frame) = frames.iter().find(|frame| &frame.frame_key == first_key)
+                && let Some((start_ms, end_ms)) = index.range_for(frame)
+                && timed_start_ms.is_none()
+            {
+                timed_start_ms = Some(start_ms);
+                timed_end_ms = Some(end_ms);
             }
         }
-        keys
+        for key in &selected_keys {
+            if let Some(frame) = frames.iter().find(|frame| &frame.frame_key == key) {
+                timed_video_frames.push((key.clone(), frame.clone(), track.clone()));
+            }
+        }
+        selected_keys
     } else {
-        analysis::applicable_frames(&version)
-            .into_iter()
-            .map(|frame| frame.key)
-            .collect()
+        if reference_track_id.is_some() {
+            return Err(invalid(
+                "reference.track_id is only supported for timed media",
+                "reference.track_id",
+                "unsupported_asset_class",
+            ));
+        }
+        if reference_time_ms.is_some() {
+            return Err(invalid(
+                "reference.time_ms is only supported for timed media",
+                "reference.time_ms",
+                "unsupported_asset_class",
+            ));
+        }
+        if let Some(sequence_name) = &sequence_name
+            && search::sequence_by_name(&version, sequence_name).is_none()
+        {
+            return Err(not_found_reason("sequence_not_found"));
+        }
+        if let Some(frame_key) = &frame_key {
+            let Some(frame) = version
+                .frame_map
+                .frames
+                .iter()
+                .find(|frame| &frame.key == frame_key)
+            else {
+                return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+            };
+            if frame.empty {
+                return Err(invalid(
+                    "empty frames cannot be used as a similarity reference",
+                    "reference.frame_key",
+                    "empty_frame",
+                ));
+            }
+            vec![frame_key.clone()]
+        } else if let Some(sequence_name) = &sequence_name {
+            let sequence = search::sequence_by_name(&version, sequence_name)
+                .ok_or_else(|| not_found_reason("sequence_not_found"))?;
+            let mut seen = std::collections::HashSet::new();
+            let mut keys = Vec::new();
+            for key in &sequence.frames {
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                if let Some(frame) = search::frame_lookup(&version, key)
+                    && !frame.empty
+                {
+                    keys.push(key.clone());
+                }
+            }
+            keys
+        } else {
+            analysis::applicable_frames(&version)
+                .into_iter()
+                .map(|frame| frame.key)
+                .collect()
+        }
     };
     let Some(identity) = visual_identity else {
         return Err(conflict_reason(
@@ -512,23 +671,51 @@ fn resolve_reference(
             "configure an enabled visual embedding provider with indexed vectors first",
         ));
     };
-    let mut frames = Vec::new();
-    for key in &frame_keys {
-        let Some(frame) = search::frame_lookup(&version, key) else {
-            continue;
-        };
-        let digest = analysis::visual_digest_for(&version, frame, identity)?;
-        if let Some(vector) = search::load_current_vector(
-            conn,
-            "visual_embedding",
-            &asset_id,
-            &version_id,
-            key,
-            &digest,
-            identity,
-        )? {
-            let sequence = sequence_for_frame(&version, key);
-            frames.push((key.clone(), vector, sequence));
+    let mut frames: Vec<ReferenceFrame> = Vec::new();
+    if timed {
+        for (key, frame, track) in &timed_video_frames {
+            let search_key = analysis::timed_analysis_frame_key(&track.track_id, key);
+            let digest =
+                analysis::timed_frame_digest_for(&version.version_id, track, frame, identity);
+            if let Some(vector) = search::load_current_vector(
+                conn,
+                "visual_embedding",
+                &asset_id,
+                &version_id,
+                &search_key,
+                &digest,
+                identity,
+            )? {
+                let _ = search_key;
+                frames.push(ReferenceFrame {
+                    display_key: key.to_string(),
+                    vector,
+                    sequence: None,
+                });
+            }
+        }
+    } else {
+        for key in &frame_keys {
+            let Some(frame) = search::frame_lookup(&version, key) else {
+                continue;
+            };
+            let digest = analysis::visual_digest_for(&version, frame, identity)?;
+            if let Some(vector) = search::load_current_vector(
+                conn,
+                "visual_embedding",
+                &asset_id,
+                &version_id,
+                key,
+                &digest,
+                identity,
+            )? {
+                let sequence = sequence_for_frame(&version, key);
+                frames.push(ReferenceFrame {
+                    display_key: key.clone(),
+                    vector,
+                    sequence,
+                });
+            }
         }
     }
     if frames.is_empty() {
@@ -543,10 +730,17 @@ fn resolve_reference(
         .with_detail("asset_id", asset_id.clone())
         .with_detail("version_id", version_id.clone()));
     }
-    let frame_names: Vec<String> = frames.iter().map(|(key, _, _)| key.clone()).collect();
-    let reference_sequence = match &frame_key {
-        Some(key) => reference_sequence_for(&version, key, sequence_name.as_deref()),
-        None => sequence_name.clone(),
+    let frame_names: Vec<String> = frames
+        .iter()
+        .map(|frame| frame.display_key.clone())
+        .collect();
+    let reference_sequence = if timed {
+        None
+    } else {
+        match &frame_key {
+            Some(key) => reference_sequence_for(&version, key, sequence_name.as_deref()),
+            None => sequence_name.clone(),
+        }
     };
     let primary_blob = primary_blob_sha(&version);
     let (candidate_set_id, candidate_index, candidate_state, state_reason, hint) =
@@ -556,13 +750,26 @@ fn resolve_reference(
             }
             None => (None, None, None, None, None),
         };
+    let selected_frame_key = if timed {
+        if frame_key.is_some() || reference_time_ms.is_some() || frame_keys.len() == 1 {
+            frame_names.first().cloned()
+        } else {
+            None
+        }
+    } else {
+        frame_key.clone()
+    };
     Ok(ResolvedReference {
         info: SimilarReferenceInfo {
             asset_id: asset_id.clone(),
             version_id: version_id.clone(),
             frames: frame_names,
-            frame_key: frame_key.clone(),
+            frame_key: selected_frame_key,
             sequence: reference_sequence,
+            track_id: timed_track_id,
+            time_ms: timed_time_ms.or(timed_start_ms),
+            start_ms: timed_start_ms,
+            end_ms: timed_end_ms,
             candidate_set_id,
             candidate_index,
             candidate_state,
@@ -574,6 +781,10 @@ fn resolve_reference(
     })
 }
 
+fn reference_sequence_name(value: Option<&str>) -> bool {
+    value.is_some()
+}
+
 // ---------------------------------------------------------------------------
 // Card construction helpers
 // ---------------------------------------------------------------------------
@@ -581,9 +792,27 @@ fn resolve_reference(
 fn frame_info_for(candidate: &Candidate, frame_key: &str) -> Option<SequenceFrameInfo> {
     if let Some(info) = search::candidate_frames(candidate, None)
         .into_iter()
-        .find(|info| info.frame_key == frame_key)
+        .find(|info| info.search_key() == frame_key || info.frame_key == frame_key)
     {
         return Some(info);
+    }
+    if let Some((position, timed)) = candidate
+        .timed_frames
+        .iter()
+        .enumerate()
+        .find(|(_, timed)| timed.analysis_key() == frame_key || timed.frame_key == frame_key)
+    {
+        return Some(SequenceFrameInfo {
+            frame_key: timed.frame_key.clone(),
+            track_id: Some(timed.track_id.clone()),
+            timed: Some(timed.clone()),
+            sequence: None,
+            order: position,
+            frame_index: timed.decode_index,
+            frame_label: position as u32 + 1,
+            time_ms: Some(timed.start_ms as f64),
+            height: timed.height,
+        });
     }
     let version = &candidate.version;
     let frame = search::frame_lookup(version, frame_key)?;
@@ -596,6 +825,8 @@ fn frame_info_for(candidate: &Candidate, frame_key: &str) -> Option<SequenceFram
         .unwrap_or(frame.index as usize);
     Some(SequenceFrameInfo {
         frame_key: frame_key.to_string(),
+        track_id: None,
+        timed: None,
         sequence: sequence_name,
         order: position,
         frame_index: frame.index,
@@ -607,6 +838,8 @@ fn frame_info_for(candidate: &Candidate, frame_key: &str) -> Option<SequenceFram
 
 struct SimilarAssetHit {
     scored: ScoredAsset,
+    /// Internal candidate frame key used for timed match lookup.
+    candidate_search_key: String,
     reference_frame_key: String,
     reference_sequence: Option<String>,
     similarity: f64,
@@ -619,6 +852,29 @@ struct SimilarFrameHit {
     reference_frame_key: String,
     reference_sequence: Option<String>,
     reasons: Vec<HitReason>,
+}
+
+fn timed_match_for_frame(
+    candidate: &Candidate,
+    frame_key: &str,
+    similarity: f64,
+) -> Option<TimedMatch> {
+    let timed = candidate
+        .timed_frames
+        .iter()
+        .find(|frame| frame.analysis_key() == frame_key || frame.frame_key == frame_key)?;
+    Some(TimedMatch {
+        track_id: timed.track_id.clone(),
+        track_kind: TimedTrackKind::Video,
+        start_ms: timed.start_ms,
+        end_ms: timed.end_ms,
+        hit_basis: TimedHitBasis::Similar,
+        frame_key: Some(timed.frame_key.clone()),
+        source_pts_ticks: Some(timed.source_pts_ticks),
+        time_base: Some(timed.time_base),
+        unit_id: None,
+        similarity: Some(similarity),
+    })
 }
 
 fn similar_reference_match(
@@ -773,8 +1029,9 @@ fn compute_similar(
             let mut best: Option<(f64, String, String, Option<String>)> = None;
             for (frame_key, vector) in &candidate.visual_vectors {
                 let mut frame_best: Option<(f64, &str, Option<&str>)> = None;
-                for (reference_key, reference_vector, reference_sequence) in &reference.frames {
-                    let Some(similarity) = search::cosine_similarity(vector, reference_vector)
+                for reference_frame in &reference.frames {
+                    let Some(similarity) =
+                        search::cosine_similarity(vector, &reference_frame.vector)
                     else {
                         dimension_mismatch_skipped = dimension_mismatch_skipped.saturating_add(1);
                         continue;
@@ -786,8 +1043,8 @@ fn compute_similar(
                     {
                         frame_best = Some((
                             similarity,
-                            reference_key.as_str(),
-                            reference_sequence.as_deref(),
+                            reference_frame.display_key.as_str(),
+                            reference_frame.sequence.as_deref(),
                         ));
                     }
                 }
@@ -804,12 +1061,16 @@ fn compute_similar(
                     ));
                 }
             }
-            let Some((similarity, candidate_frame_key, reference_frame_key, reference_sequence)) =
+            let Some((similarity, candidate_search_key, reference_frame_key, reference_sequence)) =
                 best
             else {
                 continue;
             };
-            let info = frame_info_for(candidate, &candidate_frame_key);
+            let info = frame_info_for(candidate, &candidate_search_key);
+            let matched_frame_key = info
+                .as_ref()
+                .map(|info| info.frame_key.clone())
+                .unwrap_or_else(|| candidate_search_key.clone());
             let mut reasons = vec![similar_reason(reference, &reference_frame_key, similarity)];
             reasons.extend(filter_reasons);
             asset_hits.push(SimilarAssetHit {
@@ -821,25 +1082,33 @@ fn compute_similar(
                     lexical_score: 0,
                     vector_similarity: Some(similarity),
                     matched_sequence: info.as_ref().and_then(|info| info.sequence.clone()),
-                    matched_frame_key: Some(candidate_frame_key),
+                    matched_frame_key: Some(matched_frame_key),
                     reasons,
                     content_locations: None,
+                    timed_matches: Vec::new(),
                 },
+                candidate_search_key,
                 reference_frame_key,
                 reference_sequence,
                 similarity,
             });
         } else {
             for (frame_key, vector) in &candidate.visual_vectors {
-                let Some(frame) = search::frame_lookup(&candidate.version, frame_key) else {
-                    continue;
-                };
-                if frame.empty {
-                    continue;
+                let is_timed_frame = candidate.timed_frames.iter().any(|timed| {
+                    timed.analysis_key() == *frame_key || timed.frame_key == *frame_key
+                });
+                if !is_timed_frame {
+                    let Some(frame) = search::frame_lookup(&candidate.version, frame_key) else {
+                        continue;
+                    };
+                    if frame.empty {
+                        continue;
+                    }
                 }
                 let mut best: Option<(f64, &str, Option<&str>)> = None;
-                for (reference_key, reference_vector, reference_sequence) in &reference.frames {
-                    let Some(similarity) = search::cosine_similarity(vector, reference_vector)
+                for reference_frame in &reference.frames {
+                    let Some(similarity) =
+                        search::cosine_similarity(vector, &reference_frame.vector)
                     else {
                         dimension_mismatch_skipped = dimension_mismatch_skipped.saturating_add(1);
                         continue;
@@ -851,8 +1120,8 @@ fn compute_similar(
                     {
                         best = Some((
                             similarity,
-                            reference_key.as_str(),
-                            reference_sequence.as_deref(),
+                            reference_frame.display_key.as_str(),
+                            reference_frame.sequence.as_deref(),
                         ));
                     }
                 }
@@ -943,6 +1212,24 @@ fn compute_similar(
                     hit.reference_sequence.as_deref(),
                     hit.similarity,
                 ));
+                if let Some(timed) =
+                    timed_match_for_frame(candidate, &hit.candidate_search_key, hit.similarity)
+                {
+                    let frame_key = timed.frame_key.clone().unwrap_or_default();
+                    work.card.reasons.push(search::hit_reason(
+                        HitReasonKind::Similar,
+                        format!(
+                            "timed:{}@{}..{}",
+                            timed.track_id, timed.start_ms, timed.end_ms
+                        ),
+                        format!(
+                            "timed similar frame {} at {}..{} ms (similarity {:.4})",
+                            frame_key, timed.start_ms, timed.end_ms, hit.similarity
+                        ),
+                    ));
+                    work.card.timed_match = Some(timed.clone());
+                    work.card.timed_matches = vec![timed];
+                }
                 cards.push(work);
             }
             (total, start, end, cards)
@@ -957,7 +1244,7 @@ fn compute_similar(
                             .asset_id
                             .cmp(&snapshot.candidates[right.candidate_index].asset_id)
                     })
-                    .then_with(|| left.frame.frame_key.cmp(&right.frame.frame_key))
+                    .then_with(|| left.frame.search_key().cmp(&right.frame.search_key()))
             });
             let total = frame_hits.len();
             if offset > total as u64 || (offset == total as u64 && offset > 0) {
@@ -981,6 +1268,23 @@ fn compute_similar(
                     hit.reference_sequence.as_deref(),
                     hit.similarity,
                 ));
+                if let Some(timed) =
+                    timed_match_for_frame(candidate, &hit.frame.search_key(), hit.similarity)
+                {
+                    work.card.reasons.push(search::hit_reason(
+                        HitReasonKind::Similar,
+                        format!(
+                            "timed:{}@{}..{}",
+                            timed.track_id, timed.start_ms, timed.end_ms
+                        ),
+                        format!(
+                            "timed similar frame {} at {}..{} ms (similarity {:.4})",
+                            hit.frame.frame_key, timed.start_ms, timed.end_ms, hit.similarity
+                        ),
+                    ));
+                    work.card.timed_match = Some(timed.clone());
+                    work.card.timed_matches = vec![timed];
+                }
                 cards.push(work);
             }
             (total, start, end, cards)

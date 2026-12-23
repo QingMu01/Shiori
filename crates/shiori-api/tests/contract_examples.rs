@@ -194,7 +194,7 @@ fn admin_session_and_server_dtos() {
         "api_version": "1",
         "server_version": "0.1.0",
         "library_id": "018f4c2a-0000-7000-8000-0000000000ff",
-        "library_schema_version": 18,
+        "library_schema_version": 20,
         "started_at": "2026-12-17T10:00:00Z",
         "index_generation": 7,
         "derived_paused": false,
@@ -211,7 +211,7 @@ fn admin_session_and_server_dtos() {
             "api_version": "1",
             "server_version": "0.1.0",
             "library_id": "018f4c2a-0000-7000-8000-0000000000ff",
-            "library_schema_version": 18,
+            "library_schema_version": 20,
             "started_at": "2026-12-17T10:00:00Z",
             "index_generation": 0,
             "derived_paused": false,
@@ -3029,6 +3029,9 @@ fn content_format_profile_units_preview_dtos_roundtrip() {
         file_role: FileRole::Primary,
         ordinal: 0,
         relative_path: Some("docs/data.csv".to_string()),
+        track_id: None,
+        start_ms: None,
+        end_ms: None,
     };
     let card = SearchCard {
         asset_id: "018f4c2a-0000-7000-8000-000000000001".to_string(),
@@ -3078,6 +3081,8 @@ fn content_format_profile_units_preview_dtos_roundtrip() {
         inline_preview: None,
         similar_reference: None,
         content_locations: Some(vec![location.clone()]),
+        timed_match: None,
+        timed_matches: vec![],
     };
     let card_json = serde_json::to_value(&card).unwrap();
     assert_eq!(
@@ -3107,6 +3112,7 @@ fn content_format_profile_units_preview_dtos_roundtrip() {
         }],
         cues: vec![],
         entries: vec![],
+        timed: None,
         truncated: false,
         warnings: vec![],
         capability: ContentCapabilityView {

@@ -17,9 +17,10 @@ use shiori_api::{
     FacetValueType, FacetsListResult, FileRole, FrameStructureMode, FrameView, HitReason,
     HitReasonKind, InlinePreview, LifecycleState, MAX_SEARCH_LIMIT, MetadataFields,
     PreviewBackground, PreviewKind, PreviewManifest, PreviewRef, ProcessingState, ProcessingStatus,
-    RetrievalCoverage, RetrievalInfo, RetrievalMode, RightsField, RightsReviewStatus, RightsStatus,
-    SearchCard, SearchFacts, SearchFilters, SearchInterpretation, SearchParams, SearchResult,
-    SearchResultLevel, SequenceView, SoftIntent, TaskKind,
+    Rational, RetrievalCoverage, RetrievalInfo, RetrievalMode, RightsField, RightsReviewStatus,
+    RightsStatus, SearchCard, SearchFacts, SearchFilters, SearchInterpretation, SearchParams,
+    SearchResult, SearchResultLevel, SequenceView, SoftIntent, TaskKind, TimedHitBasis, TimedMatch,
+    TimedTrackKind,
 };
 
 use crate::access::AccessScope;
@@ -148,6 +149,40 @@ pub(crate) struct LexicalDoc {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct TimedSearchFrame {
+    pub(crate) track_id: String,
+    pub(crate) frame_key: String,
+    pub(crate) decode_index: u32,
+    pub(crate) start_ms: u64,
+    pub(crate) end_ms: u64,
+    pub(crate) source_pts_ticks: i64,
+    pub(crate) time_base: Rational,
+    pub(crate) height: u32,
+}
+
+impl TimedSearchFrame {
+    pub(crate) fn analysis_key(&self) -> String {
+        analysis::timed_analysis_frame_key(&self.track_id, &self.frame_key)
+    }
+}
+
+fn ocr_entry_key(entry: &analysis::OcrTextEntry) -> String {
+    match entry.track_id.as_deref() {
+        Some(track_id) => analysis::timed_analysis_frame_key(track_id, &entry.frame_key),
+        None => entry.frame_key.clone(),
+    }
+}
+
+fn public_frame_key(candidate: &Candidate, internal_key: &str) -> String {
+    candidate
+        .timed_frames
+        .iter()
+        .find(|frame| frame.analysis_key() == internal_key)
+        .map(|frame| frame.frame_key.clone())
+        .unwrap_or_else(|| internal_key.to_string())
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct Candidate {
     pub(crate) asset_id: String,
     pub(crate) asset_class: AssetClass,
@@ -160,6 +195,7 @@ pub(crate) struct Candidate {
     pub(crate) derived: Option<DerivedFeatures>,
     pub(crate) text_vector: Option<Vec<f32>>,
     pub(crate) visual_vectors: Vec<(String, Vec<f32>)>,
+    pub(crate) timed_frames: Vec<TimedSearchFrame>,
     pub(crate) placement_path: String,
     pub(crate) format_id: Option<String>,
     pub(crate) format_subtype: Option<String>,
@@ -413,6 +449,11 @@ fn ocr_doc_json(entries: &[analysis::OcrTextEntry]) -> Result<String, ApiError> 
                 "region": entry.region,
                 "text": entry.text,
             });
+            if let Some(track_id) = &entry.track_id
+                && let Some(target) = object.as_object_mut()
+            {
+                target.insert("track_id".to_string(), json!(track_id));
+            }
             if let Some(confidence) = entry.confidence
                 && let Some(target) = object.as_object_mut()
             {
@@ -781,7 +822,53 @@ pub(crate) fn load_snapshot_with_overrides(
             text_vector_indexed += 1;
         }
         let mut visual_vectors = Vec::new();
-        if let Some(identity) = &providers.visual {
+        let mut timed_frames = Vec::new();
+        if asset.asset_class == AssetClass::TimedMedia {
+            let analysis_frames = analysis::applicable_timed_frames(conn, &version.version_id)?;
+            let mut seen_keys = HashSet::new();
+            for timed in &analysis_frames {
+                let analysis_key = timed.analysis_key();
+                if !seen_keys.insert(analysis_key) {
+                    continue;
+                }
+                timed_frames.push(TimedSearchFrame {
+                    track_id: timed.track.track_id.clone(),
+                    frame_key: timed.frame.frame_key.clone(),
+                    decode_index: timed.frame.decode_index,
+                    start_ms: timed.start_ms,
+                    end_ms: timed.end_ms,
+                    source_pts_ticks: timed.frame.source_pts_ticks,
+                    time_base: timed.track.time_base,
+                    height: timed
+                        .frame
+                        .display_height
+                        .or(timed.frame.height)
+                        .unwrap_or(0),
+                });
+            }
+            if let Some(identity) = &providers.visual {
+                for timed in &analysis_frames {
+                    let digest = analysis::timed_frame_digest_for(
+                        &version.version_id,
+                        &timed.track,
+                        &timed.frame,
+                        identity,
+                    );
+                    if let Some(vector) = load_current_vector(
+                        conn,
+                        "visual_embedding",
+                        asset_id,
+                        &version.version_id,
+                        &timed.analysis_key(),
+                        &digest,
+                        identity,
+                    )? {
+                        visual_vectors.push((timed.analysis_key(), vector));
+                    }
+                }
+                visual_vectors.dedup_by(|left, right| left.0 == right.0);
+            }
+        } else if let Some(identity) = &providers.visual {
             for frame in analysis::applicable_frames(&version) {
                 let digest = analysis::visual_digest_for(&version, &frame, identity)?;
                 if let Some(vector) = load_current_vector(
@@ -815,6 +902,7 @@ pub(crate) fn load_snapshot_with_overrides(
             derived: derived_features,
             text_vector,
             visual_vectors,
+            timed_frames,
             rights: rights_state,
             readable_fields: None,
         });
@@ -896,8 +984,12 @@ pub(crate) fn apply_access_to_snapshot(
         let filename = candidate.doc.filename.clone();
         let mut doc = build_lexical_doc(filename, &candidate.metadata, &aliases);
         // Document/bundle content text is part of the readable resource, not
-        // an optional metadata field; field-scoped deny rules do not hide it.
+        // an optional metadata field; OCR frame units follow the `ocr` field
+        // gate while subtitles and transcripts stay with the resource.
         doc.content = original_content;
+        if !readable.contains("ocr") {
+            doc.content.retain(|unit| unit.kind != "ocr_frame");
+        }
         if readable.contains("machine_suggestions") {
             doc = apply_semantic_to_doc(doc, candidate.semantic.as_ref());
         } else {
@@ -2026,6 +2118,7 @@ struct LexicalHit {
     ocr_by_frame: HashMap<String, OcrHit>,
     best_ocr_frame: Option<String>,
     content_locations: Vec<shiori_api::ContentLocation>,
+    timed_matches: Vec<TimedMatch>,
 }
 
 fn evaluate_lexical(
@@ -2191,7 +2284,7 @@ fn evaluate_lexical(
         let needles = &ocr_matched[ocr_index];
         let entry = &doc.ocr[ocr_index];
         let region = entry.region;
-        let frame = hit.ocr_by_frame.entry(entry.frame_key.clone()).or_default();
+        let frame = hit.ocr_by_frame.entry(ocr_entry_key(entry)).or_default();
         frame.score += ocr_scores[ocr_index];
         if frame.reasons.len() >= 32 {
             continue;
@@ -2237,6 +2330,19 @@ fn evaluate_lexical(
             &entry.text,
             needles.first().map(String::as_str).unwrap_or(""),
         );
+        let timed_track_id = entry.track_id.clone().or_else(|| {
+            entry
+                .locator
+                .get("track_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        let timed_start = entry
+            .start_ms
+            .or_else(|| entry.locator.get("start_ms").and_then(Value::as_u64));
+        let timed_end = entry
+            .end_ms
+            .or_else(|| entry.locator.get("end_ms").and_then(Value::as_u64));
         hit.content_locations.push(shiori_api::ContentLocation {
             unit_id: entry.unit_id.clone(),
             kind: entry.kind.clone(),
@@ -2246,7 +2352,45 @@ fn evaluate_lexical(
             file_role: entry.file_role,
             ordinal: entry.ordinal,
             relative_path: entry.relative_path.clone(),
+            track_id: timed_track_id.clone(),
+            start_ms: timed_start,
+            end_ms: timed_end,
         });
+        if let (Some(track_id), Some(start_ms), Some(end_ms)) =
+            (timed_track_id, timed_start, timed_end)
+        {
+            let basis = match entry.kind.as_str() {
+                "subtitle_cue" => Some((TimedHitBasis::Subtitle, TimedTrackKind::Subtitle)),
+                "transcript_segment" => Some((TimedHitBasis::Transcript, TimedTrackKind::Audio)),
+                "ocr_frame" => Some((TimedHitBasis::Ocr, TimedTrackKind::Video)),
+                _ => None,
+            };
+            if let Some((hit_basis, track_kind)) = basis {
+                let frame_key = entry
+                    .locator
+                    .get("frame_key")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if !hit
+                    .timed_matches
+                    .iter()
+                    .any(|existing| existing.unit_id.as_deref() == Some(entry.unit_id.as_str()))
+                {
+                    hit.timed_matches.push(TimedMatch {
+                        track_id,
+                        track_kind,
+                        start_ms,
+                        end_ms,
+                        hit_basis,
+                        frame_key,
+                        source_pts_ticks: None,
+                        time_base: None,
+                        unit_id: Some(entry.unit_id.clone()),
+                        similarity: None,
+                    });
+                }
+            }
+        }
         if hit.shared_reasons.len() < 32 {
             hit.shared_reasons.push(HitReason {
                 kind: HitReasonKind::Content,
@@ -2284,6 +2428,8 @@ fn locator_summary(locator: &Value) -> String {
         "index",
         "start_ms",
         "end_ms",
+        "track_id",
+        "frame_key",
         "path",
         "tag",
         "entry_index",
@@ -4904,12 +5050,23 @@ struct FilterMatch {
 #[derive(Debug, Clone)]
 pub(crate) struct SequenceFrameInfo {
     pub(crate) frame_key: String,
+    pub(crate) track_id: Option<String>,
+    pub(crate) timed: Option<TimedSearchFrame>,
     pub(crate) sequence: Option<String>,
     pub(crate) order: usize,
     pub(crate) frame_index: u32,
     pub(crate) frame_label: u32,
     pub(crate) time_ms: Option<f64>,
     pub(crate) height: u32,
+}
+
+impl SequenceFrameInfo {
+    pub(crate) fn search_key(&self) -> String {
+        match self.track_id.as_deref() {
+            Some(track_id) => analysis::timed_analysis_frame_key(track_id, &self.frame_key),
+            None => self.frame_key.clone(),
+        }
+    }
 }
 
 pub(crate) struct ScoredAsset {
@@ -4923,6 +5080,7 @@ pub(crate) struct ScoredAsset {
     pub(crate) matched_frame_key: Option<String>,
     pub(crate) reasons: Vec<HitReason>,
     pub(crate) content_locations: Option<Vec<shiori_api::ContentLocation>>,
+    pub(crate) timed_matches: Vec<TimedMatch>,
 }
 
 struct ScoredFrame {
@@ -5138,7 +5296,7 @@ fn candidate_frame_key_set(
 ) -> HashSet<String> {
     candidate_frames(candidate, matched_sequence)
         .into_iter()
-        .map(|frame| frame.frame_key)
+        .map(|frame| frame.search_key())
         .collect()
 }
 
@@ -5146,6 +5304,27 @@ pub(crate) fn candidate_frames(
     candidate: &Candidate,
     matched_sequence: Option<&str>,
 ) -> Vec<SequenceFrameInfo> {
+    if candidate.asset_class == AssetClass::TimedMedia {
+        let mut frames = Vec::new();
+        let mut seen = HashSet::new();
+        for (position, timed) in candidate.timed_frames.iter().enumerate() {
+            if !seen.insert(timed.analysis_key()) {
+                continue;
+            }
+            frames.push(SequenceFrameInfo {
+                frame_key: timed.frame_key.clone(),
+                track_id: Some(timed.track_id.clone()),
+                timed: Some(timed.clone()),
+                sequence: None,
+                order: position,
+                frame_index: timed.decode_index,
+                frame_label: position as u32 + 1,
+                time_ms: Some(timed.start_ms as f64),
+                height: timed.height,
+            });
+        }
+        return frames;
+    }
     let version = &candidate.version;
     let sequence = matched_sequence
         .and_then(|name| sequence_by_name(version, name))
@@ -5173,6 +5352,8 @@ pub(crate) fn candidate_frames(
             }
             frames.push(SequenceFrameInfo {
                 frame_key: frame.key.clone(),
+                track_id: None,
+                timed: None,
                 sequence: Some(sequence.name.clone()),
                 order: position,
                 frame_index: frame.index,
@@ -5188,6 +5369,8 @@ pub(crate) fn candidate_frames(
             }
             frames.push(SequenceFrameInfo {
                 frame_key: frame.key.clone(),
+                track_id: None,
+                timed: None,
                 sequence: None,
                 order: position,
                 frame_index: frame.index,
@@ -5840,6 +6023,8 @@ pub(crate) fn build_asset_card(
         inline_preview: None,
         similar_reference: None,
         content_locations: None,
+        timed_match: None,
+        timed_matches: Vec::new(),
     };
     CardWork {
         candidate_index,
@@ -5891,6 +6076,8 @@ pub(crate) fn build_frame_card(
         inline_preview: None,
         similar_reference: None,
         content_locations: None,
+        timed_match: None,
+        timed_matches: Vec::new(),
     };
     CardWork {
         candidate_index,
@@ -5904,7 +6091,7 @@ const MULTIMODAL_WEIGHT: f64 = 0.006;
 
 struct ShortlistEntry<'a> {
     candidate: &'a Candidate,
-    frame_key: &'a str,
+    frame_key: String,
     score: &'a mut f64,
     reasons: &'a mut Vec<HitReason>,
 }
@@ -5933,7 +6120,7 @@ fn rerank_shortlist(
         .map(|item| analysis::RerankFrame {
             version: &item.candidate.version,
             metadata_revision: item.candidate.metadata_revision,
-            key: item.frame_key,
+            key: &item.frame_key,
         })
         .collect();
     calls.rerank_attempted = true;
@@ -6297,15 +6484,17 @@ fn search_snapshot(
                     frame_hits.into_iter().take(route_top_k).enumerate()
                 {
                     visual_used = true;
+                    let display_key =
+                        public_frame_key(&snapshot.candidates[candidate_index], &frame_key);
                     visual_asset_ranks.insert(candidate_index, position + 1);
                     visual_asset_best.insert(candidate_index, (frame_key.clone(), similarity));
                     visual_asset_reasons.insert(
                         candidate_index,
                         hit_reason(
                             HitReasonKind::VisualVector,
-                            format!("frame:{frame_key}"),
+                            format!("frame:{display_key}"),
                             format!(
-                                "visual embedding similarity {:.4} on frame {frame_key}",
+                                "visual embedding similarity {:.4} on frame {display_key}",
                                 similarity
                             ),
                         ),
@@ -6464,19 +6653,27 @@ fn search_snapshot(
                 }
                 Some(representative.clone())
             } else {
-                frames.first().map(|frame| frame.frame_key.clone())
+                frames.first().map(|frame| frame.search_key())
             };
-            let chosen_frame_info = chosen_frame
-                .as_deref()
-                .and_then(|key| frames.iter().find(|frame| frame.frame_key == key));
-            let derived_frame = chosen_frame.as_deref().and_then(|key| {
-                candidate
-                    .derived
-                    .as_ref()?
-                    .frames
+            let chosen_frame_info = chosen_frame.as_deref().and_then(|key| {
+                frames
                     .iter()
-                    .find(|frame| frame.frame_key == key)
+                    .find(|frame| frame.search_key() == key || frame.frame_key == key)
             });
+            let matched_frame_key = chosen_frame_info
+                .map(|frame| frame.frame_key.clone())
+                .or(chosen_frame.clone());
+            let derived_frame = chosen_frame_info
+                .map(|frame| frame.frame_key.as_str())
+                .or(chosen_frame.as_deref())
+                .and_then(|key| {
+                    candidate
+                        .derived
+                        .as_ref()?
+                        .frames
+                        .iter()
+                        .find(|frame| frame.frame_key == key)
+                });
             let frame_colors: &[String] = derived_frame
                 .map(|frame| frame.dominant_colors.as_slice())
                 .or_else(|| {
@@ -6575,6 +6772,44 @@ fn search_snapshot(
                 (Some(left), Some(right)) => Some(left.max(right)),
                 (left, right) => left.or(right),
             };
+            let mut timed_matches = lexical
+                .map(|hit| hit.timed_matches.clone())
+                .unwrap_or_default();
+            if let Some((frame_key, similarity)) = visual_asset_best.get(&index)
+                && let Some(timed_frame) = candidate
+                    .timed_frames
+                    .iter()
+                    .find(|frame| &frame.analysis_key() == frame_key)
+                && !timed_matches.iter().any(|existing| {
+                    existing.hit_basis == TimedHitBasis::FrameVisual
+                        && existing.track_id == timed_frame.track_id
+                        && existing.frame_key.as_deref() == Some(timed_frame.frame_key.as_str())
+                })
+            {
+                timed_matches.push(TimedMatch {
+                    track_id: timed_frame.track_id.clone(),
+                    track_kind: TimedTrackKind::Video,
+                    start_ms: timed_frame.start_ms,
+                    end_ms: timed_frame.end_ms,
+                    hit_basis: TimedHitBasis::FrameVisual,
+                    frame_key: Some(timed_frame.frame_key.clone()),
+                    source_pts_ticks: Some(timed_frame.source_pts_ticks),
+                    time_base: Some(timed_frame.time_base),
+                    unit_id: None,
+                    similarity: Some(*similarity),
+                });
+                reasons.push(hit_reason(
+                    HitReasonKind::VisualVector,
+                    format!(
+                        "timed:{}@{}..{}",
+                        timed_frame.track_id, timed_frame.start_ms, timed_frame.end_ms
+                    ),
+                    format!(
+                        "timed visual frame {} matches {}..{} ms (similarity {:.4})",
+                        timed_frame.frame_key, timed_frame.start_ms, timed_frame.end_ms, similarity
+                    ),
+                ));
+            }
             scored_assets.push(ScoredAsset {
                 candidate_index: index,
                 final_score,
@@ -6583,11 +6818,12 @@ fn search_snapshot(
                 lexical_score,
                 vector_similarity,
                 matched_sequence,
-                matched_frame_key: chosen_frame,
+                matched_frame_key,
                 reasons,
                 content_locations: lexical
                     .filter(|hit| !hit.content_locations.is_empty())
                     .map(|hit| hit.content_locations.clone()),
+                timed_matches,
             });
         }
         if structured_search {
@@ -6630,12 +6866,13 @@ fn search_snapshot(
                 .and_then(|stage| resolve_stage_target(candidate, stage, &frames));
             let lexical = lex_hits.get(&index);
             for frame in &frames {
-                let ocr = lexical.and_then(|hit| hit.ocr_by_frame.get(&frame.frame_key));
+                let frame_key = frame.search_key();
+                let ocr = lexical.and_then(|hit| hit.ocr_by_frame.get(&frame_key));
                 let lexical_score =
                     lexical.map_or(0, |hit| hit.shared_score) + ocr.map_or(0, |hit| hit.score);
                 let has_route = lexical_score > 0
                     || text_ranks.contains_key(&index)
-                    || visual_frame_ranks.contains_key(&(index, frame.frame_key.clone()))
+                    || visual_frame_ranks.contains_key(&(index, frame_key.clone()))
                     || soft_routes.contains_key(&index);
                 if !structured_search && !has_route {
                     continue;
@@ -6649,7 +6886,7 @@ fn search_snapshot(
                 if let Some(rank) = text_ranks.get(&index) {
                     fused += 1.0 / (RRF_K + *rank as f64);
                 }
-                if let Some(rank) = visual_frame_ranks.get(&(index, frame.frame_key.clone())) {
+                if let Some(rank) = visual_frame_ranks.get(&(index, frame_key.clone())) {
                     fused += 1.0 / (RRF_K + *rank as f64);
                 }
                 let mut reasons = Vec::new();
@@ -6665,9 +6902,7 @@ fn search_snapshot(
                 if let Some(soft_reasons) = soft_routes.get(&index) {
                     reasons.extend(soft_reasons.clone());
                 }
-                let visual_sim = visual_frame_sims
-                    .get(&(index, frame.frame_key.clone()))
-                    .copied();
+                let visual_sim = visual_frame_sims.get(&(index, frame_key.clone())).copied();
                 if let Some(similarity) = visual_sim {
                     reasons.push(hit_reason(
                         HitReasonKind::VisualVector,
@@ -6811,12 +7046,17 @@ fn search_snapshot(
                         .cmp(&snapshot.candidates[right.candidate_index].asset_id)
                 })
                 .then_with(|| left.frame.order.cmp(&right.frame.order))
-                .then_with(|| left.frame.frame_key.cmp(&right.frame.frame_key))
+                .then_with(|| left.frame.search_key().cmp(&right.frame.search_key()))
         });
         let mut kept: Vec<ScoredFrame> = Vec::new();
-        let mut kept_positions: HashMap<(usize, Option<String>), Vec<usize>> = HashMap::new();
+        let mut kept_positions: HashMap<(usize, Option<String>, Option<String>), Vec<usize>> =
+            HashMap::new();
         for scored in scored_frames {
-            let key = (scored.candidate_index, scored.frame.sequence.clone());
+            let key = (
+                scored.candidate_index,
+                scored.frame.sequence.clone(),
+                scored.frame.track_id.clone(),
+            );
             let positions = kept_positions.entry(key).or_default();
             let position = scored.frame.order;
             if positions
@@ -6834,7 +7074,7 @@ fn search_snapshot(
         (
             snapshot.candidates[scored.candidate_index].asset_id.clone(),
             scored.frame.order as u64,
-            scored.frame.frame_key.clone(),
+            scored.frame.search_key(),
         )
     };
     if keyset_mode && result_level == SearchResultLevel::Frame {
@@ -6851,12 +7091,25 @@ fn search_snapshot(
                 .take(RERANK_LIMIT)
                 .filter_map(|hit| {
                     let candidate = &snapshot.candidates[hit.candidate_index];
-                    let key = hit.matched_frame_key.as_deref()?;
-                    if !visual_asset_ranks.contains_key(&hit.candidate_index)
-                        || !candidate
-                            .visual_vectors
-                            .iter()
-                            .any(|(frame, _)| frame == key)
+                    if !visual_asset_ranks.contains_key(&hit.candidate_index) {
+                        return None;
+                    }
+                    let key = if candidate.asset_class == AssetClass::TimedMedia {
+                        visual_asset_best
+                            .get(&hit.candidate_index)
+                            .map(|(frame_key, _)| frame_key.clone())
+                            .or_else(|| hit.matched_frame_key.clone())?
+                    } else {
+                        hit.matched_frame_key.clone().or_else(|| {
+                            visual_asset_best
+                                .get(&hit.candidate_index)
+                                .map(|(frame_key, _)| frame_key.clone())
+                        })?
+                    };
+                    if !candidate
+                        .visual_vectors
+                        .iter()
+                        .any(|(frame, _)| frame == &key)
                     {
                         return None;
                     }
@@ -6873,12 +7126,11 @@ fn search_snapshot(
                 .iter_mut()
                 .take(RERANK_LIMIT)
                 .filter(|hit| {
-                    visual_frame_ranks
-                        .contains_key(&(hit.candidate_index, hit.frame.frame_key.clone()))
+                    visual_frame_ranks.contains_key(&(hit.candidate_index, hit.frame.search_key()))
                 })
                 .map(|hit| ShortlistEntry {
                     candidate: &snapshot.candidates[hit.candidate_index],
-                    frame_key: &hit.frame.frame_key,
+                    frame_key: hit.frame.search_key(),
                     score: &mut hit.final_score,
                     reasons: &mut hit.reasons,
                 })
@@ -6987,11 +7239,12 @@ fn search_snapshot(
             let mut prefix = Vec::with_capacity(count);
             for hit in scored_assets.iter().take(count) {
                 let version = &snapshot.candidates[hit.candidate_index].version;
-                prefix.push((&version.version_id, None));
+                prefix.push((version.version_id.clone(), Option::<String>::None));
             }
             for hit in scored_frames.iter().take(count) {
                 let version = &snapshot.candidates[hit.candidate_index].version;
-                prefix.push((&version.version_id, Some(&hit.frame.frame_key)));
+                let frame_key = hit.frame.search_key();
+                prefix.push((version.version_id.clone(), Some(frame_key)));
             }
             sha256_hex(store::canonical_json(&json!(prefix)))
         };
@@ -7040,19 +7293,53 @@ fn search_snapshot(
                 derived_paused,
             );
             work.card.content_locations = scored.content_locations.clone();
+            work.card.timed_match = scored.timed_matches.first().cloned();
+            work.card.timed_matches = scored.timed_matches.clone();
             cards.push(work);
             top_lexical_score = top_lexical_score.max(scored.lexical_score);
         }
     } else {
         for scored in &scored_frames[start..end] {
             let candidate = &snapshot.candidates[scored.candidate_index];
-            cards.push(build_frame_card(
+            let mut work = build_frame_card(
                 candidate,
                 scored.candidate_index,
                 &scored.frame,
                 scored.reasons.clone(),
                 derived_paused,
-            ));
+            );
+            if let Some(timed) = &scored.frame.timed {
+                let ocr_reason = scored.reasons.iter().any(|reason| {
+                    reason.field.starts_with("ocr:")
+                        || (reason.kind == HitReasonKind::Content
+                            && candidate.doc.content.iter().any(|unit| {
+                                unit.kind == "ocr_frame"
+                                    && unit.track_id.as_deref() == Some(timed.track_id.as_str())
+                                    && unit.locator.get("frame_key").and_then(Value::as_str)
+                                        == Some(timed.frame_key.as_str())
+                            }))
+                });
+                let basis = if ocr_reason {
+                    TimedHitBasis::Ocr
+                } else {
+                    TimedHitBasis::FrameVisual
+                };
+                let timed_match = TimedMatch {
+                    track_id: timed.track_id.clone(),
+                    track_kind: TimedTrackKind::Video,
+                    start_ms: timed.start_ms,
+                    end_ms: timed.end_ms,
+                    hit_basis: basis,
+                    frame_key: Some(timed.frame_key.clone()),
+                    source_pts_ticks: Some(timed.source_pts_ticks),
+                    time_base: Some(timed.time_base),
+                    unit_id: None,
+                    similarity: scored.vector_similarity,
+                };
+                work.card.timed_match = Some(timed_match.clone());
+                work.card.timed_matches = vec![timed_match];
+            }
+            cards.push(work);
             top_lexical_score = top_lexical_score.max(scored.lexical_score);
         }
     }

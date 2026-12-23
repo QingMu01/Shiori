@@ -1056,7 +1056,14 @@ fn tools_surface_21_and_inspect_schema() {
             assert_eq!(inspect["inputSchema"]["required"], json!(["action"]));
             assert_eq!(
                 inspect["inputSchema"]["properties"]["action"]["enum"],
-                json!(["formats", "inspect", "units", "read_unit", "preview"])
+                json!([
+                    "formats",
+                    "inspect",
+                    "units",
+                    "read_unit",
+                    "preview",
+                    "audition"
+                ])
             );
             assert_eq!(inspect["inputSchema"]["additionalProperties"], json!(false));
             let search = tools

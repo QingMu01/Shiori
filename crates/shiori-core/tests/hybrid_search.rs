@@ -5619,6 +5619,9 @@ fn schema_v8_to_v9_upgrade_backfills_v2_derived_stats_and_rebuilds_documents() {
              DELETE FROM settings WHERE key = 'access_generation';
              DROP TABLE IF EXISTS content_units;
              DROP TABLE IF EXISTS content_profiles;
+             DROP TABLE IF EXISTS media_frames;
+             DROP TABLE IF EXISTS timed_tracks;
+             DROP TABLE IF EXISTS media_checkpoints;
              CREATE TABLE assets_downgraded AS SELECT * FROM assets;
              CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
              DROP TABLE assets;
@@ -5632,8 +5635,10 @@ fn schema_v8_to_v9_upgrade_backfills_v2_derived_stats_and_rebuilds_documents() {
 ",
         )
         .expect("drop post-v8 schema additions");
-        db.execute("DELETE FROM schema_migrations WHERE version >= 9", [])
-            .expect("downgrade schema marker");
+        db.execute_batch(
+            "DELETE FROM analysis_policies WHERE task_kind = 'transcription'; DELETE FROM schema_migrations WHERE version >= 9",
+        )
+        .expect("downgrade schema marker");
     }
     let meta_path = workspace.library.join("library.json");
     let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();

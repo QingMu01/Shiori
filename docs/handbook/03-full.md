@@ -79,6 +79,8 @@ flowchart TD
 
 **验收**　用包含两处相似画面和两段同词对白的短片，分别从画面、字幕和声音检索。验证定位、试听、导出时间范围和源版本一致。替换视频后核对新旧片段的来源，另测纯音频、静音视频、可变帧率及转写失败。
 
+> 阶段 5.2 已落地 Core/API 与库 schema v20（5.2A 时间媒体导入/轨道探测/共享采样计划/定时预览/导出/另存，5.2B `media_index` 检查点任务、字幕/转写/OCR/画面相似检索、`content.audition` 与 `admin.media_index.submit`）、MCP 工具面保持 21 与档位 13/15/21（`inspect_content` 试听与时间线、`get_previews` 定时预览、`export_assets` `timed_frames`、`find_similar` 时间参考、`search_assets` 时间定位、`get_job` 媒体索引摘要）、CLI `content audition`/`preview timed`/`media index submit`/`analysis` 转录支持与 timed 导出/另存透传及桌面白名单/薄包装同步（未新增时间媒体 UI）。实现语义见设计书 §13–§14 与 Core API §8.61–§8.63；合成火花视频 `[3.200, 3.700)`@24Hz 12 帧预览/导出/另存、字幕/转写/OCR/画面相似检索、媒体索引检查点/取消/重启与工具缺失/纯音频/静音/VFR/转写失败降级证据见[阶段 5.2 实测验收记录](./04-acceptance.md#阶段-52-实测验收记录2026-12-24)。模型/骨骼动画（5.3）与后续 6.x 能力仍待实现。
+
 ### 从火花视频交付序列帧
 
 用一段逐帧带有时间标记的合成视频，验证从搜索命中到游戏工程取得 PNG 序列的全过程。

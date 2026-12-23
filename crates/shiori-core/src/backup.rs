@@ -77,6 +77,75 @@ const SCHEMA_V18_COLUMNS: &[(&str, &str)] = &[
     ("content_units", "created_at"),
     ("search_documents", "content_json"),
 ];
+const SCHEMA_V19_TABLES: [&str; 3] = ["timed_tracks", "media_frames", "media_checkpoints"];
+const SCHEMA_V20_TABLES: [&str; 1] = ["media_index_state"];
+const SCHEMA_V20_COLUMNS: &[(&str, &str)] = &[
+    ("media_index_state", "version_id"),
+    ("media_index_state", "asset_id"),
+    ("media_index_state", "source_digest"),
+    ("media_index_state", "status"),
+    ("media_index_state", "statistics_json"),
+    ("media_index_state", "warnings_json"),
+    ("media_index_state", "tools_json"),
+    ("media_index_state", "job_id"),
+    ("media_index_state", "updated_at"),
+];
+const SCHEMA_V19_COLUMNS: &[(&str, &str)] = &[
+    ("timed_tracks", "version_id"),
+    ("timed_tracks", "track_id"),
+    ("timed_tracks", "stream_index"),
+    ("timed_tracks", "kind"),
+    ("timed_tracks", "codec"),
+    ("timed_tracks", "codec_tag"),
+    ("timed_tracks", "time_base_num"),
+    ("timed_tracks", "time_base_den"),
+    ("timed_tracks", "start_pts"),
+    ("timed_tracks", "duration_pts"),
+    ("timed_tracks", "duration_ms"),
+    ("timed_tracks", "frame_rate_num"),
+    ("timed_tracks", "frame_rate_den"),
+    ("timed_tracks", "width"),
+    ("timed_tracks", "height"),
+    ("timed_tracks", "sar_num"),
+    ("timed_tracks", "sar_den"),
+    ("timed_tracks", "rotation"),
+    ("timed_tracks", "display_width"),
+    ("timed_tracks", "display_height"),
+    ("timed_tracks", "language"),
+    ("timed_tracks", "metadata_json"),
+    ("timed_tracks", "created_at"),
+    ("media_frames", "version_id"),
+    ("media_frames", "track_id"),
+    ("media_frames", "frame_key"),
+    ("media_frames", "decode_index"),
+    ("media_frames", "source_pts_ticks"),
+    ("media_frames", "duration_ticks"),
+    ("media_frames", "keyframe"),
+    ("media_frames", "sample_roles_json"),
+    ("media_frames", "width"),
+    ("media_frames", "height"),
+    ("media_frames", "display_width"),
+    ("media_frames", "display_height"),
+    ("media_frames", "rotation"),
+    ("media_frames", "sar_num"),
+    ("media_frames", "sar_den"),
+    ("media_frames", "pixel_sha256"),
+    ("media_frames", "png_cache_key"),
+    ("media_frames", "created_at"),
+    ("media_checkpoints", "checkpoint_key"),
+    ("media_checkpoints", "version_id"),
+    ("media_checkpoints", "track_id"),
+    ("media_checkpoints", "stage"),
+    ("media_checkpoints", "range_start_ms"),
+    ("media_checkpoints", "range_end_ms"),
+    ("media_checkpoints", "status"),
+    ("media_checkpoints", "cursor_json"),
+    ("media_checkpoints", "output_digest"),
+    ("media_checkpoints", "updated_at"),
+    ("content_units", "track_id"),
+    ("content_units", "start_ms"),
+    ("content_units", "end_ms"),
+];
 const SCHEMA_V18_ASSET_CLASSES: [&str; 7] = [
     "static_image",
     "frame_sequence",
@@ -2316,6 +2385,84 @@ fn inspect_catalog(
         }
     }
 
+    if db_schema.is_some_and(|version| version >= 20) {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_v20: Vec<&'static str> = SCHEMA_V20_TABLES
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        let missing_v20_columns: Vec<String> = SCHEMA_V20_COLUMNS
+            .iter()
+            .filter(|(table, column)| !column_exists(table, column))
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        let transcription_policy: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM analysis_policies WHERE task_kind = 'transcription'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let mut missing_parts: Vec<String> = Vec::new();
+        missing_parts.extend(missing_v20.iter().map(|name| (*name).to_string()));
+        missing_parts.extend(missing_v20_columns);
+        if transcription_policy == 0 {
+            missing_parts.push("analysis_policies.transcription".to_string());
+        }
+        if !missing_parts.is_empty() {
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(format!(
+                    "catalog is missing required schema v20 tables/columns: {}",
+                    missing_parts.join(", ")
+                )),
+            );
+        }
+    }
+
+    if db_schema.is_some_and(|version| version >= 19) {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_v19: Vec<&'static str> = SCHEMA_V19_TABLES
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        let missing_columns: Vec<String> = SCHEMA_V19_COLUMNS
+            .iter()
+            .filter(|(table, column)| !column_exists(table, column))
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        if !missing_v19.is_empty() || !missing_columns.is_empty() {
+            let mut missing_parts: Vec<String> = Vec::new();
+            missing_parts.extend(missing_v19.iter().map(|name| (*name).to_string()));
+            missing_parts.extend(missing_columns);
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(format!(
+                    "catalog is missing required schema v19 tables/columns: {}",
+                    missing_parts.join(", ")
+                )),
+            );
+        }
+    }
+
     if let Some(manifest) = manifest
         && (missing.is_empty() || !legacy_v1)
     {
@@ -3281,6 +3428,10 @@ fn apply_restore_postprocessing(
         "candidate_sets",
         "content_units",
         "content_profiles",
+        "media_frames",
+        "timed_tracks",
+        "media_checkpoints",
+        "media_index_state",
     ] {
         db::map_db(
             "restore clear table",
@@ -3653,6 +3804,82 @@ fn validate_restored_catalog(
                     detail: format!("staged catalog is missing required asset class `{class_id}`"),
                 });
             }
+        }
+    }
+
+    if schema >= 19 {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_tables: Vec<&'static str> = SCHEMA_V19_TABLES
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        let missing_columns: Vec<String> = SCHEMA_V19_COLUMNS
+            .iter()
+            .filter(|(table, column)| !column_exists(table, column))
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        if !missing_tables.is_empty() || !missing_columns.is_empty() {
+            let mut missing_parts: Vec<String> = Vec::new();
+            missing_parts.extend(missing_tables.iter().map(|name| (*name).to_string()));
+            missing_parts.extend(missing_columns);
+            return Err(ValidationFailure {
+                code: "catalog_integrity_failed",
+                detail: format!(
+                    "staged catalog is missing required schema v19 tables/columns: {}",
+                    missing_parts.join(", ")
+                ),
+            });
+        }
+    }
+
+    if schema >= 20 {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_tables: Vec<&'static str> = SCHEMA_V20_TABLES
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        let missing_columns: Vec<String> = SCHEMA_V20_COLUMNS
+            .iter()
+            .filter(|(table, column)| !column_exists(table, column))
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        let transcription_policy: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM analysis_policies WHERE task_kind = 'transcription'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let mut missing_parts: Vec<String> = Vec::new();
+        missing_parts.extend(missing_tables.iter().map(|name| (*name).to_string()));
+        missing_parts.extend(missing_columns);
+        if transcription_policy == 0 {
+            missing_parts.push("analysis_policies.transcription".to_string());
+        }
+        if !missing_parts.is_empty() {
+            return Err(ValidationFailure {
+                code: "catalog_integrity_failed",
+                detail: format!(
+                    "staged catalog is missing required schema v20 tables/columns: {}",
+                    missing_parts.join(", ")
+                ),
+            });
         }
     }
 

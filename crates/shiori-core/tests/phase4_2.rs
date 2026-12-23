@@ -4058,6 +4058,9 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
              DELETE FROM settings WHERE key = \'access_generation\';
              DROP TABLE IF EXISTS content_units;
              DROP TABLE IF EXISTS content_profiles;
+             DROP TABLE IF EXISTS media_frames;
+             DROP TABLE IF EXISTS timed_tracks;
+             DROP TABLE IF EXISTS media_checkpoints;
              CREATE TABLE assets_downgraded AS SELECT * FROM assets;
              CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
              DROP TABLE assets;
@@ -4068,7 +4071,8 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
              ALTER TABLE version_file_refs DROP COLUMN relative_path;
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
-             DELETE FROM schema_migrations WHERE version IN (16, 17, 18);",
+             DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DELETE FROM schema_migrations WHERE version IN (16, 17, 18, 19, 20);",
         )
         .expect("downgrade catalog to v15");
         db.execute(
@@ -4127,7 +4131,7 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        18
+        20
     );
     let backups: Vec<PathBuf> = std::fs::read_dir(ws.library.join("backups"))
         .expect("backups")
@@ -4141,7 +4145,7 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v15-to-v18-")
+            .starts_with("migration-v15-to-v20-")
     );
     let db = open_db(&ws.library);
     let provider: (String, String, i64, String) = db

@@ -652,6 +652,13 @@ impl ApiClient {
         self.call("previews.read", params)
     }
 
+    pub fn previews_timed(
+        &mut self,
+        params: &PreviewsTimedParams,
+    ) -> Result<PreviewsTimedResult, ClientError> {
+        self.call("previews.timed", params)
+    }
+
     pub fn content_read(
         &mut self,
         params: &ContentReadParams,
@@ -689,6 +696,13 @@ impl ApiClient {
         params: &ContentPreviewParams,
     ) -> Result<ContentPreviewResult, ClientError> {
         self.call("content.preview", params)
+    }
+
+    pub fn content_audition(
+        &mut self,
+        params: &ContentAuditionParams,
+    ) -> Result<ContentAuditionResult, ClientError> {
+        self.call("content.audition", params)
     }
 
     pub fn jobs_get(&mut self, params: &GetJobParams) -> Result<JobView, ClientError> {
@@ -1044,6 +1058,14 @@ impl ApiClient {
         params: &DiagnoseJobsParams,
     ) -> Result<JobDiagnoseResult, ClientError> {
         self.call("admin.jobs.diagnose", params)
+    }
+
+    pub fn admin_media_index_submit(
+        &mut self,
+        params: &MediaIndexSubmitParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<MediaIndexSubmitResult, ClientError> {
+        self.call_with_key("admin.media_index.submit", params, idempotency_key)
     }
 
     pub fn assets_rights_get(

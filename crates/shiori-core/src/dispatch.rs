@@ -508,7 +508,9 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "facets.list"
             | "previews.get"
             | "previews.read"
+            | "previews.timed"
             | "content.read"
+            | "content.audition"
             | "jobs.get"
             | "jobs.list"
             | "collections.list"
@@ -684,6 +686,9 @@ fn dispatch_authenticated(
         "admin.backup.restore" => {
             crate::backup::restore(state, auth, params_value, idempotency_key, request_id)
         }
+        "admin.media_index.submit" => {
+            crate::media_index::submit(state, auth, params_value, idempotency_key, request_id)
+        }
         "admin.jobs.diagnose" => crate::jobs::diagnose(state, params_value),
         "assets.rights.get" => crate::rights::assets_get(state, auth, params_value),
         "admin.rights.get" => crate::rights::admin_get(state, params_value),
@@ -712,6 +717,7 @@ fn dispatch_authenticated(
         }
         "previews.get" => crate::preview::get(state, auth, params_value),
         "previews.read" => crate::preview::read(state, auth, params_value),
+        "previews.timed" => crate::timed::previews_timed(state, auth, params_value),
         "assets.get" => crate::assets::get(state, auth, params_value),
         "assets.search" => crate::search::search_for_session(state, params_value, auth),
         "facets.list" => crate::search::facets_for_auth(state, auth, params_value),
@@ -823,6 +829,7 @@ fn dispatch_authenticated(
         "content.units" => crate::content::units(state, auth, params_value),
         "content.read_unit" => crate::content::read_unit(state, auth, params_value),
         "content.preview" => crate::content::preview(state, auth, params_value),
+        "content.audition" => crate::timed::audition(state, auth, params_value),
         "jobs.get" => crate::jobs::get(state, auth, params_value),
         "admin.analysis.provider.set" => {
             crate::analysis::provider_set(state, auth, params_value, idempotency_key, request_id)

@@ -345,20 +345,42 @@ fn rebuild_index_inner(
     )? as u64;
     let (cleared_analysis_units, cleared_analysis_results, cleared_analysis_vectors) =
         if matches!(scope, RebuildIndexScope::All) {
-            (
-                db::map_db(
-                    "rebuild clear analysis units",
-                    tx.execute("DELETE FROM analysis_units", []),
-                )? as u64,
-                db::map_db(
-                    "rebuild clear analysis results",
-                    tx.execute("DELETE FROM analysis_results", []),
-                )? as u64,
-                db::map_db(
-                    "rebuild clear analysis vectors",
-                    tx.execute("DELETE FROM analysis_vectors", []),
-                )? as u64,
-            )
+            let units = db::map_db(
+                "rebuild clear analysis units",
+                tx.execute("DELETE FROM analysis_units", []),
+            )? as u64;
+            let results = db::map_db(
+                "rebuild clear analysis results",
+                tx.execute("DELETE FROM analysis_results", []),
+            )? as u64;
+            let vectors = db::map_db(
+                "rebuild clear analysis vectors",
+                tx.execute("DELETE FROM analysis_vectors", []),
+            )? as u64;
+            // Analysis-derived timed content units and media index state are
+            // derived too; dropping them lets the worker's missing-media-index
+            // repair re-run probing, sampling and indexing from the source.
+            db::map_db(
+                "rebuild clear timed analysis units",
+                tx.execute(
+                    "DELETE FROM content_units
+                     WHERE unit_kind IN ('transcript_segment', 'ocr_frame')",
+                    [],
+                ),
+            )?;
+            db::map_db(
+                "rebuild clear media index state",
+                tx.execute("DELETE FROM media_index_state", []),
+            )?;
+            db::map_db(
+                "rebuild clear media checkpoints",
+                tx.execute("DELETE FROM media_checkpoints", []),
+            )?;
+            db::map_db(
+                "rebuild clear media frames",
+                tx.execute("DELETE FROM media_frames", []),
+            )?;
+            (units, results, vectors)
         } else {
             (0, 0, 0)
         };
@@ -456,8 +478,9 @@ fn rebuild_index_inner(
 }
 
 fn collect_preview_cache_files(library_root: &Path) -> Vec<PathBuf> {
-    let previews_dir = library_root.join("derived").join("previews");
+    let derived = library_root.join("derived");
     let mut paths = Vec::new();
+    let previews_dir = derived.join("previews");
     if let Ok(entries) = fs::read_dir(&previews_dir) {
         for entry in entries.flatten() {
             let Ok(file_type) = entry.file_type() else {
@@ -477,6 +500,11 @@ fn collect_preview_cache_files(library_root: &Path) -> Vec<PathBuf> {
             }
             paths.push(entry.path());
         }
+    }
+    for subdir in ["media_frames", "waveforms", "audition"] {
+        let mut files = Vec::new();
+        collect_files(&derived.join(subdir), &mut files);
+        paths.extend(files);
     }
     paths.sort();
     paths
@@ -699,7 +727,50 @@ fn gc_physical(state: &CoreState, min_age_seconds: u64) -> Result<GcOutcome, Api
         })
     })?;
     outcome.removed_export_staging = crate::export::cleanup_staging_for_gc(state, min_age_seconds)?;
+    cleanup_orphan_derived_cache(state, min_age_seconds)?;
     Ok(outcome)
+}
+
+/// Removes derived media/preview cache files that no longer have a matching
+/// `derived_outputs` row after their minimum age. Source blobs and packages
+/// live outside `derived/` and are never touched here.
+fn cleanup_orphan_derived_cache(state: &CoreState, min_age_seconds: u64) -> Result<(), ApiError> {
+    let referenced: HashSet<String> = {
+        let conn = state.db.lock();
+        let mut statement = db::map_db(
+            "gc derived reference prepare",
+            conn.prepare("SELECT DISTINCT relative_path FROM derived_outputs"),
+        )?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("gc derived reference query", rows)?
+            .into_iter()
+            .map(|path| {
+                path.strip_prefix("derived/")
+                    .unwrap_or(path.as_str())
+                    .to_string()
+            })
+            .collect()
+    };
+    let library_root = state.library.root();
+    for path in collect_preview_cache_files(library_root) {
+        let Ok(relative) = path.strip_prefix(library_root.join("derived")) else {
+            continue;
+        };
+        let relative = relative
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if referenced.contains(&relative) {
+            continue;
+        }
+        if file_age_seconds(&path).is_some_and(|age| age >= min_age_seconds) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    Ok(())
 }
 
 /// Automatic retention GC used by the background worker. Serializes with

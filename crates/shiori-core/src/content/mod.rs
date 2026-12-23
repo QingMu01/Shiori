@@ -28,6 +28,7 @@ use crate::db;
 use crate::dispatch::AuthContext;
 use crate::params;
 use crate::state::CoreState;
+use crate::store;
 use crate::time::now_rfc3339;
 
 // Central content budgets (all limits are enforced before large allocations).
@@ -95,6 +96,12 @@ pub struct ParsedUnit {
     pub text: Option<String>,
     #[serde(default)]
     pub metadata: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +133,10 @@ pub struct ParsedContent {
     pub frame_structure_summary: FrameStructureSummary,
     #[serde(default)]
     pub units: Vec<ParsedUnit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<shiori_api::TimedTrackView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_frames: Vec<crate::timed::StoredMediaFrame>,
 }
 
 impl ParsedContent {
@@ -157,6 +168,8 @@ impl ParsedContent {
             default_sequence,
             frame_structure_summary: summary,
             units: Vec::new(),
+            tracks: Vec::new(),
+            media_frames: Vec::new(),
         }
     }
 }
@@ -604,6 +617,270 @@ const ALL_FORMATS: &[FormatDescriptor] = &[
         ],
     },
     FormatDescriptor {
+        format_id: "mp4",
+        display_name: "MP4 / ISO BMFF media",
+        asset_class: AssetClass::TimedMedia,
+        subtype: Some("video"),
+        supported_versions: &["isobmff"],
+        extensions: &["mp4", "m4v"],
+        mime_types: &["video/mp4"],
+        parser_id: "shiori-ffprobe",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &["ffmpeg", "ffprobe"],
+        required_tools: &["ffmpeg", "ffprobe"],
+        limitations: &[
+            "tracks are probed with ffprobe and frame sampling uses previews.timed",
+            "audio audition and transcription belong to phase 5.2B",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "mov",
+        display_name: "QuickTime movie",
+        asset_class: AssetClass::TimedMedia,
+        subtype: Some("video"),
+        supported_versions: &["quicktime"],
+        extensions: &["mov"],
+        mime_types: &["video/quicktime"],
+        parser_id: "shiori-ffprobe",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &["ffmpeg", "ffprobe"],
+        required_tools: &["ffmpeg", "ffprobe"],
+        limitations: &[
+            "tracks are probed with ffprobe and frame sampling uses previews.timed",
+            "audio audition and transcription belong to phase 5.2B",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "webm",
+        display_name: "WebM media",
+        asset_class: AssetClass::TimedMedia,
+        subtype: Some("video"),
+        supported_versions: &["webm"],
+        extensions: &["webm"],
+        mime_types: &["video/webm"],
+        parser_id: "shiori-ffprobe",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &["ffmpeg", "ffprobe"],
+        required_tools: &["ffmpeg", "ffprobe"],
+        limitations: &[
+            "tracks are probed with ffprobe and frame sampling uses previews.timed",
+            "audio audition and transcription belong to phase 5.2B",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "mkv",
+        display_name: "Matroska media",
+        asset_class: AssetClass::TimedMedia,
+        subtype: Some("video"),
+        supported_versions: &["matroska"],
+        extensions: &["mkv"],
+        mime_types: &["video/x-matroska"],
+        parser_id: "shiori-ffprobe",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &["ffmpeg", "ffprobe"],
+        required_tools: &["ffmpeg", "ffprobe"],
+        limitations: &[
+            "tracks are probed with ffprobe and frame sampling uses previews.timed",
+            "audio audition and transcription belong to phase 5.2B",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "avi",
+        display_name: "AVI media",
+        asset_class: AssetClass::TimedMedia,
+        subtype: Some("video"),
+        supported_versions: &["avi"],
+        extensions: &["avi"],
+        mime_types: &["video/x-msvideo"],
+        parser_id: "shiori-ffprobe",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &["ffmpeg", "ffprobe"],
+        required_tools: &["ffmpeg", "ffprobe"],
+        limitations: &[
+            "tracks are probed with ffprobe and frame sampling uses previews.timed",
+            "audio audition and transcription belong to phase 5.2B",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "ogg",
+        display_name: "Ogg media",
+        asset_class: AssetClass::TimedMedia,
+        subtype: Some("media"),
+        supported_versions: &["ogg"],
+        extensions: &["ogg"],
+        mime_types: &["audio/ogg", "video/ogg"],
+        parser_id: "shiori-ffprobe",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &["ffmpeg", "ffprobe"],
+        required_tools: &["ffmpeg", "ffprobe"],
+        limitations: &[
+            "tracks are probed with ffprobe and frame sampling uses previews.timed",
+            "audio audition and transcription belong to phase 5.2B",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "wav",
+        display_name: "RIFF WAVE audio",
+        asset_class: AssetClass::TimedMedia,
+        subtype: Some("audio"),
+        supported_versions: &["wav"],
+        extensions: &["wav"],
+        mime_types: &["audio/wav"],
+        parser_id: "shiori-ffprobe",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &["ffmpeg", "ffprobe"],
+        required_tools: &["ffmpeg", "ffprobe"],
+        limitations: &[
+            "tracks are probed with ffprobe and frame sampling uses previews.timed",
+            "audio audition and transcription belong to phase 5.2B",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "mp3",
+        display_name: "MPEG audio",
+        asset_class: AssetClass::TimedMedia,
+        subtype: Some("audio"),
+        supported_versions: &["mp3"],
+        extensions: &["mp3"],
+        mime_types: &["audio/mpeg"],
+        parser_id: "shiori-ffprobe",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &["ffmpeg", "ffprobe"],
+        required_tools: &["ffmpeg", "ffprobe"],
+        limitations: &[
+            "tracks are probed with ffprobe and frame sampling uses previews.timed",
+            "audio audition and transcription belong to phase 5.2B",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "flac",
+        display_name: "FLAC audio",
+        asset_class: AssetClass::TimedMedia,
+        subtype: Some("audio"),
+        supported_versions: &["flac"],
+        extensions: &["flac"],
+        mime_types: &["audio/flac"],
+        parser_id: "shiori-ffprobe",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &["ffmpeg", "ffprobe"],
+        required_tools: &["ffmpeg", "ffprobe"],
+        limitations: &[
+            "tracks are probed with ffprobe and frame sampling uses previews.timed",
+            "audio audition and transcription belong to phase 5.2B",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "m4a",
+        display_name: "MP4 audio",
+        asset_class: AssetClass::TimedMedia,
+        subtype: Some("audio"),
+        supported_versions: &["isobmff"],
+        extensions: &["m4a"],
+        mime_types: &["audio/mp4"],
+        parser_id: "shiori-ffprobe",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &["ffmpeg", "ffprobe"],
+        required_tools: &["ffmpeg", "ffprobe"],
+        limitations: &[
+            "tracks are probed with ffprobe and frame sampling uses previews.timed",
+            "audio audition and transcription belong to phase 5.2B",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "aac",
+        display_name: "AAC audio",
+        asset_class: AssetClass::TimedMedia,
+        subtype: Some("audio"),
+        supported_versions: &["adts"],
+        extensions: &["aac"],
+        mime_types: &["audio/aac"],
+        parser_id: "shiori-ffprobe",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &["ffmpeg", "ffprobe"],
+        required_tools: &["ffmpeg", "ffprobe"],
+        limitations: &[
+            "tracks are probed with ffprobe and frame sampling uses previews.timed",
+            "audio audition and transcription belong to phase 5.2B",
+        ],
+    },
+    FormatDescriptor {
         format_id: "opaque",
         display_name: "Unsupported / opaque format",
         asset_class: AssetClass::Opaque,
@@ -632,9 +909,61 @@ pub fn format_descriptor(format_id: &str) -> Option<&'static FormatDescriptor> {
         .find(|format| format.format_id == format_id)
 }
 
-pub fn format_registry() -> Vec<ContentFormatInfo> {
+pub(crate) fn asset_class_for_format_id(format_id: &str) -> Option<AssetClass> {
+    format_descriptor(format_id).map(|descriptor| descriptor.asset_class)
+}
+
+/// Infers the asset class of a non-frame version from its primary file
+/// identity without probing external tools. Used by historical-version
+/// restore/export when the original content profile may have been cleared.
+pub(crate) fn asset_class_for_file_ref(
+    name: &str,
+    relative_path: Option<&str>,
+    mime: &str,
+) -> AssetClass {
+    let reference = relative_path.unwrap_or(name);
+    let lower = reference.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    let extension = file_name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension)
+        .unwrap_or("");
+    match extension {
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "ogg" | "wav" | "mp3" | "flac" | "m4a"
+        | "aac" => AssetClass::TimedMedia,
+        "zip" => AssetClass::Bundle,
+        "pdf" | "md" | "markdown" | "txt" | "text" | "log" | "html" | "htm" | "svg" | "csv"
+        | "tsv" | "srt" | "vtt" | "ass" | "ssa" | "json" | "xml" | "yaml" | "yml" => {
+            AssetClass::Document
+        }
+        "atlas" | "tres" | "meta" => AssetClass::FrameSequence,
+        "png" => AssetClass::StaticImage,
+        _ => {
+            if mime.starts_with("video/") || mime.starts_with("audio/") || mime == "application/ogg"
+            {
+                AssetClass::TimedMedia
+            } else if mime == "application/zip" || mime == "application/x-zip-compressed" {
+                AssetClass::Bundle
+            } else if mime == "image/png" {
+                AssetClass::StaticImage
+            } else if mime == "application/pdf"
+                || mime == "application/json"
+                || mime == "application/xml"
+                || mime == "image/svg+xml"
+                || mime.starts_with("text/")
+            {
+                AssetClass::Document
+            } else {
+                AssetClass::Opaque
+            }
+        }
+    }
+}
+
+pub fn format_registry(library_root: Option<&Path>) -> Vec<ContentFormatInfo> {
     let pdftotext = tools::probe_pdftotext();
     let unzip = tools::probe_unzip();
+    let media_tools = tools::probe_media_tools(library_root);
     ALL_FORMATS
         .iter()
         .map(|format| {
@@ -646,6 +975,8 @@ pub fn format_registry() -> Vec<ContentFormatInfo> {
                     match *tool_id {
                         "pdftotext" => pdftotext.view(required),
                         "unzip" => unzip.view(required),
+                        "ffmpeg" => media_tools.ffmpeg.view(required),
+                        "ffprobe" => media_tools.ffprobe.view(required),
                         other => ContentToolView {
                             id: other.to_string(),
                             required,
@@ -742,10 +1073,23 @@ pub fn asset_class_registry() -> Vec<ContentClassInfo> {
         ContentClassInfo {
             class_id: "timed_media".to_string(),
             label: "Timed media".to_string(),
-            supported: false,
+            supported: true,
             frame_based: false,
-            description: "Reserved for video and audio assets (phase 5.2).".to_string(),
-            formats: vec![],
+            description: "Video and audio timed media with probed tracks and timed previews."
+                .to_string(),
+            formats: vec![
+                "mp4".to_string(),
+                "mov".to_string(),
+                "webm".to_string(),
+                "mkv".to_string(),
+                "avi".to_string(),
+                "ogg".to_string(),
+                "wav".to_string(),
+                "mp3".to_string(),
+                "flac".to_string(),
+                "m4a".to_string(),
+                "aac".to_string(),
+            ],
         },
         ContentClassInfo {
             class_id: "model".to_string(),
@@ -828,6 +1172,50 @@ pub(crate) fn limit_error(
         .with_detail("field", "source")
 }
 
+fn detect_format_id_by_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(b"%PDF-") {
+        Some("pdf")
+    } else if bytes.starts_with(b"PK\x03\x04") {
+        Some("zip")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+        Some("wav")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"AVI ") {
+        Some("avi")
+    } else if bytes.starts_with(b"OggS") {
+        Some("ogg")
+    } else if bytes.starts_with(b"fLaC") {
+        Some("flac")
+    } else if bytes.starts_with(b"\x1A\x45\xDF\xA3") {
+        if bytes.windows(4).any(|window| window == b"webm") {
+            Some("webm")
+        } else {
+            Some("mkv")
+        }
+    } else if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        Some("mp3")
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        Some(match &bytes[8..12] {
+            b"M4A " | b"M4B " => "m4a",
+            b"qt  " => "mov",
+            _ => "mp4",
+        })
+    } else {
+        None
+    }
+}
+
+fn mime_for_format_id(format_id: &str) -> Option<&'static str> {
+    let descriptor = format_descriptor(format_id)?;
+    if format_id == "ogg" {
+        return Some("audio/ogg");
+    }
+    descriptor.mime_types.first().copied()
+}
+
 pub fn mime_for_path_and_bytes(path: &str, bytes: &[u8]) -> String {
     let lower = path.to_ascii_lowercase();
     let extension = lower.rsplit('.').next().unwrap_or("");
@@ -860,9 +1248,25 @@ pub fn mime_for_path_and_bytes(path: &str, bytes: &[u8]) -> String {
         "atlas" => "text/plain",
         "tres" => "text/plain",
         "meta" => "text/plain",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
         "xml" => "application/xml",
         "yaml" | "yml" => "text/yaml",
         _ => {
+            if let Some(format_id) = detect_format_id_by_magic(bytes)
+                && let Some(mime) = mime_for_format_id(format_id)
+            {
+                return mime.to_string();
+            }
             let prefix = &bytes[..bytes.len().min(64)];
             if prefix.is_empty() {
                 "application/octet-stream"
@@ -922,11 +1326,24 @@ pub fn detect_format(primary: &PackageFile, files: &[PackageFile]) -> &'static F
         "zip" => format_descriptor("zip").unwrap_or_else(opaque_descriptor),
         "txt" | "text" | "log" => format_descriptor("plain_text").unwrap_or_else(opaque_descriptor),
         "xml" => format_descriptor("svg").unwrap_or_else(opaque_descriptor),
+        "mp4" | "m4v" => format_descriptor("mp4").unwrap_or_else(opaque_descriptor),
+        "mov" => format_descriptor("mov").unwrap_or_else(opaque_descriptor),
+        "webm" => format_descriptor("webm").unwrap_or_else(opaque_descriptor),
+        "mkv" => format_descriptor("mkv").unwrap_or_else(opaque_descriptor),
+        "avi" => format_descriptor("avi").unwrap_or_else(opaque_descriptor),
+        "ogg" => format_descriptor("ogg").unwrap_or_else(opaque_descriptor),
+        "wav" => format_descriptor("wav").unwrap_or_else(opaque_descriptor),
+        "mp3" => format_descriptor("mp3").unwrap_or_else(opaque_descriptor),
+        "flac" => format_descriptor("flac").unwrap_or_else(opaque_descriptor),
+        "m4a" => format_descriptor("m4a").unwrap_or_else(opaque_descriptor),
+        "aac" => format_descriptor("aac").unwrap_or_else(opaque_descriptor),
         _ => {
-            if primary.bytes.starts_with(b"%PDF-") {
-                format_descriptor("pdf").unwrap_or_else(opaque_descriptor)
-            } else if primary.bytes.starts_with(b"PK\x03\x04") {
-                format_descriptor("zip").unwrap_or_else(opaque_descriptor)
+            if let Some(format_id) = detect_format_id_by_magic(&primary.bytes) {
+                if format_id == "png" {
+                    opaque_descriptor()
+                } else {
+                    format_descriptor(format_id).unwrap_or_else(opaque_descriptor)
+                }
             } else if primary.mime.starts_with("image/") && primary.mime != "image/svg+xml" {
                 opaque_descriptor()
             } else if primary.mime.starts_with("text/") {
@@ -939,7 +1356,7 @@ pub fn detect_format(primary: &PackageFile, files: &[PackageFile]) -> &'static F
 }
 
 fn opaque_descriptor() -> &'static FormatDescriptor {
-    format_descriptor("opaque").expect("opaque format is registered")
+    format_descriptor("opaque").unwrap_or(&ALL_FORMATS[ALL_FORMATS.len() - 1])
 }
 
 fn decode_utf8_lossy_json(bytes: &[u8]) -> Result<String, ()> {
@@ -1049,6 +1466,9 @@ pub fn parse_package(
         "csv" | "tsv" => text::parse_delimited(descriptor, primary),
         "srt" | "webvtt" | "ass" => text::parse_subtitles(descriptor, primary),
         "zip" => text::parse_zip(primary, temp_dir),
+        "mp4" | "mov" | "webm" | "mkv" | "avi" | "ogg" | "wav" | "mp3" | "flac" | "m4a" | "aac" => {
+            crate::timed::parse_timed_media(descriptor, primary, files, temp_dir)
+        }
         _ => Ok(opaque_content(primary)),
     }
 }
@@ -1100,6 +1520,8 @@ pub fn capability_for(parsed: &ParsedContent) -> ContentCapabilityView {
             }
             let preview_via = if desc.capabilities.frames {
                 Some("previews.get".to_string())
+            } else if desc.asset_class == AssetClass::TimedMedia {
+                Some("previews.timed".to_string())
             } else {
                 None
             };
@@ -1174,6 +1596,10 @@ pub(crate) struct ContentUnitRow {
     pub locator: Value,
     pub text: Option<String>,
     pub text_sha256: Option<String>,
+    pub track_id: Option<String>,
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
+    pub metadata: Value,
 }
 
 fn canonical_json_string(value: &Value) -> String {
@@ -1206,6 +1632,46 @@ pub(crate) fn delete_content_for_asset_except(
         "content profiles cleanup",
         conn.execute(
             "DELETE FROM content_profiles WHERE asset_id = ?1 AND version_id != ?2",
+            params![asset_id, keep_version_id],
+        ),
+    )?;
+    db::map_db(
+        "timed frames cleanup",
+        conn.execute(
+            "DELETE FROM media_frames WHERE version_id IN (
+                SELECT version_id FROM asset_versions
+                WHERE asset_id = ?1 AND version_id != ?2
+             )",
+            params![asset_id, keep_version_id],
+        ),
+    )?;
+    db::map_db(
+        "timed tracks cleanup",
+        conn.execute(
+            "DELETE FROM timed_tracks WHERE version_id IN (
+                SELECT version_id FROM asset_versions
+                WHERE asset_id = ?1 AND version_id != ?2
+             )",
+            params![asset_id, keep_version_id],
+        ),
+    )?;
+    db::map_db(
+        "timed checkpoints cleanup",
+        conn.execute(
+            "DELETE FROM media_checkpoints WHERE version_id IN (
+                SELECT version_id FROM asset_versions
+                WHERE asset_id = ?1 AND version_id != ?2
+             )",
+            params![asset_id, keep_version_id],
+        ),
+    )?;
+    db::map_db(
+        "media index state cleanup",
+        conn.execute(
+            "DELETE FROM media_index_state WHERE version_id IN (
+                SELECT version_id FROM asset_versions
+                WHERE asset_id = ?1 AND version_id != ?2
+             )",
             params![asset_id, keep_version_id],
         ),
     )?;
@@ -1299,8 +1765,8 @@ pub(crate) fn insert_parsed_content_tx(
                 "INSERT INTO content_units(
                     unit_id, version_id, asset_id, file_role, ordinal, relative_path,
                     unit_kind, locator_json, text, text_sha256, order_index, metadata_json,
-                    created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    created_at, track_id, start_ms, end_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     unit_id,
                     version_id,
@@ -1315,10 +1781,20 @@ pub(crate) fn insert_parsed_content_tx(
                     order_index as i64,
                     metadata_json,
                     now_text,
+                    parsed_unit.track_id,
+                    parsed_unit.start_ms.map(|value| value as i64),
+                    parsed_unit.end_ms.map(|value| value as i64),
                 ],
             ),
         )?;
     }
+    crate::timed::insert_timed_derived_tx(
+        conn,
+        version_id,
+        &parsed.tracks,
+        &parsed.media_frames,
+        now_text,
+    )?;
     Ok(())
 }
 
@@ -1441,7 +1917,7 @@ pub(crate) fn load_units(
         "content units prepare",
         conn.prepare(
             "SELECT unit_id, unit_kind, order_index, file_role, ordinal, relative_path,
-                    locator_json, text, text_sha256
+                    locator_json, text, text_sha256, track_id, start_ms, end_ms, metadata_json
              FROM content_units WHERE version_id = ?1
              ORDER BY order_index ASC, unit_id ASC",
         ),
@@ -1458,6 +1934,10 @@ pub(crate) fn load_units(
                 row.get::<_, String>(6)?,
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<i64>>(10)?,
+                row.get::<_, Option<i64>>(11)?,
+                row.get::<_, String>(12)?,
             ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
@@ -1473,6 +1953,10 @@ pub(crate) fn load_units(
         locator_json,
         text,
         text_sha256,
+        track_id,
+        start_ms,
+        end_ms,
+        metadata_json,
     ) in rows
     {
         if let Some(filter) = kind_filter
@@ -1487,6 +1971,8 @@ pub(crate) fn load_units(
             ));
         };
         let locator: Value = decode_terms_json("content locator decode", &locator_json, json!({}))?;
+        let metadata: Value =
+            decode_terms_json("content metadata decode", &metadata_json, json!({}))?;
         units.push(ContentUnitRow {
             unit_id,
             kind,
@@ -1497,9 +1983,48 @@ pub(crate) fn load_units(
             locator,
             text,
             text_sha256,
+            track_id,
+            start_ms: start_ms.map(|value| value.max(0) as u64),
+            end_ms: end_ms.map(|value| value.max(0) as u64),
+            metadata,
         });
     }
     Ok(units)
+}
+
+fn unit_provider_matches(metadata: &Value, identity: Option<&(String, String, String)>) -> bool {
+    let Some(identity) = identity else {
+        return false;
+    };
+    metadata.get("provider_id").and_then(Value::as_str) == Some(identity.0.as_str())
+        && metadata.get("model").and_then(Value::as_str) == Some(identity.1.as_str())
+        && metadata.get("model_version").and_then(Value::as_str) == Some(identity.2.as_str())
+}
+
+/// Loads content units that are current for querying: transcript and OCR
+/// frame units only remain visible while their provider identity is the
+/// effective provider, so switching providers never exposes stale transcripts.
+pub(crate) fn load_units_visible(
+    conn: &Connection,
+    version_id: &str,
+    kind_filter: Option<&str>,
+) -> Result<Vec<ContentUnitRow>, ApiError> {
+    let units = load_units(conn, version_id, kind_filter)?;
+    let transcription_identity =
+        crate::analysis::effective_provider_view(conn, shiori_api::TaskKind::Transcription)?
+            .identity;
+    let ocr_identity =
+        crate::analysis::effective_provider_view(conn, shiori_api::TaskKind::Ocr)?.identity;
+    Ok(units
+        .into_iter()
+        .filter(|unit| match unit.kind.as_str() {
+            "transcript_segment" => {
+                unit_provider_matches(&unit.metadata, transcription_identity.as_ref())
+            }
+            "ocr_frame" => unit_provider_matches(&unit.metadata, ocr_identity.as_ref()),
+            _ => true,
+        })
+        .collect())
 }
 
 pub(crate) fn load_unit_by_id(
@@ -1507,8 +2032,189 @@ pub(crate) fn load_unit_by_id(
     version_id: &str,
     unit_id: &str,
 ) -> Result<Option<ContentUnitRow>, ApiError> {
-    let units = load_units(conn, version_id, None)?;
+    let units = load_units_visible(conn, version_id, None)?;
     Ok(units.into_iter().find(|unit| unit.unit_id == unit_id))
+}
+
+/// One timed-media content unit pending storage.
+#[derive(Debug, Clone)]
+pub(crate) struct TimedUnitInput {
+    pub kind: String,
+    pub file_role: FileRole,
+    pub ordinal: u32,
+    pub relative_path: Option<String>,
+    pub locator: Value,
+    pub text: Option<String>,
+    pub metadata: Value,
+    pub track_id: Option<String>,
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
+}
+
+/// Replaces matching timed content units (same kind and optional track and
+/// locator key) while keeping every timed unit of the version deterministically
+/// ordered and identified. Re-running a stage (or `force`) therefore produces
+/// the same `unit_id`/`order_index` values instead of appending forever.
+fn timed_unit_kind_order(kind: &str) -> u8 {
+    match kind {
+        "subtitle_cue" => 0,
+        "transcript_segment" => 1,
+        "ocr_frame" => 2,
+        _ => 3,
+    }
+}
+
+fn timed_unit_from_row(unit: ContentUnitRow) -> TimedUnitInput {
+    TimedUnitInput {
+        kind: unit.kind,
+        file_role: unit.file_role,
+        ordinal: unit.ordinal,
+        relative_path: unit.relative_path,
+        locator: unit.locator,
+        text: unit.text,
+        metadata: unit.metadata,
+        track_id: unit.track_id,
+        start_ms: unit.start_ms,
+        end_ms: unit.end_ms,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replace_timed_units_tx(
+    conn: &Connection,
+    version_id: &str,
+    asset_id: &str,
+    kind: &str,
+    match_track: Option<&str>,
+    match_locator: Option<(&str, &Value)>,
+    units: &[TimedUnitInput],
+    now_text: &str,
+) -> Result<(), ApiError> {
+    let existing = load_units(conn, version_id, None)?;
+    let managed_kind = |candidate: &str| {
+        matches!(
+            candidate,
+            "subtitle_cue" | "transcript_segment" | "ocr_frame"
+        ) || candidate == kind
+    };
+    let mut combined: Vec<TimedUnitInput> = Vec::new();
+    let mut managed_ids: Vec<String> = Vec::new();
+    let mut non_managed_orders: Vec<u32> = Vec::new();
+    let mut replaced_any = false;
+    for unit in existing {
+        if !managed_kind(&unit.kind) {
+            non_managed_orders.push(unit.order_index);
+            continue;
+        }
+        managed_ids.push(unit.unit_id.clone());
+        let same_kind = unit.kind == kind;
+        let same_track = match_track.is_none_or(|track| unit.track_id.as_deref() == Some(track));
+        let same_locator = match_locator.is_none_or(|(key, value)| {
+            unit.locator.get(key).map(crate::store::canonical_json)
+                == Some(crate::store::canonical_json(value))
+        });
+        if same_kind && same_track && same_locator {
+            replaced_any = true;
+            continue;
+        }
+        combined.push(timed_unit_from_row(unit));
+    }
+    let replacing_count = units.len();
+    combined.extend(units.iter().cloned());
+    // Deterministic global order: fixed kind groups, then track, timeline and
+    // locator. Identical reruns sort identically, so ids stay stable.
+    let mut keyed: Vec<(u8, String, u64, u64, String, TimedUnitInput)> = combined
+        .into_iter()
+        .map(|unit| {
+            let locator_json = canonical_json_string(&unit.locator);
+            (
+                timed_unit_kind_order(&unit.kind),
+                unit.track_id.clone().unwrap_or_default(),
+                unit.start_ms.unwrap_or(u64::MAX),
+                unit.end_ms.unwrap_or(u64::MAX),
+                locator_json,
+                unit,
+            )
+        })
+        .collect();
+    keyed.sort_by(|left, right| {
+        (
+            left.0,
+            &left.1,
+            left.2,
+            left.3,
+            &left.4,
+            left.5.ordinal,
+            left.5.relative_path.as_deref(),
+        )
+            .cmp(&(
+                right.0,
+                &right.1,
+                right.2,
+                right.3,
+                &right.4,
+                right.5.ordinal,
+                right.5.relative_path.as_deref(),
+            ))
+    });
+    for unit_id in &managed_ids {
+        db::map_db(
+            "timed content unit delete",
+            conn.execute(
+                "DELETE FROM content_units WHERE version_id = ?1 AND unit_id = ?2",
+                params![version_id, unit_id],
+            ),
+        )?;
+    }
+    let base_order = non_managed_orders
+        .into_iter()
+        .max()
+        .map(|value| value.saturating_add(1))
+        .unwrap_or(0);
+    let available = (MAX_CONTENT_UNITS as u32).saturating_sub(base_order) as usize;
+    let mut order_index = base_order;
+    for (_, _, _, _, locator_json, parsed_unit) in keyed.into_iter().take(available) {
+        let unit_id =
+            deterministic_unit_id(version_id, order_index, &parsed_unit.kind, &locator_json);
+        let metadata_json = canonical_json_string(&parsed_unit.metadata);
+        let text_sha256 = parsed_unit
+            .text
+            .as_ref()
+            .map(|text| sha256_hex(text.as_bytes()));
+        db::map_db(
+            "timed content unit insert",
+            conn.execute(
+                "INSERT OR REPLACE INTO content_units(
+                    unit_id, version_id, asset_id, file_role, ordinal, relative_path,
+                    unit_kind, locator_json, text, text_sha256, order_index, metadata_json,
+                    created_at, track_id, start_ms, end_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    unit_id,
+                    version_id,
+                    asset_id,
+                    assets::role_as_str(parsed_unit.file_role),
+                    parsed_unit.ordinal as i64,
+                    parsed_unit.relative_path,
+                    parsed_unit.kind,
+                    locator_json,
+                    parsed_unit.text,
+                    text_sha256,
+                    order_index as i64,
+                    metadata_json,
+                    now_text,
+                    parsed_unit.track_id,
+                    parsed_unit.start_ms.map(|value| value as i64),
+                    parsed_unit.end_ms.map(|value| value as i64),
+                ],
+            ),
+        )?;
+        order_index = order_index.saturating_add(1);
+    }
+    if replacing_count > 0 || replaced_any || !managed_ids.is_empty() {
+        store::set_setting(conn, "search_documents_reconcile", "true")?;
+    }
+    Ok(())
 }
 
 pub(crate) fn profile_capability_from_stored(
@@ -1526,6 +2232,8 @@ pub(crate) fn profile_capability_from_stored(
                 .collect::<Vec<_>>(),
             if desc.capabilities.frames {
                 Some("previews.get".to_string())
+            } else if desc.asset_class == AssetClass::TimedMedia {
+                Some("previews.timed".to_string())
             } else {
                 None
             },
@@ -1761,7 +2469,101 @@ fn resolve_content_target(
     Ok((asset, version))
 }
 
-fn ensure_profile(
+fn current_tool_views(
+    library_root: Option<&Path>,
+    descriptor: &FormatDescriptor,
+) -> Vec<ContentToolView> {
+    if descriptor.tool_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut media: Option<tools::MediaTools> = None;
+    let mut pdftotext: Option<tools::ToolProbe> = None;
+    let mut unzip: Option<tools::ToolProbe> = None;
+    for tool_id in descriptor.tool_ids {
+        match *tool_id {
+            "ffmpeg" | "ffprobe" => {
+                let _ = media.get_or_insert_with(|| tools::probe_media_tools(library_root));
+            }
+            "pdftotext" => {
+                let _ = pdftotext.get_or_insert_with(tools::probe_pdftotext);
+            }
+            "unzip" => {
+                let _ = unzip.get_or_insert_with(tools::probe_unzip);
+            }
+            _ => {}
+        }
+    }
+    descriptor
+        .tool_ids
+        .iter()
+        .map(|tool_id| {
+            let required = descriptor.required_tools.contains(tool_id);
+            match *tool_id {
+                "ffmpeg" => media
+                    .as_ref()
+                    .map(|tools| tools.ffmpeg.view(required))
+                    .unwrap_or_else(|| unavailable_tool_view(tool_id, required)),
+                "ffprobe" => media
+                    .as_ref()
+                    .map(|tools| tools.ffprobe.view(required))
+                    .unwrap_or_else(|| unavailable_tool_view(tool_id, required)),
+                "pdftotext" => pdftotext
+                    .as_ref()
+                    .map(|probe| probe.view(required))
+                    .unwrap_or_else(|| unavailable_tool_view(tool_id, required)),
+                "unzip" => unzip
+                    .as_ref()
+                    .map(|probe| probe.view(required))
+                    .unwrap_or_else(|| unavailable_tool_view(tool_id, required)),
+                other => unavailable_tool_view(other, required),
+            }
+        })
+        .collect()
+}
+
+fn unavailable_tool_view(id: &str, required: bool) -> ContentToolView {
+    ContentToolView {
+        id: id.to_string(),
+        required,
+        available: false,
+        version: None,
+    }
+}
+
+fn profile_needs_reparse(library_root: Option<&Path>, stored: &StoredContentProfile) -> bool {
+    let Some(descriptor) = format_descriptor(&stored.profile.format_id) else {
+        return false;
+    };
+    if descriptor.tool_ids.is_empty() {
+        return false;
+    }
+    if matches!(
+        stored.profile.parse_state,
+        ContentParseState::Parsed | ContentParseState::Partial
+    ) && descriptor.required_tools.iter().any(|required| {
+        !stored
+            .profile
+            .tools
+            .iter()
+            .any(|tool| tool.id == *required && tool.available)
+    }) {
+        return true;
+    }
+    let current = current_tool_views(library_root, descriptor);
+    for tool in current {
+        match stored.profile.tools.iter().find(|item| item.id == tool.id) {
+            Some(stored_tool) => {
+                if stored_tool.available != tool.available || stored_tool.version != tool.version {
+                    return true;
+                }
+            }
+            None => return true,
+        }
+    }
+    false
+}
+
+pub(crate) fn ensure_profile(
     state: &CoreState,
     asset: &assets::AssetRow,
     version: &VersionRow,
@@ -1770,7 +2572,9 @@ fn ensure_profile(
         let conn = state.db.lock();
         load_profile_view(&conn, &version.version_id)?
     };
-    if let Some(profile) = existing {
+    if let Some(profile) = existing
+        && !profile_needs_reparse(Some(state.library.root()), &profile)
+    {
         return Ok((profile, false));
     }
     let primary_ref = version
@@ -1817,7 +2621,7 @@ fn ensure_profile(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn formats(
-    _state: &CoreState,
+    state: &CoreState,
     _auth: &AuthContext,
     values: &Value,
 ) -> (Result<Value, ApiError>, bool) {
@@ -1825,7 +2629,7 @@ pub(crate) fn formats(
         params::check_known_keys(values, &[], "content.formats params")?;
         let _: shiori_api::EmptyParams = params::deserialize(values)?;
         let result = ContentFormatsResult {
-            formats: format_registry(),
+            formats: format_registry(Some(state.library.root())),
             asset_classes: asset_class_registry(),
         };
         serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
@@ -1869,7 +2673,12 @@ fn inspect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
         Vec::new()
     } else {
         let conn = state.db.lock();
-        load_units(&conn, &version.version_id, None)?
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
+        let ocr_readable = scope.can_read_field(&asset.asset_id, &asset.placement_path, "ocr");
+        load_units_visible(&conn, &version.version_id, None)?
+            .into_iter()
+            .filter(|unit| ocr_readable || unit.kind != "ocr_frame")
+            .collect()
     };
     let mut kinds: BTreeMap<String, u32> = BTreeMap::new();
     let mut text_units = 0u32;
@@ -1898,6 +2707,16 @@ fn inspect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
     } else {
         None
     };
+    let (tracks, timed_index) = if crate::content::format_descriptor(&stored.profile.format_id)
+        .is_some_and(|descriptor| descriptor.asset_class == AssetClass::TimedMedia)
+    {
+        let conn = state.db.lock();
+        let tracks = crate::timed::load_timed_tracks(&conn, &version.version_id)?;
+        let index = crate::media_index::load_media_index_state(&conn, &version.version_id)?;
+        (tracks, index)
+    } else {
+        (Vec::new(), None)
+    };
     let result = ContentInspectResult {
         asset_id: asset.asset_id,
         version_id: version.version_id,
@@ -1905,6 +2724,8 @@ fn inspect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
         profile: stored.profile,
         units_summary: summary,
         units: units_page,
+        tracks,
+        timed_index,
     };
     serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
 }
@@ -1939,7 +2760,12 @@ fn units_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<
         Vec::new()
     } else {
         let conn = state.db.lock();
-        load_units(&conn, &version.version_id, parsed.kind.as_deref())?
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
+        let ocr_readable = scope.can_read_field(&asset.asset_id, &asset.placement_path, "ocr");
+        load_units_visible(&conn, &version.version_id, parsed.kind.as_deref())?
+            .into_iter()
+            .filter(|unit| ocr_readable || unit.kind != "ocr_frame")
+            .collect()
     };
     let page = build_units_page(
         state.library_id(),
@@ -1972,6 +2798,9 @@ fn unit_view(unit: &ContentUnitRow) -> ContentUnitView {
         text_preview,
         text_length,
         text_sha256: unit.text_sha256.clone(),
+        track_id: unit.track_id.clone(),
+        start_ms: unit.start_ms,
+        end_ms: unit.end_ms,
     }
 }
 
@@ -2115,7 +2944,10 @@ fn read_unit_inner(
     let (_stored, _) = ensure_profile(state, &asset, &version)?;
     let unit = {
         let conn = state.db.lock();
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
+        let ocr_readable = scope.can_read_field(&asset.asset_id, &asset.placement_path, "ocr");
         load_unit_by_id(&conn, &version.version_id, &parsed.unit_id)?
+            .filter(|unit| ocr_readable || unit.kind != "ocr_frame")
     }
     .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
     let text = unit.text.clone().unwrap_or_default();
@@ -2230,18 +3062,140 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
         sheets: Vec::new(),
         cues: Vec::new(),
         entries: Vec::new(),
+        timed: None,
         truncated: false,
         warnings: warnings.clone(),
         capability,
     };
+    if crate::content::format_descriptor(&format_id)
+        .is_some_and(|descriptor| descriptor.asset_class == AssetClass::TimedMedia)
+    {
+        let (timeline, units) = {
+            let conn = state.db.lock();
+            let scope = crate::access::AccessScope::load(&conn, auth)?;
+            let ocr_readable = scope.can_read_field(&asset.asset_id, &asset.placement_path, "ocr");
+            let timeline = crate::timed::content_timeline(&conn, &version, ocr_readable)?;
+            let units: Vec<ContentUnitRow> = if parsed.unit_id.is_some() || parsed.time_ms.is_some()
+            {
+                load_units_visible(&conn, &version.version_id, None)?
+                    .into_iter()
+                    .filter(|unit| ocr_readable || unit.kind != "ocr_frame")
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (timeline, units)
+        };
+        if let Some(unit_id) = &parsed.unit_id
+            && !units.iter().any(|unit| &unit.unit_id == unit_id)
+        {
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+        }
+        let mut truncated = false;
+        let mut blocks = Vec::new();
+        if parsed.unit_id.is_some() || parsed.time_ms.is_some() {
+            let mut remaining_chars = max_chars as usize;
+            let mut selected: Vec<&ContentUnitRow> = units
+                .iter()
+                .filter(|unit| {
+                    if let Some(unit_id) = &parsed.unit_id
+                        && &unit.unit_id != unit_id
+                    {
+                        return false;
+                    }
+                    if let Some(time_ms) = parsed.time_ms {
+                        let start = unit
+                            .start_ms
+                            .or_else(|| unit.locator.get("start_ms").and_then(Value::as_u64));
+                        let end = unit
+                            .end_ms
+                            .or_else(|| unit.locator.get("end_ms").and_then(Value::as_u64));
+                        let Some(start) = start else {
+                            return false;
+                        };
+                        let end = end.unwrap_or(start);
+                        let matches = if end > start {
+                            (time_ms as u64) >= start && (time_ms as u64) < end
+                        } else {
+                            (time_ms as u64) == start
+                        };
+                        if !matches {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect();
+            selected.sort_by(|left, right| {
+                left.order_index
+                    .cmp(&right.order_index)
+                    .then_with(|| left.unit_id.cmp(&right.unit_id))
+            });
+            for unit in selected {
+                let Some(text) = &unit.text else {
+                    continue;
+                };
+                if blocks.len() >= limit as usize {
+                    truncated = true;
+                    break;
+                }
+                if remaining_chars == 0 {
+                    truncated = true;
+                    break;
+                }
+                let (snippet, cut) = truncate_chars(text, remaining_chars.min(MAX_PREVIEW_CHARS));
+                if cut {
+                    truncated = true;
+                }
+                remaining_chars = remaining_chars.saturating_sub(snippet.chars().count());
+                blocks.push(shiori_api::ContentPreviewBlock {
+                    unit_id: Some(unit.unit_id.clone()),
+                    kind: unit.kind.clone(),
+                    locator: unit.locator.clone(),
+                    page: unit
+                        .locator
+                        .get("page")
+                        .and_then(Value::as_u64)
+                        .map(|page| page as u32),
+                    text: snippet,
+                });
+            }
+        }
+        let result = ContentPreviewResult {
+            asset_id: asset.asset_id.clone(),
+            version_id: version.version_id.clone(),
+            format_id: format_id.clone(),
+            subtype: subtype.clone(),
+            parse_state,
+            preview_state,
+            kind: ContentPreviewKind::TimedTimeline,
+            title,
+            text: None,
+            blocks,
+            sheets: Vec::new(),
+            cues: Vec::new(),
+            entries: Vec::new(),
+            timed: Some(timeline),
+            truncated,
+            warnings,
+            capability,
+        };
+        return serde_json::to_value(&result)
+            .map_err(|error| db::internal_error("result encode", error));
+    }
     if frame_format || parse_state == ContentParseState::Unsupported {
         let result = unsupported_result(capability);
         return serde_json::to_value(&result)
             .map_err(|error| db::internal_error("result encode", error));
     }
-    let units = {
+    let units: Vec<ContentUnitRow> = {
         let conn = state.db.lock();
-        load_units(&conn, &version.version_id, None)?
+        let scope = crate::access::AccessScope::load(&conn, auth)?;
+        let ocr_readable = scope.can_read_field(&asset.asset_id, &asset.placement_path, "ocr");
+        load_units_visible(&conn, &version.version_id, None)?
+            .into_iter()
+            .filter(|unit| ocr_readable || unit.kind != "ocr_frame")
+            .collect()
     };
     if let Some(unit_id) = &parsed.unit_id
         && !units.iter().any(|unit| &unit.unit_id == unit_id)
@@ -2339,6 +3293,7 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
                 }],
                 cues: Vec::new(),
                 entries: Vec::new(),
+                timed: None,
                 truncated: table_truncated,
                 warnings: warnings.clone(),
                 capability,
@@ -2403,6 +3358,7 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
                 sheets: Vec::new(),
                 cues,
                 entries: Vec::new(),
+                timed: None,
                 truncated,
                 warnings: warnings.clone(),
                 capability,
@@ -2484,6 +3440,7 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
                 sheets: Vec::new(),
                 cues: Vec::new(),
                 entries,
+                timed: None,
                 truncated,
                 warnings: warnings.clone(),
                 capability,
@@ -2540,6 +3497,7 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
                 sheets: Vec::new(),
                 cues: Vec::new(),
                 entries: Vec::new(),
+                timed: None,
                 truncated,
                 warnings: warnings.clone(),
                 capability,
@@ -2593,7 +3551,7 @@ pub(crate) fn search_format_identity(
 
 /// Serializes content units for the derived lexical search document.
 pub(crate) fn content_doc_json(conn: &Connection, version_id: &str) -> Result<String, ApiError> {
-    let units = load_units(conn, version_id, None)?;
+    let units = load_units_visible(conn, version_id, None)?;
     let payload: Vec<Value> = units
         .into_iter()
         .filter_map(|unit| {
@@ -2611,6 +3569,9 @@ pub(crate) fn content_doc_json(conn: &Connection, version_id: &str) -> Result<St
                 "locator": unit.locator,
                 "text": text,
                 "text_sha256": unit.text_sha256,
+                "track_id": unit.track_id,
+                "start_ms": unit.start_ms,
+                "end_ms": unit.end_ms,
             }))
         })
         .collect();
@@ -2628,6 +3589,9 @@ pub(crate) struct ContentDocEntry {
     pub locator: Value,
     pub text: String,
     pub text_sha256: Option<String>,
+    pub track_id: Option<String>,
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
 }
 
 pub(crate) fn parse_content_doc_json(raw: &str) -> Result<Vec<ContentDocEntry>, ApiError> {
@@ -2677,6 +3641,20 @@ pub(crate) fn parse_content_doc_json(raw: &str) -> Result<Vec<ContentDocEntry>, 
                 .get("text_sha256")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            track_id: item
+                .get("track_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            start_ms: item.get("start_ms").and_then(Value::as_u64).or_else(|| {
+                item.get("locator")
+                    .and_then(|l| l.get("start_ms"))
+                    .and_then(Value::as_u64)
+            }),
+            end_ms: item.get("end_ms").and_then(Value::as_u64).or_else(|| {
+                item.get("locator")
+                    .and_then(|l| l.get("end_ms"))
+                    .and_then(Value::as_u64)
+            }),
         });
     }
     Ok(entries)
@@ -2756,4 +3734,77 @@ pub(crate) fn repair_missing_content(state: &CoreState) -> Result<u64, ApiError>
         repaired += 1;
     }
     Ok(repaired)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_magic_drives_mime_and_format_detection() {
+        let wav = b"RIFF\x24\x00\x00\x00WAVEfmt ";
+        let mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00";
+        let m4a = b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00";
+        let mov = b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00";
+        let ogg = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00";
+        let mp3 = b"ID3\x04\x00\x00\x00\x00\x00\x00";
+        let flac = b"fLaC\x00\x00\x00\x22";
+        let mkv = b"\x1A\x45\xDF\xA3\x01\x00\x00\x00\x00\x00\x00\x1F";
+        let webm = b"\x1A\x45\xDF\xA3\x9F\x42\x86\x81\x01\x42\x82\x84webm";
+        for (path, bytes, mime, format_id) in [
+            ("media/sample.bin", wav.as_slice(), "audio/wav", "wav"),
+            ("media/sample.unknown", mp4.as_slice(), "video/mp4", "mp4"),
+            ("media/sample", m4a.as_slice(), "audio/mp4", "m4a"),
+            ("media/sample", mov.as_slice(), "video/quicktime", "mov"),
+            ("media/sample.dat", ogg.as_slice(), "audio/ogg", "ogg"),
+            ("media/sample.dat", mp3.as_slice(), "audio/mpeg", "mp3"),
+            ("media/sample.dat", flac.as_slice(), "audio/flac", "flac"),
+            (
+                "media/sample.dat",
+                mkv.as_slice(),
+                "video/x-matroska",
+                "mkv",
+            ),
+            ("media/sample.dat", webm.as_slice(), "video/webm", "webm"),
+        ] {
+            assert_eq!(mime_for_path_and_bytes(path, bytes), mime, "{path}");
+            assert_eq!(detect_format_id_by_magic(bytes), Some(format_id), "{path}");
+        }
+        assert_eq!(
+            mime_for_path_and_bytes("media/clip.mkv", b"not a real mkv"),
+            "video/x-matroska"
+        );
+    }
+
+    #[test]
+    fn asset_class_hints_cover_non_frame_formats() {
+        assert_eq!(
+            asset_class_for_file_ref("clip.mkv", None, "video/x-matroska"),
+            AssetClass::TimedMedia
+        );
+        assert_eq!(
+            asset_class_for_file_ref("clip.bin", None, "video/x-matroska"),
+            AssetClass::TimedMedia
+        );
+        assert_eq!(
+            asset_class_for_file_ref("note.md", None, "text/markdown"),
+            AssetClass::Document
+        );
+        assert_eq!(
+            asset_class_for_file_ref("archive.zip", None, "application/zip"),
+            AssetClass::Bundle
+        );
+        assert_eq!(
+            asset_class_for_file_ref("unknown.bin", None, "application/octet-stream"),
+            AssetClass::Opaque
+        );
+        assert_eq!(
+            asset_class_for_file_ref("atlas/frame.atlas", None, "text/plain"),
+            AssetClass::FrameSequence
+        );
+        assert_eq!(
+            asset_class_for_file_ref("image.png", None, "image/png"),
+            AssetClass::StaticImage
+        );
+    }
 }

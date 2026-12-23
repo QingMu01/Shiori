@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.20 |
-| 日期 | 2026-12-23 |
-| 依据 | [设计书 v0.23](../DESIGN.md) · [实现与交付计划 v0.25](../IMPLEMENTATION.md) |
+| 版本 | v0.21 |
+| 日期 | 2026-12-24 |
+| 依据 | [设计书 v0.26](../DESIGN.md) · [实现与交付计划 v0.27](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -69,12 +69,12 @@
 
 | 工具 | 首次交付 | 最低档位 | 逐项判定 |
 |---|---|---|---|
-| `search_assets` | 1.2 | `read_only` | 显式条件优先，过滤先于 Top-K，联络表与卡片编号一致。阶段 2 验证仅按缺失字段分页 |
+| `search_assets` | 1.2 | `read_only` | 显式条件优先，过滤先于 Top-K，联络表与卡片编号一致。阶段 2 验证仅按缺失字段分页；阶段 5.2 文本卡片展示 `timed_match`/`timed_matches` 与带 `track_id`/`start_ms`/`end_ms` 的 `content_locations`（过滤字段与 facet 集合不变） |
 | `get_assets` | 1.2 | `read_only` | 批量读取的版本、修订和帧摘要与选中项对应 |
-| `get_previews` | 1.2 | `read_only` | 预览与帧指纹可回查，缓存重建后可复现 |
+| `get_previews` | 1.2 | `read_only` | 预览与帧指纹可回查，缓存重建后可复现；阶段 5.2 支持可选 `timed`（帧条/联络表，`track_id/start_ms/end_ms/sample_rate_hz/playback_fps`）映射 `previews.timed`，拒绝与候选/序列/帧键混用及非法 kind，文本列出目标时刻/源 PTS/源帧键/轨道 |
 | `read_content` | 1.2 | `read_only` | 指定版本字节摘要一致，资源期限和范围生效，文本截断有标记 |
 | `list_facets` | 1.2 | `read_only` | 受控取值、别名和统计与有效候选一致 |
-| `get_job` | 1.2 | `read_only` | 进度可追踪，终态稳定，按会话隔离 |
+| `get_job` | 1.2 | `read_only` | 进度可追踪，终态稳定，按会话隔离；阶段 5.2 摘要 `media_index` 任务状态、阶段与检查点（不泄露隐藏资产） |
 | `update_metadata` | 2 | `metadata_write` | 核对补标的版本与修订前提、人工值保护、幂等重试、受限字段、逐项冲突和回滚 |
 | `update_collections` | 2 | `metadata_write` | 集合增删改与成员变更可审计，内容位置和访问范围独立 |
 | `import_assets` | 3.1 | `full_content_write` | 预演与正式导入逐项对应（含预检失败项按原索引与错误保留在任务结果），重试复用同一任务 |
@@ -83,15 +83,15 @@
 | `move_assets` | 3.1 | `full_content_write` | 并发移动有冲突反馈，资产身份可追踪 |
 | `delete_assets` | 3.1 | `full_content_write` | 进入回收站后立即从当前检索中移除 |
 | `restore_assets` | 3.1 | `full_content_write` | 保留期内恢复成功，位置冲突和已清除状态可区分 |
-| `export_assets` | 3.2 | `read_only` | 直接目标目录安全校验生效（拒绝库/运行时目录内、符号链接与既有目标），核对原子交付、源版本与清单 |
-| `find_similar` | 4.1 | `read_only` | 参考资产/帧或候选集项校验（`invalid_reference`），无提供方/无索引稳定错误，成功排序、同源/近似副本、帧级、编号预览与游标绑定 |
+| `export_assets` | 3.2 | `read_only` | 直接目标目录安全校验生效（拒绝库/运行时目录内、符号链接与既有目标），核对原子交付、源版本与清单；阶段 5.2 支持 `spec.mode = "timed_frames"` 与 `spec.timed` 透传，文本显示 timed 帧数与交付路径，旧模式兼容 |
+| `find_similar` | 4.1 | `read_only` | 参考资产/帧或候选集项校验（`invalid_reference`），无提供方/无索引稳定错误，成功排序、同源/近似副本、帧级、编号预览与游标绑定；阶段 5.2 参考支持 `track_id`/`time_ms`（候选形式禁止），文本展示参考时间与 `timed_match`/`timed_matches` |
 | `manage_candidates` | 4.1 | `read_only` | 六种动作严格按动作校验字段；会话隔离、解析状态与提示、捕获版本预览、捕获修订写回与过期/不存在不泄露 |
 | `cancel_job` | 4.1 | `read_only` | 排队取消、执行中请求、已取消幂等、终态保留已发布输出摘要；所有权与不可见任务不泄露 |
 | `get_capabilities` | 4.1 | `read_only` | 有效档位、`visible_tools`（阶段 4.1 为 11/13/19，4.3 为 12/14/20，5.1 起为 13/15/21）、任务范围、候选集限额与大小上限；不泄露令牌 |
 | `get_rights` | 4.3 | `read_only` | 已知/未知字段、派生状态、复核值、来源与可选历史；字段过滤、隐藏资产 `not_found`、不可读字段 `out_of_scope`，不泄露不可读字段；未知字段/非法参数 schema 拒绝 |
-| `inspect_content` | 5.1 | `read_only` | `formats`/`inspect`/`units`/`read_unit`/`preview` 按动作严格校验；返回 Core `content.*` DTO 与格式/解析状态/工具版本/定位符/截断摘要；HTML/SVG 只输出静态文本；隐藏资产/版本/单元 `not_found`；非帧 `get_previews` 保持 `unsupported_type` 且不伪造预览 |
+| `inspect_content` | 5.1 | `read_only` | `formats`/`inspect`/`units`/`read_unit`/`preview` 按动作严格校验；返回 Core `content.*` DTO 与格式/解析状态/工具版本/定位符/截断摘要；HTML/SVG 只输出静态文本；隐藏资产/版本/单元 `not_found`；非帧 `get_previews` 保持 `unsupported_type` 且不伪造预览；阶段 5.2 增加 `audition`（映射 `content.audition`，音频 base64 仅在 `structuredContent.data_base64`、文本不回显大对象），`inspect`/`units`/`preview` 展示轨道、`timed_index`、时间线与时间定位（`tool_missing`/`no_audio_track`/`unsupported_asset_class` 原样透传） |
 
-在 v1 完整授权条件下，三档分别可见 7、9、15 个工具；阶段 4.1 起三档分别可见 11、13、19 个工具（新增 4 个只读工具，且 `get_assets`/`get_previews`/`update_metadata` 增加向后兼容的候选引用模式）；阶段 4.3 起三档分别可见 12、14、20 个工具（新增只读 `get_rights`，`search_assets`/`list_facets` 支持权利过滤字段）；阶段 5.1 起三档分别可见 13、15、21 个工具（新增只读 `inspect_content`，`search_assets` 支持 `format_id`/`format_subtype` 与 `content_locations` 定位提示，`list_facets` 显式支持格式字段）。验证能力变动通知、旧列表调用、短期资源、分页及批量部分成功。对写命令重放相同幂等请求，检查重复效果、跨会话隔离和并发冲突。HTTP 传输除工具矩阵外，核对回环绑定、Host/Origin/Authorization 校验、4 MiB/媒体类型/方法/路径拒绝、batch 与 SSE 通知顺序、202 无体和无 GET/DELETE 端点（见 [MCP 契约 §8](../contracts/mcp.md)）。完整版按新增契约扩展这张表，并复测 v1 客户端。
+在 v1 完整授权条件下，三档分别可见 7、9、15 个工具；阶段 4.1 起三档分别可见 11、13、19 个工具（新增 4 个只读工具，且 `get_assets`/`get_previews`/`update_metadata` 增加向后兼容的候选引用模式）；阶段 4.3 起三档分别可见 12、14、20 个工具（新增只读 `get_rights`，`search_assets`/`list_facets` 支持权利过滤字段）；阶段 5.1 起三档分别可见 13、15、21 个工具（新增只读 `inspect_content`，`search_assets` 支持 `format_id`/`format_subtype` 与 `content_locations` 定位提示，`list_facets` 显式支持格式字段）。阶段 5.2 保持 13/15/21 与 21 个工具，不新增工具或过滤/facet 字段：扩展 `inspect_content`（`audition` 试听与时间线/轨道/索引输出）、`get_previews`（可选 `timed` 定时预览）、`export_assets`（`timed_frames`/`timed`）、`find_similar`（时间参考与 `timed_match(s)`）、`search_assets`（时间定位文本）与 `get_job`（`media_index` 摘要）。验证能力变动通知、旧列表调用、短期资源、分页及批量部分成功。对写命令重放相同幂等请求，检查重复效果、跨会话隔离和并发冲突。HTTP 传输除工具矩阵外，核对回环绑定、Host/Origin/Authorization 校验、4 MiB/媒体类型/方法/路径拒绝、batch 与 SSE 通知顺序、202 无体和无 GET/DELETE 端点（见 [MCP 契约 §8](../contracts/mcp.md)）。完整版按新增契约扩展这张表，并复测 v1 客户端。
 
 按设计书 §7.4 逐族复验错误与调用者的下一步。检查参数修正、重新读取、申请授权、退避和终止的提示是否对应。记录错误码、重试属性与允许披露的资源信息。
 
@@ -694,6 +694,57 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 - 本轮 Core/CLI/MCP 测试均使用真实临时库与真实 `shiori-core`/`shiori-cli`/`shiori-mcp` 进程（MCP 另起真实回环 HTTP 适配器进程）；工具版本来自本机 `pdftotext 26.12.0` 与 `unzip 6.00`，PDF/ZIP 工具缺失场景通过 CLI 测试以空 `PATH` 启动 Core 实测（同时验证 `available=false`、`tool_missing` 状态与源文件可读/条目列表保留）；未调用外部模型。
 - 未验证项沿用：Windows 原生运行与构建、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制、原生 GUI 交互与真实外部模型供应商仍未验证，不得以本地 Linux 自动测试结果替代；桌面端阶段 5.1 仅同步桥接白名单、薄 API 包装与白名单测试，未新增内容格式/单元 UI 页面，因此未执行新的桌面手工走查。纯文档族（非 HTML/SVG）的损坏/非法 UTF-8 解析失败样本与引擎描述损坏样本未单独构造，当前损坏/拒绝证据由 PDF/ZIP/opaque 与超限预算覆盖；后续格式族（5.2 视频/音频、5.3 模型/骨骼动画）尚未实现。
 
+## 阶段 5.2 实测验收记录（2026-12-24）
+
+2026-12-24 在本地 Linux 完成阶段 5.2 时间媒体适配与验收（应用版本仍为 0.2.0；Core API v0.36、MCP v0.30、设计书 v0.26、实现与交付计划 v0.27；库 schema v20；MCP 工具 21 个与档位 13/15/21 保持不变）。环境：Linux 7.3.9-1-cachyos x86_64（CachyOS）；`rustc 1.100.1`、`cargo 1.100.1`、Node.js v24.22.3、pnpm 12.29.0；本机外部工具 `ffmpeg n9.1` 与 `ffprobe n9.1`。
+
+### 范围
+
+- **Core/API/存储（5.2A/5.2B 已随工作树实现）**：库 schema v19→v20——`timed_media` 容器导入与原始文件包、`timed_tracks`/`media_frames`/`media_checkpoints`、`content_units` 时间列与 `media_index_state`、`transcription` 策略/分析实体；受控 `ffprobe`/`ffmpeg` 探测与 `derived/media-tools.json` 版本缓存（工具缺失/损坏/纯音频/静音/VFR/旋转/SAR 语义）；共享有理数左闭右开采样计划与显示区间映射；`previews.timed` 定时帧条/联络表与缓存重建；`assets.export` `timed_frames`（`shiori-export-timed` v1、`items/{index:04}/timed/frame-{o:04}.png`、清单 `timed_frames`）；`assets.save_as` `scope = "timed"`（FileRefs/FrameMap/Sequence/`derived_from`/重抽核对）；`media_index` 长任务（侧载/内嵌字幕、故事板帧/OCR/视觉采样、音频波形、分段检查点/取消/重启续跑/`force`/工具缺失降级）；`transcription` 30 秒音频分块 WAV 转写与严格响应校验；`content.audition`（WAV 试听/缓存/30 秒上限/8–48 kHz/1–2 声道）；`assets.search` `timed_match`/`timed_matches` 与带时间字段 `content_locations`、`assets.find_similar` 时间参考/媒体帧命中/版本隔离、`admin.media_index.submit`。
+- **MCP（工具面保持 21，档位 13/15/21）**：`inspect_content` 增加 `action = "audition"`（映射 `content.audition`，`structuredContent` 为 `ContentAuditionResult` 原样对象，音频 base64 仅在 `structuredContent.data_base64`、文本不回显大对象）并扩展 `inspect`/`units`/`preview` 的轨道、`timed_index`、时间线/时间定位输出；`get_previews` 支持可选 `timed`（`track_id?`、`start_ms`/`end_ms`、`sample_rate_hz{num,den}`、可选 `playback_fps` 提示）与 `kind = filmstrip|contact_sheet`，映射 `previews.timed` + `previews.read`，拒绝候选/序列/帧键混用与非法 kind，文本列出目标时刻/源 PTS/源帧键/轨道；`export_assets` 支持 `spec.mode = "timed_frames"` 与 `spec.timed` 透传并显示 timed 帧数；`find_similar` 参考支持 `track_id`/`time_ms`（候选形式禁止）并展示参考时间与 `timed_match(s)`；`search_assets` 文本卡片展示 `timed_match(s)` 与带轨道/时间的 `content_locations`（无新过滤字段/facet）；`get_job` 展示 `media_index` 阶段/检查点摘要。stdio 与回环 HTTP 工具数一致（`http_transport` 21 工具矩阵继续通过）。
+- **CLI**：新增 `content audition`（`--track-id`/`--start-ms`/`--end-ms`/`--duration-ms`/`--sample-rate-hz`/`--channels`/`--inline`/`--output`，文本只输出元数据/缓存键，`--output` 写 WAV，`--json` 按 DTO）、`preview timed`（有理采样率 `--sample-rate-num/--sample-rate-den`、`--playback-fps-num/--playback-fps-den` 提示、`kind`、`--columns`/`--background`/`--inline`/`--output`）、`media index submit`（`--force`/`--wait`）；`content inspect/units/preview` 显示轨道、媒体索引与时间定位；`search`/`find-similar` 文本展示时间命中与定位；`analysis provider set`/`policy get|set`/`preview`/`submit`/`coverage`/`usage` 支持 `transcription`，`switch preview|submit|activate|rollback` 与 `index compare` 对 `transcription` 输出稳定错误说明；`export create --spec` 与 `asset save-as --selection` 透传 timed 规格；`job list --kind media_index` 与 `job get` 展示 `media_index` 结果；`job cancel` 覆盖媒体索引任务。
+- **桌面端最小同步**：`apps/desktop/src/core/methods.ts`、`apps/desktop/src-tauri/src/lib.rs` 的 `ALLOWED_METHODS`、`apps/desktop/src/core/api.ts` 薄包装与 `apps/desktop/src/core/methods.test.ts` 加入 `previews.timed`、`content.audition`、`admin.media_index.submit`；未新增时间媒体 UI 页面或手工走查。
+- **契约与文档**：`docs/contracts/mcp.md` v0.30（§2.3、§3.1/§3.3/§3.5/§3.6/§3.15/§3.16/§3.21、§4–§9），`docs/IMPLEMENTATION.md` v0.27 同版本补充，`AGENTS.md`、`README.md`、`packaging/release/INSTALL.md` 与 `docs/handbook/03-full.md` 同步阶段 5.2 状态；`scripts/check-versions.mjs`/`package-release.mjs`/`release-smoke.mjs` 工具面保持 21/13/15/21。
+
+### 实测证据
+
+| 项目 | 实测结果与证据 |
+|---|---|
+| 格式与工具版本 | `content.formats` 返回 `timed_media` 已支持与 `mp4`/`mov`/`webm`/`mkv`/`avi`/`ogg`/`wav`/`mp3`/`flac`/`m4a`/`aac` 格式行，工具列出实际 `ffmpeg n9.1`/`ffprobe n9.1`（`available=true`）；CLI/MCP 两套测试在空 `PATH`（`/nonexistent-shiori-tools`）下启动 Core 时工具为 `available=false`，`mkv` 导入仍成功、`profile.parse_state = tool_missing`、侧载字幕仍索引、源字节可读、`content.audition`/`preview timed` 返回稳定 `tool_missing`、`media_index` 任务 `tool_missing=true`/`status=partial` |
+| 合成火花视频与定时预览/导出/另存 | 合成 96 帧 16×16、24 fps（4 秒）视频（`ffv1`）+ 440/660 Hz 音频 + 侧载 SRT；`previews.timed` 在 `[3.200, 3.700)` 秒按 24/1 Hz 生成 12 个目标（`processor = shiori-timed-preview@1`、`track_id = v0`、`frames = s00..s11`、首目标 `target_time_ms = 3200.0`、逐帧含 `source_pts_ticks`/`source_frame_key`/`decode_index`），`contact_sheet` 列数 4；`export timed_frames` 产出 `items/0000/timed/frame-0000.png..frame-0011.png` 与 `manifest.json`（`shiori-export-timed@1`、`timed_frames.plan.target_count = 12`）；`assets.save_as` `scope = "timed"` 生成新 `frame_sequence` 资产：12 个 FileRef（首个 `primary`、其余 `attachment` 顺序 ordinal）、FrameMap `files`、Sequence `default`、`derived_from` 与 `derivation`（`shiori-save-as-timed@1`、完整 `selection`）；24 fps 播放 `total_duration_ms = 500.0`，12 fps 播放同组帧 `total_duration_ms = 1000.0`。证据：Core `phase5_2a` 13 项；CLI `phase5_2::cli_timed_media_end_to_end_preview_export_save_as_audition_transcription`；MCP `phase5_2::phase5_2_timed_preview_export_audition_and_find_similar` |
+| 字幕、转写、OCR、画面相似与时间定位检索 | 侧载字幕两段对白（`lantern in the mist`/`another lantern`）检索返回两条 `timed_match(s)`（`hit_basis = subtitle`、`track_id = sub0`、`start_ms = 500/2500`）与带 `track_id`/`start_ms` 的 `content_locations`，CLI/MCP 文本与 JSON 均核对；CLI 本地 stub 转写 provider 将音频片段转为 `transcript_segment`（`track_id = a0`、`text = orchid`），搜索命中 `hit_basis = transcript`，`analysis coverage`/`usage` 记录 `transcription`；Core `phase5_2b` 另覆盖两处对白转写、故事板帧 OCR `signboard`、视觉向量相似检索与两视频轨隔离；试听 `[0,1500)` ms 返回 `audio/wav` 16 kHz 单声道 RIFF/WAVE（MCP 实测 `byte_length = 48078`、HTML-free base64 不入文本、缓存命中同 `cache_key`/`sha256`），`inline=false` 仅返回元数据/缓存键；CLI `--output` 写出 WAV、文本模式不打印 base64 |
+| 媒体索引检查点、取消与重启恢复 | Core `phase5_2b`：导入自动入队 `media_index`，任务包含 `subtitles_sidecar`/`frames`/`audio_waveform` 等阶段与 `media_checkpoints`（`partial`/`done`）；运行中取消保留已完成检查点且不写 `done`，再次提交从检查点续跑至 `done`；重复提交同源已完成任务 `reused = true`；`force` 复用活跃任务或原子重置检查点后重跑且单元排序/ID 确定；故障注入中断后重启从检查点恢复；最后音频阶段后取消不误写 `done`。CLI `phase5_2` 验证空 PATH 下 `media index submit --wait` 返回 `media_index` 结果、`job cancel` 对终态任务返回 `already_terminal`、`job list --kind media_index`/`job get` 展示阶段；MCP `phase5_2` 验证 `get_job` 输出 `result: media_index`、阶段/检查点与 `tool_missing=true` |
+| 工具缺失/纯音频/静音/VFR/转写失败降级 | 工具缺失路径见上；Core `phase5_2a` 覆盖纯音频无视频轨 `no_video_track`、损坏容器 `failed`、静音视频按画面采样、VFR 显示区间/边缘夹取与多目标同源帧纯函数测试、旋转/SAR 几何函数；Core `phase5_2b` 覆盖静音视频试听 `no_audio_track`、无音轨资产不产生转写单元、转写外部/本地局部性（本地任务外部调用计数 0）、provider 失败/超时/非法响应/响应越界稳定失败且不影响字幕/画面、长文件 30 秒分段与检查点、音频起点 `start_pts` 偏移不变式；MCP/CLI 空 PATH 测试验证 `tool_missing` 下侧载字幕仍可检索/读取且 `content.audition`、`preview timed` 稳定报错；`export timed_frames` 缺 `spec.timed`/携带 `selection` 返回稳定 `invalid_request` |
+
+### 关键测试证据
+
+| 项目 | 证据 | 覆盖 |
+|---|---|---|
+| 阶段 5.2 Core（5.2A+5.2B） | `crates/shiori-core/tests/phase5_2a.rs`（13 项）、`crates/shiori-core/tests/phase5_2b.rs`（13 项） | v18→v19/v19→v20 迁移与备份负向校验/恢复清空懒重建；纯函数采样/映射/几何/VFR；条件 FFmpeg 合成视频导入、轨道、定时预览/导出/另存/交付重抽核对、替换换版与取消清理；侧载字幕、转写、OCR、视觉相似、时间定位检索、试听、字段/资产 ACL、版本/轨道隔离；媒体索引检查点/取消/重启续跑/`force`/幂等/工具缺失/损坏/静音/纯音频降级；转写本地与外部局部性/失败/超时/非法响应/覆盖率/用量/切换拒绝；长文件 30 秒分段与试听上限；时间线 `unit_id`/`time_ms` 过滤；重建清理媒体派生与 GC 覆盖媒体缓存 |
+| 阶段 5.2 CLI | `crates/shiori-cli/tests/phase5_2.rs`（2 项） | 真实临时 Core/CLI：空 `PATH` 下 `media index submit --wait`/`job cancel/list/get`、`content formats/inspect/units` 显示工具缺失与侧载字幕、`content audition`/`preview timed` 稳定 `tool_missing`、侧载字幕搜索时间定位、timed export spec 预检错误、`find-similar` 时间参考校验错误、`analysis provider/policy/preview/coverage/usage` 的 `transcription` 与 `switch` 稳定错误；FFmpeg 可用时合成短片导入→媒体索引→`inspect`/`units`/`content preview`→`preview timed`（PNG 与文本）→`content audition` 写 WAV→timed export→save-as 24fps 500ms/12fps 1000ms→侧载字幕搜索→本地 stub 转写批次→`transcript_segment` 单元与转写搜索/覆盖率/用量 |
+| 阶段 5.2 MCP | `crates/shiori-mcp/tests/phase5_2.rs`（3 项） | 21 工具与 13/15/21 档位、`get_capabilities.visible_tools`、`get_previews`/`export_assets`/`find_similar`/`inspect_content` 扩展 schema 与适配器校验（缺失采样率、非法 timed kind、候选混用、候选参考带 track、缺失 `start_ms`）；空 PATH 下侧载字幕检索/时间定位、`inspect`/`preview` 时间线与 `tool_missing`、`get_job` 媒体索引结果；FFmpeg 可用时定时预览（帧条/联络表、目标时刻/源 PTS/源帧键）、定时导出任务与 `get_job`、试听元数据/数据/缓存、时间参考错误（越界、非视频轨、未知轨道）与 LD 定时导出文件核对 |
+| 21 工具双传输矩阵 | `crates/shiori-mcp/tests/http_transport.rs::http_and_stdio_21_tool_matrix_permissions_idempotency_revocation` | 三档 13/15/21；21 个工具 stdio 与 HTTP 响应一致（含 `inspect_content` 扩展后的 `inspect_content`）、隐藏工具 `capability_required`、未知工具、撤销与 SSE 通知 |
+| 桌面白名单/薄包装 | `apps/desktop/src/core/methods.ts`、`src-tauri/src/lib.rs`、`api.ts`、`methods.test.ts` | `previews.timed`/`content.audition`/`admin.media_index.submit` 进入前后端一致白名单并有 `methods.test.ts` 用例；提供薄 API 包装（返回 `Params`），未新增时间媒体 UI |
+
+### 自动验证结果
+
+| 项目 | 命令 | 实际结果 |
+|---|---|---|
+| 版本/契约/工具面/schema 对齐 | `node scripts/check-versions.mjs --json` | `ok: true`，37 项检查全部通过；应用版本 0.2.0；Core API v0.36、MCP v0.30、设计书 v0.26、实现计划 v0.27、本记录 v0.21；库 schema v20；MCP 工具 21 个（13/15/21） |
+| 格式检查 | `cargo fmt --all -- --check` | 通过（退出码 0） |
+| 静态检查 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过（退出码 0，无警告） |
+| 全量 workspace 测试 | `cargo test --workspace --locked` | 通过：494 项，0 失败（`shiori-api` 30；`shiori-core` 327，含 `phase5_2a` 13、`phase5_2b` 13；`shiori-cli` 30，含 `phase5_2` 2；`shiori-desktop` 46；`shiori-mcp` 61，含 `phase5_2` 3）；doc-tests 0 |
+| 阶段 5.2 CLI 测试 | `cargo test -p shiori-cli --test phase5_2 --locked` | 2 项通过（FFmpeg 可用时全路径执行；空 `PATH` 覆盖 `tool_missing`） |
+| 阶段 5.2 MCP 测试 | `cargo test -p shiori-mcp --test phase5_2 --locked` | 3 项通过（FFmpeg 可用时全路径执行；空 `PATH` 覆盖 `tool_missing`） |
+| 前端测试与构建 | `pnpm --dir apps/desktop test`；`pnpm --dir apps/desktop build` | 136 项通过（新增阶段 5.2 白名单测试 1 项），0 失败；`vue-tsc --noEmit` 与 Vite 构建通过 |
+| 桌面 Rust 测试 | `cargo test -p shiori-desktop --locked`（含于 workspace） | 46 项通过；白名单与 `methods.test.ts` 保持一致 |
+
+### 条件跳过、实测命令与未验证项
+
+- 本地复现命令：`cargo test -p shiori-core --test phase5_2a --locked`、`cargo test -p shiori-core --test phase5_2b --locked`、`cargo test -p shiori-cli --test phase5_2 --locked`、`cargo test -p shiori-mcp --test phase5_2 --locked`、`cargo test --workspace --locked`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`node scripts/check-versions.mjs --json`、`pnpm --dir apps/desktop test`、`pnpm --dir apps/desktop build`。CLI 典型流程：导入带侧载字幕的合成短片 → `shiori media index submit --asset-id ID --wait --json` → `shiori content inspect --asset-id ID --include-units --json` → `shiori preview timed --asset-id ID --start-ms 3200 --end-ms 3700 --sample-rate-num 24 --sample-rate-den 1 --kind filmstrip --output filmstrip.png --json` → `shiori content audition --asset-id ID --start-ms 0 --end-ms 1500 --output clip.wav --json` → `shiori export create --items ... --target-dir <OUTSIDE> --spec '{"mode":"timed_frames","timed":{"start_ms":3200,"end_ms":3700,"sample_rate_hz":{"num":24,"den":1}}}' --wait --json` → `shiori asset save-as --asset-id ID --selection '{"scope":"timed","timed":{...},"timing":{"fps":24,"loop":true}}' --wait --json` → `shiori search lantern --json` → `shiori analysis submit --task-kind transcription --asset-id ID --wait --json`。
+- **条件 FFmpeg 测试说明**：Core/CLI/MCP 的 FFmpeg 用例统一调用 helper；`ffmpeg`/`ffprobe` 可执行时正常执行，缺失时输出稳定 `SHIORI_TEST_SKIP reason=ffmpeg_tools_unavailable` 并跳过；设置 `SHIORI_REQUIRE_FFMPEG_TESTS=1` 时缺失直接失败。本机 `ffmpeg`/`ffprobe` 均为 `n9.1`，所有条件用例均实际执行（无跳过）；空 `PATH` 用例通过为 Core 进程设置受限环境验证 `tool_missing` 路径。
+- **未验证项（如实标注）**：真实外部模型供应商未调用（转写/语义/OCR/视觉相似均使用本地确定性 stub 或 Core 测试桩）；Windows 原生运行/构建、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制与原生 GUI 交互仍未验证；真实内嵌字幕容器样本（当前 CLI/MCP 使用侧载 SRT，Core 逻辑与响应校验已实现但未构造真实内嵌字幕轨容器样本）、真实旋转/SAR 编码容器样本（当前以纯函数与几何测试覆盖，未构造带 rotation/SAR 元数据的真实容器文件）及真实 VFR 容器样本（当前以帧时间辅助函数测试覆盖）未纳入本机端到端实测；桌面端仅同步白名单、薄 API 包装与白名单测试，未新增时间媒体 UI 页面，因此未执行新的桌面手工走查；阶段 5.3 及之后的完整版能力尚未实现。
+
 ## 发布检查
 
 在仓库根目录运行现有构建命令。Linux 与 Windows 分别执行，记录 runner、工具链版本、实际执行的测试数和失败项。
@@ -732,6 +783,7 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.21 | 2026-12-24 | 阶段 5.2 实测验收记录：时间媒体与采样交付/检索/字幕/转写/试听全链路（schema v20、Core API v0.36、MCP v0.30、设计书 v0.26、实现计划 v0.27）；MCP 工具面保持 21/13/15/21 并扩展 `inspect_content` 试听/时间线、`get_previews` 定时预览、`export_assets` `timed_frames`、`find_similar` 时间参考、`search_assets` 时间定位与 `get_job` `media_index`；CLI `content audition`/`preview timed`/`media index submit`/`transcription` 与 timed 导出另存透传，桌面白名单/薄包装同步；合成火花视频 [3.200,3.700)@24Hz 12 帧预览/导出/另存（24fps 500ms/12fps 1000ms）、侧载字幕/转写/OCR/相似/时间检索、媒体索引检查点/取消/重启恢复与工具缺失/纯音频/静音/VFR/转写失败降级证据；Core `phase5_2a` 13 项、`phase5_2b` 13 项、CLI `phase5_2` 2 项、MCP `phase5_2` 3 项、workspace 494 项、前端 136 项与构建、桌面 Rust 46 项、版本检查 37 项、fmt/clippy 通过；条件 FFmpeg 跳过策略与未验证项（真实内嵌字幕/旋转/SAR/VFR 容器、真实外部模型、Windows/Arch/CI、时间媒体 UI）如实标注；同步设计书 v0.26、实现计划 v0.27、Core API v0.36、MCP v0.30。 |
 | v0.20 | 2026-12-23 | 阶段 5.1 实测验收记录：格式适配与内容定位（schema v18、Core API v0.34、MCP v0.27、设计书 v0.23、实现计划 v0.25）；MCP 工具面 20→21（新增只读 `inspect_content`，搜索格式过滤/`content_locations` 与 facet 格式字段，档位 13/15/21，双传输一致）、CLI `content formats/inspect/units/read-unit/preview` 与非 PNG 导入、桌面白名单/薄包装同步；格式能力矩阵（19 格式/7 类别、支持版本/解析器/本机工具 `pdftotext 26.12.0` 与 `unzip 6.00`）、各格式族正常/缺件/换版/损坏/工具缺失证据、Core `phase5_1` 11 项、CLI `phase5_1` 2 项、MCP `phase5_1` 3 项、workspace 453 项、前端 135 项与构建、桌面 Rust 46 项、版本检查 37 项、fmt/clippy 通过；MCP 能力矩阵新增 `inspect_content` 行与 21/13/15/21；同步设计书 v0.23、实现计划 v0.25、Core API v0.34、MCP v0.27；未验证项沿用并说明未新增格式 UI 与未单独构造的损坏样本。 |
 | v0.19 | 2026-12-23 | 阶段 4.3 实测验收记录：权利事实与独立读取访问控制能力、MCP 工具面 19→20（新增 `get_rights` 与搜索/facet 权利过滤、档位 12/14/20、双传输一致）、CLI `rights get/revise/backfill/revert` 与 `access-rule list/get/set/delete`、桌面白名单/薄包装同步；Core `phase4_3` 10 项、CLI `phase4_3` 2 项、MCP `phase4_3` 3 项、workspace 425 项、前端 134 项与构建、桌面 Rust 46 项、版本检查 37 项、fmt/clippy 通过；MCP 能力矩阵新增 `get_rights` 行与 20/12/14/20；同步设计书 v0.22、实现计划 v0.24、Core API v0.33、MCP v0.25；库 schema v17；未验证项沿用并说明未新增权利/访问 UI。 |
 | v0.18 | 2026-12-23 | 阶段 4.2 实测验收记录：Core `phase4_2` 18 项、Core `ops` 备份 v16 校验 1 项与 CLI `phase4_2` 4 项（提供方部署局部性/能力矩阵、切换预演/提交/激活/回滚、两代覆盖/费用、取消批次、冻结样本比较与错误路径）；新增/扩展 CLI `provider set`、`analysis capabilities`、`analysis switch`、`analysis index` 命令；workspace 410 项、版本检查 37 项、fmt/clippy 通过；MCP 工具面保持 19/11/13/19，桌面端新方法桥接未改；同步设计书 v0.21、实现计划 v0.23、Core API v0.32；库 schema v16；未验证项沿用。 |

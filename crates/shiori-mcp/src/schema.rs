@@ -135,6 +135,48 @@ fn search_preview_schema() -> Value {
     })
 }
 
+fn rational_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "num": { "type": "integer", "minimum": 1 },
+            "den": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["num", "den"]
+    })
+}
+
+fn timed_sampling_spec_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "track_id": { "type": "string", "minLength": 1 },
+            "start_ms": { "type": "integer", "minimum": 0 },
+            "end_ms": { "type": "integer", "minimum": 1 },
+            "sample_rate_hz": rational_schema(),
+            "playback_fps": rational_schema()
+        },
+        "required": ["start_ms", "end_ms", "sample_rate_hz"]
+    })
+}
+
+fn timed_preview_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "track_id": { "type": "string", "minLength": 1 },
+            "start_ms": { "type": "integer", "minimum": 0 },
+            "end_ms": { "type": "integer", "minimum": 1 },
+            "sample_rate_hz": rational_schema(),
+            "playback_fps": rational_schema()
+        },
+        "required": ["start_ms", "end_ms", "sample_rate_hz"]
+    })
+}
+
 pub fn tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
@@ -199,7 +241,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "get_previews",
-            description: "Generate a numbered frame, contact sheet, filmstrip or slot overlay preview for a version.",
+            description: "Generate a numbered frame, contact sheet, filmstrip, timed sampling board or slot overlay preview for a version.",
             min_tier: CapabilityTier::ReadOnly,
             input_schema: json!({
                 "type": "object",
@@ -213,7 +255,8 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     "background": { "type": "string", "enum": ["checkerboard", "light", "dark"] },
                     "columns": { "type": "integer", "minimum": 1, "maximum": 16 },
                     "candidate_set_id": { "type": "string" },
-                    "candidate_index": { "type": "integer", "minimum": 0 }
+                    "candidate_index": { "type": "integer", "minimum": 0 },
+                    "timed": timed_preview_schema()
                 },
                 "required": ["kind"]
             }),
@@ -542,7 +585,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "export_assets",
-            description: "Submit an asynchronous controlled export of selected versions or frames to an absolute destination directory outside the library and runtime; returns a job, delivery id and target path.",
+            description: "Submit an asynchronous controlled export of selected versions, frames or timed sampling range to an absolute destination directory outside the library and runtime; returns a job, delivery id and target path.",
             min_tier: CapabilityTier::ReadOnly,
             input_schema: json!({
                 "type": "object",
@@ -554,7 +597,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                         "type": "object",
                         "additionalProperties": false,
                         "properties": {
-                            "mode": { "type": "string", "enum": ["frames", "source_files"] },
+                            "mode": { "type": "string", "enum": ["frames", "source_files", "timed_frames"] },
                             "format": { "type": "string", "enum": ["png"] },
                             "selection": {
                                 "type": "object",
@@ -570,7 +613,8 @@ pub fn tool_defs() -> Vec<ToolDef> {
                                         "items": { "type": "string", "minLength": 1, "maxLength": 128 }
                                     }
                                 }
-                            }
+                            },
+                            "timed": timed_sampling_spec_schema()
                         }
                     },
                     "items": {
@@ -594,7 +638,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "find_similar",
-            description: "Find active assets or frames visually similar to a reference asset/frame or candidate-set item using the current visual index.",
+            description: "Find active assets or frames visually similar to a reference asset/frame, timed point or candidate-set item using the current visual index.",
             min_tier: CapabilityTier::ReadOnly,
             input_schema: json!({
                 "type": "object",
@@ -608,6 +652,8 @@ pub fn tool_defs() -> Vec<ToolDef> {
                             "version_id": { "type": "string" },
                             "sequence_name": { "type": "string" },
                             "frame_key": { "type": "string" },
+                            "track_id": { "type": "string", "minLength": 1 },
+                            "time_ms": { "type": "integer", "minimum": 0 },
                             "candidate_set_id": { "type": "string" },
                             "index": { "type": "integer", "minimum": 0 }
                         }
@@ -698,7 +744,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "inspect_content",
-            description: "Inspect content format capabilities, parsed profiles, locatable text units and controlled document previews.",
+            description: "Inspect content format capabilities, parsed profiles, timed tracks/units, controlled previews and audition clips.",
             min_tier: CapabilityTier::ReadOnly,
             input_schema: json!({
                 "type": "object",
@@ -706,7 +752,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["formats", "inspect", "units", "read_unit", "preview"]
+                        "enum": ["formats", "inspect", "units", "read_unit", "preview", "audition"]
                     },
                     "asset_id": { "type": "string" },
                     "version_id": { "type": "string" },
@@ -720,7 +766,14 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     "offset": { "type": "integer", "minimum": 0 },
                     "max_chars": { "type": "integer", "minimum": 1, "maximum": 65536 },
                     "page": { "type": "integer", "minimum": 1 },
-                    "time_ms": { "type": "integer", "minimum": 0 }
+                    "time_ms": { "type": "integer", "minimum": 0 },
+                    "track_id": { "type": "string", "minLength": 1 },
+                    "start_ms": { "type": "integer", "minimum": 0 },
+                    "end_ms": { "type": "integer", "minimum": 1 },
+                    "duration_ms": { "type": "integer", "minimum": 1 },
+                    "sample_rate_hz": { "type": "integer", "minimum": 8000, "maximum": 48000 },
+                    "channels": { "type": "integer", "minimum": 1, "maximum": 2 },
+                    "inline": { "type": "boolean" }
                 },
                 "required": ["action"]
             }),
@@ -1069,6 +1122,43 @@ fn validate_get_previews(arguments: &Value) -> Result<(), ApiError> {
     };
     let has_candidate_set = object.contains_key("candidate_set_id");
     let has_candidate_index = object.contains_key("candidate_index");
+    if let Some(timed) = object.get("timed").and_then(Value::as_object) {
+        if has_candidate_set || has_candidate_index {
+            return Err(invalid(
+                "timed previews require asset_id and cannot use candidate references".to_string(),
+                "candidate_set_id",
+                "invalid_value",
+            ));
+        }
+        if !object.contains_key("asset_id") {
+            return Err(invalid(
+                "missing required argument `asset_id`".to_string(),
+                "asset_id",
+                "missing_field",
+            ));
+        }
+        for forbidden in ["sequence", "frame_key"] {
+            if object.contains_key(forbidden) {
+                return Err(invalid(
+                    format!("`{forbidden}` is not allowed with timed"),
+                    forbidden,
+                    "invalid_value",
+                ));
+            }
+        }
+        match object.get("kind").and_then(Value::as_str) {
+            Some("filmstrip" | "contact_sheet") => {}
+            _ => {
+                return Err(invalid(
+                    "timed preview kind must be filmstrip or contact_sheet".to_string(),
+                    "kind",
+                    "invalid_value",
+                ));
+            }
+        }
+        let _ = timed;
+        return Ok(());
+    }
     if has_candidate_set || has_candidate_index {
         if !has_candidate_set {
             return Err(invalid(
@@ -1127,6 +1217,8 @@ fn validate_find_similar(arguments: &Value) -> Result<(), ApiError> {
             || reference.contains_key("version_id")
             || reference.contains_key("sequence_name")
             || reference.contains_key("frame_key")
+            || reference.contains_key("track_id")
+            || reference.contains_key("time_ms")
         {
             return Err(invalid_reference());
         }
@@ -1497,6 +1589,18 @@ fn validate_inspect_content(arguments: &Value) -> Result<(), ApiError> {
             "max_chars",
             "limit",
         ],
+        "audition" => &[
+            "action",
+            "asset_id",
+            "version_id",
+            "track_id",
+            "start_ms",
+            "end_ms",
+            "duration_ms",
+            "sample_rate_hz",
+            "channels",
+            "inline",
+        ],
         _ => return Ok(()),
     };
     for key in object.keys() {
@@ -1513,6 +1617,10 @@ fn validate_inspect_content(arguments: &Value) -> Result<(), ApiError> {
         "read_unit" => {
             require_field(object, "asset_id", "")?;
             require_field(object, "unit_id", "")?;
+        }
+        "audition" => {
+            require_field(object, "asset_id", "")?;
+            require_field(object, "start_ms", "")?;
         }
         _ => {}
     }

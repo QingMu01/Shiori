@@ -837,6 +837,7 @@ fn atlas_formats_parse_geometry_sequences_and_missing_dependencies() {
                     mode: Some(ExportMode::SourceFiles),
                     format: Some(ExportFormat::Png),
                     selection: None,
+                    timed: None,
                 }),
                 items: vec![ExportItemRequest {
                     asset_id: ids[3].0.clone(),
@@ -2007,6 +2008,7 @@ fn pdf_zip_opaque_formats_limits_and_tool_missing() {
                     mode: Some(ExportMode::SourceFiles),
                     format: None,
                     selection: None,
+                    timed: None,
                 }),
                 items: vec![ExportItemRequest {
                     asset_id: ok_ids[2].0.clone(),
@@ -2030,6 +2032,19 @@ fn pdf_zip_opaque_formats_limits_and_tool_missing() {
     } else {
         PathBuf::from(&submit.target_path)
     };
+    let delivery = ws
+        .admin
+        .deliveries_get(&DeliveriesGetParams {
+            delivery_id: submit.delivery_id.clone(),
+            include_manifest: Some(true),
+        })
+        .expect("opaque delivery");
+    let manifest: Value =
+        serde_json::from_str(&delivery.manifest_json.expect("opaque manifest")).unwrap();
+    assert_eq!(
+        manifest["items"][0]["source"]["asset_class"],
+        json!("opaque")
+    );
     assert_eq!(
         fs::read(exported_root.join("items/0000/source/bundle/unknown.bin")).unwrap(),
         [0u8, 159, 146, 150, 0, 255, 1, 2, 3, 4]
@@ -2062,6 +2077,7 @@ fn pdf_zip_opaque_formats_limits_and_tool_missing() {
                 mode: Some(ExportMode::Frames),
                 format: None,
                 selection: None,
+                timed: None,
             }),
             items: vec![ExportItemRequest {
                 asset_id: ok_ids[2].0.clone(),
@@ -2183,6 +2199,7 @@ fn pdf_zip_opaque_formats_limits_and_tool_missing() {
                     mode: Some(ExportMode::SourceFiles),
                     format: None,
                     selection: None,
+                    timed: None,
                 }),
                 items: vec![ExportItemRequest {
                     asset_id: zip_id,
@@ -2197,6 +2214,19 @@ fn pdf_zip_opaque_formats_limits_and_tool_missing() {
     assert_eq!(
         fs::read(target.join("out/items/0000/source/archive.zip")).unwrap(),
         build_zip(&[ZipEntrySpec::file("note.txt", b"tool missing keyword")])
+    );
+    let delivery = missing
+        .admin
+        .deliveries_get(&DeliveriesGetParams {
+            delivery_id: submit.delivery_id.clone(),
+            include_manifest: Some(true),
+        })
+        .expect("zip delivery");
+    let manifest: Value =
+        serde_json::from_str(&delivery.manifest_json.expect("zip manifest")).unwrap();
+    assert_eq!(
+        manifest["items"][0]["source"]["asset_class"],
+        json!("bundle")
     );
     missing.stop();
 }
@@ -2325,6 +2355,9 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
             "PRAGMA foreign_keys = OFF;
              DROP TABLE IF EXISTS content_units;
              DROP TABLE IF EXISTS content_profiles;
+             DROP TABLE IF EXISTS media_frames;
+             DROP TABLE IF EXISTS timed_tracks;
+             DROP TABLE IF EXISTS media_checkpoints;
              CREATE TABLE assets_downgraded AS SELECT * FROM assets;
              CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
              DROP TABLE assets;
@@ -2335,7 +2368,8 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
              ALTER TABLE version_file_refs DROP COLUMN relative_path;
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
-             DELETE FROM schema_migrations WHERE version = 18;
+             DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DELETE FROM schema_migrations WHERE version IN (18, 19, 20);
              INSERT INTO approvals(
                 approval_id, action, requester_kind, requester_principal_id, params_json,
                 payload_digest, preview_digest, status, created_at, expires_at, expires_epoch
@@ -2355,7 +2389,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
     ws.restart();
     assert_eq!(
         ws.admin.server_info().expect("info").library_schema_version,
-        18
+        20
     );
     let backups: Vec<String> = fs::read_dir(ws.library.join("backups"))
         .expect("backups")
@@ -2366,7 +2400,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
     assert!(
         backups
             .iter()
-            .any(|name| name.starts_with("migration-v17-to-v18-")),
+            .any(|name| name.starts_with("migration-v17-to-v20-")),
         "{backups:?}"
     );
     // v17 data (assets, versions, metadata, relations, collections, approvals)
@@ -2522,7 +2556,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
             Some("backup-v18"),
         )
         .expect("create backup");
-    assert_eq!(info.library_schema_version, 18);
+    assert_eq!(info.library_schema_version, 20);
     let verified = ws
         .admin
         .admin_backup_verify(&BackupVerifyParams {
@@ -2530,7 +2564,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
         })
         .expect("verify backup");
     assert!(verified.valid, "{verified:?}");
-    assert_eq!(verified.library_schema_version, Some(18));
+    assert_eq!(verified.library_schema_version, Some(20));
 
     let backup_path = PathBuf::from(&info.path);
     // Missing content_units table must invalidate the backup.
@@ -2680,7 +2714,7 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
             Some("restore-v18"),
         )
         .expect("restore");
-    assert_eq!(restore.library_schema_version, 18);
+    assert_eq!(restore.library_schema_version, 20);
     assert!(restore.derived_cleared);
     let restore_runtime = ws._tmp.path().join("restored-runtime");
     let restore_log = ws._tmp.path().join("restored-core.log");

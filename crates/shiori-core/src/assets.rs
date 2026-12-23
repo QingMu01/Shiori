@@ -4095,6 +4095,38 @@ pub(crate) fn asset_class_for_frame_map(frame_map: &FrameMapView) -> AssetClass 
     }
 }
 
+/// Resolves the asset class of an immutable version. Frame mappings remain
+/// authoritative for frame assets; non-frame versions use their content
+/// profile when present and otherwise their primary file identity so restoring
+/// or exporting a historical version does not collapse timed/document/bundle
+/// versions into `opaque`.
+pub(crate) fn asset_class_for_version(
+    conn: &Connection,
+    version: &VersionRow,
+) -> Result<AssetClass, ApiError> {
+    if version.frame_map.mode != FrameStructureMode::None {
+        return Ok(asset_class_for_frame_map(&version.frame_map));
+    }
+    if let Some(stored) = crate::content::load_profile_view(conn, &version.version_id)?
+        && let Some(class) = crate::content::asset_class_for_format_id(&stored.profile.format_id)
+    {
+        return Ok(class);
+    }
+    let class = version
+        .file_refs
+        .iter()
+        .find(|file_ref| file_ref.role == FileRole::Primary)
+        .map(|file_ref| {
+            crate::content::asset_class_for_file_ref(
+                &file_ref.name,
+                file_ref.relative_path.as_deref(),
+                &file_ref.mime,
+            )
+        })
+        .unwrap_or(AssetClass::Opaque);
+    Ok(class)
+}
+
 fn restore_version_inner(
     state: &CoreState,
     auth: &AuthContext,
@@ -4130,7 +4162,7 @@ fn restore_version_inner(
     let principal = auth.idempotency_principal();
     let hash = store::params_hash(values);
 
-    let (current_version_id, target_version) = {
+    let (current_version_id, target_version, target_asset_class) = {
         let mut conn = state.db.lock();
         let tx = db::map_db("transaction begin", conn.transaction())?;
         if !dry_run
@@ -4169,8 +4201,9 @@ fn restore_version_inner(
         if target.asset_id != asset.asset_id {
             return Err(not_found_error());
         }
+        let target_asset_class = asset_class_for_version(&tx, &target)?;
         db::map_db("transaction commit", tx.commit())?;
-        (current_version_id, target)
+        (current_version_id, target, target_asset_class)
     };
     let changed = current_version_id != target_version.version_id;
 
@@ -4179,7 +4212,7 @@ fn restore_version_inner(
             (
                 RestoreVersionStatus::WouldRestore,
                 Some(PlannedVersion {
-                    asset_class: asset_class_for_frame_map(&target_version.frame_map),
+                    asset_class: target_asset_class,
                     technical_facts: target_version.technical_facts.clone(),
                     file_refs: target_version.file_refs.clone(),
                     frame_map: target_version.frame_map.clone(),
@@ -4296,7 +4329,7 @@ fn restore_version_inner(
     let version_number = next_version_number.max(1) as u32;
     let version_id = uuid::Uuid::new_v4().to_string();
     let created_by = auth.actor_ref();
-    let asset_class = asset_class_for_frame_map(&target.frame_map);
+    let asset_class = asset_class_for_version(&tx, &target)?;
     insert_version_row(
         &tx,
         &version_id,

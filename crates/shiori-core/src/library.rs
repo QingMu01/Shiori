@@ -168,7 +168,14 @@ impl Library {
 
     #[allow(dead_code)]
     pub fn supported_asset_classes(&self) -> Vec<AssetClass> {
-        vec![AssetClass::StaticImage, AssetClass::FrameSequence]
+        vec![
+            AssetClass::StaticImage,
+            AssetClass::FrameSequence,
+            AssetClass::Document,
+            AssetClass::TimedMedia,
+            AssetClass::Bundle,
+            AssetClass::Opaque,
+        ]
     }
 }
 

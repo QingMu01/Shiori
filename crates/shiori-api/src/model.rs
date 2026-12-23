@@ -663,6 +663,140 @@ pub struct AdminServerInfo {
     pub library_path: String,
 }
 
+/// Exact rational number used by timed media sampling and track timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rational {
+    pub num: u64,
+    pub den: u64,
+}
+
+impl Rational {
+    pub const fn new(num: u64, den: u64) -> Self {
+        Self { num, den }
+    }
+
+    pub fn as_f64(self) -> f64 {
+        if self.den == 0 {
+            return 0.0;
+        }
+        self.num as f64 / self.den as f64
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimedTrackKind {
+    Video,
+    Audio,
+    Subtitle,
+    Data,
+}
+
+impl TimedTrackKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TimedTrackKind::Video => "video",
+            TimedTrackKind::Audio => "audio",
+            TimedTrackKind::Subtitle => "subtitle",
+            TimedTrackKind::Data => "data",
+        }
+    }
+}
+
+/// One probed media track bound to an immutable version. `time_base` is the
+/// stream time base in seconds per tick and `start_pts` is the stream origin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimedTrackView {
+    pub track_id: String,
+    pub stream_index: u32,
+    pub kind: TimedTrackKind,
+    pub codec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec_tag: Option<String>,
+    pub time_base: Rational,
+    pub start_pts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_pts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_rate: Option<Rational>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sar: Option<Rational>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+/// Shared sampling specification for timed previews, timed export and timed
+/// save-as. Targets are generated over the left-closed right-open range
+/// `[start_ms, end_ms)` at `sample_rate_hz`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimedSamplingSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub sample_rate_hz: Rational,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_fps: Option<Rational>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimedTargetTime {
+    pub index: u32,
+    pub frame_key: String,
+    pub target_time: Rational,
+    pub target_time_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimedToolRef {
+    pub id: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimedSamplingPlan {
+    pub version_id: String,
+    pub track_id: String,
+    pub time_base: Rational,
+    pub spec: TimedSamplingSpec,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub target_count: u32,
+    pub targets: Vec<TimedTargetTime>,
+    pub mapping_policy: String,
+    pub extractor: ProcessorRef,
+    pub tools: Vec<TimedToolRef>,
+}
+
+/// Optional timed-media extension attached to a preview manifest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimedPreviewMeta {
+    pub track_id: String,
+    pub time_base: Rational,
+    pub spec: TimedSamplingSpec,
+    pub plan: TimedSamplingPlan,
+    pub columns: u32,
+    pub mapping_policy: String,
+    pub extractor: ProcessorRef,
+    pub tools: Vec<TimedToolRef>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewKind {
@@ -715,6 +849,19 @@ pub struct PreviewFrame {
     pub source_size: Option<Size>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pivot: Option<Point>,
+    /// Timed-media target time (milliseconds) and its exact rational value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_time: Option<Rational>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_time_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_pts_ticks: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_pts_time_base: Option<Rational>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_frame_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_index: Option<u32>,
 }
 
 /// Manifest of a rendered preview. `preview_id` is deterministic from the
@@ -732,6 +879,8 @@ pub struct PreviewManifest {
     pub height: u32,
     pub processor: ProcessorRef,
     pub frames: Vec<PreviewFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed: Option<TimedPreviewMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -832,6 +981,7 @@ pub enum JobKind {
     AnalysisBatch,
     ExportAssets,
     SaveAs,
+    MediaIndex,
     /// Forward-compatibility sentinel for kinds added by a newer Core.
     #[serde(other)]
     Unknown,
@@ -844,6 +994,7 @@ impl JobKind {
             JobKind::AnalysisBatch => "analysis_batch",
             JobKind::ExportAssets => "export_assets",
             JobKind::SaveAs => "save_as",
+            JobKind::MediaIndex => "media_index",
             JobKind::Unknown => "unknown",
         }
     }

@@ -400,7 +400,7 @@ fn tools_list_schema_visibility_and_session_restart() {
             );
             assert_eq!(
                 export_assets["inputSchema"]["properties"]["spec"]["properties"]["mode"]["enum"],
-                json!(["frames", "source_files"])
+                json!(["frames", "source_files", "timed_frames"])
             );
         }
         drop(client);

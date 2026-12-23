@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.23 |
-| 日期 | 2026-12-23 |
+| 版本 | v0.26 |
+| 日期 | 2026-12-24 |
 | 状态 | 设计基准 |
 | 项目 | Shiori |
-| 范围 | 产品定位、进程架构、数据模型、帧与序列、能力分级、MCP 接口、AI 检索与素材交付、连续选材与任务控制、模型切换与索引代次、权利事实与独立读取访问控制、格式适配与内容定位 |
+| 范围 | 产品定位、进程架构、数据模型、帧与序列、能力分级、MCP 接口、AI 检索与素材交付、连续选材与任务控制、模型切换与索引代次、权利事实与独立读取访问控制、格式适配与内容定位、时间媒体与采样交付、时间媒体检索与转写试听 |
 
 > 本文定义 Shiori 的产品与系统设计；接口字段、错误码和 MCP 参数由契约文档细化。技术选型、交付范围和验收见[实现与交付计划](./IMPLEMENTATION.md)。
 
@@ -29,6 +29,10 @@ Shiori 是一个面向 AI 的资产存储、理解、检索与交付系统。AI 
 完整版阶段 4.3 增加**权利事实与独立读取访问控制**：每个资产保存来源凭据、许可范围、适用期限、负责主体、复核状态和备注可按字段区分“已知/未知”的权威权利事实，支持管理员修订、仅补未知字段的补录与按历史修订回退；独立于元数据写策略的访问规则按主体绑定资源、字段和集合可见范围，在全部读取、检索、预览、导出、任务、事件与缓存路径上落实字段级与资源级过滤。
 
 完整版阶段 5.1 增加**格式适配与内容定位**：资产类别注册表登记 `static_image`、`frame_sequence`、`document`、`timed_media`、`model`、`bundle`、`opaque`。PNG 以外的文件以不可变文件包保存，保留文件角色、包内相对路径、MIME 与原始字节；格式解析器按版本化的格式族映射帧结构或生成可定位的内容单元（页/段落/行/单元格/时间码/条目/文本元素），外部工具经受控处理器探测并记录实际版本。未知类型保留为 `opaque` 并返回能力信息；文件可读、可导出。解析、定位和预览均为可重建派生数据，随版本绑定并在恢复后按权威重建。
+
+完整版阶段 5.2A 增加**时间媒体与采样交付**：视频和音频容器作为 `timed_media` 资产保留原始文件包，由受控 `ffprobe`/`ffmpeg` 探测轨道、时间基、显示几何与逐帧时间戳；预览、导出与另存使用同一套有理数左闭右开的采样计划，从区间起点按采样率生成目标时刻并映射到源轨道实际显示帧。定时预览生成带编号帧条/联络表，定时导出输出无损 PNG 序列与逐帧来源清单，另存可将同一组源帧交付为 `frame_sequence` 新资产（默认 24fps 或显式播放 FPS）；外部工具缺失或容器损坏时源文件仍可读取、可导出，能力与告警明确记录。
+
+完整版阶段 5.2B 增加**时间媒体检索、字幕、转写与试听**：`media_index` 长任务以分段检查点索引侧载/内嵌字幕、故事板关键帧、画面 OCR 帧与音频波形，支持取消、重启续跑和幂等重放；字幕、转写与 OCR 结果成为带 `track_id`/`start_ms`/`end_ms` 的内容单元和版本绑定的检索定位，转写通过受控 FFmpeg 音频分块与 provider 协议接入分析调度、预算、并发与出域授权，`content.audition` 生成受控 WAV 试听片段。检索与参考帧相似检索可返回时间区间、轨道与命中依据，画面索引、字幕、转写和 OCR 以当前版本/模型空间隔离；工具缺失或分析失败时源文件仍可读、可导出，已完成的字幕/转写/文档检索不受影响。
 
 ---
 
@@ -441,7 +445,7 @@ Sequence:
 
 原始内容与版本历史保留。批量导出或耗时转换立即返回 job id。导出不修改资源库数据，属于只读交付能力：调用方在请求中指定绝对目标目录（可附带相对子目录，默认 `shiori-export-<delivery_id>`），Core 校验目标目录存在、可写、非符号链接、非文件系统根，且不等于、包含或位于素材库目录与运行时目录内；目标路径必须在目标目录内解析，并禁止符号链接、越界与覆盖既有目标；交付按全有或全无发布：任一必需项失败时不发布任何目标文件或清单，目标暂存目录与清单作为完成标记按平台原子不覆盖改名发布，崩溃重试可识别已完成改名并校验清单与产物一致后补记交付。导出清单是版本化的确定性契约，记录来源资产与版本、版本内文件角色/序号与内容哈希、规范化 FrameMap（帧键、来源文件、源矩形、裁边、旋转、逻辑尺寸、pivot、空帧、逐帧像素摘要与指纹）、Sequence 播放顺序、循环、FPS 或逐帧时长、处理器及版本、处理参数、实际使用的外部工具及版本，以及输出文件的顺序、相对路径、大小与哈希；清单按规范化 JSON 计算摘要，环境相关的目标路径、会话、任务和时间记录在库内交付记录与审计中，不进入清单。清单格式由 Core API 契约固定。拆成独立资产时，每个新资产都保留对来源版本的引用：显式另存命令按所选序列、帧或全部槽位/序列生成独立帧文件与版本结构，新资产记录来源资产与版本、选择与处理规格和派生自关系；原资产及其版本保持不变。
 
-视频片段转序列帧时，预览与正式交付共用源轨道、左闭右开的时间范围和采样规则。从区间起点按采样率确定目标时刻，逐一选取源轨道在该时刻显示的画面。多个时刻对应同一画面时保留每个采样位置。清单逐帧记录目标采样时刻和实际源帧时间戳。播放 FPS 决定成品的播放速度。另存时，Core 将有序帧作为一个多文件版本，建立 FrameMap 和 Sequence，保留对源视频片段的引用。
+视频片段转序列帧时，预览（`previews.timed`）、正式导出（`timed_frames`）与另存（`scope = "timed"`）共用源轨道、左闭右开的时间范围 `[start_ms, end_ms)` 和有理数采样规则。从区间起点按采样率确定精确目标时刻，逐一选取源轨道在该时刻显示的画面（显示区间 `[pts_i, pts_{i+1})`，早于首帧/晚于末帧夹取首/末帧）。多个时刻对应同一画面时保留每个采样位置与目标槽位。清单逐帧记录目标采样时刻、实际源帧时间戳/时间基、解码序、源帧键与输出像素摘要；输出 PNG 为旋转烘焙后的确定性无辅助块图像，源像素不重采样，SAR 仅记录在轨道几何中。播放 FPS（默认等于采样率数值，或显式指定）决定成品的播放速度。另存时，Core 将有序帧作为一个多文件版本（12 帧示例为 12 个无损 PNG FileRef、FrameMap `files` 槽位与 Sequence），保留对源视频片段、采样计划与逐帧映射的引用；若另存绑定交付项，Core 从不可变源 Blob 重新抽取并核对交付清单中的帧映射与像素摘要，不信任可修改的目标目录文件。预览与缓存键包含轨道几何、采样计划、映射结果、布局/底色、处理器与外部工具实际版本。
 
 ### 5.6 引用与失效
 
@@ -469,7 +473,7 @@ Sequence:
 - 视频/音频的时间轴使用派生时间片段、关键帧和转写分析；需要时间帧级编辑时增加新的结构类型。
 - Spine/Live2D/3D 的预览封面由受信任的渲染服务或工具生成，作为派生 rendition；源文件是权威内容。
 - MCP 工具使用资产类型无关的 ID、版本、预览和检索入口；类型特有过滤放在可扩展 facet 中，预览按资产类型返回。
-- 第一版对未实现的 asset_class 返回“不支持”或能力缺失；后续类型复用现有 schema、权限、版本和工具响应结构。阶段 5.1 已按 §12 落地类型注册表、文件包角色与相对路径、格式解析/内容单元/能力信息以及导入、替换、预览、检索、导出与恢复路径；视频/音频与模型/骨骼动画仍分别属于 5.2/5.3。
+- 第一版对未实现的 asset_class 返回“不支持”或能力缺失；后续类型复用现有 schema、权限、版本和工具响应结构。阶段 5.1 已按 §12 落地类型注册表、文件包角色与相对路径、格式解析/内容单元/能力信息以及导入、替换、预览、检索、导出与恢复路径；阶段 5.2A 已按 §13 落地 `timed_media` 导入/轨道探测、受控 FFmpeg/ffprobe、共享采样计划、定时预览/导出/另存与能力降级；阶段 5.2B 已按 §14 落地 `media_index` 检查点长任务、字幕/转写/OCR 内容单元、时间媒体检索与相似定位、`content.audition` 与版本隔离；模型/骨骼动画属于 5.3。
 
 ---
 
@@ -867,11 +871,11 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 
 ## 12. 格式适配与内容定位
 
-阶段 5.1 在不改变 Asset/Version/Blob 主模型、版本不可变与现有 PNG 帧路径的前提下，为 PNG 以外的文件格式提供并行的内容管线。源字节始终是权威内容；解析、定位、预览和检索文档是可重建派生数据。
+阶段 5.1 在不改变 Asset/Version/Blob 主模型、版本不可变与现有 PNG 帧路径的前提下，为 PNG 以外的文件格式提供并行的内容管线；阶段 5.2A 在同一管线上扩展时间媒体（§13）。源字节始终是权威内容；解析、定位、预览、轨道/帧表与检索文档是可重建派生数据。
 
 ### 12.1 资产类别注册表与文件包
 
-- **注册表**：库 schema v18 增加 `asset_classes` 表（`class_id` 主键、标签、支持状态、是否基于帧、说明），写入 `static_image`、`frame_sequence`、`document`、`timed_media`、`model`、`bundle`、`opaque`。`assets.asset_class` 以外键引用注册表而非固定 CHECK；5.2/5.3 接入时只新增类别/格式行，不改主表结构。`supported` 表示当前运行时支持（本阶段为静态图、帧序列、文档、压缩包与不透明类型）；`timed_media` 与 `model` 为保留行，能力查询明确其未支持。
+- **注册表**：库 schema v18 增加 `asset_classes` 表（`class_id` 主键、标签、支持状态、是否基于帧、说明），写入 `static_image`、`frame_sequence`、`document`、`timed_media`、`model`、`bundle`、`opaque`。`assets.asset_class` 以外键引用注册表而非固定 CHECK；5.2/5.3 接入时只新增类别/格式行，不改主表结构。`supported` 表示当前运行时支持（阶段 5.2A 起为静态图、帧序列、文档、时间媒体、压缩包与不透明类型）；`model` 为保留行，能力查询明确其未支持。
 - **文件包**：一个 Version 仍是文件包，主文件为 `primary`，其余文件通过 `files[]` 以角色与 ordinal 保存。除既有 `attachment`/`atlas_metadata`/`texture`/`skeleton`/`other` 外，角色可表达 `manifest`、`subtitle`、`model`、`material`、`animation`、`motion`、`expression`。每个 FileRef 保存显示名、MIME、哈希、字节数、逐文件技术事实与可选的包内相对路径 `relative_path`（旧行为 NULL，新非 PNG 包写入规范化源相对路径）。MIME 由扩展名与魔数探测（PNG/JSON/文本/Markdown/HTML/SVG/CSV/TSV/SRT/VTT/ASS/PDF/ZIP/atlas 等），不把非图片硬编码为 PNG。
 - **技术事实**：PNG 主文件仍解码校验尺寸/像素并计算完整技术事实；非图像文件不解码为像素，技术事实使用真实 MIME、字节数、哈希与中性零几何，不触发 PNG 解码失败。
 - **帧结构模式**：`FrameStructureSpec.mode` 增加 `none`，用于无帧资产；非帧版本的 FrameMap 为空、`slot_count = 0`、无序列，搜索中显式帧/图像事实过滤（`slot_count`、播放帧数、FPS、循环、单元格、透明等）将未知事实排除而非按 0 匹配。
@@ -887,17 +891,86 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 
 ### 12.3 受控预览、检索与内容读取
 
-- **预览**：`previews.get` 仅服务帧资产（PNG 帧结构或图集/引擎帧包）；非帧资产返回 `unsupported_type`，`details` 携带能力信息并指向 `content.preview`。`content.preview` 只返回静态文本、表格行、字幕时间片段或归档条目列表等受控摘要，不返回、不执行原始 HTML/SVG 主动内容或脚本，不跨授权范围读取。
+- **预览**：`previews.get` 仅服务帧资产（PNG 帧结构或图集/引擎帧包）；非帧资产返回 `unsupported_type`，`details` 携带能力信息并指向 `content.preview` 或 `previews.timed`（时间媒体见 §13）。`content.preview` 只返回静态文本、表格行、字幕时间片段或归档条目列表等受控摘要，不返回、不执行原始 HTML/SVG 主动内容或脚本，不跨授权范围读取。
 - **读取**：`content.inspect` 返回能力、profile、单位摘要及可选分页单位；`content.units` 按顺序分页单位与定位符；`content.read_unit` 按字符范围读取单元文本并报告总长与截断；`content.read` 继续按字节范围读取原始文件。恢复清空内容派生表后，读取按权威文件包懒重建 profile/units。
 - **检索**：文档/压缩包文本进入派生检索文档（`search_documents.content_json`），随版本/内容变化更新，兼容索引暂停与重建协调器。`assets.search` 可命中内容文本并为卡片返回可选 `content_locations`（`unit_id`、定位符、片段摘要、文件来源）及 `content` 命中理由；同一关键词多处命中返回多处定位。硬过滤增加 `format_id`/`format_subtype`，facet 显式支持对应字段；现有图片搜索排序、游标与行为不变。资源级独立访问控制先于检索应用，文档内容文本属于可读资源范围，字段级 deny 不隐藏内容；隐藏资产在内容查询与搜索中统一不可见。
-- **导出与另存**：`assets.export` 的 `source_files` 对非 PNG/多文件包以 `shiori-export-package` v1 原样导出全部 FileRef，按包内相对路径布局并记录处理器、工具与格式信息；既有全 PNG 导出清单 v1 与布局保持不变（版本化扩展字段为可选）。`assets.save_as` 对非帧资产返回 `unsupported_type` 与能力信息；图集帧资产继续沿用实体化/另存路径。
+- **导出与另存**：`assets.export` 的 `source_files` 对非 PNG/多文件包以 `shiori-export-package` v1 原样导出全部 FileRef，按包内相对路径布局并记录处理器、工具与格式信息；时间媒体的 `timed_frames` 与定时另存见 §13；既有全 PNG 导出清单 v1 与布局保持不变（版本化扩展字段为可选）。`assets.save_as` 对非帧文档/压缩包等返回 `unsupported_type` 与能力信息；图集帧资产继续沿用实体化/另存路径，`timed_media` 使用 `scope = "timed"`。
 - **备份、恢复与重建**：schema v18 备份校验新表/新列/外键、类别行与数据完整性，缺失表列或外键孤儿使备份无效且恢复拒绝。恢复清空内容派生表与检索文档并标记重建；启动后内容 inspect/查询按权威包重建，索引重建会修复缺失内容 profile/units 并重建检索文档；GC 仅清理派生缓存与无引用 Blob，不删除源文件包。
 
 ### 12.4 外部工具处理器与安全预算
 
-- 外部工具（`pdftotext`、`unzip`）以进程探测存在性与实际版本并记录在 profile/能力/清单中；执行使用参数数组、不经过 shell、清空环境变量（仅保留必要 PATH/系统变量）、隔离临时工作目录、超时与输出上限，不在持有数据库事务或锁时调用。工具缺失时返回 `tool_missing` 并保留文件读取/导出能力。
+- 外部工具（`pdftotext`、`unzip`、`ffmpeg`、`ffprobe`）以进程探测存在性与实际版本并记录在 profile/能力/清单中（媒体工具探测结果按二进制路径/size/mtime 缓存在库派生目录 `derived/media-tools.json`）；执行使用参数数组、不经过 shell、清空环境变量（仅保留必要 PATH/系统变量）、隔离临时工作目录、超时与输出上限，不在持有数据库事务或锁时调用。工具缺失时返回 `tool_missing` 并保留文件读取/导出能力。
 - 内容解析预算集中定义为常量并在分配大内存前检查：文本/结构化输入大小、包文件数、单元数、HTML/SVG 节点与深度、表格行列与单元格、PDF 页数/段数与提取输出、ZIP 条目数/单条与总解压量/压缩比/文本提取总量、单文件 64 MiB 上限。超限/损坏/拒绝类型返回逐项错误，不崩溃、不 OOM、不越过权限写入；错误与日志不记录敏感内容。
 - HTML/SVG 预览只输出提取后的静态文本/结构，原始主动内容不送往 UI；PDF 提取文本是缓存派生而非源字节切片；压缩包不写入磁盘解压结果，条目提取从流读取并限制大小。
+
+---
+
+## 13. 时间媒体与采样交付
+
+阶段 5.2A 接入视频与音频时间媒体，复用 §12 的文件包、格式注册与能力查询，不改变 Asset/Version/Blob 主模型与版本不可变语义。
+
+### 13.1 `timed_media` 导入、轨道与派生表
+
+- **类别与格式**：`asset_classes.timed_media` 在库 schema v19 更新为 `supported`；登记 `mp4`/`mov`/`webm`/`mkv`/`avi`/`ogg`/`wav`/`mp3`/`flac`/`m4a`/`aac` 容器格式（扩展名与魔数探测，`parse/preview/export_source=true`，`frames=false`，`locations=false` 至 5.2B）。未识别媒体保持 `opaque`。
+- **文件包与探测**：导入保留原始容器字节（不解码为 PNG），以受控 `ffprobe` 探测容器/流元数据与默认视频轨的逐帧时间戳。轨道 ID 按同类流顺序稳定分配 `v0`、`a0`、`s0`、`d0`。时间基、起止时间与帧率使用整数/有理数（`Rational {num,den}`）记录，不依赖浮点平均 FPS；缺字段回退并产生稳定 warning（如缺流时长时回退容器时长）。显示几何按容器旋转（归一化 0/90/180/270）与样本宽高比（SAR）计算逻辑显示尺寸，记录 coded/display 尺寸。
+- **派生表（schema v19；v20 扩展）**：`timed_tracks`（每版本每轨道一行，主键 `(version_id, track_id)`、唯一 `(version_id, stream_index)`）、`media_frames`（每视频帧稳定 `frame_key = f{decode_index:04}`、`decode_index`、`source_pts_ticks`、可选时长/关键帧、帧几何/SAR/旋转，可选 `pixel_sha256`/`png_cache_key`）与 `media_checkpoints`（长任务分段检查点）；`content_units` 增加可空 `track_id`/`start_ms`/`end_ms` 列。schema v20 扩展分析实体 CHECK 加入 `transcription`（默认禁用 manual 策略）并新增 `media_index_state`（版本索引状态、源摘要、统计/警告/工具与任务引用）。轨道、帧表、检查点、索引状态与内容单元为可重建派生数据，换版清理旧版本派生物，恢复清空后按权威 Blob 懒重建或由后台补齐媒体索引任务。
+- **降级与隔离**：`ffprobe`/`ffmpeg` 缺失时导入仍成功，`parse_state = preview_state = tool_missing` 并记录 `tool_missing` 警告，源文件可读、源包可导出；容器损坏时 profile 为 `failed` 并记录 `timed_probe_failed`，不崩溃且同批其他资产不受影响；纯音频没有视频轨时解析成功、`preview_state = partial` 并给出 `no_video_track`，定时预览/帧抽取返回稳定的 `no_video_track` 错误。静音视频按画面正常采样。
+
+### 13.2 受控外部工具与版本探测
+
+- `ffmpeg`/`ffprobe` 通过探测实际存在、版本与编码器能力识别，并以二进制路径/size/mtime 缓存到库派生目录 `derived/media-tools.json`（不写权威表）；二进制或 PATH 变化使缓存失效，profile、能力查询、缓存键与交付清单记录实际工具身份与版本。
+- 调用使用参数数组、不经过 shell、stdin 置空、清空环境变量仅保留 `PATH` 与必要系统变量、隔离临时工作目录、超时、stdout/stderr 限额与运行期监控/超限终止；输入仅只读源 Blob 路径并限制协议白名单（`-protocol_whitelist file`），帧抽取使用 `-nostdin -hide_banner -loglevel error -noautorotate` 并按解码序精确选取帧；支持受控流式 stdout 读取（JSON/rawvideo）。所有外部调用均在数据库事务与全局锁之外完成。
+- 帧抽取将解码结果转为 straight-alpha RGBA8，按统一几何/旋转函数烘焙旋转（与 FFmpeg autorotate 一致），不重采样源像素，再由 Rust 编码确定性无辅助块 PNG；抽取失败返回稳定错误，不写出半成品。
+
+### 13.3 共享采样计划与帧时间映射
+
+- **规格**：`TimedSamplingSpec { track_id?, start_ms, end_ms, sample_rate_hz: Rational, playback_fps?: Rational }`；范围必须 `start_ms < end_ms`，采样率分子分母为正，目标数上限 1024。`TimedSamplingPlan` 记录版本、解析轨道、时间基、规范化规格、起止、目标数、逐目标有理时刻、映射策略、抽取器（`shiori-ffmpeg-frame` v1）与工具实际版本。
+- **目标生成**：区间为左闭右开 `[start_ms, end_ms)`；`target_count = ceil((end_ms - start_ms) * num / (1000 * den))`；第 `i` 个目标时刻为 `start_ms + i * 1000 * den / num`（毫秒有理数，最简约分），必须严格小于 `end_ms`。例如 `[3200, 3700)` ms、24/1 Hz 得 12 个目标，3700 不含。纯函数以整数/有理数交叉相乘计算，避免浮点误差。
+- **帧映射**：源帧显示区间为 `[pts_i - start_pts, pts_{i+1} - start_pts)`（最后帧用帧时长或轨道/容器时长）；目标时刻转换为轨道时间基滴答有理数并选择覆盖它的帧；早于首帧/晚于末帧夹取首/末帧；VFR 与重复时间戳按显示区间映射，不按平均 FPS 猜测；多个目标映射同一源帧时各自保留目标槽位与目标键 `s00`…。映射记录每个目标的目标时刻、实际源 PTS/时间基、`decode_index`、`source_frame_key`。
+
+### 13.4 定时预览、导出与另存
+
+- **定时预览**：数据/管理通道只读方法 `previews.timed`（最低 `read_only`）按共享计划抽取视频轨目标帧，复用既有预览布局与编号规则生成帧条（默认）或联络表 PNG（`filmstrip`/`contact_sheet`，支持底色/列数/内联），返回兼容扩展的 `PreviewManifest`（处理器 `shiori-timed-preview` v1，新增可选 `timed` 计划信息与逐帧目标时刻/源 PTS/源帧键/解码序/输出尺寸）；缓存键含版本/源 Blob/轨道几何/计划/映射/背景/列数/布局/处理器与工具版本，`previews.read` 可读取缓存并在缺失时按不可变源重建。可见性/访问控制与既有预览一致，隐藏资产统一 `not_found`。
+- **定时导出**：`assets.export` 增加 `mode = "timed_frames"` 与 `timed: TimedSamplingSpec`；沿用受控目标校验、全有或全无原子发布、交付记录、幂等、审计与取消语义。处理器固定为 `shiori-export-timed` v1，输出 `items/{index:04}/timed/frame-{o:04}.png`（0 起始目标顺序），Worker 使用同一采样计划/抽取函数并在发布前复核权限、版本、源 Blob 摘要与采样结果，逐帧核对 PNG 尺寸与像素摘要；清单保持 `shiori-export-manifest-v1` 兼容，item 增加可选 `timed_frames`（轨道、时间基、规格/计划、逐帧目标/源 PTS/解码序/源帧键/显示尺寸/像素摘要），`frame_map` 为 `none`、`outputs[].frame_key = s00…`。旧 PNG 帧导出与源包导出行为不变；取消/失败清理暂存且不发布半成品。
+- **定时另存（序列帧交付）**：`assets.save_as` 增加 `scope = "timed"`、`timed` 规格与可选 `timing{fps?,loop?,pivot?}`（默认 `fps = sample_rate_hz` 数值，如 24/1→24；显式 12 时同组 12 帧播放 1 秒，24 时为 0.5 秒；`loop` 默认 true）。Worker 从不可变源版本重抽同一组帧，生成新 `frame_sequence` 资产/版本：每帧一个无损 PNG FileRef（第 0 帧 `primary` `frame-0000.png`，其余 `attachment` 顺序 ordinal）、FrameMap `files` 槽位 `f00`…、Sequence `default`、`fps/loop/pivot` 按请求；记录 `derived_from` 关系与 `asset_derivations`（来源资产/版本、含完整采样计划与逐帧目标/源 PTS/像素摘要的 `selection`、处理器 `shiori-save-as-timed` v1 与工具版本、来源交付引用）；新资产可预览/导出/搜索，旧资产与源版本不变。绑定 `delivery_id`/`delivery_item_index` 时，提交核对交付清单为同一 timed 计划/目标，Worker 从不可变源 Blob 重抽并逐帧核对映射与像素摘要（不信任目标目录文件），不一致返回稳定错误。取消/失败不创建资产并清理暂存。
+- **5.2B 衔接**：时间媒体的转写、字幕、画面 OCR、音频试听（`content.audition`）、时间定位内容单元/检索与向量索引、长任务分段检查点调度见 §14；`timed_tracks`/`media_frames`（含像素摘要/关键帧/sample_roles）、`media_checkpoints`、`content_units` 的 `track_id`/`start_ms`/`end_ms` 与共享采样/抽取函数被直接复用。
+
+---
+
+## 14. 时间媒体检索、字幕、转写与试听
+
+阶段 5.2B 在 §13 的时间媒体采样模型上补齐字幕、转写、画面 OCR、音频试听、时间定位检索与长任务检查点。所有结果仍为版本绑定且可重建的派生数据；源文件包、轨道/帧表与设计约束不变。
+
+### 14.1 媒体索引长任务（`media_index`）
+
+- **任务与触发**：新增 `job_kind = "media_index"` 后台任务。成功提交或替换 `timed_media` 版本时在同一权威事务内安排任务，重复提交/幂等复用活跃任务或同源已完成状态；管理员可通过 `admin.media_index.submit` 显式提交（可 `force` 重跑）。同一版本同一时刻至多一个活跃任务；`force` 遇到活跃任务时复用该任务（排队任务原子重置进度与载荷，运行中任务不再派生第二个），否则在事务内清理检查点、帧采样摘要与媒体派生输出并置 `pending` 后重跑。任务不阻塞导入提交或查询；审计与任务历史记录来源、阶段、警告与重放。
+- **阶段与检查点**：按版本源摘要、轨道身份与工具版本计算恢复摘要，阶段包括侧载字幕（`subtitles_sidecar`，按文件角色 `subtitle` 与 SRT/WebVTT/ASS 解析）、内嵌字幕（`subtitles_embedded`，受控 FFmpeg 抽取字幕流为 SRT）、故事板/OCR 帧采样（`frames`，在 24 帧预算内优先关键帧并以均匀间隔帧补齐，无关键帧标记时回退均匀采样；抽取 PNG 缓存、记录像素摘要与 `sample_roles` 于 `media_frames`、派生输出索引；媒体帧派生行缺失时按不可变源重新探测帧）与音频波形（`audio_waveform`，有限窗口峰值与派生输出）。每阶段/轨道/帧批写入 `media_checkpoints`（`partial`/`done`/`failed`、游标/恢复摘要/输出摘要），任务中断或重启后核对源 Blob 哈希、工具版本与轨道身份从已完成检查点续跑；重复运行幂等覆盖同阶段单元并保持确定性顺序/ID。
+- **取消与降级**：`jobs.cancel` 在阶段、帧批和音频批边界（含最后音频阶段完成与写终态前）协作取消，保留已完成检查点与派生结果，不标记 `media_index_state = done` 或发布半成品，并记录任务历史；终态 `done` 只在全部阶段完成且未取消时写入，取消/崩溃后重跑从检查点恢复。工具缺失（`ffmpeg`/`ffprobe`）时任务不失败到不可用，标记 `tool_missing`、跳过需工具的阶段但仍索引侧载字幕，源文件可读可导出；损坏容器或单帧/单字幕失败产生警告而不阻塞其他阶段或其他媒体；任务结果含阶段统计、警告、工具与检查点摘要，`media_index_state` 可在 `content.inspect`/时间线中观察。
+
+### 14.2 字幕、转写、画面 OCR 与内容单元
+
+- **侧载字幕**：导入文件包中 `role = subtitle` 的 SRT/WebVTT/ASS 文件复用 §12 字幕解析器解析为 `subtitle_cue` 内容单元，绑定版本与源文件角色/相对路径，保留源 FileRef；定位符沿用 cue 的 `start_ms`/`end_ms`/序号/时码并直接加入 `track_id`（`sub<ordinal>`）、来源与相对路径。多字幕文件/多轨分别分配稳定轨道 ID。
+- **内嵌字幕**：受控 FFmpeg 抽取内嵌字幕轨并转为 cue 单元，`track_id` 对应 `timed_tracks` 字幕轨（`s0`…）与语言/编码信息；无字幕、无视频或工具缺失记录告警并跳过，失败不使导入或索引失败。
+- **转写**：新增可配置分析任务 `transcription`（provider 能力与 `local_capabilities`、策略、批次、预算、并发、出域日志、审计、重试、取消/恢复与覆盖率一致）。按音频轨以 30 秒上限连续分段（`{track_id}:{start_ms}-{end_ms}`），在受控 FFmpeg 中抽取单声道 16 kHz PCM WAV 并编码为 base64，向 provider HTTP 协议发送 `audio_base64`、`audio/wav`、`duration_ms`、`track_id`/`start_ms`/`end_ms`、`source_digest` 与输入摘要；响应严格校验 `segments[{start_ms,end_ms,text}]`（位于请求块时间范围内、有序不重叠、数量与文本/控制字符限额）与可选 `language`。结果写入 `analysis_results` 并同步为 `transcript_segment` 内容单元（轨道/时间/文本/定位符/来源与 provider 身份）；失败、超时、非法响应或工具缺失使该工作单元稳定失败，不影响字幕或画面检索，后续可重试。转写无向量索引头，模型切换仅适用于 embedding 任务。
+- **画面 OCR 与视觉向量**：媒体索引采样的故事板帧（媒体帧 `frame_key`）在策略启用时参与既有 `ocr` 与 `visual_embedding` 分析：输入摘要绑定版本/轨道/帧像素/几何与 provider 身份，分析单元/结果/向量以 `(track_id, frame_key)` 组合键隔离（多个视频轨的相同 `frame_key` 不合并、不串图），OCR 结果派生为 `ocr_frame` 内容单元（`track_id`/`start_ms`/`end_ms`/原始 `frame_key`/区域/文本），视觉向量复用 `analysis_vectors` 以组合键存储并与版本、模型空间隔离；无 FrameMap 的 `timed_media` 通过 `sample_roles` 扩展帧枚举、输入准备、结算与覆盖率，不改变 PNG 帧资产逻辑。OCR 字段受独立读取访问规则的 `ocr` 字段门控，字幕/转写随资源可见性。
+- **内容单元确定性**：字幕、转写与 OCR 单元按固定种类分组（字幕、转写、OCR）、轨道、时间与规范化定位符局部确定性排序并派生稳定 `unit_id`/`order_index`；重跑/`force` 不持续追加膨胀，不同版本与单元种类互相隔离。音频抽取的容器起点按 `start_pts * time_base + start_ms` 计算，非零/负 `start_pts` 不会让试听、转写与波形整体偏移。
+
+### 14.3 `content.audition` 受控试听
+
+- data/admin 只读方法 `content.audition`（最低 `read_only`）按资产/版本、音频轨（省略取第一条音频轨）与 `[start_ms, end_ms)`（或 `duration_ms`）请求 WAV 试听片段；剪辑上限 30 秒，采样率 8–48 kHz、声道 1–2（默认 16 kHz 单声道），越界/超长/无音频轨/非时间媒体/工具缺失返回稳定错误，隐藏或清除资产统一 `not_found`。
+- 受控 FFmpeg 在数据库锁外抽取 PCM WAV，缓存键包含资产/版本、源 Blob、轨道身份/时间基、范围、采样参数、处理器与工具实际版本，缓存文件与 `derived_outputs`（`output_kind = "audition"`）记录摘要与元数据；命中缓存时校验文件存在并补齐 `derived_outputs`，缺失或损坏则重建；默认内联返回 base64 与字节数/哈希，可仅返回引用与摘要。源文件或轨道替换后新版本使用独立缓存键，旧版本显式读取保持可用。
+
+### 14.4 时间定位检索、相似检索与版本隔离
+
+- **内容检索**：字幕 cue、转写分段与 OCR 帧作为带时间列的内容单元进入派生检索文档，随版本、媒体索引与分析更新并可重建；索引暂停/重建/恢复后按权威源懒重建。`assets.search` 对时间媒体卡片返回可选 `timed_match`（最佳）与 `timed_matches`（全部命中：`track_id`、`track_kind`、`start_ms`/`end_ms`、`hit_basis` 取 `subtitle`/`transcript`/`ocr`/`frame_visual`/`similar`、可选 `frame_key`/`source_pts_ticks`/`time_base`/`unit_id`/`similarity`）以及带时间定位的 `content_locations`；同一关键词出现在两段对白或两处字幕时返回两条定位与命中时间，命中理由包含时间戳/定位符。命中前继续应用范围、ACL（资源隐藏、`ocr` 字段门控）、生命周期与版本过滤。
+- **画面检索**：时间媒体采样的视频帧视觉向量随 `visual_embedding` 建立；`assets.search` 的视觉向量路在共享/可用向量时以媒体帧命中并返回 `frame_visual` 时间定位，帧级结果模式对时间媒体输出采样/向量帧卡片并附带 `timed_match`（图片帧行为不变）；`assets.find_similar` 支持时间媒体参考（`asset_id`/`version_id?`/`track_id?`/`time_ms?` 或媒体帧 `frame_key?`，省略时取采样帧），复用当前有效帧向量与近似合并逻辑，对目标时间媒体按帧返回 `timed_match`（轨道、时间区间、帧键与相似度）。所有时间媒体检索/相似命中按 `(track_id, frame_key)` 隔离轨道，不返回错误轨道或时间；参考无当前有效帧向量时返回明确的 `visual_index_missing`/`visual_provider_unavailable`，不伪造结果；`time_ms` 越界（包括时长未知时超过最后帧有效区间）返回 `out_of_range`，非时间媒体提供 `track_id`/`time_ms` 明确返回 `invalid_request`。
+- **重建与缓存**：索引重建 `scope = "all"` 清理转写/OCR 派生内容单元、`media_index_state`/检查点/`media_frames` 与媒体缓存文件，保留源侧载字幕并由后台缺失索引修复重新入队探测/采样/索引；GC 清理无 `derived_outputs` 引用的预览/媒体帧/波形/试听缓存且不触碰源包；预览/媒体帧/试听缓存命中时校验文件并补齐派生索引。索引重建、备份恢复后旧转写/OCR 不可检索，修复重建后恢复。
+- **版本隔离**：所有字幕/转写/OCR/向量/检查点与缓存均绑定具体不可变 Version 与源 Blob；替换视频/音频产生新 Version 后，旧版本单元与向量不进入当前版本检索或新版本相似结果，旧版本经显式版本读取（预览、导出、内容查询）按需解析或重建。删除/回收站/ACL 变化立即影响检索与试听；任务结果与错误不泄露隐藏资产。
+
+### 14.5 隐私、局部性与降级
+
+- 转写与画面分析的 provider 协议遵循 §7.6 的局部性与出域授权：`external` 调用需策略授权并写入出域日志与用量，`local`/`hybrid` 本地任务 `external` 标记与外部调用计数为 0；音频/帧内容仅发送给当前生效且已授权的 provider，不作为指令执行，日志不记录原始音频或未授权内容。
+- `ffmpeg`/`ffprobe` 始终以参数数组、净化环境、隔离临时目录、超时与输出限额受控调用，且不在数据库事务或全局锁内执行。工具缺失、容器损坏、单段转写失败或取消不阻断已完成的字幕/转写/OCR/源读取；降级状态与警告通过任务结果、能力/内容 profile 与时间线可观察。
 
 ---
 
@@ -905,6 +978,9 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.26 | 2026-12-24 | 阶段 5.2B 媒体实现审查修复：媒体索引单活跃任务与 `force` 原子重置、检查点错误传播、取消/终态 `done` 边界、关键帧优先采样与帧重探测；时间媒体分析/向量/OCR/检索/相似检索按 `(track_id, frame_key)` 隔离；内容单元局部确定性排序与稳定 ID；音频抽取按 `start_pts * time_base + start_ms` 定位；故事板/时间帧索引预排序复用；重建/恢复清理媒体派生与缓存、试听/预览/媒体缓存命中补齐派生索引、GC 覆盖媒体缓存；`admin.analysis.capabilities`/`switch.*`/`index.status` 统一为五类任务且 `transcription` 无向量空间；§13/§14 与契约 v0.37 同步。 |
+| v0.25 | 2026-12-24 | 阶段 5.2B 时间媒体检索、字幕、转写与试听：新增 §14（`media_index` 分段检查点长任务与取消/重启续跑/幂等/降级、侧载与内嵌字幕 cue、`transcription` 音频分块转写与 provider 校验/局部性、媒体帧 OCR/视觉向量与 `ocr_frame` 单元、`content.audition` 受控 WAV 试听/缓存、时间定位内容单元与 `assets.search` `timed_match`、`assets.find_similar` 时间参考与帧命中、版本/模型空间隔离、隐私与工具缺失降级）；更新摘要、§12 引用、§13.1 schema v20 派生表与变更记录。 |
+| v0.24 | 2026-12-23 | 阶段 5.2A 时间媒体与采样交付：新增 §13（`timed_media` 容器导入/原始文件包、轨道 ID 与有理时间基、schema v19 派生表 `timed_tracks`/`media_frames`/`media_checkpoints` 与 `content_units` 时间列、受控 FFmpeg/ffprobe 探测缓存与调用安全、共享有理采样计划与左闭右开目标生成/显示区间映射/VFR/多目标同源帧、显示几何/旋转/SAR、定时预览 `previews.timed`、定时导出 `timed_frames`、另存序列帧交付与交付清单重抽核对、工具缺失/损坏/纯音频/静音/取消降级、5.2B 后续）；更新 §5.5/§5.8/§12 引用与变更记录。 |
 | v0.23 | 2026-12-23 | 阶段 5.1 格式适配与内容定位：新增 §12（`asset_classes` 注册表与扩展类别、文件包角色与相对路径、并行非 PNG 内容管线、图集/引擎/文档/表格/字幕/PDF/ZIP 格式支持矩阵与能力信息、内容 profile 与定位单元派生/懒重建、受控预览与检索定位 `content_locations`、外部工具处理器与预算、源包导出/另存/备份恢复/GC/重建语义）；§5.8 与 §7 同步引用；PNG 帧路径与既有版本/权限模型保持不变。 |
 | v0.22 | 2026-12-23 | 阶段 4.3 权利事实与独立读取访问控制：新增资产权利事实（7 字段、显式已知/未知标志、来源/修订/历史/复核、UTC 期限与派生状态、管理员修订/仅补未知批量补录/按历史回退、v17 迁移种子）；新增按主体绑定的独立访问规则（allow 并集/deny 优先、资源 `all`/`asset_ids`/`placement_prefix`、固定字段域与集合范围；无规则保持全库读取、admin 绕过），全路径落实检索/详情/历史/预览与缓存/内容/集合/覆盖率/事件/任务/交付/导出重核与写边界；更新范围与 §6.3 的 v1 历史说明。 |
 | v0.21 | 2026-12-23 | 阶段 4.2 模型切换与索引代次：新增外部/本地/混合部署能力表与任务局部性（本地任务免外调授权，用量与出域日志记录 external 标志，外部调用计数为零）；按提供方身份/模型版本/空间标识维护四个任务的索引头、代次、上一代与回滚，切换预演/固定目标批次/激活/回滚在查询可用与降级前提下进行，旧空间数据保留；固定工作单元与取消/恢复/重试、`provider_changed` 身份变化隔离、冻结样本空间比较与索引状态/能力查询纳入设计；共享图文空间登记空间标识与能力，不虚报未实现的跨模态检索。 |

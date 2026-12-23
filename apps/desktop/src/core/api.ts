@@ -156,10 +156,12 @@ export const api = {
   contentUnits: (params: Params): Promise<Params> => call("content.units", params),
   contentReadUnit: (params: Params): Promise<Params> => call("content.read_unit", params),
   contentPreview: (params: Params): Promise<Params> => call("content.preview", params),
+  contentAudition: (params: Params): Promise<Params> => call("content.audition", params),
 
   previewsGet: (params: Params): Promise<PreviewManifest> => call("previews.get", params),
   previewsRead: (previewId: string): Promise<PreviewReadResult> =>
     call("previews.read", { preview_id: previewId }),
+  previewsTimed: (params: Params): Promise<Params> => call("previews.timed", params),
 
   assetsImportPlan: (params: ImportPlanParams, key?: string): Promise<ImportPlanResult> =>
     call("assets.import.plan", params, key),
@@ -251,6 +253,8 @@ export const api = {
     call("admin.retention.set", params, key),
   adminRetentionPurge: (params: RetentionPurgeParams, key?: string): Promise<PurgeBatchResult> =>
     call("admin.retention.purge", params, key),
+  adminMediaIndexSubmit: (params: Params, key?: string): Promise<Params> =>
+    call("admin.media_index.submit", params, key),
 
   assetsExport: (params: ExportParams, key?: string): Promise<ExportSubmitResult> =>
     call("assets.export", params, key),

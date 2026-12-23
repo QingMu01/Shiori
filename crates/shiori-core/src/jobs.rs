@@ -121,6 +121,7 @@ pub fn parse_kind(kind: &str) -> Option<JobKind> {
         "analysis_batch" => Some(JobKind::AnalysisBatch),
         "export_assets" => Some(JobKind::ExportAssets),
         "save_as" => Some(JobKind::SaveAs),
+        "media_index" => Some(JobKind::MediaIndex),
         _ => None,
     }
 }
@@ -889,6 +890,11 @@ pub(crate) fn filter_job_view_for_access(
                 if !scope.can_read_asset_by_id(conn, &save_as.asset_id)?
                     || !scope.can_read_asset_by_id(conn, &save_as.source_asset_id)?
                 {
+                    keep_result = false;
+                }
+            }
+            JobResult::MediaIndex(index) => {
+                if !scope.can_read_asset_by_id(conn, &index.asset_id)? {
                     keep_result = false;
                 }
             }
@@ -1678,6 +1684,22 @@ fn published_outputs_from_result(
                 analysis.counts.total
             ),
         }]),
+        Some(JobResult::MediaIndex(index)) => {
+            if scope.can_read_asset_by_id(conn, &index.asset_id)? {
+                Ok(vec![PublishedJobOutput {
+                    kind: "media_index".to_string(),
+                    id: index.asset_id.clone(),
+                    status: index.status.clone(),
+                    summary: format!(
+                        "version_id={}; stages={}",
+                        index.version_id,
+                        index.stages.len()
+                    ),
+                }])
+            } else {
+                Ok(Vec::new())
+            }
+        }
         None => Ok(Vec::new()),
     }
 }
@@ -1864,6 +1886,7 @@ fn cancel_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result
                         )?;
                         None
                     }
+                    JobKind::MediaIndex => None,
                     JobKind::Unknown => None,
                 };
                 if let Some(result_value) = &queued_result {

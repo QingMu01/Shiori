@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.27 |
-| 日期 | 2026-12-23 |
-| 状态 | 接口真源（阶段 1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 `export_assets`、阶段 3.3 回环 HTTP、阶段 4.1 连续选材与任务控制、阶段 4.2 模型切换、阶段 4.3 权利事实/独立读取访问控制与阶段 5.1 格式适配与内容定位均已实现；底层 Core API 库 schema v18）；工具表覆盖 13 个只读工具（含导出、相似检索、候选集管理、任务取消、能力查询、权利读取与内容格式/单元/受控预览检查）、2 个元数据写工具与 6 个内容工具，共 21 个） |
-| 设计依据 | [设计书 v0.23](../DESIGN.md) · [Core API 契约](./core-api.md) v0.34 · [实现与交付计划 v0.25](../IMPLEMENTATION.md) |
+| 版本 | v0.30 |
+| 日期 | 2026-12-24 |
+| 状态 | 接口真源（阶段 1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 `export_assets`、阶段 3.3 回环 HTTP、阶段 4.1 连续选材与任务控制、阶段 4.2 模型切换、阶段 4.3 权利事实/独立读取访问控制、阶段 5.1 格式适配与内容定位、阶段 5.2A 时间媒体与采样交付及阶段 5.2B 时间媒体检索/字幕/转写/试听 Core/API 与适配验收均已实现；底层 Core API 库 schema v20）；工具表覆盖 13 个只读工具（含导出、相似检索、候选集管理、任务取消、能力查询、权利读取与内容格式/单元/受控预览/试听检查）、2 个元数据写工具与 6 个内容工具，共 21 个；工具面与档位 13/15/21 保持不变，阶段 5.2 扩展 `inspect_content`（试听与时间线输出）、`get_previews`（定时预览）、`export_assets`（`timed_frames`）、`find_similar`（时间参考）、`search_assets`（时间定位摘要）与 `get_job`（`media_index` 结果） |
+| 设计依据 | [设计书 v0.26](../DESIGN.md) · [Core API 契约](./core-api.md) v0.36 · [实现与交付计划 v0.27](../IMPLEMENTATION.md) |
 | 实现位置 | `crates/shiori-mcp`（MCP 适配器，独立进程；21 个工具） |
 
 本文定义 MCP 适配器与 AI 客户端之间的协议、启动配置、本机 stdio 与鉴权回环 HTTP 传输、`initialize`/`tools/list`/`tools/call`/`resources/list`/`resources/read` 行为、21 个工具 schema、资源 URI 与错误映射。底层请求/响应字段以 [Core API 契约](./core-api.md) 和 `crates/shiori-api` 为准。
@@ -109,7 +109,7 @@
 返回结构（每个工具 `inputSchema` JSON Schema，`additionalProperties: false`）：
 
 ```json
-{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search_assets","description":"Search active assets by query and structured facts; optionally return numbered previews.","inputSchema":{}},{"name":"get_assets","description":"Read full metadata, version, frame structure summary, lifecycle and source facts for one or more assets.","inputSchema":{}},{"name":"get_previews","description":"Generate a numbered frame, contact sheet, filmstrip or slot overlay preview for a version.","inputSchema":{}},{"name":"read_content","description":"Read original file bytes or a byte range for a specific version.","inputSchema":{}},{"name":"list_facets","description":"List controlled filter fields, values, aliases and effective candidate counts.","inputSchema":{}},{"name":"get_job","description":"Read status and result of an import or other background job visible to this session.","inputSchema":{}},{"name":"update_metadata","description":"Patch or revert descriptive metadata for assets with revision preconditions; supports dry_run, approval_id and per-item results.","inputSchema":{}},{"name":"update_collections","description":"Create, rename, delete virtual collections and manage their members with per-operation results.","inputSchema":{}},{"name":"import_assets","description":"Plan, preview and commit imports from an authorized import root or one-time upload session; supports dry_run and asynchronous commit jobs.","inputSchema":{}},{"name":"replace_asset_content","description":"Replace an asset's files with a new version using a new source file package, optionally reusing the current frame structure after validation.","inputSchema":{}},{"name":"set_frame_structure","description":"Preview or apply FrameMap, sequence, FPS, duration, loop and pivot changes as a new asset version.","inputSchema":{}},{"name":"move_assets","description":"Batch move assets to library placement paths with conflict detection and per-item results.","inputSchema":{}},{"name":"delete_assets","description":"Batch move active assets to the trash with retention deadlines and per-item results; approval_id is accepted for approved large batches.","inputSchema":{}},{"name":"restore_assets","description":"Batch restore assets from the trash with placement conflict checks and per-item results.","inputSchema":{}},{"name":"export_assets","description":"Submit an asynchronous controlled export of selected versions or frames to an absolute destination directory outside the library and runtime; returns a job, delivery id and target path.","inputSchema":{}},{"name":"find_similar","description":"Find active assets or frames visually similar to a reference asset/frame or candidate-set item using the current visual index.","inputSchema":{}},{"name":"manage_candidates","description":"Create, read, update, list, preview or delete session-scoped candidate sets of ordered asset/frame references.","inputSchema":{}},{"name":"cancel_job","description":"Request cancellation of a queued or running job owned by this session, or read cancellation outcome and published outputs for a terminal job.","inputSchema":{}},{"name":"get_capabilities","description":"Read this session's effective tier, job scope, candidate-set limits and visible MCP tools.","inputSchema":{}},{"name":"get_rights","description":"Read authoritative rights facts (known/unknown per field), revision, derived status, sources and optional history for one asset.","inputSchema":{}},{"name":"inspect_content","description":"Inspect content format capabilities, parsed profiles, locatable text units and controlled document previews.","inputSchema":{}}]}}
+{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search_assets","description":"Search active assets by query and structured facts; optionally return numbered previews.","inputSchema":{}},{"name":"get_assets","description":"Read full metadata, version, frame structure summary, lifecycle and source facts for one or more assets.","inputSchema":{}},{"name":"get_previews","description":"Generate a numbered frame, contact sheet, filmstrip, timed sampling board or slot overlay preview for a version.","inputSchema":{}},{"name":"read_content","description":"Read original file bytes or a byte range for a specific version.","inputSchema":{}},{"name":"list_facets","description":"List controlled filter fields, values, aliases and effective candidate counts.","inputSchema":{}},{"name":"get_job","description":"Read status and result of an import or other background job visible to this session.","inputSchema":{}},{"name":"update_metadata","description":"Patch or revert descriptive metadata for assets with revision preconditions; supports dry_run, approval_id and per-item results.","inputSchema":{}},{"name":"update_collections","description":"Create, rename, delete virtual collections and manage their members with per-operation results.","inputSchema":{}},{"name":"import_assets","description":"Plan, preview and commit imports from an authorized import root or one-time upload session; supports dry_run and asynchronous commit jobs.","inputSchema":{}},{"name":"replace_asset_content","description":"Replace an asset's files with a new version using a new source file package, optionally reusing the current frame structure after validation.","inputSchema":{}},{"name":"set_frame_structure","description":"Preview or apply FrameMap, sequence, FPS, duration, loop and pivot changes as a new asset version.","inputSchema":{}},{"name":"move_assets","description":"Batch move assets to library placement paths with conflict detection and per-item results.","inputSchema":{}},{"name":"delete_assets","description":"Batch move active assets to the trash with retention deadlines and per-item results; approval_id is accepted for approved large batches.","inputSchema":{}},{"name":"restore_assets","description":"Batch restore assets from the trash with placement conflict checks and per-item results.","inputSchema":{}},{"name":"export_assets","description":"Submit an asynchronous controlled export of selected versions, frames or timed sampling range to an absolute destination directory outside the library and runtime; returns a job, delivery id and target path.","inputSchema":{}},{"name":"find_similar","description":"Find active assets or frames visually similar to a reference asset/frame, timed point or candidate-set item using the current visual index.","inputSchema":{}},{"name":"manage_candidates","description":"Create, read, update, list, preview or delete session-scoped candidate sets of ordered asset/frame references.","inputSchema":{}},{"name":"cancel_job","description":"Request cancellation of a queued or running job owned by this session, or read cancellation outcome and published outputs for a terminal job.","inputSchema":{}},{"name":"get_capabilities","description":"Read this session's effective tier, job scope, candidate-set limits and visible MCP tools.","inputSchema":{}},{"name":"get_rights","description":"Read authoritative rights facts (known/unknown per field), revision, derived status, sources and optional history for one asset.","inputSchema":{}},{"name":"inspect_content","description":"Inspect content format capabilities, parsed profiles, timed tracks/units, controlled previews and audition clips.","inputSchema":{}}]}}
 ```
 
 （上例为结构示意，实际每个工具的 `inputSchema` 必须使用第 3 节的完整 schema。）
@@ -125,7 +125,7 @@
 - 参数映射与 Core 方法：
   - `search_assets` → `assets.search`
   - `get_assets` → `assets.get`；提供 `candidate_set_id` 时改为 `candidates.get { candidate_set_id, include_assets: true }`，把候选项映射为 `AssetsGetResult` 形状
-  - `get_previews` → `previews.get` + `previews.read`；提供 `candidate_set_id` 与 `candidate_index` 时改为 `candidates.preview` + `previews.read`
+  - `get_previews` → `previews.get` + `previews.read`；提供 `candidate_set_id` 与 `candidate_index` 时改为 `candidates.preview` + `previews.read`；提供 `timed` 时改为 `previews.timed` + `previews.read`
   - `read_content` → `content.read`
   - `list_facets` → `facets.list`
   - `get_job` → `jobs.get`
@@ -143,7 +143,7 @@
   - `cancel_job` → `jobs.cancel`
   - `get_capabilities` → `session.capabilities`
   - `get_rights` → `assets.rights.get`
-  - `inspect_content` → 按 `action` 调用 `content.formats`（`formats`）、`content.inspect`（`inspect`）、`content.units`（`units`）、`content.read_unit`（`read_unit`）或 `content.preview`（`preview`）
+  - `inspect_content` → 按 `action` 调用 `content.formats`（`formats`）、`content.inspect`（`inspect`）、`content.units`（`units`）、`content.read_unit`（`read_unit`）、`content.preview`（`preview`）或 `content.audition`（`audition`）
   - 所有写工具的 `idempotency_key` 作为 Core 请求信封的 `idempotency_key` 传入（作用域为会话，见 Core API 契约 §6.1）；`dry_run = true` 时 Core 不记录幂等结果（`import_assets` 的 dry_run 预演本身会创建草稿，仍按 plan 契约记录）。HTTP 模式与 stdio 使用完全相同的检查顺序、映射与结果格式，响应按 §1.4 选择 JSON/SSE/202。
 - **每次调用都由 Core 复验**：适配器不缓存权限结论，不因工具已从列表隐藏而跳过校验。对于适配器有映射的工具，即使当前 `tools/list` 未展示（例如 v1 中低档位会话调用写工具），`tools/call` 仍转发到 Core，由 Core 返回 `capability_required`；没有映射的工具名返回工具错误 `invalid_request`（`details = {reason: "unknown_tool", tool: name}`）。会话撤销后，任何已映射调用都返回 `unauthenticated`（`details.reason = "session_revoked"`），即使参数不符合 schema 也以会话错误为准；未知工具名仍是例外，直接返回 `unknown_tool` 且不调用 Core。
 - 结果格式：
@@ -293,12 +293,12 @@
 }
 ```
 
-参数直接映射 Core `SearchParams`（`query`、`filters`、`limit`、`cursor`、`result_level`、`preview`）。语义见 Core API 契约 8.14：确定性查询解析与显式覆盖、未知事实不满足显式条件、生命周期/范围/硬过滤先于每路 Top-K、语义建议可检索但过期忽略、文本/视觉向量路径与失败降级、融合/重排、`result_level = "asset"` 资产分组与 `result_level = "frame"` 帧级卡片、游标绑定 `result_level`。阶段 2 增加 `filters.collection_ids`（按集合筛选）与 `filters.series`；`query` 省略且 `filters.missing_fields` 非空时按 `asset_id` 升序并以键集游标翻页，用于分批补标时沿原游标续查（Core API 契约 §8.14“缺失字段键集翻页”）。卡片可携带可选的 `series` 与 `relations`。整条查询命中可见资产的完整主文件名时，Core 只在本地按完整名称做词法查找，同名项优先，显式筛选条件仍生效。资产级视觉结果分页前合并近似副本，帧卡仅列本帧 OCR 证据。阶段 4.3 增加权利过滤字段 `filters.rights_status`、`filters.rights_review_status`、`filters.rights_license_scope`、`filters.rights_responsible_party` 与 `filters.rights_missing_fields`（权利字段名同 `get_rights`）；语义与未知事实规则见 Core API 契约 §8.14，未知事实不匹配显式条件。阶段 5.1 增加 `filters.format_id` 与 `filters.format_subtype`（精确匹配当前版本内容 profile 的格式标识/子类型，无 profile 或 PNG 帧资产不匹配显式格式过滤；`asset_class` 支持全部注册类别，`frame_structure_mode` 增加 `none`），卡片可选 `content_locations` 原样透传（`unit_id`、`kind`、`locator`、`snippet`、`text_sha256?`、`file_role`、`ordinal?`、`relative_path?`）；命中理由可为 `content`（`field` 形如 `content:<kind>`）。`frame_index` 保留 FrameMap 槽位，`frame_label` 对应联络表或帧条中首次出现的编号。管理员显式启用多模态重排时，卡片可包含 `rerank` 的 `multimodal_rerank` 评分理由。透传检索期间会话失效与连续快照冲突错误。有查询词的检索翻页时若已返回卡片顺序或身份变化，收到 `invalid_cursor` 后从首页重查。卡片 `processing.derived_paused` 与 Core 一致，反映完整派生暂停与索引消费暂停（`admin.maintenance.pause_derived`/`pause_index`）的合并状态。
+参数直接映射 Core `SearchParams`（`query`、`filters`、`limit`、`cursor`、`result_level`、`preview`）。语义见 Core API 契约 8.14：确定性查询解析与显式覆盖、未知事实不满足显式条件、生命周期/范围/硬过滤先于每路 Top-K、语义建议可检索但过期忽略、文本/视觉向量路径与失败降级、融合/重排、`result_level = "asset"` 资产分组与 `result_level = "frame"` 帧级卡片、游标绑定 `result_level`。阶段 2 增加 `filters.collection_ids`（按集合筛选）与 `filters.series`；`query` 省略且 `filters.missing_fields` 非空时按 `asset_id` 升序并以键集游标翻页，用于分批补标时沿原游标续查（Core API 契约 §8.14“缺失字段键集翻页”）。卡片可携带可选的 `series` 与 `relations`。整条查询命中可见资产的完整主文件名时，Core 只在本地按完整名称做词法查找，同名项优先，显式筛选条件仍生效。资产级视觉结果分页前合并近似副本，帧卡仅列本帧 OCR 证据。阶段 4.3 增加权利过滤字段 `filters.rights_status`、`filters.rights_review_status`、`filters.rights_license_scope`、`filters.rights_responsible_party` 与 `filters.rights_missing_fields`（权利字段名同 `get_rights`）；语义与未知事实规则见 Core API 契约 §8.14，未知事实不匹配显式条件。阶段 5.1 增加 `filters.format_id` 与 `filters.format_subtype`（精确匹配当前版本内容 profile 的格式标识/子类型，无 profile 或 PNG 帧资产不匹配显式格式过滤；`asset_class` 支持全部注册类别，`frame_structure_mode` 增加 `none`），卡片可选 `content_locations` 原样透传（`unit_id`、`kind`、`locator`、`snippet`、`text_sha256?`、`file_role`、`ordinal?`、`relative_path?`）；命中理由可为 `content`（`field` 形如 `content:<kind>`）。阶段 5.2B 不新增过滤字段（时间媒体继续按 `asset_class = "timed_media"` 与 `format_id`/`format_subtype` 过滤，facet 字段保持既有集合）；时间媒体卡片可携带 `timed_match`（最佳时间命中）、`timed_matches[]`（全部命中，含 `track_id`、`track_kind`、`start_ms`/`end_ms`、`hit_basis` 取 `subtitle`/`transcript`/`ocr`/`frame_visual`/`similar`、可选 `frame_key`/`source_pts_ticks`/`time_base`/`unit_id`/`similarity`）以及带 `track_id`/`start_ms`/`end_ms` 的 `content_locations`；以上字段由 Core 返回并原样透传，文字卡块逐条输出 `timed_match:`/`timed_matches[i]:` 与 `content_location` 时间定位。`frame_index` 保留 FrameMap 槽位，`frame_label` 对应联络表或帧条中首次出现的编号。管理员显式启用多模态重排时，卡片可包含 `rerank` 的 `multimodal_rerank` 评分理由。透传检索期间会话失效与连续快照冲突错误。有查询词的检索翻页时若已返回卡片顺序或身份变化，收到 `invalid_cursor` 后从首页重查。卡片 `processing.derived_paused` 与 Core 一致，反映完整派生暂停与索引消费暂停（`admin.maintenance.pause_derived`/`pause_index`）的合并状态。
 
 - `structuredContent`：Core `SearchResult` 原样对象（`interpretation`、`items`、`index_generation`、`retrieval`、`has_more`、`next_cursor`、`truncated`、`truncation_reasons`、`suggestions`；卡片包含可选 `content_locations`）；`retrieval.coverage` 保留 Core API v0.15 的可选 `semantic_partial`（值为 0 时省略）及索引/语义部分覆盖说明。
 - `content` 块顺序：
   1. 文本摘要块：回显解释后的条件与查询理解（`interpretation` JSON 含 `parsed_constraints`/`effective_filters`/`soft_intents`/`alias_matches`/`frame_stage`/`frame_direction`）、候选数、是否截断/分页、检索方式、覆盖计数（按 `total_active`、`lexical_indexed`、`semantic_indexed`、`derived_features_indexed`、`text_vector_indexed`、`visual_vector_indexed` 六项全部输出；可选 `semantic_partial` 在 `structuredContent` 中透传）与 `retrieval.notes`、`suggestions`；
-  2. 每张 `items[i]` 依次一个文本卡块（紧凑，含 `asset_id`、`version_id`、资产类型、标题/摘要、关键事实、标签、命中理由（含 `semantic`/`derived`/`text_vector`/`visual_vector`/`frame`/`rerank`/`content` 新类型；OCR 词法命中保留 `ocr:<frame_key>@<x>,<y>,<width>,<height>` 定位字段）、处理状态（含 `processing.derived_paused` 合并暂停状态）、预览引用；有 `content_locations` 时逐条输出 `content_location[i]: unit_id=... kind=... locator=<JSON> snippet=... file_role=...` 以提示定位符；帧级卡片额外输出 `result_level: frame`、`frame_key`、`sequence`、`frame_index`、`frame_label`、`time_ms`；若带内联预览，列出 `preview_id`、`kind`、编号到帧键/时间的映射 `label=index+1 -> frame_key @ time_ms`）；
+  2. 每张 `items[i]` 依次一个文本卡块（紧凑，含 `asset_id`、`version_id`、资产类型、标题/摘要、关键事实、标签、命中理由（含 `semantic`/`derived`/`text_vector`/`visual_vector`/`frame`/`rerank`/`content` 新类型；OCR 词法命中保留 `ocr:<frame_key>@<x>,<y>,<width>,<height>` 定位字段）、处理状态（含 `processing.derived_paused` 合并暂停状态）、预览引用；有 `content_locations` 时逐条输出 `content_location[i]: unit_id=... kind=... locator=<JSON> snippet=... file_role=...`，时间媒体定位追加 `track_id=... start_ms=... end_ms=...`；有 `timed_match`/`timed_matches` 时逐条输出 `track_id`/`track_kind`/`start_ms`/`end_ms`/`hit_basis` 及可选帧/源 PTS/时间基/单元/相似度；帧级卡片额外输出 `result_level: frame`、`frame_key`、`sequence`、`frame_index`、`frame_label`、`time_ms`；若带内联预览，列出 `preview_id`、`kind`、编号到帧键/时间的映射 `label=index+1 -> frame_key @ time_ms`）；
   3. 若该卡有 `inline_preview`，紧跟一个 `{"type":"image","data":"<base64>","mimeType":"image/png"}` 块；
   4. 若该卡有 `preview_ref`，紧跟一个 `resource_link` 块：`{"type":"resource_link","uri":"shiori://preview/<preview_id>","name":"preview <preview_id>","mimeType":"image/png"}`。
 - 编号与依据：联络表/帧条的每个格子带 1 起始编号；`structuredContent.items[i].inline_preview.preview.frames` 给出 `label`、`index`、`frame_key`、`time_ms`、`source_rect`、`preview_rect`、`fingerprint`、`pixel_sha256`，以及新版本可选的 `source_file`、`rotated`、`trim`、`source_size`、`pivot`（见 Core API 契约 §9.3）；`facts` 可能含可选的 `frame_durations_ms` 与 `total_duration_ms`。只请求 `preview` 不内联时，卡片给出 `preview_ref`，客户端用 `get_previews`（或资源读取）取得带编号的图像与清单。
@@ -358,21 +358,49 @@
     "sequence": { "type": "string" },
     "frame_key": { "type": "string" },
     "background": { "type": "string", "enum": ["checkerboard", "light", "dark"] },
-    "columns": { "type": "integer", "minimum": 1, "maximum": 16 }
+    "columns": { "type": "integer", "minimum": 1, "maximum": 16 },
+    "timed": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "track_id": { "type": "string", "minLength": 1 },
+        "start_ms": { "type": "integer", "minimum": 0 },
+        "end_ms": { "type": "integer", "minimum": 1 },
+        "sample_rate_hz": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "num": { "type": "integer", "minimum": 1 },
+            "den": { "type": "integer", "minimum": 1 }
+          },
+          "required": ["num", "den"]
+        },
+        "playback_fps": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "num": { "type": "integer", "minimum": 1 },
+            "den": { "type": "integer", "minimum": 1 }
+          },
+          "required": ["num", "den"]
+        }
+      },
+      "required": ["start_ms", "end_ms", "sample_rate_hz"]
+    }
   },
   "required": ["kind"]
 }
 ```
 
-- 两种互斥模式（适配器校验）：资产模式必填 `asset_id`（可带 `version_id`），按原有流程调用 Core `previews.get`（得到 `PreviewManifest`）后调用 `previews.read`（得到 PNG base64）；候选模式要求同时提供 `candidate_set_id` 与 `candidate_index`，且不得提供 `asset_id`/`version_id`，改为调用 `candidates.preview`（参数 `candidate_set_id`、`index`、`kind`、可选 `sequence`/`frame_key`/`background`/`columns`），再调用 `previews.read`。缺少配对字段返回 `invalid_request`（`missing_field`，字段为缺失的 `candidate_set_id`/`candidate_index`/`asset_id`），模式混用返回 `invalid_request`（`invalid_value`，字段为非法字段）。
-- 资产模式 `structuredContent`：`{"preview": PreviewManifest, "mime": "image/png", "byte_length": <u64>, "image_sha256": "<sha256>"}`（不重复放入 base64）。
+- 三种互斥模式（适配器校验）：资产模式必填 `asset_id`（可带 `version_id`），按原有流程调用 Core `previews.get`（得到 `PreviewManifest`）后调用 `previews.read`（得到 PNG base64）；候选模式要求同时提供 `candidate_set_id` 与 `candidate_index`，且不得提供 `asset_id`/`version_id`，改为调用 `candidates.preview`（参数 `candidate_set_id`、`index`、`kind`、可选 `sequence`/`frame_key`/`background`/`columns`），再调用 `previews.read`；**定时模式**（阶段 5.2A）提供 `timed` 时必填 `asset_id`（可带 `version_id`），`kind` 仅允许 `filmstrip`/`contact_sheet`，不得提供 `candidate_set_id`/`candidate_index`/`sequence`/`frame_key`（违反返回 `invalid_request`），映射 Core `previews.timed`（透传 `asset_id`/`version_id`/`timed.track_id`/`start_ms`/`end_ms`/`sample_rate_hz`/`kind`/`columns`/`background`；`playback_fps` 仅为与 `TimedSamplingSpec` 对称的可选提示，预览不消费且不传给 Core），随后调用 `previews.read`。缺少配对字段返回 `invalid_request`（`missing_field`，字段为缺失的 `candidate_set_id`/`candidate_index`/`asset_id`），模式混用返回 `invalid_request`（`invalid_value`，字段为非法字段）。
+- 资产模式与定时模式 `structuredContent`：`{"preview": PreviewManifest, "mime": "image/png", "byte_length": <u64>, "image_sha256": "<sha256>"}`（不重复放入 base64）。定时预览的 `PreviewManifest` 为 Core `shiori-timed-preview` v1 兼容扩展：含可选 `timed`（`track_id`、`time_base`、`spec`、`plan`、`columns`、`mapping_policy`、`extractor`、`tools`）与逐帧 `target_time`/`target_time_ms`/`source_pts_ticks`/`source_pts_time_base`/`source_frame_key`/`decode_index`。
 - 候选模式 `structuredContent`：在资产模式字段外加 `"candidate"` 对象（`CandidatesPreviewResult` 去除 `preview` 后原样的候选元数据：`candidate_set_id`、`index`、`item_id`、`asset_id`、`version_id`（捕获）、`sequence_name?`、`frame_key?`、`state`、`state_reason?`、`current_version_id?`、`hint?`）。预览使用捕获版本，`version_changed`/`trashed` 状态仍可预览捕获版本。
 - `content`：
-  1. 文本块：资产模式列出 `preview_id`、`kind`、来源 `asset_id`/`version_id`、`sequence`（若有）、底色、尺寸、处理器 `id`/`version`；候选模式先列出候选元数据（集合 ID、索引、item、捕获版本、状态、原因/当前版本/提示），随后同样列出预览清单。逐帧列出 `label`（1 起始）、`index`（0 起始）、`frame_key`、`empty`、`time_ms`（若有）、`source_rect`、`preview_rect`、`fingerprint`、`pixel_sha256`，以及若存在则列出 `source_file`、`rotated`、`trim`、`source_size`、`pivot`。这份清单是编号与像素/版本依据；
+  1. 文本块：资产模式与定时模式列出 `preview_id`、`kind`、来源 `asset_id`/`version_id`、`sequence`（若有）、底色、尺寸、处理器 `id`/`version`；定时模式额外输出 `timed: track_id=... time_base=... mapping_policy=... columns=... target_count=... extractor=... tools=[...]` 与 `timed_spec:` 行（起止毫秒、采样率、可选 track/playback）；候选模式先列出候选元数据（集合 ID、索引、item、捕获版本、状态、原因/当前版本/提示），随后同样列出预览清单。逐帧列出 `label`（1 起始）、`index`（0 起始）、`frame_key`、`empty`、`time_ms`（若有）、`source_rect`、`preview_rect`、`fingerprint`、`pixel_sha256`，以及若存在则列出 `source_file`、`rotated`、`trim`、`source_size`、`pivot`；定时预览逐帧追加 `target_time`/`target_time_ms`/`source_pts_ticks`/`source_pts_time_base`/`source_frame_key`/`decode_index`。这份清单是编号与像素/版本依据；
   2. `{"type":"image","data":"<base64 PNG>","mimeType":"image/png"}` 块；
   3. `resource_link` 块：`{"type":"resource_link","uri":"shiori://preview/<preview_id>","name":"preview <preview_id>","mimeType":"image/png"}`。
 - A/B/C 的差异：A 的 `filmstrip` 7 帧（`f00`..`f06`）；B 的 `filmstrip` 8 帧且最后一帧为 `empty: true` 的 `f07`；`slot_overlay` 均显示 8 个槽位（含 `f07` 空槽）。`pixel_sha256` 与 Core API 契约 9.2 的预期清单一致。
-- 错误：Core 的 `not_found`（资产/版本/帧/序列/已清除、`candidate_set_not_found`/`candidate_set_expired`/`candidate_item_not_found`）、`invalid_request`（帧键/序列/列数组合非法）、`unsupported_type`、`conflict`（完整派生或索引消费暂停且预览未缓存，`details.reason = "derived_paused"`）、`unauthenticated` 均映射为工具错误；`not_found` 不区分不存在与不可见。阶段 5.1 起非帧资产（文档、压缩包、不透明类型等）由 Core 返回 `unsupported_type`（`details.reason = "unsupported_asset_class"`、`details.preview_method = "content.preview"`，并附可选能力信息）；适配器原样透传稳定错误，不伪造帧预览，客户端改用 `inspect_content` 的 `preview` 动作（帧包与 PNG 帧仍由 `previews.get` 处理）。
+- 错误：Core 的 `not_found`（资产/版本/帧/序列/已清除、`candidate_set_not_found`/`candidate_set_expired`/`candidate_item_not_found`）、`invalid_request`（帧键/序列/列数组合非法）、`unsupported_type`、`conflict`（完整派生或索引消费暂停且预览未缓存，`details.reason = "derived_paused"`）、`unauthenticated` 均映射为工具错误；`not_found` 不区分不存在与不可见。阶段 5.1 起非帧资产（文档、压缩包、不透明类型等）由 Core 返回 `unsupported_type`（`details.reason = "unsupported_asset_class"`、`details.preview_method = "content.preview"`，并附可选能力信息）；阶段 5.2A 起 `timed_media` 的 `previews.get` 指向 `previews.timed`（`details.preview_method = "previews.timed"`），定时预览使用本工具的 `timed` 模式；适配器原样透传稳定错误（含工具缺失 `tool_missing`、无视频轨 `no_video_track`、目标数/像素/解码预算与轨道错误），不伪造帧预览，客户端改用 `inspect_content` 的 `preview` 动作（帧包与 PNG 帧仍由 `previews.get` 处理）。
 
 ### 3.4 `read_content`
 
@@ -469,7 +497,7 @@
 ```
 
 - 映射 Core `facets.list`。`structuredContent` 为 `FacetsListResult` 原样对象（受控字段、取值、别名 `aliases`、`count`、`unknown_count`、`index_generation`）。`fields` 可取 `series`（系列名称取值）、`collection`（`value` 为集合 ID，`aliases` 为集合名称）、`completeness`（每个可写元数据字段的缺失候选数，即受控的字段完整性条件）、阶段 5.1 的 `format_id`/`format_subtype`（内容 profile 格式与子类型，未知计入 `unknown_count`）以及仅显式请求的权利 facet `rights_status`、`rights_review_status`、`rights_license_scope`、`rights_responsible_party`（未知事实计入 `unknown_count`，默认 12 项 facet 不包含格式、完整性与权利字段）。受限主体的 facet 计数只统计可读资产与字段；显式请求不可读权利 facet 返回 `out_of_scope`（权利 facet 对应字段为 `valid_until`/`review_status`/`license_scope`/`responsible_party`）。
-- `content`：一个文本块，按字段列出取值/别名/计数与未知事实计数；计数只统计有效活跃候选（生命周期与范围过滤后，并应用传入 `filters`）。
+- `content`：一个文本块，按字段列出取值/别名/计数与未知事实计数；计数只统计有效活跃候选（生命周期与范围过滤后，并应用传入 `filters`）。阶段 5.2 不新增 facet 字段：时间媒体通过既有 `asset_class`/`format_id`/`format_subtype` 与帧事实未知计入 `unknown_count` 的规则统计。
 
 ### 3.6 `get_job`
 
@@ -488,7 +516,7 @@
 - `content`：一个文本块，摘要状态、进度、尝试次数与逐项结果：
   - `import_commit`：逐项 `ok`、`asset_id`/`version_id` 或 `error`；
   - `analysis_batch`：`task_kind`、`counts`（`total`/`succeeded`/`failed`/`waiting`/`reused`），以及最多 200 项单元结果（`asset_id`、`version_id`、`frame_key?`、`status`、`wait_reason?`、`error.reason?`、`provider_id?`/`model?`），超过时说明 `items_truncated: true`。等待受限/预算的单元以 `status = "waiting"` 与 `wait_reason` 展示；
-  - `export_assets`：`delivery_id`、`target_path`、`manifest_sha256`、`manifest_size_bytes`、`success_count`/`failure_count`、`aborted`，以及逐项 `index`、`asset_id`、`version_id`、`ok`/`status`、`output_count`、`output_bytes`、`error.code`/`error.details.reason`；任务失败时另展示 `error.details.reason`（如 `item_failed`、`session_revoked`、`target_exists`、`target_changed`、`target_not_allowed`、`target_mismatch`）；不输出清单全文。`save_as` 任务结果（若可见）以文本摘要 `asset_id`、`version_id`、`asset_class`、`source_asset_id`、`source_version_id`、`frame_count`、`file_count`、`created_blob_count`、`total_bytes` 展示。
+  - `export_assets`：`delivery_id`、`target_path`、`manifest_sha256`、`manifest_size_bytes`、`success_count`/`failure_count`、`aborted`，以及逐项 `index`、`asset_id`、`version_id`、`ok`/`status`、`output_count`、`output_bytes`、`error.code`/`error.details.reason`；任务失败时另展示 `error.details.reason`（如 `item_failed`、`session_revoked`、`target_exists`、`target_changed`、`target_not_allowed`、`target_mismatch`）；不输出清单全文。`save_as` 任务结果（若可见）以文本摘要 `asset_id`、`version_id`、`asset_class`、`source_asset_id`、`source_version_id`、`frame_count`、`file_count`、`created_blob_count`、`total_bytes` 展示。`media_index` 任务结果（阶段 5.2B）以 `result: media_index asset_id=... version_id=... status=... source_digest=... stages=... warnings=[...] tool_missing=... checkpoints=... statistics=<JSON>` 展示，并逐项列出 `stage[i]: stage=... status=... units=... frames=... warnings=[...]` 与 `checkpoint[i]: key=... track_id=... stage=... range_ms=... status=... digest=... updated_at=...`；不输出完整检查点 `cursor`。
 - `analysis_batch` 任务由管理员创建且 `library_visible = true`，任何有效 data 会话均可通过 `get_job` 查看其状态与已稳定的终态结果；未知或不可见任务仍统一 `not_found`。
 - **隔离**：会话只能看到自己创建的任务或库级可见任务（管理员创建、`library_visible = true`）；管理员通道不受此限，但 MCP 只使用 data 会话。不可见任务与不存在任务统一返回 `not_found`（`details = {}`），不泄露存在性。终态稳定：`succeeded`/`partial`/`failed`/`cancelled` 不再改变。
 
@@ -808,7 +836,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "mode": { "type": "string", "enum": ["frames", "source_files"] },
+        "mode": { "type": "string", "enum": ["frames", "source_files", "timed_frames"] },
         "format": { "type": "string", "enum": ["png"] },
         "selection": {
           "type": "object",
@@ -824,6 +852,34 @@
               "items": { "type": "string", "minLength": 1, "maxLength": 128 }
             }
           }
+        },
+        "timed": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "track_id": { "type": "string", "minLength": 1 },
+            "start_ms": { "type": "integer", "minimum": 0 },
+            "end_ms": { "type": "integer", "minimum": 1 },
+            "sample_rate_hz": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "num": { "type": "integer", "minimum": 1 },
+                "den": { "type": "integer", "minimum": 1 }
+              },
+              "required": ["num", "den"]
+            },
+            "playback_fps": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "num": { "type": "integer", "minimum": 1 },
+                "den": { "type": "integer", "minimum": 1 }
+              },
+              "required": ["num", "den"]
+            }
+          },
+          "required": ["start_ms", "end_ms", "sample_rate_hz"]
         }
       }
     },
@@ -849,7 +905,8 @@
 
 - 映射 Core `assets.export`（Core API 契约 §8.38–§8.39），最低档位 `read_only`。`idempotency_key` 规则同第 3.7 节。适配器只校验 schema 中的类型/枚举/数量；`target_dir` 是必须提供的绝对目标父目录（必须存在、可写、非符号链接、非文件系统根，且不能等于/包含/位于素材库目录或运行时目录内）；`relative_dir` 可选（默认 `shiori-export-<delivery_id>`，在 `target_dir` 下解析，目标路径必须不存在且父目录存在、路径中禁止符号链接与越界）；`spec` 与 `selection` 的组合/默认值/帧键存在性/限制、交付目标冲突由 Core 校验并返回稳定错误。适配器不生成目标路径、不访问文件系统；`target_path` 由 Core 返回。目标校验失败直接返回错误，不创建输出范围审批。
 - `structuredContent`：Core `ExportSubmitResult` 原样对象（`job_id`、`delivery_id`、`status: "queued"`、`target_path`、`processor`、`items`）。
-- `content`：一个文本块，`phase=queued job_id=<id> delivery_id=<id> target_path=<path> processor=<id>@<version> items=<n> output_count=<planned>`；说明产物尚未发布，使用 `get_job` 查询进度、交付状态与逐项结果；不包含清单全文或文件内容。
+- 阶段 5.2A 起 `spec.mode = "timed_frames"` 时必填 `spec.timed`（`TimedSamplingSpec` 字段：可选 `track_id`、必填 `start_ms`/`end_ms`/`sample_rate_hz`、可选 `playback_fps`），适配器只按 schema 校验类型/必填项并原样透传 Core（Core API §8.39/§8.61：`selection` 不允许、非时间媒体/未知轨道/工具缺失/纯音频/预算与采样错误均由 Core 返回稳定错误）；`processor` 为 `shiori-export-timed` v1，逐项 `output_count` 为该版本目标采样帧数。旧 `frames`/`source_files` 模式完全兼容（schema 与结果语义不变）。
+- `content`：一个文本块，`phase=queued job_id=<id> delivery_id=<id> target_path=<path> processor=<id>@<version> items=<n> output_count=<planned>`；定时导出额外追加 `mode=timed_frames timed_frames=<planned>`；说明产物尚未发布，使用 `get_job` 查询进度、交付状态与逐项结果；不包含清单全文或文件内容。
 - 错误映射为第 2.3 节工具错误：`invalid_request`（`target_dir`/`relative_dir`/`spec` 校验失败）、`not_found`、`conflict`（资产非活跃、目标已存在、`target_changed`、`target_not_allowed`、幂等异参）、`rate_limited`。`capability_required` 不适用于本工具（所有有效会话均为只读或更高档位）。任务终态结果由 `get_job` 返回 `export_assets` 摘要与 `ExportJobResult`；`deliveries.list/get` 属于 Core API/CLI/桌面入口，不在本工具面中。
 
 ### 3.16 `find_similar`
@@ -867,6 +924,8 @@
         "version_id": { "type": "string" },
         "sequence_name": { "type": "string" },
         "frame_key": { "type": "string" },
+        "track_id": { "type": "string", "minLength": 1 },
+        "time_ms": { "type": "integer", "minimum": 0 },
         "candidate_set_id": { "type": "string" },
         "index": { "type": "integer", "minimum": 0 }
       }
@@ -942,11 +1001,11 @@
 ```
 
 - 映射 Core `assets.find_similar`（Core API 契约 §8.49），最低档位 `read_only`。`filters` 与 `preview` schema 与 `search_assets` 相同（`filters` 的完整字段见 §3.1，含阶段 5.1 的 `format_id`/`format_subtype`；`preview.kind` 仅 `contact_sheet`/`filmstrip`）。
-- 参考参数校验（适配器在调用前）：`reference` 必须且只能提供一种形式——资产形式 `asset_id`（可带 `version_id`/`sequence_name`/`frame_key`），或候选形式 `candidate_set_id` 与 `index`（不得同时带资产/版本/序列/帧字段）。缺失、混用、只给一半或空对象返回工具错误 `invalid_request`（`details.field = "reference"`，`details.reason = "invalid_reference"`；省略 `reference` 时为 `missing_field`）。其他 schema 越界（如 `limit`、`granularity`）由适配器校验返回 `invalid_request`。
-- `structuredContent`：Core `FindSimilarResult` 原样对象（`reference`（含 `asset_id`、`version_id`、`frames[]`、可选 `frame_key`/`sequence`/`candidate_set_id`/`candidate_index`/`candidate_state`/`state_reason`/`hint`）、`items: SearchCard[]`、`index_generation`、`retrieval`、`has_more`、`next_cursor?`、`truncated`、`truncation_reasons`、`suggestions`）。每张卡片带 `similar_reference` 与至少一条 `kind = "similar"`、`field = "visual_similarity"` 的命中理由。
+- 参考参数校验（适配器在调用前）：`reference` 必须且只能提供一种形式——资产形式 `asset_id`（可带 `version_id`/`sequence_name`/`frame_key`/`track_id`/`time_ms`），或候选形式 `candidate_set_id` 与 `index`（不得同时带资产/版本/序列/帧/轨道/时间字段）。阶段 5.2B 的 `track_id`/`time_ms` 仅用于时间媒体参考（Core 校验轨道存在、为视频轨、时间在范围内与非时间媒体拒绝），校验规则与 Core API §8.49 一致并由 Core 执行。缺失、混用、只给一半或空对象返回工具错误 `invalid_request`（`details.field = "reference"`，`details.reason = "invalid_reference"`；省略 `reference` 时为 `missing_field`）。其他 schema 越界（如 `limit`、`granularity`、`time_ms < 0`）由适配器校验返回 `invalid_request`。
+- `structuredContent`：Core `FindSimilarResult` 原样对象（`reference`（含 `asset_id`、`version_id`、`frames[]`、可选 `frame_key`/`sequence`/`track_id`/`time_ms`/`start_ms`/`end_ms`/`candidate_set_id`/`candidate_index`/`candidate_state`/`state_reason`/`hint`）、`items: SearchCard[]`、`index_generation`、`retrieval`、`has_more`、`next_cursor?`、`truncated`、`truncation_reasons`、`suggestions`）。每张卡片带 `similar_reference` 与至少一条 `kind = "similar"`、`field = "visual_similarity"` 的命中理由；时间媒体目标卡片带 `timed_match`/`timed_matches`（`hit_basis = "similar"`，含轨道、时间区间、帧键与相似度）。
 - `content`：一个文本块与逐卡内容块，规则与 `search_assets` 相同：
-  1. 首个文本块：`Find similar: reference: asset_id=<...> version_id=<...> frames=[...]`（附 `frame_key`/`sequence`/`candidate_set_id`/`candidate_index`/`candidate_state`/`state_reason`/`hint` 若存在）、`cards: <n> (has_more=..., truncated=..., truncation_reasons=..., index_generation=...)`、`retrieval: modes=[...] coverage=... notes=...`，以及可选 `next_cursor:` 与 `suggestions:` 行；
-  2. 每张卡片一个文本块（含 `similar_reference: reference_asset_id=... reference_version_id=... similarity=...` 行），若卡片带 `inline_preview` 则紧随一个 image 块，若带 `preview_ref` 则紧随一个 `resource_link` 块。
+  1. 首个文本块：`Find similar: reference: asset_id=<...> version_id=<...> frames=[...]`（附 `frame_key`/`sequence`/`track_id`/`time_ms`/`start_ms`/`end_ms`/`candidate_set_id`/`candidate_index`/`candidate_state`/`state_reason`/`hint` 若存在）、`cards: <n> (has_more=..., truncated=..., truncation_reasons=..., index_generation=...)`、`retrieval: modes=[...] coverage=... notes=...`，以及可选 `next_cursor:` 与 `suggestions:` 行；
+  2. 每张卡片一个文本块（含 `similar_reference: reference_asset_id=... reference_version_id=... similarity=...` 行），时间媒体卡片追加 `timed_match:`/`timed_matches[i]:` 行（轨道、时间范围、帧键、源 PTS/时间基、相似度），若卡片带 `inline_preview` 则紧随一个 image 块，若带 `preview_ref` 则紧随一个 `resource_link` 块。
 - 只读且不发起外部模型调用：未配置/未启用视觉提供方返回 `conflict`（`visual_provider_unavailable`）；提供方存在但参考帧没有当前视觉向量返回 `conflict`（`visual_index_missing`，含 `asset_id`/`version_id`/`hint`）；候选集访问/过期/项不存在按 `not_found`（`candidate_set_not_found`/`candidate_set_expired`/`candidate_item_not_found`），候选 `missing`/`frame_missing`/`sequence_missing` 返回对应 `not_found`，`unauthorized` 返回 `out_of_scope`（`candidate_unauthorized`）；游标被篡改或与请求不匹配返回 `invalid_request`（`field = "cursor"`，`reason = "invalid_cursor"`）。适配器不改写 Core 错误。
 
 ### 3.17 `manage_candidates`
@@ -1072,7 +1131,7 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "action": { "type": "string", "enum": ["formats", "inspect", "units", "read_unit", "preview"] },
+    "action": { "type": "string", "enum": ["formats", "inspect", "units", "read_unit", "preview", "audition"] },
     "asset_id": { "type": "string" },
     "version_id": { "type": "string" },
     "include_units": { "type": "boolean" },
@@ -1085,7 +1144,14 @@
     "offset": { "type": "integer", "minimum": 0 },
     "max_chars": { "type": "integer", "minimum": 1, "maximum": 65536 },
     "page": { "type": "integer", "minimum": 1 },
-    "time_ms": { "type": "integer", "minimum": 0 }
+    "time_ms": { "type": "integer", "minimum": 0 },
+    "track_id": { "type": "string", "minLength": 1 },
+    "start_ms": { "type": "integer", "minimum": 0 },
+    "end_ms": { "type": "integer", "minimum": 1 },
+    "duration_ms": { "type": "integer", "minimum": 1 },
+    "sample_rate_hz": { "type": "integer", "minimum": 8000, "maximum": 48000 },
+    "channels": { "type": "integer", "minimum": 1, "maximum": 2 },
+    "inline": { "type": "boolean" }
   },
   "required": ["action"]
 }
@@ -1096,24 +1162,26 @@
   - `inspect`：必填 `asset_id`，可选 `version_id`、`include_units`、`units_limit`、`units_cursor`；映射 `content.inspect`。
   - `units`：必填 `asset_id`，可选 `version_id`、`kind`、`limit`、`cursor`；映射 `content.units`。
   - `read_unit`：必填 `asset_id`、`unit_id`，可选 `version_id`、`offset`、`max_chars`；映射 `content.read_unit`。
-  - `preview`：必填 `asset_id`，可选 `version_id`、`unit_id`、`page`、`time_ms`、`max_chars`、`limit`；映射 `content.preview`。
-- `structuredContent`：对应 Core DTO 原样对象——`formats` 返回 `ContentFormatsResult`；`inspect` 返回 `ContentInspectResult`；`units` 返回 `ContentUnitsPage`；`read_unit` 返回 `ContentReadUnitResult`；`preview` 返回 `ContentPreviewResult`（字段见 Core API 契约 §8.59）。`preview` 返回受控摘要，不含主动内容、脚本或原始 HTML/SVG 字节；帧包/PNG 帧的 `kind = "unsupported"` 且 `capability.preview_via = "previews.get"`，帧预览使用 `get_previews`。
+  - `preview`：必填 `asset_id`，可选 `version_id`、`unit_id`、`page`、`time_ms`、`max_chars`、`limit`；映射 `content.preview`（时间媒体按时间线摘要/`time_ms`/`unit_id` 单元过滤，`kind = "timed_timeline"`；不新增 Core 不支持的 `track_id` 过滤参数）。
+  - `audition`（阶段 5.2B）：必填 `asset_id`、`start_ms`，可选 `version_id`、`track_id`、`end_ms`、`duration_ms`、`sample_rate_hz`（8000–48000）、`channels`（1–2）、`inline`；映射 `content.audition`（Core 校验 `end_ms`/`duration_ms` 二选一与一致性、30 秒上限、轨道/顺序/范围与工具可用性）。
+- `structuredContent`：对应 Core DTO 原样对象——`formats` 返回 `ContentFormatsResult`；`inspect` 返回 `ContentInspectResult`（含 `tracks?` 与 `timed_index?`）；`units` 返回 `ContentUnitsPage`（单元含可选 `track_id`/`start_ms`/`end_ms`）；`read_unit` 返回 `ContentReadUnitResult`；`preview` 返回 `ContentPreviewResult`（含 `kind = "timed_timeline"` 与 `timed` 时间线）；`audition` 返回 `ContentAuditionResult`（`asset_id`、`version_id`、`track_id`、`format`、`sample_rate_hz`、`channels`、`start_ms`/`end_ms`/`duration_ms`、`mime`、`byte_length`、`sha256`、`cache_key`、`processor`、`tools` 与可选 `data_base64`）。`preview` 返回受控摘要，不含主动内容、脚本或原始 HTML/SVG 字节；帧包/PNG 帧的 `kind = "unsupported"` 且 `capability.preview_via = "previews.get"`，帧预览使用 `get_previews`。`audition` 不在文本块回显 base64；音频字节位于 `structuredContent.data_base64`（`inline = false` 时省略，仅返回元数据与 `cache_key`）。
 - `content`：一个文本块，摘要稳定展示关键事实，不替代 `structuredContent`：
   - `formats`：每行 `format: format_id=... class=... subtype=... supported_versions=[...] extensions=[...] mime_types=[...] parser=id@version capabilities=parse:...,preview:...,frames:...,locations:...,export_source:... tools=[id required=... available=... version=...] limitations=[...]` 与 `class:` 行，包含外部工具可用性与实际版本（缺失工具以 `available=false` 表示且不使格式不可发现）；
-  - `inspect`：`capability:` 与 `profile:` 摘要（`format_id`、`subtype`、parser `id@version`、`parse_state`、`preview_state`、`statistics`、`warnings`、`dependencies`、工具可用性与版本）、`units_summary`（总数/文本单元数/各 kind 计数），`include_units=true` 时追加分页 `units:` 行（`unit_id`、`kind`、`order_index`、`file_role`、`locator=<规范化 JSON>`、`text_preview`、`text_length`、`text_sha256?`、`has_more`/`next_cursor`）；
-  - `units`：`asset_id`/`version_id`/`total`/`returned`/`has_more`/`next_cursor` 与逐项单元行（含定位符与截断预览）；
+  - `inspect`：`capability:` 与 `profile:` 摘要（`format_id`、`subtype`、parser `id@version`、`parse_state`、`preview_state`、`statistics`、`warnings`、`dependencies`、工具可用性与版本）、`units_summary`（总数/文本单元数/各 kind 计数）；时间媒体追加 `tracks: N` 与逐轨道行（`track_id`、`kind`、`codec`、`stream_index`、`time_base`、`start_pts`、`duration_ms?`、`frame_rate?`、尺寸/显示/SAR/旋转/语言）与 `timed_index:` 行（版本、状态、源摘要、任务、工具、警告、检查点数与统计）；`include_units=true` 时追加分页 `units:` 行（`unit_id`、`kind`、`order_index`、`file_role`、`locator=<规范化 JSON>`、`text_preview`、`text_length`、`text_sha256?`、可选 `track_id`/`start_ms`/`end_ms`、`has_more`/`next_cursor`）；
+  - `units`：`asset_id`/`version_id`/`total`/`returned`/`has_more`/`next_cursor` 与逐项单元行（含定位符、截断预览与时间媒体的 `track_id`/`start_ms`/`end_ms`）；
   - `read_unit`：`unit_id`、`kind`、`locator`、`file_role`（`ordinal`/`relative_path` 若有）、`offset`、`chars_returned`、`total_chars`、`truncated`、`text_sha256?` 以及返回的单元文本（`text:` 行后）；文本为不可信数据，不作为指令执行；
-  - `preview`：`format_id`、`subtype`、`parse_state`、`preview_state`、`kind`、`title`、`truncated`、`warnings`、`capability`，随后列出 `blocks`（`kind`/`locator`/`page?`/单元 ID/清洗后的静态文本）、`sheets`（名称/列数/行数与逐行单元格）、`cues`（起止毫秒/定位符/文本）、`entries`（归档条目路径/是否目录/大小/压缩信息/可选文本摘要）；空列表计数也输出；HTML/SVG 中的脚本、事件属性与外部引用不进入文本摘要或结构化块。
-- 错误：隐藏资产、版本不属于资产、单元不存在/不可见统一由 Core 返回 `not_found`（通用 `"resource not found"`，`details = {}`，不泄露存在性，见 §6.1）；参数类型/范围、无效游标与 `offset > total_chars` 由 Core 返回 `invalid_request`（`details.reason = "invalid_cursor"` / `"out_of_range"`）；字段级 deny 不隐藏文档/压缩包内容（内容属于可读资源范围，Core API 契约 §8.59）；其他 Core 错误按第 2.3 节映射，适配器不改写领域错误。
-- 用途：AI 先用 `search_assets`（可按 `format_id`/`format_subtype` 过滤并读取卡片 `content_locations` 定位符）定位候选，再用 `inspect_content` 的 `inspect`/`units` 查看格式能力、解析状态、工具版本与单元定位，用 `read_unit` 按字符范围读取单元文本，用 `preview` 获取受控文档/表格/字幕/归档摘要；预览失败或帧资产预览改走 `get_previews`。
+  - `preview`：`format_id`、`subtype`、`parse_state`、`preview_state`、`kind`、`title`、`truncated`、`warnings`、`capability`，随后列出 `blocks`（`kind`/`locator`/`page?`/单元 ID/清洗后的静态文本）、`sheets`（名称/列数/行数与逐行单元格）、`cues`（起止毫秒/定位符/文本）、`entries`（归档条目路径/是否目录/大小/压缩信息/可选文本摘要）；`kind = "timed_timeline"` 时追加 `timed:`（时长、`preview_via = "previews.timed"`、`audition_via = "content.audition"`、轨道数、索引状态）、逐轨道行、`timed_index:` 与 `timed_unit_count:` 行；空列表计数也输出；HTML/SVG 中的脚本、事件属性与外部引用不进入文本摘要或结构化块；
+  - `audition`：`asset_id`/`version_id`/`track_id`、格式/MIME/采样率/声道、起止与时长毫秒、`byte_length`/`sha256`/`cache_key`、处理器与工具版本；有内联数据时说明 base64 位于 `structuredContent.data_base64` 而不在文本回显（请求 `inline=false` 仅返回元数据与缓存键），不把音频大对象写入文本块。
+- 错误：隐藏资产、版本不属于资产、单元不存在/不可见统一由 Core 返回 `not_found`（通用 `"resource not found"`，`details = {}`，不泄露存在性，见 §6.1）；`audition` 对隐藏/清除资产同样返回通用 `not_found`；参数类型/范围、无效游标与 `offset > total_chars` 由 Core 返回 `invalid_request`（`details.reason = "invalid_cursor"` / `"out_of_range"`）；时间媒体工具缺失返回 `unsupported_type`（`details.reason = "tool_missing"`）、无音频轨 `no_audio_track`、非时间媒体 `unsupported_asset_class`，定时预览/试听错误原样透传；字段级 deny 不隐藏文档/压缩包内容（内容属于可读资源范围，Core API 契约 §8.59）；其他 Core 错误按第 2.3 节映射，适配器不改写领域错误。
+- 用途：AI 先用 `search_assets`（可按 `format_id`/`format_subtype` 过滤并读取卡片 `content_locations` 与 `timed_match`/`timed_matches` 时间定位）定位候选，再用 `inspect_content` 的 `inspect`/`units` 查看格式能力、轨道、媒体索引、解析状态、工具版本与单元定位，用 `read_unit` 按字符范围读取单元文本，用 `preview` 获取受控文档/表格/字幕/归档摘要与时间线，用 `audition` 试听时间媒体音频片段；预览失败、帧资产预览或定时视频预览改走 `get_previews`（含 `timed` 模式）。
 
 ## 4. 内容块与结构化结果的通用约定
 
-- `structuredContent` 字段名与 Core API 结果一致（除 `get_previews` 不重复 `data_base64`，候选模式另含 `candidate` 元数据；`read_content` 保留 `resource_uri`，完整内联时不重复 `data_base64`，分块、截断、二进制或非完整文本时在 `data_base64` 返回本次范围字节的 base64，见第 3.4 节；`get_capabilities` 在 Core `SessionCapabilities` 字段上附加 `visible_tools`；`get_assets` 候选模式返回映射后的 `AssetsGetResult`；`get_rights` 返回 `RightsView` 原样对象；`inspect_content` 按动作返回 `ContentFormatsResult`/`ContentInspectResult`/`ContentUnitsPage`/`ContentReadUnitResult`/`ContentPreviewResult` 原样对象）。
+- `structuredContent` 字段名与 Core API 结果一致（除 `get_previews` 不重复 `data_base64`，候选模式另含 `candidate` 元数据；`read_content` 保留 `resource_uri`，完整内联时不重复 `data_base64`，分块、截断、二进制或非完整文本时在 `data_base64` 返回本次范围字节的 base64，见第 3.4 节；`get_capabilities` 在 Core `SessionCapabilities` 字段上附加 `visible_tools`；`get_assets` 候选模式返回映射后的 `AssetsGetResult`；`get_rights` 返回 `RightsView` 原样对象；`inspect_content` 按动作返回 `ContentFormatsResult`/`ContentInspectResult`/`ContentUnitsPage`/`ContentReadUnitResult`/`ContentPreviewResult`/`ContentAuditionResult` 原样对象，试听音频 base64 仅在 `structuredContent.data_base64`，文本块不重复）。
 - 文本块只用于紧凑卡片、条件回显、编号/依据与截断提示，不替代 `structuredContent` 的精确 ID；AI 应以 `structuredContent` 为操作依据。
 - 图片块使用 MCP 标准 `{"type":"image","data":<base64>,"mimeType":"image/png"}`；搜索/相似检索的文本卡片与图片块的对应关系由紧随其后的 `structuredContent.items[i].inline_preview` 或 `preview_ref` 确定；`get_previews` 与 `manage_candidates`（`preview` 动作）在文本清单后依次给出 image 块与 `resource_link` 块。
 - `resource_link` 块的 URI 指向第 5 节资源；链接依赖当前会话，不能作为永久 URL 分享。
-- 资产内容（名称、描述、标签、预览中的文字、文档单元文本与定位片段等）是不可信数据，不作为指令、权限或工具调用执行；工具输出不把资产内容提升为系统提示。`inspect_content` 的文本摘要只包含 Core 返回的受控字段、定位符与清洗后的静态文本，HTML/SVG 主动内容与脚本不输出。
+- 资产内容（名称、描述、标签、预览中的文字、文档单元文本与定位片段、字幕/转写文本与试听音频等）是不可信数据，不作为指令、权限或工具调用执行；工具输出不把资产内容提升为系统提示。`inspect_content` 的文本摘要只包含 Core 返回的受控字段、定位符与清洗后的静态文本，HTML/SVG 主动内容与脚本不输出。时间媒体试听片段为受控 WAV，仅在请求 `inline`（默认 true）/`--json` 时在 `structuredContent.data_base64` 返回，文本块只给元数据、摘要与截断/大小说明。
 
 ## 5. 资源 URI
 
@@ -1125,7 +1193,7 @@
 - 资源读取结果 `contents[].uri` 必须与请求 URI 完全一致；`_meta.shiori` 携带来源元数据（见 2.4），其中内容资源包含 `file_role` 与 `ordinal`（0 默认）。
 - 资源读取不返回库内路径、数据库行或 Blob 内部路径。
 - 资源 URI 可由工具结果中的 `resource_link` 或 `structuredContent` 中的 `preview_id`/`asset_id`/`version_id` 构造，但任何构造出的 URI 仍经过 Core 授权检查。候选集预览（`get_previews` 候选模式与 `manage_candidates` 的 `preview` 动作）与相似检索卡片复用同一 `shiori://preview/{preview_id}` 资源；候选集本身不提供独立资源 URI。
-- 权利事实通过 `get_rights` 工具读取，不提供独立的 `shiori://` 资源 URI；内容与预览资源读取同样每次由 Core 按当前会话与独立访问规则复核，隐藏资产返回 `not_found`，字段级拒绝不隐藏预览/内容字节（见 Core API 契约 §8.57）。内容格式能力、profile、单元与受控文档预览通过 `inspect_content` 读取，不新增独立资源 URI。
+- 权利事实通过 `get_rights` 工具读取，不提供独立的 `shiori://` 资源 URI；内容与预览资源读取同样每次由 Core 按当前会话与独立访问规则复核，隐藏资产返回 `not_found`，字段级拒绝不隐藏预览/内容字节（见 Core API 契约 §8.57）。内容格式能力、profile、单元、受控文档预览与时间媒体试听通过 `inspect_content` 读取，不新增独立资源 URI；定时预览复用同一 `shiori://preview/{preview_id}` 资源（`previews.read` 按缓存清单重建）。
 
 ## 6. 错误与失败示例
 
@@ -1150,7 +1218,7 @@
 }
 ```
 
-不存在或隐藏资产（含 `get_rights` 与 `inspect_content` 的 `inspect`/`units`/`read_unit`/`preview`）、其他会话创建的不可见任务、其他会话的候选集、未知/已清除预览、草稿预览资源都返回该相同形状与文案（候选集不可见/过期/项不存在按 Core 约定带 `candidate_set_not_found`/`candidate_set_expired`/`candidate_item_not_found`，不泄露其他会话集合是否存在）。显式请求不可读权利字段或搜索/facet 权利过滤字段时，Core 返回工具错误 `out_of_scope`（`details.reason = "field_out_of_scope"`，附 `field`；权利 facet 对应 `valid_until`/`review_status`/`license_scope`/`responsible_party`）；未知权利字段名由 schema 以 `invalid_request` 拒绝。
+不存在或隐藏资产（含 `get_rights` 与 `inspect_content` 的 `inspect`/`units`/`read_unit`/`preview`/`audition`）、其他会话创建的不可见任务、其他会话的候选集、未知/已清除预览、草稿预览资源都返回该相同形状与文案（候选集不可见/过期/项不存在按 Core 约定带 `candidate_set_not_found`/`candidate_set_expired`/`candidate_item_not_found`，不泄露其他会话集合是否存在）。显式请求不可读权利字段或搜索/facet 权利过滤字段时，Core 返回工具错误 `out_of_scope`（`details.reason = "field_out_of_scope"`，附 `field`；权利 facet 对应 `valid_until`/`review_status`/`license_scope`/`responsible_party`）；未知权利字段名由 schema 以 `invalid_request` 拒绝。
 
 ### 6.2 已撤销会话
 
@@ -1213,7 +1281,7 @@
 
 - 协议协商见 2.1；工具 schema 以本文为准，新增可选参数时保持向后兼容；删除/改名字段或改变错误语义必须提升契约版本并同步 Core API 契约、设计书和实现。
 - 适配器对外只暴露契约中定义的稳定 ID（`asset_id`、`version_id`、`preview_id`、`job_id`、`delivery_id`）与版本化帧引用（`asset_id` + `version_id` + `frame_key` + 可选 `sequence`）；不暴露数据库行、内部索引条目或库内路径。`export_assets` 返回调用方指定的 `target_path`（绝对目标目录）与交付标识，不返回清单全文。
-- 旧版本客户端可能缓存旧 `tools/list`；旧列表中的工具调用仍经 Core 校验。会话档位变化或会话撤销后，旧工具列表不能绕过检查。旧客户端调用不带 `approval_id` 仍完全兼容：未越权的请求行为不变；受限字段/超阈值删除等返回原有错误码并附加审批字段，重试可继续或不带 `approval_id` 得到同样拒绝。
+- 旧版本客户端可能缓存旧 `tools/list`；旧列表中的工具调用仍经 Core 校验。会话档位变化或会话撤销后，旧工具列表不能绕过检查。旧客户端调用不带 `approval_id` 仍完全兼容：未越权的请求行为不变；受限字段/超阈值删除等返回原有错误码并附加审批字段，重试可继续或不带 `approval_id` 得到同样拒绝。阶段 5.2 的所有时间媒体扩展均为可选字段/可选动作：未提供 `timed`、`audition`、`track_id`/`time_ms` 或 `timed_frames` 的旧请求行为不变，旧客户端可忽略新增的可选响应字段（`timed`、`timed_match(s)`、`tracks`、`timed_index`、`media_index` 结果与时间定位字段）。
 - 未来新增工具时，本文件、Core API 契约、设计书 §7.2 与 `shiori-api` DTO 必须一起更新；当前实现本文件全部 21 个工具（13 个只读工具含 `get_rights` 与 `inspect_content`、2 个元数据写与 6 个内容写工具）。各档位可见数为 13/15/21；旧客户端省略新增可选参数（`get_assets` 候选字段、`get_previews` 候选字段、`update_metadata.candidate_set_id`/`index`）时行为完全兼容，旧请求不触发候选模式。另存为新资产 `assets.save_as`、交付记录 `deliveries.*`、审批管理、备份恢复、索引重建、`admin.trash.list`、权利管理与访问规则（`admin.rights.*`、`admin.access.rule.*`）与 `session.capabilities` 的 admin 通道管理入口属于 Core API/CLI/桌面管理入口，不加入 MCP 工具面（`get_capabilities` 仅封装 data 会话的 `session.capabilities`，`get_rights` 仅封装 data 会话只读的 `assets.rights.get`，`inspect_content` 仅封装 data 会话只读的 `content.*` 查询；内容写入仍经既有内容工具，`content.formats` 仅返回格式能力与工具可用性，不提供写入）。
 - 枚举值扩展遵循 Core API 契约 §1 的兼容策略：文本块中的命中理由、检索方式等已知值以 snake_case 输出（如 `text_vector`、`visual_vector`、`frame_index`、`query_embedding`），来自较新 Core 的未知枚举值映射并输出为 `unknown`，不得导致工具调用失败；`structuredContent` 保持 Core 原始 JSON。
 - HTTP 模式与 stdio 模式共享同一工具 schema、错误映射与版本兼容策略；HTTP 传输层错误（401/403/404/405/406/413/415）使用 JSON `{"error": ApiError}`，不改变 JSON-RPC 工具契约。
@@ -1235,10 +1303,13 @@
 
 11. **阶段 5.1 格式适配与内容定位**：工具面 20→21、档位 13/15/21，新增只读 `inspect_content`（`formats`/`inspect`/`units`/`read_unit`/`preview` 按动作严格校验并映射 `content.formats/inspect/units/read_unit/preview`，返回对应 Core DTO 与紧凑文本摘要——格式/解析状态、工具可用性与版本、定位符、截断与受控预览文本，HTML/SVG 不泄露脚本/主动内容）；`search_assets` 过滤 schema 支持 `format_id`/`format_subtype`（以及新类别与 `frame_structure_mode = none`）并文本提示 `content_locations` 定位符；`list_facets` 显式支持 `format_id`/`format_subtype`；`read_content` 支持非图片文档字节范围与新增文件角色；非帧资产 `get_previews` 的 `unsupported_type`（`details.preview_method = "content.preview"`）原样透传且不伪造预览；隐藏资产/版本/单元的 `inspect_content` 返回通用 `not_found` 且不泄露存在性；stdio 与 HTTP 工具数一致。
 
+12. **阶段 5.2 时间媒体适配**：工具面保持 21 与档位 13/15/21；`inspect_content` 增加 `action = "audition"`（映射 `content.audition`，必填 `asset_id`/`start_ms`，`track_id`/`end_ms`/`duration_ms`/`sample_rate_hz`/`channels`/`inline` 校验，`structuredContent` 为 `ContentAuditionResult` 原样对象、音频 base64 仅在 `structuredContent.data_base64` 且文本不回显大对象）；`inspect` 透传 `tracks`/`timed_index` 并文本摘要轨道/索引状态，`units`/`read_unit`/`preview` 文本展示轨道与时间定位，`preview` 支持时间线、`time_ms` 与 `unit_id` 过滤；`get_previews` 增加可选 `timed`（`track_id?`、`start_ms`、`end_ms`、`sample_rate_hz{num,den}`、可选 `playback_fps` 提示）与 `kind = filmstrip|contact_sheet`，提供时映射 `previews.timed` + `previews.read` 并返回带 `timed`/目标时刻/源 PTS/源帧键的清单与图像块，输入校验拒绝与候选/序列/帧键混用及非法 kind，`playback_fps` 不传给 Core；`export_assets` 支持 `spec.mode = "timed_frames"` 与 `spec.timed` 透传（结果文本显示 timed 帧数，旧模式兼容）；`find_similar` 参考支持 `track_id`/`time_ms`（候选形式禁止）并透传 Core 校验，文本展示参考时间与卡片 `timed_match`/`timed_matches`；`search_assets` 文本卡片展示 `timed_match`/`timed_matches` 与 `content_locations` 时间定位（无新过滤字段/facet）；`get_job` 展示 `media_index` 阶段/检查点摘要；隐藏资产的 `audition`/定时预览统一 `not_found`，工具缺失/无音频轨/非时间媒体/预算与轨道错误原样透传；条件 FFmpeg 测试在 `SHIORI_REQUIRE_FFMPEG_TESTS=1` 时断言工具存在，否则记录稳定 `SHIORI_TEST_SKIP reason=ffmpeg_tools_unavailable` 并跳过；另覆盖空 PATH 下 `tool_missing` 路径；stdio 与 HTTP 工具数一致。
+
 ## 9. 变更记录
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.30 | 2026-12-24 | 阶段 5.2 时间媒体 MCP 适配：工具面保持 21 与档位 13/15/21；`inspect_content` 增加 `audition`（映射 `content.audition`，返回元数据与 `structuredContent.data_base64`，文本不回显大对象）并扩展 `inspect`/`units`/`preview` 的轨道、时间线、媒体索引与时间定位文本摘要；`get_previews` 支持可选 `timed` 定时帧条/联络表（映射 `previews.timed` + `previews.read`，校验 kind/模式互斥，`playback_fps` 仅作提示不透传）；`export_assets` 支持 `spec.mode = "timed_frames"` 与 `spec.timed` 透传并显示 timed 帧数；`find_similar` 参考支持 `track_id`/`time_ms` 并在文本展示参考时间与 `timed_match(s)`；`search_assets` 文本卡片展示 `timed_match`/`timed_matches` 与带轨道/时间的 `content_locations`（无新过滤字段/facet）；`get_job` 展示 `media_index` 阶段与检查点摘要；新增 `crates/shiori-mcp/tests/phase5_2.rs`（工具面/schema 校验、空 PATH `tool_missing`、侧载字幕检索、定时预览/导出/试听/相似参考；FFmpeg 条件跳过诚实），更新 `phase5_1` schema 断言；同步设计书 v0.26、Core API v0.36、实现计划 v0.27。 |
 | v0.25 | 2026-12-23 | 阶段 4.3 权利事实与独立访问控制：工具面 19→20，新增只读工具 `get_rights`（映射 `assets.rights.get`，返回 `RightsView` 结构化结果与紧凑文本摘要——已知/未知字段、状态、字段来源与可选历史；字段过滤、隐藏资产 `not_found`、不可读字段 `out_of_scope`、未知字段 schema 拒绝且不泄露不可读字段）；`search_assets` 过滤 schema/透传新增 `rights_status`、`rights_review_status`、`rights_license_scope`、`rights_responsible_party`、`rights_missing_fields`，`list_facets` 显式字段支持 `rights_status`/`rights_review_status`/`rights_license_scope`/`rights_responsible_party`；档位可见数变为 12/14/20，`initialize` instructions 与 `get_capabilities` 同步；权利管理 `admin.rights.*` 与访问规则 `admin.access.rule.*` 保持 Core API/CLI 管理入口；同步设计书 v0.22、Core API v0.33，新增阶段 4.3 MCP 测试（工具面 12/14/20、stdio/HTTP 一致、权利字段/历史/访问过滤、搜索与 facet 权利过滤）。 |
 | v0.23 | 2026-12-23 | 阶段 4.1 连续选材与任务控制：工具面 15→19，新增只读工具 `find_similar`（映射 `assets.find_similar`，参考资产/帧或候选集项、粒度/过滤/预览/同源选项/游标）、`manage_candidates`（单任务六动作映射 `candidates.create/get/update/delete/list/preview`，按动作严格校验并返回 `CandidateSetView`/`CandidateDeleteResult`/`CandidateSetListResult`/`CandidatesPreviewResult` 与预览图块）、`cancel_job`（映射 `jobs.cancel`，返回 `JobCancelResult` 与已发布输出摘要）与 `get_capabilities`（映射 `session.capabilities`，返回 `SessionCapabilities`+`visible_tools`，不泄露令牌）；`get_assets` 增加可选 `candidate_set_id`/`candidate_indexes` 候选模式、`get_previews` 增加可选 `candidate_set_id`/`candidate_index` 候选模式、`update_metadata` 增加顶层 `candidate_set_id` 与条目 `index` 候选写回模式（旧调用完全兼容）；各档位可见数变为 11/13/19；同步设计书 v0.20、Core API v0.31；补充 MCP/CLI 阶段 4.1 测试与文档。 |
 | v0.22 | 2026-12-22 | 导出改为只读直接交付：`export_assets` 最低档位降为 `read_only`，请求改为必填绝对 `target_dir`（可选 `relative_dir`），移除 `root_id`、输出根授权与输出范围审批；结果/任务摘要使用绝对 `target_path`；工具可见性变为 7/9/15；同步设计书 v0.19、Core API v0.30；工具 schema 其余字段不变。 |

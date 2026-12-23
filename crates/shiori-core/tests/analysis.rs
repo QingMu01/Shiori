@@ -5486,7 +5486,7 @@ fn ocr_batch_protocol_storage_and_coverage() {
 
     // Default policy: OCR is disabled and manual, so no external calls happen.
     let policies = admin.analysis_policy_list().expect("policies").policies;
-    assert_eq!(policies.len(), 4);
+    assert_eq!(policies.len(), 5);
     assert_eq!(policies[3].task_kind, TaskKind::Ocr);
     assert!(!policies[3].enabled);
     assert_eq!(policies[3].trigger, AnalysisTrigger::Manual);
@@ -5675,7 +5675,7 @@ fn ocr_batch_protocol_storage_and_coverage() {
     let coverage = admin
         .analysis_coverage(&AnalysisCoverageParams::default())
         .expect("coverage");
-    assert_eq!(coverage.tasks.len(), 4);
+    assert_eq!(coverage.tasks.len(), 5);
     let ocr_cov = &coverage.tasks[3];
     assert_eq!(ocr_cov.task_kind, TaskKind::Ocr);
     assert_eq!(ocr_cov.covered_assets, 1);

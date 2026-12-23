@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 18;
+pub const CURRENT_SCHEMA_VERSION: u32 = 20;
 
 struct Migration {
     version: u32,
@@ -112,6 +112,16 @@ const MIGRATIONS: &[Migration] = &[
         version: 18,
         sql: V18_SCHEMA,
         requires_foreign_keys_off: true,
+    },
+    Migration {
+        version: 19,
+        sql: V19_SCHEMA,
+        requires_foreign_keys_off: false,
+    },
+    Migration {
+        version: 20,
+        sql: V20_SCHEMA,
+        requires_foreign_keys_off: false,
     },
 ];
 
@@ -1330,6 +1340,261 @@ CREATE INDEX IF NOT EXISTS idx_content_units_kind
     ON content_units(version_id, unit_kind);
 
 ALTER TABLE search_documents ADD COLUMN content_json TEXT NOT NULL DEFAULT '[]';
+INSERT OR REPLACE INTO settings(key, value) VALUES ('search_documents_reconcile', 'true');
+"#;
+
+const V19_SCHEMA: &str = r#"
+UPDATE asset_classes
+SET support_status = 'supported',
+    description = 'Video and audio timed media with probed tracks, frame sampling and timed preview/export.'
+WHERE class_id = 'timed_media';
+
+CREATE TABLE IF NOT EXISTS timed_tracks (
+    version_id TEXT NOT NULL REFERENCES asset_versions(version_id) ON DELETE CASCADE,
+    track_id TEXT NOT NULL,
+    stream_index INTEGER NOT NULL CHECK (stream_index >= 0),
+    kind TEXT NOT NULL CHECK (kind IN ('video', 'audio', 'subtitle', 'data')),
+    codec TEXT NOT NULL,
+    codec_tag TEXT,
+    time_base_num INTEGER NOT NULL CHECK (time_base_num > 0),
+    time_base_den INTEGER NOT NULL CHECK (time_base_den > 0),
+    start_pts INTEGER NOT NULL DEFAULT 0,
+    duration_pts INTEGER,
+    duration_ms INTEGER,
+    frame_rate_num INTEGER,
+    frame_rate_den INTEGER,
+    width INTEGER,
+    height INTEGER,
+    sar_num INTEGER,
+    sar_den INTEGER,
+    rotation INTEGER,
+    display_width INTEGER,
+    display_height INTEGER,
+    language TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (version_id, track_id),
+    UNIQUE (version_id, stream_index)
+);
+CREATE INDEX IF NOT EXISTS idx_timed_tracks_version_kind
+    ON timed_tracks(version_id, kind, stream_index);
+
+CREATE TABLE IF NOT EXISTS media_frames (
+    version_id TEXT NOT NULL,
+    track_id TEXT NOT NULL,
+    frame_key TEXT NOT NULL,
+    decode_index INTEGER NOT NULL CHECK (decode_index >= 0),
+    source_pts_ticks INTEGER NOT NULL,
+    duration_ticks INTEGER,
+    keyframe INTEGER NOT NULL DEFAULT 0 CHECK (keyframe IN (0, 1)),
+    sample_roles_json TEXT NOT NULL DEFAULT '[]',
+    width INTEGER,
+    height INTEGER,
+    display_width INTEGER,
+    display_height INTEGER,
+    rotation INTEGER,
+    sar_num INTEGER,
+    sar_den INTEGER,
+    pixel_sha256 TEXT,
+    png_cache_key TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (version_id, track_id, frame_key),
+    UNIQUE (version_id, track_id, decode_index),
+    FOREIGN KEY (version_id, track_id)
+        REFERENCES timed_tracks(version_id, track_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_media_frames_version_track_pts
+    ON media_frames(version_id, track_id, source_pts_ticks);
+
+CREATE TABLE IF NOT EXISTS media_checkpoints (
+    checkpoint_key TEXT PRIMARY KEY,
+    version_id TEXT NOT NULL REFERENCES asset_versions(version_id) ON DELETE CASCADE,
+    track_id TEXT,
+    stage TEXT NOT NULL,
+    range_start_ms INTEGER,
+    range_end_ms INTEGER,
+    status TEXT NOT NULL CHECK (status IN ('partial', 'done', 'failed')),
+    cursor_json TEXT NOT NULL DEFAULT '{}',
+    output_digest TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_checkpoints_version_stage
+    ON media_checkpoints(version_id, track_id, stage);
+
+ALTER TABLE content_units ADD COLUMN track_id TEXT;
+ALTER TABLE content_units ADD COLUMN start_ms INTEGER;
+ALTER TABLE content_units ADD COLUMN end_ms INTEGER;
+CREATE INDEX IF NOT EXISTS idx_content_units_timed
+    ON content_units(version_id, track_id, start_ms, end_ms);
+"#;
+
+const V20_SCHEMA: &str = r#"
+CREATE TABLE __v20_sequences (
+    name TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO __v20_sequences(name, seq)
+SELECT name, seq FROM sqlite_sequence WHERE name = 'analysis_units';
+
+CREATE TABLE analysis_policies_v20 (
+    task_kind TEXT PRIMARY KEY
+        CHECK (task_kind IN ('semantic_analysis', 'text_embedding', 'visual_embedding', 'ocr', 'transcription')),
+    enabled INTEGER NOT NULL,
+    trigger TEXT NOT NULL CHECK (trigger IN ('auto', 'manual', 'scheduled')),
+    windows_json TEXT,
+    provider_id TEXT,
+    outbound_authorized INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+INSERT INTO analysis_policies_v20(
+    task_kind, enabled, trigger, windows_json, provider_id, outbound_authorized, updated_at
+)
+SELECT task_kind, enabled, trigger, windows_json, provider_id, outbound_authorized, updated_at
+FROM analysis_policies;
+INSERT OR IGNORE INTO analysis_policies_v20(
+    task_kind, enabled, trigger, windows_json, provider_id, outbound_authorized, updated_at
+) VALUES ('transcription', 0, 'manual', NULL, NULL, 0, '2026-12-24T00:00:00Z');
+DROP TABLE analysis_policies;
+ALTER TABLE analysis_policies_v20 RENAME TO analysis_policies;
+
+CREATE TABLE analysis_units_v20 (
+    unit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_kind TEXT NOT NULL
+        CHECK (task_kind IN ('semantic_analysis', 'text_embedding', 'visual_embedding', 'ocr', 'transcription')),
+    asset_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    frame_key TEXT NOT NULL DEFAULT '',
+    input_digest TEXT NOT NULL,
+    trigger TEXT NOT NULL CHECK (trigger IN ('auto', 'manual', 'scheduled')),
+    status TEXT NOT NULL
+        CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'unknown', 'skipped')),
+    wait_reason TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error_json TEXT,
+    provider_id TEXT,
+    model TEXT,
+    model_version TEXT,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    provider_pinned INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO analysis_units_v20(
+    unit_id, task_kind, asset_id, version_id, frame_key, input_digest,
+    trigger, status, wait_reason, attempts, error_json,
+    provider_id, model, model_version, job_id,
+    created_at, updated_at, started_at, finished_at, provider_pinned
+)
+SELECT unit_id, task_kind, asset_id, version_id, frame_key, input_digest,
+       trigger, status, wait_reason, attempts, error_json,
+       provider_id, model, model_version, job_id,
+       created_at, updated_at, started_at, finished_at, provider_pinned
+FROM analysis_units;
+DROP TABLE analysis_units;
+ALTER TABLE analysis_units_v20 RENAME TO analysis_units;
+DELETE FROM sqlite_sequence WHERE name = 'analysis_units';
+INSERT INTO sqlite_sequence(name, seq)
+SELECT 'analysis_units', MAX(
+    COALESCE((SELECT seq FROM __v20_sequences WHERE name = 'analysis_units'), 0),
+    COALESCE((SELECT MAX(unit_id) FROM analysis_units), 0)
+)
+WHERE MAX(
+    COALESCE((SELECT seq FROM __v20_sequences WHERE name = 'analysis_units'), 0),
+    COALESCE((SELECT MAX(unit_id) FROM analysis_units), 0)
+) > 0;
+DROP TABLE __v20_sequences;
+CREATE INDEX idx_analysis_units_status ON analysis_units(status, wait_reason);
+CREATE INDEX idx_analysis_units_asset ON analysis_units(asset_id, version_id);
+CREATE INDEX idx_analysis_units_job ON analysis_units(job_id);
+CREATE INDEX idx_analysis_units_target ON analysis_units(task_kind, asset_id, version_id, frame_key, unit_id);
+CREATE UNIQUE INDEX idx_analysis_units_active_target
+    ON analysis_units(
+        task_kind, asset_id, version_id, frame_key, input_digest,
+        COALESCE(provider_id, ''), COALESCE(model, ''), COALESCE(model_version, ''),
+        provider_pinned
+    )
+    WHERE status IN ('queued', 'running');
+CREATE UNIQUE INDEX idx_analysis_units_queued_scope
+    ON analysis_units(
+        task_kind, asset_id, version_id, frame_key,
+        COALESCE(provider_id, ''), COALESCE(model, ''), COALESCE(model_version, ''),
+        provider_pinned
+    )
+    WHERE status = 'queued';
+
+CREATE TABLE analysis_results_v20 (
+    task_kind TEXT NOT NULL CHECK (task_kind IN ('semantic_analysis', 'ocr', 'transcription')),
+    asset_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    frame_key TEXT NOT NULL DEFAULT '',
+    input_digest TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (
+        task_kind, asset_id, version_id, frame_key,
+        input_digest, provider_id, model, model_version
+    )
+);
+INSERT INTO analysis_results_v20(
+    task_kind, asset_id, version_id, frame_key, input_digest,
+    provider_id, model, model_version, result_json, created_at
+)
+SELECT task_kind, asset_id, version_id, frame_key, input_digest,
+       provider_id, model, model_version, result_json, created_at
+FROM analysis_results;
+DROP TABLE analysis_results;
+ALTER TABLE analysis_results_v20 RENAME TO analysis_results;
+CREATE INDEX idx_analysis_results_version ON analysis_results(asset_id, version_id);
+CREATE INDEX idx_analysis_results_digest ON analysis_results(asset_id, version_id, input_digest);
+
+CREATE TABLE analysis_index_heads_v20 (
+    task_kind TEXT PRIMARY KEY
+        CHECK (task_kind IN ('semantic_analysis', 'text_embedding', 'visual_embedding', 'ocr', 'transcription')),
+    provider_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation > 0),
+    space_id TEXT NOT NULL,
+    switch_job_id TEXT,
+    activated_at TEXT NOT NULL,
+    prev_provider_id TEXT,
+    prev_model TEXT,
+    prev_model_version TEXT,
+    prev_generation INTEGER,
+    prev_space_id TEXT,
+    prev_activated_at TEXT
+);
+INSERT INTO analysis_index_heads_v20(
+    task_kind, provider_id, model, model_version, generation, space_id,
+    switch_job_id, activated_at, prev_provider_id, prev_model,
+    prev_model_version, prev_generation, prev_space_id, prev_activated_at
+)
+SELECT task_kind, provider_id, model, model_version, generation, space_id,
+       switch_job_id, activated_at, prev_provider_id, prev_model,
+       prev_model_version, prev_generation, prev_space_id, prev_activated_at
+FROM analysis_index_heads;
+DROP TABLE analysis_index_heads;
+ALTER TABLE analysis_index_heads_v20 RENAME TO analysis_index_heads;
+
+CREATE TABLE IF NOT EXISTS media_index_state (
+    version_id TEXT PRIMARY KEY REFERENCES asset_versions(version_id) ON DELETE CASCADE,
+    asset_id TEXT REFERENCES assets(asset_id) ON DELETE CASCADE,
+    source_digest TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'partial', 'done', 'failed')),
+    statistics_json TEXT NOT NULL DEFAULT '{}',
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    tools_json TEXT NOT NULL DEFAULT '[]',
+    job_id TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_index_state_asset
+    ON media_index_state(asset_id, version_id);
+
 INSERT OR REPLACE INTO settings(key, value) VALUES ('search_documents_reconcile', 'true');
 "#;
 

@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.34 |
-| 日期 | 2026-12-23 |
-| 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 交付与运维、阶段 3.3 单机发布、阶段 4.1 连续选材、阶段 4.2 模型切换/索引代次、阶段 4.3 权利事实/独立读取访问控制与阶段 5.1 格式适配 Core/API 均已实现；库 schema v18 已实现；MCP/CLI/桌面适配留待后续任务） |
+| 版本 | v0.36 |
+| 日期 | 2026-12-24 |
+| 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 交付与运维、阶段 3.3 单机发布、阶段 4.1 连续选材、阶段 4.2 模型切换/索引代次、阶段 4.3 权利事实/独立读取访问控制、阶段 5.1 格式适配、阶段 5.2A 时间媒体与采样交付及阶段 5.2B 时间媒体检索/字幕/转写/试听 Core/API 均已实现；库 schema v20 已实现；MCP/CLI/桌面适配留待后续任务） |
 | 协议版本 | `1` |
-| 设计依据 | [设计书 v0.23](../DESIGN.md) · [实现与交付计划 v0.25](../IMPLEMENTATION.md) |
+| 设计依据 | [设计书 v0.26](../DESIGN.md) · [实现与交付计划 v0.27](../IMPLEMENTATION.md) |
 | 对应类型 | `crates/shiori-api` |
 
 本文定义 Core daemon 的本地传输、通道鉴权、方法、错误、存储语义、合成样本和预览/指纹规则。接口字段、错误码和信封以本文为准；实现、测试与 `crates/shiori-api` 的 DTO 必须与本文同步。设计行为以设计书为准，交付范围以实现计划为准。
@@ -16,7 +16,7 @@
 - **协议版本**：所有信封带 `protocol_version: "1"`。服务端收到其他值时返回 `invalid_request`，`details.reason = "unsupported_protocol_version"`，并附 `supported_protocol_versions: ["1"]`。客户端不得重试，需升级后重连。
 - **API 版本**：`server.info` 返回 `api_version: "1"`；同一协议版本内只做向后兼容的字段扩展。客户端必须忽略响应中未知字段；服务端拒绝请求中未知字段（`invalid_request`，`details.reason = "unknown_field"`，`details.field` 指出字段）。
 - **枚举扩展与未知值**：同一 API 版本内允许向响应中的字符串枚举追加新值（例如 `HitReasonKind`、`RetrievalMode`、`TaskKind` 已新增的检索理由与 `query_embedding`）。客户端反向解码时必须把无法识别的值映射为安全的 `unknown` 哨兵而不是解码失败或协议错误；适配器/CLI 文本输出使用 snake_case 稳定名称（如 `text_vector`、`query_embedding`），未知值输出 `unknown`。已知值名称与既有 JSON 示例保持不变。请求中的枚举字段仍只接受当前契约列出的值（未知 `task_kind`/能力项等返回 `invalid_request`，`details.reason = "invalid_value"`）。
-- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前契约定为 `18`，当前实现为 `18`；阶段 5.1 实现自 v17 单次迁移至 v18，阶段 4.3 至 v17，阶段 4.2 至 v16，阶段 4.1 至 v15，阶段 3.2 至 v14，阶段 3.1 及以前的实现为 v13）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留；迁移过程中进程崩溃/断电时，已提交事务保留、未提交事务回滚，下次启动按 `schema_migrations` 当前版本继续（未提交则重新生成备份并重试，已提交则补齐 `library.json`）。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。schema v18 为格式适配一次迁移：新增 `asset_classes` 注册表（`class_id` PK、label、`support_status` 取 `supported`/`reserved`、`frame_based`、`description`、`introduced_schema`，并写入 `static_image`/`frame_sequence`/`document`/`timed_media`/`model`/`bundle`/`opaque` 行）；重建 `assets` 使 `asset_class` 以外键引用 `asset_classes(class_id)`（保留全部既有列与数据，迁移事务外临时 `PRAGMA foreign_keys = OFF`、事务内执行 `foreign_key_check` 与 `integrity_check` 后恢复）；`version_file_refs` 增加可空 `relative_path`；新增 `content_profiles`（每版本一行：format/version/subtype、parser id/version、parse_state、preview_state、statistics/warnings/dependencies/tools/limitations JSON 与时间戳）与 `content_units`（确定性 `unit_id` PK、版本/资产、文件角色与 ordinal/relative_path、unit_kind、locator_json、text/text_sha256、order_index、metadata_json、created_at 及版本/资产/种类/顺序索引）；`search_documents` 增加 `content_json` 并标记重建。旧资产、版本、元数据、集合、关系、审批、权利与规则行保留；备份/恢复校验覆盖新表/新列/外键与类别行。schema v17 新增 `asset_rights`（每资产一行，7 个权利字段各保存 `known` 标志与值，`valid_from`/`valid_until` 并存规范化 UTC RFC3339 与 epoch；`review_status` 默认 `unknown`；含 `revision`/`updated_at`/`updated_by_json`）、`asset_rights_history`（主键 `(asset_id, revision)`，记录 `source_json`、逐字段前后变化 `changes_json` 与可选 `batch_id`）、`access_rules`（按主体绑定的 allow/deny 读取规则，含资源、字段与集合范围）及 `settings.access_generation`（初始 `0`）；既有资产在迁移中种入 revision 1 全部未知权利与 `source.kind = system / policy = schema_v17_seed` 历史，新资产创建路径写入同形种子。schema v7 迁移重建 `version_file_refs`，主键改为 `(version_id, role, ordinal)` 并保留请求顺序列；既有行按原顺序保留、`ordinal` 复制为 0；迁移前后的备份与单事务语义不变。schema v8 清理既有重复的活跃分析单元（`queued`/`running` 按规范化目标与 queued 作用域合并到最小 `unit_id`，关联 `job_items.unit_id` 一并重定向）并建立唯一索引 `idx_analysis_units_active_target`（规范化目标，活跃状态）与 `idx_analysis_units_queued_scope`（queued 单元作用域），防止同一输入身份被重复派发。schema v9 为 `search_documents` 增加 `semantic_json`（存储当前有效语义建议的身份与文本，供词法索引重建核对），并扩展 `controlled_terms` 的中英文同义别名（含向上/向下/特效/受击/循环/透明/起始/峰值/消散/角色脚下等）；旧文档的 `semantic_json` 默认为 `{}`，重建时由 Core 从权威字段与当前有效派生建议重新生成。schema v9 迁移同时将 `search_documents_reconcile` 标记为 `true`，后台协调器据此重建搜索文档；协调器还比对当前别名、语义建议与文档字段内容，检测到漂移后重建。旧库中 `processor_version` 为 `1` 或缺少 `manifest_json` 的 `version_stats` 派生输出由后台协调逻辑按当前处理器版本重新入队重建，不修改权威元数据。schema v10 为画面文字 OCR 任务扩展分析实体：重建 `analysis_policies`（`task_kind` CHECK 增加 `ocr`，保留既有策略行并补入默认禁用的 `ocr` 策略）、`analysis_units`（`task_kind` CHECK 增加 `ocr`，保留既有单元并重建既有索引）与 `analysis_results`（`task_kind` CHECK 增加 `ocr`，保留既有语义结果）；为 `search_documents` 增加 `ocr_json`（存储当前有效可定位 OCR 区域文本，供词法索引重建核对，默认 `[]`）；同时将 `search_documents_reconcile` 标记为 `true`，由后台协调器重建搜索文档。v0.15 的语义长序列分段复用既有 `analysis_units`、`analysis_results` 与 `frame_key` 列，不新增迁移，库 schema 仍为 `10`。schema v12 增加受控上传会话（`upload_sessions`、`upload_files`）、为 `assets` 增加 `trashed_at_epoch` 以按调整后的保留期限重算 `purge_after`，并让 `import_drafts` 记录来源类型（`root` 或 `upload`）与上传会话引用；回收站保留秒数保存在 `settings` 键 `trash_retention_seconds`（缺省 604800），无需额外表。既有行保持，导入已提交/草稿行为不变。schema v11 增加集合与成员（`collections`、`collection_members`，成员变化推进资产元数据修订）、字段策略（`field_policies`，为 10 个描述性字段写入默认 `open` 行）、资产关系（`asset_relations`）与标签晋升记录（`tag_promotions`），并以 `settings` 键 `tag_promotion_policy` 保存库级晋升策略（默认 `{"enabled":false,"min_confidence":0.8}`，无需专用表）；既有元数据行不变，字段来源 JSON 新增的复核状态、策略与晋升批次按缺省值补齐（导入、人工与管理员写入视为已复核，AI 写入视为未复核）。schema v13 为标签晋升增加逐标签归属表 `tag_promotion_tags`（`promotion_id`、`asset_id`、`tag`、`batch_key`、`version_id`、`added_at`、`taken_over_at`、`reverted_at`，主键 `(promotion_id, tag)`），用于同一版本多批晋升的独立回滚、换版全部失效与显式重写保护；迁移时从既有 `tag_promotions.tags_json` 回填所有权行，若 tags 字段来源缺失或已不是 `tag_promotion` 则将未回滚行标记为已被显式接管。schema v14 为交付与运维一次迁移新增：`output_roots`（根输出目录）、`session_output_roots`（会话输出根授权）、`export_deliveries` 与 `export_delivery_items`（受控导出交付与逐项记录）、`asset_derivations`（另存为新资产的来源与处理规格）与 `approvals`（人工审批）表及对应索引，并在 `settings` 键 `approval_policy` 写入默认策略 `{"bulk_delete_threshold":10,"approval_ttl_seconds":3600,"restricted_field_approval":true,"max_pending_per_session":20}`；不修改 `sessions`、`asset_versions` 等既有主表结构，会话输出范围通过 `session_output_roots` 关联，另存来源由 `asset_derivations`、`derived_from` 关系与审计记录，资产与版本主表不新增列。既有行保持不变，迁移前备份与单事务语义不变。schema v15 为连续选材与任务控制一次迁移新增：`candidate_sets`（`candidate_set_id`、`owner_kind` 取 `session`/`admin`、`owner_session_id`、`owner_principal_kind`/`owner_principal_id`、`name`、`revision`、`capacity`、`created_at`/`updated_at`/`expires_at`/`expires_epoch`）、`candidate_items`（`candidate_set_id` 外键级联删除、`item_index`、全局唯一 `item_id`、`asset_id`、捕获的 `version_id`、可选 `sequence_name`/`frame_key`、捕获的 `metadata_revision`、`added_at`，主键 `(candidate_set_id, item_index)`）与 `job_history`（`seq` 自增、`job_id`、`at`、`kind`、`detail_json`，索引 `(job_id, seq)`）表及索引，并为 `jobs` 增加 `cancel_requested_at`、`cancel_reason` 列（既有任务行默认为 NULL）；不修改既有表结构或行数据，迁移前备份与单事务语义不变。
+- **库 schema 版本**：`server.info` 返回 `library_schema_version`（当前契约定为 `20`，当前实现为 `20`；阶段 5.2B 实现自 v19 单次迁移至 v20，阶段 5.2A 实现自 v18 单次迁移至 v19，阶段 5.1 实现自 v17 单次迁移至 v18，阶段 4.3 至 v17，阶段 4.2 至 v16，阶段 4.1 至 v15，阶段 3.2 至 v14，阶段 3.1 及以前的实现为 v13）。Core 启动时在取得库排他锁后自动执行向前迁移；若检测到旧 schema 需要迁移，先备份权威 `catalog.db` 与 `library.json` 到 `<library>/backups/migration-v{from}-to-v{to}-{timestamp}/`（备份成功并落盘后才应用迁移，备份失败拒绝启动且不修改原库；新库或已是最新版本不创建迁移备份）。全部待执行迁移与 `schema_migrations` 版本记录在同一 SQLite 事务中提交：任一步失败整体回滚，原数据库与 `library.json` 保持迁移前状态，已创建的备份保留；迁移过程中进程崩溃/断电时，已提交事务保留、未提交事务回滚，下次启动按 `schema_migrations` 当前版本继续（未提交则重新生成备份并重试，已提交则补齐 `library.json`）。遇到高于支持的库 schema 时 Core 明确拒绝启动并退出（退出码 `4`），不迁移也不写入。MVP 不提供管理员迁移方法。schema v19 为时间媒体与采样交付一次迁移：将 `asset_classes` 中 `timed_media` 行的 `support_status` 更新为 `supported` 并更新说明（表结构沿用 v18，不重建 `assets`）；新增 `timed_tracks`（`version_id` 外键级联、`track_id`、`stream_index`、`kind` 取 `video`/`audio`/`subtitle`/`data`、`codec`、`codec_tag`、非零有理时间基 `time_base_num`/`time_base_den`、`start_pts`、可选 `duration_pts`/`duration_ms`、可选帧率 `frame_rate_num`/`frame_rate_den`、宽高、可选 SAR `sar_num`/`sar_den`、`rotation`、显示宽高 `display_width`/`display_height`、`language`、`metadata_json`、`created_at`，主键 `(version_id, track_id)`、唯一 `(version_id, stream_index)` 与索引 `(version_id, kind, stream_index)`）、`media_frames`（版本/轨道外键级联、`frame_key`、`decode_index`、`source_pts_ticks`、可选 `duration_ticks`、`keyframe`、`sample_roles_json`、帧几何/SAR/旋转、可选 `pixel_sha256`/`png_cache_key`、`created_at`，主键 `(version_id, track_id, frame_key)`、唯一 `(version_id, track_id, decode_index)` 与索引 `(version_id, track_id, source_pts_ticks)`）与 `media_checkpoints`（`checkpoint_key` 主键、`version_id` 外键、可选轨道/时间范围/阶段、`status` 取 `partial`/`done`/`failed`、`cursor_json`、可选 `output_digest`、`updated_at`，供阶段 5.2B 分段任务复用）；`content_units` 增加可空 `track_id`/`start_ms`/`end_ms` 列与索引 `(version_id, track_id, start_ms, end_ms)`。旧资产、版本、元数据与既有派生数据保留；新表初始为空。`timed_tracks`/`media_frames`/`media_checkpoints` 属于可重建派生数据，备份校验覆盖新表新列，恢复清空后按权威视频 Blob 懒重建。schema v20 为时间媒体检索、字幕、转写与试听一次迁移：重建 `analysis_policies`、`analysis_units`、`analysis_results` 与 `analysis_index_heads`，将 `task_kind` CHECK 扩展为包含 `transcription`（保留既有行、索引与默认策略，并向 `analysis_policies` 补入默认禁用的 manual `transcription` 策略）；`analysis_vectors` 保持 `text_embedding`/`visual_embedding` 两值不变；新增派生表 `media_index_state`（`version_id` 主键外键级联、`asset_id`、`source_digest`、`status` 取 `pending`/`partial`/`done`/`failed`、`statistics_json`、`warnings_json`、`tools_json`、可选 `job_id`、`updated_at`，及 `(asset_id, version_id)` 索引）并标记搜索文档重建。备份 v20 校验新表/列与 transcription 策略行，恢复清空派生表（含 `media_index_state` 与检查点）后由后台补齐媒体索引任务或按权威 Blob 懒重建；迁移前备份、单事务回滚与高于支持 schema 退出码 4 语义不变。schema v18 为格式适配一次迁移：新增 `asset_classes` 注册表（`class_id` PK、label、`support_status` 取 `supported`/`reserved`、`frame_based`、`description`、`introduced_schema`，并写入 `static_image`/`frame_sequence`/`document`/`timed_media`/`model`/`bundle`/`opaque` 行）；重建 `assets` 使 `asset_class` 以外键引用 `asset_classes(class_id)`（保留全部既有列与数据，迁移事务外临时 `PRAGMA foreign_keys = OFF`、事务内执行 `foreign_key_check` 与 `integrity_check` 后恢复）；`version_file_refs` 增加可空 `relative_path`；新增 `content_profiles`（每版本一行：format/version/subtype、parser id/version、parse_state、preview_state、statistics/warnings/dependencies/tools/limitations JSON 与时间戳）与 `content_units`（确定性 `unit_id` PK、版本/资产、文件角色与 ordinal/relative_path、unit_kind、locator_json、text/text_sha256、order_index、metadata_json、created_at 及版本/资产/种类/顺序索引）；`search_documents` 增加 `content_json` 并标记重建。旧资产、版本、元数据、集合、关系、审批、权利与规则行保留；备份/恢复校验覆盖新表/新列/外键与类别行。schema v17 新增 `asset_rights`（每资产一行，7 个权利字段各保存 `known` 标志与值，`valid_from`/`valid_until` 并存规范化 UTC RFC3339 与 epoch；`review_status` 默认 `unknown`；含 `revision`/`updated_at`/`updated_by_json`）、`asset_rights_history`（主键 `(asset_id, revision)`，记录 `source_json`、逐字段前后变化 `changes_json` 与可选 `batch_id`）、`access_rules`（按主体绑定的 allow/deny 读取规则，含资源、字段与集合范围）及 `settings.access_generation`（初始 `0`）；既有资产在迁移中种入 revision 1 全部未知权利与 `source.kind = system / policy = schema_v17_seed` 历史，新资产创建路径写入同形种子。schema v7 迁移重建 `version_file_refs`，主键改为 `(version_id, role, ordinal)` 并保留请求顺序列；既有行按原顺序保留、`ordinal` 复制为 0；迁移前后的备份与单事务语义不变。schema v8 清理既有重复的活跃分析单元（`queued`/`running` 按规范化目标与 queued 作用域合并到最小 `unit_id`，关联 `job_items.unit_id` 一并重定向）并建立唯一索引 `idx_analysis_units_active_target`（规范化目标，活跃状态）与 `idx_analysis_units_queued_scope`（queued 单元作用域），防止同一输入身份被重复派发。schema v9 为 `search_documents` 增加 `semantic_json`（存储当前有效语义建议的身份与文本，供词法索引重建核对），并扩展 `controlled_terms` 的中英文同义别名（含向上/向下/特效/受击/循环/透明/起始/峰值/消散/角色脚下等）；旧文档的 `semantic_json` 默认为 `{}`，重建时由 Core 从权威字段与当前有效派生建议重新生成。schema v9 迁移同时将 `search_documents_reconcile` 标记为 `true`，后台协调器据此重建搜索文档；协调器还比对当前别名、语义建议与文档字段内容，检测到漂移后重建。旧库中 `processor_version` 为 `1` 或缺少 `manifest_json` 的 `version_stats` 派生输出由后台协调逻辑按当前处理器版本重新入队重建，不修改权威元数据。schema v10 为画面文字 OCR 任务扩展分析实体：重建 `analysis_policies`（`task_kind` CHECK 增加 `ocr`，保留既有策略行并补入默认禁用的 `ocr` 策略）、`analysis_units`（`task_kind` CHECK 增加 `ocr`，保留既有单元并重建既有索引）与 `analysis_results`（`task_kind` CHECK 增加 `ocr`，保留既有语义结果）；为 `search_documents` 增加 `ocr_json`（存储当前有效可定位 OCR 区域文本，供词法索引重建核对，默认 `[]`）；同时将 `search_documents_reconcile` 标记为 `true`，由后台协调器重建搜索文档。v0.15 的语义长序列分段复用既有 `analysis_units`、`analysis_results` 与 `frame_key` 列，不新增迁移，库 schema 仍为 `10`。schema v12 增加受控上传会话（`upload_sessions`、`upload_files`）、为 `assets` 增加 `trashed_at_epoch` 以按调整后的保留期限重算 `purge_after`，并让 `import_drafts` 记录来源类型（`root` 或 `upload`）与上传会话引用；回收站保留秒数保存在 `settings` 键 `trash_retention_seconds`（缺省 604800），无需额外表。既有行保持，导入已提交/草稿行为不变。schema v11 增加集合与成员（`collections`、`collection_members`，成员变化推进资产元数据修订）、字段策略（`field_policies`，为 10 个描述性字段写入默认 `open` 行）、资产关系（`asset_relations`）与标签晋升记录（`tag_promotions`），并以 `settings` 键 `tag_promotion_policy` 保存库级晋升策略（默认 `{"enabled":false,"min_confidence":0.8}`，无需专用表）；既有元数据行不变，字段来源 JSON 新增的复核状态、策略与晋升批次按缺省值补齐（导入、人工与管理员写入视为已复核，AI 写入视为未复核）。schema v13 为标签晋升增加逐标签归属表 `tag_promotion_tags`（`promotion_id`、`asset_id`、`tag`、`batch_key`、`version_id`、`added_at`、`taken_over_at`、`reverted_at`，主键 `(promotion_id, tag)`），用于同一版本多批晋升的独立回滚、换版全部失效与显式重写保护；迁移时从既有 `tag_promotions.tags_json` 回填所有权行，若 tags 字段来源缺失或已不是 `tag_promotion` 则将未回滚行标记为已被显式接管。schema v14 为交付与运维一次迁移新增：`output_roots`（根输出目录）、`session_output_roots`（会话输出根授权）、`export_deliveries` 与 `export_delivery_items`（受控导出交付与逐项记录）、`asset_derivations`（另存为新资产的来源与处理规格）与 `approvals`（人工审批）表及对应索引，并在 `settings` 键 `approval_policy` 写入默认策略 `{"bulk_delete_threshold":10,"approval_ttl_seconds":3600,"restricted_field_approval":true,"max_pending_per_session":20}`；不修改 `sessions`、`asset_versions` 等既有主表结构，会话输出范围通过 `session_output_roots` 关联，另存来源由 `asset_derivations`、`derived_from` 关系与审计记录，资产与版本主表不新增列。既有行保持不变，迁移前备份与单事务语义不变。schema v15 为连续选材与任务控制一次迁移新增：`candidate_sets`（`candidate_set_id`、`owner_kind` 取 `session`/`admin`、`owner_session_id`、`owner_principal_kind`/`owner_principal_id`、`name`、`revision`、`capacity`、`created_at`/`updated_at`/`expires_at`/`expires_epoch`）、`candidate_items`（`candidate_set_id` 外键级联删除、`item_index`、全局唯一 `item_id`、`asset_id`、捕获的 `version_id`、可选 `sequence_name`/`frame_key`、捕获的 `metadata_revision`、`added_at`，主键 `(candidate_set_id, item_index)`）与 `job_history`（`seq` 自增、`job_id`、`at`、`kind`、`detail_json`，索引 `(job_id, seq)`）表及索引，并为 `jobs` 增加 `cancel_requested_at`、`cancel_reason` 列（既有任务行默认为 NULL）；不修改既有表结构或行数据，迁移前备份与单事务语义不变。
 schema v16 为模型切换与索引代次一次迁移：为 `analysis_providers` 增加 `deployment`（`external`/`local`/`hybrid`，默认 `external`）、`local_capabilities_json`（默认 `[]`）与 `shared_image_text_space`（默认 `0`）；为 `analysis_units` 增加 `provider_pinned`（默认 `0`）；为 `analysis_usage` 与 `analysis_outbound_log` 增加 `external`（默认 `1`）；重建唯一索引 `idx_analysis_units_active_target` 与 `idx_analysis_units_queued_scope`，纳入 `COALESCE(provider_id,'')`、`COALESCE(model,'')`、`COALESCE(model_version,'')` 与 `provider_pinned`，使同一输入可在不同模型空间和固定/普通批次并存；新增 `analysis_index_heads`（`task_kind` 主键（四类任务）、`provider_id`、`model`、`model_version`、`generation > 0`、`space_id`、可选 `switch_job_id`、`activated_at`，以及可选的上一代 `prev_provider_id`/`prev_model`/`prev_model_version`/`prev_generation`/`prev_space_id`/`prev_activated_at`）。既有行使用默认值保持行为，迁移前备份与单事务语义不变。
 - **公共格式**：
   - ID 为小写 UUID 字符串（`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）；`session_id` 用作 token 的一段。
@@ -104,12 +104,14 @@ schema v16 为模型切换与索引代次一次迁移：为 `analysis_providers`
 | `facets.list` | data / admin | `read_only` | 忽略 |
 | `previews.get` | data / admin | `read_only` | 忽略 |
 | `previews.read` | data / admin | `read_only` | 忽略 |
+| `previews.timed` | data / admin | `read_only` | 忽略 |
 | `content.read` | data / admin | `read_only` | 忽略 |
 | `content.formats` | data / admin | `read_only` | 忽略 |
 | `content.inspect` | data / admin | `read_only` | 忽略 |
 | `content.units` | data / admin | `read_only` | 忽略 |
 | `content.read_unit` | data / admin | `read_only` | 忽略 |
 | `content.preview` | data / admin | `read_only` | 忽略 |
+| `content.audition` | data / admin | `read_only` | 忽略 |
 | `jobs.get` | data / admin | `read_only` | 忽略 |
 | `assets.update_metadata` | data / admin | `metadata_write` | 支持 |
 | `assets.revert_metadata` | data / admin | `metadata_write` | 支持 |
@@ -168,6 +170,7 @@ schema v16 为模型切换与索引代次一次迁移：为 `analysis_providers`
 | `admin.retention.get` | 仅 admin | 管理员 | 忽略 |
 | `admin.retention.set` | 仅 admin | 管理员 | 支持 |
 | `admin.retention.purge` | 仅 admin | 管理员 | 支持 |
+| `admin.media_index.submit` | 仅 admin | 管理员 | 支持 |
 | `admin.trash.list` | 仅 admin | 管理员 | 忽略 |
 | `analysis.coverage` | data / admin | `read_only` | 忽略 |
 | `admin.analysis.provider.set` | 仅 admin | 管理员 | 支持 |
@@ -401,22 +404,22 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ## 7.6 分析派生存储、调度与失效
 
-- **存储实体（schema v16；分析实体自 v6 起，v16 增加模型切换与索引代次）**：
+- **存储实体（schema v16；分析实体自 v6 起，v16 增加模型切换与索引代次，v20 增加 `transcription` 与 `media_index_state`）**：
   - `analysis_settings`（单行）：`timezone`（`UTC`/`Z` 或固定偏移 `±HH:MM`，范围 `-12:00`..`+14:00`，默认 `UTC`）、`daily_budget_cents`（默认 `0`，只允许零费用调用；非零费用调用在 `daily_budget_cents = 0` 时不可派发）、`max_concurrency`（默认 `1`，必须 ≥ 1）。库级共享。
   - `analysis_providers`：`provider_id`、`kind`（仅 `http_json`）、`endpoint`、`model`、`version`、`capabilities_json`、`cost_cents_per_call`、`api_key_env`（环境变量名，不保存值）、`enabled`、时间戳，以及部署局部性 `deployment`（`external`/`local`/`hybrid`，默认 `external`）、`local_capabilities_json`（默认 `[]`，仅 hybrid 可非空且须为 capabilities 子集）与 `shared_image_text_space`（默认 false，仅同时声明 `text_embedding` 与 `visual_embedding` 时可为 true）。任务局部性：external 全部外部；local 全部本地；hybrid 中属于 `local_capabilities` 的任务本地；读时 `query_embedding` 按模态映射到 `text_embedding`/`visual_embedding`，`multimodal_rerank` 跟随 `visual_embedding`。
-  - `analysis_policies`：每个 `task_kind` 一行，`enabled`、`trigger`（`auto`/`manual`/`scheduled`）、`windows_json`、`provider_id`、`outbound_authorized`。默认：`semantic_analysis` `{enabled:true, trigger:"manual", provider_id:null, outbound_authorized:false}`；`text_embedding` 与 `visual_embedding` `{enabled:false, trigger:"auto", provider_id:null, outbound_authorized:false}`；`ocr` `{enabled:false, trigger:"manual", provider_id:null, outbound_authorized:false}`。
+  - `analysis_policies`：每个 `task_kind` 一行，`enabled`、`trigger`（`auto`/`manual`/`scheduled`）、`windows_json`、`provider_id`、`outbound_authorized`。默认：`semantic_analysis` `{enabled:true, trigger:"manual", provider_id:null, outbound_authorized:false}`；`text_embedding` 与 `visual_embedding` `{enabled:false, trigger:"auto", provider_id:null, outbound_authorized:false}`；`ocr` `{enabled:false, trigger:"manual", provider_id:null, outbound_authorized:false}`；`transcription` `{enabled:false, trigger:"manual", provider_id:null, outbound_authorized:false}`（schema v20）。
   - `analysis_units`：工作单元身份 `(task_kind, asset_id, version_id, frame_key)`。`text_embedding` 为资产级单元（`frame_key` 为空字符串）；`semantic_analysis` 对可单次完整分析（目标帧数 ≤ 64 且现有预览布局可容纳）的版本为资产级单元（`frame_key = ""`），对长序列/超布局序列按分段计划每段 1 个单元（`frame_key = "seg:{index:04}"`）；帧级任务（`visual_embedding`、`ocr`）按适用帧键各 1 个单元；记录 `input_digest`、`trigger`（`auto`/`manual`/`scheduled`，记录入队来源；时间窗判定使用当前策略 `trigger` 而非该历史值）、`status`（`queued`/`running`/`succeeded`/`failed`/`unknown`/`skipped`）、`wait_reason`、`attempts`、`error_json`、`provider_id`/`model`/`model_version`（最近一次成功或派发目标）、`provider_pinned`（0 普通单元 / 1 固定目标单元，默认 0）、`job_id?` 与时间戳。`idx_analysis_units_active_target` 与 `idx_analysis_units_queued_scope` 唯一索引均包含规范 `COALESCE(provider_id,)`、`COALESCE(model,)`、`COALESCE(model_version,)` 与 `provider_pinned`，使同一输入可在新旧模型空间和普通/切换批次并存。
   - `analysis_results`（语义建议与 OCR 帧区域结果）与 `analysis_vectors`（文本/视觉向量）主键均为 `(task_kind, asset_id, version_id, frame_key, input_digest, provider_id, model, model_version)`；结果/向量只写入派生层并保留旧键记录，从不自动修改权威元数据；键中的 provider/model/version 决定所属向量空间，仅匹配当前活跃索引代次（或当前策略解析结果）身份的记录参与查询、覆盖和复用。语义单段结果 `frame_key = ""`，长序列分段结果 `frame_key = "seg:{index:04}"`；`result_json` 记录摘要/描述/标签/场景/阶段提示/`confidence`、实际看过的 `frames_seen` 与相对完整目标帧序列的连续覆盖区间 `coverage_intervals:[{start_index,end_index,start_frame_key,end_frame_key,frame_count}]`，列保留 provider/model/version/`input_digest`。OCR 结果 `result_json` 记录 `frame_key`、区域数组 `[{text, region:{x,y,width,height}, confidence?}]` 与 `frames_seen`。向量存 `dimensions` 与 `vector_json`（JSON 数组，f32 有限值）。
   - `analysis_usage` 用量台账：`day`（库本地日期 `YYYY-MM-DD`）、`job_id?`、`task_kind`、`asset_id?`、`version_id?`、`frame_key?`、`provider_id`、`model`、`model_version`、`input_digest`、`cost_cents`、`status`（`reserved`/`succeeded`/`failed`/`unknown`/`cancelled`）、`created_at`、`settled_at?`、`failure_reason?`、`external`（1 外部调用 / 0 本地调用，默认 1）。`reserved` 占用预算与并发名额；`succeeded`/`failed`/`unknown` 计入当日 `spent_cents`；`cancelled`（未发起 HTTP 调用即释放）不计入花费。仅 Core 发起的 provider 调用进入台账；客户端自行完成标注不产生费用。
   - `analysis_outbound_log`：出域调用日志（时间、任务、资产/版本/帧、provider/model/version、`input_digest`、endpoint、HTTP 状态、结果、错误原因、耗时、请求/响应字节数与 `external` 标志（默认 1，本地调用为 0））；不含原始内容、请求体、响应体、API key 或 token。读时调用条目使用 `task_kind = "query_embedding"` 或 `"multimodal_rerank"`，`job_id`/`unit_id` 为空，`asset_id`/`version_id`/`frame_key` 为空字符串（用量台账中对应 `asset_id`/`version_id`/`frame_key` 为 `NULL`）。
   - `analysis_index_heads`：每个任务（`semantic_analysis`/`text_embedding`/`visual_embedding`/`ocr`）至多一行，记录活跃目标 `provider_id`/`model`/`model_version`、`generation`（>0，按任务单调递增）、`space_id`、可选 `switch_job_id`、`activated_at` 以及上一代 `prev_provider_id`/`prev_model`/`prev_model_version`/`prev_generation`/`prev_space_id`/`prev_activated_at`。无索引头时沿用 v1 策略解析；存在索引头时只使用其目标提供方身份（核对其模型/版本、启用与能力），提供方缺失/禁用/缺能力/身份不符时明确降级并给出说明，不静默回落旧提供方。向量空间标识 `space_id = sha256(canonical_json({provider_id, model, model_version, task_group, shared_image_text_space}))`，其中 `task_group` 对文本/视觉嵌入分别为 `text`/`visual`、共享图文空间为 `shared_image_text`，语义分析/OCR 为 `semantic`/`ocr`。`shared_image_text_space=true` 仅声明共享空间标识与能力，不实现跨模态向量互相召回复用。修改提供方模型/版本或共享空间标记时，引用该提供方的活跃索引头同步身份与空间、递增代次并写事件/审计。备份校验/恢复纳入 v16 新表与列；恢复清空分析单元/结果/向量但保留索引头、提供方与策略配置，启动后按活跃空间重建。检索只读路径在索引头提供方不可用、查询向量失败、维度不匹配或覆盖不足时继续使用词法与其他可用路径并说明；`index_generation` 在激活/回滚/提供方身份同步时递增。
-  - **检索读取的派生层**：词法索引由权威元数据、当前有效语义建议与当前有效 OCR 区域文本共同重建；语义建议（含部分分段聚合结果）或 OCR 结果成功结算后递增 `index_generation` 并写入 outbox 刷新对应 `search_documents`；provider 或分析策略配置变化会标记搜索文档重建，协调器在派生未暂停时重建并递增 `index_generation`。`search_documents.ocr_json` 保存规范排序的可定位 OCR 区域 `{frame_key, region, text, confidence?}[]`，新鲜度与漂移核对同语义 JSON。`derived.version_stats` 处理器版本 `2` 在统计 JSON 与 `derived_outputs.manifest_json` 中写入确定性特征对象 `derived`（见 §8.14）；这些估计值只用于排序证据与命中理由，不进入权威事实或硬过滤。
+  - **检索读取的派生层**：词法索引由权威元数据、当前有效语义建议与当前有效 OCR 区域文本共同重建；语义建议（含部分分段聚合结果）或 OCR 结果成功结算后递增 `index_generation` 并写入 outbox 刷新对应 `search_documents`；provider 或分析策略配置变化会标记搜索文档重建，协调器在派生未暂停时重建并递增 `index_generation`。`search_documents.ocr_json` 保存规范排序的可定位 OCR 区域 `{frame_key, track_id?, region, text, confidence?}[]`，新鲜度与漂移核对同语义 JSON。`derived.version_stats` 处理器版本 `2` 在统计 JSON 与 `derived_outputs.manifest_json` 中写入确定性特征对象 `derived`（见 §8.14）；这些估计值只用于排序证据与命中理由，不进入权威事实或硬过滤。
 - **工作单元与输入摘要**：
   - `semantic_analysis`：先生成版本确定性目标帧序列（静态图为唯一帧；帧序列沿用默认序列播放帧；无序列时沿用 FrameMap 槽位；按首次出现去重），并计算基础摘要 `semantic_input_digest = sha256(规范 JSON)`，输入为版本内容与结构：`{asset_class, file_refs:[{role,blob_sha256,size_bytes,width,height}], frame_map, sequences, default_sequence}`（对象键按字母序、无多余空白、UTF-8）。
     - 目标帧数 ≤ 64 且原预览布局可容纳时保持单段：1 个资产级单元（`frame_key = ""`），`input_digest = semantic_input_digest`，沿用原 `filmstrip`（序列）/`contact_sheet`（静态图或无序列）预览协议。
     - 否则按预览单边 ≤ 8192、总像素 ≤ 16,777,216、manifest ≤ 64 项分段：第 0 段 `kind = "representative"`，从目标序列等距选取包含首尾的代表帧（最多 16 帧且受 `contact_sheet` 布局约束；若单帧仍超布局则回退首帧并由该单元报 `input_unavailable`）；其余目标帧按目标顺序切分 `kind = "range"` 段，每段 ≤ 64 帧且用带编号 `contact_sheet` 布局可容纳。各段目标索引互不重叠并集覆盖全部目标帧；分段键 `seg:{index:04}`，段数写入 `count`。
     - 分段 `input_digest = sha256(规范 JSON({schema:"semantic-segment-v1", semantic_input_digest, index, count, kind, preview_kind, columns, total_frames, frame_indices, frame_keys}))`；单元与 provider 请求的 `input_digest` 一致。每段是独立工作单元，按实际 provider 调用计费、并发、预算、审计与出域日志；调度要求同资产同版本前序分段已有有效结果或已失败/跳过才派发后续分段（代表帧优先）；重启、预算恢复或 `retry_failed` 只补缺失分段并复用已完成段。分段结果 `frames_seen` 为响应实际看过的帧（省略时为本请求 manifest 全部帧），`coverage_intervals` 按完整目标序列计算。只有全部分段结果有效且实际 `frames_seen` 并集覆盖全部目标帧才计完整语义覆盖；部分分段或部分帧响应计入部分覆盖。
-  - `text_embedding`：每个当前版本 1 个单元。`input_digest` 基于实际文本而非仅修订号：规范 JSON `{title,summary,description,category,series,applicable_scenes,avoid_scenes,notes,tags,aliases,semantic_summary,semantic_tags,ocr}`（缺失标量为 `null`、列表为 `[]`；`aliases` 为与当前标签关联的受控词表别名；`semantic_*` 为当前有效（含部分覆盖聚合结果）的语义建议；`ocr` 为当前有效 OCR 区域 `[{frame_key, region:{x,y,width,height}, text}]`，按 `(frame_key,y,x,width,height,text)` 排序）。
+  - `text_embedding`：每个当前版本 1 个单元。`input_digest` 基于实际文本而非仅修订号：规范 JSON `{title,summary,description,category,series,applicable_scenes,avoid_scenes,notes,tags,aliases,semantic_summary,semantic_tags,ocr}`（缺失标量为 `null`、列表为 `[]`；`aliases` 为与当前标签关联的受控词表别名；`semantic_*` 为当前有效（含部分覆盖聚合结果）的语义建议；`ocr` 为当前有效 OCR 区域 `[{frame_key, track_id?, region:{x,y,width,height}, text}]`（时间媒体带 `track_id` 以隔离多轨），按 `(track_id,frame_key,y,x,width,height,text)` 排序）。
   - `visual_embedding`：当前版本每个适用的非空 FrameMap 槽位键 1 个单元（`single` 静态图为其唯一 `f00` 帧）；空槽不产生单元，也不计入适用帧数。`input_digest` 基于 `{renderer:{id:"shiori-frame-preview",version:"1"}, provider_id, model, model_version, source_blob_sha256, frame_key, rect, rotated, trim, source_size, pivot, empty}`；多文件帧另含 `source_file`（非 `primary` 时）与 `source_file_ordinal`（非 0 时）。
   - `ocr`：当前版本每个适用的非空 FrameMap 槽位键 1 个单元（`single` 静态图为其唯一 `f00` 帧）；空槽不产生单元，也不计入适用帧数。`input_digest` 字段与 `visual_embedding` 相同（帧渲染身份、几何、源 Blob 与提供方身份）。结果按帧保存到 `analysis_results`，不写权威元数据。
 - **复用与失效**：仅当当前输入摘要以及当前生效配置（索引头或策略解析）的 provider/model/version 与已存结果/向量一致时，结果才视为有效并可复用、计入覆盖率和检索；固定单元按其自身固定目标身份判定。元数据、语义建议或 OCR 结果变化只改变文本摘要，重算文本向量并复用视觉向量；OCR 结果变化不影响视觉向量摘要；内容或版本变化产生新 `version_id`，旧单元/结果只服务旧版本；切换 provider/model/version 或移除 provider 使旧结果保留但不再可复用（覆盖回到待处理）。`metadata_write` 不自动产生权威描述；语义建议单独统计。
@@ -427,6 +430,8 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 
 以下每节给参数、结果、前置条件、幂等与错误；示例中的 UUID 与哈希为示意值。`params {}` 的方法请求省略 `params` 时同样视为 `{}`。
+
+- **时间媒体转写与帧分析（schema v20）**：可配置任务集合为 `semantic_analysis`、`text_embedding`、`visual_embedding`、`ocr`、`transcription`；`transcription` 接受 provider `capabilities`/`local_capabilities`，按音频轨 30 秒以内分块（工作单元 `frame_key = "{track_id}:{start_ms}-{end_ms}"`）抽取单声道 16 kHz PCM WAV 并请求 provider；结果写入 `analysis_results`（`task_kind = "transcription"`）并派生 `transcript_segment` 内容单元，无向量索引头，`admin.analysis.switch.*` 仅接受 `text_embedding`/`visual_embedding`（其他任务返回 `invalid_request`，`reason = "unsupported_task"`）。时间媒体采样帧（`media_frames.sample_roles` 含 `ocr`/`visual`/`storyboard`）参与既有 `ocr`/`visual_embedding` 分析：输入摘要包含版本、轨道/帧身份、像素摘要与 provider 身份，分析单元/结果/向量按 `(track_id, frame_key)` 组合键 `"{track_id}:{frame_key}"` 隔离（多视频轨相同 `frame_key` 不合并、不串图）；OCR 结果派生 `ocr_frame` 内容单元。转写与画面分析复用 `analysis_*` 单元/结果/用量/出域与预算、并发、局部性规则；`media_index` 任务使用 `jobs`/`jobs_items` 与 `media_index_state`/`media_checkpoints`，不写入分析用量台账。
 
 ### 8.1 `server.info`
 
@@ -440,13 +445,13 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `api_version` | string | `"1"` |
 | `server_version` | string | Core 构建版本 |
 | `library_id` | string | 当前库 UUID |
-| `library_schema_version` | u32 | 当前库 schema 版本（当前契约为 18） |
+| `library_schema_version` | u32 | 当前库 schema 版本（当前契约为 20） |
 | `started_at` | string | Core 启动时间 |
 | `pid` | u32? | Core 进程 PID（兼容扩展，可省略） |
 | `event_seq` | u64? | 当前已分配的最新事件序号（兼容扩展，可省略） |
 | `index_generation` | u64 | 当前派生索引代次；权威变更/索引重放后递增 |
 | `derived_paused` | bool | 完整派生处理暂停开关（`admin.maintenance.pause_derived`）；索引单独暂停见 `admin.maintenance.pause_index` |
-| `supported_asset_classes` | string[] | 当前实际支持类别：`["static_image", "frame_sequence", "document", "bundle", "opaque"]`（`timed_media`/`model` 保留在注册表未支持） |
+| `supported_asset_classes` | string[] | 当前实际支持类别：`["static_image", "frame_sequence", "document", "timed_media", "bundle", "opaque"]`（`model` 保留在注册表未支持） |
 | `supported_preview_kinds` | string[] | `["frame", "contact_sheet", "filmstrip", "slot_overlay"]` |
 | `max_request_bytes` | u64 | 4194304 |
 | `max_response_bytes` | u64 | 67108864 |
@@ -454,7 +459,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 成功示例：
 
 ```json
-{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":18,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence","document","bundle","opaque"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
+{"protocol_version":"1","id":"r1","ok":true,"result":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":20,"started_at":"2026-12-17T10:00:00Z","index_generation":7,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence","document","timed_media","bundle","opaque"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864}}
 ```
 
 - 失败示例（缺少 token）：
@@ -481,7 +486,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - `admin.shutdown` 参数 `{}`，结果 `ShutdownResult { shutting_down: true }`。Core 停止接受新请求，等待在途写事务完成，关闭连接并退出；不影响已提交状态。调用后连接可能立即关闭。
 
 ```json
-{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":18,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence","document","bundle","opaque"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
+{"protocol_version":"1","id":"r3","ok":true,"result":{"server":{"protocol_version":"1","api_version":"1","server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":20,"started_at":"2026-12-17T10:00:00Z","index_generation":0,"derived_paused":false,"supported_asset_classes":["static_image","frame_sequence","document","timed_media","bundle","opaque"],"supported_preview_kinds":["frame","contact_sheet","filmstrip","slot_overlay"],"max_request_bytes":4194304,"max_response_bytes":67108864},"runtime_dir":"/run/user/1000/shiori/018f4c2a-0000-7000-8000-0000000000ff","library_path":"/home/user/Shiori/library"}}
 ```
 
 ```json
@@ -641,7 +646,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ### 8.6 维护
 
-- `admin.maintenance.gc`：参数 `GcParams { min_age_seconds? }`（默认 0）。结果 `GcResult { removed_blobs, removed_bytes, removed_tmp_files, removed_blob_hashes, removed_export_staging? }`（`removed_export_staging` 为本次清理的导出暂存目录数，值为 0 时省略）。按 7.2 的 GC 条件清理孤立 Blob 和过期 `tmp/` 条目；不删除有引用或受保护（在途暂存、备份快照、活动导出）的 Blob，删除成功的 Blob 同步删除 `blobs` 元数据行（删除前重新确认无有效引用）；过期 `open` 草稿及其预览文件也会被清理，`committed` 草稿在关联任务未终态时保留、终态后连同草稿预览记录/文件一并清理。同时按交付记录清理终态交付在目标父目录留下的 `.shiori-export-<delivery_id>.tmp` 暂存目录与库内终态导出任务目录；仍处于 `queued`/`running` 的交付暂存受保护，未知交付的残留暂存不再扫描。`removed_blob_hashes` 列出本次删除的 SHA-256（按字典序）。支持幂等键（同键重放返回原结果）。
+- `admin.maintenance.gc`：参数 `GcParams { min_age_seconds? }`（默认 0）。结果 `GcResult { removed_blobs, removed_bytes, removed_tmp_files, removed_blob_hashes, removed_export_staging? }`（`removed_export_staging` 为本次清理的导出暂存目录数，值为 0 时省略）。按 7.2 的 GC 条件清理孤立 Blob 和过期 `tmp/` 条目，并清理 `derived/` 下无对应 `derived_outputs` 行且超过 `min_age_seconds` 的预览/媒体帧/波形/试听缓存文件（不触碰源文件包/Blob）；不删除有引用或受保护（在途暂存、备份快照、活动导出）的 Blob，删除成功的 Blob 同步删除 `blobs` 元数据行（删除前重新确认无有效引用）；过期 `open` 草稿及其预览文件也会被清理，`committed` 草稿在关联任务未终态时保留、终态后连同草稿预览记录/文件一并清理。同时按交付记录清理终态交付在目标父目录留下的 `.shiori-export-<delivery_id>.tmp` 暂存目录与库内终态导出任务目录；仍处于 `queued`/`running` 的交付暂存受保护，未知交付的残留暂存不再扫描。`removed_blob_hashes` 列出本次删除的 SHA-256（按字典序）。支持幂等键（同键重放返回原结果）。
 - 后台保留策略任务自动执行与上述相同的过期回收站 purged 流程和物理 GC（默认 `min_age_seconds = 0`，带合理节流），并在到期资产权威状态、审计、outbox 与事件提交后才删除 Blob/临时文件；过期 `open` 草稿及预览、关联任务已终态的 `committed` 草稿及预览、过期/取消/关联导入作业已终态的受控上传会话及其暂存目录、终态导出暂存目录由同一维护周期清理（不受鉴权上下文影响）。备份快照保护期间不物理删除快照引用 Blob；`admin.maintenance.gc` 也触发同一清理。索引重建见 §8.43。
 - `admin.maintenance.pause_derived` / `resume_derived`：参数 `{}`，结果 `DerivedMaintenanceResult { derived_paused: bool }`。设置持久化开关 `derived_paused`，幂等；暂停后 outbox 消费者、预览后台生成、索引更新/重建和分析派发停止，权威命令/查询继续；`server.info.derived_paused` 与 `search` 的 `processing.derived_paused` 反映状态。支持幂等键。
 - `admin.maintenance.pause_index` / `resume_index`：参数 `{}`，结果 `IndexMaintenanceResult { index_paused: bool }`。设置持久化开关 `index_paused`（以 `settings` 键保存，缺省 false，无需 schema 迁移），幂等。暂停 outbox 消费、索引更新/搜索文档重建和预览派生生成（含按需缓存），但**不暂停**分析调度与 `query_embedding` 读时向量调用：文本/视觉向量仍可按策略派发并完成，权威命令和检索继续使用权威字段与当前有效向量。恢复后 worker 重放积压 outbox 并重建 `search_documents`。`pause_derived` 仍包含全部派生消费暂停；两个开关任一为 true 时 outbox/索引/预览派生消费均暂停，`search` 的 `processing.derived_paused` 反映该合并状态，`server.info.derived_paused` 仍只反映完整暂停开关。支持幂等键。
@@ -735,6 +740,8 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 {"protocol_version":"1","id":"r19","ok":false,"error":{"code":"capability_required","message":"full_content_write capability required","retryable":false,"details":{"required_tier":"full_content_write","present_tier":"read_only","method":"assets.import.plan"}}}
 ```
 
+阶段 5.2A 的 `timed_media` 导入：`mp4`/`mov`/`webm`/`mkv`/`avi`/`ogg`/`wav`/`mp3`/`flac`/`m4a`/`aac` 按格式注册表探测为 `timed_media`，保留原始容器字节为一个文件包（不解码为 PNG），由受控 `ffprobe` 探测轨道与默认视频轨的逐帧时间戳并写入派生 `timed_tracks`/`media_frames`。`ffprobe` 或 `ffmpeg` 任一缺失时导入仍成功，`parse_state = preview_state = "tool_missing"`，并为每个缺失工具写入 `tool_missing` 警告（`details.tool` 为 `ffprobe`/`ffmpeg`）；`ffprobe` 可用而 `ffmpeg` 缺失时仍保留已探测轨道/帧元数据，但预览、导出帧抽取和另存不可用（`previews.timed`/导出/另存返回 `tool_missing`，`tool = "ffmpeg"`）；`ffprobe` 缺失时轨道无法探测。容器损坏时导入成功但 profile 为 `failed` 并带 `timed_probe_failed` 警告；源文件始终可按 `content.read` 读取与 `source_files` 导出。缺字段回退（如容器时长）产生稳定 warning；纯音频无视频轨导入成功且 `preview_state = "partial"`、警告 `no_video_track`；`disposition.attached_pic = 1` 的封面视频流被视为附件，不分配视频轨且不参与帧采样，带封面的音频容器仍按纯音频处理。`rotation` 归一化到 0/90/180/270，其他角度按 0 处理并写 `unsupported_rotation` 警告（`details` 含 `raw_rotation` 与 `rotation = 0`）。`content.inspect` 返回 `tracks` 与工具实际版本；帧派生物按版本清理。
+
 ### 8.9 `assets.import.commit`
 
 - 通道：data（需 `full_content_write`）或 admin；写命令，支持幂等键。
@@ -744,6 +751,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
   2. 对所有文件逐一 Blob 暂存、校验、原子落位（7.2，事务外）；全部完成后再进入权威事务。
   3. 逐项事务：创建 Asset（新 UUID）、初始 Version（`version_number = 1`，`origin = "import"`）、全部 FileRef（`primary` 名称取主源文件名、ordinal 0；附加文件名称取 `name` 或源文件名，按 `(role, ordinal)` 保存）、每个 FileRef 的技术事实与 `relative_path`（非 PNG 包）、版本级 `technical_facts`（取 `primary`）、FrameMap、Sequence、默认序列、非 PNG 包的 `content_profiles`/`content_units`（派生）、元数据修订 1 与历史（`FieldSource.kind = "import"`）、审计、outbox、事件 `asset.created`，并在同一事务写入该任务条目结果（避免重复创建）。
   4. 任务终态：全部成功 `succeeded`；部分 `partial`；全部失败 `failed`；`JobView.result = {"import_commit": ImportCommitJobResult}`，其中 `items` 按原始 manifest 下标升序列出全部清单项（含预检失败项），每项 `index`（原始 manifest 下标）、`source`、`ok`、`asset_id?`、`version_id?`、`error?`；预检失败项的 `error` 与 `assets.import.plan` 对应项一致（例如 `unsupported_type`），`success_count`/`failure_count` 按其计入；任务 `progress.total` 为原清单项数（成功项与预检失败项之和），任务状态按 §7.4 的逐项成功/失败判定。预检失败项在首次运行即写为失败结果，重试/恢复不改变其索引与错误。
+- `timed_media` 草稿不把完整逐帧/轨道派生结果写入 `plan_json`，仅保存 source 摘要与内容延迟标记；worker 在核对不可变源包哈希后重新探测并写入派生 profile/轨道/帧（源变化仍返回 `source_changed`），预演与提交按同一源字节与规则保持一致。
 - 草稿在提交受理后失效；草稿预览 ID 变为不可用（`not_found`）。成功后资产以新版本可查；失败条目无资产创建。预检失败项与提交时源文件变化/缺失等运行失败项都保留在逐项结果中，`get_job` 可逐项核对原索引与错误。重试同键返回同一 `job_id`（任务已为 `partial`/`failed` 终态时同样复用原任务）；同草稿不同键返回 `conflict`。
 - 错误：`not_found`、`conflict`、`invalid_request`、`capability_required`、`rate_limited`。
 
@@ -1008,6 +1016,8 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 {"protocol_version":"1","id":"r31","ok":false,"error":{"code":"invalid_request","message":"unknown search filter field `transparency`","retryable":false,"details":{"field":"transparency","reason":"unknown_field"}}}
 ```
 
+阶段 5.2A：`timed_media` 版本可按 `asset_class`、`format_id`（如 `mkv`/`wav`）和 `format_subtype` 过滤与 facet。阶段 5.2B：时间媒体采样帧同时作为帧级结果候选（`candidate_frames` 使用媒体索引采样的故事板/OCR/视觉帧，按 `(track_id, frame_key)` 隔离；历史/索引未采样时为空），帧级卡片输出 `frame_key`、`time_ms`、`frame_index`/`frame_label` 与 `timed_match`（`track_id`、`start_ms`/`end_ms`、`hit_basis = "frame_visual"` 或 `"ocr"`）；资产级检索的视觉/OCR 命中同样按 `(track_id, frame_key)` 分离轨道，命中理由、`content_locations` 与 `timed_matches` 携带轨道与命中依据；图片帧行为不变。
+
 ### 8.15 `facets.list`
 
 - 通道：data/admin；最低档位：`read_only`；只读；仅统计 `active` 资产当前版本。
@@ -1034,8 +1044,9 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 参数 `PreviewsGetParams { asset_id, version_id?, kind, sequence?, frame_key?, background?, columns? }`。
 - 规则：
   - `kind` 见 9.3 预览布局与指纹定义。`frame_key` 仅 `frame` 可用：非 `single` 版本必填；`single` 版本省略时默认 `f00`。`sequence` 仅 `contact_sheet`/`filmstrip` 可用：`filmstrip` 必须能解析到序列（指定或默认），否则 `invalid_request`（`reason = "sequence_required"`）或 `not_found`（指定名称不存在）；`contact_sheet` 省略序列时优先默认序列，否则使用全部 FrameMap 槽位。`columns` 仅 `contact_sheet`/`slot_overlay` 可用，范围 1–16（`contact_sheet` 默认 4；`slot_overlay` 默认网格列数或 `min(4, slot_count)`）。其他组合的 `frame_key`/`sequence`/`columns` 返回 `invalid_request`（`reason = "..._not_allowed"`）。
-  - 资产不存在/已清除或版本不属于该资产：`not_found`；资产为 `trashed` 时按显式 ID 允许读取并照常生成（生命周期仍为 `trashed`）；`purged` → `not_found`。不支持的资产类型/预览种类：`unsupported_type` 或 `invalid_request`。阶段 5.1 起 `previews.get` 仅服务帧资产（PNG 帧结构或图集/引擎帧包）；非帧资产（`frame_map.mode = "none"` 或空帧）返回 `unsupported_type`，`details = {reason: "unsupported_asset_class", asset_class, preview_method: "content.preview", capability: ContentCapabilityView?}`，内容预览改走 `content.preview`。
+  - 资产不存在/已清除或版本不属于该资产：`not_found`；资产为 `trashed` 时按显式 ID 允许读取并照常生成（生命周期仍为 `trashed`）；`purged` → `not_found`。不支持的资产类型/预览种类：`unsupported_type` 或 `invalid_request`。阶段 5.1 起 `previews.get` 仅服务帧资产（PNG 帧结构或图集/引擎帧包）；非帧资产（`frame_map.mode = "none"` 或空帧）返回 `unsupported_type`，`details = {reason: "unsupported_asset_class", asset_class, preview_method, capability: ContentCapabilityView?}`：`timed_media` 的 `preview_method = "previews.timed"`，其他非帧资产为 `"content.preview"`；内容预览改走 `content.preview` 或 `previews.timed`。
   - 返回 `PreviewManifest`（第 9.3 节）：含 `preview_id`、`kind`、`asset_id`、`version_id`、`sequence?`、`background`（默认 `checkerboard`）、`width`、`height`、`processor`、`frames[]`。每帧按 `frame_map` 中该帧的 `(source_file, source_file_ordinal)` 从对应 FileRef 解码；支持 `rotated`、`trim`、`source_size`（语义见第 9.1、9.3 节）。`previews.get` 不生成 PNG；缺缓存时也可由权威数据和确定性规则计算清单。`preview_id` 的确定性计算与缓存键见第 9.3 节；`previews.get` 在派生层记录清单索引以支持未经 `previews.read` 直接按 ID 读取。
+- 画布预算：单帧预览（`frame` 或仅 1 帧的布局）沿用源单帧安全上限（最大边 8192、总像素 16,777,216）；多帧预览（`filmstrip`/`contact_sheet`/`slot_overlay` 多帧布局，含 `previews.get` 与 `previews.timed`）使用受控多帧上限（最大边 32,768、总像素 67,108,864 = 64×1024×1024），超限返回 `invalid_request`（`details.reason = "pixel_limit_exceeded"`，附 `max_dimension`/`max_pixels`/`width`/`height`）。12 帧 1920×1080 的默认帧条（23,144×1,112）与 4 列联络表（7,720×3,320）可成功布局；超出多帧上限仍拒绝，且不放松单图/单帧预览上限。
 - 错误：`invalid_request`、`not_found`、`unsupported_type`、`unauthenticated`。
 
 成功示例（A 的 7 帧帧条，首帧节选）：
@@ -1055,7 +1066,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 通道：data/admin；最低档位：`read_only`；返回 PNG base64 + 清单。
 - 参数 `PreviewReadParams { preview_id }`。
 - 行为：
-  - 已提交预览（`preview_id` 以 `pv_` 开头）：Core 从派生预览索引解析其 `asset_id`/`version_id`，校验会话范围与资产未清除；不存在/派生索引无记录/不可见统一 `not_found`（清除派生层后需重新执行 `previews.get` 或搜索内联以重建；相同输入得到相同 `preview_id`）。若派生未暂停且 PNG 缓存缺失，Core 按容量预算现场生成并写入 `derived/`（不占用权威写事务）；若缓存命中直接返回。派生暂停且缓存缺失时返回 `conflict`（`details = {reason: "derived_paused", preview_id}`，不可重试）。
+  - 已提交预览（`preview_id` 以 `pv_` 开头）：Core 从派生预览索引解析其 `asset_id`/`version_id`，校验会话范围与资产未清除；不存在/派生索引无记录/不可见统一 `not_found`（清除派生层后需重新执行 `previews.get` 或搜索内联以重建；相同输入得到相同 `preview_id`）。若派生未暂停且 PNG 缓存缺失，Core 按容量预算现场生成并写入 `derived/`（不占用权威写事务）；若缓存命中直接返回。阶段 5.2A 的 timed 预览清单含 `timed` 扩展时，缓存缺失按清单中的轨道/采样计划从不可变源 Blob 重新抽取帧并重渲染，缓存键与 `preview_id` 保持稳定。派生暂停且缓存缺失时返回 `conflict`（`details = {reason: "derived_paused", preview_id}`，不可重试）。
   - 草稿预览（`preview_id` 以 `dpv_` 开头）：仅创建该草稿的管理员通道或同一会话可读，且在草稿过期（1 小时）或提交前有效；其他调用者/过期/已提交后统一 `not_found`。MCP 工具面不暴露草稿预览，AI 只能通过正式已提交版本获取预览。
   - 校验 PNG 输出：RGBA8 PNG；`preview_rect` 内为源像素 1:1 合成到底色（不缩放/重采样）；编号绘制在标签区，不覆盖 `preview_rect`；`pixel_sha256` 永远按合成前的原始源像素 RGBA8 计算。返回 `PreviewReadResult { preview, mime: "image/png", byte_length, image_sha256, data_base64 }`。
 - 错误：`invalid_request`（格式坏的 ID）、`not_found`、`conflict`（派生暂停未就绪）、`unauthenticated`。
@@ -1169,9 +1180,9 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 `input` 按任务：
 
 - `semantic_analysis`：输入 `{asset_id, version_id, input_digest, asset_class, preview_kind:"contact_sheet"|"filmstrip", image_base64, mime:"image/png", width, height, frame_manifest:[{label,index,frame_key,empty,time_ms?}], segment:{index,count,kind:"all"|"representative"|"range", frame_indices:[u32], total_frames}}`。`unit_kind` 为 `asset`（单段资产级单元，`frame_key` 省略）或 `segment`（长序列分段单元，`frame_key = "seg:{index:04}"`，仅多段计划出现）；`input_digest` 与 `unit.input_digest` 一致。每次请求 `frame_manifest` 最多 64 项且编号/标签从 1 重新开始；`image_base64` 为带 1 起始编号的联络表/帧条 PNG（多段使用可容纳该段的 `contact_sheet`；单段帧序列保持 `filmstrip`，静态图/无序列保持 `contact_sheet`）；`segment.frame_indices` 为 manifest 帧在完整目标帧序列中的 0 起始下标，`segment.total_frames` 为目标帧总数，`segment.kind = "all"` 仅用于单段。2xx 响应 JSON：`{summary:string, description?:string, tags?:string[], applicable_scenes?:string[], avoid_scenes?:string[], stage_hints?:{start_frame?:string|u32, peak_frame?:string|u32, fade_frame?:string|u32}, stages?:array, confidence?:number(0..=1), frames_seen?:string[]}`。`summary` 必填且长度 ≤ 8192；`description` 为字符串（仅受响应体上限约束）；列表 ≤ 64 项、每项非空 ≤ 128 字符；`stages` 为最多 64 项的非空 JSON 对象数组；`confidence` 必须有限且在 `[0,1]`。`frames_seen` 省略时记录本请求 `frame_manifest` 的全部 `frame_key`；提供时必须为非空数组、最多 64 项、每项非空合法字符串（≤ 128 字符、不含控制字符）、无重复且全部属于本请求 manifest，否则返回 `provider_invalid_schema`。结果作为派生建议保存到 `analysis_results`（单段 `frame_key = ""`，分段 `frame_key = "seg:{index:04}"`，列保留 provider/model/version/`input_digest`），`result_json` 记录 `frames_seen` 与相对完整目标帧序列的 `coverage_intervals`，不写权威元数据。多段有效结果按分段顺序确定性聚合（摘要/描述去重拼接、标签/场景并集上限 128 项、`stage_hints` 取各阶段首个有效值，字符串优先匹配帧键，数字标签按该段 `frame_manifest` 的 1 起始编号还原为帧键，仅采纳该段 `frames_seen` 内的非空帧、`stages` 去重上限 64 项、`confidence` 取平均、`frames_seen` 取并集并附 `coverage` 完整/部分状态）后作为当前有效语义建议供检索与文本向量使用，部分覆盖也产生可用建议。
-- `text_embedding`：`{asset_id, version_id, input_digest, text, fields:{title?,summary?,description?,category?,series?,applicable_scenes,avoid_scenes,notes?,tags}, aliases:[string], semantic_summary?, semantic_tags:[string], ocr:[{frame_key, region:{x,y,width,height}, text}]}`。`input_digest` 与 `unit.input_digest` 一致；`text` 由非空权威文本字段、当前语义建议与当前有效 OCR 区域按固定标签行拼接（OCR 行格式 `ocr: <frame_key>@<x>,<y>,<width>,<height> <text>`，按 `(frame_key,y,x,width,height,text)` 排序；契约文本仅作提供方输入，摘要以 `input_digest` 为准）。2xx 响应 JSON：`{embedding:[number...]}`，必须非空、长度 ≤ 8192、每个元素有限且可表示为 f32。
-- `visual_embedding`：`{asset_id, version_id, frame_key, input_digest, image_base64, mime:"image/png", width, height, source_digest, frame:{source_file, rect, rotated, trim, source_size, pivot, empty, fingerprint, pixel_sha256}}`。`input_digest` 与 `unit.input_digest` 一致；`image_base64` 为该帧未裁边显示画布（1:1、不缩放、不加编号/底色）的 RGBA PNG；`source_digest` 为源文件 Blob SHA-256。2xx 响应 JSON 同上 `{embedding:[number...]}`。
-- `ocr`：输入与 `visual_embedding` 相同（`{asset_id, version_id, frame_key, input_digest, image_base64, mime:"image/png", width, height, source_digest, frame:{source_file, rect, rotated, trim, source_size, pivot, empty, fingerprint, pixel_sha256}}`），`unit_kind = "frame"`，`frame_key` 为单元帧键。2xx 响应 JSON：`{frame_key?:string, regions:[{text:string, region:{x:u32,y:u32,width:u32,height:u32}, confidence?:number(0..=1)}], confidence?:number(0..=1), frames_seen?:string[]}`。严格校验：顶层与区域对象拒绝未知字段；`regions` 必填、最多 256 项；`text` 必填且去空白后非空、不含控制字符（换行/制表符除外）、单区域 ≤ 1024 字符、总文本 ≤ 65536 字符；`region` 坐标非负、宽高 ≥ 1 且 `x+width <= 输入 width`、`y+height <= 输入 height`（越界为 `provider_invalid_schema`）；`confidence` 有限且在 `[0,1]`；`frame_key` 若提供必须等于单元帧键；`frames_seen` 若提供必须非空且每个键均等于单元帧键（否则 `provider_invalid_schema`），省略时记录 `[frame_key]`。空 `regions` 是合法的「无文字」成功结果。结果作为派生 OCR 区域保存到 `analysis_results`，不写权威元数据。
+- `text_embedding`：`{asset_id, version_id, input_digest, text, fields:{title?,summary?,description?,category?,series?,applicable_scenes,avoid_scenes,notes?,tags}, aliases:[string], semantic_summary?, semantic_tags:[string], ocr:[{frame_key, track_id?, region:{x,y,width,height}, text}]}`（时间媒体带 `track_id` 以隔离多轨）。`input_digest` 与 `unit.input_digest` 一致；`text` 由非空权威文本字段、当前语义建议与当前有效 OCR 区域按固定标签行拼接（OCR 行格式 `ocr: <frame_key>@<x>,<y>,<width>,<height> <text>`，时间媒体以 `<track_id>:<frame_key>` 作为帧键，按 `(track_id,frame_key,y,x,width,height,text)` 排序；契约文本仅作提供方输入，摘要以 `input_digest` 为准）。2xx 响应 JSON：`{embedding:[number...]}`，必须非空、长度 ≤ 8192、每个元素有限且可表示为 f32。
+- `visual_embedding`：`{asset_id, version_id, frame_key, input_digest, image_base64, mime:"image/png", width, height, source_digest, frame:{source_file, rect, rotated, trim, source_size, pivot, empty, fingerprint, pixel_sha256}}`。`input_digest` 与 `unit.input_digest` 一致；`image_base64` 为该帧未裁边显示画布（1:1、不缩放、不加编号/底色）的 RGBA PNG；`source_digest` 为源文件 Blob SHA-256。时间媒体采样帧输入以原始媒体帧键作 `frame_key`，并附加 `track_id`/`start_ms`/`end_ms`/`source_pts_ticks`/`time_base` 与 `frame.timed = true`；分析单元/结果/向量键使用 `"{track_id}:{frame_key}"`。2xx 响应 JSON 同上 `{embedding:[number...]}`。
+- `ocr`：输入与 `visual_embedding` 相同（`{asset_id, version_id, frame_key, input_digest, image_base64, mime:"image/png", width, height, source_digest, frame:{source_file, rect, rotated, trim, source_size, pivot, empty, fingerprint, pixel_sha256}}`，时间媒体追加轨道/时间字段且输入 `frame_key` 为原始媒体帧键），`unit_kind = "frame"`，`frame_key` 为单元帧键（时间媒体为 `"{track_id}:{frame_key}"`，响应中的 `frame_key`/`frames_seen` 对应请求输入的原始媒体帧键）。2xx 响应 JSON：`{frame_key?:string, regions:[{text:string, region:{x:u32,y:u32,width:u32,height:u32}, confidence?:number(0..=1)}], confidence?:number(0..=1), frames_seen?:string[]}`。严格校验：顶层与区域对象拒绝未知字段；`regions` 必填、最多 256 项；`text` 必填且去空白后非空、不含控制字符（换行/制表符除外）、单区域 ≤ 1024 字符、总文本 ≤ 65536 字符；`region` 坐标非负、宽高 ≥ 1 且 `x+width <= 输入 width`、`y+height <= 输入 height`（越界为 `provider_invalid_schema`）；`confidence` 有限且在 `[0,1]`；`frame_key` 若提供必须等于单元帧键；`frames_seen` 若提供必须非空且每个键均等于单元帧键（否则 `provider_invalid_schema`），省略时记录 `[frame_key]`。空 `regions` 是合法的「无文字」成功结果。结果作为派生 OCR 区域保存到 `analysis_results`，不写权威元数据。
 - `query_embedding`（读时查询向量，`assets.search` 内部按需调用）：`unit = {unit_kind:"query", modality:"text"|"visual", input_digest}`；`input = {modality, text, input_digest}`。`text` 为 Core 查询理解后的语义查询文本（`interpretation.terms` 以单个空格连接；无检索词时不发起），`input_digest = sha256(canonical_json({task_kind:"query_embedding", modality, text, provider_id, model, model_version, space_id, head_generation}))`（无索引头时 `head_generation = null`，`space_id` 按该提供方身份与任务组确定性计算）。2xx 响应 JSON 同上 `{embedding:[number...]}`，维度与有限值校验同其他向量任务。`modality = "text"` 使用 `text_embedding` 的能力/provider/策略，`modality = "visual"` 使用 `visual_embedding` 的能力/provider/策略（共享空间图文 provider 需同时声明对应能力，能力矩阵报告共享 `space_id`，但不做跨模态向量互相复用）。发起前要求策略 `enabled = true`、存在启用的具备对应能力的生效 provider（活跃索引头优先，无索引头时按策略解析）、库级日预算与全局并发名额可用；外部任务还需 `outbound_authorized = true`（本地任务免外调授权）。在短事务中按库本地日预留 `analysis_usage` 条目（`task_kind = "query_embedding"`、`asset_id/version_id/frame_key` 为 `NULL`、`cost_cents` 为该 provider 单次费用），事务外调用并受总请求时限与 4 MiB 响应上限约束，完成后结算（成功/失败/未知计入花费与 `failed`/`unknown` 状态，未发起 HTTP 的取消计入 `cancelled` 且不计花费），同时写 `analysis_outbound_log`（`asset_id/version_id/frame_key` 为空字符串）与 `audit`（命令 `analysis.provider.call`，资源 `query:<input_digest>`，不记录查询原文、请求体、响应体、API key 或 token）。每条路径一次搜索至多发起一次 `query_embedding`，且仅在过滤后的候选中存在当前有效向量时发起；未授权、配置缺失、预算/并发不足或调用失败时搜索继续以其他路径返回，并在 `retrieval.notes` 说明原因。
 
 - `multimodal_rerank` 是只在检索时使用的可选能力。由管理员给当前 `visual_embedding` 提供方显式添加，复用该策略的启用和外发授权。每次搜索最多调用一次，发起前重新校验会话、每项活跃版本及元数据修订；使用活跃视觉索引头对应提供方配置，外部任务需外发授权，本地视觉任务免外调授权。与 `query_embedding` 共用并发、预算、超时、用量与日志规则，审计附有序的资产、版本和帧键及 `space_id`/`head_generation`。`unit = {unit_kind:"query", modality:"multimodal", input_digest}`，`input = {modality:"multimodal", text, input_digest, frames}`。`frames` 为 2–5 个按候选顺序排列的 `visual_embedding` 输入对象，PNG 的 Base64 字符总数上限为 4 MiB。输入摘要按 `query_embedding` 的规范化规则改用本任务与模态，纳入 `space_id`/`head_generation`，并额外纳入有序的 `frame_digests`（每帧的 `input_digest` 数组）。2xx JSON 响应 `{"scores":[0.9,0.4]}`，长度须与输入帧数相等，每项为 [0,1] 内有限数。模型无法添加候选或更改过滤条件。
@@ -1190,8 +1201,8 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 ### 8.22 `admin.analysis.batch.preview` / `submit`
 
 - 通道：仅 admin。`preview` 只读（忽略幂等键，不写库、不发起 provider 调用）；`submit` 写命令，支持幂等键与审计。
-- 参数 `AnalysisBatchParams { task_kind, asset_ids?:[uuid], asset_class?:"static_image"|"frame_sequence", collection_id?:uuid, retry_failed?:bool }`（旧客户端仍可使用 `AnalysisBatchByClassParams { task_kind, asset_class, retry_failed?:bool }`）。`asset_ids`、`asset_class` 与 `collection_id` 三者互斥，同时提供两个及以上返回 `invalid_request`。按类型预演时查询当前活跃资产；`collection_id` 范围为该集合当前的活跃成员（阶段 2 的集合筛选），无效或已删除的集合 ID 得到空范围（零单元、零费用）。三者均省略表示全库活跃资产。正式提交时在提交事务内解析具体范围；活跃批次的合并判定比较实际解析出的资产范围。空集合对应零个单元，预计费用为零，只与同类空范围请求合并。按资产 ID 去重并保持稳定排序（按 `asset_id` 升序）。不存在、已清除、非活跃或格式非法的 `asset_ids` 列入 `excluded: [{asset_id, reason}]`（`reason`: `not_found` / `not_active` / `invalid_id`），不计入范围。`retry_failed = true` 时只把现有单元 `failed`/`unknown` 以及因任务取消（`error.reason = "job_cancelled"`）或固定提供方身份变化（`error.reason = "provider_changed"`）而 `skipped` 的单元重新列入待处理，同时把有效成功结果计为可复用；其他未完成单元不重排。
-- 单元选择：按 §7.6 对范围内活跃资产当前版本生成适用单元；有效结果（`input_digest` 与当前策略有效 provider/model/version 匹配）计入 `reusable_units`；其余为候选。候选先检查外部调用前置条件（`derived_paused`、`task_disabled`、`outbound_not_authorized`、`provider_missing`、`provider_disabled`）：受限单元计入 `restricted_units`，不入队调用；可派发单元计入 `pending_units`。`estimated_calls = pending_units`（`retry_failed=true` 时为可派发失败单元数），`estimated_cost_cents = estimated_calls * cost_cents_per_call`（无可用 provider 时为 0）。`wait_reason`：若存在受限单元且没有可派发单元，取首个（按固定优先级 `derived_paused` > `task_disabled` > `outbound_not_authorized` > `provider_missing` > `provider_disabled`）原因；无受限时为省略。`eligible_assets` 为范围内至少有一个适用单元的活跃资产数。`preview` 结果字段：`{task_kind, eligible_assets, pending_units, reusable_units, restricted_units, estimated_calls, estimated_cost_cents, wait_reason?, excluded:[{asset_id, reason}]}`。
+- 参数 `AnalysisBatchParams { task_kind, asset_ids?:[uuid], asset_class?:"static_image"|"frame_sequence"|..., collection_id?:uuid, retry_failed?:bool }`（旧客户端仍可使用 `AnalysisBatchByClassParams { task_kind, asset_class, retry_failed?:bool }`）。`asset_ids`、`asset_class` 与 `collection_id` 三者互斥，同时提供两个及以上返回 `invalid_request`。按类型预演时查询当前活跃资产；`collection_id` 范围为该集合当前的活跃成员（阶段 2 的集合筛选），无效或已删除的集合 ID 得到空范围（零单元、零费用）。三者均省略表示全库活跃资产。正式提交时在提交事务内解析具体范围；活跃批次的合并判定比较实际解析出的资产范围。空集合对应零个单元，预计费用为零，只与同类空范围请求合并。按资产 ID 去重并保持稳定排序（按 `asset_id` 升序）。不存在、已清除、非活跃或格式非法的 `asset_ids` 列入 `excluded: [{asset_id, reason}]`（`reason`: `not_found` / `not_active` / `invalid_id`），不计入范围。`retry_failed = true` 时只把现有单元 `failed`/`unknown` 以及因任务取消（`error.reason = "job_cancelled"`）或固定提供方身份变化（`error.reason = "provider_changed"`）而 `skipped` 的单元重新列入待处理，同时把有效成功结果计为可复用；其他未完成单元不重排。
+- 单元选择：按 §7.6 对范围内活跃资产当前版本生成适用单元（`task_kind` 为 `semantic_analysis`、`text_embedding`、`visual_embedding`、`ocr` 或 `transcription`；时间媒体转写按 30 秒音频轨分段，无音频轨资产无适用单元；时间媒体 OCR/视觉按媒体索引采样故事板帧生成，需先完成媒体索引帧阶段）；有效结果（`input_digest` 与当前策略有效 provider/model/version 匹配）计入 `reusable_units`；其余为候选。候选先检查外部调用前置条件（`derived_paused`、`task_disabled`、`outbound_not_authorized`、`provider_missing`、`provider_disabled`）：受限单元计入 `restricted_units`，不入队调用；可派发单元计入 `pending_units`。`estimated_calls = pending_units`（`retry_failed=true` 时为可派发失败单元数），`estimated_cost_cents = estimated_calls * cost_cents_per_call`（无可用 provider 时为 0）。`wait_reason`：若存在受限单元且没有可派发单元，取首个（按固定优先级 `derived_paused` > `task_disabled` > `outbound_not_authorized` > `provider_missing` > `provider_disabled`）原因；无受限时为省略。`eligible_assets` 为范围内至少有一个适用单元的活跃资产数。`preview` 结果字段：`{task_kind, eligible_assets, pending_units, reusable_units, restricted_units, estimated_calls, estimated_cost_cents, wait_reason?, excluded:[{asset_id, reason}]}`。
 - `submit` 返回 `{job_id, task_kind, status:"queued", unit_count, reused_count, estimated_cost_cents}`。`unit_count = pending_units + restricted_units`（本批次实际创建/合并的工作单元数，含受限等待单元），`reused_count = reusable_units`，`estimated_cost_cents = estimated_calls * cost_cents_per_call`。创建 `kind = "analysis_batch"` 任务（owner 为 admin，`library_visible = true`，data 会话可通过 `jobs.get` 查看），每个待处理/受限单元一个 job item；受限单元仍以 `queued` 状态和 `wait_reason` 留在分析队列，但 job 终态时其 item 计为 `waiting` 且不发起调用。
 - **去重与合并**：当 `task_kind` 和 `retry_failed` 相同、均为普通批次（非 `switch` 切换批次，切换批次含 `switch = true` 与目标空间载荷且只与同目标切换批次复用）、活跃批次的实际资产范围覆盖本次请求、且包含本次所需的全部待处理与受限单元（含版本、处理单元、输入摘要、模型身份与 `provider_pinned` 标记）时，返回该活跃任务的同一 `job_id` 与提交结果，不重复入队；固定单元不与非固定批次互相复用；带幂等键的覆盖请求同样在同一事务记录幂等结果，作业终态后同键同参重试返回原 `job_id`，同键异参返回 `conflict`，且无权威变更时不追加审计。不同批次请求命中同一工作单元时复用/合并该单元（不重复创建单元），完成/失败结果同步到所有关联 job item。`retry_failed=true` 的单元选择确定性：当前目标（摘要与 provider/model/version 一致）的 `failed`/`unknown` 单元原地重新入队；当前目标存在活跃 `queued`/`running` 单元或其他未完成单元不重排；目标已变化时保留旧失败行并为当前目标创建新单元。
 - **自动晋升联动**：语义分析结果成功结算并成为当前版本有效建议时，若库级标签晋升策略启用且满足条件，同一结算事务按 §8.29 写入晋升批次与逐标签所有权；同一版本先后多批晋升分别记录并可独立回滚/换版失效。
@@ -1208,13 +1219,13 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `authoritative_tags` | `{covered, total}`：权威 `tags` 非空的活跃资产数 / 分母（含自动晋升的标签；标签来源不在此区分） |
 | `collection_id?` | 回显请求的集合范围 |
 | `machine_suggestions` | `{assets_with_suggestions, total}`：当前版本存在与当前生效 provider/model/version 及当前语义输入摘要匹配的语义建议的活跃资产数 / 分母 |
-| `tasks` | `AnalysisTaskCoverage[]`（固定顺序 `semantic_analysis`、`text_embedding`、`visual_embedding`、`ocr`） |
+| `tasks` | `AnalysisTaskCoverage[]`（固定顺序 `semantic_analysis`、`text_embedding`、`visual_embedding`、`ocr`、`transcription`） |
 | `visual_partial_sequences` | `[{asset_id, version_id, processed_frames, applicable_frames}]`，列出 `0 < processed_frames < applicable_frames` 的活跃资产当前版本 |
 | `ocr_partial_sequences` | `[{asset_id, version_id, processed_frames, applicable_frames}]`，列出 OCR 已处理部分适用帧的活跃资产当前版本 |
 | `semantic_partial_sequences` | `[{asset_id, version_id, processed_frames, applicable_frames, processed_segments, applicable_segments, frames_seen, coverage_intervals:[{start_index, end_index, start_frame_key, end_frame_key, frame_count}]}]`，列出语义分析已部分覆盖（有有效分段/帧但尚未完整覆盖）的活跃资产当前版本；`frames_seen` 按目标帧顺序列出实际覆盖帧键，`coverage_intervals` 为连续区间（目标序列 0 起始下标，闭区间） |
 
-- `AnalysisTaskCoverage`：`task_kind`、`covered_assets`、`partial_assets`、`waiting_assets`、`failed_assets`、`pending_assets`、`waiting: {wait_reason: unit_count}`、可选平铺等待计数 `waiting_derived_paused`/`waiting_task_disabled`/`waiting_outbound_not_authorized`/`waiting_provider_missing`/`waiting_provider_disabled`/`waiting_outside_schedule`/`waiting_budget`（值为 0 时省略）、`pending_units`/`running_units`（分别等于 `units_queued`/`units_running`，值为 0 时省略）、`units_total`、`units_queued`、`units_running`、`units_succeeded`、`units_failed`、`units_unknown`、`units_skipped`。当前版本结果仅按当前生效 provider/model/version 与当前输入摘要判定覆盖率；0 个适用帧的资产不计入该项分母；语义任务的工作单元按分段计（单段为 1 个资产级单元，长序列为多个分段单元），`covered` 要求全部分段结果有效且实际 `frames_seen` 并集覆盖全部目标帧。资产分类互斥，优先级 `covered` > `partial`（部分有效：帧级任务或语义分段/部分帧响应可能出现）> `waiting`（存在带 `wait_reason` 的排队单元）> `failed`（存在 failed/unknown 单元）> `pending`。`machine_suggestions` 计入存在当前有效语义建议（含部分覆盖聚合建议）的活跃资产。
-- `admin.analysis.usage`：通道 admin；只读。参数 `{day?:"YYYY-MM-DD"}`（默认当前库本地日）；非法日期 `invalid_request`。结果 `{day, timezone, daily_budget_cents, spent_cents, reserved_cents, remaining_cents, external_calls, external_spent_cents, local_calls, local_spent_cents, providers:[{provider_id, model, model_version, external_calls, local_calls, external_spent_cents, local_spent_cents, reserved_cents}], entries:[{job_id?, task_kind, asset_id?, version_id?, frame_key?, provider_id, model, model_version, cost_cents, status, created_at, settled_at?, failure_reason?, external}]}`。`external_calls`/`local_calls` 统计 `succeeded`/`failed`/`unknown` 完成调用次数（`reserved` 只计入对应保留费用）；`external_spent_cents`/`local_spent_cents` 为对应花费；`providers` 按 `(provider_id, model, model_version)` 汇总并按该顺序排序，`external` 缺省兼容为 `true`。`task_kind` 取 `semantic_analysis`、`text_embedding`、`visual_embedding`、`ocr`、`query_embedding` 或 `multimodal_rerank`；读时查询条目 `job_id`/`asset_id`/`version_id`/`frame_key` 省略（`NULL`），仍共享库级日预算与费用合计。`spent_cents = sum(cost of succeeded|failed|unknown)`，`reserved_cents = sum(cost of reserved)`，`remaining_cents = max(daily_budget_cents - spent_cents - reserved_cents, 0)`（零费用调用成本为 0）。条目按 `entry_id` 升序。台账之和与库级预算及批次估算一致。
+- `AnalysisTaskCoverage`：`task_kind`、`covered_assets`、`partial_assets`、`waiting_assets`、`failed_assets`、`pending_assets`、`waiting: {wait_reason: unit_count}`、可选平铺等待计数 `waiting_derived_paused`/`waiting_task_disabled`/`waiting_outbound_not_authorized`/`waiting_provider_missing`/`waiting_provider_disabled`/`waiting_outside_schedule`/`waiting_budget`（值为 0 时省略）、`pending_units`/`running_units`（分别等于 `units_queued`/`units_running`，值为 0 时省略）、`units_total`、`units_queued`、`units_running`、`units_succeeded`、`units_failed`、`units_unknown`、`units_skipped`。当前版本结果仅按当前生效 provider/model/version 与当前输入摘要判定覆盖率；0 个适用帧的资产不计入该项分母；语义任务的工作单元按分段计（单段为 1 个资产级单元，长序列为多个分段单元），`covered` 要求全部分段结果有效且实际 `frames_seen` 并集覆盖全部目标帧。时间媒体转写按音频轨 30 秒分段计单元，`covered` 要求全部分段结果有效；`partial` 在帧级任务、语义分段或时间媒体转写部分分段有效时出现。OCR 字段不可读时该任务的 OCR 资产不计入分母/单元。资产分类互斥，优先级 `covered` > `partial`（部分有效：帧级任务或语义分段/部分帧响应可能出现）> `waiting`（存在带 `wait_reason` 的排队单元）> `failed`（存在 failed/unknown 单元）> `pending`。`machine_suggestions` 计入存在当前有效语义建议（含部分覆盖聚合建议）的活跃资产。
+- `admin.analysis.usage`：通道 admin；只读。参数 `{day?:"YYYY-MM-DD"}`（默认当前库本地日）；非法日期 `invalid_request`。结果 `{day, timezone, daily_budget_cents, spent_cents, reserved_cents, remaining_cents, external_calls, external_spent_cents, local_calls, local_spent_cents, providers:[{provider_id, model, model_version, external_calls, local_calls, external_spent_cents, local_spent_cents, reserved_cents}], entries:[{job_id?, task_kind, asset_id?, version_id?, frame_key?, provider_id, model, model_version, cost_cents, status, created_at, settled_at?, failure_reason?, external}]}`。`external_calls`/`local_calls` 统计 `succeeded`/`failed`/`unknown` 完成调用次数（`reserved` 只计入对应保留费用）；`external_spent_cents`/`local_spent_cents` 为对应花费；`providers` 按 `(provider_id, model, model_version)` 汇总并按该顺序排序，`external` 缺省兼容为 `true`。`task_kind` 取 `semantic_analysis`、`text_embedding`、`visual_embedding`、`ocr`、`transcription`、`query_embedding` 或 `multimodal_rerank`；读时查询条目 `job_id`/`asset_id`/`version_id`/`frame_key` 省略（`NULL`），仍共享库级日预算与费用合计。`spent_cents = sum(cost of succeeded|failed|unknown)`，`reserved_cents = sum(cost of reserved)`，`remaining_cents = max(daily_budget_cents - spent_cents - reserved_cents, 0)`（零费用调用成本为 0）。条目按 `entry_id` 升序。台账之和与库级预算及批次估算一致。
 
 ### 8.24 检索评估样例与报告
 
@@ -1374,7 +1385,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 行为：
   - 当前版本等于 `version_id` 时 `changed = false`，不创建版本，返回 `unchanged`/`would_unchanged`。
   - `dry_run = true` 且目标为历史版本：`status = "would_restore"`、`applied = false`、`changed = true`、`plan: PlannedVersion`（复制目标历史版本的文件引用、技术事实、FrameMap、Sequence 与默认序列摘要）；
-  - 正式执行：创建新 `version_id`、`version_number = 旧最大 + 1`、`origin = "restore"`，完整复制指定历史版本的 FileRef/技术事实/FrameMap/Sequences/default_sequence/summary 与源 Blob（不写新 Blob），`asset_class` 按历史 FrameMap 推导，更新 Asset 当前版本/类别/`updated_at`，按 §8.29 处理晋升标签换版失效并按 §7.1 清除基于旧版本的 AI 描述性字段（均写新修订并保留历史），写审计（`assets.restore_version`，detail 含 `previous_version_id`、`restored_from_version_id`、`version_id`、`version_number`）、outbox `derived.version_stats` 与 `derived.preview`、事件 `asset.version_created`（`origin = "restore"`，含 `restored_from_version_id`）并递增 `index_generation`。历史版本及其派生数据保持不变，新版本只服务当前检索/展示。
+  - 正式执行：创建新 `version_id`、`version_number = 旧最大 + 1`、`origin = "restore"`，完整复制指定历史版本的 FileRef/技术事实/FrameMap/Sequences/default_sequence/summary 与源 Blob（不写新 Blob），`asset_class` 按历史版本推导：帧资产由历史 FrameMap 决定，非帧版本优先取该版本内容 profile 的格式类别，缺失时按主文件 MIME/扩展名归类为 `timed_media`/`document`/`bundle`/`opaque` 等（不得把非帧版本降级为 `opaque`），更新 Asset 当前版本/类别/`updated_at`，按 §8.29 处理晋升标签换版失效并按 §7.1 清除基于旧版本的 AI 描述性字段（均写新修订并保留历史），写审计（`assets.restore_version`，detail 含 `previous_version_id`、`restored_from_version_id`、`version_id`、`version_number`）、outbox `derived.version_stats` 与 `derived.preview`、事件 `asset.version_created`（`origin = "restore"`，含 `restored_from_version_id`）并递增 `index_generation`。历史版本及其派生数据保持不变，新版本只服务当前检索/展示。
 - 结果 `RestoreVersionResult { asset_id, dry_run, applied, changed, status: "restored" | "would_restore" | "unchanged" | "would_unchanged", previous_version_id, current_version_id, new_version_id?, version?, plan?, restored_from_version_id, warnings }`。正式恢复后 `new_version_id = current_version_id`。
 - 错误：`stale_version`、`not_found`、`conflict`、`invalid_request`、`capability_required`。
 
@@ -1430,17 +1441,20 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ```ts
 {
-  mode?: "frames" | "source_files";   // 默认 "frames"
+  mode?: "frames" | "source_files" | "timed_frames"; // 默认 "frames"
   format?: "png";                     // 默认 "png"；v1 仅接受 "png"
   selection?: {
     scope?: "sequence" | "frames" | "all";
     sequence?: string;
     frame_keys?: string[];
   };
+  timed?: TimedSamplingSpec;          // 仅 mode="timed_frames" 必填（§8.61）
 }
 ```
 
+- **版本与结果一致性（阶段 5.2B）**：时间媒体导出项继续绑定请求版本/源 Blob 摘要与 `timed_frames` 采样计划；输出帧、`pixel_sha256` 与清单中的目标/源时间戳来自同一不可变版本，替换内容产生的新版本使用独立派生缓存且不影响旧版本的显式导出/清单复核。
 - `format` 省略或 `"png"`；其他值 `invalid_request`（`field = "spec.format"`，`reason = "unsupported_format"`）。`selection` 仅允许 `mode = "frames"`；`mode = "source_files"` 提供 `selection` 返回 `invalid_request`（`field = "spec.selection"`，`reason = "not_allowed_for_mode"`）。`mode` 为其他值 `invalid_request`（`field = "spec.mode"`，`reason = "invalid_value"`）。
+- `mode = "timed_frames"`（阶段 5.2A）：`spec.timed` 必填且按 §8.61 校验；`spec.selection` 不允许（`field = "spec.selection"`，`reason = "not_allowed_for_mode"`）；非 `timed_media` 资产返回 `unsupported_type`（`details.reason = "unsupported_asset_class"`）；每项解析所选视频轨（省略 `track_id` 时取第一条视频轨）与共享采样计划，输出数为目标采样数（1–1024），计入总输出上限 4096。工具缺失/损坏/纯音频在预检返回 `unsupported_type`（`reason = "tool_missing"` / `"no_video_track"`）或 `invalid_request`（`reason = "invalid_timed_media"`）；未知轨道 `invalid_request`（`field = "timed.track_id"`，`reason = "track_not_found"`）。处理器固定为 `shiori-export-timed` v1，`tools` 记录实际 `ffmpeg`/`ffprobe` 版本；输出路径 `items/{index:04}/timed/frame-{o:04}.png`（`o` 为 0 起始目标采样序号），PNG 为旋转烘焙后的确定性无辅助块 PNG，逐帧校验尺寸与像素摘要；清单项含可选 `timed_frames`（§9.4），`frame_map.mode = "none"`、`sequences = []`，`outputs[].frame_key` 为目标槽位键 `s00`…，处理器 `params` 记录归一化 `timed` 计划。发布前复核资产活跃/当前版本（`bind_current`）、源 Blob SHA-256 与采样结果；取消或失败按既有全有或全无流程清理暂存且不发布半成品。
 - 每项资产状态：不存在或已清除 `not_found`（已清除可带 `details.reason = "asset_purged"`）；资产处于 `trashed` 返回 `conflict`（`details.reason = "asset_not_active"`）；`version_id` 提供时必须存在且属于该资产，否则 `not_found`；省略时绑定提交时的当前版本（记为 `bind_current = true`），并记录冻结的 `version_id`。显式 `version_id` 可为历史或当前版本，内容不可变。
 - 预检在提交事务前对全部条目执行，任一失败不创建任务/交付记录也不写幂等结果（返回请求级错误，`details` 可带 `item_index`、`asset_id`）：
   - `mode = "frames"`：按每项绑定的不可变版本解析选择。`selection.scope` 省略时：版本有序列则为 `sequence`，否则为 `all`。`scope = "sequence"`：`sequence` 省略时按默认序列规则（`default` 否则第一条）；不存在返回 `not_found`（`details.reason = "sequence_not_found"`）；版本无序列 `invalid_request`（`field = "spec.selection.scope"`，`reason = "sequence_not_available"`）；`frame_keys` 不允许（`reason = "field_not_allowed"`）；所选帧键为序列 `frames` 按首次出现去重的顺序（保留空帧；重复播放帧只输出一份）。`scope = "all"`：选择 FrameMap 全部槽位按 `index` 升序（含空槽）；`sequence`/`frame_keys` 不允许。`scope = "frames"`：`frame_keys` 必填、非空、不重复、每项为非空字符串且 ≤ 128 字符，最多 1024 个（`minItems`/去重/未知键：`invalid_request`，`field = "spec.selection.frame_keys"`，`reason = "empty_frame_keys"` / `"duplicate_frame_key"` / `"unknown_frame_key"`，details 带 `frame_key`；`sequence` 不允许）；顺序为请求给定顺序。任一选择产生超过 1024 个唯一帧 `invalid_request`（`reason = "item_frame_limit_exceeded"`，`max_frames = 1024`，`field` 为对应选择字段 `spec.selection.frame_keys` / `spec.selection.sequence` / `spec.selection.scope`）。
@@ -1548,15 +1562,16 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ```ts
 {
-  scope?: "sequence" | "frames" | "all";
+  scope?: "sequence" | "frames" | "all" | "timed";
   sequence?: string;
   frame_keys?: string[];
   timing?: {
     fps?: number;
     frame_durations_ms?: u32[];
-    loop: boolean;
+    loop?: boolean;                 // timed 选择省略时默认 true
     pivot?: { x: i32; y: i32 };
   };
+  timed?: TimedSamplingSpec;        // 仅 scope="timed" 必填（§8.61）
 }
 ```
 
@@ -1565,6 +1580,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
   - `scope = "sequence"`：`sequence` 省略按默认序列规则（`default` 否则第一条）；指定名称不存在 `not_found`（`details.reason = "sequence_not_found"`）；版本无序列 `invalid_request`（`field = "selection.scope"`，`reason = "sequence_not_available"`）。继承该序列的完整帧列表（**保留重复帧与空帧**）、`fps` 或 `frame_durations_ms`、`loop`、可选 `pivot`；`frame_keys` 与 `timing` 不允许（`invalid_request`，`reason = "field_not_allowed"`）。结果为单一序列，名称沿用所选序列名。
   - `scope = "frames"`：`frame_keys` 必填、非空、不重复、每项非空 ≤128 字符且存在于源版本 FrameMap（`empty_frame_keys` / `duplicate_frame_key` / `unknown_frame_key`），最多 1024；`sequence` 不允许。新序列帧列表按 `frame_keys` 请求顺序。`timing` 规则：若提供则必须且只能提供 `fps`（有限、`>0`、`≤1000`）或 `frame_durations_ms`（与 `frame_keys` 等长、每项 `>0`）之一，`loop` 必填，`pivot` 可选；若省略 `timing`，仅当源版本存在默认序列且该默认序列使用 `fps` 时继承其 `fps`、`loop` 与可选 `pivot`；否则 `invalid_request`（`field = "selection.timing"`，`reason = "timing_required"`）。新序列名为 `"default"`。
   - `scope = "all"`：`sequence`、`frame_keys`、`timing` 不允许。`frame_sequence` 版本输出全部 FrameMap 槽位（含空槽，保持原槽位顺序与帧键）及全部 Sequence（名称、帧列表含重复/空帧、计时、循环、pivot、`default_sequence` 全部保留）；`static_image` 版本输出单个 `single` 帧。此模式无单序列选择。
+  - `scope = "timed"`（阶段 5.2A，仅绑定版本类别为 `timed_media` 的资产/历史版本）：`timed` 必填（§8.61，`timed.track_id` 省略取第一条视频轨，未知轨道返回 `invalid_request`、`field = "selection.timed.track_id"`、`reason = "track_not_found"`）；`sequence`/`frame_keys` 不允许；`timing` 可选，只允许 `fps`（有限、`>0`、`≤1000`，省略时默认取 `sample_rate_hz` 数值，例如 24/1 → 24）、`loop`（默认 true）与 `pivot`；`frame_durations_ms` 不允许。选择错误矩阵：`timed_media` 资产省略 `selection`/`scope` 或使用非 `timed` 选择（含省略 `scope` 但提供 `timed`）返回 `invalid_request`（`field = "selection.scope"`，`reason = "timed_selection_required"`）；非 `timed_media` 绑定版本使用 `scope = "timed"` 或在省略 `scope` 时提供 `timed` 返回 `invalid_request`（`field = "selection.scope"`，`reason = "timed_not_applicable"`）；非 `timed_media` 绑定版本显式非 `timed` 选择同时提供 `timed` 返回 `invalid_request`（`field = "selection.timed"`，`reason = "field_not_allowed"`）。定时另存与导出共用流式逐帧抽取、同一源帧复用已编码 PNG 及单任务 512 MiB 原始解码预算（§8.61，超限 `timed_decode_budget_exceeded`）。
   - 选择解析在提交时完成并存入任务/交付（冻结的源版本不可变），Worker 重新核对源版本与解析结果。
 - **提交前预检**（任一失败不建任务、不写幂等结果）：来源资产不存在/已清除 `not_found`（已清除可带 `asset_purged`）；`trashed` `conflict`（`asset_not_active`）；`version_id` 不存在/不属于该资产 `not_found`；选择校验如上；`placement.path` 非法 `invalid_request`（`field = "placement.path"`，`reason = "invalid_placement_path"`），非根路径已被其他活跃资产占用 `conflict`（`reason = "placement_conflict"`，`details.current_asset_id`、`placement`）；`metadata` 仅允许 `title`、`summary`、`description`、`category`、`series`、`applicable_scenes`、`avoid_scenes`、`notes`、`tags`，出现 `relations`/`collections` 或其他只读/未知字段返回 `invalid_request`（`field`、`reason = "field_not_writable"`），类型/长度限制同 §8.11（`tags` 归一化与 trim 同 §7.1）；`delivery_id`/`delivery_item_index` 只出现一个返回 `invalid_request`（`missing_field`），交付不存在或对调用者不可见 `not_found`（可见性规则同 §8.39），交付状态非 `delivered` 返回 `conflict`（`details.reason = "delivery_not_delivered"`），下标越界 `invalid_request`（`field = "delivery_item_index"`，`reason = "out_of_range"`），该交付项记录的 `asset_id`/`version_id` 与本次绑定的来源资产/版本不一致返回 `invalid_request`（`field = "delivery_item_index"`，`reason = "delivery_item_mismatch"`）。
 - **结果与任务**：提交结果 `SaveAsSubmitResult { job_id, status: "queued" }`。任务 `kind = "save_as"`，管理员创建时 `owner = admin`、`library_visible = true`，数据会话创建时 `owner = session`、`library_visible = false`；`progress.total = 1`；任务结果 `JobView.result = {"save_as": SaveAsJobResult}`：
@@ -1587,6 +1603,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
   1. 重新核对来源资产仍 `active`（`trashed` → 任务失败 `job_failed` `details.reason = "asset_not_active"`；`purged`/不存在 → `details.reason = "asset_purged"`/`"not_found"`）、绑定版本仍存在；仅当 `bind_current = true` 且当前版本已变化时任务失败（`details.reason = "stale_version"`，附 `details.current = {asset_id, current_version_id, version}`）。显式历史版本 `bind_current = false` 不因换版失败。位置冲突在创建事务前复核（`placement_conflict`）。
   2. 按选择与源版本生成每帧独立 PNG 文件：每帧画布为 straight-alpha RGBA8、尺寸为未裁边显示尺寸 `U`（§9.3；`rotated`/`trim`/`source_size` 烘焙；空帧全透明）；PNG 无辅助块、同一输入与处理器版本字节确定。帧内像素 `pixel_sha256` 与 §9.3 一致。逐文件走现有 Blob 暂存、校验、原子重命名流程（§7.2），相同字节复用既有 Blob；`created_blob_count` 只计新写入的 Blob。技术事实按每个新文件的实际解码像素重新计算（`source_width`/`source_height` 等于 `U`，`has_alpha_channel = true`，`transparent_pixel_count`/`is_fully_opaque` 按像素；版本级技术事实取 `primary` 文件）。
   3. 构造新资产与新版本（`version_number = 1`，`origin = "import"`，`created_by` 为调用者）：
+     - timed 选择（阶段 5.2A）：Worker 按绑定源版本的不可变源 Blob 重新探测/重扫并重抽全部目标帧；生成 `asset_class = "frame_sequence"` 新资产，FrameMap `mode = "files"`，槽位 `f00`…（0 起始，全幅等于抽取画布尺寸），每帧一个无损 PNG FileRef（第 0 个 `primary` `frame-0000.png`，其余 `attachment` 顺序 ordinal，全部 `mime = "image/png"`、无辅助块确定性字节）；Sequence 名为 `"default"`，帧列表为全部新槽位，`fps = timing.fps`（默认采样率数值，可显式 12 等）、`loop` 按请求、可选 `pivot`；`derivation.selection` 记录 `scope = "timed"`、完整采样计划、逐帧目标时刻/实际源 PTS/源帧键/解码序/像素摘要/输出尺寸；`asset_derivations.processor_id = "shiori-save-as-timed"`、`version = "1"`，`params` 记录抽取器与工具实际版本。提供 `delivery_id`/`delivery_item_index` 时，提交核对交付清单为同一 timed 采样计划/目标槽位，Worker 从不可变源 Blob 重抽并逐帧核对源帧映射与像素摘要（不信任目标目录文件），不一致在提交返回 `invalid_request`（`field = "delivery_item_index"`，`reason = "delivery_timed_mismatch"`）或任务失败 `job_failed`（`details.reason = "delivery_verification_failed"`）。
      - 结果为静态单帧（`scope = "all"` 且源版本为 `static_image`）时：`asset_class = "static_image"`，FrameMap `mode = "single"`、唯一槽位 `f00`（完整图），无 Sequence；`file_refs` 仅一个 `primary` 文件，名称 `frame-0000.png`，`mime = "image/png"`。
      - 其余结果为 `asset_class = "frame_sequence"`，FrameMap `mode = "files"`：唯一选中帧键按首次出现顺序作为新槽位（保留源帧键；`scope = "sequence"` 为所选序列中首次出现的唯一帧键；`scope = "all"` 为全部原槽位顺序；`scope = "frames"` 为请求顺序）。每个槽位对应一个独立 PNG FileRef：第 0 个槽位使用 `role = "primary"`（ordinal 0），其余使用 `role = "attachment"`，ordinal 为 0 起始顺序分配（槽位 i ≥ 1 对应 attachment ordinal `i - 1`）；文件显示名 `frame-{i:04}.png`（i 为 0 起始槽位序号）。每帧 `rect = {x:0, y:0, width:U.width, height:U.height}`（等于对应文件尺寸），`empty` 沿用源帧的 `empty`，`pivot` 若源帧有则保留，`rotated`/`trim`/`source_size` 省略（已烘焙进 PNG）。FileRef 顺序为 `primary` 在前，其余按槽位顺序。
      - Sequence：`scope = "sequence"` 仅包含所选序列（名称、完整播放列表含重复/空帧、计时、循环、pivot 均继承，`default_sequence` 为该序列名）；`scope = "frames"` 仅包含名为 `"default"` 的序列（帧列表 = 请求 `frame_keys`，计时按解析后的 timing，`default_sequence = "default"`）；`scope = "all"` 保留源版本全部序列及其播放语义，`default_sequence` 沿用源版本规则。禁止空序列；空帧可被序列引用。
@@ -1594,8 +1611,10 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
   4. 元数据与来源：`metadata_revision = 1`，修订历史含修订 1 条目（source 为调用者来源：AI 会话 `ai`/`unreviewed`，人类会话 `human`/`accepted`，admin `admin`/`accepted`；`based_on_version_id = new_version_id`；`changes` 按固定字段顺序列出提供字段，可为空数组）。`metadata.fields` 只含提供的字段；`relations` 始终包含 `{kind: "derived_from", asset_id: source_asset_id}`（按关系排序规则保存；若源资产与调用者提供元数据无关，不重复）；`tags` 按 §7.1 归一化。`field_sources.relations` 记录调用者来源（同上规则）；未提供且非派生的字段无来源。写入 `asset_derivations`：`child_asset_id = new_asset_id`、`source_asset_id`、`source_version_id`（绑定的不可变版本）、`selection_json`（规范化选择：`scope`、解析后的 `sequence?`、`frame_keys?`（scope frames）、解析后的 `timing?`（scope sequence/frames；all 省略））、`processor_id = "shiori-save-as"`、`processor_version = "1"`、`params_json = {"format":"png"}`、可选 `source_delivery_id`/`source_delivery_item_index`、`created_at`。不修改源资产或其元数据/关系。
   5. 权威事务（全部或回滚）：创建 Asset、初始 Version/FileRef/技术事实/FrameMap/Sequence/summary、元数据修订 1/历史/字段来源、`derived_from` 关系、`asset_derivations`、任务条目结果、审计 `assets.save_as.commit`（资源 `asset:<new_asset_id>`，detail 含 `job_id`、`source_asset_id`、`source_version_id`、`version_id`、`selection`、`frame_count`、`file_count`、`created_blob_count`、`source_delivery_id?`/`source_delivery_item_index?`）、outbox（`derived.version_stats`、`derived.preview`、`derived.metadata_stats`）、事件 `asset.created`（含 `asset_id`、`version_id`、`asset_class`、`source_asset_id`、`source_version_id`）并递增 `index_generation`。事务提交前若位置被其他活跃资产占用则失败 `placement_conflict`。失败不创建资产/版本/关系，遗留孤立 Blob 由 GC 清理；重复/重试通过任务条目结果与 Blob 幂等只创建一次。
   - 提交审计 `assets.save_as`（资源 `asset:<source_asset_id>`，detail 含 `job_id`、`source_version_id`、`selection`、`placement`、`has_metadata`）；提交阶段记录幂等结果，重试同键同参返回同一 `job_id`（即使任务已终态）。
-  - 错误（提交阶段请求级）：`invalid_request`、`not_found`、`conflict`（`asset_not_active`/`placement_conflict`/`delivery_not_delivered`）、`capability_required`、`rate_limited`。任务失败：`job_failed`，`details` 含 `job_id` 与 `reason`（`stale_version`、`asset_not_active`、`asset_purged`、`not_found`、`placement_conflict`、`internal`）。
+  - 错误（提交阶段请求级）：`invalid_request`、`not_found`、`conflict`（`asset_not_active`/`placement_conflict`/`delivery_not_delivered`）、`capability_required`、`rate_limited`。任务失败：`job_failed`，`details` 含 `job_id` 与 `reason`（`stale_version`、`asset_not_active`、`asset_purged`、`not_found`、`placement_conflict`、`delivery_verification_failed`、`timed_plan_mismatch`、`tool_missing`、`no_video_track`、`invalid_timed_media`、`internal`）。
 - CLI：`shiori asset save-as --asset-id ID [--version-id VID] [--selection <JSON_OR_FILE>] [--placement PATH] [--metadata <JSON_OR_FILE>] [--delivery-id ID --delivery-item-index N] [--wait] [--idempotency-key KEY]`。桌面整理页与导出后入口可发起另存并展示来源关系/derivation。
+
+- **版本隔离（阶段 5.2B）**：定时另存始终从未变更的源版本/Blob 重抽并绑定 `derived_from`、`asset_derivations` 与逐帧映射；绑定交付清单时以源版本与清单摘要为真源而非目标目录文件；替换源视频/音频产生新版本后，新版本及其派生使用独立缓存/单元，旧版本显式读取保持可用但旧派生物不参与当前版本检索、预览缓存或相似结果。
 
 ### 8.41 人工审批：`approval.request`、`admin.approval.*` 与策略
 
@@ -1713,7 +1732,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
   - 写入顺序：在目标父目录内创建同文件系统暂存目录（如 `.shiori-backup-<backup_id>.tmp`）及同前缀伴随标记文件（`.shiori-backup-<backup_id>.stage`，由创建进程持有排他文件锁，内容为本实现写入的版本/操作/标识/时间），写入 `catalog.db`、`library.json`、`blobs/...`（逐文件校验并 fsync），最后写入规范化 `backup.json` 并 fsync；fsync 暂存目录后以原子不覆盖 rename 改名为 `destination`，提交权威记录后删除标记文件。暂存清理只删除名称严格匹配 `<prefix><uuid>.tmp`、带有效匹配标记且标记文件锁可取得（原进程已退出）的自有残留，不删除无标记、未知命名、其他进程活跃持锁或其他用户的同前缀目录；失败/崩溃遗留由下次重试或过期清理处理。不复制 `derived/`、`tmp/`、`backups/`、`core.lock`，也不包含库外运行时目录、令牌、会话密钥、provider 凭据或本机配置。
   - 写审计 `admin.backup.create`（资源 `backup:<backup_id>`，detail 含 `path`、`snapshot_sha256`、`blob_count`、`blob_bytes`、`library_schema_version`）。不写事件（备份不属于库内权威变更）；不修改当前库权威数据或索引代次（崩溃恢复用的临时待记账设置随后续权威事务清理）。
   - 失败/中断：暂存目录残留按上述标记/锁规则由重试/维护清理；目标不存在时重试重建；原子 rename 后若响应未发送，Core 在当前库临时保存待记账发布记录（幂等键/参数哈希、目标、内容哈希、伴随标记与 `BackupInfo` 结果），同幂等键同参重试时校验目标内容与标记确属本次发布后补写审计与幂等结果并清理标记；目标已存在但标记/内容身份不匹配（含用户预先存在的同名目标）返回 `conflict`/`backup_destination_exists`，不认领。
-- `admin.backup.verify`：参数 `{path}`；只读，不写审计或文件。`path` 必须为存在的目录（不存在 `not_found`；非目录/不可读 `invalid_request`，`field = "path"`，`reason = "not_directory"`/`"not_readable"`）。结果 `BackupVerifyResult { valid: bool, backup_id?, library_id?, library_schema_version?, snapshot_sha256?, blob_count?, issues: BackupIssue[] }`，`BackupIssue { code, detail? }`。校验：`backup.json` 存在、可解析、`schema = "shiori-backup-manifest-v1"`、字节为规范化 JSON（`manifest_not_canonical`）、字段类型与必填完整；`snapshot_sha256` 返回实际 `sha256(backup.json 字节)`；`catalog_sha256`/`library_meta_sha256` 与文件匹配；`library.json` 合法且 `library_id`/`schema_version` 与清单一致；清单 `blobs` 按 sha 升序、路径安全（`blobs/<aa>/<bb>/<sha256>`，无符号链接/额外路径）、文件存在且大小与 SHA-256 匹配、`counts` 与实际一致；以只读方式打开 `catalog.db` 做 `PRAGMA integrity_check` 与 `PRAGMA foreign_key_check`、确认 schema 版本不高于当前支持（高于则 `schema_newer_than_supported`），确认当前支持 schema 的核心表 `assets`/`asset_versions`/`version_file_refs` 存在（仅空 schema v1 备份可缺省），schema ≥ v15 时还须存在 `candidate_sets`/`candidate_items`/`job_history`，schema ≥ v16 时还须存在 `analysis_index_heads` 及 `analysis_providers.deployment`/`local_capabilities_json`/`shared_image_text_space`、`analysis_units.provider_pinned`、`analysis_usage.external`、`analysis_outbound_log.external`；schema ≥ v17 时还须存在 `asset_rights`（全部权利列）、`asset_rights_history`（含 `batch_id`）与 `access_rules`（全部范围/字段/集合列）；schema ≥ v18 时还须存在 `asset_classes`（全部列与 7 个必需类别行）、`content_profiles`（全部列）、`content_units`（全部列）与 `version_file_refs.relative_path`、`search_documents.content_json`，缺失/外键孤儿报 `catalog_integrity_failed`/`foreign_key_violation`/`reference_integrity_failed` 而非跳过；核对非 `purged` 资产引用 Blob 均在清单内且版本/文件引用一致。稳定 `issues[].code` 包括：`manifest_missing`、`manifest_unreadable`、`manifest_invalid_json`、`manifest_schema_unsupported`、`manifest_not_canonical`、`catalog_missing`、`catalog_sha256_mismatch`、`library_meta_missing`、`library_meta_sha256_mismatch`、`library_meta_mismatch`、`blob_missing`、`blob_size_mismatch`、`blob_sha256_mismatch`、`blob_list_mismatch`、`count_mismatch`、`catalog_integrity_failed`、`foreign_key_violation`、`schema_newer_than_supported`、`reference_integrity_failed`。`valid = true` 当且仅当 `issues` 为空；无法解析清单时 `backup_id` 等未知字段省略。验证不修改备份。
+- `admin.backup.verify`：参数 `{path}`；只读，不写审计或文件。`path` 必须为存在的目录（不存在 `not_found`；非目录/不可读 `invalid_request`，`field = "path"`，`reason = "not_directory"`/`"not_readable"`）。结果 `BackupVerifyResult { valid: bool, backup_id?, library_id?, library_schema_version?, snapshot_sha256?, blob_count?, issues: BackupIssue[] }`，`BackupIssue { code, detail? }`。校验：`backup.json` 存在、可解析、`schema = "shiori-backup-manifest-v1"`、字节为规范化 JSON（`manifest_not_canonical`）、字段类型与必填完整；`snapshot_sha256` 返回实际 `sha256(backup.json 字节)`；`catalog_sha256`/`library_meta_sha256` 与文件匹配；`library.json` 合法且 `library_id`/`schema_version` 与清单一致；清单 `blobs` 按 sha 升序、路径安全（`blobs/<aa>/<bb>/<sha256>`，无符号链接/额外路径）、文件存在且大小与 SHA-256 匹配、`counts` 与实际一致；以只读方式打开 `catalog.db` 做 `PRAGMA integrity_check` 与 `PRAGMA foreign_key_check`、确认 schema 版本不高于当前支持（高于则 `schema_newer_than_supported`），确认当前支持 schema 的核心表 `assets`/`asset_versions`/`version_file_refs` 存在（仅空 schema v1 备份可缺省），schema ≥ v15 时还须存在 `candidate_sets`/`candidate_items`/`job_history`，schema ≥ v16 时还须存在 `analysis_index_heads` 及 `analysis_providers.deployment`/`local_capabilities_json`/`shared_image_text_space`、`analysis_units.provider_pinned`、`analysis_usage.external`、`analysis_outbound_log.external`；schema ≥ v17 时还须存在 `asset_rights`（全部权利列）、`asset_rights_history`（含 `batch_id`）与 `access_rules`（全部范围/字段/集合列）；schema ≥ v18 时还须存在 `asset_classes`（全部列与 7 个必需类别行）、`content_profiles`（全部列）、`content_units`（全部列）与 `version_file_refs.relative_path`、`search_documents.content_json`；schema ≥ v19 时还须存在 `timed_tracks`（全部列）、`media_frames`（全部列）、`media_checkpoints`（全部列）与 `content_units.track_id`/`start_ms`/`end_ms`，缺失/外键孤儿报 `catalog_integrity_failed`/`foreign_key_violation`/`reference_integrity_failed` 而非跳过；核对非 `purged` 资产引用 Blob 均在清单内且版本/文件引用一致。稳定 `issues[].code` 包括：`manifest_missing`、`manifest_unreadable`、`manifest_invalid_json`、`manifest_schema_unsupported`、`manifest_not_canonical`、`catalog_missing`、`catalog_sha256_mismatch`、`library_meta_missing`、`library_meta_sha256_mismatch`、`library_meta_mismatch`、`blob_missing`、`blob_size_mismatch`、`blob_sha256_mismatch`、`blob_list_mismatch`、`count_mismatch`、`catalog_integrity_failed`、`foreign_key_violation`、`schema_newer_than_supported`、`reference_integrity_failed`。`valid = true` 当且仅当 `issues` 为空；无法解析清单时 `backup_id` 等未知字段省略。验证不修改备份。
 - `admin.backup.restore`：参数 `{backup_path, target_path, expected_snapshot_sha256?}`；结果 `RestoreResult`：
 
 ```ts
@@ -1740,7 +1759,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
     - 清空幂等记录表（`idempotency` 相关行），避免跨恢复重放旧响应；保留 `asset_rights`、`asset_rights_history` 与 `access_rules` 权威行及 `settings.access_generation`（不因恢复清空）。
     - 删除派生/搜索/分析运行数据与会话候选集：`derived_outputs`、`search_documents`、`search_documents_reconcile` 重建标记（置为 `true`）、`analysis_units`、`analysis_results`、`analysis_vectors`、`candidate_sets`/`candidate_items`（会话已撤销，候选集不再有效）、库内 `derived/` 全部内容、`tmp/`、`upload_sessions`/`upload_files` 及暂存文件、`import_drafts` 及草稿预览；保留权威内容（资产/版本/元数据/集合/关系/派生来源/交付/审批历史/导入根）、审计、事件、分析配置（settings/providers/policies）、用量与出域日志。清空未确认 outbox；删除暂存库内 `backups/` 旧备份内容并创建空的 `derived/`、`tmp/`、`backups/`。`derived_cleared = true`、`rebuild_required = true`。
     - 把恢复库中 `queued`/`running` 的任何任务（含导入、分析、导出、另存）标记为终态 `failed`，`error_json = {"code":"job_failed","message":"job interrupted by library restore","retryable":false,"details":{"job_id":"…","reason":"library_restored"}}`、`finished_at = now`，其 pending `job_items` 标记失败；对应的 `export_deliveries` `queued`/`running` 记录标记 `failed`（`error_json` 同 `library_restored`，`failed_at = now`）。目标父目录内尚未发布的 `.shiori-export-*.tmp` 不由恢复操作删除。
-    - 清空恢复库内容派生表（`content_profiles`、`content_units`）与检索文档，并在 `settings` 标记搜索索引与派生重建（`search_documents_reconcile = true`；版本特征协调器按缺失派生输出重建；预览按 §5.4 按需/重建）；恢复后 `content.*` 查询按权威文件包懒重建 profile/units（`content.inspect/units/preview` 可用），索引重建会修复缺失内容派生并重建检索文档。递增恢复库 `index_generation`；写入恢复审计 `admin.backup.restore`（资源 `library:<library_id>`，detail 含 `backup_id`、`snapshot_sha256`、`blobs_verified`、`sessions_revoked`、`derived_cleared`、`rebuild_required`、`previous_schema_version`、`library_schema_version`）与事件 `library.restored {library_id, backup_id, snapshot_sha256}`。保留恢复库内原审计/事件与 `event_seq` 连续性。
+    - 清空恢复库内容派生表（`content_profiles`、`content_units`、`timed_tracks`、`media_frames`、`media_checkpoints`）与检索文档，并在 `settings` 标记搜索索引与派生重建（`search_documents_reconcile = true`；版本特征协调器按缺失派生输出重建；预览按 §5.4 按需/重建）；恢复后 `content.*` 查询按权威文件包懒重建 profile/units，`previews.timed`/`content.inspect` 按权威视频包懒重建轨道与帧表（`content.inspect/units/preview` 可用），索引重建会修复缺失内容派生并重建检索文档。递增恢复库 `index_generation`；写入恢复审计 `admin.backup.restore`（资源 `library:<library_id>`，detail 含 `backup_id`、`snapshot_sha256`、`blobs_verified`、`sessions_revoked`、`derived_cleared`、`rebuild_required`、`previous_schema_version`、`library_schema_version`）与事件 `library.restored {library_id, backup_id, snapshot_sha256}`。保留恢复库内原审计/事件与 `event_seq` 连续性。
     - `blobs_verified` 为实际校验通过的 Blob 数；`warnings` 为稳定可读警告（`backup contains purged assets`；恢复时迁移了 schema 则为 `library schema migrated from v{from} to v{to}`）。恢复不改变当前运行 Core 服务的库，也不自动切换；`target_path` 完成原子不覆盖 rename 后返回。
   - 失败/中断：暂存目录残留按本节标记/锁规则由重试/维护清理；目标不存在时重试重建；原子 rename 后若响应未发送，Core 在当前库临时保存待记账发布记录（幂等键/参数哈希、目标、内容哈希、标记与结果），重试同幂等键同参时先校验目标内容与伴随标记确属本次发布，再补写审计与幂等结果并清理标记；目标不存在时清理待记账记录后重建；目标已存在但标记/内容身份不匹配（含用户预先存在的同名目标）返回 `conflict`/`target_exists`，不认领。同幂等键同参成功重放返回原结果（幂等记录在当前库），即使目标随后存在；同键异参 `conflict`。
 - CLI：`shiori backup create --destination DIR [--idempotency-key KEY]`（兼容别名 `--dest`）、`shiori backup verify --path DIR`、`shiori backup restore --backup-path DIR --target-path DIR [--expected-snapshot-sha256 HEX] [--idempotency-key KEY]`（兼容别名 `--from`、`--to`、`--expected-sha256`）；输出 JSON 与稳定文本摘要，不打印备份无关秘密。
@@ -1750,8 +1769,8 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 仅 admin；写命令，支持幂等键与审计；参数 `RebuildIndexParams { scope?: "all" | "search" }`（默认 `"all"`，其他值 `invalid_request`，`field = "scope"`，`reason = "invalid_value"`）。若 `derived_paused = true` 返回 `conflict`（`details.reason = "derived_paused"`）；否则若 `index_paused = true` 返回 `conflict`（`details.reason = "index_paused"`），不清理任何数据。
 
 - 行为（事务内完成权威派生元数据清理与入队，文件删除在事务外/提交后执行并计入结果）：
-  - 两种 scope 都：清空 `search_documents`（删除全部词法/派生文档行）；清空 `derived_outputs`（version_stats/preview 等派生输出记录）；删除 outbox 中旧的派生任务（未确认与已确认的派生 outbox 行）；删除派生预览缓存文件与派生向量缓存文件；为每个 `active` 资产的当前版本各入队 `derived.version_stats` 与 `derived.preview` 重建任务；设置 `settings.search_documents_reconcile = "true"`（由后台搜索协调器重建搜索文档）；递增 `index_generation`。
-  - `scope = "all"` 额外清空 `analysis_units`、`analysis_results`、`analysis_vectors`（含库内派生向量存储），保留 `analysis_settings`、`analysis_providers`、`analysis_policies`、`analysis_usage`、`analysis_outbound_log`；`scope = "search"` 保留分析单元/结果/向量（仅重建搜索文档与派生输出/预览/特征）。
+- 两种 scope 都：清空 `search_documents`（删除全部词法/派生文档行）；清空 `derived_outputs`（version_stats/preview 等派生输出记录）；删除 outbox 中旧的派生任务（未确认与已确认的派生 outbox 行）；删除派生预览缓存文件与派生向量缓存文件（预览 `pv_*` 及媒体帧/波形/试听缓存文件计入 `removed_preview_files`，不触碰草稿预览 `dpv_*` 与源文件包/Blob）；为每个 `active` 资产的当前版本各入队 `derived.version_stats` 与 `derived.preview` 重建任务；设置 `settings.search_documents_reconcile = "true"`（由后台搜索协调器重建搜索文档）；递增 `index_generation`。
+  - `scope = "all"` 额外清空 `analysis_units`、`analysis_results`、`analysis_vectors`（含库内派生向量存储），保留 `analysis_settings`、`analysis_providers`、`analysis_policies`、`analysis_usage`、`analysis_outbound_log`；同时清理派生的时间媒体分析单元（`transcript_segment`/`ocr_frame` 内容单元，保留可重建的源侧载字幕 cue）、`media_index_state`、`media_checkpoints` 与 `media_frames`，由后台 `repair_missing_media_index` 为活跃时间媒体重新入队媒体索引并重建轨道帧、字幕/OCR/转写单元与向量；`scope = "search"` 保留分析单元/结果/向量与媒体索引状态（仅重建搜索文档与派生输出/预览/特征）。
   - 计数：`cleared_search_documents`、`cleared_derived_outputs`、`cleared_outbox_entries`、`removed_preview_files`、`cleared_analysis_units`、`cleared_analysis_results`、`cleared_analysis_vectors`（后三项 scope=search 时为 0）、`scheduled_version_stats`、`scheduled_previews`、`search_documents_reconcile: true`、`index_generation`（递增后的值）。
   - 实际重建由现有 worker/outbox 消费者与搜索协调器异步完成；`search_documents_reconcile` 清除由协调器完成。写审计 `admin.maintenance.rebuild_index`（资源 `maintenance:index`，detail 含 `scope` 与计数）。不清除上传会话、导入草稿、交付记录、审批或凭证；不修改资产/版本/元数据权威行。
 - 错误：`invalid_request`、`conflict`（`derived_paused`/`index_paused`）、`capability_required`、`unauthenticated`。
@@ -1811,7 +1830,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - CLI：`shiori job diagnose [--job-id ID] [--stale-after-seconds N] [--limit N]`。
 
 ```json
-{"protocol_version":"1","id":"r55","ok":true,"result":{"server":{"server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":17,"started_at":"2026-12-19T10:00:00Z","derived_paused":false,"index_paused":false,"index_generation":8},"queues":[{"kind":"export_assets","status":"running","count":1,"oldest_age_seconds":420}],"outbox":{"pending":0,"oldest_age_seconds":0},"reconcile":{"search_documents_reconcile":false},"registered_kinds":["analysis_batch","export_assets","import_commit","save_as"],"jobs_truncated":false,"jobs":[{"job_id":"018f4c2a-0000-7000-8000-0000000000ee","kind":"export_assets","status":"running","created_at":"2026-12-19T10:00:00Z","started_at":"2026-12-19T10:00:01Z","age_seconds":420,"stale":true,"attempts":1,"pending_items":1,"progress":{"completed":0,"total":2}}],"findings":[{"code":"stuck_running","count":1}]}}
+{"protocol_version":"1","id":"r55","ok":true,"result":{"server":{"server_version":"0.1.0","library_id":"018f4c2a-0000-7000-8000-0000000000ff","library_schema_version":20,"started_at":"2026-12-19T10:00:00Z","derived_paused":false,"index_paused":false,"index_generation":8},"queues":[{"kind":"export_assets","status":"running","count":1,"oldest_age_seconds":420}],"outbox":{"pending":0,"oldest_age_seconds":0},"reconcile":{"search_documents_reconcile":false},"registered_kinds":["analysis_batch","export_assets","import_commit","media_index","save_as"],"jobs_truncated":false,"jobs":[{"job_id":"018f4c2a-0000-7000-8000-0000000000ee","kind":"export_assets","status":"running","created_at":"2026-12-19T10:00:00Z","started_at":"2026-12-19T10:00:01Z","age_seconds":420,"stale":true,"attempts":1,"pending_items":1,"progress":{"completed":0,"total":2}}],"findings":[{"code":"stuck_running","count":1}]}}
 ```
 
 ### 8.45 回收站列表：`admin.trash.list`
@@ -1936,7 +1955,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `reference` | `FindSimilarReference` | 必须且只能提供一种形式：`asset_id`（可带 `version_id?`、`sequence_name?`、`frame_key?`）或 `candidate_set_id` + `index`（不得同时带资产/帧字段）；否则 `invalid_request`（`field = "reference"`，`reason = "invalid_reference"`） |
+| `reference` | `FindSimilarReference` | 必须且只能提供一种形式：`asset_id`（可带 `version_id?`、`sequence_name?`、`frame_key?`；时间媒体可带 `track_id?`、`time_ms?`）或 `candidate_set_id` + `index`（不得同时带资产/帧/轨道/时间字段）；否则 `invalid_request`（`field = "reference"`，`reason = "invalid_reference"`） |
 | `granularity` | `"asset" \| "frame"`? | 默认 `asset`；其他值 `invalid_request` |
 | `limit` | u32? | 默认 10，范围 1–50（越界 `invalid_request`，`field = "limit"`，`reason = "out_of_range"`） |
 | `filters` | `SearchFilters`? | 与 `assets.search` 相同的硬过滤，在 Top-K 之前应用 |
@@ -1947,9 +1966,10 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 - **参考解析**：
   - 资产形式：资产不存在或已清除 → `not_found`；回收站资产可显式引用其版本（按其当前/指定版本；捕获向量）；`version_id` 省略用当前版本，必须属于该资产；`sequence_name` 指定不存在的序列 → `not_found`（`reason = "sequence_not_found"`）；`frame_key` 指定不存在帧 → `not_found`，空帧 → `invalid_request`（`field = "reference.frame_key"`，`reason = "empty_frame"`）；省略 `frame_key` 时使用指定序列内非空帧（若提供序列）或该版本全部非空帧。参考帧列表只保留具有当前有效视觉向量的帧。
+  - 时间媒体形式（阶段 5.2B）：参考资产类别为 `timed_media` 时，省略的 `track_id` 取第一条视频轨；`frame_key` 指定媒体帧键（不存在的帧 `not_found`，`reason = "frame_missing"`）；`time_ms` 按显示区间映射到媒体帧并记录 `start_ms`/`end_ms`（超出轨道时长 `invalid_request`，`field = "reference.time_ms"`，`reason = "out_of_range"`；轨道 `duration_ms` 未知时以最后帧显示区间结束作为有效时长）；非时间媒体提供 `track_id`/`time_ms` 返回 `invalid_request`（`field = "reference.track_id"`/`"reference.time_ms"`，`reason = "unsupported_asset_class"`），不静默忽略；两者均省略时使用当前采样的故事板/OCR 帧；`sequence_name` 不支持（`invalid_request`，`field = "reference.sequence_name"`，`reason = "invalid_reference"`）。参考帧列表仅保留具有当前有效视觉向量的媒体帧；无视频轨/无探测帧/无有效向量返回 `conflict`（`reason = "visual_index_missing"` 或 `not_found` 的 `track_not_found`/`frame_missing`）。`SimilarReferenceInfo` 增加可选 `track_id?`、`time_ms?`、`start_ms?`、`end_ms?`。
   - 候选集形式：候选集访问/过期/项不存在规则同 §8.47；候选项状态 `missing`/`frame_missing`/`sequence_missing` → `not_found`（对应原因）；`unauthorized` → `out_of_scope`（`reason = "candidate_unauthorized"`）；`valid`/`version_changed`/`trashed` 均使用捕获版本解析向量，并在结果 `reference` 中返回 `candidate_set_id`、`candidate_index`、`candidate_state`、`state_reason?` 与 `hint?`。
   - 视觉提供方/索引：当前无生效视觉提供方（未配置、禁用或提供方缺失）→ `conflict`（`reason = "visual_provider_unavailable"`，附 `hint`）；提供方存在但参考版本没有任何当前有效视觉向量（身份/摘要/维度匹配当前提供方）→ `conflict`（`reason = "visual_index_missing"`，附 `hint`、`asset_id`、`version_id`）。
-- **检索与排序**：只考虑活跃资产的当前版本；先应用会话范围、生命周期与显式过滤。候选资产的视觉向量与参考帧向量逐对计算余弦相似度（需大于 `0.05`）；维度不匹配的对跳过并在 `retrieval.notes` 说明。资产级对每个候选资产取所有参考帧与候选帧对的最大相似度，记录达到该值的参考帧与候选帧，按相似度降序、`asset_id` 升序、候选帧键升序确定性 tiebreak；帧级对候选非空帧逐一取最大相似度，按相似度降序、`asset_id`、`frame_key` 升序 tiebreak。资产级在分页前合并近似副本（复用 §8.14 的 `near_duplicate` 条件，但主文件 Blob 相同的资产之间不合并，使 `include_identical_sources` 可观察），保留排名最高者并附加 `kind = "derived", field = "near_duplicates"` 合并原因。
+- **检索与排序**：只考虑活跃资产的当前版本；先应用会话范围、生命周期与显式过滤。候选资产的视觉向量（含时间媒体采样帧向量）与参考帧向量逐对计算余弦相似度（需大于 `0.05`）；时间媒体目标帧返回 `timed_match`（`hit_basis = "similar"`，包含 `track_id`、`track_kind = "video"`、`start_ms`/`end_ms`、`frame_key`、`source_pts_ticks`、`time_base`、`similarity`）并在理由中给出时间定位；帧级对时间媒体媒体帧逐帧比较并返回帧级卡片；资产级在时间媒体上按候选资产取最佳帧。维度不匹配的对跳过并在 `retrieval.notes` 说明。资产级对每个候选资产取所有参考帧与候选帧对的最大相似度，记录达到该值的参考帧与候选帧，按相似度降序、`asset_id` 升序、候选帧键升序确定性 tiebreak；帧级对候选非空帧逐一取最大相似度，按相似度降序、`asset_id`、`frame_key` 升序 tiebreak。资产级在分页前合并近似副本（复用 §8.14 的 `near_duplicate` 条件，但主文件 Blob 相同的资产之间不合并，使 `include_identical_sources` 可观察），保留排名最高者并附加 `kind = "derived", field = "near_duplicates"` 合并原因。
 - **结果** `FindSimilarResult`：`reference: SimilarReferenceInfo`（`asset_id`、`version_id`、`frames[]`、`frame_key?`、`sequence?`、`candidate_set_id?`、`candidate_index?`、`candidate_state?`、`state_reason?`、`hint?`）、`items: SearchCard[]`、`index_generation`、`retrieval: RetrievalInfo`（`modes_used` 包含 `visual_vector`，帧级含 `frame_index`；`coverage` 同搜索，含 `visual_vector_indexed`；`notes` 诚实说明只使用视觉向量、同源排除数量、维度不匹配与派生暂停等）、`has_more`、`next_cursor?`、`truncated`、`truncation_reasons`、`suggestions`。每张卡片的 `reasons` 至少包含一条 `kind = "similar"`、`field = "visual_similarity"` 的理由（`detail` 含参考资产、版本、帧与相似度），并带可选 `similar_reference: {reference_asset_id, reference_version_id, reference_frame_key?, reference_sequence?, similarity}`；其余字段、编号预览/内联预览与处理状态复用 `assets.search` 的卡片构造规则。
 - 分页游标载荷绑定本库、参考形式参数、`filters`、`granularity`、`limit`、`exclude_same_asset`、`include_identical_sources` 与偏移并带校验和；篡改、参数不匹配或偏移越界返回 `invalid_cursor`。
 - 错误：`invalid_request`、`not_found`、`out_of_scope`、`conflict`（`visual_provider_unavailable`/`visual_index_missing`/`search_snapshot_changed`）、`unauthenticated`。
@@ -1971,7 +1991,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | `cancelled` | 幂等返回当前状态与已持久化输出摘要 | `cancel_outcome = already_cancelled`，`cancelled = true`，`status = cancelled` |
 | `succeeded`/`partial`/`failed` | 不改变任务状态、结果或已发布输出，仅在结果摘要中返回已发布输出 | `cancel_outcome = already_terminal`，`cancelled = false`，`previous_status = status`，`published_outputs` 为摘要 |
 
-- `PublishedJobOutput { kind, id, status, summary }`：`export_assets` 成功交付给出 `kind = "delivery"`、`id = delivery_id`、`status = "delivered"` 与目标路径/输出数/清单摘要（`aborted` 的失败交付不列出）；`save_as` 成功给出 `kind = "asset"`（新资产 ID、版本/来源摘要）；`import_commit` 列出成功项对应的 `kind = "asset"`（`id = asset_id`，摘要含 source/index）；`analysis_batch` 给出 `kind = "analysis_results"`、`id = job_id` 与成功/失败/总数摘要。
+- `PublishedJobOutput { kind, id, status, summary }`：`export_assets` 成功交付给出 `kind = "delivery"`、`id = delivery_id`、`status = "delivered"` 与目标路径/输出数/清单摘要（`aborted` 的失败交付不列出）；`save_as` 成功给出 `kind = "asset"`（新资产 ID、版本/来源摘要）；`import_commit` 列出成功项对应的 `kind = "asset"`（`id = asset_id`，摘要含 source/index）；`analysis_batch` 给出 `kind = "analysis_results"`、`id = job_id` 与成功/失败/总数摘要；`media_index` 给出 `kind = "media_index"`、`id = asset_id`、`status = result.status` 与 version/stage 摘要（资产不可读时不列出）。
 - `JobCancelResult` 其他字段：`kind` 为任务类型；`cancelled` 表示任务是否已处于 `cancelled`；`message` 为可读说明；`reason?` 在本次生效或既有取消原因存在时给出。
 - **分析任务协作取消**：取消请求阻止保存点后新派发该任务的 queued `analysis_units`（置 `skipped`，`error_json` 原因 `job_cancelled`），在途 `running` 调用允许完成并正常结算费用、用量与出域日志；待处理项在取消后按 `failed`/`job_cancelled` 结果收尾。若取消请求发生时仍有未启动/待处理工作，任务最终以 `cancelled` 收尾并写入 `AnalysisBatchJobResult` 结果摘要；若全部工作已完成则按既有终态收尾，不覆盖已发布结果。
 - **任务历史** `job_history`：只追加表 `job_history(seq, job_id, at, kind, detail_json)`，`jobs.get` 的 `JobView.history` 按 `seq` 升序返回 `JobHistoryEntry { seq, at, kind, detail }`。记录事件：创建入队 `queued`（detail 含 total）；worker/调度器开始执行 `started`（含 attempt）；失败重试 `retry`（含 attempt、error_code、reason；重启中断恢复把 running 重置为 queued 时同样记录 `retry`，reason = `interrupted`）；终态 `succeeded`/`partial`/`failed`（含 status、completed、total 与可选 error_code/reason）；取消请求 `cancel_requested`（含 reason、pending_items）；取消完成 `cancelled`（含 reason）；库恢复把未完成任务标为失败时记录 `failed`（reason = `library_restored`）。对已取消任务的重复取消不追加历史；终态任务取消不追加历史。`jobs.list` 的 `JobSummary` 字段保持不变（不含 `history`/`result`/`error`）。
@@ -1990,20 +2010,20 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `providers` | `AnalysisProviderCapabilityView[]` | 按 `provider_id` 升序；每项 `{provider_id, kind, endpoint, model, model_version, enabled, deployment, local_capabilities, shared_image_text_space, capabilities, tasks}` |
-| `providers[].tasks` | `AnalysisProviderTaskCapability[]` | 该提供方声明的可配置任务（四类策略任务及可选 `multimodal_rerank`）；每项 `{task_kind, locality:"local"\|"external", requires_outbound:bool, space_id?:string, dimensions:u32[], dimension_consistent:bool}` |
-| `active_heads` | `IndexHeadView[]` | 已有索引头任务的活跃/上一代视图（§8.53） |
-| `tasks` | `AnalysisActiveTaskView[]` | 固定顺序 `semantic_analysis`、`text_embedding`、`visual_embedding`、`ocr`；每项 `{task_kind, head?:IndexHeadView, active_provider_id?, active_model?, active_model_version?, active_space_id?, active_head_generation?, provider_state, local, requires_outbound}` |
+| `providers[].tasks` | `AnalysisProviderTaskCapability[]` | 该提供方声明的可配置任务（五类策略任务 `semantic_analysis`/`text_embedding`/`visual_embedding`/`ocr`/`transcription` 及可选 `multimodal_rerank`）；每项 `{task_kind, locality:"local"\|"external", requires_outbound:bool, space_id?:string, dimensions:u32[], dimension_consistent:bool}` |
+| `active_heads` | `IndexHeadView[]` | 已有索引头任务的活跃/上一代视图（§8.53；仅 `text_embedding`/`visual_embedding` 可产生索引头） |
+| `tasks` | `AnalysisActiveTaskView[]` | 固定顺序 `semantic_analysis`、`text_embedding`、`visual_embedding`、`ocr`、`transcription`；每项 `{task_kind, head?:IndexHeadView, active_provider_id?, active_model?, active_model_version?, active_space_id?, active_head_generation?, provider_state, local, requires_outbound}` |
 | `summary` | `AnalysisCapabilitiesSummary` | `{total_active, semantic_indexed, text_vector_indexed, visual_vector_indexed, task_coverage:[{task_kind, covered_assets, partial_assets, waiting_assets, failed_assets, pending_assets, total_active}]}` |
 
-- `providers[].tasks` 仅列出提供方声明能力中的任务；`space_id` 按 §7.6 确定性派生，`dimensions` 为该提供方身份/任务下已存向量的不同维度升序列表（无向量为 `[]`，`dimension_consistent` 当且仅当维度数 ≤ 1；语义/OCR 无向量时为 `[]`/`true`；`multimodal_rerank` 无独立空间，`space_id` 省略、维度为空、局部性跟随 `visual_embedding`）。`requires_outbound = !local`。
-- `active_provider_id`/`active_model`/`active_model_version` 为当前生效（活跃索引头，否则策略解析）且就绪的提供方身份，缺失时省略；`active_space_id` 与 `active_head_generation` 在存在活跃索引头时保留索引头空间/代次（即使提供方当前不可用），否则仅当生效提供方就绪时给出派生 `space_id`。`provider_state` 取 `ready`/`missing`/`disabled`/`identity_mismatch`。
+- `providers[].tasks` 仅列出提供方声明能力中的任务；`space_id` 按 §7.6 确定性派生，`dimensions` 为该提供方身份/任务下已存向量的不同维度升序列表（无向量为 `[]`，`dimension_consistent` 当且仅当维度数 ≤ 1；语义/OCR 无向量时为 `[]`/`true`；`multimodal_rerank` 无独立空间，`space_id` 省略、维度为空、局部性跟随 `visual_embedding`；`transcription` 只产生结果/内容单元而不写入向量空间，省略 `space_id`、`dimensions = []`、`dimension_consistent = true`）。`requires_outbound = !local`。
+- `active_provider_id`/`active_model`/`active_model_version` 为当前生效（活跃索引头，否则策略解析）且就绪的提供方身份，缺失时省略；`active_space_id` 与 `active_head_generation` 在存在活跃索引头时保留索引头空间/代次（即使提供方当前不可用），否则仅当生效提供方就绪时给出派生 `space_id`；`transcription` 无向量空间，`active_space_id` 省略。`provider_state` 取 `ready`/`missing`/`disabled`/`identity_mismatch`。
 - `summary` 复用 `analysis.coverage` 的覆盖口径：`total_active` 为全库活跃资产数，`semantic_indexed` 为存在当前有效语义建议（含部分覆盖）的活跃资产数，`text_vector_indexed`/`visual_vector_indexed` 与检索 `retrieval.coverage` 口径一致，`task_coverage` 对应覆盖率任务统计。
 - 失败：`unauthenticated`、`capability_required`（data 通道）。
 
 ### 8.52 切换预演与提交：`admin.analysis.switch.preview` / `submit`
 
 - 通道：仅 admin；`preview` 只读（忽略幂等键，不写库、不发起 provider 调用）；`submit` 为写命令，支持幂等键与审计。
-- 参数 `AnalysisSwitchParams { targets:[{task_kind, provider_id}], asset_ids?:[uuid], asset_class?:"static_image"|"frame_sequence", collection_id?:uuid, retry_failed?:bool }`：`targets` 长度 1–4，`task_kind` 必须是 `semantic_analysis`/`text_embedding`/`visual_embedding`/`ocr` 且不重复；`asset_ids`、`asset_class` 与 `collection_id` 互斥（同时提供两个及以上返回 `invalid_request`，`field = "asset_class"`，`reason = "conflict"`）；三者均省略表示全库活跃资产；`asset_ids` 不存在/非活跃/非法 ID 列在 `excluded`；目标 `provider_id` 必须存在，否则 `not_found`（`details.reason = "provider_missing"`、`details.provider_id`）。提供方禁用或缺少目标任务能力时仍可预演/提交，但单元计入 `restricted_units` 并以 `wait_reason = "provider_disabled"` 留在队列。
+- 参数 `AnalysisSwitchParams { targets:[{task_kind, provider_id}], asset_ids?:[uuid], asset_class?:"static_image"|"frame_sequence", collection_id?:uuid, retry_failed?:bool }`：`targets` 长度 1–4；`task_kind` 必须是 `text_embedding` 或 `visual_embedding` 且不重复（其他可配置任务返回 `invalid_request`，`field = "task_kind"`，`reason = "unsupported_task"`；未知/非法任务 `reason = "invalid_value"`）；`asset_ids`、`asset_class` 与 `collection_id` 互斥（同时提供两个及以上返回 `invalid_request`，`field = "asset_class"`，`reason = "conflict"`）；三者均省略表示全库活跃资产；`asset_ids` 不存在/非活跃/非法 ID 列在 `excluded`；目标 `provider_id` 必须存在，否则 `not_found`（`details.reason = "provider_missing"`、`details.provider_id`）。提供方禁用或缺少目标任务能力时仍可预演/提交，但单元计入 `restricted_units` 并以 `wait_reason = "provider_disabled"` 留在队列。
 - 每个目标使用目标提供方当前配置的模型/版本身份（不读取或修改活跃索引头）生成固定（pinned）工作单元：`provider_pinned = 1`，`provider_id`/`model`/`model_version` 写入目标身份，`visual_embedding`/`ocr` 输入摘要按目标身份计算；文本摘要不含提供方身份但结果/向量键保留身份。单元选择、可复用、受限、预计费用、`wait_reason` 与 `excluded` 语义同普通批次预演（§8.22），只是按目标身份判定可复用与固定目标；计算外部/本地调用数时按目标提供方对应任务的局部性划分（本地目标 `external_calls = 0`、`local_calls = pending_units`，外部目标相反；受限单元不计预计调用）。
 - `preview` 结果 `AnalysisSwitchPreviewResult { targets: AnalysisSwitchTargetPreview[], summary: AnalysisSwitchSummary }`：
   - `AnalysisSwitchTargetPreview`：`{task_kind, provider_id, model, model_version, space_id, current_generation?, eligible_assets, pending_units, reusable_units, restricted_units, estimated_calls, estimated_cost_cents, external_calls, local_calls, wait_reason?, excluded}`。`current_generation` 为该任务当前活跃索引头代次（无索引头省略）；`estimated_calls = pending_units`；`estimated_cost_cents = pending_units * cost_cents_per_call`（受限或无可用提供方时为 0）。
@@ -2026,7 +2046,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 - 通道：仅 admin；写命令，支持幂等键、审计与事件 `analysis.index_head_changed`。
 - `admin.analysis.switch.activate` 参数 `AnalysisSwitchActivateParams { task_kind, provider_id, expected_generation?:u32, allow_partial?:bool }`（`allow_partial` 默认 `false`）：
-  - 校验任务为四类可配置任务；`provider_id` 必须存在（`not_found`，`reason = "provider_missing"`）、启用（`conflict`，`reason = "provider_disabled"`）且声明该任务能力（`conflict`，`reason = "provider_capability_missing"`）。
+- 校验任务为 `text_embedding` 或 `visual_embedding`（其他可配置任务返回 `invalid_request`，`reason = "unsupported_task"`；未知/非法任务 `reason = "invalid_value"`）；`provider_id` 必须存在（`not_found`，`reason = "provider_missing"`）、启用（`conflict`，`reason = "provider_disabled"`）且声明该任务能力（`conflict`，`reason = "provider_capability_missing"`）。
   - 若 `expected_generation` 提供且不等于当前活跃索引头代次（无索引头视为 `null`）返回 `conflict`（`reason = "stale_generation"`，`details.current_generation`，无头时为 `null`）。
   - 若当前活跃索引头已经是同一提供方/模型/版本/空间，返回当前 `IndexHeadView`（不递增代次、不追加事件/审计；仍记录幂等键）。
   - `allow_partial = false` 时：若存在针对该目标身份且未终态（`queued`/`running`）的切换构建任务，或该目标空间的覆盖率不完整（`covered_assets < applicable_assets`），返回 `conflict`（`reason = "switch_build_incomplete"`，`details.coverage` 为 `{total_active, applicable_assets, covered_assets, partial_assets, pending_assets}`，存在活跃构建任务时附 `details.job_id`）。`allow_partial = true` 允许提前激活。
@@ -2048,8 +2068,8 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 - 通道：仅 admin；只读，忽略幂等键。
 - 参数 `AnalysisIndexStatusParams { task_kind?: TaskKind }`；非法/未知任务为 `invalid_request`。提供 `task_kind` 时只返回该任务的 `heads` 项与包含该任务的空间。
 - 结果 `AnalysisIndexStatusResult { heads: IndexHeadStatusView[], spaces: IndexSpaceView[], usage_today: IndexUsageToday }`：
-  - `IndexHeadStatusView`：`{task_kind, head?:IndexHeadView, build_job?:IndexBuildJobView, coverage?:IndexSpaceCoverage, previous_coverage?:IndexSpaceCoverage}`。按固定任务顺序输出四类任务（或过滤后的任务）；`head` 为该任务活跃索引头（无则省略）；`build_job` 为匹配活跃索引头目标身份的最新切换构建任务 `{job_id, status, progress:{completed,total}, provider_id, model, model_version, space_id}`（无则省略）；`coverage` 为活跃索引头空间的覆盖率，`previous_coverage` 为上一代索引头空间的覆盖率（均 `{total_active, applicable_assets, covered_assets, partial_assets, pending_assets}`；无对应索引头时省略）。
-  - `IndexSpaceView`：`{space_id, provider_id, model, model_version, tasks:[TaskKind], shared_image_text_space, dimensions:u32[], dimension_consistent, active, previous, coverage:IndexSpaceTaskCoverage[], usage:IndexSpaceUsage}`。空间集合来自活跃/上一代索引头、已存 `analysis_vectors`/`analysis_results` 的不同提供方身份以及固定工作单元（`provider_pinned = 1`）的目标身份，按 `(space_id, provider_id, model, model_version)` 去重；共享图文空间在 `tasks` 中同时列出 `text_embedding` 与 `visual_embedding`；`coverage` 每项 `{task_kind, total_active, applicable_assets, covered_assets, partial_assets, pending_assets}`；`active` 表示当前生效配置（活跃索引头或策略解析）使用该空间，`previous` 表示它是某任务当前上一代索引头空间；`dimensions` 为已存向量维度升序去重，`dimension_consistent = dimensions.len() <= 1`。
+  - `IndexHeadStatusView`：`{task_kind, head?:IndexHeadView, build_job?:IndexBuildJobView, coverage?:IndexSpaceCoverage, previous_coverage?:IndexSpaceCoverage}`。按固定任务顺序输出五类可配置任务（或过滤后的任务；`transcription` 无索引头与空间覆盖）；`head` 为该任务活跃索引头（无则省略，仅 `text_embedding`/`visual_embedding` 可有）；`build_job` 为匹配活跃索引头目标身份的最新切换构建任务 `{job_id, status, progress:{completed,total}, provider_id, model, model_version, space_id}`（无则省略）；`coverage` 为活跃索引头空间的覆盖率，`previous_coverage` 为上一代索引头空间的覆盖率（均 `{total_active, applicable_assets, covered_assets, partial_assets, pending_assets}`；无对应索引头时省略）。
+  - `IndexSpaceView`：`{space_id, provider_id, model, model_version, tasks:[TaskKind], shared_image_text_space, dimensions:u32[], dimension_consistent, active, previous, coverage:IndexSpaceTaskCoverage[], usage:IndexSpaceUsage}`。空间集合来自活跃/上一代索引头、已存 `analysis_vectors`/`analysis_results`（排除不产生向量空间的 `transcription`）的不同提供方身份以及固定工作单元（`provider_pinned = 1`）的目标身份，按 `(space_id, provider_id, model, model_version)` 去重；共享图文空间在 `tasks` 中同时列出 `text_embedding` 与 `visual_embedding`；`coverage` 每项 `{task_kind, total_active, applicable_assets, covered_assets, partial_assets, pending_assets}`；`active` 表示当前生效配置（活跃索引头或策略解析）使用该空间，`previous` 表示它是某任务当前上一代索引头空间；`dimensions` 为已存向量维度升序去重，`dimension_consistent = dimensions.len() <= 1`。
   - `IndexSpaceUsage`：`{total_calls, succeeded_calls, failed_calls, unknown_calls, reserved_calls, cost_cents, external_calls, local_calls, external_cost_cents, local_cost_cents}`，为该空间身份（按提供方/模型/版本与其任务集合映射的 `task_kind`，`text_embedding` 含 `query_embedding`，`visual_embedding` 含 `query_embedding` 与 `multimodal_rerank`，共享空间取任务并集并去重）跨全部预算日的累计台账；`total_calls = succeeded_calls + failed_calls + unknown_calls`，`cost_cents` 为完成调用的费用合计，`external_calls`/`local_calls` 与对应费用按行 `external` 标志划分。
   - `IndexUsageToday { day, external_calls, external_spent_cents, local_calls, local_spent_cents }`：当前库本地预算日按完成调用（`succeeded`/`failed`/`unknown`）统计的外部/本地调用与费用合计。
 - 失败：`invalid_request`、`capability_required`、`unauthenticated`。
@@ -2209,7 +2229,8 @@ type ContentFormatsResult = {
   formats: {
     format_id: string;                  // png | aseprite_json | texture_packer_json | libgdx_atlas | spine_atlas |
                                         // godot_tres | unity_meta | plain_text | json_document | markdown |
-                                        // csv | tsv | srt | webvtt | ass | html | svg | pdf | zip | opaque
+                                        // csv | tsv | srt | webvtt | ass | html | svg | pdf | zip |
+                                        // mp4 | mov | webm | mkv | avi | ogg | wav | mp3 | flac | m4a | aac | opaque
     display_name: string;
     asset_class: AssetClass;            // 注册类别
     subtype?: string;
@@ -2228,9 +2249,9 @@ type ContentFormatsResult = {
 };
 ```
 
-工具可用性在调用时不持数据库锁探测并返回实际版本（`pdftotext`、`unzip`）；缺少工具不使格式不可发现，`available=false` 且对应资产 `parse_state = tool_missing`。
+工具可用性在调用时不持数据库锁探测并返回实际版本（`pdftotext`、`unzip`、`ffmpeg`、`ffprobe`）；缺少工具不使格式不可发现，`available=false` 且对应资产 `parse_state = tool_missing`。阶段 5.2A 起 `timed_media` 类别为 `supported`，登记 `mp4`/`mov`/`webm`/`mkv`/`avi`/`ogg`/`wav`/`mp3`/`flac`/`m4a`/`aac`，均列 `ffmpeg`/`ffprobe` 工具实际版本与限制。
 
-**`content.inspect`**：参数 `ContentInspectParams { asset_id, version_id?, include_units?: bool, units_limit?: u32 (1–200，默认 50), units_cursor?: string }`。结果：
+**`content.inspect`**：参数 `ContentInspectParams { asset_id, version_id?, include_units?: bool, units_limit?: u32 (1–200，默认 50), units_cursor?: string }`。结果（阶段 5.2B 扩展）：
 
 ```ts
 type ContentInspectResult = {
@@ -2240,8 +2261,11 @@ type ContentInspectResult = {
                                         // supported_versions、limitations、tools、preview_via?（帧资产为 "previews.get"）、message
   profile: ContentProfileView;          // format_id/format_version?/subtype?、parser_id/parser_version、parse_state、
                                         // preview_state、statistics(JSON 对象)、warnings[]、dependencies[]、tools[]、created_at/updated_at
-  units_summary: { total: u32; text_units: u32; kinds: { [kind: string]: u32 } };
+  units_summary: { total: u32; text_units: u32; kinds: { [kind: string]: u32 } }; // 时间媒体可含 subtitle_cue/transcript_segment/ocr_frame
+  tracks?: TimedTrackView[];             // 时间媒体探测轨道
+  timed_index?: MediaIndexStatusView;    // 时间媒体索引状态：version_id/asset_id/status/source_digest/job_id?/statistics/warnings/tools/updated_at/checkpoints[]
   units?: ContentUnitsPage;             // include_units=true 时按 units_limit/cursor 返回首页
+  tracks?: TimedTrackView[];            // 阶段 5.2A：timed_media 轨道列表；非 timed 省略
 };
 ```
 
@@ -2261,6 +2285,9 @@ type ContentUnitView = {
   text_preview?: string;                // 前 256 字符
   text_length: u32;                     // Unicode 标量数
   text_sha256?: string;                 // 完整单元文本摘要
+  track_id?: string;                    // 时间媒体轨道 ID（subtitle_cue/transcript_segment/ocr_frame）
+  start_ms?: u64;                       // 时间媒体单元起始毫秒
+  end_ms?: u64;                         // 时间媒体单元结束毫秒
 };
 ```
 
@@ -2276,20 +2303,21 @@ type ContentPreviewResult = {
   subtype?: string;
   parse_state: ContentParseState;
   preview_state: ContentPreviewState;
-  kind: "document_text" | "table" | "subtitles" | "archive_entries" | "unsupported";
+  kind: "document_text" | "table" | "subtitles" | "archive_entries" | "timed_timeline" | "unsupported";
   title?: string;
   text?: string;                        // 保留字段；当前摘要主要放在 blocks/sheets/cues/entries
   blocks?: { unit_id?: string; kind: string; locator: object; page?: u32; text: string }[];
   sheets?: { name: string; columns: u32; rows: string[][]; truncated: boolean }[];
   cues?: { unit_id?: string; locator: object; start_ms: u32; end_ms: u32; text: string }[];
   entries?: { path: string; directory: boolean; size_bytes: u64; compressed_size?: u64; compression?: string; text?: string }[];
+  timed?: ContentTimedTimeline;         // kind="timed_timeline" 时给出轨道/时长摘要与 preview_via="previews.timed"
   truncated: boolean;
   warnings: ContentWarning[];
   capability: ContentCapabilityView;
 };
 ```
 
-`unit_id` 指定时仅返回该单元（不存在 `not_found`）；`page` 过滤带 `locator.page` 的文档单元；`time_ms` 选择包含该时刻的 subtitle cue（`start_ms <= time_ms < end_ms`，零时长时相等）。帧资产/不支持格式返回 `kind = "unsupported"` 与能力信息（帧预览走 `previews.get`）；PDF 缺工具时 `kind = "document_text"`、空 `blocks`、`preview_state = tool_missing` 与 `tool_missing` 警告。输出总字符受 `max_chars` 约束并置 `truncated = true`，单块/单条摘录另有上限。
+`unit_id` 指定时仅返回该单元（不存在 `not_found`）；`page` 过滤带 `locator.page` 的文档单元；`time_ms` 选择包含该时刻的 subtitle cue（`start_ms <= time_ms < end_ms`，零时长时相等）。帧资产/不支持格式返回 `kind = "unsupported"` 与能力信息（帧预览走 `previews.get`）；`timed_media` 返回 `kind = "timed_timeline"`、`timed = { duration_ms?, tracks: TimedTrackView[], preview_via: "previews.timed", audition_via: "content.audition", timed_index?, unit_counts[] }`，不返回原始大媒体，工具缺失/探测失败仍返回能力与状态；省略 `unit_id`/`time_ms` 时仅返回时间线摘要，提供 `unit_id` 时校验该可见单元并返回其文本块（含 `unit_id`/`kind`/`locator`/`text`），提供 `time_ms` 时按单元 `start_ms <= time_ms < end_ms`（零时长相等）过滤并返回对应文本块，`limit`/`max_chars` 与 `truncated` 按通用规则生效；OCR 单元继续受 `ocr` 字段读取门控；PDF 缺工具时 `kind = "document_text"`、空 `blocks`、`preview_state = tool_missing` 与 `tool_missing` 警告。阶段 5.2A 不提供音频试听方法；`content.audition`（音频试听片段 manifest+缓存）明确留给阶段 5.2B。输出总字符受 `max_chars` 约束并置 `truncated = true`，单块/单条摘录另有上限。
 
 错误：`not_found`（不可见资产/版本/单元）、`invalid_request`（参数类型/范围、无效游标、`offset` 越界）、`rate_limited`（会话内容配额若有）、`capability_required`、`unauthenticated`。
 
@@ -2323,10 +2351,119 @@ type ContentPreviewResult = {
 
 - 文本/Markdown：`{kind: "paragraph"|"heading", index, level?(heading), line_start/line_end, byte_start/byte_end, char_start/char_end}`（解码后 UTF-8 字节偏移与 Unicode 标量偏移）；HTML/SVG：`{kind: "element"|"text_element", tag, index, depth?, id?, heading_level?, x?, y?}`。
 - 表格（CSV/TSV）：`{kind: "cell", sheet, row, column, row_number, column_number, cell}`（`sheet` 为 `default`，`cell` 为 `A1` 形式）。
-- 字幕（SRT/WebVTT/ASS）：`{kind: "cue", index, block_index?, start_ms, end_ms, timecode_start, timecode_end, identifier?, style?, actor?, layer?}`。
+- 字幕（SRT/WebVTT/ASS）：`{kind: "cue", index, block_index?, start_ms, end_ms, timecode_start, timecode_end, identifier?, style?, actor?, layer?}`；时间媒体侧载/内嵌字幕 cue 另含 `source: "sidecar"|"embedded"`、`format`、`track_id` 与可选 `relative_path`（侧载字幕直接写入定位符，便于精确定位文件）。
+- 时间媒体转写分段：`{kind: "transcript_segment", chunk_key, track_id, start_ms, end_ms, index, language?}`（文本为片段文本；`chunk_key = "{track_id}:{start_ms}-{end_ms}"`）。
+- 时间媒体画面 OCR：`{kind: "ocr_frame", frame_key, track_id, start_ms, end_ms, regions: [{text, region, confidence?}]}`（`unit_kind = "ocr_frame"`，文本为各区域换行拼接）。
 - PDF：`{kind: "page", page(1 起始), paragraph, extractor: "pdftotext", extractor_version}`（基于提取文本缓存，非源字节切片）。
 - 压缩包：`{kind: "entry", path, entry_index, directory}`。
 - 字段可省略（无值时不输出）；对象键按规范化 JSON 规则排序后存储；相同版本的解析重建得到相同定位符与 `unit_id`。
+
+### 8.61 时间媒体采样计划与定时预览：`previews.timed`
+
+阶段 5.2A 新增共享时间媒体采样模型与只读方法 `previews.timed`（data/admin，最低档位 `read_only`，忽略幂等键）。所有方法在读取前按独立访问控制校验资产可见性：隐藏/已清除资产统一 `not_found`；资产为 `trashed` 时按显式 ID 允许读取；`purged`/不存在/版本不属于资产统一 `not_found`；不持数据库锁执行 `ffprobe`/`ffmpeg`/渲染。
+
+**共享 DTO**：
+
+```ts
+type Rational = { num: u64; den: u64 }; // den > 0；响应/计划中按最简约分
+
+type TimedSamplingSpec = {
+  track_id?: string;            // 省略取第一条视频轨
+  start_ms: u64;                // 左闭
+  end_ms: u64;                  // 右开；必须 > start_ms
+  sample_rate_hz: Rational;     // 采样率（Hz），分子分母均 > 0
+  playback_fps?: Rational;      // 可选播放 FPS 提示（可省略）
+};
+
+type TimedPlanTarget = {
+  index: u32;                   // 0 起始目标序号
+  frame_key: string;            // 目标槽位键 s00…
+  target_time: Rational;        // 目标时刻（毫秒，最简有理数）
+  target_time_ms: number;       // 同一时刻的有限浮点表示
+};
+
+type TimedSamplingPlan = {
+  version_id: string;
+  track_id: string;             // 解析后的视频轨 ID（v0…）
+  time_base: Rational;          // 轨道秒/滴答
+  spec: TimedSamplingSpec;      // 规范化并填入 track_id 的规格
+  start_ms: u64; end_ms: u64;
+  target_count: u32;            // 1..=1024
+  targets: TimedPlanTarget[];
+  mapping_policy: "display_interval_clamp_edges";
+  extractor: { id: "shiori-ffmpeg-frame"; version: "1" };
+  tools: { id: string; version: string }[]; // 实际 ffmpeg/ffprobe 版本
+};
+
+type TimedTrackView = {
+  track_id: string;             // v0/a0/s0/d0… 按同类流顺序稳定分配
+  stream_index: u32;
+  kind: "video" | "audio" | "subtitle" | "data";
+  codec: string;
+  codec_tag?: string;
+  time_base: Rational;
+  start_pts: i64;
+  duration_pts?: i64;
+  duration_ms?: u64;            // 流时长缺失时回退容器时长并产生 warning
+  frame_rate?: Rational;
+  width?: u32; height?: u32;
+  sar?: Rational;               // 样本宽高比（仅记录，不重采样源像素）
+  rotation?: i32;               // 容器显示矩阵旋转（归一化 0/90/180/270；非四分之一圈按 0 并写 unsupported_rotation 警告；90 逆时针、270 顺时针，与 FFmpeg autorotate 一致）
+  display_width?: u32; display_height?: u32; // SAR 逻辑尺寸（旋转后交换）
+  language?: string;
+  metadata: object;
+};
+```
+
+**目标生成与帧映射（共享纯函数规则，预览/导出/另存一致）**：
+
+- 目标数为 `ceil((end_ms - start_ms) * sample_rate.num / (1000 * sample_rate.den))`，必须为 `1..=1024`；超过返回 `invalid_request`（`field = "timed.sample_rate_hz"`/对应请求字段，`reason = "timed_target_limit_exceeded"`，`max_targets = 1024`）。`start_ms >= end_ms` 返回 `invalid_request`（`reason = "out_of_range"`）；零分子/分母返回 `invalid_request`（`reason = "invalid_rational"`）。目标时刻 `T_i = start_ms + i * 1000 * den / num`（毫秒，`i = 0..target_count-1`，严格 `< end_ms`，左闭右开）；计算使用整数/有理数交叉相乘，不受浮点误差影响；响应同时给最简 `target_time` 与 `target_time_ms`。
+- 源帧来自 `ffprobe -show_frames` 输出顺序：每帧记录稳定 `frame_key = f{decode_index:04}`、`decode_index`（0 起始）、`source_pts_ticks`、可选时长与关键帧标记；显示顺序按 `(source_pts_ticks, decode_index)` 排序，帧显示区间为 `[pts_i - start_pts, pts_{i+1} - start_pts)`（最后一帧用时长或轨道/容器时长；无后续信息时延续到最后一个目标）。目标时刻按轨道 `time_base` 转换为滴答有理数，选择 `pts <= T < next_pts` 的源帧；早于首帧/晚于末帧夹取到首/末帧（`mapping_policy = "display_interval_clamp_edges"`）；VFR 与重复时间戳按显示区间映射，不按平均 FPS 猜测；多个目标映射同一源帧时各自保留独立目标槽位与 `frame_key`。目标时刻/时间基换算与源 PTS 比较使用受限整数算术，溢出返回稳定 `invalid_request`（目标时刻超界 `reason = "out_of_range"`，源帧时间戳异常 `reason = "invalid_timed_media"`）。
+- 显示几何：输出画布按容器旋转烘焙（90/270 交换宽高，180 翻转，90 为逆时针），SAR 仅记录并用于逻辑 `display_width/display_height`，不重采样源像素；预览与导出共用同一几何/旋转函数。像素摘要为旋转烘焙后的输出画布 RGBA8 摘要（按 §9.3 行主序 SHA-256）。
+
+**`previews.timed` 参数与结果**：
+
+```ts
+type PreviewsTimedParams = {
+  asset_id: string;
+  version_id?: string;
+  track_id?: string;
+  kind?: "filmstrip" | "contact_sheet"; // 默认 "filmstrip"
+  start_ms: u64;
+  end_ms: u64;
+  sample_rate_hz: Rational;
+  columns?: u32;                        // 仅 contact_sheet，1–16，默认 4；filmstrip 不允许
+  background?: "checkerboard" | "light" | "dark"; // 默认 checkerboard
+  inline?: boolean;                     // true 时结果附带 inline InlinePreview
+};
+
+type PreviewsTimedResult = {
+  preview: PreviewManifest;
+  inline?: InlinePreview;
+};
+```
+
+- `PreviewManifest` 兼容扩展：`processor = {id:"shiori-timed-preview", version:"1"}`，新增可选 `timed: {track_id, time_base, spec, plan, columns, mapping_policy, extractor, tools}`；每帧 `frame_key = s00…`、`label = index+1`、`time_ms`/`target_time`/`target_time_ms`、`source_pts_ticks`、`source_pts_time_base`、`source_frame_key`、`decode_index`、`pixel_sha256`（输出帧画布摘要）、`source_rect = {0,0,output_width,output_height}` 与 `preview_rect`（联络表/帧条单元）；旧 PNG 预览清单字段不变且兼容读取。预览 PNG 为带编号（1..N）的帧条/联络表，布局/底色/编号复用内置 `shiori-frame-preview` 布局规则；缓存键含版本/源 Blob/轨道几何、计划与映射、背景、列数、布局、处理器标识与工具实际版本；生成时写入 `derived/previews/<preview_id>.png` 与派生索引，`previews.read` 按 `preview_id` 读取缓存（`pv_`）；缓存缺失时按清单从不可变源重抽重建（派生暂停时返回 `conflict`）。
+- 抽取与预算：预览、定时导出与定时另存共用受控 FFmpeg 单次批量流式抽取，逐帧旋转/摘要/渲染后立即释放源帧 RGBA（同一源帧多目标复用已编码 PNG 或合成结果），不把全部源帧保留在内存；每个任务按唯一源帧累计原始解码字节受 512 MiB（`536,870,912` 字节）上限控制，超限在抽取前返回 `invalid_request`（`details.reason = "timed_decode_budget_exceeded"`，附 `max_bytes`、`required_bytes`、`unique_frames`）。多帧预览画布受 §8.16 多帧上限（最大边 32,768、总像素 64×1024×1024）约束，超限返回 `invalid_request`（`reason = "pixel_limit_exceeded"`）；默认 12×1080p 帧条可生成，单帧预览仍沿用严格单帧上限。`attached_pic` 封面流不参与视频轨分配或采样；`rotation` 仅接受归一化 0/90/180/270，其余角度按 0 并写 `unsupported_rotation` 警告。
+- 错误：隐藏/不存在/版本不属于资产 `not_found`；非法参数范围/轨道/类型 `invalid_request`（`field` 指向 `start_ms`/`end_ms`/`sample_rate_hz`/`track_id`/`kind`/`columns`，`reason` 如 `out_of_range`/`invalid_rational`/`timed_target_limit_exceeded`/`track_not_found`/`unsupported_preview_kind`/`timed_decode_budget_exceeded`/`pixel_limit_exceeded`）；未知轨道 `track_not_found`；无视频轨/指定非视频轨 `unsupported_type`（`details.reason = "no_video_track"`）；工具缺失 `unsupported_type`（`details.reason = "tool_missing"`, `tool` 为 `ffprobe` 或 `ffmpeg`，任一缺失均为 `tool_missing`）；媒体损坏 `invalid_request`（`details.reason = "invalid_timed_media"`）或帧抽取失败 `invalid_request`（`reason = "frame_extraction_failed"`）。
+
+阶段 5.2A 不实现音频试听（`content.audition`）、转写/字幕/OCR/时间片段向量检索和长任务检查点调度，均留待阶段 5.2B；`media_checkpoints` 与 `content_units` 的 `track_id`/`start_ms`/`end_ms` 列已就绪。
+
+### 8.62 受控试听：`content.audition`
+
+阶段 5.2B 新增只读方法（data/admin，最低档位 `read_only`，忽略幂等键）。参数 `ContentAuditionParams { asset_id, version_id?, track_id?, start_ms, end_ms?, duration_ms?, sample_rate_hz?: u32 (8000–48000，默认 16000), channels?: 1|2 (默认 1), inline?: bool (默认 true) }`：`end_ms` 与 `duration_ms` 二选一（同时提供须一致），省略时取轨道末尾与 30 秒上限的较小可用区间；`[start_ms, end_ms)` 必须位于音频轨时长内且长度 ≤ 30000 ms（超长 `invalid_request`，`field = "end_ms"`，`reason = "clip_too_long"`；越界 `reason = "out_of_range"`）。`track_id` 省略取第一条音频轨（无音频轨 `unsupported_type`，`reason = "no_audio_track"`；非时间媒体 `unsupported_type`，`reason = "unsupported_asset_class"`；轨道不存在 `invalid_request`，`reason = "track_not_found"`；`ffmpeg` 缺失 `unsupported_type`，`reason = "tool_missing"`）。隐藏/已清除资产统一 `not_found`。
+
+结果 `ContentAuditionResult { asset_id, version_id, track_id, format: "wav", sample_rate_hz, channels, start_ms, end_ms, duration_ms, mime: "audio/wav", byte_length, sha256, cache_key, processor: {id: "shiori-ffmpeg-audition", version: "1"}, tools: TimedToolRef[], data_base64? }`。受控 FFmpeg 在数据库锁外抽取 PCM s16le WAV（16 kHz 默认单声道），缓存键包含资产/版本、源 Blob 摘要、轨道身份/时间基、范围、采样参数、处理器与工具实际版本，缓存文件写入派生目录并在 `derived_outputs`（`output_kind = "audition"`）记录摘要/清单；缓存命中时同时校验缓存文件并补齐/更新 `derived_outputs`，文件缺失或损坏则重新抽取；`inline = false` 时仅返回摘要与 `cache_key`（后续可按相同请求复读缓存）。失败不留下半成品缓存；相同参数命中缓存返回一致 `sha256`/`cache_key`。
+
+```json
+{"protocol_version":"1","id":"r69","ok":true,"result":{"asset_id":"018f4c2a-0000-7000-8000-000000000001","version_id":"018f4c2a-0000-7000-8000-000000000002","track_id":"a0","format":"wav","sample_rate_hz":16000,"channels":1,"start_ms":0,"end_ms":1500,"duration_ms":1500,"mime":"audio/wav","byte_length":48044,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cache_key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","processor":{"id":"shiori-ffmpeg-audition","version":"1"},"tools":[{"id":"ffmpeg","version":"6.1"},{"id":"ffprobe","version":"6.1"}],"data_base64":"UklGR..."}}
+```
+
+### 8.63 媒体索引与字幕/转写/OCR 单元：`admin.media_index.submit`、`media_index` 任务与时间线
+
+- **后台任务 `media_index`**：`jobs.list`/`jobs.get` 增加 `kind = "media_index"`，结果 `JobResult::MediaIndex(MediaIndexJobResult { asset_id, version_id, status: "done"|"partial"|"failed"|"skipped", source_digest, tool_missing, stages: [{stage, status, units, frames, warnings}], statistics, warnings, checkpoints: MediaIndexCheckpointView[] })`。时间媒体导入或替换提交在权威事务内自动安排任务，重复提交/幂等复用活跃任务或同源 `done` 状态；后台 worker 为缺少 `media_index_state` 的活跃时间媒体补齐任务（恢复/重建后懒重建），不阻塞导入或查询。阶段为 `subtitles_sidecar`（`role = subtitle` 的 SRT/WebVTT/ASS 解析为 `subtitle_cue` 单元，`track_id = sub<ordinal>`，cue 定位符直接含 `relative_path`）、`subtitles_embedded`（FFmpeg 抽取内嵌字幕轨为 cue，`track_id = s<n>`）、`frames`（故事板帧采样优先关键帧：有 `keyframe` 帧时至多 `MAX_SAMPLE_FRAMES = 24` 内优先关键帧，再以均匀间隔帧补齐，无关键帧标记时回退均匀采样；抽取 PNG 缓存并更新 `media_frames.pixel_sha256`/`png_cache_key`/`sample_roles_json` 含 `storyboard`/`ocr`/`visual`，写入 `derived_outputs`）与 `audio_waveform`（30 秒窗口、64 桶峰值，`derived_outputs` `output_kind = "waveform"`）。每阶段/轨道/帧批写 `media_checkpoints`（`partial`/`done`/`failed`、`cursor_json` 含恢复摘要/下一位置/源摘要/工具版本，`output_digest`）；重启/重试核对源 Blob、工具版本与轨道身份后从检查点续跑；媒体帧派生行缺失时按不可变源重新探测帧。`jobs.cancel` 在阶段/批边界（含最后音频阶段与写终态前）协作取消，保留已完成检查点/派生，不写 `done` 状态；终态 `done` 仅在全部阶段完成且未取消时写入；取消/崩溃后重跑从检查点恢复且不会保留幽灵 `done`；`tool_missing` 记录告警并跳过工具阶段，侧载字幕与源读取/导出仍可用；阶段结果/检查点/告警可通过 `content.inspect.timed_index` 与 `content.preview.timed` 观察。`media_index_state` 记录 `pending`/`partial`/`done`/`failed`，`source_digest` 为源 Blob 摘要。
+- **`admin.media_index.submit`**：仅 admin；写命令，支持幂等键与审计（`admin.media_index.submit`）。参数 `MediaIndexSubmitParams { asset_id, version_id?, force?: bool }`（非时间媒体 `invalid_request`，`reason = "unsupported_asset_class"`；不存在/清除 `not_found`）。结果 `MediaIndexSubmitResult { job_id, asset_id, version_id, reused }`；已有同版本活跃任务或同源 `done`（且 `force = false`）时复用并返回 `reused = true`；`force = true` 在同一事务内处理活跃任务/检查点：若已有活跃任务则复用该任务（`queued` 时原子重置进度与载荷为强制重跑，`running` 时不再创建第二活跃任务），否则清理该版本检查点、帧采样摘要与媒体派生输出、置 `media_index_state = pending` 后入队，重跑各阶段并幂等覆盖单元；显式指定非当前版本时按该不可变版本重建其派生索引，不影响当前版本检索。
+- **字幕/转写/OCR 单元**：内容单元种类新增 `subtitle_cue`（`track_id`/`start_ms`/`end_ms`/cue 定位符/文本/来源）、`transcript_segment`（转写结果，`chunk_key = "{track_id}:{start_ms}-{end_ms}"`，provider 身份写入 `metadata_json`，仅当当前生效转写 provider 身份匹配时可见）与 `ocr_frame`（媒体帧 OCR，`track_id`/`start_ms`/`end_ms`/`frame_key`/`regions`，按当前 OCR provider 与 `ocr` 字段权限可见）；均随版本清理旧版派生，进入搜索文档重建并可由 `content.units`/`content.read_unit`/`content.preview` 读取。同版本/种类的字幕、转写与 OCR 单元按固定种类顺序、轨道、时间与规范化定位符局部确定性排序并派生稳定 `unit_id`/`order_index`；重跑或 `force` 不导致顺序/ID 膨胀，不同版本与单元种类互相隔离。时间媒体画面分析的单元/结果/向量键以 `(track_id, frame_key)` 组合标识（`"{track_id}:{frame_key}"`），OCR 定位符保留原始 `frame_key` 与 `track_id`，多视频轨互不串扰。转写任务响应校验严格（`segments[{start_ms,end_ms,text}]` 位于请求分块内、有序不重叠、文本/数量限额；可选 `language`；未知字段/越界/类型错误返回 `provider_invalid_schema`）。
 
 ## 9. 帧结构、样本与预览指纹
 
@@ -2562,6 +2699,24 @@ type ExportManifestItem = {
     parser_id: string;
     parser_version: string;
   };
+  timed_frames?: {                      // 阶段 5.2A 可选扩展；仅 timed_frames 导出给出
+    track_id: string;
+    time_base: Rational;
+    spec: TimedSamplingSpec;
+    plan: TimedSamplingPlan;            // §8.61
+    frames: [{
+      index: u32;                       // 目标采样序号 0 起始
+      frame_key: string;                // 目标槽位键 s00…
+      target_time: Rational;            // 目标时刻（毫秒有理数）
+      target_time_ms: number;
+      source_pts_ticks: i64;            // 实际映射源帧 PTS
+      source_pts_time_base: Rational;
+      decode_index: u32;
+      source_frame_key: string;
+      display_size: Size;               // 输出 PNG 画布尺寸（旋转已烘焙）
+      pixel_sha256: string;             // 输出帧像素摘要
+    }];
+  };
   source_files: [{
     role: FileRole;
     ordinal?: u32;                      // 0 时省略，语义同 §9.1
@@ -2610,7 +2765,7 @@ type ExportManifestItem = {
     }];                                  // 与 frames 一一对应，按 position 排列
   }];                                   // 完整 Sequence 列表，按版本定义顺序
   processor: {
-    id: string;                         // 全 PNG 为 shiori-export-frames；非 PNG 源包为 shiori-export-package
+    id: string;                         // 全 PNG 为 shiori-export-frames；非 PNG 源包为 shiori-export-package；timed_frames 为 shiori-export-timed
     version: string;
     params: object;                     // 归一化处理参数；不含凭证与绝对导出目标路径
     tools?: [{ id: string; version: string }]; // 实际使用的外部工具；按 id、version 排序去重
@@ -2629,12 +2784,13 @@ type ExportManifestItem = {
 };
 ```
 
-- **来源与顺序**：`source_files` 完整列出该版本的全部 FileRef，顺序与版本 `file_refs` 一致（`primary` 在前，其余按请求顺序），`ordinal` 为 0 时省略；多文件导出按 `source_file` 与 `ordinal` 区分来源文件。`frame_map.frames` 与 `sequences` 完整反映导出时的不可变版本结构，不因导出规格省略空槽、重复帧键或非目标序列；`frame_map.frames[].index` 必须为连续的 `0..n-1`，`key` 唯一，`source_file`/`source_file_ordinal` 必须指向 `source_files` 中的文件。
+- **来源与类别**：`source.asset_class` 记录该导出项所绑定版本的实际资产类别（`static_image`/`frame_sequence`/`timed_media`/`document`/`bundle`/`opaque`）；`frames`、`source_files` 与 `timed_frames` 三种模式语义一致，并随历史版本按其自身内容格式确定，不因资产当前版本换类而改变。旧 5.1 文档/压缩包/不透明源包的 `source_files` 清单相应记录 `document`/`bundle`/`opaque`。`source_files` 完整列出该版本的全部 FileRef，顺序与版本 `file_refs` 一致（`primary` 在前，其余按请求顺序），`ordinal` 为 0 时省略；多文件导出按 `source_file` 与 `ordinal` 区分来源文件。`frame_map.frames` 与 `sequences` 完整反映导出时的不可变版本结构，不因导出规格省略空槽、重复帧键或非目标序列；`frame_map.frames[].index` 必须为连续的 `0..n-1`，`key` 唯一，`source_file`/`source_file_ordinal` 必须指向 `source_files` 中的文件。
 - **帧几何与摘要**：`source_rect`、`rotated`、`trim`、`source_size`、`pivot`、`empty` 与 §9.1/§9.3 语义一致；`display_size` 为未裁边显示尺寸 `U`（`source_size` 优先，否则按 `rotated` 处理后的 `source_rect` 尺寸）；`pixel_sha256` 按 §9.3 的帧画布规则计算。`frames[].fingerprint` 使用 §9.3 指纹公式且序列字段为 `-`（与 `frame` 预览一致）；`sequences[].playback[].fingerprint` 使用该序列名称、完整播放列表、计时与循环计算（与对应 `contact_sheet`/`filmstrip` 预览的该帧指纹一致）。
 - **播放语义**：`sequences[].frames` 为完整播放顺序，包含重复帧和空帧；`fps` 与 `frame_durations_ms` 必须且只能提供其一。`playback` 与 `frames` 一一对应：`position` 为连续 `0..len-1`；FPS 序列 `duration_ms = 1000.0/fps`、`time_ms = position * 1000.0/fps`；逐帧时长序列 `duration_ms = frame_durations_ms[position]`、`time_ms` 为此前位置时长之和。空帧保留在序列中并占用相同时长。
 - **处理器与参数**：`processor.id`、`processor.version` 为非空字符串；`params` 为规范化 JSON 对象（对象键按字母序、无多余空白、UTF-8），记录可复现的处理规格且不得包含凭证、绝对导出目标路径或环境路径；处理器调用外部工具时 `tools` 记录实际使用的工具标识与版本。Worker 返回的候选清单、处理器信息和产物必须经 Core 按任务输入与权威版本快照核对后由 Core 确定最终清单；Worker 提供的清单不是权威来源。
 - **输出文件**：`outputs` 按 `index` 连续 `0..m-1` 排列，表示实际交付的文件；`path` 相对清单目录，规则同导入 `source`（`/` 分隔、禁止绝对路径/`..`/盘符/NUL，规范化后位于清单目录内），同一清单内所有 `path` 必须唯一。`size_bytes` 与 `sha256` 是该文件实际字节的大小与哈希；直接复制的文件与 `source_files[].blob_sha256` 一致，转换产物记录产物自身哈希。帧派生产物提供 `frame_key`，对应特定序列播放位置时同时提供 `sequence` 与 `position`，且必须引用本项已有的帧/播放位置；`source_file` 表示来源文件（可直接复制或作为帧的来源文件），可与 `frame_key` 同时出现；每个产物最多关联一个来源文件和一个帧播放位置。
 - **清单文件、摘要与发布**：清单文件字节必须是上述对象的规范化 JSON（UTF-8、对象键按 UTF-8 字节序升序、无多余空白、无末尾换行；数组保持所列顺序；数字为有限 IEEE-754 值的最短往返十进制表示，整数值不带小数部分），`manifest_sha256 = sha256(清单文件字节)`。清单自身不内嵌 `manifest_sha256`；摘要由导出任务结果和库内交付记录返回。Core 在目标文件系统暂存并逐项核对产物存在性、大小、哈希、路径与来源引用，复核授权、生命周期与版本前提后原子发布；清单在全部产物核验通过后发布（作为完成标记），中断或重试时目标目录不留下部分清单，残留暂存由任务恢复/GC 清理。核对失败不发布，保留可查询失败原因。
+- **重新编码与 time 帧（timed_frames）**：`timed_frames` 为阶段 5.2A 追加的可选字段；`frame_map.mode = "none"`、`sequences = []`，`outputs` 按目标采样顺序引用 `frame_key = s00…`，每帧 `path = items/{index:04}/timed/frame-{o:04}.png`，`processor` 为 `shiori-export-timed` v1 且 `tools` 记录实际 `ffmpeg`/`ffprobe` 版本；`frames[].pixel_sha256` 为输出 PNG 解码后 RGBA8 像素摘要，`frames[].display_size` 为输出画布尺寸，`plan` 记录左闭右开采样目标与映射策略。
 - **兼容性**：`schema` 必须为 `"shiori-export-manifest-v1"`；消费者可忽略本版本未识别的可选字段，不得删除或改变既有必填字段语义。后续资产类型（如视频片段转序列帧）按设计书 §5.5 以可选字段追加其专有来源信息（如逐帧目标采样时刻与实际源帧时间戳），不改变 v1 既有字段；破坏性格式变化使用新的 `schema` 值（如 `shiori-export-manifest-v2`）。§8.39 的导出方法契约引用本节，覆盖直接导出的清单发布；§8.40 的另存为新资产保留来源版本引用并记录 `asset_derivations` 与 `derived_from` 关系。
 
 成功示例（节选字段均完整；示例按字段可读顺序展示，实际发布清单字节按上述规范化 JSON 规则排序；两个输出按顺序列出；`frames` 仅示意 2 帧）：
@@ -2647,6 +2803,8 @@ type ExportManifestItem = {
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.36 | 2026-12-24 | 阶段 5.2B 时间媒体检索、字幕、转写与试听：库 schema v20（分析实体 CHECK 加入 `transcription` 与默认手动策略、新增 `media_index_state`、备份 v20 校验/恢复清空）；新增 `content.audition` 与 `admin.media_index.submit`；新增 `transcription` 任务/响应校验/30 秒音频分块与内容单元；`media_index` 任务/检查点/取消/重启续跑/工具缺失降级与侧载/内嵌字幕、故事板帧/OCR/视觉采样、波形；`assets.search` 增加 `timed_match`/`timed_matches` 与带时间字段的 `content_locations`，`assets.find_similar` 支持时间参考与媒体帧命中/版本隔离；`content.inspect`/`content.preview`/`content.units`/定位符与 ACL 扩展；同步设计书 v0.25、实现计划 v0.27 与 MCP 文头引用（工具面不变）。审查修复同步：`media_index` 强制重跑/活跃任务复用/检查点事务清理/终态 `done` 与取消边界、关键帧优先故事板采样、媒体帧重建；时间媒体分析/向量/OCR 以 `(track_id, frame_key)` 隔离并在检索/相似检索/帧级结果中返回轨道与时间定位；内容单元局部确定性排序与稳定 ID；`content.preview` 时间线按 `unit_id`/`time_ms` 过滤；`content.audition` 与预览/媒体缓存命中的 `derived_outputs` 补齐；`admin.analysis.capabilities`/`switch.*`/`index.status` 统一为五类任务（仅 `text_embedding`/`visual_embedding` 可切换、`transcription` 无向量空间）；§8.50 `media_index` 发布输出、§8.59 `ContentUnitView` 时间字段、§8.60 定位符直接含可选 `relative_path`、§8.43 重建清理媒体派生与缓存、§7.6 GC 覆盖媒体缓存；同步设计书 v0.26。 |
+| v0.35 | 2026-12-23 | 阶段 5.2A 时间媒体与采样交付 Core/API 契约：库 schema 升级至 v19（`timed_tracks`/`media_frames`/`media_checkpoints`、`content_units` 时间列、`timed_media` 支持状态，备份校验/恢复清空懒重建）；`timed_media` 容器格式注册、受控 `ffprobe`/`ffmpeg` 探测与版本缓存、`tool_missing`/损坏/纯音频降级；§8.59 `content.inspect` 轨道与 `content.preview` `timed_timeline`；§8.61 共享 `TimedSamplingSpec`/`TimedSamplingPlan` 有理数左闭右开目标生成与显示区间帧映射、显示几何/SAR/旋转规则、`previews.timed` 定时帧条/联络表与缓存重读；§8.16/§8.17 `previews.get` 指向 `previews.timed` 与 timed 清单缓存重建；§8.39 `assets.export` `timed_frames` 模式、`shiori-export-timed` v1、`items/{index:04}/timed/frame-{o:04}.png` 与 §9.4 清单可选 `timed_frames`；§8.40 `assets.save_as` `scope = "timed"`、序列帧新资产/默认 24fps 或显式 timing、`shiori-save-as-timed` 与交付清单重抽核对；§8.42 v19 备份/恢复语义；同步设计书 v0.24 与实现计划 v0.26；`content.audition`/转写/字幕/OCR/向量检索留待 5.2B。 |
 | v0.34 | 2026-12-23 | 阶段 5.1 格式适配 Core/API 契约：库 schema 升级至 v18（`asset_classes` 注册表及 `assets` 外键重建、`version_file_refs.relative_path`、`content_profiles`/`content_units`、`search_documents.content_json`，外键重建/校验/备份恢复语义，迁移 v17→v18）；`AssetClass` 扩展 document/timed_media/model/bundle/opaque、`FrameStructureMode::none`、文件角色扩展与 `relative_path`；`server.info` schema 18 与支持类别；§4 增加 `content.formats/inspect/units/read_unit/preview`；§8.8/8.9/8.12/8.32 非 PNG 文件包导入/提交/替换/检测与逐项错误/能力信息；§8.14/8.15/§8.60 `format_id`/`format_subtype` 过滤与 facet、`content_locations` 与 `content` 命中理由、非帧帧事实未知排除、ACL 内容可见性；§8.16 非帧 `previews.get` `unsupported_type` + capability；§8.39/§8.40/§9.4 源包导出 `shiori-export-package` v1、清单可选 `source_format`/`relative_path` 与 `frame_map.mode = "none"`、非帧另存拒绝；§8.42/§8.43 v18 备份校验、恢复清空内容派生懒重建与索引重建内容修复；§9.1 `mode = "none"`；新增 §8.59 内容查询 DTO/状态/错误/示例与 §8.60 定位符规范；同步设计书 v0.23 与实现计划 v0.25。 |
 | v0.33 | 2026-12-23 | 阶段 4.3 权利事实与独立读取访问控制：库 schema 升级至 v17（`asset_rights`、`asset_rights_history`、`access_rules`、`settings.access_generation`，既有资产迁移种入未知权利与种子历史）；新增 `assets.rights.get`、`admin.rights.get`/`revise`/`backfill`/`revert`、`admin.access.rule.get`/`list`/`set`/`delete` 及能力矩阵/事件/审计/幂等代次语义；§8.14 `SearchFilters` 增加 `rights_status`/`rights_review_status`/`rights_license_scope`/`rights_responsible_party`/`rights_missing_fields` 与访问过滤/游标代次语义；§8.15 增加显式权利 facet 与访问计数约束；§8.42 增加 v17 备份校验与恢复保留权利/规则；新增 §8.56–§8.58（字段/未知/状态派生、修订/补录/回退、规则模型与全路径落地）；同步设计书 v0.22、实现计划 v0.24 与 MCP 文档引用（MCP 工具面留待适配）。 |
 | v0.32 | 2026-12-23 | 阶段 4.2 模型切换与索引代次：库 schema 升级至 v16（`analysis_providers` 增加 `deployment`/`local_capabilities_json`/`shared_image_text_space`，`analysis_units` 增加 `provider_pinned`，`analysis_usage`/`analysis_outbound_log` 增加 `external`，重建分析唯一索引纳入提供方身份与固定标记，新增 `analysis_index_heads`）；`admin.analysis.provider.set/list` 增加部署局部性与共享图文空间能力/校验，身份变化同步活跃索引头并递增代次/事件；`analysis_units` 固定目标调度、取消/恢复/`retry_failed`、`provider_changed` 隔离与旧空间保留；§7.6 增加确定性 `space_id`、索引头解析/降级、本地任务免外调授权与外部/本地用量标记、查询摘要含空间/代次；§8.14 `RetrievalCoverage` 增加可选 `text_head_generation?`/`visual_head_generation?`/`text_space_id?`/`visual_space_id?`；§8.20 查询向量/多模态重排使用活跃索引头身份并记录 `space_id`/`head_generation`；§8.22 固定单元与切换批次隔离、`retry_failed` 含取消跳过单元；§8.23 `admin.analysis.usage` 增加外部/本地汇总、按提供方汇总与条目 `external`；新增 §8.51 `admin.analysis.capabilities`、§8.52 `admin.analysis.switch.preview/submit`、§8.53 `admin.analysis.switch.activate/rollback`、§8.54 `admin.analysis.index.status`、§8.55 `admin.analysis.index.compare`（冻结样本指标/差值/计费/审计/不切换索引头）；同步设计书 v0.21 与实现计划 v0.23；MCP 工具面不变（文档引用同步）。 |

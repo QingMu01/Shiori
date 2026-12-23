@@ -29,6 +29,9 @@ pub fn spawn(state: Arc<CoreState>) -> std::io::Result<JoinHandle<()>> {
     if jobs::find_runner("save_as").is_none() {
         crate::save_as::register_default_runner();
     }
+    if jobs::find_runner("media_index").is_none() {
+        crate::media_index::register_default_runner();
+    }
     thread::Builder::new()
         .name("shiori-worker".to_string())
         .spawn(move || run_loop(state))
@@ -39,6 +42,7 @@ fn run_loop(state: Arc<CoreState>) {
     let mut last_purge = Instant::now() - Duration::from_secs(10);
     let mut last_gc = Instant::now() - Duration::from_secs(10);
     let mut last_preview_reconcile = Instant::now() - Duration::from_secs(10);
+    let mut last_media_repair = Instant::now() - Duration::from_secs(10);
     loop {
         if state.shutdown.is_requested() {
             break;
@@ -81,6 +85,14 @@ fn run_loop(state: Arc<CoreState>) {
             Ok(true) => did_work = true,
             Ok(false) => {}
             Err(error) => log_worker_error("derived_reconcile", &error),
+        }
+        if last_media_repair.elapsed() >= Duration::from_secs(1) {
+            last_media_repair = Instant::now();
+            match crate::media_index::repair_missing_media_index(&state) {
+                Ok(count) if count > 0 => did_work = true,
+                Ok(_) => {}
+                Err(error) => log_worker_error("media_index_repair", &error),
+            }
         }
         if last_preview_reconcile.elapsed() >= Duration::from_millis(200) {
             last_preview_reconcile = Instant::now();
@@ -168,6 +180,21 @@ fn process_one_job(state: &CoreState) -> Result<bool, ApiError> {
                     &claimed.job_id,
                     &finish_now,
                 )?,
+                JobKind::MediaIndex => {
+                    // A cancelled media index job must not leave its derived
+                    // state marked done (for example if cancellation lands
+                    // between the runner's terminal write and job finish).
+                    db::map_db(
+                        "media index cancel state revert",
+                        tx.execute(
+                            "UPDATE media_index_state
+                             SET status = 'pending', updated_at = ?1
+                             WHERE job_id = ?2 AND status = 'done'",
+                            rusqlite::params![finish_now, claimed.job_id],
+                        ),
+                    )?;
+                    None
+                }
                 _ => None,
             },
         };

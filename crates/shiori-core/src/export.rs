@@ -18,12 +18,13 @@ use shiori_api::{
     DeliveriesListResult, DeliveryStatus, DeliverySummary, DeliveryView, EXPORT_MANIFEST_SCHEMA,
     EXPORT_PROCESSOR_ID, EXPORT_PROCESSOR_VERSION, ErrorCode, ExportFormat, ExportItemRequest,
     ExportItemStatus, ExportJobItemResult, ExportJobResult, ExportManifest, ExportManifestItem,
-    ExportManifestOutput, ExportMode, ExportOutputSourceFile, ExportParams, ExportSelection,
-    ExportSelectionScope, ExportSpec, ExportSubmitItem, ExportSubmitResult, FileRole,
-    IDEMPOTENCY_RETENTION_SECONDS, JobKind, JobOwnerKind, JobResult, JobStatus,
-    MAX_DELIVERIES_LIST_LIMIT, MAX_EXPORT_FRAMES_PER_ITEM, MAX_EXPORT_OUTPUT_FILE_BYTES,
-    MAX_EXPORT_OUTPUTS, MAX_EXPORT_TOTAL_BYTES, MAX_RELATIVE_DIR_CHARS,
-    MAX_RELATIVE_DIR_SEGMENT_CHARS, MAX_RELATIVE_DIR_SEGMENTS, ProcessorRef,
+    ExportManifestOutput, ExportManifestTimedFrame, ExportManifestTimedFrames, ExportMode,
+    ExportOutputSourceFile, ExportParams, ExportSelection, ExportSelectionScope, ExportSpec,
+    ExportSubmitItem, ExportSubmitResult, ExportToolRef, FileRole, IDEMPOTENCY_RETENTION_SECONDS,
+    JobKind, JobOwnerKind, JobResult, JobStatus, MAX_DELIVERIES_LIST_LIMIT,
+    MAX_EXPORT_FRAMES_PER_ITEM, MAX_EXPORT_OUTPUT_FILE_BYTES, MAX_EXPORT_OUTPUTS,
+    MAX_EXPORT_TOTAL_BYTES, MAX_RELATIVE_DIR_CHARS, MAX_RELATIVE_DIR_SEGMENT_CHARS,
+    MAX_RELATIVE_DIR_SEGMENTS, ProcessorRef, Size, TimedSamplingPlan, TimedSamplingSpec,
 };
 
 use crate::assets;
@@ -55,6 +56,7 @@ const EXPORT_PROCESSOR_TIMEOUT: Duration = Duration::from_secs(300);
 struct ParsedSpec {
     mode: ExportMode,
     selection: Option<ExportSelection>,
+    timed: Option<TimedSamplingSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,12 +93,13 @@ fn parse_spec(raw_spec: Option<&Value>) -> Result<(ParsedSpec, ExportSpec), ApiE
     let mut mode = ExportMode::Frames;
     let mut format = ExportFormat::Png;
     let mut selection = None;
+    let mut timed: Option<TimedSamplingSpec> = None;
     if let Some(raw) = raw_spec {
         let Some(object) = raw.as_object() else {
             return Err(invalid("spec must be an object", "spec", "invalid_type"));
         };
         for key in object.keys() {
-            if !matches!(key.as_str(), "mode" | "format" | "selection") {
+            if !matches!(key.as_str(), "mode" | "format" | "selection" | "timed") {
                 return Err(invalid(
                     format!("unknown field `spec.{key}`"),
                     &format!("spec.{key}"),
@@ -115,9 +118,10 @@ fn parse_spec(raw_spec: Option<&Value>) -> Result<(ParsedSpec, ExportSpec), ApiE
             mode = match text {
                 "frames" => ExportMode::Frames,
                 "source_files" => ExportMode::SourceFiles,
+                "timed_frames" => ExportMode::TimedFrames,
                 _ => {
                     return Err(invalid(
-                        "spec.mode must be frames or source_files",
+                        "spec.mode must be frames, source_files or timed_frames",
                         "spec.mode",
                         "invalid_value",
                     ));
@@ -141,25 +145,54 @@ fn parse_spec(raw_spec: Option<&Value>) -> Result<(ParsedSpec, ExportSpec), ApiE
             }
             format = ExportFormat::Png;
         }
-        if let Some(raw_selection) = object.get("selection") {
-            if mode == ExportMode::SourceFiles {
+        let raw_selection = object.get("selection");
+        let raw_timed = object.get("timed");
+        if mode == ExportMode::TimedFrames {
+            if raw_selection.is_some() {
                 return Err(invalid(
-                    "selection is not allowed for source_files mode",
+                    "selection is not allowed for timed_frames mode",
                     "spec.selection",
                     "not_allowed_for_mode",
                 ));
             }
-            selection = Some(parse_selection(raw_selection)?);
+            let Some(raw_timed) = raw_timed else {
+                return Err(params::invalid_params("missing field `spec.timed`")
+                    .with_detail("field", "spec.timed")
+                    .with_detail("reason", "missing_field"));
+            };
+            let (normalized, _targets) =
+                crate::timed::parse_timed_sampling_spec(raw_timed, "spec.timed")?;
+            timed = Some(normalized);
+        } else {
+            if raw_timed.is_some() {
+                return Err(invalid(
+                    "timed is only allowed for timed_frames mode",
+                    "spec.timed",
+                    "not_allowed_for_mode",
+                ));
+            }
+            if let Some(raw_selection) = raw_selection {
+                if mode == ExportMode::SourceFiles {
+                    return Err(invalid(
+                        "selection is not allowed for source_files mode",
+                        "spec.selection",
+                        "not_allowed_for_mode",
+                    ));
+                }
+                selection = Some(parse_selection(raw_selection)?);
+            }
         }
     }
     let parsed = ParsedSpec {
         mode,
         selection: selection.clone(),
+        timed: timed.clone(),
     };
     let spec = ExportSpec {
         mode: Some(mode),
         format: Some(format),
         selection,
+        timed,
     };
     Ok((parsed, spec))
 }
@@ -575,7 +608,7 @@ fn load_export_plans(
                     &item.asset_id,
                 )
             })?;
-        let asset_class = assets::asset_class_for_frame_map(&version.frame_map);
+        let asset_class = assets::asset_class_for_version(&*conn, &version)?;
         let (selection_json, output_count, output_bytes) = match spec.mode {
             ExportMode::Frames => {
                 if version.frame_map.mode == shiori_api::FrameStructureMode::None {
@@ -605,6 +638,16 @@ fn load_export_plans(
                 let selection_json = canonical_json_string(&resolved.normalized_json())
                     .map_err(|error| with_item_context(error, index_u32, &item.asset_id))?;
                 (selection_json, frames.len() as u32, None)
+            }
+            ExportMode::TimedFrames => {
+                return Err(with_item_context(
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        "timed export plans require the timed preflight",
+                    ),
+                    index_u32,
+                    &item.asset_id,
+                ));
             }
             ExportMode::SourceFiles => {
                 export_manifest::resolve_export_selection(
@@ -677,6 +720,141 @@ fn load_export_plans(
         source_bytes_present.then_some(total_source_bytes),
         package_source_files,
     ))
+}
+
+fn prepare_timed_export_plans(
+    state: &CoreState,
+    auth: &AuthContext,
+    params: &ExportParams,
+    timed_spec: &TimedSamplingSpec,
+) -> Result<(Vec<ExportItemPlan>, Option<u64>, bool), ApiError> {
+    let scope = {
+        let conn = state.db.lock();
+        crate::access::AccessScope::load(&conn, auth)?
+    };
+    let mut plans = Vec::with_capacity(params.items.len());
+    let mut total_outputs: u64 = 0;
+    for (index, item) in params.items.iter().enumerate() {
+        let index_u32 = index as u32;
+        let (asset, version, bind_current, version_class) = {
+            let conn = state.db.lock();
+            let asset = assets::load_asset(&conn, &item.asset_id)?.ok_or_else(|| {
+                with_item_context(
+                    ApiError::new(ErrorCode::NotFound, "resource not found"),
+                    index_u32,
+                    &item.asset_id,
+                )
+            })?;
+            if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
+                return Err(with_item_context(
+                    ApiError::new(ErrorCode::NotFound, "resource not found"),
+                    index_u32,
+                    &item.asset_id,
+                ));
+            }
+            match asset.lifecycle {
+                shiori_api::LifecycleState::Active => {}
+                shiori_api::LifecycleState::Trashed => {
+                    return Err(with_item_context(
+                        ApiError::new(ErrorCode::Conflict, "asset is not active")
+                            .with_detail("reason", "asset_not_active"),
+                        index_u32,
+                        &item.asset_id,
+                    ));
+                }
+                shiori_api::LifecycleState::Purged => {
+                    return Err(with_item_context(
+                        ApiError::new(ErrorCode::NotFound, "resource not found")
+                            .with_detail("reason", "asset_purged"),
+                        index_u32,
+                        &item.asset_id,
+                    ));
+                }
+            }
+            let (version_id, bind_current) = match &item.version_id {
+                Some(version_id) => (version_id.clone(), false),
+                None => {
+                    let Some(version_id) = asset.current_version_id.clone() else {
+                        return Err(with_item_context(
+                            ApiError::new(ErrorCode::NotFound, "resource not found"),
+                            index_u32,
+                            &item.asset_id,
+                        ));
+                    };
+                    (version_id, true)
+                }
+            };
+            let version = assets::load_version(&conn, &version_id)?
+                .filter(|version| version.asset_id == item.asset_id)
+                .ok_or_else(|| {
+                    with_item_context(
+                        ApiError::new(ErrorCode::NotFound, "resource not found"),
+                        index_u32,
+                        &item.asset_id,
+                    )
+                })?;
+            let version_class = assets::asset_class_for_version(&conn, &version)?;
+            (asset, version, bind_current, version_class)
+        };
+        if version_class != AssetClass::TimedMedia {
+            return Err(with_item_context(
+                ApiError::new(
+                    ErrorCode::UnsupportedType,
+                    "timed frame export is only supported for timed media assets",
+                )
+                .with_detail("reason", "unsupported_asset_class")
+                .with_detail("asset_class", assets::asset_class_as_str(version_class)),
+                index_u32,
+                &item.asset_id,
+            ));
+        }
+        let _ = asset;
+        let resolved = crate::timed::resolve_timed_track(
+            state,
+            &item.asset_id,
+            &version,
+            timed_spec.track_id.as_deref(),
+        )
+        .map_err(|error| with_item_context(error, index_u32, &item.asset_id))?;
+        let plan = crate::timed::build_timed_sampling_plan(
+            &version.version_id,
+            timed_spec,
+            &resolved.track,
+            &resolved.tools,
+        )
+        .map_err(|error| with_item_context(error, index_u32, &item.asset_id))?;
+        crate::timed::map_targets_to_frames(&plan, &resolved.track, &resolved.frames)
+            .map_err(|error| with_item_context(error, index_u32, &item.asset_id))?;
+        let output_count = plan.target_count;
+        total_outputs = total_outputs.saturating_add(u64::from(output_count));
+        if total_outputs > MAX_EXPORT_OUTPUTS as u64 {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "export output count exceeds limit",
+            )
+            .with_detail("field", "items")
+            .with_detail("reason", "output_count_limit_exceeded")
+            .with_detail("max_outputs", MAX_EXPORT_OUTPUTS));
+        }
+        let selection_value = json!({
+            "scope": "timed",
+            "timed": plan.spec,
+            "plan": plan,
+        });
+        let selection_json = canonical_json_string(&selection_value)
+            .map_err(|error| with_item_context(error, index_u32, &item.asset_id))?;
+        plans.push(ExportItemPlan {
+            index: index_u32,
+            asset_id: item.asset_id.clone(),
+            version_id: version.version_id.clone(),
+            asset_class: version_class,
+            bind_current,
+            selection_json,
+            output_count,
+            output_bytes: None,
+        });
+    }
+    Ok((plans, None, false))
 }
 
 fn check_replay(
@@ -828,12 +1006,27 @@ fn submit_inner(
 
     let canonical_target_dir = validate_export_target_dir(state, &params.target_dir)?;
     let target_path = resolve_target_path(&canonical_target_dir, &relative_dir)?;
-    let (plans, _total_source_bytes, package_source_files) = {
+    let (plans, _total_source_bytes, package_source_files) = if spec.mode == ExportMode::TimedFrames
+    {
+        prepare_timed_export_plans(
+            state,
+            auth,
+            &params,
+            spec.timed
+                .as_ref()
+                .ok_or_else(|| db::internal_error("timed export", "timed spec is missing"))?,
+        )?
+    } else {
         let mut conn = state.db.lock();
         let scope = crate::access::AccessScope::load(&conn, auth)?;
         load_export_plans(&mut conn, &params, &spec, &scope)?
     };
-    let submit_processor = if package_source_files {
+    let submit_processor = if spec.mode == ExportMode::TimedFrames {
+        (
+            crate::timed::TIMED_EXPORT_PROCESSOR_ID,
+            crate::timed::TIMED_EXPORT_PROCESSOR_VERSION,
+        )
+    } else if package_source_files {
         ("shiori-export-package", "1")
     } else {
         (EXPORT_PROCESSOR_ID, EXPORT_PROCESSOR_VERSION)
@@ -974,6 +1167,18 @@ fn submit_inner(
         })
         .unwrap_or(Value::Null);
     let resource = format!("delivery:{delivery_id}");
+    let mut audit_detail = json!({
+        "job_id": job_id,
+        "target_path": target_path_text,
+        "item_count": plans.len(),
+        "mode": spec.mode.as_str(),
+        "selection": audit_selection,
+    });
+    if let Some(timed) = &spec.timed
+        && let Some(object) = audit_detail.as_object_mut()
+    {
+        object.insert("timed".to_string(), json!(timed));
+    }
     store::insert_audit(
         &tx,
         &auth.audit_record(
@@ -983,13 +1188,7 @@ fn submit_inner(
             Some(&resource),
             "ok",
             None,
-            json!({
-                "job_id": job_id,
-                "target_path": target_path_text,
-                "item_count": plans.len(),
-                "mode": spec.mode.as_str(),
-                "selection": audit_selection,
-            }),
+            audit_detail,
         ),
     )
     .map_err(|error| db::internal_error("audit insert", error))?;
@@ -1761,8 +1960,10 @@ fn find_preview_file(
         .find(|file| file.info.role == role && file.info.ordinal == ordinal)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_export_item_inner(
     state: &CoreState,
+    job_id: &str,
     item: &DeliveryItemRow,
     mode: ExportMode,
     outputs_dir: &Path,
@@ -1801,7 +2002,7 @@ fn process_export_item_inner(
         let version = assets::load_version(&conn, &item.version_id)?
             .filter(|version| version.asset_id == item.asset_id)
             .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
-        let class = assets::asset_class_for_frame_map(&version.frame_map);
+        let class = assets::asset_class_for_version(&conn, &version)?;
         let profile = crate::content::load_profile_view(&conn, &version.version_id)?;
         (version, class, profile)
     };
@@ -1816,6 +2017,7 @@ fn process_export_item_inner(
     let mut outputs: Vec<ExportManifestOutput> = Vec::new();
     let mut item_output_bytes = 0u64;
     let mut next_output_index = output_index_start;
+    let mut timed_frames_manifest: Option<ExportManifestTimedFrames> = None;
     let processor: shiori_api::ExportManifestProcessor = match mode {
         ExportMode::Frames => {
             let stored_selection: Value = serde_json::from_str(&item.selection_json)
@@ -1826,6 +2028,9 @@ fn process_export_item_inner(
             let total = selected.len() as u32;
             for (output_position, selection) in selected.iter().enumerate() {
                 budget.check(item)?;
+                if export_cancel_requested(state, job_id) {
+                    return Err(jobs::job_cancelled_error(job_id));
+                }
                 let info = parts
                     .frames
                     .get(&selection.frame_key)
@@ -1908,6 +2113,9 @@ fn process_export_item_inner(
         ExportMode::SourceFiles => {
             for (file_ref_index, file_ref) in version.file_refs.iter().enumerate() {
                 budget.check(item)?;
+                if export_cancel_requested(state, job_id) {
+                    return Err(jobs::job_cancelled_error(job_id));
+                }
                 if file_ref.size_bytes > MAX_EXPORT_OUTPUT_FILE_BYTES {
                     return Err(ApiError::new(
                         ErrorCode::InvalidRequest,
@@ -2006,6 +2214,231 @@ fn process_export_item_inner(
                 }))
             }
         }
+        ExportMode::TimedFrames => {
+            let stored_selection: Value = serde_json::from_str(&item.selection_json)
+                .map_err(|error| db::internal_error("selection decode", error))?;
+            if stored_selection.get("scope").and_then(Value::as_str) != Some("timed") {
+                return Err(db::internal_error(
+                    "timed export selection",
+                    "stored timed selection scope is invalid",
+                ));
+            }
+            let timed_value = stored_selection.get("timed").cloned().ok_or_else(|| {
+                db::internal_error("timed export selection", "stored timed spec is missing")
+            })?;
+            let spec: TimedSamplingSpec = serde_json::from_value(timed_value)
+                .map_err(|error| db::internal_error("timed spec decode", error))?;
+            let stored_plan_value = stored_selection.get("plan").cloned().ok_or_else(|| {
+                db::internal_error("timed export selection", "stored timed plan is missing")
+            })?;
+            let stored_plan: TimedSamplingPlan = serde_json::from_value(stored_plan_value)
+                .map_err(|error| db::internal_error("timed plan decode", error))?;
+            let resolved = crate::timed::resolve_timed_track(
+                state,
+                &item.asset_id,
+                &version,
+                spec.track_id.as_deref(),
+            )?;
+            let plan = crate::timed::build_timed_sampling_plan(
+                &version.version_id,
+                &spec,
+                &resolved.track,
+                &resolved.tools,
+            )?;
+            let same_plan = stored_plan.track_id == plan.track_id
+                && stored_plan.time_base == plan.time_base
+                && stored_plan.start_ms == plan.start_ms
+                && stored_plan.end_ms == plan.end_ms
+                && stored_plan.target_count == plan.target_count
+                && stored_plan.spec == plan.spec
+                && stored_plan.targets == plan.targets;
+            if !same_plan {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "timed sampling plan changed before export",
+                )
+                .with_detail("reason", "timed_plan_mismatch"));
+            }
+            let mapped =
+                crate::timed::map_targets_to_frames(&plan, &resolved.track, &resolved.frames)?;
+            let (blob_path, expected_blob_sha) = crate::timed::primary_blob_path(state, &version)?;
+            let (actual_sha, _) = media::file_sha256(&blob_path).map_err(|error| {
+                db::internal_error("export source blob hash", format!("{error}"))
+            })?;
+            if actual_sha != expected_blob_sha {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidRequest,
+                    "source blob does not match the version reference",
+                )
+                .with_detail("reason", "source_blob_mismatch"));
+            }
+            struct TimedSlotOutput {
+                path: String,
+                size_bytes: u64,
+                sha256: String,
+                pixel_sha256: String,
+                width: u32,
+                height: u32,
+            }
+            let mut groups: std::collections::HashMap<u32, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (slot, target) in mapped.iter().enumerate() {
+                groups.entry(target.decode_index).or_default().push(slot);
+            }
+            let mut slot_outputs: Vec<Option<TimedSlotOutput>> =
+                (0..mapped.len()).map(|_| None).collect();
+            let temp_dir = state.library.root().join("tmp").join("content");
+            let budget_ref: &ExportProcessorBudget = budget;
+            let extracted = crate::timed::stream_frames_for_mapping(
+                &blob_path,
+                &resolved.track,
+                &resolved.frames,
+                &mapped,
+                &resolved.tools,
+                &temp_dir,
+                || {
+                    budget_ref.check(item)?;
+                    if export_cancel_requested(state, job_id) {
+                        return Err(jobs::job_cancelled_error(job_id));
+                    }
+                    Ok(())
+                },
+                |source| {
+                    budget_ref.check(item)?;
+                    if export_cancel_requested(state, job_id) {
+                        return Err(jobs::job_cancelled_error(job_id));
+                    }
+                    let decode_index = source.frame.decode_index;
+                    let slots = groups.get(&decode_index).ok_or_else(|| {
+                        db::internal_error("timed export", "extracted source frame has no target")
+                    })?;
+                    let canvas = &source.pixels;
+                    let png =
+                        processor::encode_rgba_png(canvas.width, canvas.height, &canvas.rgba)?;
+                    if png.len() as u64 > MAX_EXPORT_OUTPUT_FILE_BYTES {
+                        return Err(ApiError::new(
+                            ErrorCode::InvalidRequest,
+                            "export output file exceeds 64 MiB limit",
+                        )
+                        .with_detail("field", "items")
+                        .with_detail("reason", "output_file_too_large")
+                        .with_detail("max_bytes", MAX_EXPORT_OUTPUT_FILE_BYTES));
+                    }
+                    for &slot in slots {
+                        budget_ref.check(item)?;
+                        if export_cancel_requested(state, job_id) {
+                            return Err(jobs::job_cancelled_error(job_id));
+                        }
+                        let path = export_manifest::timed_output_path(item.index, slot as u32);
+                        let candidate_path = outputs_dir.join(&path);
+                        write_candidate_file(&candidate_path, &png)?;
+                        let disk_bytes = fs::read(&candidate_path).map_err(|error| {
+                            db::internal_error("export candidate read", format!("{error}"))
+                        })?;
+                        if disk_bytes != png {
+                            return Err(verification_error(item, &path, "sha256"));
+                        }
+                        let size_bytes = disk_bytes.len() as u64;
+                        let sha256 = sha256_hex(&disk_bytes);
+                        if export_manifest::verify_png_no_ancillary(&disk_bytes).is_err() {
+                            return Err(verification_error(item, &path, "chunks"));
+                        }
+                        let decoded = media::decode_png_bytes(&disk_bytes)
+                            .map_err(|_| verification_error(item, &path, "png_decode"))?;
+                        if decoded.width != canvas.width || decoded.height != canvas.height {
+                            return Err(verification_error(item, &path, "dimensions"));
+                        }
+                        let pixel_sha256 = sha256_hex(&decoded.rgba);
+                        if pixel_sha256 != source.pixel_sha256 {
+                            return Err(verification_error(item, &path, "pixel_sha256"));
+                        }
+                        *total_bytes_so_far = total_bytes_so_far.saturating_add(size_bytes);
+                        if *total_bytes_so_far > MAX_EXPORT_TOTAL_BYTES {
+                            return Err(ApiError::new(
+                                ErrorCode::InvalidRequest,
+                                "export total output bytes exceed limit",
+                            )
+                            .with_detail("field", "items")
+                            .with_detail("reason", "export_total_bytes_limit_exceeded")
+                            .with_detail("max_bytes", MAX_EXPORT_TOTAL_BYTES));
+                        }
+                        slot_outputs[slot] = Some(TimedSlotOutput {
+                            path,
+                            size_bytes,
+                            sha256,
+                            pixel_sha256: source.pixel_sha256.clone(),
+                            width: canvas.width,
+                            height: canvas.height,
+                        });
+                    }
+                    Ok(())
+                },
+            )?;
+            crate::timed::update_media_frame_digests(
+                state,
+                &version.version_id,
+                &resolved.track.track_id,
+                &extracted,
+            )?;
+            let output_base = next_output_index;
+            let mut timed_frames = Vec::with_capacity(mapped.len());
+            for (slot, target) in mapped.iter().enumerate() {
+                let Some(output) = slot_outputs[slot].take() else {
+                    return Err(db::internal_error(
+                        "timed export",
+                        "extracted source frame is missing",
+                    ));
+                };
+                let output_index = output_base.saturating_add(slot as u32);
+                outputs.push(export_manifest::frame_output_entry(
+                    output_index,
+                    output.path.clone(),
+                    output.size_bytes,
+                    output.sha256,
+                    ExportOutputSourceFile {
+                        role: FileRole::Primary,
+                        ordinal: 0,
+                    },
+                    target.frame_key.clone(),
+                    None,
+                    None,
+                ));
+                item_output_bytes = item_output_bytes.saturating_add(output.size_bytes);
+                timed_frames.push(ExportManifestTimedFrame {
+                    index: slot as u32,
+                    frame_key: target.frame_key.clone(),
+                    target_time: target.target_time,
+                    target_time_ms: target.target_time_ms,
+                    source_pts_ticks: target.source_pts_ticks,
+                    source_pts_time_base: target.source_pts_time_base,
+                    decode_index: target.decode_index,
+                    source_frame_key: target.source_frame_key.clone(),
+                    display_size: Size {
+                        width: output.width,
+                        height: output.height,
+                    },
+                    pixel_sha256: output.pixel_sha256,
+                });
+            }
+            timed_frames_manifest = Some(ExportManifestTimedFrames {
+                track_id: resolved.track.track_id.clone(),
+                time_base: resolved.track.time_base,
+                spec: plan.spec.clone(),
+                plan: plan.clone(),
+                frames: timed_frames,
+            });
+            let tools: Vec<ExportToolRef> = crate::timed::tool_refs_json(&resolved.tools);
+            shiori_api::ExportManifestProcessor {
+                id: crate::timed::TIMED_EXPORT_PROCESSOR_ID.to_string(),
+                version: crate::timed::TIMED_EXPORT_PROCESSOR_VERSION.to_string(),
+                params: json!({
+                    "format": ExportFormat::Png.as_str(),
+                    "mode": ExportMode::TimedFrames.as_str(),
+                    "timed": plan.spec,
+                }),
+                tools: if tools.is_empty() { None } else { Some(tools) },
+            }
+        }
     };
     let source = export_manifest::manifest_source(&item.asset_id, &version, asset_class);
     let manifest_item = ExportManifestItem {
@@ -2024,6 +2457,7 @@ fn process_export_item_inner(
         frame_map: parts.frame_map,
         sequences: parts.sequences,
         processor,
+        timed_frames: timed_frames_manifest,
         outputs: outputs.clone(),
     };
     budget.check(item)?;
@@ -2043,8 +2477,10 @@ fn process_export_item_inner(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_export_item(
     state: &CoreState,
+    job_id: &str,
     item: &DeliveryItemRow,
     mode: ExportMode,
     outputs_dir: &Path,
@@ -2054,6 +2490,7 @@ fn process_export_item(
 ) -> Result<ItemOutcome, ApiError> {
     match process_export_item_inner(
         state,
+        job_id,
         item,
         mode,
         outputs_dir,
@@ -2063,6 +2500,11 @@ fn process_export_item(
     ) {
         Ok(outcome) => Ok(outcome),
         Err(error) if error.code == ErrorCode::Internal => Err(error),
+        Err(error)
+            if error.details.get("reason").and_then(Value::as_str) == Some("job_cancelled") =>
+        {
+            Err(error)
+        }
         Err(error) => Ok(failed_item(item, error)),
     }
 }
@@ -3237,6 +3679,7 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
     let mode = match job.payload.get("mode").and_then(Value::as_str) {
         Some("frames") => ExportMode::Frames,
         Some("source_files") => ExportMode::SourceFiles,
+        Some("timed_frames") => ExportMode::TimedFrames,
         _ => {
             return Err(db::internal_error(
                 "export job payload",
@@ -3262,6 +3705,7 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
             }
             let outcome = process_export_item(
                 state,
+                &job.job_id,
                 row,
                 mode,
                 &outputs_dir,

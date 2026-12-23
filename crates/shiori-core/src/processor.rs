@@ -14,6 +14,22 @@ use shiori_api::{
 
 use crate::media::{MAX_SOURCE_DIMENSION, MAX_SOURCE_PIXELS};
 
+/// Multi-frame preview canvases (filmstrip/contact sheet for frame sequences
+/// and timed previews) use a bounded budget that covers a 12-frame 1080p
+/// sheet while keeping single-frame previews on the stricter source limits.
+pub const PREVIEW_SINGLE_MAX_DIMENSION: u32 = MAX_SOURCE_DIMENSION;
+pub const PREVIEW_SINGLE_MAX_PIXELS: u64 = MAX_SOURCE_PIXELS;
+pub const PREVIEW_MULTI_MAX_DIMENSION: u32 = 32_768;
+pub const PREVIEW_MULTI_MAX_PIXELS: u64 = 64 * 1024 * 1024;
+
+pub fn preview_output_limits(frame_count: usize) -> (u32, u64) {
+    if frame_count > 1 {
+        (PREVIEW_MULTI_MAX_DIMENSION, PREVIEW_MULTI_MAX_PIXELS)
+    } else {
+        (PREVIEW_SINGLE_MAX_DIMENSION, PREVIEW_SINGLE_MAX_PIXELS)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayoutParams {
     pub margin: u32,
@@ -131,6 +147,30 @@ pub fn compute_layout(
     params: LayoutParams,
     request: &LayoutRequest,
 ) -> Result<PreviewLayout, ApiError> {
+    compute_layout_with_limits(
+        params,
+        request,
+        PREVIEW_SINGLE_MAX_DIMENSION,
+        PREVIEW_SINGLE_MAX_PIXELS,
+    )
+}
+
+/// Layout calculation for committed previews, using the controlled multi-frame
+/// budget when there is more than one frame.
+pub fn compute_layout_for_preview(
+    params: LayoutParams,
+    request: &LayoutRequest,
+) -> Result<PreviewLayout, ApiError> {
+    let (max_dimension, max_pixels) = preview_output_limits(request.frames.len());
+    compute_layout_with_limits(params, request, max_dimension, max_pixels)
+}
+
+pub fn compute_layout_with_limits(
+    params: LayoutParams,
+    request: &LayoutRequest,
+    max_dimension: u32,
+    max_pixels: u64,
+) -> Result<PreviewLayout, ApiError> {
     if request.frames.is_empty() {
         return Err(invalid(
             "preview must contain at least one frame",
@@ -170,16 +210,16 @@ pub fn compute_layout(
     let cell_h = cell_height as u64;
     let width = 2 * margin + columns * cell_w + (columns - 1) * gap;
     let height = 2 * margin + rows * (label_height + cell_h) + (rows - 1) * gap;
-    if width > MAX_SOURCE_DIMENSION as u64
-        || height > MAX_SOURCE_DIMENSION as u64
-        || width.saturating_mul(height) > MAX_SOURCE_PIXELS
+    if width > max_dimension as u64
+        || height > max_dimension as u64
+        || width.saturating_mul(height) > max_pixels
     {
         return Err(invalid(
             "preview dimensions exceed the maximum output size",
             "pixel_limit_exceeded",
         )
-        .with_detail("max_dimension", MAX_SOURCE_DIMENSION)
-        .with_detail("max_pixels", MAX_SOURCE_PIXELS)
+        .with_detail("max_dimension", max_dimension)
+        .with_detail("max_pixels", max_pixels)
         .with_detail("width", width)
         .with_detail("height", height));
     }
@@ -377,9 +417,18 @@ pub fn compose_frame_pixels(
 /// Encodes a straight-alpha RGBA8 image as a deterministic PNG without
 /// ancillary chunks (IHDR/IDAT/IEND only; contract §8.39).
 pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, ApiError> {
+    encode_rgba_png_bounded(width, height, rgba, MAX_SOURCE_PIXELS)
+}
+
+pub fn encode_rgba_png_bounded(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_pixels: u64,
+) -> Result<Vec<u8>, ApiError> {
     if width == 0
         || height == 0
-        || (width as u64).saturating_mul(height as u64) > MAX_SOURCE_PIXELS
+        || (width as u64).saturating_mul(height as u64) > max_pixels
         || rgba.len() < (width as usize) * (height as usize) * 4
     {
         return Err(ApiError::new(
@@ -408,99 +457,147 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
     Ok(output)
 }
 
-fn render_layout_png(
+fn layout_columns(
+    kind: PreviewKind,
+    frames: &[RenderFrame],
+    layout: &PreviewLayout,
     params: LayoutParams,
-    request: &RenderRequest<'_>,
-) -> Result<Vec<u8>, ApiError> {
-    let width = request.layout.width;
-    let height = request.layout.height;
-    if request.layout.frames.len() != request.frames.len() {
-        return Err(ApiError::new(
-            ErrorCode::Internal,
-            "preview layout does not match frame list",
-        ));
-    }
-    if width == 0 || height == 0 || (width as u64) * (height as u64) > MAX_SOURCE_PIXELS {
-        return Err(invalid(
-            "preview dimensions exceed the maximum output size",
-            "pixel_limit_exceeded",
-        ));
-    }
-    for source in &request.sources {
-        if source.rgba.len() < (source.width as usize) * (source.height as usize) * 4 {
-            return Err(ApiError::new(
-                ErrorCode::Internal,
-                "source pixel buffer is truncated",
-            ));
-        }
-    }
-    let cell_width = request
-        .frames
+) -> u32 {
+    let cell_width = frames
         .iter()
         .map(|frame| frame.preview_rect.width)
         .max()
         .unwrap_or(0);
-    let cell_height = request
-        .frames
-        .iter()
-        .map(|frame| frame.preview_rect.height)
-        .max()
-        .unwrap_or(0);
-    let columns = if request.kind == PreviewKind::Filmstrip {
-        request.frames.len().max(1) as u32
-    } else if request.kind == PreviewKind::Frame {
+    if kind == PreviewKind::Filmstrip {
+        frames.len().max(1) as u32
+    } else if kind == PreviewKind::Frame {
         1
     } else {
-        // Derive columns from the layout geometry (margin/gap known from params).
         let stride = cell_width + params.gap;
         let mut cols = 1u32;
-        let total = request.layout.width;
+        let total = layout.width;
         if stride > 0 && total > 2 * params.margin + cell_width {
             cols = (total - 2 * params.margin + params.gap) / stride.max(1);
         }
         cols.max(1)
-    };
-    let mut image = vec![0u8; (width as usize) * (height as usize) * 4];
-    let label_color = match request.background {
-        PreviewBackground::Dark => [0xFF, 0xFF, 0xFF, 255],
-        _ => [0x00, 0x00, 0x00, 255],
-    };
-    for (index, frame) in request.frames.iter().enumerate() {
-        let col = (index as u32) % columns;
-        let row = (index as u32) / columns;
-        let cell_x = params.margin + col * (cell_width + params.gap);
-        let cell_y = params.margin + row * (params.label_height + cell_height + params.gap);
-        let full_height = params.label_height + cell_height;
-        for y in 0..full_height {
-            for x in 0..cell_width {
-                let px = cell_x + x;
-                let py = cell_y + y;
-                let pixel = background_pixel(request.background, cell_x, cell_y, px, py);
-                put_pixel(&mut image, width, height, px, py, pixel);
-            }
-        }
-        draw_label(
-            &mut image,
-            width,
-            height,
-            frame,
-            cell_x,
-            cell_y,
-            cell_width,
-            params.label_height,
-            label_color,
-        );
-        if frame.empty {
-            continue;
-        }
-        let Some(source) = request.sources.iter().find(|source| {
-            source.role == frame.source_file && source.ordinal == frame.source_file_ordinal
-        }) else {
+    }
+}
+
+/// Incremental layout canvas used by both the batch renderer and timed
+/// previews so frames can be composed and released one at a time.
+pub struct LayoutRenderCanvas {
+    background: PreviewBackground,
+    layout: PreviewLayout,
+    frames: Vec<RenderFrame>,
+    image: Vec<u8>,
+    columns: u32,
+    max_pixels: u64,
+}
+
+impl LayoutRenderCanvas {
+    pub fn new(
+        params: LayoutParams,
+        kind: PreviewKind,
+        background: PreviewBackground,
+        layout: PreviewLayout,
+        frames: Vec<RenderFrame>,
+    ) -> Result<Self, ApiError> {
+        let width = layout.width;
+        let height = layout.height;
+        if layout.frames.len() != frames.len() {
             return Err(ApiError::new(
                 ErrorCode::Internal,
-                "preview frame references a missing source file",
+                "preview layout does not match frame list",
+            ));
+        }
+        let (max_dimension, max_pixels) = preview_output_limits(frames.len());
+        if width > max_dimension
+            || height > max_dimension
+            || width == 0
+            || height == 0
+            || (width as u64).saturating_mul(height as u64) > max_pixels
+        {
+            return Err(invalid(
+                "preview dimensions exceed the maximum output size",
+                "pixel_limit_exceeded",
+            )
+            .with_detail("max_dimension", max_dimension)
+            .with_detail("max_pixels", max_pixels)
+            .with_detail("width", width)
+            .with_detail("height", height));
+        }
+        let cell_width = frames
+            .iter()
+            .map(|frame| frame.preview_rect.width)
+            .max()
+            .unwrap_or(0);
+        let cell_height = frames
+            .iter()
+            .map(|frame| frame.preview_rect.height)
+            .max()
+            .unwrap_or(0);
+        let columns = layout_columns(kind, &frames, &layout, params);
+        let mut image = vec![0u8; (width as usize) * (height as usize) * 4];
+        let label_color = match background {
+            PreviewBackground::Dark => [0xFF, 0xFF, 0xFF, 255],
+            _ => [0x00, 0x00, 0x00, 255],
+        };
+        for (index, frame) in frames.iter().enumerate() {
+            let col = (index as u32) % columns;
+            let row = (index as u32) / columns;
+            let cell_x = params.margin + col * (cell_width + params.gap);
+            let cell_y = params.margin + row * (params.label_height + cell_height + params.gap);
+            let full_height = params.label_height + cell_height;
+            for y in 0..full_height {
+                for x in 0..cell_width {
+                    let px = cell_x + x;
+                    let py = cell_y + y;
+                    let pixel = background_pixel(background, cell_x, cell_y, px, py);
+                    put_pixel(&mut image, width, height, px, py, pixel);
+                }
+            }
+            draw_label(
+                &mut image,
+                width,
+                height,
+                frame,
+                cell_x,
+                cell_y,
+                cell_width,
+                params.label_height,
+                label_color,
+            );
+        }
+        Ok(Self {
+            background,
+            layout,
+            frames,
+            image,
+            columns,
+            max_pixels,
+        })
+    }
+
+    pub fn background(&self) -> PreviewBackground {
+        self.background
+    }
+
+    pub fn columns(&self) -> u32 {
+        self.columns
+    }
+
+    pub fn draw_frame(&mut self, index: usize, source: &RenderSource<'_>) -> Result<(), ApiError> {
+        let Some(frame) = self.frames.get(index).cloned() else {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "preview frame index is out of range",
             ));
         };
+        if frame.empty {
+            return Ok(());
+        }
+        let width = self.layout.width;
+        let height = self.layout.height;
         let dst = frame.preview_rect;
         let canvas = compose_frame_pixels(
             source.rgba,
@@ -529,15 +626,82 @@ fn render_layout_png(
                 let inv = 255 - a;
                 for channel in 0..3 {
                     let src_c = pixel[channel] as u32;
-                    let dst_c = image[dst_index + channel] as u32;
+                    let dst_c = self.image[dst_index + channel] as u32;
                     let blended = (src_c * a + dst_c * inv + 127) / 255;
-                    image[dst_index + channel] = blended.min(255) as u8;
+                    self.image[dst_index + channel] = blended.min(255) as u8;
                 }
-                image[dst_index + 3] = 255;
+                self.image[dst_index + 3] = 255;
             }
         }
+        Ok(())
     }
-    encode_rgba_png(width, height, &image)
+
+    pub fn encode_png(self) -> Result<Vec<u8>, ApiError> {
+        encode_rgba_png_bounded(
+            self.layout.width,
+            self.layout.height,
+            &self.image,
+            self.max_pixels,
+        )
+    }
+}
+
+fn render_layout_png(
+    params: LayoutParams,
+    request: &RenderRequest<'_>,
+) -> Result<Vec<u8>, ApiError> {
+    let width = request.layout.width;
+    let height = request.layout.height;
+    if request.layout.frames.len() != request.frames.len() {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "preview layout does not match frame list",
+        ));
+    }
+    let (max_dimension, max_pixels) = preview_output_limits(request.frames.len());
+    if width == 0
+        || height == 0
+        || width > max_dimension
+        || height > max_dimension
+        || (width as u64).saturating_mul(height as u64) > max_pixels
+    {
+        return Err(invalid(
+            "preview dimensions exceed the maximum output size",
+            "pixel_limit_exceeded",
+        )
+        .with_detail("max_dimension", max_dimension)
+        .with_detail("max_pixels", max_pixels));
+    }
+    for source in &request.sources {
+        if source.rgba.len() < (source.width as usize) * (source.height as usize) * 4 {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "source pixel buffer is truncated",
+            ));
+        }
+    }
+    let mut canvas = LayoutRenderCanvas::new(
+        params,
+        request.kind,
+        request.background,
+        request.layout.clone(),
+        request.frames.clone(),
+    )?;
+    for (index, frame) in request.frames.iter().enumerate() {
+        if frame.empty {
+            continue;
+        }
+        let Some(source) = request.sources.iter().find(|source| {
+            source.role == frame.source_file && source.ordinal == frame.source_file_ordinal
+        }) else {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "preview frame references a missing source file",
+            ));
+        };
+        canvas.draw_frame(index, source)?;
+    }
+    canvas.encode_png()
 }
 
 #[derive(Debug, Default)]
@@ -561,7 +725,7 @@ impl FramePreviewProcessor for ShioriFramePreview {
     }
 
     fn layout(&self, request: &LayoutRequest) -> Result<PreviewLayout, ApiError> {
-        compute_layout(self.descriptor().layout, request)
+        compute_layout_for_preview(self.descriptor().layout, request)
     }
 
     fn render_png(&self, request: &RenderRequest<'_>) -> Result<Vec<u8>, ApiError> {
@@ -596,7 +760,7 @@ impl FramePreviewProcessor for LosslessCropPreviewProcessor {
     }
 
     fn layout(&self, request: &LayoutRequest) -> Result<PreviewLayout, ApiError> {
-        compute_layout(self.descriptor().layout, request)
+        compute_layout_for_preview(self.descriptor().layout, request)
     }
 
     fn render_png(&self, request: &RenderRequest<'_>) -> Result<Vec<u8>, ApiError> {

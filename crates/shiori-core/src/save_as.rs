@@ -9,12 +9,12 @@ use std::sync::Arc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use shiori_api::{
-    ActorRef, ApiError, AssetClass, ErrorCode, FieldSource, FieldSourceKind, FileRefView, FileRole,
-    FrameMapView, FrameStructureMode, FrameStructureSummary, FrameView,
+    ActorRef, ApiError, AssetClass, ErrorCode, ExportManifest, FieldSource, FieldSourceKind,
+    FileRefView, FileRole, FrameMapView, FrameStructureMode, FrameStructureSummary, FrameView,
     IDEMPOTENCY_RETENTION_SECONDS, JobKind, JobOwnerKind, JobResult, JobStatus, MetadataChange,
     MetadataFields, Placement, Point, Rect, RelationKind, RelationRef, SaveAsJobResult,
-    SaveAsSelection, SaveAsSubmitResult, SaveAsTiming, SelectionScope, SequenceView,
-    TechnicalFacts, VersionOrigin,
+    SaveAsSelection, SaveAsSubmitResult, SaveAsTiming, SelectionScope, SequenceView, Size,
+    TechnicalFacts, TimedSamplingPlan, TimedSamplingSpec, VersionOrigin,
 };
 
 use crate::assets::{self, VersionRow};
@@ -55,6 +55,57 @@ fn invalid(message: impl Into<String>, field: &str, reason: &str) -> ApiError {
         .with_detail("reason", reason)
 }
 
+fn parse_timed_save_as_timing(raw: &Value) -> Result<SaveAsTiming, ApiError> {
+    let Some(object) = raw.as_object() else {
+        return Err(invalid(
+            "timing must be an object",
+            "selection.timing",
+            "invalid_type",
+        ));
+    };
+    for key in object.keys() {
+        if !matches!(key.as_str(), "fps" | "loop" | "pivot") {
+            if key == "frame_durations_ms" {
+                return Err(invalid(
+                    "frame_durations_ms is not allowed for timed selection",
+                    "selection.timing.frame_durations_ms",
+                    "field_not_allowed",
+                ));
+            }
+            return Err(invalid(
+                format!("unknown field `selection.timing.{key}`"),
+                &format!("selection.timing.{key}"),
+                "unknown_field",
+            ));
+        }
+    }
+    let fps = match object.get("fps") {
+        None => None,
+        Some(value) => Some(validate_fps_value(value)?),
+    };
+    let loop_play = match object.get("loop") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(invalid(
+                "loop must be a boolean",
+                "selection.timing.loop",
+                "invalid_type",
+            ));
+        }
+    };
+    let pivot = match object.get("pivot") {
+        None => None,
+        Some(value) => Some(parse_pivot(value)?),
+    };
+    Ok(SaveAsTiming {
+        fps,
+        frame_durations_ms: None,
+        loop_play,
+        pivot,
+    })
+}
+
 fn parse_save_as_selection(raw: &Value) -> Result<SaveAsSelection, ApiError> {
     let Some(object) = raw.as_object() else {
         return Err(invalid(
@@ -64,7 +115,10 @@ fn parse_save_as_selection(raw: &Value) -> Result<SaveAsSelection, ApiError> {
         ));
     };
     for key in object.keys() {
-        if !matches!(key.as_str(), "scope" | "sequence" | "frame_keys" | "timing") {
+        if !matches!(
+            key.as_str(),
+            "scope" | "sequence" | "frame_keys" | "timing" | "timed"
+        ) {
             return Err(invalid(
                 format!("unknown field `selection.{key}`"),
                 &format!("selection.{key}"),
@@ -86,9 +140,10 @@ fn parse_save_as_selection(raw: &Value) -> Result<SaveAsSelection, ApiError> {
                 "sequence" => shiori_api::SelectionScope::Sequence,
                 "frames" => shiori_api::SelectionScope::Frames,
                 "all" => shiori_api::SelectionScope::All,
+                "timed" => shiori_api::SelectionScope::Timed,
                 _ => {
                     return Err(invalid(
-                        "selection.scope must be sequence, frames or all",
+                        "selection.scope must be sequence, frames, all or timed",
                         "selection.scope",
                         "invalid_value",
                     ));
@@ -135,15 +190,54 @@ fn parse_save_as_selection(raw: &Value) -> Result<SaveAsSelection, ApiError> {
             Some(keys)
         }
     };
-    let timing = match object.get("timing") {
-        None => None,
-        Some(value) => Some(parse_save_as_timing(value)?),
+    let timed = match object.get("timed") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let (normalized, _targets) =
+                crate::timed::parse_timed_sampling_spec(value, "selection.timed")?;
+            Some(normalized)
+        }
     };
+    let timing = match object.get("timing") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            if scope.is_none() && timed.is_some() {
+                None
+            } else if scope == Some(shiori_api::SelectionScope::Timed) {
+                Some(parse_timed_save_as_timing(value)?)
+            } else {
+                Some(parse_save_as_timing(value)?)
+            }
+        }
+    };
+    if scope == Some(shiori_api::SelectionScope::Timed) {
+        if sequence.is_some() {
+            return Err(invalid(
+                "sequence is not allowed for timed selection",
+                "selection.sequence",
+                "field_not_allowed",
+            ));
+        }
+        if frame_keys.is_some() {
+            return Err(invalid(
+                "frame_keys is not allowed for timed selection",
+                "selection.frame_keys",
+                "field_not_allowed",
+            ));
+        }
+    } else if scope.is_some() && timed.is_some() {
+        return Err(invalid(
+            "timed is only allowed for timed selection",
+            "selection.timed",
+            "field_not_allowed",
+        ));
+    }
     Ok(SaveAsSelection {
         scope,
         sequence,
         frame_keys,
         timing,
+        timed,
     })
 }
 
@@ -532,6 +626,10 @@ enum ResolvedSaveAsSelection {
         frame_keys: Vec<String>,
         timing: SaveAsTiming,
     },
+    Timed {
+        plan: TimedSamplingPlan,
+        timing: SaveAsTiming,
+    },
     All,
 }
 
@@ -584,6 +682,12 @@ impl ResolvedSaveAsSelection {
             ResolvedSaveAsSelection::Frames { frame_keys, timing } => json!({
                 "scope": "frames",
                 "frame_keys": frame_keys,
+                "timing": timing_json(timing),
+            }),
+            ResolvedSaveAsSelection::Timed { plan, timing } => json!({
+                "scope": "timed",
+                "timed": plan.spec,
+                "plan": plan,
                 "timing": timing_json(timing),
             }),
             ResolvedSaveAsSelection::All => json!({ "scope": "all" }),
@@ -668,6 +772,57 @@ impl ResolvedSaveAsSelection {
                 }
                 Ok(ResolvedSaveAsSelection::Frames { frame_keys, timing })
             }
+            "timed" => {
+                let spec_value = value.get("timed").cloned().ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        "stored timed selection is missing spec",
+                    )
+                })?;
+                let spec: TimedSamplingSpec = serde_json::from_value(spec_value).map_err(|_| {
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        "stored timed selection spec is invalid",
+                    )
+                })?;
+                let plan_value = value.get("plan").cloned().ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        "stored timed selection is missing plan",
+                    )
+                })?;
+                let plan: TimedSamplingPlan = serde_json::from_value(plan_value).map_err(|_| {
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        "stored timed selection plan is invalid",
+                    )
+                })?;
+                if plan.version_id != version.version_id
+                    || plan.target_count as usize != plan.targets.len()
+                    || spec.track_id != plan.spec.track_id
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::Internal,
+                        "stored timed selection does not match the source version",
+                    ));
+                }
+                let timing_value = value.get("timing").cloned().ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        "stored timed selection is missing timing",
+                    )
+                })?;
+                let timing = parse_timed_save_as_timing(&timing_value).map_err(|_| {
+                    ApiError::new(ErrorCode::Internal, "stored timed timing is invalid")
+                })?;
+                let timing = SaveAsTiming {
+                    fps: timing.fps,
+                    frame_durations_ms: None,
+                    loop_play: timing.loop_play,
+                    pivot: timing.pivot,
+                };
+                Ok(ResolvedSaveAsSelection::Timed { plan, timing })
+            }
             "all" => Ok(ResolvedSaveAsSelection::All),
             _ => Err(ApiError::new(
                 ErrorCode::Internal,
@@ -677,16 +832,94 @@ impl ResolvedSaveAsSelection {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PreparedTimedSaveAs {
+    plan: TimedSamplingPlan,
+    timing: SaveAsTiming,
+}
+
 fn resolve_save_as_selection(
     selection: Option<&SaveAsSelection>,
     version: &VersionRow,
+    asset_class: AssetClass,
+    prepared_timed: Option<&PreparedTimedSaveAs>,
 ) -> Result<ResolvedSaveAsSelection, ApiError> {
     let scope = match selection.and_then(|selection| selection.scope) {
         Some(scope) => scope,
+        None if asset_class == AssetClass::TimedMedia => {
+            return Err(invalid(
+                "timed media requires an explicit timed selection",
+                "selection.scope",
+                "timed_selection_required",
+            ));
+        }
+        None if selection
+            .and_then(|selection| selection.timed.as_ref())
+            .is_some() =>
+        {
+            return Err(invalid(
+                "timed selection is only supported for timed media assets",
+                "selection.scope",
+                "timed_not_applicable",
+            ));
+        }
         None if version.sequences.is_empty() => SelectionScope::All,
         None => SelectionScope::Sequence,
     };
+    if scope != SelectionScope::Timed {
+        if asset_class == AssetClass::TimedMedia {
+            return Err(invalid(
+                "timed media requires an explicit timed selection",
+                "selection.scope",
+                "timed_selection_required",
+            ));
+        }
+        if selection
+            .and_then(|selection| selection.timed.as_ref())
+            .is_some()
+        {
+            return Err(invalid(
+                "timed is only allowed for timed selection",
+                "selection.timed",
+                "field_not_allowed",
+            ));
+        }
+    }
     match scope {
+        SelectionScope::Timed => {
+            if asset_class != AssetClass::TimedMedia {
+                return Err(invalid(
+                    "timed selection is only supported for timed media assets",
+                    "selection.scope",
+                    "timed_not_applicable",
+                ));
+            }
+            let Some(selection) = selection else {
+                return Err(invalid(
+                    "timed selection requires a timed specification",
+                    "selection.timed",
+                    "missing_field",
+                ));
+            };
+            let Some(spec) = selection.timed.as_ref() else {
+                return Err(invalid(
+                    "timed selection requires a timed specification",
+                    "selection.timed",
+                    "missing_field",
+                ));
+            };
+            let Some(prepared) = prepared_timed else {
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    "timed save-as selection was not pre-resolved",
+                ));
+            };
+            let _ = spec;
+            Ok(ResolvedSaveAsSelection::Timed {
+                plan: prepared.plan.clone(),
+                timing: prepared.timing.clone(),
+            })
+        }
         SelectionScope::Sequence => {
             if let Some(selection) = selection {
                 if selection.frame_keys.is_some() {
@@ -880,6 +1113,170 @@ pub(crate) fn submit(
     }
 }
 
+fn prepare_timed_save_as(
+    state: &CoreState,
+    auth: &AuthContext,
+    raw: &RawSaveAs,
+    selection: &SaveAsSelection,
+) -> Result<PreparedTimedSaveAs, ApiError> {
+    let spec = selection.timed.as_ref().ok_or_else(|| {
+        invalid(
+            "timed selection requires a timed specification",
+            "selection.timed",
+            "missing_field",
+        )
+    })?;
+    let (version, version_class) = {
+        let conn = state.db.lock();
+        let asset = assets::load_asset(&conn, &raw.asset_id)?
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
+        assets::require_access_asset(&conn, auth, &asset)?;
+        match asset.lifecycle {
+            shiori_api::LifecycleState::Active => {}
+            shiori_api::LifecycleState::Trashed => {
+                return Err(ApiError::new(ErrorCode::Conflict, "asset is not active")
+                    .with_detail("reason", "asset_not_active"));
+            }
+            shiori_api::LifecycleState::Purged => {
+                return Err(ApiError::new(ErrorCode::NotFound, "resource not found")
+                    .with_detail("reason", "asset_purged"));
+            }
+        }
+        let version_id = match &raw.version_id {
+            Some(version_id) => version_id.clone(),
+            None => asset
+                .current_version_id
+                .clone()
+                .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?,
+        };
+        let version = assets::load_version(&conn, &version_id)?
+            .filter(|version| version.asset_id == raw.asset_id)
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
+        let version_class = assets::asset_class_for_version(&conn, &version)?;
+        (version, version_class)
+    };
+    if version_class != AssetClass::TimedMedia {
+        return Err(invalid(
+            "timed selection is only supported for timed media assets",
+            "selection.scope",
+            "timed_not_applicable",
+        ));
+    }
+    let resolved =
+        crate::timed::resolve_timed_track(state, &raw.asset_id, &version, spec.track_id.as_deref())
+            .map_err(|error| {
+                if error.details.get("field").and_then(Value::as_str) == Some("timed.track_id") {
+                    error.with_detail("field", "selection.timed.track_id")
+                } else {
+                    error
+                }
+            })?;
+    let plan = crate::timed::build_timed_sampling_plan(
+        &version.version_id,
+        spec,
+        &resolved.track,
+        &resolved.tools,
+    )?;
+    crate::timed::map_targets_to_frames(&plan, &resolved.track, &resolved.frames)?;
+    let base_timing = selection.timing.clone().unwrap_or(SaveAsTiming {
+        fps: None,
+        frame_durations_ms: None,
+        loop_play: true,
+        pivot: None,
+    });
+    if base_timing.frame_durations_ms.is_some() {
+        return Err(invalid(
+            "frame_durations_ms is not allowed for timed selection",
+            "selection.timing.frame_durations_ms",
+            "field_not_allowed",
+        ));
+    }
+    let fps = base_timing
+        .fps
+        .unwrap_or_else(|| plan.spec.sample_rate_hz.as_f64());
+    if !fps.is_finite() || fps <= 0.0 || fps > 1000.0 {
+        return Err(invalid(
+            "fps must be greater than 0 and at most 1000",
+            "selection.timing.fps",
+            "invalid_fps",
+        ));
+    }
+    let timing = SaveAsTiming {
+        fps: Some(fps),
+        frame_durations_ms: None,
+        loop_play: base_timing.loop_play,
+        pivot: base_timing.pivot,
+    };
+    Ok(PreparedTimedSaveAs { plan, timing })
+}
+
+fn delivery_timed_mismatch(field: &str, message: impl Into<String>) -> ApiError {
+    invalid(message, field, "delivery_timed_mismatch")
+}
+
+fn verify_delivery_timed_spec_tx(
+    conn: &Connection,
+    delivery_id: &str,
+    item_index: u32,
+    plan: &TimedSamplingPlan,
+) -> Result<(), ApiError> {
+    let manifest_json: Option<String> = db::map_db(
+        "save_as delivery manifest read",
+        conn.query_row(
+            "SELECT manifest_json FROM export_deliveries WHERE delivery_id = ?1",
+            params![delivery_id],
+            |row| row.get(0),
+        )
+        .optional(),
+    )?;
+    let Some(manifest_json) = manifest_json else {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "delivery manifest is missing",
+        ));
+    };
+    let manifest: ExportManifest = serde_json::from_str(&manifest_json)
+        .map_err(|error| db::internal_error("delivery manifest decode", error))?;
+    let Some(item) = manifest.items.iter().find(|item| item.index == item_index) else {
+        return Err(delivery_timed_mismatch(
+            "delivery_item_index",
+            "delivery item is missing from the manifest",
+        ));
+    };
+    let Some(timed) = item.timed_frames.as_ref() else {
+        return Err(delivery_timed_mismatch(
+            "delivery_item_index",
+            "delivery item is not a timed frame export",
+        ));
+    };
+    let spec_matches = timed.spec.track_id == plan.spec.track_id
+        && timed.spec.start_ms == plan.spec.start_ms
+        && timed.spec.end_ms == plan.spec.end_ms
+        && timed.spec.sample_rate_hz == plan.spec.sample_rate_hz
+        && timed.spec.playback_fps == plan.spec.playback_fps
+        && timed.track_id == plan.track_id
+        && timed.time_base == plan.time_base
+        && timed.frames.len() == plan.targets.len();
+    if !spec_matches {
+        return Err(delivery_timed_mismatch(
+            "delivery_item_index",
+            "delivery timed sampling plan does not match the request",
+        ));
+    }
+    for (frame, target) in timed.frames.iter().zip(plan.targets.iter()) {
+        if frame.index != target.index
+            || frame.frame_key != target.frame_key
+            || frame.target_time != target.target_time
+        {
+            return Err(delivery_timed_mismatch(
+                "delivery_item_index",
+                "delivery timed frame mapping does not match the request",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn submit_inner(
     state: &CoreState,
     auth: &AuthContext,
@@ -940,6 +1337,13 @@ fn submit_inner(
     let actor_ref_value = serde_json::to_value(&actor_ref)
         .map_err(|error| db::internal_error("actor encode", error))?;
     let adapter = auth.session().map(|session| session.adapter.clone());
+
+    let prepared_timed = match raw.selection.as_ref() {
+        Some(selection) if selection.scope == Some(SelectionScope::Timed) => {
+            Some(prepare_timed_save_as(state, auth, &raw, selection)?)
+        }
+        _ => None,
+    };
 
     let mut conn = state.db.lock();
     let tx = db::map_db("transaction begin", conn.transaction())?;
@@ -1016,18 +1420,41 @@ fn submit_inner(
     let version = assets::load_version(&tx, &version_id)?
         .filter(|version| version.asset_id == raw.asset_id)
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
-    if version.frame_map.mode == FrameStructureMode::None {
+    if let Some(prepared) = &prepared_timed
+        && prepared.plan.version_id != version_id
+    {
+        if bind_current {
+            return Err(save_as_stale_error(&tx, &raw.asset_id, &version_id));
+        }
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "timed selection was resolved against a different version",
+        ));
+    }
+    let version_class = assets::asset_class_for_version(&tx, &version)?;
+    let resolved_selection = resolve_save_as_selection(
+        raw.selection.as_ref(),
+        &version,
+        version_class,
+        prepared_timed.as_ref(),
+    )?;
+    if version_class != AssetClass::TimedMedia && version.frame_map.mode == FrameStructureMode::None
+    {
         let mut error = ApiError::new(
             ErrorCode::UnsupportedType,
             "save_as is only supported for frame assets",
         )
         .with_detail("reason", "unsupported_asset_class")
-        .with_detail("asset_class", assets::asset_class_as_str(asset.asset_class))
+        .with_detail("asset_class", assets::asset_class_as_str(version_class))
         .with_detail("capability", {
+            let mut preview_via = "content.preview";
+            if version_class == AssetClass::TimedMedia {
+                preview_via = "previews.timed";
+            }
             let mut capability = serde_json::json!({
                 "supported": false,
-                "asset_class": assets::asset_class_as_str(asset.asset_class),
-                "preview_via": "content.preview",
+                "asset_class": assets::asset_class_as_str(version_class),
+                "preview_via": preview_via,
                 "message": "non-frame assets cannot be materialized as frame sequences",
             });
             if let Some(stored) = crate::content::load_profile_view(&tx, &version.version_id)? {
@@ -1041,7 +1468,6 @@ fn submit_inner(
         }
         return Err(error);
     }
-    let resolved_selection = resolve_save_as_selection(raw.selection.as_ref(), &version)?;
     let selection_value = resolved_selection.selection_json();
     let selection_json = canonical_json_string(&selection_value)
         .map_err(|error| db::internal_error("selection canonical", error))?;
@@ -1067,6 +1493,9 @@ fn submit_inner(
                 "delivery_item_index",
                 "delivery_item_mismatch",
             ));
+        }
+        if let ResolvedSaveAsSelection::Timed { plan, .. } = &resolved_selection {
+            verify_delivery_timed_spec_tx(&tx, delivery_id, *item_index, plan)?;
         }
     }
     let job_id = jobs::new_job_id();
@@ -1403,6 +1832,8 @@ struct BuiltSaveAsFiles {
     created_blob_count: u32,
     total_bytes: u64,
     placed_blobs: Vec<blob::PlacedBlob>,
+    derivation_selection: Option<Value>,
+    derivation_processor: Option<(String, String, Value)>,
 }
 
 fn save_as_derived_dir(library_root: &Path, job_id: &str) -> PathBuf {
@@ -1538,6 +1969,12 @@ fn build_save_as_files(
                 };
                 (keys, sequences, default_sequence)
             }
+            ResolvedSaveAsSelection::Timed { .. } => {
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    "timed selection requires the timed save-as worker",
+                ));
+            }
         };
         let mut new_frames = Vec::with_capacity(selected_keys.len());
         let mut specs = Vec::with_capacity(selected_keys.len());
@@ -1669,6 +2106,353 @@ fn build_save_as_files(
         created_blob_count,
         total_bytes,
         placed_blobs,
+        derivation_selection: None,
+        derivation_processor: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_save_as_timed_files(
+    state: &CoreState,
+    job: &ClaimedJob,
+    version: &VersionRow,
+    stored_plan: &TimedSamplingPlan,
+    timing: &SaveAsTiming,
+    delivery_id: Option<&str>,
+    delivery_item_index: Option<u32>,
+) -> Result<BuiltSaveAsFiles, ApiError> {
+    let resolved = crate::timed::resolve_timed_track(
+        state,
+        &version.asset_id,
+        version,
+        stored_plan.spec.track_id.as_deref(),
+    )?;
+    let fresh_plan = crate::timed::build_timed_sampling_plan(
+        &version.version_id,
+        &stored_plan.spec,
+        &resolved.track,
+        &resolved.tools,
+    )?;
+    let same_plan = fresh_plan.track_id == stored_plan.track_id
+        && fresh_plan.time_base == stored_plan.time_base
+        && fresh_plan.start_ms == stored_plan.start_ms
+        && fresh_plan.end_ms == stored_plan.end_ms
+        && fresh_plan.target_count == stored_plan.target_count
+        && fresh_plan.spec == stored_plan.spec
+        && fresh_plan.targets == stored_plan.targets;
+    if !same_plan {
+        return Err(invalid(
+            "stored timed plan does not match the source version",
+            "selection.timed",
+            "timed_plan_mismatch",
+        ));
+    }
+    let mapped =
+        crate::timed::map_targets_to_frames(&fresh_plan, &resolved.track, &resolved.frames)?;
+    let (blob_path, expected_blob_sha) = crate::timed::primary_blob_path(state, version)?;
+    let (actual_blob_sha, _) = crate::media::file_sha256(&blob_path)
+        .map_err(|error| db::internal_error("save_as source blob hash", format!("{error}")))?;
+    if actual_blob_sha != expected_blob_sha {
+        return Err(invalid(
+            "source blob does not match the version reference",
+            "selection.timed",
+            "source_blob_mismatch",
+        ));
+    }
+    let delivery_frames = if let Some(delivery_id) = delivery_id {
+        let Some(item_index) = delivery_item_index else {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "delivery item index is missing",
+            ));
+        };
+        let manifest_json: Option<String> = {
+            let conn = state.db.lock();
+            db::map_db(
+                "save_as delivery manifest read",
+                conn.query_row(
+                    "SELECT manifest_json FROM export_deliveries WHERE delivery_id = ?1",
+                    params![delivery_id],
+                    |row| row.get(0),
+                )
+                .optional(),
+            )?
+        };
+        let verification_failed =
+            |message: &str| invalid(message, "selection.timed", "delivery_verification_failed");
+        let Some(manifest_json) = manifest_json else {
+            return Err(verification_failed("delivery manifest is missing"));
+        };
+        let manifest: ExportManifest = serde_json::from_str(&manifest_json)
+            .map_err(|_| verification_failed("delivery manifest is invalid"))?;
+        let item = manifest
+            .items
+            .iter()
+            .find(|item| item.index == item_index)
+            .ok_or_else(|| verification_failed("delivery item is missing"))?;
+        let timed = item
+            .timed_frames
+            .as_ref()
+            .ok_or_else(|| verification_failed("delivery item is not a timed export"))?;
+        if timed.track_id != fresh_plan.track_id
+            || timed.time_base != fresh_plan.time_base
+            || timed.spec != fresh_plan.spec
+            || timed.frames.len() != mapped.len()
+        {
+            return Err(verification_failed(
+                "delivery timed plan does not match the extracted frames",
+            ));
+        }
+        Some(timed.frames.clone())
+    } else {
+        None
+    };
+    let derived_dir = save_as_derived_dir(state.library.root(), &job.job_id);
+    let mut groups: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+    for (slot, target) in mapped.iter().enumerate() {
+        groups.entry(target.decode_index).or_default().push(slot);
+    }
+    struct SlotPng {
+        path: PathBuf,
+        sha256: String,
+        size_bytes: u64,
+        width: u32,
+        height: u32,
+        pixel_sha256: String,
+    }
+    let mut slot_outputs: Vec<Option<SlotPng>> = (0..mapped.len()).map(|_| None).collect();
+    let temp_dir = state.library.root().join("tmp").join("content");
+    let extracted = crate::timed::stream_frames_for_mapping(
+        &blob_path,
+        &resolved.track,
+        &resolved.frames,
+        &mapped,
+        &resolved.tools,
+        &temp_dir,
+        || {
+            if jobs::is_cancel_requested(state, &job.job_id) {
+                Err(jobs::job_cancelled_error(&job.job_id))
+            } else {
+                Ok(())
+            }
+        },
+        |source| {
+            if jobs::is_cancel_requested(state, &job.job_id) {
+                return Err(jobs::job_cancelled_error(&job.job_id));
+            }
+            let decode_index = source.frame.decode_index;
+            let slots = groups.get(&decode_index).ok_or_else(|| {
+                db::internal_error("timed save-as", "extracted source frame has no target")
+            })?;
+            let pixels = &source.pixels;
+            if let Some(expected_frames) = &delivery_frames {
+                let verification_failed = |message: &str| {
+                    invalid(message, "selection.timed", "delivery_verification_failed")
+                };
+                for &slot in slots {
+                    let target = &mapped[slot];
+                    let frame = expected_frames
+                        .get(slot)
+                        .ok_or_else(|| verification_failed("delivery timed frame is missing"))?;
+                    let expected_size = Size {
+                        width: pixels.width,
+                        height: pixels.height,
+                    };
+                    let matches = frame.index == slot as u32
+                        && frame.frame_key == target.frame_key
+                        && frame.target_time == target.target_time
+                        && frame.source_pts_ticks == target.source_pts_ticks
+                        && frame.source_pts_time_base == target.source_pts_time_base
+                        && frame.decode_index == target.decode_index
+                        && frame.source_frame_key == target.source_frame_key
+                        && frame.display_size == expected_size
+                        && frame.pixel_sha256 == source.pixel_sha256;
+                    if !matches {
+                        return Err(verification_failed(
+                            "delivery timed frame does not match the re-extracted source",
+                        ));
+                    }
+                }
+            }
+            let png = processor::encode_rgba_png(pixels.width, pixels.height, &pixels.rgba)?;
+            if png.len() as u64 > shiori_api::MAX_EXPORT_OUTPUT_FILE_BYTES {
+                return Err(ApiError::new(
+                    ErrorCode::Internal,
+                    "generated frame PNG exceeds size limit",
+                ));
+            }
+            let sha256 = sha256_hex(&png);
+            let size_bytes = png.len() as u64;
+            for &slot in slots {
+                if jobs::is_cancel_requested(state, &job.job_id) {
+                    return Err(jobs::job_cancelled_error(&job.job_id));
+                }
+                let temp_path = derived_dir.join(format!("frame-{slot:04}.png"));
+                write_temp_png(&temp_path, &png)?;
+                slot_outputs[slot] = Some(SlotPng {
+                    path: temp_path,
+                    sha256: sha256.clone(),
+                    size_bytes,
+                    width: pixels.width,
+                    height: pixels.height,
+                    pixel_sha256: source.pixel_sha256.clone(),
+                });
+            }
+            Ok(())
+        },
+    )?;
+    crate::timed::update_media_frame_digests(
+        state,
+        &version.version_id,
+        &resolved.track.track_id,
+        &extracted,
+    )?;
+    let mut file_refs = Vec::with_capacity(mapped.len());
+    let mut placed_blobs = Vec::with_capacity(mapped.len());
+    let mut new_frames = Vec::with_capacity(mapped.len());
+    let mut frame_keys = Vec::with_capacity(mapped.len());
+    let mut derived_frames = Vec::with_capacity(mapped.len());
+    let mut created_blob_count = 0u32;
+    let mut total_bytes = 0u64;
+    for (slot, target) in mapped.iter().enumerate() {
+        if jobs::is_cancel_requested(state, &job.job_id) {
+            let _ = fs::remove_dir_all(&derived_dir);
+            return Err(jobs::job_cancelled_error(&job.job_id));
+        }
+        let Some(slot_output) = slot_outputs[slot].take() else {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "timed save-as output frame is missing",
+            ));
+        };
+        let (role, ordinal) = if slot == 0 {
+            (FileRole::Primary, 0u32)
+        } else {
+            (FileRole::Attachment, (slot - 1) as u32)
+        };
+        let name = format!("frame-{slot:04}.png");
+        let staged =
+            blob::stage_source_file(state.library.root(), &slot_output.path, name.clone())?;
+        if staged.sha256 != slot_output.sha256 || staged.size_bytes != slot_output.size_bytes {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "staged frame PNG verification failed",
+            ));
+        }
+        let technical_facts = staged.technical_facts();
+        if technical_facts.source_width != slot_output.width
+            || technical_facts.source_height != slot_output.height
+        {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "staged frame PNG dimensions mismatch",
+            ));
+        }
+        let placed = staged.finalize()?;
+        let _ = fs::remove_file(&slot_output.path);
+        if placed.created {
+            created_blob_count = created_blob_count.saturating_add(1);
+        }
+        total_bytes = total_bytes.saturating_add(placed.size_bytes);
+        file_refs.push(FileRefView {
+            role,
+            ordinal,
+            name,
+            mime: "image/png".to_string(),
+            blob_sha256: placed.sha256.clone(),
+            size_bytes: placed.size_bytes,
+            relative_path: None,
+            technical_facts: Some(placed.technical_facts.clone()),
+        });
+        placed_blobs.push(placed);
+        let frame_key = format!("f{slot:02}");
+        frame_keys.push(frame_key.clone());
+        new_frames.push(FrameView {
+            key: frame_key,
+            index: slot as u32,
+            source_file: role,
+            source_file_ordinal: ordinal,
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: slot_output.width,
+                height: slot_output.height,
+            },
+            empty: false,
+            rotated: None,
+            trim: None,
+            source_size: None,
+            pivot: timing.pivot,
+        });
+        derived_frames.push(json!({
+            "index": slot,
+            "frame_key": format!("f{slot:02}"),
+            "target_frame_key": target.frame_key,
+            "target_time": {"num": target.target_time.num, "den": target.target_time.den},
+            "target_time_ms": target.target_time_ms,
+            "source_pts_ticks": target.source_pts_ticks,
+            "source_pts_time_base": {"num": target.source_pts_time_base.num, "den": target.source_pts_time_base.den},
+            "source_frame_key": target.source_frame_key,
+            "decode_index": target.decode_index,
+            "pixel_sha256": slot_output.pixel_sha256,
+            "display_size": {"width": slot_output.width, "height": slot_output.height},
+        }));
+    }
+    let frame_map = FrameMapView {
+        mode: FrameStructureMode::Files,
+        grid: None,
+        frames: new_frames,
+    };
+    let sequence = SequenceView {
+        name: "default".to_string(),
+        frames: frame_keys,
+        fps: timing.fps,
+        frame_durations_ms: None,
+        loop_play: timing.loop_play,
+        pivot: timing.pivot,
+    };
+    let sequences = vec![sequence];
+    let default_sequence = Some("default".to_string());
+    let summary = crate::frames::summarize(&frame_map, &sequences, Some("default"));
+    let technical_facts = file_refs
+        .first()
+        .and_then(|file_ref| file_ref.technical_facts.clone())
+        .ok_or_else(|| ApiError::new(ErrorCode::Internal, "save_as produced no files"))?;
+    let derivation_selection = json!({
+        "scope": "timed",
+        "timed": fresh_plan.spec,
+        "timing": timing_json(timing),
+        "plan": fresh_plan,
+        "frames": derived_frames,
+    });
+    let tools_json = serde_json::to_value(crate::timed::tool_refs_json(&resolved.tools))
+        .map_err(|error| db::internal_error("tools encode", error))?;
+    let params = json!({
+        "format": "png",
+        "extractor": {
+            "id": crate::timed::EXTRACTOR_ID,
+            "version": crate::timed::EXTRACTOR_VERSION,
+        },
+        "mapping_policy": crate::timed::MAPPING_POLICY,
+        "tools": tools_json,
+    });
+    Ok(BuiltSaveAsFiles {
+        asset_class: AssetClass::FrameSequence,
+        file_refs,
+        technical_facts,
+        frame_map,
+        sequences,
+        default_sequence,
+        summary,
+        created_blob_count,
+        total_bytes,
+        placed_blobs,
+        derivation_selection: Some(derivation_selection),
+        derivation_processor: Some((
+            crate::timed::TIMED_SAVE_AS_PROCESSOR_ID.to_string(),
+            crate::timed::TIMED_SAVE_AS_PROCESSOR_VERSION.to_string(),
+            params,
+        )),
     })
 }
 
@@ -1711,6 +2495,23 @@ fn classify_save_as_failure(error: &ApiError) -> Option<(String, Option<Value>)>
             match reason {
                 "asset_not_active" => Some(("asset_not_active".to_string(), None)),
                 "placement_conflict" => Some(("placement_conflict".to_string(), None)),
+                _ => Some(("internal".to_string(), None)),
+            }
+        }
+        ErrorCode::InvalidRequest | ErrorCode::UnsupportedType => {
+            let reason = error
+                .details
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match reason {
+                "delivery_verification_failed"
+                | "timed_plan_mismatch"
+                | "source_blob_mismatch"
+                | "tool_missing"
+                | "invalid_timed_media"
+                | "no_video_track"
+                | "no_video_frames" => Some((reason.to_string(), None)),
                 _ => Some(("internal".to_string(), None)),
             }
         }
@@ -1927,9 +2728,21 @@ fn insert_save_as_commit(
             params![new_asset_id, plan.source_asset_id, source_json],
         ),
     )?;
-    let selection_json = canonical_json_string(&plan.selection)
+    let committed_selection = built
+        .derivation_selection
+        .clone()
+        .unwrap_or_else(|| plan.selection.clone());
+    let selection_json = canonical_json_string(&committed_selection)
         .map_err(|error| db::internal_error("selection canonical", error))?;
-    let params_json = canonical_json_string(&json!({ "format": "png" }))
+    let (processor_id, processor_version, params_value) = match &built.derivation_processor {
+        Some((id, version, params)) => (id.clone(), version.clone(), params.clone()),
+        None => (
+            shiori_api::SAVE_AS_PROCESSOR_ID.to_string(),
+            shiori_api::SAVE_AS_PROCESSOR_VERSION.to_string(),
+            json!({ "format": "png" }),
+        ),
+    };
+    let params_json = canonical_json_string(&params_value)
         .map_err(|error| db::internal_error("save_as params canonical", error))?;
     db::map_db(
         "save_as derivation insert",
@@ -1944,8 +2757,8 @@ fn insert_save_as_commit(
                 plan.source_asset_id,
                 plan.source_version_id,
                 selection_json,
-                shiori_api::SAVE_AS_PROCESSOR_ID,
-                shiori_api::SAVE_AS_PROCESSOR_VERSION,
+                processor_id,
+                processor_version,
                 params_json,
                 plan.delivery_id,
                 plan.delivery_item_index.map(|index| index as i64),
@@ -2023,7 +2836,7 @@ fn insert_save_as_commit(
         "version_id".to_string(),
         Value::String(new_version_id.clone()),
     );
-    detail.insert("selection".to_string(), plan.selection.clone());
+    detail.insert("selection".to_string(), committed_selection);
     detail.insert("frame_count".to_string(), json!(frame_count));
     detail.insert("file_count".to_string(), json!(file_count));
     detail.insert(
@@ -2117,7 +2930,22 @@ fn run_save_as_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, A
             return Err(error);
         }
     };
-    let built = match build_save_as_files(state, job, &version, &selection) {
+    let built_result = match &selection {
+        ResolvedSaveAsSelection::Timed {
+            plan: timed_plan,
+            timing,
+        } => build_save_as_timed_files(
+            state,
+            job,
+            &version,
+            timed_plan,
+            timing,
+            plan.delivery_id.as_deref(),
+            plan.delivery_item_index,
+        ),
+        _ => build_save_as_files(state, job, &version, &selection),
+    };
+    let built = match built_result {
         Ok(built) => {
             let _ = built.placed_blobs.len();
             built

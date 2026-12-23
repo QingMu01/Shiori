@@ -2700,6 +2700,9 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
              DELETE FROM settings WHERE key = \'access_generation\';
              DROP TABLE IF EXISTS content_units;
              DROP TABLE IF EXISTS content_profiles;
+             DROP TABLE IF EXISTS media_frames;
+             DROP TABLE IF EXISTS timed_tracks;
+             DROP TABLE IF EXISTS media_checkpoints;
              CREATE TABLE assets_downgraded AS SELECT * FROM assets;
              CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
              DROP TABLE assets;
@@ -2710,7 +2713,8 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
              ALTER TABLE version_file_refs DROP COLUMN relative_path;
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
-             DELETE FROM schema_migrations WHERE version IN (11, 12, 13, 14, 15, 16, 17, 18);",
+             DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DELETE FROM schema_migrations WHERE version IN (11, 12, 13, 14, 15, 16, 17, 18, 19, 20);",
         )
         .expect("downgrade schema to v10");
     }
@@ -2725,7 +2729,7 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        18
+        20
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -2739,7 +2743,7 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v10-to-v18-")
+            .starts_with("migration-v10-to-v20-")
     );
 
     let policies = admin.admin_field_policy_list().expect("policies");
@@ -3232,6 +3236,9 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
              DELETE FROM settings WHERE key = \'access_generation\';
              DROP TABLE IF EXISTS content_units;
              DROP TABLE IF EXISTS content_profiles;
+             DROP TABLE IF EXISTS media_frames;
+             DROP TABLE IF EXISTS timed_tracks;
+             DROP TABLE IF EXISTS media_checkpoints;
              CREATE TABLE assets_downgraded AS SELECT * FROM assets;
              CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
              DROP TABLE assets;
@@ -3242,7 +3249,8 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
              ALTER TABLE version_file_refs DROP COLUMN relative_path;
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
-             DELETE FROM schema_migrations WHERE version IN (13, 14, 15, 16, 17, 18);",
+             DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DELETE FROM schema_migrations WHERE version IN (13, 14, 15, 16, 17, 18, 19, 20);",
         )
         .expect("downgrade schema to v12");
     }
@@ -3254,7 +3262,7 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
     let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        18
+        20
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -3269,7 +3277,7 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
         .to_string_lossy()
         .to_string();
     assert!(
-        backup_name.starts_with("migration-v12-to-v18-"),
+        backup_name.starts_with("migration-v12-to-v20-"),
         "{backup_name}"
     );
     {

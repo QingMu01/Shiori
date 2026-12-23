@@ -37,6 +37,18 @@ pub fn trigger(point: &str) {
     }
 }
 
+/// Artificial delay applied inside the media index frame loop so tests can
+/// cancel or interrupt a running long task between checkpoints.
+pub fn media_index_delay() -> Duration {
+    env_ms("SHIORI_TEST_MEDIA_INDEX_DELAY_MS")
+}
+
+/// Artificial delay after the final audio waveform stage so tests can cancel
+/// between the last stage checkpoint and the terminal state write.
+pub fn media_index_audio_delay() -> Duration {
+    env_ms("SHIORI_TEST_MEDIA_INDEX_AUDIO_DELAY_MS")
+}
+
 /// Artificial delay for derived processing, only honoured in debug
 /// fault-enabled test runs. Used to prove slow work runs outside database
 /// transactions.

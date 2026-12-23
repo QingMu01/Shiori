@@ -6,9 +6,14 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use shiori_api::ContentToolView;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use shiori_api::{ApiError, ContentToolView, TimedToolRef};
 
 pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 15_000;
 pub const TOOL_PROBE_TIMEOUT_MS: u64 = 5_000;
@@ -233,6 +238,238 @@ pub fn probe_unzip() -> ToolProbe {
     probe_tool("unzip", "-v")
 }
 
+/// Probed identity and capabilities of one external media tool. The
+/// derivation cache records the binary path, size and mtime so a changed
+/// binary invalidates the cached probe without writing authoritative tables.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaToolInfo {
+    pub id: String,
+    pub available: bool,
+    pub path: Option<String>,
+    pub version: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub mtime_secs: Option<i64>,
+    #[serde(default)]
+    pub capabilities: Value,
+}
+
+impl MediaToolInfo {
+    pub fn view(&self, required: bool) -> ContentToolView {
+        ContentToolView {
+            id: self.id.clone(),
+            required,
+            available: self.available,
+            version: self.version.clone(),
+        }
+    }
+
+    pub fn tool_ref(&self) -> Option<TimedToolRef> {
+        self.version.as_ref().map(|version| TimedToolRef {
+            id: self.id.clone(),
+            version: version.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaTools {
+    pub ffmpeg: MediaToolInfo,
+    pub ffprobe: MediaToolInfo,
+}
+
+impl MediaTools {
+    pub fn tool_views(&self) -> Vec<ContentToolView> {
+        vec![self.ffmpeg.view(true), self.ffprobe.view(true)]
+    }
+
+    pub fn tool_refs(&self) -> Vec<TimedToolRef> {
+        let mut refs = Vec::new();
+        if let Some(tool) = self.ffmpeg.tool_ref() {
+            refs.push(tool);
+        }
+        if let Some(tool) = self.ffprobe.tool_ref() {
+            refs.push(tool);
+        }
+        refs
+    }
+
+    pub fn ffmpeg_available(&self) -> bool {
+        self.ffmpeg.available
+    }
+
+    pub fn ffprobe_available(&self) -> bool {
+        self.ffprobe.available
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MediaToolsCache {
+    schema: u32,
+    ffmpeg: MediaToolInfo,
+    ffprobe: MediaToolInfo,
+}
+
+fn ffmpeg_version(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let index = lower.find("version ")?;
+    let rest = &raw[index + "version ".len()..];
+    let token = rest.split_whitespace().next()?.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.chars().take(64).collect())
+    }
+}
+
+fn binary_metadata(path: &Path) -> (Option<u64>, Option<i64>) {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let size = Some(meta.len());
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs() as i64);
+            (size, mtime)
+        }
+        Err(_) => (None, None),
+    }
+}
+
+fn probe_media_tool(id: &str, temp_dir: &Path) -> MediaToolInfo {
+    let Some(path) = find_executable(id) else {
+        return MediaToolInfo {
+            id: id.to_string(),
+            available: false,
+            path: None,
+            version: None,
+            size_bytes: None,
+            mtime_secs: None,
+            capabilities: json!({"available": false}),
+        };
+    };
+    let (size_bytes, mtime_secs) = binary_metadata(&path);
+    let version = probe_version_output_with_timeout(&path, "-version", TOOL_PROBE_TIMEOUT_MS)
+        .and_then(|raw| ffmpeg_version(&raw).or_else(|| parse_version_line(&raw)));
+    let capabilities = if id == "ffmpeg" {
+        let mut encoders = serde_json::Map::new();
+        if let Ok(output) = run_tool(
+            &path,
+            &["-hide_banner".into(), "-encoders".into()],
+            temp_dir,
+            TOOL_PROBE_TIMEOUT_MS,
+            256 * 1024,
+        ) && output.status == 0
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for name in ["png", "ffv1", "libx264", "pcm_s16le"] {
+                let present = text.lines().any(|line| {
+                    let mut parts = line.split_whitespace();
+                    let _flags = parts.next();
+                    matches!(parts.next(), Some(found) if found == name)
+                });
+                encoders.insert(name.to_string(), json!(present));
+            }
+        }
+        json!({
+            "available": true,
+            "input_decode": true,
+            "rawvideo_output": true,
+            "encoders": encoders,
+        })
+    } else {
+        json!({
+            "available": true,
+            "show_streams": true,
+            "show_frames": true,
+        })
+    };
+    MediaToolInfo {
+        id: id.to_string(),
+        available: true,
+        path: Some(path.to_string_lossy().into_owned()),
+        version,
+        size_bytes,
+        mtime_secs,
+        capabilities,
+    }
+}
+
+fn media_tool_cache_valid(info: &MediaToolInfo) -> bool {
+    let current = find_executable(&info.id);
+    match (&info.path, current) {
+        (Some(cached), Some(found)) => {
+            let cached_path = Path::new(cached);
+            if cached_path != found {
+                return false;
+            }
+            let (size, mtime) = binary_metadata(&found);
+            size == info.size_bytes && mtime == info.mtime_secs
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn media_tools_cache_path(library_root: &Path) -> PathBuf {
+    library_root.join("derived").join("media-tools.json")
+}
+
+fn read_media_tools_cache(library_root: &Path) -> Option<MediaTools> {
+    let path = media_tools_cache_path(library_root);
+    let bytes = std::fs::read(&path).ok()?;
+    let cache: MediaToolsCache = serde_json::from_slice(&bytes).ok()?;
+    if cache.schema != 1
+        || cache.ffmpeg.id != "ffmpeg"
+        || cache.ffprobe.id != "ffprobe"
+        || !media_tool_cache_valid(&cache.ffmpeg)
+        || !media_tool_cache_valid(&cache.ffprobe)
+    {
+        return None;
+    }
+    Some(MediaTools {
+        ffmpeg: cache.ffmpeg,
+        ffprobe: cache.ffprobe,
+    })
+}
+
+fn write_media_tools_cache(library_root: &Path, tools: &MediaTools) {
+    let path = media_tools_cache_path(library_root);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let cache = MediaToolsCache {
+        schema: 1,
+        ffmpeg: tools.ffmpeg.clone(),
+        ffprobe: tools.ffprobe.clone(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&cache) {
+        let _ = crate::fsutil::write_atomic_private(&path, &bytes);
+    }
+}
+
+/// Probes `ffmpeg` and `ffprobe` identity, version and capabilities. When a
+/// library root is available the result is cached in `derived/media-tools.json`
+/// and invalidated when the binary path/size/mtime changes or PATH changes.
+pub fn probe_media_tools(library_root: Option<&Path>) -> MediaTools {
+    if let Some(root) = library_root
+        && let Some(cached) = read_media_tools_cache(root)
+    {
+        return cached;
+    }
+    let temp = std::env::temp_dir().join(format!("shiori-media-probe-{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&temp);
+    let tools = MediaTools {
+        ffmpeg: probe_media_tool("ffmpeg", &temp),
+        ffprobe: probe_media_tool("ffprobe", &temp),
+    };
+    let _ = std::fs::remove_dir_all(&temp);
+    if let Some(root) = library_root {
+        write_media_tools_cache(root, &tools);
+    }
+    tools
+}
+
 /// Runs a tool with an argument array (never through a shell), isolated
 /// environment, timeout and bounded output captured to temporary files.
 pub fn run_tool(
@@ -426,6 +663,433 @@ pub fn run_tool_monitored(
     })
 }
 
+#[derive(Debug)]
+pub struct ToolStreamOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+    pub status: i32,
+}
+
+/// Runs a tool while streaming stdout into a bounded in-memory buffer. Used
+/// for ffprobe JSON and rawvideo frame extraction where output size is known
+/// or must stay bounded.
+pub fn run_tool_streaming(
+    binary: &Path,
+    args: &[OsString],
+    temp_dir: &Path,
+    timeout_ms: u64,
+    max_stdout_bytes: u64,
+) -> Result<ToolStreamOutput, ToolFailure> {
+    let unique = uuid::Uuid::new_v4().to_string();
+    let _ = std::fs::create_dir_all(temp_dir);
+    let work_dir = temp_dir.join(format!("stream-{unique}"));
+    let _ = std::fs::create_dir_all(&work_dir);
+    let stderr_path = work_dir.join("stderr");
+    let cleanup = |work_dir: &Path| {
+        let _ = std::fs::remove_dir_all(work_dir);
+    };
+    let stderr_file = match File::create(&stderr_path) {
+        Ok(file) => file,
+        Err(error) => {
+            cleanup(&work_dir);
+            return Err(ToolFailure {
+                timed_out: false,
+                output_too_large: false,
+                status: None,
+                stderr: String::new(),
+                message: format!("failed to create tool stderr file: {error}"),
+            });
+        }
+    };
+    let mut command = Command::new(binary);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file))
+        .env_clear()
+        .current_dir(&work_dir);
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    if cfg!(windows) {
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+    } else {
+        command.env("LC_ALL", "C");
+        command.env("LANG", "C");
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            cleanup(&work_dir);
+            return Err(ToolFailure {
+                timed_out: false,
+                output_too_large: false,
+                status: None,
+                stderr: String::new(),
+                message: format!("failed to start tool: {error}"),
+            });
+        }
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        cleanup(&work_dir);
+        return Err(ToolFailure {
+            timed_out: false,
+            output_too_large: false,
+            status: None,
+            stderr: String::new(),
+            message: "failed to capture tool stdout".to_string(),
+        });
+    };
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let reader_exceeded = exceeded.clone();
+    let reader = std::thread::spawn(move || -> Vec<u8> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let new_len = buffer.len().saturating_add(read);
+                    if new_len as u64 > max_stdout_bytes {
+                        reader_exceeded.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                }
+                Err(_) => {
+                    reader_exceeded.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+        buffer
+    });
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut timed_out = false;
+    let mut output_exceeded = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    stop_child(&mut child);
+                    timed_out = true;
+                    break None;
+                }
+                if exceeded.load(Ordering::SeqCst)
+                    || file_exceeds(&stderr_path, MAX_TOOL_STDERR_DISK_BYTES)
+                {
+                    stop_child(&mut child);
+                    output_exceeded = true;
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                stop_child(&mut child);
+                cleanup(&work_dir);
+                return Err(ToolFailure {
+                    timed_out: false,
+                    output_too_large: false,
+                    status: None,
+                    stderr: String::new(),
+                    message: format!("failed to wait for tool: {error}"),
+                });
+            }
+        }
+    };
+    let stdout_bytes = reader.join().unwrap_or_default();
+    if timed_out {
+        let stderr = match read_bounded(&stderr_path, MAX_TOOL_STDERR_BYTES) {
+            Ok((bytes, false)) => String::from_utf8_lossy(&bytes).trim().to_string(),
+            _ => String::new(),
+        };
+        cleanup(&work_dir);
+        return Err(ToolFailure {
+            timed_out: true,
+            output_too_large: false,
+            status: None,
+            stderr,
+            message: "tool execution timed out".to_string(),
+        });
+    }
+    let stderr = match read_bounded(&stderr_path, MAX_TOOL_STDERR_BYTES) {
+        Ok((bytes, false)) => String::from_utf8_lossy(&bytes).trim().to_string(),
+        Ok((_, true)) => "stderr truncated".to_string(),
+        Err(error) => error,
+    };
+    if output_exceeded
+        || exceeded.load(Ordering::SeqCst)
+        || stdout_bytes.len() as u64 > max_stdout_bytes
+    {
+        cleanup(&work_dir);
+        return Err(ToolFailure {
+            timed_out: false,
+            output_too_large: true,
+            status: status.and_then(|status| status.code()),
+            stderr,
+            message: "tool output exceeds the configured limit".to_string(),
+        });
+    }
+    cleanup(&work_dir);
+    Ok(ToolStreamOutput {
+        stdout: stdout_bytes,
+        stderr,
+        status: status.and_then(|status| status.code()).unwrap_or(-1),
+    })
+}
+
+#[derive(Debug)]
+pub enum RawFrameStreamError {
+    Tool(ToolFailure),
+    Checkpoint(ApiError),
+    Callback(ApiError),
+    InvalidStream(String),
+}
+
+/// Runs a tool that emits fixed-size raw frames on stdout and forwards each
+/// completed frame to `on_frame` while keeping only a bounded window in
+/// memory. The callback may consume and drop each frame before the next one is
+/// read; cancellation is polled even while the tool is decoding.
+#[allow(clippy::too_many_arguments)]
+pub fn run_tool_raw_frames<C, F>(
+    binary: &Path,
+    args: &[OsString],
+    temp_dir: &Path,
+    timeout_ms: u64,
+    frame_bytes: usize,
+    max_frames: usize,
+    mut checkpoint: C,
+    mut on_frame: F,
+) -> Result<usize, RawFrameStreamError>
+where
+    C: FnMut() -> Result<(), ApiError>,
+    F: FnMut(Vec<u8>) -> Result<(), ApiError>,
+{
+    if frame_bytes == 0 || max_frames == 0 {
+        return Err(RawFrameStreamError::InvalidStream(
+            "invalid raw frame stream limits".to_string(),
+        ));
+    }
+    let unique = uuid::Uuid::new_v4().to_string();
+    let _ = std::fs::create_dir_all(temp_dir);
+    let work_dir = temp_dir.join(format!("frames-{unique}"));
+    let _ = std::fs::create_dir_all(&work_dir);
+    let stderr_path = work_dir.join("stderr");
+    let cleanup = |work_dir: &Path| {
+        let _ = std::fs::remove_dir_all(work_dir);
+    };
+    let stderr_file = match File::create(&stderr_path) {
+        Ok(file) => file,
+        Err(error) => {
+            cleanup(&work_dir);
+            return Err(RawFrameStreamError::Tool(ToolFailure {
+                timed_out: false,
+                output_too_large: false,
+                status: None,
+                stderr: String::new(),
+                message: format!("failed to create tool stderr file: {error}"),
+            }));
+        }
+    };
+    let mut command = Command::new(binary);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file))
+        .env_clear()
+        .current_dir(&work_dir);
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    if cfg!(windows) {
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+    } else {
+        command.env("LC_ALL", "C");
+        command.env("LANG", "C");
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            cleanup(&work_dir);
+            return Err(RawFrameStreamError::Tool(ToolFailure {
+                timed_out: false,
+                output_too_large: false,
+                status: None,
+                stderr: String::new(),
+                message: format!("failed to start tool: {error}"),
+            }));
+        }
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        stop_child(&mut child);
+        cleanup(&work_dir);
+        return Err(RawFrameStreamError::Tool(ToolFailure {
+            timed_out: false,
+            output_too_large: false,
+            status: None,
+            stderr: String::new(),
+            message: "failed to capture tool stdout".to_string(),
+        }));
+    };
+    let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(1);
+    let reader = std::thread::spawn(move || -> Result<usize, String> {
+        let mut count = 0usize;
+        let mut buffer = vec![0u8; frame_bytes];
+        let mut filled = 0usize;
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let mut offset = 0usize;
+                    while offset < read {
+                        let take = (frame_bytes - filled).min(read - offset);
+                        buffer[filled..filled + take]
+                            .copy_from_slice(&chunk[offset..offset + take]);
+                        filled += take;
+                        offset += take;
+                        if filled == frame_bytes {
+                            count += 1;
+                            if count > max_frames {
+                                return Err("tool produced more frames than requested".to_string());
+                            }
+                            let frame = std::mem::replace(&mut buffer, vec![0u8; frame_bytes]);
+                            filled = 0;
+                            if sender.send(frame).is_err() {
+                                return Ok(count);
+                            }
+                        }
+                    }
+                }
+                Err(_) => return Err("failed to read tool frame output".to_string()),
+            }
+        }
+        if filled != 0 {
+            return Err("tool produced a truncated raw frame".to_string());
+        }
+        Ok(count)
+    });
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut received = 0usize;
+    let mut timed_out = false;
+    let mut output_exceeded = false;
+    let mut status = None;
+    let mut pending_error: Option<RawFrameStreamError> = None;
+    loop {
+        if let Err(error) = checkpoint() {
+            stop_child(&mut child);
+            pending_error = Some(RawFrameStreamError::Checkpoint(error));
+            break;
+        }
+        if Instant::now() >= deadline {
+            stop_child(&mut child);
+            timed_out = true;
+            break;
+        }
+        if file_exceeds(&stderr_path, MAX_TOOL_STDERR_DISK_BYTES) {
+            stop_child(&mut child);
+            output_exceeded = true;
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(exit)) => status = Some(exit),
+            Ok(None) => {}
+            Err(error) => {
+                stop_child(&mut child);
+                pending_error = Some(RawFrameStreamError::Tool(ToolFailure {
+                    timed_out: false,
+                    output_too_large: false,
+                    status: None,
+                    stderr: String::new(),
+                    message: format!("failed to wait for tool: {error}"),
+                }));
+                break;
+            }
+        }
+        match receiver.recv_timeout(Duration::from_millis(10)) {
+            Ok(frame) => {
+                if received >= max_frames {
+                    stop_child(&mut child);
+                    pending_error = Some(RawFrameStreamError::InvalidStream(
+                        "tool produced more frames than requested".to_string(),
+                    ));
+                    break;
+                }
+                received += 1;
+                if let Err(error) = on_frame(frame) {
+                    stop_child(&mut child);
+                    pending_error = Some(RawFrameStreamError::Callback(error));
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(receiver);
+    let reader_result = reader
+        .join()
+        .unwrap_or_else(|_| Err("tool frame reader thread panicked".to_string()));
+    let stderr = match read_bounded(&stderr_path, MAX_TOOL_STDERR_BYTES) {
+        Ok((bytes, false)) => String::from_utf8_lossy(&bytes).trim().to_string(),
+        Ok((_, true)) => "stderr truncated".to_string(),
+        Err(error) => error,
+    };
+    cleanup(&work_dir);
+    if let Some(error) = pending_error {
+        return Err(error);
+    }
+    if timed_out {
+        return Err(RawFrameStreamError::Tool(ToolFailure {
+            timed_out: true,
+            output_too_large: false,
+            status: None,
+            stderr,
+            message: "tool execution timed out".to_string(),
+        }));
+    }
+    if output_exceeded {
+        return Err(RawFrameStreamError::Tool(ToolFailure {
+            timed_out: false,
+            output_too_large: true,
+            status: status.and_then(|status| status.code()),
+            stderr,
+            message: "tool output exceeds the configured limit".to_string(),
+        }));
+    }
+    if let Some(exit) = status
+        && !exit.success()
+    {
+        return Err(RawFrameStreamError::Tool(ToolFailure {
+            timed_out: false,
+            output_too_large: false,
+            status: exit.code(),
+            stderr,
+            message: format!("tool exited with status {}", exit.code().unwrap_or(-1)),
+        }));
+    }
+    match reader_result {
+        Ok(count) => {
+            if count != received {
+                return Err(RawFrameStreamError::InvalidStream(
+                    "tool frame stream ended inconsistently".to_string(),
+                ));
+            }
+            Ok(count)
+        }
+        Err(message) => Err(RawFrameStreamError::InvalidStream(message)),
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -495,6 +1159,31 @@ mod tests {
         .expect_err("monitored output limit expected");
         assert!(failure.output_too_large, "{failure:?}");
         assert!(!failure.timed_out, "{failure:?}");
+    }
+
+    #[test]
+    fn run_tool_streaming_preserves_stderr_on_timeout() {
+        let temp =
+            std::env::temp_dir().join(format!("shiori-stream-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).expect("temp dir");
+        let _guard = TempDirGuard(temp.clone());
+        let script = write_script(
+            &temp,
+            "timeout-detail.sh",
+            "#!/bin/sh\nprintf 'timeout-detail' >&2\nexec sleep 5\n",
+        );
+        let started = Instant::now();
+        let failure = run_tool_streaming(&script, &[], &temp, 150, 1024)
+            .expect_err("streaming timeout expected");
+        assert!(failure.timed_out, "{failure:?}");
+        assert!(failure.stderr.contains("timeout-detail"), "{failure:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let leftovers: Vec<_> = std::fs::read_dir(&temp)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("stream-"))
+            .collect();
+        assert!(leftovers.is_empty(), "stream work dirs left behind");
     }
 
     #[test]

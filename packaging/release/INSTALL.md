@@ -234,11 +234,11 @@ AI 客户端每次调用都由 Core 校验会话档位、范围、资源状态�
 
 | 档位 | MCP 可见工具数 | 能力 |
 |---|---|---|
-| `read_only` | 13 | 搜索、读取资产/预览/内容/权利、内容检查 `inspect_content`（格式能力/解析状态/单元定位/字符读取/受控预览）、facets、任务查询、直接导出 `export_assets`、相似检索 `find_similar`、候选集管理 `manage_candidates`、任务取消 `cancel_job`、能力查询 `get_capabilities`、权利读取 `get_rights` |
+| `read_only` | 13 | 搜索、读取资产/预览/内容/权利、内容检查/试听 `inspect_content`（格式能力/解析状态/单元定位/字符读取/受控预览/时间线与 `audition`）、定时预览 `get_previews`、facets、任务查询、直接导出 `export_assets`（含 `timed_frames`）、相似检索 `find_similar`（含时间参考）、候选集管理 `manage_candidates`、任务取消 `cancel_job`、能力查询 `get_capabilities`、权利读取 `get_rights` |
 | `metadata_write` | 15 | 追加 `update_metadata`（含候选集引用写回）、`update_collections` |
 | `full_content_write` | 21 | 追加 6 个内容工具（导入、替换、帧结构、移动、删除、恢复） |
 
-完整授权下共 21 个工具；导出属于只读能力，直接写入调用方指定的库外目标目录（不得位于素材库/运行时目录内）并受路径安全约束；超出策略阈值的操作会返回审批字段，需管理员在 UI/管理通道批准后重试。候选集属于创建它的会话，其他会话不可见；`find_similar` 只复用已有视觉索引、不发起外部模型调用；权利读取受独立访问规则字段范围约束，权利修订/补录/回退与访问规则管理仅经 Core API/CLI 管理通道；文档、表格、字幕、HTML/SVG 与图集/引擎包可通过搜索的 `format_id`/`format_subtype` 过滤与 `content_locations` 定位，并用 `inspect_content` 查看格式能力、外部工具版本、解析状态、内容单元和受控预览（PDF/ZIP 缺 `pdftotext`/`unzip` 时以 `tool_missing` 降级，源文件仍可读取/导出）。
+完整授权下共 21 个工具；导出属于只读能力，直接写入调用方指定的库外目标目录（不得位于素材库/运行时目录内）并受路径安全约束；超出策略阈值的操作会返回审批字段，需管理员在 UI/管理通道批准后重试。候选集属于创建它的会话，其他会话不可见；`find_similar` 只复用已有视觉索引、不发起外部模型调用；权利读取受独立访问规则字段范围约束，权利修订/补录/回退与访问规则管理仅经 Core API/CLI 管理通道；文档、表格、字幕、HTML/SVG 与图集/引擎包可通过搜索的 `format_id`/`format_subtype` 过滤与 `content_locations` 定位，并用 `inspect_content` 查看格式能力、外部工具版本、解析状态、内容单元和受控预览（PDF/ZIP 缺 `pdftotext`/`unzip` 时以 `tool_missing` 降级，源文件仍可读取/导出）。时间媒体（视频/音频容器）由 `shiori-core` 经受控 `ffmpeg`/`ffprobe` 探测与采样：支持定时帧条/联络表预览、`timed_frames` 导出与序列帧另存、`media_index` 字幕/故事板/转写分析与 `content.audition` WAV 试听；搜索可返回 `timed_match`/`timed_matches` 与带时间定位的 `content_locations`。`ffmpeg`/`ffprobe` 缺失时以 `tool_missing` 降级且源文件仍可读取/导出；转写/OCR/画面分析需配置模型 provider 并在策略中启用（默认转写禁用、手动触发）。CLI 提供 `content audition`、`preview timed`、`media index submit` 与 `analysis` 转录命令。
 
 ### 自动只读会话与手动提权
 

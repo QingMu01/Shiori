@@ -47,6 +47,7 @@ pub mod lock;
 pub mod log;
 pub mod maintenance;
 pub mod media;
+pub mod media_index;
 pub mod metadata;
 pub mod metadata_commands;
 pub mod params;
@@ -70,6 +71,7 @@ pub mod tag_promotion;
 #[doc(hidden)]
 pub mod test_support;
 pub mod time;
+pub mod timed;
 pub mod upload;
 pub mod worker;
 
@@ -189,6 +191,7 @@ pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
     import::register_default_runner();
     export::register_default_runner();
     save_as::register_default_runner();
+    media_index::register_default_runner();
 
     // Recover interrupted analysis work before accepting any requests so only
     // rows left by the previous process are marked unknown.

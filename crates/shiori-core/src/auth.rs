@@ -108,12 +108,14 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "facets.list"
         | "previews.get"
         | "previews.read"
+        | "previews.timed"
         | "content.read"
         | "content.formats"
         | "content.inspect"
         | "content.units"
         | "content.read_unit"
         | "content.preview"
+        | "content.audition"
         | "jobs.get"
         | "jobs.list"
         | "jobs.cancel"
@@ -214,6 +216,7 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.upload_session.cancel"
         | "admin.retention.set"
         | "admin.retention.purge"
+        | "admin.media_index.submit"
         | "admin.rights.revise"
         | "admin.rights.backfill"
         | "admin.rights.revert"
@@ -238,12 +241,14 @@ pub const ALL_METHOD_NAMES: &[&str] = &[
     "facets.list",
     "previews.get",
     "previews.read",
+    "previews.timed",
     "content.read",
     "content.formats",
     "content.inspect",
     "content.units",
     "content.read_unit",
     "content.preview",
+    "content.audition",
     "jobs.get",
     "jobs.list",
     "jobs.cancel",
@@ -293,6 +298,7 @@ pub const ALL_METHOD_NAMES: &[&str] = &[
     "admin.retention.get",
     "admin.retention.set",
     "admin.retention.purge",
+    "admin.media_index.submit",
     "admin.trash.list",
     "analysis.coverage",
     "admin.analysis.provider.set",

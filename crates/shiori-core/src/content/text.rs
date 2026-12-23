@@ -88,6 +88,9 @@ fn unit(
         locator,
         text,
         metadata,
+        track_id: None,
+        start_ms: None,
+        end_ms: None,
     }
 }
 

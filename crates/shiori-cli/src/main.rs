@@ -32,14 +32,15 @@ use shiori_api::{
     CandidatesGetParams, CandidatesListParams, CandidatesPreviewParams, CandidatesPreviewResult,
     CandidatesUpdateMetadataParams, CandidatesUpdateParams, CapabilityTier, ClientError,
     CollectionOperation, CollectionOperationKind, CollectionsListParams, CollectionsListResult,
-    CollectionsUpdateParams, CollectionsUpdateResult, ContentCapabilityView, ContentFormatsResult,
-    ContentInspectParams, ContentInspectResult, ContentParseState, ContentPreviewKind,
-    ContentPreviewParams, ContentPreviewResult, ContentPreviewState, ContentProfileView,
-    ContentReadUnitParams, ContentReadUnitResult, ContentToolView, ContentUnitView,
-    ContentUnitsPage, ContentUnitsParams, ControlledTermSetParams, CreateUploadSessionParams,
-    DeliveriesGetParams, DeliveriesListParams, DeliveryStatus, DeliverySummary, DeliveryView,
-    DetectFrameStructureParams, DetectFrameStructureResult, DiagnoseJobsParams, ExportSubmitResult,
-    FieldPolicyMode, FieldPolicySetParams, FileSpec, FindSimilarGranularity, FindSimilarParams,
+    CollectionsUpdateParams, CollectionsUpdateResult, ContentAuditionParams, ContentAuditionResult,
+    ContentCapabilityView, ContentFormatsResult, ContentInspectParams, ContentInspectResult,
+    ContentParseState, ContentPreviewKind, ContentPreviewParams, ContentPreviewResult,
+    ContentPreviewState, ContentProfileView, ContentReadUnitParams, ContentReadUnitResult,
+    ContentTimedTimeline, ContentToolView, ContentUnitView, ContentUnitsPage, ContentUnitsParams,
+    ControlledTermSetParams, CreateUploadSessionParams, DeliveriesGetParams, DeliveriesListParams,
+    DeliveryStatus, DeliverySummary, DeliveryView, DetectFrameStructureParams,
+    DetectFrameStructureResult, DiagnoseJobsParams, ExportSubmitResult, FieldPolicyMode,
+    FieldPolicySetParams, FileSpec, FindSimilarGranularity, FindSimilarParams,
     FindSimilarReference, FindSimilarResult, FrameStructureCandidateSource, FrameStructureDiff,
     FrameStructureMode, FrameStructureSpec, FrameStructureSummary, GetAnalysisPolicyParams,
     GetFieldPolicyParams, GetJobParams, ImportCommitParams, ImportCommitResult, ImportManifest,
@@ -47,23 +48,25 @@ use shiori_api::{
     JobCancelResult, JobDiagnoseResult, JobKind, JobResult, JobStatus, JobView, JobsListParams,
     JobsListResult, LifecycleBatchParams, LifecycleBatchResult, LifecycleItemRequest,
     LifecycleItemStatus, LifecycleState, ListUploadSessionsParams, MachineSuggestions,
+    MediaIndexCheckpointView, MediaIndexJobResult, MediaIndexStatusView, MediaIndexSubmitParams,
     MetadataUpdateMode, MoveAssetItem, MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult,
     Placement, PlannedVersion, PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams,
-    PreviewReadResult, PreviewsGetParams, PrincipalKind, PrincipalRef, PurgeBatchResult,
-    PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams, RebuildIndexParams,
-    RebuildIndexResult, RebuildIndexScope, RefreshSessionParams, RemoveAnalysisProviderParams,
-    RemoveImportRootParams, ReplaceContentParams, ReplaceContentResult, RestoreResult,
-    RestoreVersionParams, RestoreVersionResult, RestoreVersionStatus, RetentionPolicy,
-    RevertMetadataItem, RevertMetadataParams, ReviewItemStatus, ReviewMetadataItem,
-    ReviewMetadataParams, RevokeSessionParams, RightsField, RightsFieldUpdate, RightsGetParams,
-    RightsHistoryEntry, RightsSource, RightsView, SaveAsSubmitResult, SearchFilters,
-    SearchPreviewRequest, SessionListParams, SessionStatus, SetAnalysisProviderParams,
-    SetAnalysisSettingsParams, SetFrameStructureParams, SetFrameStructureResult,
-    SetFrameStructureStatus, SetRetentionPolicyParams, SetTierParams, TagPromotionListParams,
-    TagPromotionListResult, TagPromotionPolicy, TagPromotionRevertParams, TagPromotionRevertResult,
-    TagPromotionSetParams, TaskKind, UpdateMetadataItem, UpdateMetadataParams,
-    UpdateMetadataResult, UploadCancelParams, UploadPutParams, UploadPutResult, UploadSealParams,
-    UploadSessionInfo, UploadSessionStatus, VersionOrigin, VersionView,
+    PreviewReadResult, PreviewsGetParams, PreviewsTimedParams, PreviewsTimedResult, PrincipalKind,
+    PrincipalRef, PurgeBatchResult, PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams,
+    Rational, RebuildIndexParams, RebuildIndexResult, RebuildIndexScope, RefreshSessionParams,
+    RemoveAnalysisProviderParams, RemoveImportRootParams, ReplaceContentParams,
+    ReplaceContentResult, RestoreResult, RestoreVersionParams, RestoreVersionResult,
+    RestoreVersionStatus, RetentionPolicy, RevertMetadataItem, RevertMetadataParams,
+    ReviewItemStatus, ReviewMetadataItem, ReviewMetadataParams, RevokeSessionParams, RightsField,
+    RightsFieldUpdate, RightsGetParams, RightsHistoryEntry, RightsSource, RightsView,
+    SaveAsSubmitResult, SearchFilters, SearchPreviewRequest, SessionListParams, SessionStatus,
+    SetAnalysisProviderParams, SetAnalysisSettingsParams, SetFrameStructureParams,
+    SetFrameStructureResult, SetFrameStructureStatus, SetRetentionPolicyParams, SetTierParams,
+    TagPromotionListParams, TagPromotionListResult, TagPromotionPolicy, TagPromotionRevertParams,
+    TagPromotionRevertResult, TagPromotionSetParams, TaskKind, TimedMatch, TimedPreviewMeta,
+    TimedToolRef, TimedTrackView, UpdateMetadataItem, UpdateMetadataParams, UpdateMetadataResult,
+    UploadCancelParams, UploadPutParams, UploadPutResult, UploadSealParams, UploadSessionInfo,
+    UploadSessionStatus, VersionOrigin, VersionView,
 };
 
 #[derive(Parser)]
@@ -211,6 +214,11 @@ enum Commands {
     Maintenance {
         #[command(subcommand)]
         command: MaintenanceCommands,
+    },
+    /// Manage timed-media derived indexing
+    Media {
+        #[command(subcommand)]
+        command: MediaCommands,
     },
     /// Update, revert or review asset metadata
     Metadata {
@@ -827,6 +835,7 @@ enum ExportCommands {
         target_dir: String,
         #[arg(long)]
         relative_dir: Option<String>,
+        /// ExportSpec JSON or file (frames, source_files or timed_frames with timed sampling spec)
         #[arg(long, value_name = "JSON_OR_FILE")]
         spec: Option<String>,
         #[arg(long)]
@@ -1057,7 +1066,7 @@ enum AssetCommands {
         #[arg(long)]
         idempotency_key: Option<String>,
     },
-    /// Save selected frames or slots as a new asset
+    /// Save selected frames, slots or a timed sampling scope as a new asset
     SaveAs {
         #[arg(long)]
         asset_id: String,
@@ -1207,7 +1216,7 @@ enum JobCommands {
         status: Option<String>,
         #[arg(
             long,
-            value_name = "import_commit|analysis_batch|export_assets|save_as"
+            value_name = "import_commit|analysis_batch|export_assets|save_as|media_index"
         )]
         kind: Option<String>,
         #[arg(long)]
@@ -1247,12 +1256,12 @@ enum AnalysisCommands {
     Preview {
         #[arg(
             long,
-            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr|transcription"
         )]
         task_kind: String,
         #[arg(long = "asset-id", value_delimiter = ',')]
         asset_ids: Vec<String>,
-        #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence")]
+        #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence|document|timed_media|model|bundle|opaque")]
         asset_class: Option<AssetClass>,
         #[arg(long = "collection-id", alias = "collection", conflicts_with_all = ["asset_ids", "asset_class"])]
         collection_id: Option<String>,
@@ -1263,12 +1272,12 @@ enum AnalysisCommands {
     Submit {
         #[arg(
             long,
-            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr|transcription"
         )]
         task_kind: String,
         #[arg(long = "asset-id", value_delimiter = ',')]
         asset_ids: Vec<String>,
-        #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence")]
+        #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence|document|timed_media|model|bundle|opaque")]
         asset_class: Option<AssetClass>,
         #[arg(long = "collection-id", alias = "collection", conflicts_with_all = ["asset_ids", "asset_class"])]
         collection_id: Option<String>,
@@ -1318,7 +1327,7 @@ enum AnalysisSwitchCommands {
         targets: String,
         #[arg(long = "asset-id", value_delimiter = ',')]
         asset_ids: Vec<String>,
-        #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence")]
+        #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence|document|timed_media|model|bundle|opaque")]
         asset_class: Option<AssetClass>,
         #[arg(long = "collection-id", alias = "collection", conflicts_with_all = ["asset_ids", "asset_class"])]
         collection_id: Option<String>,
@@ -1332,7 +1341,7 @@ enum AnalysisSwitchCommands {
         targets: String,
         #[arg(long = "asset-id", value_delimiter = ',')]
         asset_ids: Vec<String>,
-        #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence")]
+        #[arg(long, value_parser = parse_batch_class, conflicts_with = "asset_ids", value_name = "static_image|frame_sequence|document|timed_media|model|bundle|opaque")]
         asset_class: Option<AssetClass>,
         #[arg(long = "collection-id", alias = "collection", conflicts_with_all = ["asset_ids", "asset_class"])]
         collection_id: Option<String>,
@@ -1345,7 +1354,7 @@ enum AnalysisSwitchCommands {
     Activate {
         #[arg(
             long,
-            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr|transcription"
         )]
         task_kind: String,
         #[arg(long)]
@@ -1361,7 +1370,7 @@ enum AnalysisSwitchCommands {
     Rollback {
         #[arg(
             long,
-            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr|transcription"
         )]
         task_kind: String,
         #[arg(long)]
@@ -1377,7 +1386,7 @@ enum AnalysisIndexCommands {
     Status {
         #[arg(
             long,
-            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr|transcription"
         )]
         task_kind: Option<String>,
     },
@@ -1430,7 +1439,7 @@ struct AnalysisProviderSetArgs {
     #[arg(
         long = "local-capability",
         value_delimiter = ',',
-        value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+        value_name = "semantic_analysis|text_embedding|visual_embedding|ocr|transcription"
     )]
     local_capabilities: Vec<String>,
     /// Text and visual embeddings of this provider share one vector space
@@ -1472,7 +1481,7 @@ enum AnalysisPolicyCommands {
     Get {
         #[arg(
             long,
-            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr|transcription"
         )]
         task_kind: String,
     },
@@ -1482,7 +1491,7 @@ enum AnalysisPolicyCommands {
     Set {
         #[arg(
             long,
-            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr"
+            value_name = "semantic_analysis|text_embedding|visual_embedding|ocr|transcription"
         )]
         task_kind: String,
         #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_name = "true|false")]
@@ -1522,6 +1531,34 @@ enum MaintenanceCommands {
 }
 
 #[derive(Subcommand)]
+enum MediaCommands {
+    /// Work with timed-media derived index jobs
+    Index {
+        #[command(subcommand)]
+        command: MediaIndexCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum MediaIndexCommands {
+    /// Submit or reuse a media index job for a timed-media version
+    Submit {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        version_id: Option<String>,
+        /// Force a rebuild even when a done state exists for the same source
+        #[arg(long)]
+        force: bool,
+        /// Wait for the media index job to reach a terminal state
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum PreviewCommands {
     /// Compute a preview manifest and optionally write its PNG to a local file
     Get {
@@ -1546,6 +1583,46 @@ enum PreviewCommands {
     Read {
         #[arg(long)]
         preview_id: String,
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Render a numbered filmstrip or contact sheet from a timed-media sampling plan
+    Timed {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        version_id: Option<String>,
+        #[arg(long)]
+        track_id: Option<String>,
+        #[arg(long)]
+        start_ms: u64,
+        #[arg(long)]
+        end_ms: u64,
+        /// Sample rate numerator (Hz)
+        #[arg(long)]
+        sample_rate_num: u64,
+        /// Sample rate denominator (Hz)
+        #[arg(long)]
+        sample_rate_den: u64,
+        /// Optional playback FPS hint numerator (accepted for symmetry with timed sampling specs)
+        #[arg(long)]
+        playback_fps_num: Option<u64>,
+        /// Optional playback FPS hint denominator
+        #[arg(long)]
+        playback_fps_den: Option<u64>,
+        #[arg(
+            long,
+            default_value = "filmstrip",
+            value_name = "filmstrip|contact_sheet"
+        )]
+        kind: String,
+        #[arg(long)]
+        columns: Option<u32>,
+        #[arg(long, value_name = "checkerboard|light|dark")]
+        background: Option<String>,
+        /// Request inline preview bytes in JSON output
+        #[arg(long)]
+        inline: bool,
         #[arg(long, value_name = "FILE")]
         output: Option<PathBuf>,
     },
@@ -1594,7 +1671,7 @@ enum ContentCommands {
         #[arg(long)]
         max_chars: Option<u32>,
     },
-    /// Render a controlled content preview (document text, table, subtitles or archive entries)
+    /// Render a controlled content preview (document text, table, subtitles, timeline or archive entries)
     Preview {
         #[arg(long)]
         asset_id: String,
@@ -1610,6 +1687,30 @@ enum ContentCommands {
         max_chars: Option<u32>,
         #[arg(long)]
         limit: Option<u32>,
+    },
+    /// Extract a cached WAV audition clip from a timed-media asset's audio track
+    Audition {
+        #[arg(long)]
+        asset_id: String,
+        #[arg(long)]
+        version_id: Option<String>,
+        #[arg(long)]
+        track_id: Option<String>,
+        #[arg(long)]
+        start_ms: u64,
+        #[arg(long)]
+        end_ms: Option<u64>,
+        #[arg(long)]
+        duration_ms: Option<u64>,
+        #[arg(long, value_name = "8000..48000")]
+        sample_rate_hz: Option<u32>,
+        #[arg(long, value_name = "1|2")]
+        channels: Option<u8>,
+        /// Request inline base64 audio bytes in JSON output
+        #[arg(long)]
+        inline: bool,
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
     },
 }
 
@@ -1771,6 +1872,7 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
         },
         Commands::Analysis { command } => cmd_analysis(&runtime_dir, cli.json, command),
         Commands::Maintenance { command } => cmd_maintenance(&runtime_dir, cli.json, command),
+        Commands::Media { command } => cmd_media(&runtime_dir, cli.json, command),
         Commands::Metadata { command } => cmd_metadata(&runtime_dir, cli.json, command),
         Commands::Collection { command } => cmd_collection(&runtime_dir, cli.json, command),
         Commands::FieldPolicy { command } => cmd_field_policy(&runtime_dir, cli.json, command),
@@ -1836,6 +1938,41 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
             PreviewCommands::Read { preview_id, output } => {
                 cmd_preview_read(&runtime_dir, cli.json, preview_id, output)
             }
+            PreviewCommands::Timed {
+                asset_id,
+                version_id,
+                track_id,
+                start_ms,
+                end_ms,
+                sample_rate_num,
+                sample_rate_den,
+                playback_fps_num,
+                playback_fps_den,
+                kind,
+                columns,
+                background,
+                inline,
+                output,
+            } => cmd_preview_timed(
+                &runtime_dir,
+                cli.json,
+                PreviewTimedArgs {
+                    asset_id,
+                    version_id,
+                    track_id,
+                    start_ms,
+                    end_ms,
+                    sample_rate_num,
+                    sample_rate_den,
+                    playback_fps_num,
+                    playback_fps_den,
+                    kind,
+                    columns,
+                    background,
+                    inline,
+                    output,
+                },
+            ),
         },
         Commands::Content { command } => cmd_content(&runtime_dir, cli.json, command),
         Commands::Session { command } => match command {
@@ -3184,6 +3321,46 @@ fn cmd_import_plan(
     Ok(())
 }
 
+fn print_media_index_job_human(result: &MediaIndexJobResult) {
+    let warnings = if result.warnings.is_empty() {
+        "-".to_string()
+    } else {
+        result
+            .warnings
+            .iter()
+            .map(|warning| warning.code.clone())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    println!(
+        "Result: media_index asset_id={} version_id={} status={} source_digest={} tool_missing={} warnings=[{warnings}] checkpoints={} statistics={}",
+        result.asset_id,
+        result.version_id,
+        result.status,
+        result.source_digest,
+        result.tool_missing,
+        result.checkpoints.len(),
+        content_compact_json(&result.statistics)
+    );
+    for (index, stage) in result.stages.iter().enumerate() {
+        let stage_warnings = if stage.warnings.is_empty() {
+            "-".to_string()
+        } else {
+            stage
+                .warnings
+                .iter()
+                .map(|warning| warning.code.clone())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        println!(
+            "  stage[{index}]: stage={} status={} units={} frames={} warnings=[{stage_warnings}]",
+            stage.stage, stage.status, stage.units, stage.frames
+        );
+    }
+    print_media_index_checkpoints(&result.checkpoints);
+}
+
 fn print_job_human(job: &JobView) {
     println!("Job: {}", job.job_id);
     println!("Kind: {}", job.kind.as_str());
@@ -3251,6 +3428,9 @@ fn print_job_human(job: &JobView) {
                     result.created_blob_count,
                     result.total_bytes
                 );
+            }
+            JobResult::MediaIndex(result) => {
+                print_media_index_job_human(result);
             }
             _ => {
                 let text = serde_json::to_string_pretty(result).unwrap_or_default();
@@ -3340,6 +3520,185 @@ struct PreviewGetArgs {
     output: Option<PathBuf>,
 }
 
+fn rational_text(value: &Rational) -> String {
+    format!("{}/{}", value.num, value.den)
+}
+
+fn timed_track_text(track: &TimedTrackView) -> String {
+    let mut text = format!(
+        "track_id={} kind={} codec={} stream_index={} time_base={} start_pts={}",
+        track.track_id,
+        track.kind.as_str(),
+        track.codec,
+        track.stream_index,
+        rational_text(&track.time_base),
+        track.start_pts
+    );
+    if let Some(duration_ms) = track.duration_ms {
+        text.push_str(&format!(" duration_ms={duration_ms}"));
+    }
+    if let Some(frame_rate) = &track.frame_rate {
+        text.push_str(&format!(" frame_rate={}", rational_text(frame_rate)));
+    }
+    if let (Some(width), Some(height)) = (track.width, track.height) {
+        text.push_str(&format!(" size={width}x{height}"));
+    }
+    if let (Some(width), Some(height)) = (track.display_width, track.display_height) {
+        text.push_str(&format!(" display={width}x{height}"));
+    }
+    if let Some(sar) = &track.sar {
+        text.push_str(&format!(" sar={}", rational_text(sar)));
+    }
+    if let Some(rotation) = track.rotation {
+        text.push_str(&format!(" rotation={rotation}"));
+    }
+    if let Some(language) = &track.language {
+        text.push_str(&format!(" language={language}"));
+    }
+    text
+}
+
+fn timed_tools_text(tools: &[TimedToolRef]) -> String {
+    if tools.is_empty() {
+        return "-".to_string();
+    }
+    tools
+        .iter()
+        .map(|tool| format!("{}@{}", tool.id, tool.version))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn print_timed_index_status(label: &str, index: &MediaIndexStatusView) {
+    let warnings = if index.warnings.is_empty() {
+        "-".to_string()
+    } else {
+        index
+            .warnings
+            .iter()
+            .map(|warning| warning.code.clone())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    println!(
+        "{label}: version_id={} status={} source_digest={} job_id={} tools=[{}] warnings=[{warnings}] checkpoints={} statistics={} updated_at={}",
+        index.version_id,
+        index.status,
+        index.source_digest,
+        index.job_id.as_deref().unwrap_or("-"),
+        timed_tools_text(&index.tools),
+        index.checkpoints.len(),
+        content_compact_json(&index.statistics),
+        index.updated_at
+    );
+}
+
+fn print_media_index_checkpoints(checkpoints: &[MediaIndexCheckpointView]) {
+    for (index, checkpoint) in checkpoints.iter().enumerate() {
+        let range = match (checkpoint.range_start_ms, checkpoint.range_end_ms) {
+            (Some(start), Some(end)) => format!("{start}-{end}"),
+            (Some(start), None) => format!("{start}-"),
+            _ => "-".to_string(),
+        };
+        println!(
+            "  checkpoint[{index}]: key={} track_id={} stage={} range_ms={range} status={} digest={} updated_at={}",
+            checkpoint.checkpoint_key,
+            checkpoint.track_id.as_deref().unwrap_or("-"),
+            checkpoint.stage,
+            checkpoint.status,
+            checkpoint.output_digest.as_deref().unwrap_or("-"),
+            checkpoint.updated_at
+        );
+    }
+}
+
+fn print_timed_preview_meta(meta: &TimedPreviewMeta) {
+    let spec = &meta.spec;
+    println!(
+        "Timed: track_id={} time_base={} mapping_policy={} columns={} target_count={} extractor={}@{} tools=[{}]",
+        meta.track_id,
+        rational_text(&meta.time_base),
+        meta.mapping_policy,
+        meta.columns,
+        meta.plan.target_count,
+        meta.extractor.id,
+        meta.extractor.version,
+        timed_tools_text(&meta.tools)
+    );
+    let mut spec_text = format!(
+        "Timed spec: start_ms={} end_ms={} sample_rate_hz={}",
+        spec.start_ms,
+        spec.end_ms,
+        rational_text(&spec.sample_rate_hz)
+    );
+    if let Some(track_id) = &spec.track_id {
+        spec_text.push_str(&format!(" track_id={track_id}"));
+    }
+    if let Some(playback_fps) = &spec.playback_fps {
+        spec_text.push_str(&format!(" playback_fps={}", rational_text(playback_fps)));
+    }
+    println!("{spec_text}");
+}
+
+fn timed_match_text(label: &str, timed: &TimedMatch) -> String {
+    let mut line = format!(
+        "{label}: track_id={} track_kind={} start_ms={} end_ms={} hit_basis={}",
+        timed.track_id,
+        timed.track_kind.as_str(),
+        timed.start_ms,
+        timed.end_ms,
+        timed.hit_basis.as_str()
+    );
+    if let Some(frame_key) = &timed.frame_key {
+        line.push_str(&format!(" frame_key={frame_key}"));
+    }
+    if let Some(source_pts_ticks) = timed.source_pts_ticks {
+        line.push_str(&format!(" source_pts_ticks={source_pts_ticks}"));
+    }
+    if let Some(time_base) = &timed.time_base {
+        line.push_str(&format!(" time_base={}", rational_text(time_base)));
+    }
+    if let Some(unit_id) = &timed.unit_id {
+        line.push_str(&format!(" unit_id={unit_id}"));
+    }
+    if let Some(similarity) = timed.similarity {
+        line.push_str(&format!(" similarity={similarity}"));
+    }
+    line
+}
+
+fn print_timed_timeline(timeline: &ContentTimedTimeline) {
+    println!(
+        "Timed: duration_ms={} preview_via={} audition_via={} tracks={} timed_index={}",
+        timeline
+            .duration_ms
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        timeline.preview_via,
+        timeline.audition_via,
+        timeline.tracks.len(),
+        timeline
+            .timed_index
+            .as_ref()
+            .map(|index| index.status.as_str())
+            .unwrap_or("-")
+    );
+    for track in &timeline.tracks {
+        println!("  {}", timed_track_text(track));
+    }
+    if let Some(index) = &timeline.timed_index {
+        print_timed_index_status("  timed_index", index);
+    }
+    for count in &timeline.unit_counts {
+        println!(
+            "  timed_unit_count: track_id={} kind={} count={}",
+            count.track_id.as_deref().unwrap_or("-"),
+            count.kind,
+            count.count
+        );
+    }
+}
+
 fn preview_manifest_human(manifest: &PreviewManifest) {
     println!("Preview: {}", manifest.preview_id);
     println!("Kind: {}", preview_kind_name(manifest.kind));
@@ -3359,8 +3718,11 @@ fn preview_manifest_human(manifest: &PreviewManifest) {
         "Processor: {}@{}",
         manifest.processor.id, manifest.processor.version
     );
+    if let Some(meta) = &manifest.timed {
+        print_timed_preview_meta(meta);
+    }
     for frame in &manifest.frames {
-        println!(
+        let mut line = format!(
             "  #{} {} empty={} source=({},{},{},{}) preview=({},{},{},{})",
             frame.label,
             frame.frame_key,
@@ -3374,6 +3736,28 @@ fn preview_manifest_human(manifest: &PreviewManifest) {
             frame.preview_rect.width,
             frame.preview_rect.height
         );
+        if let Some(target_time) = &frame.target_time {
+            line.push_str(&format!(" target_time={}", rational_text(target_time)));
+        }
+        if let Some(target_time_ms) = frame.target_time_ms {
+            line.push_str(&format!(" target_time_ms={target_time_ms}"));
+        }
+        if let Some(source_pts_ticks) = frame.source_pts_ticks {
+            line.push_str(&format!(" source_pts_ticks={source_pts_ticks}"));
+        }
+        if let Some(source_pts_time_base) = &frame.source_pts_time_base {
+            line.push_str(&format!(
+                " source_pts_time_base={}",
+                rational_text(source_pts_time_base)
+            ));
+        }
+        if let Some(source_frame_key) = &frame.source_frame_key {
+            line.push_str(&format!(" source_frame_key={source_frame_key}"));
+        }
+        if let Some(decode_index) = frame.decode_index {
+            line.push_str(&format!(" decode_index={decode_index}"));
+        }
+        println!("{line}");
     }
 }
 
@@ -3391,6 +3775,7 @@ fn content_preview_kind_name(kind: ContentPreviewKind) -> &'static str {
         ContentPreviewKind::Table => "table",
         ContentPreviewKind::Subtitles => "subtitles",
         ContentPreviewKind::ArchiveEntries => "archive_entries",
+        ContentPreviewKind::TimedTimeline => "timed_timeline",
         ContentPreviewKind::Unsupported => "unsupported",
     }
 }
@@ -3539,6 +3924,15 @@ fn content_unit_line(index: usize, unit: &ContentUnitView) -> String {
     if let Some(text_sha256) = &unit.text_sha256 {
         line.push_str(&format!(" text_sha256={text_sha256}"));
     }
+    if let Some(track_id) = &unit.track_id {
+        line.push_str(&format!(" track_id={track_id}"));
+    }
+    if let Some(start_ms) = unit.start_ms {
+        line.push_str(&format!(" start_ms={start_ms}"));
+    }
+    if let Some(end_ms) = unit.end_ms {
+        line.push_str(&format!(" end_ms={end_ms}"));
+    }
     line
 }
 
@@ -3624,6 +4018,15 @@ fn print_content_inspect_human(result: &ContentInspectResult) {
                 .join(",")
         }
     );
+    if !result.tracks.is_empty() {
+        println!("Tracks: {}", result.tracks.len());
+        for track in &result.tracks {
+            println!("  {}", timed_track_text(track));
+        }
+    }
+    if let Some(index) = &result.timed_index {
+        print_timed_index_status("Timed index", index);
+    }
     if let Some(page) = &result.units {
         print_content_units_page(page);
     }
@@ -3759,6 +4162,38 @@ fn print_content_preview_human(result: &ContentPreviewResult) {
         }
         println!("{line}");
     }
+    if let Some(timeline) = &result.timed {
+        print_timed_timeline(timeline);
+    }
+}
+
+fn print_content_audition_human(result: &ContentAuditionResult) {
+    println!("Asset: {}", result.asset_id);
+    println!("Version: {}", result.version_id);
+    println!("Track: {}", result.track_id);
+    println!(
+        "Format: {} mime={} sample_rate_hz={} channels={}",
+        result.format, result.mime, result.sample_rate_hz, result.channels
+    );
+    println!(
+        "Range: start_ms={} end_ms={} duration_ms={}",
+        result.start_ms, result.end_ms, result.duration_ms
+    );
+    println!(
+        "Clip: byte_length={} sha256={} cache_key={}",
+        result.byte_length, result.sha256, result.cache_key
+    );
+    println!(
+        "Processor: {}@{} tools=[{}]",
+        result.processor.id,
+        result.processor.version,
+        timed_tools_text(&result.tools)
+    );
+    if result.data_base64.is_some() {
+        println!("Audio bytes returned inline (base64); use --output <file> to save the WAV");
+    } else {
+        println!("Audio bytes omitted; pass --output <file> or --json to fetch the cached clip");
+    }
 }
 
 fn cmd_content(
@@ -3880,6 +4315,51 @@ fn cmd_content(
                 print_content_preview_human(&result);
             }
         }
+        ContentCommands::Audition {
+            asset_id,
+            version_id,
+            track_id,
+            start_ms,
+            end_ms,
+            duration_ms,
+            sample_rate_hz,
+            channels,
+            inline,
+            output,
+        } => {
+            let want_data = inline || json_output || output.is_some();
+            let result = client
+                .content_audition(&ContentAuditionParams {
+                    asset_id,
+                    version_id,
+                    track_id,
+                    start_ms,
+                    end_ms,
+                    duration_ms,
+                    sample_rate_hz,
+                    channels,
+                    inline: Some(want_data),
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if let Some(output) = &output {
+                let data = result
+                    .data_base64
+                    .as_deref()
+                    .ok_or_else(|| CliError::new("Core returned no audition audio data"))?;
+                let bytes = decode_base64_std(data)?;
+                write_local_file(output, &bytes)?;
+            }
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_content_audition_human(&result);
+                if let Some(output) = &output {
+                    println!("Wrote WAV to {}", output.display());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -3962,11 +4442,124 @@ fn cmd_preview_read(
     Ok(())
 }
 
+struct PreviewTimedArgs {
+    asset_id: String,
+    version_id: Option<String>,
+    track_id: Option<String>,
+    start_ms: u64,
+    end_ms: u64,
+    sample_rate_num: u64,
+    sample_rate_den: u64,
+    playback_fps_num: Option<u64>,
+    playback_fps_den: Option<u64>,
+    kind: String,
+    columns: Option<u32>,
+    background: Option<String>,
+    inline: bool,
+    output: Option<PathBuf>,
+}
+
+fn cmd_preview_timed(
+    runtime_dir: &Path,
+    json_output: bool,
+    args: PreviewTimedArgs,
+) -> Result<(), CliError> {
+    let kind = match args.kind.as_str() {
+        "filmstrip" => PreviewKind::Filmstrip,
+        "contact_sheet" => PreviewKind::ContactSheet,
+        other => {
+            return Err(CliError::with_code(
+                format!(
+                    "invalid timed preview kind `{other}` (expected filmstrip or contact_sheet)"
+                ),
+                2,
+            ));
+        }
+    };
+    let background = match args.background.as_deref() {
+        Some(text) => Some(parse_preview_background(text)?),
+        None => None,
+    };
+    if args.sample_rate_num == 0 || args.sample_rate_den == 0 {
+        return Err(CliError::with_code(
+            "sample rate numerator and denominator must be positive",
+            2,
+        ));
+    }
+    match (args.playback_fps_num, args.playback_fps_den) {
+        (Some(num), Some(den)) => {
+            if num == 0 || den == 0 {
+                return Err(CliError::with_code(
+                    "playback fps numerator and denominator must be positive",
+                    2,
+                ));
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(CliError::with_code(
+                "--playback-fps-num and --playback-fps-den must be provided together",
+                2,
+            ));
+        }
+    }
+    let mut client = admin_client(runtime_dir)?;
+    let params = PreviewsTimedParams {
+        asset_id: args.asset_id,
+        version_id: args.version_id,
+        track_id: args.track_id,
+        kind: Some(kind),
+        start_ms: args.start_ms,
+        end_ms: args.end_ms,
+        sample_rate_hz: Rational::new(args.sample_rate_num, args.sample_rate_den),
+        columns: args.columns,
+        background,
+        inline: args.inline.then_some(true),
+    };
+    let result: PreviewsTimedResult = client
+        .previews_timed(&params)
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    let mut wrote = false;
+    if let Some(output) = &args.output {
+        let read = client
+            .previews_read(&PreviewReadParams {
+                preview_id: result.preview.preview_id.clone(),
+            })
+            .map_err(|error| CliError::new(client_error_message(error)))?;
+        let bytes = decode_base64_std(&read.data_base64)?;
+        write_local_file(output, &bytes)?;
+        wrote = true;
+    }
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        preview_manifest_human(&result.preview);
+        if wrote {
+            if let Some(output) = &args.output {
+                println!("Wrote PNG to {}", output.display());
+            }
+        } else {
+            println!("Use --output <path> to save the PNG, or --json for the manifest");
+        }
+    }
+    Ok(())
+}
+
 fn parse_batch_class(value: &str) -> Result<AssetClass, String> {
     match value {
-        "frame_sequence" => Ok(AssetClass::FrameSequence),
         "static_image" => Ok(AssetClass::StaticImage),
-        _ => Err("expected static_image or frame_sequence".to_owned()),
+        "frame_sequence" => Ok(AssetClass::FrameSequence),
+        "document" => Ok(AssetClass::Document),
+        "timed_media" => Ok(AssetClass::TimedMedia),
+        "model" => Ok(AssetClass::Model),
+        "bundle" => Ok(AssetClass::Bundle),
+        "opaque" => Ok(AssetClass::Opaque),
+        _ => Err(
+            "expected static_image, frame_sequence, document, timed_media, model, bundle or opaque"
+                .to_owned(),
+        ),
     }
 }
 
@@ -3976,10 +4569,21 @@ fn parse_task_kind_arg(value: &str) -> Result<TaskKind, CliError> {
         "text_embedding" => Ok(TaskKind::TextEmbedding),
         "visual_embedding" => Ok(TaskKind::VisualEmbedding),
         "ocr" => Ok(TaskKind::Ocr),
+        "transcription" => Ok(TaskKind::Transcription),
         other => Err(CliError::new(format!(
-            "unknown task_kind `{other}`; expected semantic_analysis, text_embedding, visual_embedding or ocr"
+            "unknown task_kind `{other}`; expected semantic_analysis, text_embedding, visual_embedding, ocr or transcription"
         ))),
     }
+}
+
+fn ensure_switch_task_supported(task_kind: TaskKind) -> Result<(), CliError> {
+    if task_kind == TaskKind::Transcription {
+        return Err(CliError::with_code(
+            "transcription does not use an index head; index switch is only supported for text_embedding and visual_embedding",
+            2,
+        ));
+    }
+    Ok(())
 }
 
 fn parse_provider_kind(value: &str) -> Result<AnalysisProviderKind, CliError> {
@@ -4743,8 +5347,12 @@ fn cmd_analysis(
                 collection_id,
                 retry_failed,
             } => {
+                let targets = parse_switch_targets(&targets)?;
+                for target in &targets {
+                    ensure_switch_task_supported(target.task_kind)?;
+                }
                 let params = AnalysisSwitchParams {
-                    targets: parse_switch_targets(&targets)?,
+                    targets,
                     asset_ids: (!asset_ids.is_empty()).then_some(asset_ids),
                     asset_class,
                     collection_id,
@@ -4771,8 +5379,12 @@ fn cmd_analysis(
                 retry_failed,
                 idempotency_key,
             } => {
+                let targets = parse_switch_targets(&targets)?;
+                for target in &targets {
+                    ensure_switch_task_supported(target.task_kind)?;
+                }
                 let params = AnalysisSwitchParams {
-                    targets: parse_switch_targets(&targets)?,
+                    targets,
                     asset_ids: (!asset_ids.is_empty()).then_some(asset_ids),
                     asset_class,
                     collection_id,
@@ -4812,8 +5424,10 @@ fn cmd_analysis(
                 allow_partial,
                 idempotency_key,
             } => {
+                let task_kind = parse_task_kind_arg(&task_kind)?;
+                ensure_switch_task_supported(task_kind)?;
                 let params = AnalysisSwitchActivateParams {
-                    task_kind: parse_task_kind_arg(&task_kind)?,
+                    task_kind,
                     provider_id,
                     expected_generation,
                     allow_partial: allow_partial.then_some(true),
@@ -4835,8 +5449,10 @@ fn cmd_analysis(
                 expected_generation,
                 idempotency_key,
             } => {
+                let task_kind = parse_task_kind_arg(&task_kind)?;
+                ensure_switch_task_supported(task_kind)?;
                 let params = AnalysisSwitchRollbackParams {
-                    task_kind: parse_task_kind_arg(&task_kind)?,
+                    task_kind,
                     expected_generation,
                 };
                 let result: AnalysisSwitchRollbackResult = client
@@ -4919,8 +5535,10 @@ fn cmd_analysis(
                         }
                     }
                 };
+                let task_kind = parse_task_kind_arg(&task_kind)?;
+                ensure_switch_task_supported(task_kind)?;
                 let params = AnalysisCompareParams {
-                    task_kind: parse_task_kind_arg(&task_kind)?,
+                    task_kind,
                     from,
                     to,
                     samples: parse_compare_samples(&samples)?,
@@ -5502,8 +6120,26 @@ fn cmd_search(runtime_dir: &Path, json_output: bool, args: SearchArgs) -> Result
                 if let Some(relative_path) = &location.relative_path {
                     line.push_str(&format!(" relative_path={relative_path}"));
                 }
+                if let Some(track_id) = &location.track_id {
+                    line.push_str(&format!(" track_id={track_id}"));
+                }
+                if let Some(start_ms) = location.start_ms {
+                    line.push_str(&format!(" start_ms={start_ms}"));
+                }
+                if let Some(end_ms) = location.end_ms {
+                    line.push_str(&format!(" end_ms={end_ms}"));
+                }
                 println!("{line}");
             }
+        }
+        if let Some(timed) = &card.timed_match {
+            println!("     {}", timed_match_text("timed_match", timed));
+        }
+        for (index, timed) in card.timed_matches.iter().enumerate() {
+            println!(
+                "     {}",
+                timed_match_text(&format!("timed_matches[{index}]"), timed)
+            );
         }
     }
     for suggestion in &result.suggestions {
@@ -6446,6 +7082,7 @@ fn parse_job_kind(text: &str) -> Result<JobKind, CliError> {
         "analysis_batch" => Ok(JobKind::AnalysisBatch),
         "export_assets" => Ok(JobKind::ExportAssets),
         "save_as" => Ok(JobKind::SaveAs),
+        "media_index" => Ok(JobKind::MediaIndex),
         other => Err(CliError::with_code(
             format!("invalid job kind `{other}`"),
             2,
@@ -6585,6 +7222,57 @@ fn cmd_job_diagnose(
         print_json(&value)?;
     } else {
         print_job_diagnose_human(&result);
+    }
+    Ok(())
+}
+
+fn cmd_media(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: MediaCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        MediaCommands::Index { command } => match command {
+            MediaIndexCommands::Submit {
+                asset_id,
+                version_id,
+                force,
+                wait,
+                idempotency_key,
+            } => {
+                let result = client
+                    .admin_media_index_submit(
+                        &MediaIndexSubmitParams {
+                            asset_id,
+                            version_id,
+                            force: force.then_some(true),
+                        },
+                        idempotency_key.as_deref(),
+                    )
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                if wait {
+                    let job = wait_for_terminal_job(&mut client, &result.job_id)?;
+                    if json_output {
+                        let value = serde_json::to_value(&job).map_err(|error| {
+                            CliError::new(format!("JSON encode failed: {error}"))
+                        })?;
+                        print_json(&value)?;
+                    } else {
+                        print_job_human(&job);
+                    }
+                } else if json_output {
+                    let value = serde_json::to_value(&result)
+                        .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                    print_json(&value)?;
+                } else {
+                    println!("job_id={}", result.job_id);
+                    println!("asset_id={}", result.asset_id);
+                    println!("version_id={}", result.version_id);
+                    println!("reused={}", result.reused);
+                }
+            }
+        },
     }
     Ok(())
 }
@@ -8920,6 +9608,18 @@ fn print_find_similar_human(result: &FindSimilarResult) {
     if let Some(sequence) = &result.reference.sequence {
         reference.push_str(&format!(" sequence={sequence}"));
     }
+    if let Some(track_id) = &result.reference.track_id {
+        reference.push_str(&format!(" track_id={track_id}"));
+    }
+    if let Some(time_ms) = result.reference.time_ms {
+        reference.push_str(&format!(" time_ms={time_ms}"));
+    }
+    if let Some(start_ms) = result.reference.start_ms {
+        reference.push_str(&format!(" start_ms={start_ms}"));
+    }
+    if let Some(end_ms) = result.reference.end_ms {
+        reference.push_str(&format!(" end_ms={end_ms}"));
+    }
     if let Some(candidate_set_id) = &result.reference.candidate_set_id {
         reference.push_str(&format!(" candidate_set_id={candidate_set_id}"));
     }
@@ -8999,6 +9699,15 @@ fn print_find_similar_human(result: &FindSimilarResult) {
         }
         if let Some(preview) = &card.preview_ref {
             println!("     preview: {}", preview.preview_id);
+        }
+        if let Some(timed) = &card.timed_match {
+            println!("     {}", timed_match_text("timed_match", timed));
+        }
+        for (index, timed) in card.timed_matches.iter().enumerate() {
+            println!(
+                "     {}",
+                timed_match_text(&format!("timed_matches[{index}]"), timed)
+            );
         }
     }
     for suggestion in &result.suggestions {

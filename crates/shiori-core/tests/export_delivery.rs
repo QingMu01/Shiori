@@ -651,6 +651,7 @@ fn export_spec(mode: ExportMode, selection: Option<ExportSelection>) -> ExportSp
         mode: Some(mode),
         format: Some(ExportFormat::Png),
         selection,
+        timed: None,
     }
 }
 
@@ -2717,6 +2718,7 @@ fn save_as_scopes_metadata_derivation_blob_reuse_and_multifile() {
             sequence: None,
             frame_keys: None,
             timing: None,
+            timed: None,
         }),
         placement: Some(Placement {
             path: "/saved/a".to_string(),
@@ -2948,6 +2950,7 @@ fn save_as_scopes_metadata_derivation_blob_reuse_and_multifile() {
                     sequence: None,
                     frame_keys: None,
                     timing: None,
+                    timed: None,
                 }),
                 placement: Some(Placement {
                     path: "/saved/b".to_string(),
@@ -2975,6 +2978,7 @@ fn save_as_scopes_metadata_derivation_blob_reuse_and_multifile() {
                     sequence: None,
                     frame_keys: None,
                     timing: None,
+                    timed: None,
                 }),
                 placement: None,
                 metadata: None,
@@ -3030,6 +3034,7 @@ fn save_as_scopes_metadata_derivation_blob_reuse_and_multifile() {
                         loop_play: true,
                         pivot: Some(Point { x: 10, y: 20 }),
                     }),
+                    timed: None,
                 }),
                 placement: None,
                 metadata: None,
@@ -3096,6 +3101,7 @@ fn save_as_scopes_metadata_derivation_blob_reuse_and_multifile() {
                     sequence: None,
                     frame_keys: Some(vec!["f01".to_string()]),
                     timing: None,
+                    timed: None,
                 }),
                 placement: None,
                 metadata: None,
@@ -3360,6 +3366,7 @@ fn save_as_validation_errors_and_delivery_source() {
                 sequence: None,
                 frame_keys: Some(vec![]),
                 timing: None,
+                timed: None,
             },
             "selection.frame_keys",
             "empty_frame_keys",
@@ -3370,6 +3377,7 @@ fn save_as_validation_errors_and_delivery_source() {
                 sequence: None,
                 frame_keys: Some(vec!["f00".to_string(), "f00".to_string()]),
                 timing: None,
+                timed: None,
             },
             "selection.frame_keys",
             "duplicate_frame_key",
@@ -3380,6 +3388,7 @@ fn save_as_validation_errors_and_delivery_source() {
                 sequence: None,
                 frame_keys: Some(vec!["missing".to_string()]),
                 timing: None,
+                timed: None,
             },
             "selection.frame_keys",
             "unknown_frame_key",
@@ -3395,6 +3404,7 @@ fn save_as_validation_errors_and_delivery_source() {
                     loop_play: false,
                     pivot: None,
                 }),
+                timed: None,
             },
             "selection.timing",
             "frame_durations_length_mismatch",
@@ -3419,6 +3429,7 @@ fn save_as_validation_errors_and_delivery_source() {
                 sequence: None,
                 frame_keys: Some(vec!["f00".to_string()]),
                 timing: None,
+                timed: None,
             }),
             ..base.clone()
         },
@@ -3434,6 +3445,7 @@ fn save_as_validation_errors_and_delivery_source() {
                 sequence: None,
                 frame_keys: None,
                 timing: None,
+                timed: None,
             }),
             ..base.clone()
         },

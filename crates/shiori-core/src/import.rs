@@ -73,6 +73,8 @@ pub(crate) struct DraftItemRecord {
     pub extra_files: Vec<DraftExtraFileRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<crate::content::ParsedContent>,
+    #[serde(default)]
+    pub content_deferred: bool,
     pub frame_map: FrameMapView,
     pub sequences: Vec<SequenceView>,
     pub default_sequence: Option<String>,
@@ -1035,6 +1037,7 @@ fn process_plan_item(
         technical_facts: primary_facts.clone(),
         extra_files,
         content: None,
+        content_deferred: false,
         frame_map: normalized.frame_map.clone(),
         sequences: normalized.sequences.clone(),
         default_sequence: normalized.default_sequence.clone(),
@@ -1278,6 +1281,7 @@ fn process_non_png_plan_item(
             })
         })
         .collect();
+    let deferred = parsed.asset_class == AssetClass::TimedMedia;
     let record = DraftItemRecord {
         index,
         source: item.source.clone(),
@@ -1288,7 +1292,8 @@ fn process_non_png_plan_item(
         mime: primary_mime,
         technical_facts: primary_facts.clone(),
         extra_files: extra_records,
-        content: Some(parsed.clone()),
+        content: if deferred { None } else { Some(parsed.clone()) },
+        content_deferred: deferred,
         frame_map: parsed.frame_map.clone(),
         sequences: parsed.sequences.clone(),
         default_sequence: parsed.default_sequence.clone(),
@@ -2218,7 +2223,7 @@ fn commit_item(
 ) -> Result<(), ItemFailure> {
     let source = runner_source(state, draft)?;
     let package_relative_path = |source_path: &str| -> Option<String> {
-        if record.content.is_some() {
+        if record.content.is_some() || record.content_deferred {
             Some(
                 crate::content::normalize_reference(source_path)
                     .unwrap_or_else(|| source_path.to_string()),
@@ -2292,6 +2297,87 @@ fn commit_item(
         }
         resolved.push((file, source_path));
     }
+    let deferred_parsed: Option<crate::content::ParsedContent> = if record.content_deferred {
+        let parsed = (|| -> Result<crate::content::ParsedContent, ItemFailure> {
+            let mut package_files = Vec::with_capacity(resolved.len());
+            for (file, source_path) in &resolved {
+                let (bytes, sha256, size_bytes) = match media::read_source_bytes(source_path) {
+                    Ok(value) => value,
+                    Err(error) if error.code == ErrorCode::NotFound => {
+                        return Err(ItemFailure::Deterministic(not_found()));
+                    }
+                    Err(_) => {
+                        return Err(ItemFailure::Deterministic(
+                            conflict_source_changed_with_role(
+                                &file.source,
+                                None,
+                                None,
+                                file.role,
+                                file.ordinal,
+                            ),
+                        ));
+                    }
+                };
+                if sha256 != file.source_sha256 || size_bytes != file.size_bytes {
+                    return Err(ItemFailure::Deterministic(
+                        conflict_source_changed_with_role(
+                            &file.source,
+                            Some(&sha256),
+                            Some(size_bytes),
+                            file.role,
+                            file.ordinal,
+                        ),
+                    ));
+                }
+                let pixels = if file.mime == "image/png" {
+                    Some(media::decode_png_bytes(&bytes).map_err(|error| {
+                        ItemFailure::Deterministic(with_file_context(
+                            error,
+                            &file.source,
+                            file.role,
+                            file.ordinal,
+                        ))
+                    })?)
+                } else {
+                    None
+                };
+                let relative_path =
+                    package_relative_path(&file.source).unwrap_or_else(|| file.source.clone());
+                package_files.push(crate::content::PackageFile {
+                    role: file.role,
+                    ordinal: file.ordinal,
+                    relative_path,
+                    name: file.name.clone(),
+                    mime: file.mime.clone(),
+                    bytes,
+                    sha256,
+                    size_bytes,
+                    technical_facts: file.technical_facts.clone(),
+                    pixels,
+                });
+            }
+            let Some(primary) = package_files.first().cloned() else {
+                return Err(ItemFailure::Deterministic(ApiError::new(
+                    ErrorCode::Internal,
+                    "draft has no source files",
+                )));
+            };
+            let temp_dir = state.library.root().join("tmp").join("content");
+            let parsed = crate::content::parse_package(&primary, &package_files[1..], &temp_dir)
+                .map_err(ItemFailure::Deterministic)?;
+            if parsed.asset_class != record.asset_class {
+                return Err(ItemFailure::Deterministic(
+                    ApiError::new(ErrorCode::Conflict, "source content changed since plan")
+                        .with_detail("reason", "source_changed")
+                        .with_detail("source", record.source.clone()),
+                ));
+            }
+            Ok(parsed)
+        })()?;
+        Some(parsed)
+    } else {
+        None
+    };
     let mut staged_files = Vec::with_capacity(resolved.len());
     for (file, source_path) in resolved {
         let (sha256, size_bytes, placed) = if use_raw_staging {
@@ -2455,7 +2541,7 @@ fn commit_item(
             &record.frame_structure_summary,
             &field_source,
         )?;
-        if let Some(parsed) = &record.content {
+        if let Some(parsed) = record.content.as_ref().or(deferred_parsed.as_ref()) {
             crate::content::insert_parsed_content_tx(
                 &tx,
                 &version_id,

@@ -505,6 +505,11 @@ pub fn resolve_export_selection(
                 frame_keys: keys.clone(),
             }))
         }
+        ExportSelectionScope::Timed => Err(selection_error(
+            "timed selection is only supported for timed export mode",
+            "spec.selection.scope",
+            "invalid_value",
+        )),
     }
 }
 
@@ -617,6 +622,11 @@ pub fn frame_output_path(item_index: u32, output_index: u32, output_count: u32) 
         output_index,
         width = width
     )
+}
+
+/// Output path for one sampled frame in `timed_frames` mode.
+pub fn timed_output_path(item_index: u32, output_index: u32) -> String {
+    format!("items/{item_index:04}/timed/frame-{output_index:04}.png")
 }
 
 /// Output path for one source file in `source_files` mode.

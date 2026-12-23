@@ -3,6 +3,7 @@
 //! §8.20–§8.23).
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -32,14 +33,15 @@ use shiori_api::{
     AnalysisSwitchTargetSubmit, AnalysisTaskCoverage, AnalysisTaskCoverageSummary,
     AnalysisTaskLocality, AnalysisTrigger, AnalysisUnitError, AnalysisUsageEntry,
     AnalysisUsageParams, AnalysisUsageProviderSummary, AnalysisUsageResult, AnalysisWindow,
-    ApiError, CoverageFraction, ErrorCode, FileRole, GetAnalysisPolicyParams,
+    ApiError, AssetClass, CoverageFraction, ErrorCode, FileRole, GetAnalysisPolicyParams,
     IDEMPOTENCY_RETENTION_SECONDS, IndexBuildJobView, IndexHeadStatusView, IndexHeadTarget,
     IndexHeadView, IndexSpaceCoverage, IndexSpaceTaskCoverage, IndexSpaceUsage, IndexSpaceView,
     IndexUsageToday, JobKind, JobOwnerKind, JobProgress, JobResult, JobStatus,
     ListAnalysisProvidersResult, OcrPartialSequence, PreviewBackground, PreviewKind, Rect,
     RemoveAnalysisProviderParams, RemoveAnalysisProviderResult, SemanticCoverageInterval,
     SemanticPartialSequence, SetAnalysisProviderParams, SetAnalysisProviderResult,
-    SetAnalysisSettingsParams, SuggestionCoverage, TaskKind, VisualPartialSequence,
+    SetAnalysisSettingsParams, SuggestionCoverage, TaskKind, TimedTrackKind, TimedTrackView,
+    VisualPartialSequence,
 };
 
 use crate::assets::{self, AssetRow, VersionRow};
@@ -70,6 +72,12 @@ const MAX_AGGREGATED_DESCRIPTION_CHARS: usize = 65_536;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const JOB_RESULT_MAX_ITEMS: usize = 200;
 const PROVIDER_CALL_COMMAND: &str = "analysis.provider.call";
+const TRANSCRIPTION_SEGMENT_MS: u64 = 30_000;
+const TRANSCRIPTION_SAMPLE_RATE_HZ: u32 = 16_000;
+const MAX_TRANSCRIPTION_SEGMENTS_PER_TRACK: usize = 2_000;
+const MAX_TRANSCRIPTION_SEGMENTS: usize = 256;
+const MAX_TRANSCRIPTION_SEGMENT_CHARS: usize = 4096;
+const MAX_TRANSCRIPTION_TOTAL_CHARS: usize = 65_536;
 
 static ANALYSIS_DIRTY: AtomicBool = AtomicBool::new(true);
 
@@ -393,6 +401,7 @@ pub(crate) fn space_id_for(
                 "visual"
             }
         }
+        TaskKind::Transcription => "transcription",
         TaskKind::QueryEmbedding | TaskKind::MultimodalRerank | TaskKind::Unknown => "other",
     };
     let payload = json!({
@@ -1157,12 +1166,13 @@ fn parse_trigger(value: &str) -> Option<AnalysisTrigger> {
     }
 }
 
-pub(crate) fn task_kind_order() -> [TaskKind; 4] {
+pub(crate) fn task_kind_order() -> [TaskKind; 5] {
     [
         TaskKind::SemanticAnalysis,
         TaskKind::TextEmbedding,
         TaskKind::VisualEmbedding,
         TaskKind::Ocr,
+        TaskKind::Transcription,
     ]
 }
 
@@ -1172,6 +1182,7 @@ fn parse_task_kind(value: &str) -> Option<TaskKind> {
         "text_embedding" => Some(TaskKind::TextEmbedding),
         "visual_embedding" => Some(TaskKind::VisualEmbedding),
         "ocr" => Some(TaskKind::Ocr),
+        "transcription" => Some(TaskKind::Transcription),
         _ => None,
     }
 }
@@ -1194,6 +1205,7 @@ fn is_configurable_task(task: TaskKind) -> bool {
             | TaskKind::TextEmbedding
             | TaskKind::VisualEmbedding
             | TaskKind::Ocr
+            | TaskKind::Transcription
     )
 }
 
@@ -1225,6 +1237,14 @@ fn default_policy_rows() -> Vec<PolicyRow> {
         },
         PolicyRow {
             task_kind: TaskKind::Ocr,
+            enabled: false,
+            trigger: AnalysisTrigger::Manual,
+            windows: None,
+            provider_id: None,
+            outbound_authorized: false,
+        },
+        PolicyRow {
+            task_kind: TaskKind::Transcription,
             enabled: false,
             trigger: AnalysisTrigger::Manual,
             windows: None,
@@ -1280,7 +1300,7 @@ pub(crate) fn load_policy(conn: &Connection, task_kind: TaskKind) -> Result<Poli
 }
 
 pub(crate) fn load_all_policies(conn: &Connection) -> Result<Vec<PolicyRow>, ApiError> {
-    let mut result = Vec::with_capacity(4);
+    let mut result = Vec::with_capacity(5);
     for task in task_kind_order() {
         result.push(load_policy(conn, task)?);
     }
@@ -1295,7 +1315,7 @@ pub(crate) fn policy_get(state: &CoreState, values: &Value) -> (Result<Value, Ap
             return Err(invalid(
                 "task_kind",
                 "invalid_value",
-                "task_kind must be semantic_analysis, text_embedding, visual_embedding or ocr",
+                "task_kind must be semantic_analysis, text_embedding, visual_embedding, ocr or transcription",
             ));
         }
         let conn = state.db.lock();
@@ -1359,7 +1379,7 @@ fn policy_set_inner(
         return Err(invalid(
             "task_kind",
             "invalid_value",
-            "task_kind must be semantic_analysis, text_embedding, visual_embedding or ocr",
+            "task_kind must be semantic_analysis, text_embedding, visual_embedding, ocr or transcription",
         ));
     }
     if parsed.trigger == AnalysisTrigger::Scheduled {
@@ -2316,6 +2336,8 @@ fn semantic_segment_blocked(
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub(crate) struct OcrTextEntry {
     pub frame_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
     pub region: Rect,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2325,6 +2347,8 @@ pub(crate) struct OcrTextEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub(crate) struct OcrTextInputEntry {
     pub frame_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
     pub region: Rect,
     pub text: String,
 }
@@ -2398,9 +2422,13 @@ impl TextInputData {
             }
         }
         for entry in &self.ocr {
+            let frame_key = match &entry.track_id {
+                Some(track_id) => format!("{track_id}:{}", entry.frame_key),
+                None => entry.frame_key.clone(),
+            };
             lines.push(format!(
                 "ocr: {}@{},{},{},{} {}",
-                entry.frame_key,
+                frame_key,
                 entry.region.x,
                 entry.region.y,
                 entry.region.width,
@@ -2881,6 +2909,7 @@ pub(crate) fn text_input_for(
         .into_iter()
         .map(|entry| OcrTextInputEntry {
             frame_key: entry.frame_key,
+            track_id: entry.track_id,
             region: entry.region,
             text: entry.text,
         })
@@ -2967,6 +2996,221 @@ pub(crate) fn ocr_digest_for(
     frame_render_digest(version, frame, provider_identity)
 }
 
+/// One sampled video frame of a `timed_media` version that participates in
+/// frame-level OCR and visual embedding analysis.
+#[derive(Debug, Clone)]
+pub(crate) struct TimedAnalysisFrame {
+    pub track: TimedTrackView,
+    pub frame: crate::timed::StoredMediaFrame,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Unit/result key for a timed-media video frame. The raw media frame key is
+/// only unique within a track, so analysis identity always pairs track and
+/// frame key.
+pub(crate) fn timed_analysis_frame_key(track_id: &str, frame_key: &str) -> String {
+    format!("{track_id}:{frame_key}")
+}
+
+pub(crate) fn split_timed_analysis_frame_key(key: &str) -> Option<(&str, &str)> {
+    let (track_id, frame_key) = key.split_once(':')?;
+    if track_id.is_empty() || frame_key.is_empty() {
+        return None;
+    }
+    Some((track_id, frame_key))
+}
+
+impl TimedAnalysisFrame {
+    pub(crate) fn analysis_key(&self) -> String {
+        timed_analysis_frame_key(&self.track.track_id, &self.frame.frame_key)
+    }
+}
+
+pub(crate) fn version_is_timed(conn: &Connection, version_id: &str) -> Result<bool, ApiError> {
+    let exists: Option<i64> = db::map_db(
+        "timed version lookup",
+        conn.query_row(
+            "SELECT 1 FROM timed_tracks WHERE version_id = ?1 LIMIT 1",
+            params![version_id],
+            |row| row.get(0),
+        )
+        .optional(),
+    )?;
+    Ok(exists.is_some())
+}
+
+/// Returns the storyboard/OCR-sampled video frames of a timed-media version.
+/// Frames are bound to the immutable version and provider-independent.
+pub(crate) fn applicable_timed_frames(
+    conn: &Connection,
+    version_id: &str,
+) -> Result<Vec<TimedAnalysisFrame>, ApiError> {
+    let tracks = crate::timed::load_timed_tracks(conn, version_id)?;
+    let mut result = Vec::new();
+    for track in tracks
+        .into_iter()
+        .filter(|track| track.kind == TimedTrackKind::Video)
+    {
+        let frames = crate::timed::load_media_frames(conn, version_id, &track.track_id)?;
+        let index = crate::timed::TimedFrameIndex::new(&track, &frames);
+        for (frame, (start_ms, end_ms)) in index.ordered().iter().zip(index.ranges()) {
+            let sampled = frame
+                .sample_roles
+                .iter()
+                .any(|role| matches!(role.as_str(), "ocr" | "visual" | "storyboard"));
+            if !sampled {
+                continue;
+            }
+            result.push(TimedAnalysisFrame {
+                track: track.clone(),
+                frame: (*frame).clone(),
+                start_ms: *start_ms,
+                end_ms: *end_ms,
+            });
+        }
+    }
+    Ok(result)
+}
+
+/// Deterministic input digest for a timed-media frame analysis unit; includes
+/// pixel digest, frame identity, geometry and provider identity so replacing
+/// a video version or switching provider never reuses stale results/vectors.
+pub(crate) fn timed_frame_digest_for(
+    version_id: &str,
+    track: &TimedTrackView,
+    frame: &crate::timed::StoredMediaFrame,
+    provider_identity: &(String, String, String),
+) -> String {
+    let payload = json!({
+        "input_kind": "timed_frame",
+        "renderer": {"id": "shiori-ffmpeg-frame", "version": "1"},
+        "provider_id": provider_identity.0,
+        "model": provider_identity.1,
+        "model_version": provider_identity.2,
+        "version_id": version_id,
+        "track_id": track.track_id,
+        "stream_index": track.stream_index,
+        "frame_key": frame.frame_key,
+        "decode_index": frame.decode_index,
+        "source_pts_ticks": frame.source_pts_ticks,
+        "time_base": {"num": track.time_base.num, "den": track.time_base.den},
+        "width": frame.width,
+        "height": frame.height,
+        "rotation": track.rotation.unwrap_or(0),
+        "sar": track.sar.map(|ratio| json!({"num": ratio.num, "den": ratio.den})),
+        "pixel_sha256": frame.pixel_sha256,
+    });
+    sha256_hex(store::canonical_json(&payload))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TranscriptionSegment {
+    pub track: TimedTrackView,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub key: String,
+}
+
+pub(crate) fn transcription_segments(
+    conn: &Connection,
+    version: &VersionRow,
+) -> Result<Vec<TranscriptionSegment>, ApiError> {
+    let tracks = crate::timed::load_timed_tracks(conn, &version.version_id)?;
+    let max_duration = tracks.iter().filter_map(|track| track.duration_ms).max();
+    let mut segments = Vec::new();
+    for track in tracks
+        .into_iter()
+        .filter(|track| track.kind == TimedTrackKind::Audio)
+    {
+        let Some(duration_ms) = track.duration_ms.or(max_duration) else {
+            continue;
+        };
+        if duration_ms == 0 {
+            continue;
+        }
+        let mut start_ms = 0u64;
+        let mut count = 0usize;
+        while start_ms < duration_ms && count < MAX_TRANSCRIPTION_SEGMENTS_PER_TRACK {
+            let end_ms = start_ms
+                .saturating_add(TRANSCRIPTION_SEGMENT_MS)
+                .min(duration_ms);
+            if end_ms <= start_ms {
+                break;
+            }
+            let key = format!("{}:{}-{}", track.track_id, start_ms, end_ms);
+            segments.push(TranscriptionSegment {
+                track: track.clone(),
+                start_ms,
+                end_ms,
+                key,
+            });
+            count += 1;
+            start_ms = end_ms;
+        }
+    }
+    Ok(segments)
+}
+
+pub(crate) fn transcription_source_digest(version: &VersionRow) -> String {
+    version
+        .file_refs
+        .iter()
+        .find(|file_ref| file_ref.role == FileRole::Primary)
+        .map(|file_ref| file_ref.blob_sha256.clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn transcription_digest_for(
+    version: &VersionRow,
+    track: &TimedTrackView,
+    start_ms: u64,
+    end_ms: u64,
+    provider_identity: &(String, String, String),
+) -> String {
+    let payload = json!({
+        "input_kind": "transcription_segment",
+        "version_id": version.version_id,
+        "source_digest": transcription_source_digest(version),
+        "track_id": track.track_id,
+        "stream_index": track.stream_index,
+        "codec": track.codec,
+        "time_base": {"num": track.time_base.num, "den": track.time_base.den},
+        "start_pts": track.start_pts,
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "sample_rate_hz": TRANSCRIPTION_SAMPLE_RATE_HZ,
+        "channels": 1,
+        "mime": "audio/wav",
+        "provider_id": provider_identity.0,
+        "model": provider_identity.1,
+        "model_version": provider_identity.2,
+    });
+    sha256_hex(store::canonical_json(&payload))
+}
+
+fn transcription_segment_for_key(
+    segments: &[TranscriptionSegment],
+    key: &str,
+) -> Option<TranscriptionSegment> {
+    segments.iter().find(|segment| segment.key == key).cloned()
+}
+
+fn parse_transcription_frame_key(key: &str) -> Option<TranscriptionContext> {
+    let (track_id, range) = key.split_once(':')?;
+    let (start, end) = range.split_once('-')?;
+    let start_ms = start.parse::<u64>().ok()?;
+    let end_ms = end.parse::<u64>().ok()?;
+    if track_id.is_empty() || end_ms <= start_ms {
+        return None;
+    }
+    Some(TranscriptionContext {
+        track_id: track_id.to_string(),
+        start_ms,
+        end_ms,
+    })
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct StoredOcrResult {
     #[serde(default)]
@@ -2998,7 +3242,44 @@ pub(crate) fn current_ocr_frame_count(
         provider_row.model.clone(),
         provider_row.version.clone(),
     );
+    let timed = version_is_timed(conn, &version.version_id)?;
     let mut count = 0u64;
+    if timed {
+        for timed_frame in applicable_timed_frames(conn, &version.version_id)? {
+            let key = timed_frame.analysis_key();
+            let digest = timed_frame_digest_for(
+                &version.version_id,
+                &timed_frame.track,
+                &timed_frame.frame,
+                &identity,
+            );
+            let exists: Option<i64> = db::map_db(
+                "timed ocr result exists lookup",
+                conn.query_row(
+                    "SELECT 1 FROM analysis_results
+                     WHERE task_kind = 'ocr' AND asset_id = ?1 AND version_id = ?2
+                       AND frame_key = ?3 AND input_digest = ?4
+                       AND provider_id = ?5 AND model = ?6 AND model_version = ?7
+                     LIMIT 1",
+                    params![
+                        asset_id,
+                        version.version_id,
+                        key,
+                        digest,
+                        provider_row.provider_id,
+                        provider_row.model,
+                        provider_row.version
+                    ],
+                    |row| row.get(0),
+                )
+                .optional(),
+            )?;
+            if exists.is_some() {
+                count += 1;
+            }
+        }
+        return Ok(count);
+    }
     for frame in applicable_frames(version) {
         let digest = ocr_digest_for(version, &frame, &identity)?;
         let exists: Option<i64> = db::map_db(
@@ -3045,7 +3326,75 @@ pub(crate) fn current_ocr_entries(
         provider_row.model.clone(),
         provider_row.version.clone(),
     );
+    let timed = version_is_timed(conn, &version.version_id)?;
     let mut entries = Vec::new();
+    if timed {
+        for timed_frame in applicable_timed_frames(conn, &version.version_id)? {
+            let key = timed_frame.analysis_key();
+            let raw_key = timed_frame.frame.frame_key.clone();
+            let track_id = timed_frame.track.track_id.clone();
+            let digest = timed_frame_digest_for(
+                &version.version_id,
+                &timed_frame.track,
+                &timed_frame.frame,
+                &identity,
+            );
+            let raw: Option<String> = db::map_db(
+                "timed ocr result lookup",
+                conn.query_row(
+                    "SELECT result_json FROM analysis_results
+                     WHERE task_kind = 'ocr' AND asset_id = ?1 AND version_id = ?2
+                       AND frame_key = ?3 AND input_digest = ?4
+                       AND provider_id = ?5 AND model = ?6 AND model_version = ?7
+                     ORDER BY created_at DESC LIMIT 1",
+                    params![
+                        asset_id,
+                        version.version_id,
+                        key,
+                        digest,
+                        provider_row.provider_id,
+                        provider_row.model,
+                        provider_row.version
+                    ],
+                    |row| row.get(0),
+                )
+                .optional(),
+            )?;
+            let Some(raw) = raw else {
+                continue;
+            };
+            let Ok(stored) = serde_json::from_str::<StoredOcrResult>(&raw) else {
+                continue;
+            };
+            if stored
+                .frame_key
+                .as_deref()
+                .is_some_and(|value| value != raw_key)
+            {
+                continue;
+            }
+            for region in stored.regions {
+                entries.push(OcrTextEntry {
+                    frame_key: raw_key.clone(),
+                    track_id: Some(track_id.clone()),
+                    region: region.region,
+                    text: region.text,
+                    confidence: region.confidence,
+                });
+            }
+        }
+        entries.sort_by(|left, right| {
+            left.track_id
+                .cmp(&right.track_id)
+                .then_with(|| left.frame_key.cmp(&right.frame_key))
+                .then_with(|| left.region.y.cmp(&right.region.y))
+                .then_with(|| left.region.x.cmp(&right.region.x))
+                .then_with(|| left.region.width.cmp(&right.region.width))
+                .then_with(|| left.region.height.cmp(&right.region.height))
+                .then_with(|| left.text.cmp(&right.text))
+        });
+        return Ok(entries);
+    }
     for frame in applicable_frames(version) {
         let digest = ocr_digest_for(version, &frame, &identity)?;
         let raw: Option<String> = db::map_db(
@@ -3085,6 +3434,7 @@ pub(crate) fn current_ocr_entries(
         for region in stored.regions {
             entries.push(OcrTextEntry {
                 frame_key: frame.key.clone(),
+                track_id: None,
                 region: region.region,
                 text: region.text,
                 confidence: region.confidence,
@@ -3209,6 +3559,28 @@ fn asset_unit_specs(
         }
         TaskKind::VisualEmbedding | TaskKind::Ocr => {
             let mut specs = Vec::new();
+            if asset.asset_class == AssetClass::TimedMedia {
+                for timed in applicable_timed_frames(conn, &version.version_id)? {
+                    let digest = timed_frame_digest_for(
+                        &version.version_id,
+                        &timed.track,
+                        &timed.frame,
+                        &identity,
+                    );
+                    specs.push(UnitSpec {
+                        task_kind: task,
+                        asset_id: asset.asset_id.clone(),
+                        version_id: version.version_id.clone(),
+                        frame_key: timed.analysis_key(),
+                        input_digest: digest,
+                        provider_id: provider_fields.0.clone(),
+                        model: provider_fields.1.clone(),
+                        model_version: provider_fields.2.clone(),
+                        provider_pinned,
+                    });
+                }
+                return Ok(specs);
+            }
             for frame in applicable_frames(version) {
                 let digest = if task == TaskKind::Ocr {
                     ocr_digest_for(version, &frame, &identity)?
@@ -3220,6 +3592,30 @@ fn asset_unit_specs(
                     asset_id: asset.asset_id.clone(),
                     version_id: version.version_id.clone(),
                     frame_key: frame.key.clone(),
+                    input_digest: digest,
+                    provider_id: provider_fields.0.clone(),
+                    model: provider_fields.1.clone(),
+                    model_version: provider_fields.2.clone(),
+                    provider_pinned,
+                });
+            }
+            Ok(specs)
+        }
+        TaskKind::Transcription => {
+            let mut specs = Vec::new();
+            for segment in transcription_segments(conn, version)? {
+                let digest = transcription_digest_for(
+                    version,
+                    &segment.track,
+                    segment.start_ms,
+                    segment.end_ms,
+                    &identity,
+                );
+                specs.push(UnitSpec {
+                    task_kind: task,
+                    asset_id: asset.asset_id.clone(),
+                    version_id: version.version_id.clone(),
+                    frame_key: segment.key.clone(),
                     input_digest: digest,
                     provider_id: provider_fields.0.clone(),
                     model: provider_fields.1.clone(),
@@ -3252,54 +3648,56 @@ pub(crate) fn result_is_valid_identity(
     identity: &ProviderIdentity,
 ) -> Result<bool, ApiError> {
     let frame_key = spec.frame_key.as_str();
-    let exists: Option<i64> =
-        if matches!(spec.task_kind, TaskKind::SemanticAnalysis | TaskKind::Ocr) {
-            db::map_db(
-                "result validity",
-                conn.query_row(
-                    "SELECT 1 FROM analysis_results
+    let exists: Option<i64> = if matches!(
+        spec.task_kind,
+        TaskKind::SemanticAnalysis | TaskKind::Ocr | TaskKind::Transcription
+    ) {
+        db::map_db(
+            "result validity",
+            conn.query_row(
+                "SELECT 1 FROM analysis_results
                  WHERE task_kind = ?1 AND asset_id = ?2 AND version_id = ?3
                    AND frame_key = ?4 AND input_digest = ?5
                    AND provider_id = ?6 AND model = ?7 AND model_version = ?8
                  LIMIT 1",
-                    params![
-                        spec.task_kind.as_str(),
-                        spec.asset_id,
-                        spec.version_id,
-                        frame_key,
-                        spec.input_digest,
-                        identity.0,
-                        identity.1,
-                        identity.2
-                    ],
-                    |row| row.get(0),
-                )
-                .optional(),
-            )?
-        } else {
-            db::map_db(
-                "vector result validity",
-                conn.query_row(
-                    "SELECT 1 FROM analysis_vectors
+                params![
+                    spec.task_kind.as_str(),
+                    spec.asset_id,
+                    spec.version_id,
+                    frame_key,
+                    spec.input_digest,
+                    identity.0,
+                    identity.1,
+                    identity.2
+                ],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?
+    } else {
+        db::map_db(
+            "vector result validity",
+            conn.query_row(
+                "SELECT 1 FROM analysis_vectors
                  WHERE task_kind = ?1 AND asset_id = ?2 AND version_id = ?3
                    AND frame_key = ?4 AND input_digest = ?5
                    AND provider_id = ?6 AND model = ?7 AND model_version = ?8
                  LIMIT 1",
-                    params![
-                        spec.task_kind.as_str(),
-                        spec.asset_id,
-                        spec.version_id,
-                        frame_key,
-                        spec.input_digest,
-                        identity.0,
-                        identity.1,
-                        identity.2
-                    ],
-                    |row| row.get(0),
-                )
-                .optional(),
-            )?
-        };
+                params![
+                    spec.task_kind.as_str(),
+                    spec.asset_id,
+                    spec.version_id,
+                    frame_key,
+                    spec.input_digest,
+                    identity.0,
+                    identity.1,
+                    identity.2
+                ],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?
+    };
     Ok(exists.is_some())
 }
 
@@ -3742,7 +4140,7 @@ fn parse_batch_params(conn: &Connection, values: &Value) -> Result<AnalysisBatch
         return Err(invalid(
             "task_kind",
             "invalid_value",
-            "task_kind must be semantic_analysis, text_embedding, visual_embedding or ocr",
+            "task_kind must be semantic_analysis, text_embedding, visual_embedding, ocr or transcription",
         ));
     }
     Ok(parsed)
@@ -4389,7 +4787,17 @@ fn parse_switch_params(conn: &Connection, values: &Value) -> Result<ParsedSwitch
             return Err(invalid(
                 "task_kind",
                 "invalid_value",
-                "task_kind must be semantic_analysis, text_embedding, visual_embedding or ocr",
+                "task_kind must be semantic_analysis, text_embedding, visual_embedding, ocr or transcription",
+            ));
+        }
+        if !matches!(
+            target.task_kind,
+            TaskKind::TextEmbedding | TaskKind::VisualEmbedding
+        ) {
+            return Err(invalid(
+                "task_kind",
+                "unsupported_task",
+                "only text_embedding and visual_embedding tasks support index switch",
             ));
         }
         if seen_tasks.contains(&target.task_kind) {
@@ -5173,7 +5581,17 @@ fn switch_activate_inner(
         return Err(invalid(
             "task_kind",
             "invalid_value",
-            "task_kind must be semantic_analysis, text_embedding, visual_embedding or ocr",
+            "task_kind must be semantic_analysis, text_embedding, visual_embedding, ocr or transcription",
+        ));
+    }
+    if !matches!(
+        parsed.task_kind,
+        TaskKind::TextEmbedding | TaskKind::VisualEmbedding
+    ) {
+        return Err(invalid(
+            "task_kind",
+            "unsupported_task",
+            "only text_embedding and visual_embedding tasks support index switch",
         ));
     }
     validate_provider_id(&parsed.provider_id)?;
@@ -5423,7 +5841,17 @@ fn switch_rollback_inner(
         return Err(invalid(
             "task_kind",
             "invalid_value",
-            "task_kind must be semantic_analysis, text_embedding, visual_embedding or ocr",
+            "task_kind must be semantic_analysis, text_embedding, visual_embedding, ocr or transcription",
+        ));
+    }
+    if !matches!(
+        parsed.task_kind,
+        TaskKind::TextEmbedding | TaskKind::VisualEmbedding
+    ) {
+        return Err(invalid(
+            "task_kind",
+            "unsupported_task",
+            "only text_embedding and visual_embedding tasks support index switch",
         ));
     }
     let now = now_epoch();
@@ -5663,6 +6091,9 @@ fn space_usage_for_tasks(
             TaskKind::Ocr => {
                 allowed.insert("ocr");
             }
+            TaskKind::Transcription => {
+                allowed.insert("transcription");
+            }
             TaskKind::TextEmbedding => {
                 allowed.insert("text_embedding");
                 allowed.insert("query_embedding");
@@ -5788,7 +6219,7 @@ pub(crate) fn index_status(state: &CoreState, values: &Value) -> (Result<Value, 
             return Err(invalid(
                 "task_kind",
                 "invalid_value",
-                "task_kind must be semantic_analysis, text_embedding, visual_embedding or ocr",
+                "task_kind must be semantic_analysis, text_embedding, visual_embedding, ocr or transcription",
             ));
         }
         let conn = state.db.lock();
@@ -5960,7 +6391,9 @@ pub(crate) fn index_status(state: &CoreState, values: &Value) -> (Result<Value, 
             let Some(task) = parse_task_kind(&task_text) else {
                 continue;
             };
-            if !is_configurable_task(task) || parsed.task_kind.is_some_and(|filter| filter != task)
+            if !is_configurable_task(task)
+                || task == TaskKind::Transcription
+                || parsed.task_kind.is_some_and(|filter| filter != task)
             {
                 continue;
             }
@@ -5979,7 +6412,9 @@ pub(crate) fn index_status(state: &CoreState, values: &Value) -> (Result<Value, 
             );
         }
         for task in task_kind_order() {
-            if parsed.task_kind.is_some_and(|filter| filter != task) {
+            if task == TaskKind::Transcription
+                || parsed.task_kind.is_some_and(|filter| filter != task)
+            {
                 continue;
             }
             let view = effective_provider_view(&conn, task)?;
@@ -6125,6 +6560,23 @@ pub(crate) fn capabilities(state: &CoreState, values: &Value) -> (Result<Value, 
                             dimension_consistent: consistent,
                         });
                     }
+                    TaskKind::Transcription => {
+                        // Transcription produces content units/results, not
+                        // vectors; it has no vector space or switch head.
+                        let local = provider.is_local(*capability);
+                        tasks.push(AnalysisProviderTaskCapability {
+                            task_kind: *capability,
+                            locality: if local {
+                                AnalysisTaskLocality::Local
+                            } else {
+                                AnalysisTaskLocality::External
+                            },
+                            requires_outbound: !local,
+                            space_id: None,
+                            dimensions: Vec::new(),
+                            dimension_consistent: true,
+                        });
+                    }
                     TaskKind::MultimodalRerank => {
                         let local = provider.is_local(TaskKind::VisualEmbedding);
                         tasks.push(AnalysisProviderTaskCapability {
@@ -6177,7 +6629,11 @@ pub(crate) fn capabilities(state: &CoreState, values: &Value) -> (Result<Value, 
                 active_provider_id,
                 active_model,
                 active_model_version,
-                active_space_id: view.space_id,
+                active_space_id: if task == TaskKind::Transcription {
+                    None
+                } else {
+                    view.space_id
+                },
                 active_head_generation: view.head_generation,
                 provider_state: view.state.to_string(),
                 local: view.local,
@@ -7270,7 +7726,36 @@ pub(crate) fn on_version_created_tx(
     let Some(version) = assets::load_version(conn, version_id)? else {
         return Ok(());
     };
+    if asset.asset_class == AssetClass::TimedMedia {
+        crate::media_index::enqueue_after_version_created_tx(conn, asset_id, version_id, now_text)?;
+    }
     for task in task_kind_order() {
+        enqueue_auto_task_tx(conn, task, &asset, &version, now_text)?;
+    }
+    Ok(())
+}
+
+/// Re-evaluates auto frame analysis after a media index job publishes the
+/// sampled storyboard/OCR frame roles for a timed-media version.
+pub(crate) fn on_media_index_ready_tx(
+    conn: &Connection,
+    asset_id: &str,
+    version_id: &str,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    mark_analysis_dirty();
+    let Some(asset) = assets::load_asset(conn, asset_id)? else {
+        return Ok(());
+    };
+    if asset.lifecycle != shiori_api::LifecycleState::Active
+        || asset.current_version_id.as_deref() != Some(version_id)
+    {
+        return Ok(());
+    }
+    let Some(version) = assets::load_version(conn, version_id)? else {
+        return Ok(());
+    };
+    for task in [TaskKind::VisualEmbedding, TaskKind::Ocr] {
         enqueue_auto_task_tx(conn, task, &asset, &version, now_text)?;
     }
     Ok(())
@@ -7466,18 +7951,46 @@ fn current_unit_digest(
             Ok(Some(text_digest_for(conn, asset, version)?))
         }
         TaskKind::VisualEmbedding | TaskKind::Ocr => {
+            let identity = provider.identity();
+            if asset.asset_class == AssetClass::TimedMedia {
+                let Some(timed) = applicable_timed_frames(conn, &version.version_id)?
+                    .into_iter()
+                    .find(|timed| timed.analysis_key() == frame_key)
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some(timed_frame_digest_for(
+                    &version.version_id,
+                    &timed.track,
+                    &timed.frame,
+                    &identity,
+                )));
+            }
             let Some(frame) = applicable_frames(version)
                 .into_iter()
                 .find(|frame| frame.key == frame_key)
             else {
                 return Ok(None);
             };
-            let identity = provider.identity();
             if task == TaskKind::Ocr {
                 Ok(Some(ocr_digest_for(version, &frame, &identity)?))
             } else {
                 Ok(Some(visual_digest_for(version, &frame, &identity)?))
             }
+        }
+        TaskKind::Transcription => {
+            let Some(segment) =
+                transcription_segment_for_key(&transcription_segments(conn, version)?, frame_key)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(transcription_digest_for(
+                version,
+                &segment.track,
+                segment.start_ms,
+                segment.end_ms,
+                &provider.identity(),
+            )))
         }
         TaskKind::QueryEmbedding | TaskKind::MultimodalRerank | TaskKind::Unknown => Ok(None),
     }
@@ -7991,6 +8504,8 @@ struct Reservation {
     provider_pinned: bool,
     /// True when the call leaves the machine (external deployment/capability).
     external: bool,
+    /// Parsed transcription segment range for `transcription` units.
+    transcription_context: Option<TranscriptionContext>,
 }
 
 const QUEUED_SCAN_BATCH: i64 = 200;
@@ -8259,6 +8774,11 @@ fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>, ApiError> 
                 "analysis usage entry id",
                 tx.query_row("SELECT last_insert_rowid()", [], |row| row.get(0)),
             )?;
+            let transcription_context = if unit.task_kind == TaskKind::Transcription {
+                parse_transcription_frame_key(&unit.frame_key)
+            } else {
+                None
+            };
             reservation = Some(Reservation {
                 unit_id,
                 entry_id,
@@ -8271,6 +8791,7 @@ fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>, ApiError> 
                 provider,
                 provider_pinned: unit.provider_pinned,
                 external,
+                transcription_context,
             });
             break 'scan;
         }
@@ -8291,7 +8812,7 @@ pub(crate) fn spawn_scheduler(state: Arc<CoreState>) -> std::io::Result<JoinHand
 #[derive(Default)]
 struct SchedulerClock {
     last_day: Option<String>,
-    scheduled_in_window: [bool; 4],
+    scheduled_in_window: [bool; 5],
 }
 
 fn run_scheduler(state: Arc<CoreState>) {
@@ -8446,7 +8967,15 @@ fn log_analysis_error(context: &str, error: &ApiError) {
 enum ValidatedOutput {
     Semantic(Value),
     Ocr(Value),
+    Transcription(Value),
     Embedding(Vec<f32>),
+}
+
+#[derive(Debug, Clone)]
+struct TranscriptionContext {
+    track_id: String,
+    start_ms: u64,
+    end_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -8461,6 +8990,7 @@ struct PreparedRequest {
     semantic_frame_keys: Option<Vec<String>>,
     semantic_target_frame_keys: Option<Vec<String>>,
     ocr_frame: Option<OcrFrameContext>,
+    transcription: Option<TranscriptionContext>,
     input_digest: String,
 }
 
@@ -8518,7 +9048,7 @@ fn build_semantic_input(
     expected_digest: &str,
 ) -> Result<PreparedRequest, PrepError> {
     let plan = semantic_plan(version)
-        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let Some(segment) = plan
         .segments
         .iter()
@@ -8548,9 +9078,9 @@ fn build_semantic_input(
     let sequence = plan.sequence.clone();
     let manifest_sequence = plan.manifest_sequence.clone();
     let files = preview::load_version_preview_files(state.library.root(), version)
-        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let descriptor = processor::selected_processor(preview_kind_value)
-        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let input = PreviewInput {
         asset_id: version.asset_id.clone(),
         version_id: version.version_id.clone(),
@@ -8565,9 +9095,9 @@ fn build_semantic_input(
         files: &files,
     };
     let plan = preview::plan_preview(&input)
-        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let png = preview::render_plan_png(&plan, &files)
-        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let image_base64 = base64::engine::general_purpose::STANDARD.encode(&png);
     let mut frame_manifest = Vec::with_capacity(plan.manifest.frames.len());
     let mut frame_keys = Vec::with_capacity(plan.manifest.frames.len());
@@ -8614,6 +9144,7 @@ fn build_semantic_input(
         semantic_frame_keys: Some(frame_keys),
         semantic_target_frame_keys: Some(target_frame_keys),
         ocr_frame: None,
+        transcription: None,
         input_digest,
     })
 }
@@ -8652,6 +9183,419 @@ fn build_text_input(
         semantic_frame_keys: None,
         semantic_target_frame_keys: None,
         ocr_frame: None,
+        transcription: None,
+        input_digest: digest,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_media_frame_derived_output(
+    conn: &Connection,
+    asset_id: &str,
+    version_id: &str,
+    track_id: &str,
+    frame: &crate::timed::StoredMediaFrame,
+    pixel_sha256: &str,
+    png_cache_key: &str,
+    relative_path: &str,
+    start_ms: u64,
+    end_ms: u64,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    let cache_key = format!(
+        "mf_{}",
+        sha256_hex(
+            format!(
+                "{}|{}|{}|{}",
+                version_id, track_id, frame.frame_key, png_cache_key
+            )
+            .as_bytes()
+        )
+    );
+    let manifest = json!({
+        "asset_id": asset_id,
+        "version_id": version_id,
+        "track_id": track_id,
+        "frame_key": frame.frame_key,
+        "decode_index": frame.decode_index,
+        "source_pts_ticks": frame.source_pts_ticks,
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "width": frame.width,
+        "height": frame.height,
+        "pixel_sha256": pixel_sha256,
+        "png_cache_key": png_cache_key,
+        "relative_path": relative_path,
+    });
+    db::map_db(
+        "media frame derived output upsert",
+        conn.execute(
+            "INSERT INTO derived_outputs(
+                cache_key, output_kind, asset_id, version_id, processor_id,
+                processor_version, relative_path, content_sha256,
+                generated_at, manifest_json
+             ) VALUES (?1, 'media_frame', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                relative_path = excluded.relative_path,
+                content_sha256 = excluded.content_sha256,
+                generated_at = excluded.generated_at,
+                manifest_json = excluded.manifest_json",
+            params![
+                cache_key,
+                asset_id,
+                version_id,
+                crate::media_index::MEDIA_INDEX_PROCESSOR_ID,
+                crate::media_index::MEDIA_INDEX_PROCESSOR_VERSION,
+                relative_path,
+                pixel_sha256,
+                now_text,
+                crate::store::canonical_json(&manifest),
+            ],
+        ),
+    )?;
+    Ok(())
+}
+
+fn prepare_timed_frame_image(
+    state: &CoreState,
+    version: &VersionRow,
+    frame_key: &str,
+    provider_identity: &(String, String, String),
+) -> Result<(TimedAnalysisFrame, Vec<u8>, String), PrepError> {
+    let Some((track_id, raw_frame_key)) = split_timed_analysis_frame_key(frame_key) else {
+        return Err(PrepError::Stale(unit_error(
+            "input_changed",
+            "timed frame is no longer present",
+        )));
+    };
+    let (track, mut frame, start_ms, end_ms) = {
+        let conn = state.db.lock();
+        let tracks =
+            crate::timed::load_timed_tracks(&conn, &version.version_id).map_err(|error| {
+                PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
+            })?;
+        let Some(track) = tracks
+            .into_iter()
+            .find(|track| track.track_id == track_id && track.kind == TimedTrackKind::Video)
+        else {
+            return Err(PrepError::Stale(unit_error(
+                "input_changed",
+                "timed frame is no longer present",
+            )));
+        };
+        let frames = crate::timed::load_media_frames(&conn, &version.version_id, &track.track_id)
+            .map_err(|error| {
+            PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
+        })?;
+        let index = crate::timed::TimedFrameIndex::new(&track, &frames);
+        let Some(frame) = frames.iter().find(|frame| frame.frame_key == raw_frame_key) else {
+            return Err(PrepError::Stale(unit_error(
+                "input_changed",
+                "timed frame is no longer present",
+            )));
+        };
+        let (start_ms, end_ms) = index.range_for(frame).ok_or_else(|| {
+            PrepError::Stale(unit_error(
+                "input_changed",
+                "timed frame is no longer present",
+            ))
+        })?;
+        (track, frame.clone(), start_ms, end_ms)
+    };
+    let width = track.width.filter(|value| *value > 0).ok_or_else(|| {
+        PrepError::NoCall(unit_error(
+            "input_unavailable",
+            "video track is missing frame dimensions",
+        ))
+    })?;
+    let height = track.height.filter(|value| *value > 0).ok_or_else(|| {
+        PrepError::NoCall(unit_error(
+            "input_unavailable",
+            "video track is missing frame dimensions",
+        ))
+    })?;
+    let _ = (width, height);
+    let relative_path = format!(
+        "media_frames/{}/{}/{}.png",
+        version.version_id, track.track_id, frame.frame_key
+    );
+    let cache_path = state.library.root().join("derived").join(&relative_path);
+    let cached = fs::read(&cache_path).ok().filter(|bytes| !bytes.is_empty());
+    let png = match (frame.pixel_sha256.clone(), cached) {
+        (Some(pixel_sha256), Some(bytes)) => {
+            let png_cache_key = sha256_hex(&bytes);
+            frame.png_cache_key = Some(png_cache_key.clone());
+            let now_text = now_rfc3339();
+            let conn = state.db.lock();
+            upsert_media_frame_derived_output(
+                &conn,
+                &version.asset_id,
+                &version.version_id,
+                &track.track_id,
+                &frame,
+                &pixel_sha256,
+                &png_cache_key,
+                &relative_path,
+                start_ms,
+                end_ms,
+                &now_text,
+            )
+            .map_err(|error| {
+                PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
+            })?;
+            bytes
+        }
+        _ => {
+            let root = state.library.root().to_path_buf();
+            let tools = crate::content::tools::probe_media_tools(Some(&root));
+            if !tools.ffmpeg_available() {
+                return Err(PrepError::NoCall(unit_error(
+                    "tool_missing",
+                    "ffmpeg is not available for timed frame analysis input",
+                )));
+            }
+            let primary = version
+                .file_refs
+                .iter()
+                .find(|file_ref| file_ref.role == FileRole::Primary)
+                .ok_or_else(|| {
+                    PrepError::NoCall(unit_error("input_unavailable", "source file is missing"))
+                })?;
+            let blob_path = crate::blob::blob_path(&root, &primary.blob_sha256);
+            if fs::symlink_metadata(&blob_path).is_err() {
+                return Err(PrepError::NoCall(unit_error(
+                    "input_unavailable",
+                    "source blob is missing",
+                )));
+            }
+            let temp_dir = crate::timed::timed_temp_dir(state);
+            let pixels =
+                crate::timed::extract_source_frame(&blob_path, &track, &frame, &tools, &temp_dir)
+                    .map_err(|error| {
+                    PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
+                })?;
+            let png =
+                encode_png_rgba(pixels.width, pixels.height, &pixels.rgba).map_err(|error| {
+                    PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
+                })?;
+            let pixel_sha256 = sha256_hex(&pixels.rgba);
+            let png_cache_key = sha256_hex(&png);
+            if let Some(parent) = cache_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            crate::fsutil::write_atomic_private(&cache_path, &png).map_err(|error| {
+                PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
+            })?;
+            let now_text = now_rfc3339();
+            frame.pixel_sha256 = Some(pixel_sha256.clone());
+            frame.png_cache_key = Some(png_cache_key.clone());
+            {
+                let conn = state.db.lock();
+                let _ = db::map_db(
+                    "media frame digest update",
+                    conn.execute(
+                        "UPDATE media_frames SET pixel_sha256 = ?1, png_cache_key = ?2
+                         WHERE version_id = ?3 AND track_id = ?4 AND frame_key = ?5",
+                        params![
+                            pixel_sha256,
+                            png_cache_key,
+                            version.version_id,
+                            track.track_id,
+                            frame.frame_key
+                        ],
+                    ),
+                );
+                upsert_media_frame_derived_output(
+                    &conn,
+                    &version.asset_id,
+                    &version.version_id,
+                    &track.track_id,
+                    &frame,
+                    &pixel_sha256,
+                    &png_cache_key,
+                    &relative_path,
+                    start_ms,
+                    end_ms,
+                    &now_text,
+                )
+                .map_err(|error| {
+                    PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
+                })?;
+            }
+            png
+        }
+    };
+    let digest = timed_frame_digest_for(&version.version_id, &track, &frame, provider_identity);
+    Ok((
+        TimedAnalysisFrame {
+            track,
+            frame,
+            start_ms,
+            end_ms,
+        },
+        png,
+        digest,
+    ))
+}
+
+fn build_timed_frame_input(
+    state: &CoreState,
+    version: &VersionRow,
+    frame_key: &str,
+    provider_identity: &(String, String, String),
+    ocr: bool,
+) -> Result<PreparedRequest, PrepError> {
+    let (timed, png, digest) =
+        prepare_timed_frame_image(state, version, frame_key, provider_identity)?;
+    let width = timed.frame.width.unwrap_or(0);
+    let _ = width;
+    let track_width = timed.track.width.unwrap_or(0);
+    let track_height = timed.track.height.unwrap_or(0);
+    let (out_width, out_height) = crate::timed::output_canvas_size(
+        track_width,
+        track_height,
+        timed.track.rotation.unwrap_or(0),
+    );
+    let image_base64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let source_digest = transcription_source_digest(version);
+    let input = json!({
+        "asset_id": version.asset_id,
+        "version_id": version.version_id,
+        "frame_key": timed.frame.frame_key,
+        "input_digest": digest,
+        "image_base64": image_base64,
+        "mime": "image/png",
+        "width": out_width,
+        "height": out_height,
+        "source_digest": source_digest,
+        "track_id": timed.track.track_id,
+        "start_ms": timed.start_ms,
+        "end_ms": timed.end_ms,
+        "source_pts_ticks": timed.frame.source_pts_ticks,
+        "time_base": {"num": timed.track.time_base.num, "den": timed.track.time_base.den},
+        "frame": {
+            "source_file": "primary",
+            "empty": false,
+            "pixel_sha256": timed.frame.pixel_sha256,
+            "decode_index": timed.frame.decode_index,
+            "timed": true,
+        },
+    });
+    Ok(PreparedRequest {
+        body: input,
+        semantic_frame_keys: None,
+        semantic_target_frame_keys: None,
+        ocr_frame: if ocr {
+            Some(OcrFrameContext {
+                frame_key: timed.frame.frame_key.clone(),
+                width: out_width,
+                height: out_height,
+            })
+        } else {
+            None
+        },
+        transcription: None,
+        input_digest: digest,
+    })
+}
+
+fn build_transcription_input(
+    state: &CoreState,
+    version: &VersionRow,
+    frame_key: &str,
+    expected_digest: &str,
+    provider_identity: &(String, String, String),
+) -> Result<PreparedRequest, PrepError> {
+    let (track, start_ms, end_ms) = {
+        let conn = state.db.lock();
+        let segments = transcription_segments(&conn, version).map_err(|error| {
+            PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
+        })?;
+        let Some(segment) = segments
+            .into_iter()
+            .find(|segment| segment.key == frame_key)
+        else {
+            return Err(PrepError::Stale(unit_error(
+                "input_changed",
+                "transcription segment is no longer planned",
+            )));
+        };
+        (segment.track, segment.start_ms, segment.end_ms)
+    };
+    let digest = transcription_digest_for(version, &track, start_ms, end_ms, provider_identity);
+    if digest != expected_digest {
+        return Err(PrepError::Stale(unit_error(
+            "input_changed",
+            "transcription input changed",
+        )));
+    }
+    let root = state.library.root().to_path_buf();
+    let tools = crate::content::tools::probe_media_tools(Some(&root));
+    if !tools.ffmpeg_available() {
+        return Err(PrepError::NoCall(unit_error(
+            "tool_missing",
+            "ffmpeg is not available for transcription audio extraction",
+        )));
+    }
+    let primary = version
+        .file_refs
+        .iter()
+        .find(|file_ref| file_ref.role == FileRole::Primary)
+        .ok_or_else(|| {
+            PrepError::NoCall(unit_error("input_unavailable", "source file is missing"))
+        })?;
+    let blob_path = crate::blob::blob_path(&root, &primary.blob_sha256);
+    if fs::symlink_metadata(&blob_path).is_err() {
+        return Err(PrepError::NoCall(unit_error(
+            "input_unavailable",
+            "source blob is missing",
+        )));
+    }
+    let temp_dir = crate::timed::timed_temp_dir(state);
+    let wav = crate::timed::extract_audio_wav(
+        &blob_path,
+        &track,
+        start_ms,
+        end_ms,
+        TRANSCRIPTION_SAMPLE_RATE_HZ,
+        1,
+        &tools,
+        &temp_dir,
+    )
+    .map_err(|error| {
+        if error.details.get("reason").and_then(Value::as_str) == Some("tool_missing") {
+            PrepError::NoCall(unit_error("tool_missing", error.message))
+        } else {
+            PrepError::NoCall(unit_error("audio_extraction_failed", error.message))
+        }
+    })?;
+    let audio_base64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+    let duration_ms = end_ms - start_ms;
+    let input = json!({
+        "asset_id": version.asset_id,
+        "version_id": version.version_id,
+        "track_id": track.track_id,
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "duration_ms": duration_ms,
+        "mime": "audio/wav",
+        "audio_format": "wav",
+        "sample_rate_hz": TRANSCRIPTION_SAMPLE_RATE_HZ,
+        "channels": 1,
+        "audio_base64": audio_base64,
+        "source_digest": primary.blob_sha256,
+        "input_digest": digest,
+    });
+    Ok(PreparedRequest {
+        body: input,
+        semantic_frame_keys: None,
+        semantic_target_frame_keys: None,
+        ocr_frame: None,
+        transcription: Some(TranscriptionContext {
+            track_id: track.track_id,
+            start_ms,
+            end_ms,
+        }),
         input_digest: digest,
     })
 }
@@ -8662,6 +9606,14 @@ fn build_visual_input(
     frame_key: &str,
     provider_identity: &(String, String, String),
 ) -> Result<PreparedRequest, PrepError> {
+    if !version
+        .frame_map
+        .frames
+        .iter()
+        .any(|frame| frame.key == frame_key)
+    {
+        return build_timed_frame_input(state, version, frame_key, provider_identity, false);
+    }
     let Some(frame) = version
         .frame_map
         .frames
@@ -8680,7 +9632,7 @@ fn build_visual_input(
         )));
     }
     let files = preview::load_version_preview_files(state.library.root(), version)
-        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let file = files
         .iter()
         .find(|file| {
@@ -8703,9 +9655,9 @@ fn build_visual_input(
         display.width,
         display.height,
     )
-    .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+    .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let png = encode_png_rgba(display.width, display.height, &canvas)
-        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let image_base64 = base64::engine::general_purpose::STANDARD.encode(&png);
     let selected = preview::SelectedFrame {
         frame_key: frame.key.clone(),
@@ -8723,7 +9675,7 @@ fn build_visual_input(
         preview::frame_fingerprint(&file.info.blob_sha256, &version.version_id, &selected, None);
     let pixel_sha256 = sha256_hex(&canvas);
     let input_digest = visual_digest_for(version, frame, provider_identity)
-        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let mut input = json!({
         "asset_id": version.asset_id,
         "version_id": version.version_id,
@@ -8736,11 +9688,11 @@ fn build_visual_input(
         "source_digest": file.info.blob_sha256,
         "frame": {
             "source_file": crate::assets::role_as_str(frame.source_file),
-            "rect": serialize_value(&frame.rect).map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?,
+            "rect": serialize_value(&frame.rect).map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?,
             "rotated": frame.rotated.unwrap_or(false),
-            "trim": frame.trim.map(|rect| serialize_value(&rect)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?,
-            "source_size": frame.source_size.map(|size| serialize_value(&size)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?,
-            "pivot": frame.pivot.map(|pivot| serialize_value(&pivot)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?,
+            "trim": frame.trim.map(|rect| serialize_value(&rect)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?,
+            "source_size": frame.source_size.map(|size| serialize_value(&size)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?,
+            "pivot": frame.pivot.map(|pivot| serialize_value(&pivot)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?,
             "empty": frame.empty,
             "fingerprint": fingerprint,
             "pixel_sha256": pixel_sha256,
@@ -8759,6 +9711,7 @@ fn build_visual_input(
         semantic_frame_keys: None,
         semantic_target_frame_keys: None,
         ocr_frame: None,
+        transcription: None,
         input_digest,
     })
 }
@@ -8769,6 +9722,14 @@ fn build_ocr_input(
     frame_key: &str,
     provider_identity: &(String, String, String),
 ) -> Result<PreparedRequest, PrepError> {
+    if !version
+        .frame_map
+        .frames
+        .iter()
+        .any(|frame| frame.key == frame_key)
+    {
+        return build_timed_frame_input(state, version, frame_key, provider_identity, true);
+    }
     let Some(frame) = version
         .frame_map
         .frames
@@ -8787,7 +9748,7 @@ fn build_ocr_input(
         )));
     }
     let files = preview::load_version_preview_files(state.library.root(), version)
-        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let file = files
         .iter()
         .find(|file| {
@@ -8810,9 +9771,9 @@ fn build_ocr_input(
         display.width,
         display.height,
     )
-    .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+    .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let png = encode_png_rgba(display.width, display.height, &canvas)
-        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let image_base64 = base64::engine::general_purpose::STANDARD.encode(&png);
     let selected = preview::SelectedFrame {
         frame_key: frame.key.clone(),
@@ -8830,7 +9791,7 @@ fn build_ocr_input(
         preview::frame_fingerprint(&file.info.blob_sha256, &version.version_id, &selected, None);
     let pixel_sha256 = sha256_hex(&canvas);
     let input_digest = ocr_digest_for(version, frame, provider_identity)
-        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?;
+        .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let mut input = json!({
         "asset_id": version.asset_id,
         "version_id": version.version_id,
@@ -8843,11 +9804,11 @@ fn build_ocr_input(
         "source_digest": file.info.blob_sha256,
         "frame": {
             "source_file": crate::assets::role_as_str(frame.source_file),
-            "rect": serialize_value(&frame.rect).map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?,
+            "rect": serialize_value(&frame.rect).map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?,
             "rotated": frame.rotated.unwrap_or(false),
-            "trim": frame.trim.map(|rect| serialize_value(&rect)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?,
-            "source_size": frame.source_size.map(|size| serialize_value(&size)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?,
-            "pivot": frame.pivot.map(|pivot| serialize_value(&pivot)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?,
+            "trim": frame.trim.map(|rect| serialize_value(&rect)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?,
+            "source_size": frame.source_size.map(|size| serialize_value(&size)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?,
+            "pivot": frame.pivot.map(|pivot| serialize_value(&pivot)).transpose().map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?,
             "empty": frame.empty,
             "fingerprint": fingerprint,
             "pixel_sha256": pixel_sha256,
@@ -8870,6 +9831,7 @@ fn build_ocr_input(
             width: display.width,
             height: display.height,
         }),
+        transcription: None,
         input_digest,
     })
 }
@@ -8884,7 +9846,7 @@ fn prepare_request(
                 let conn = state.db.lock();
                 let asset = assets::load_asset(&conn, &reservation.asset_id)
                     .map_err(|error| {
-                        PrepError::NoCall(unit_error("input_unavailable", error.message))
+                        PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
                     })?
                     .ok_or_else(|| {
                         PrepError::Stale(unit_error(
@@ -8894,7 +9856,7 @@ fn prepare_request(
                     })?;
                 let version = assets::load_version(&conn, &reservation.version_id)
                     .map_err(|error| {
-                        PrepError::NoCall(unit_error("input_unavailable", error.message))
+                        PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
                     })?
                     .ok_or_else(|| {
                         PrepError::Stale(unit_error("version_changed", "asset version changed"))
@@ -8912,24 +9874,29 @@ fn prepare_request(
         TaskKind::TextEmbedding => {
             let conn = state.db.lock();
             let asset = assets::load_asset(&conn, &reservation.asset_id)
-                .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?
+                .map_err(|error| {
+                    PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
+                })?
                 .ok_or_else(|| {
                     PrepError::Stale(unit_error("asset_not_active", "asset is no longer active"))
                 })?;
             let version = assets::load_version(&conn, &reservation.version_id)
-                .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))?
+                .map_err(|error| {
+                    PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
+                })?
                 .ok_or_else(|| {
                     PrepError::Stale(unit_error("version_changed", "asset version changed"))
                 })?;
-            build_text_input(&conn, &asset, &version)
-                .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.message)))
+            build_text_input(&conn, &asset, &version).map_err(|error| {
+                PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
+            })
         }
         TaskKind::VisualEmbedding | TaskKind::Ocr => {
             let version = {
                 let conn = state.db.lock();
                 assets::load_version(&conn, &reservation.version_id)
                     .map_err(|error| {
-                        PrepError::NoCall(unit_error("input_unavailable", error.message))
+                        PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
                     })?
                     .ok_or_else(|| {
                         PrepError::Stale(unit_error("version_changed", "asset version changed"))
@@ -8945,6 +9912,30 @@ fn prepare_request(
             } else {
                 build_visual_input(state, &version, &reservation.frame_key, &identity)
             }
+        }
+        TaskKind::Transcription => {
+            let version = {
+                let conn = state.db.lock();
+                assets::load_version(&conn, &reservation.version_id)
+                    .map_err(|error| {
+                        PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
+                    })?
+                    .ok_or_else(|| {
+                        PrepError::Stale(unit_error("version_changed", "asset version changed"))
+                    })?
+            };
+            let identity = (
+                reservation.provider.provider_id.clone(),
+                reservation.provider.model.clone(),
+                reservation.provider.version.clone(),
+            );
+            build_transcription_input(
+                state,
+                &version,
+                &reservation.frame_key,
+                &reservation.input_digest,
+                &identity,
+            )
         }
         TaskKind::QueryEmbedding | TaskKind::MultimodalRerank | TaskKind::Unknown => {
             Err(PrepError::NoCall(unit_error(
@@ -9640,6 +10631,121 @@ fn validate_ocr_response(
     Ok(ValidatedOutput::Ocr(Value::Object(result)))
 }
 
+fn validate_transcription_response(
+    value: &Value,
+    context: &TranscriptionContext,
+) -> Result<ValidatedOutput, AnalysisUnitError> {
+    let Some(object) = value.as_object() else {
+        return Err(schema_error("response must be a JSON object"));
+    };
+    for key in object.keys() {
+        if !matches!(key.as_str(), "segments" | "language") {
+            return Err(schema_error(format!("unknown field `{key}`")));
+        }
+    }
+    let language = match object.get("language") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            if text.trim().is_empty()
+                || text.chars().count() > 32
+                || text.chars().any(char::is_control)
+            {
+                return Err(schema_error("language has invalid length or characters"));
+            }
+            Some(text.clone())
+        }
+        Some(_) => return Err(schema_error("language must be a string")),
+    };
+    let Some(segments) = object.get("segments") else {
+        return Err(schema_error("missing field `segments`"));
+    };
+    let Some(items) = segments.as_array() else {
+        return Err(schema_error("segments must be an array"));
+    };
+    if items.len() > MAX_TRANSCRIPTION_SEGMENTS {
+        return Err(schema_error("segments has too many items"));
+    }
+    let mut validated_segments = Vec::with_capacity(items.len());
+    let mut total_chars = 0usize;
+    let mut previous_end = context.start_ms;
+    for item in items {
+        let Some(segment) = item.as_object() else {
+            return Err(schema_error("segments items must be objects"));
+        };
+        for key in segment.keys() {
+            if !matches!(key.as_str(), "start_ms" | "end_ms" | "text") {
+                return Err(schema_error(format!(
+                    "unknown field `{key}` in segments item"
+                )));
+            }
+        }
+        let read_ms = |field: &str| -> Result<u64, AnalysisUnitError> {
+            let Some(value) = segment.get(field) else {
+                return Err(schema_error(format!(
+                    "missing field `{field}` in segments item"
+                )));
+            };
+            let Some(number) = value.as_u64() else {
+                return Err(schema_error(format!(
+                    "segment {field} must be a non-negative integer"
+                )));
+            };
+            Ok(number)
+        };
+        let start_ms = read_ms("start_ms")?;
+        let end_ms = read_ms("end_ms")?;
+        if end_ms <= start_ms {
+            return Err(schema_error("segment end_ms must be greater than start_ms"));
+        }
+        if start_ms < context.start_ms || end_ms > context.end_ms {
+            return Err(schema_error(
+                "segment times are outside the requested chunk",
+            ));
+        }
+        if start_ms < previous_end {
+            return Err(schema_error("segments must be ordered and non-overlapping"));
+        }
+        previous_end = end_ms;
+        let Some(text) = segment.get("text").and_then(Value::as_str) else {
+            return Err(schema_error("segment text must be a string"));
+        };
+        if text.trim().is_empty() {
+            return Err(schema_error("segment text must not be empty"));
+        }
+        if text
+            .chars()
+            .any(|ch| ch != '\n' && ch != '\r' && ch != '\t' && ch.is_control())
+        {
+            return Err(schema_error("segment text contains control characters"));
+        }
+        let char_count = text.chars().count();
+        if char_count > MAX_TRANSCRIPTION_SEGMENT_CHARS {
+            return Err(schema_error("segment text is too long"));
+        }
+        total_chars = total_chars.saturating_add(char_count);
+        if total_chars > MAX_TRANSCRIPTION_TOTAL_CHARS {
+            return Err(schema_error("total transcription text is too long"));
+        }
+        let mut stored = Map::new();
+        stored.insert("start_ms".to_string(), Value::from(start_ms));
+        stored.insert("end_ms".to_string(), Value::from(end_ms));
+        stored.insert("text".to_string(), Value::String(text.to_string()));
+        validated_segments.push(Value::Object(stored));
+    }
+    let mut result = Map::new();
+    result.insert(
+        "track_id".to_string(),
+        Value::String(context.track_id.clone()),
+    );
+    result.insert("start_ms".to_string(), Value::from(context.start_ms));
+    result.insert("end_ms".to_string(), Value::from(context.end_ms));
+    if let Some(language) = language {
+        result.insert("language".to_string(), Value::String(language));
+    }
+    result.insert("segments".to_string(), Value::Array(validated_segments));
+    Ok(ValidatedOutput::Transcription(Value::Object(result)))
+}
+
 enum RecheckOutcome {
     Proceed,
     Stale(AnalysisUnitError),
@@ -9971,6 +11077,8 @@ fn prepare_and_call(state: &CoreState, reservation: &mut Reservation) -> CallOut
             "asset".to_string()
         } else if reservation.task_kind == TaskKind::SemanticAnalysis {
             "segment".to_string()
+        } else if reservation.task_kind == TaskKind::Transcription {
+            "audio_segment".to_string()
         } else {
             "frame".to_string()
         }),
@@ -10097,6 +11205,10 @@ fn prepare_and_call(state: &CoreState, reservation: &mut Reservation) -> CallOut
                 TaskKind::Ocr => match prepared.ocr_frame.as_ref() {
                     Some(context) => validate_ocr_response(&value, context),
                     None => Err(schema_error("missing ocr frame context")),
+                },
+                TaskKind::Transcription => match prepared.transcription.as_ref() {
+                    Some(context) => validate_transcription_response(&value, context),
+                    None => Err(schema_error("missing transcription context")),
                 },
                 _ => validate_embedding_response(&value),
             };
@@ -10413,6 +11525,173 @@ fn authority_current_error(
     Ok(None)
 }
 
+fn timed_frame_timing_tx(
+    conn: &Connection,
+    version_id: &str,
+    frame_key: &str,
+) -> Result<Option<(String, String, u64, u64)>, ApiError> {
+    let Some((track_id, raw_frame_key)) = split_timed_analysis_frame_key(frame_key) else {
+        return Ok(None);
+    };
+    let Some(track) = crate::timed::load_timed_tracks(conn, version_id)?
+        .into_iter()
+        .find(|track| track.track_id == track_id)
+    else {
+        return Ok(None);
+    };
+    let frames = crate::timed::load_media_frames(conn, version_id, track_id)?;
+    let index = crate::timed::TimedFrameIndex::new(&track, &frames);
+    let Some(frame) = frames.iter().find(|frame| frame.frame_key == raw_frame_key) else {
+        return Ok(None);
+    };
+    let Some((start_ms, end_ms)) = index.range_for(frame) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        track_id.to_string(),
+        raw_frame_key.to_string(),
+        start_ms,
+        end_ms,
+    )))
+}
+
+fn sync_timed_ocr_units_tx(
+    conn: &Connection,
+    reservation: &Reservation,
+    result: &Value,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    let Some((track_id, raw_frame_key, start_ms, end_ms)) =
+        timed_frame_timing_tx(conn, &reservation.version_id, &reservation.frame_key)?
+    else {
+        return Ok(());
+    };
+    let regions = result
+        .get("regions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let text = regions
+        .iter()
+        .filter_map(|region| region.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let units = if text.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![crate::content::TimedUnitInput {
+            kind: "ocr_frame".to_string(),
+            file_role: FileRole::Primary,
+            ordinal: 0,
+            relative_path: None,
+            locator: json!({
+                "kind": "ocr_frame",
+                "frame_key": raw_frame_key,
+                "track_id": track_id,
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "regions": regions,
+            }),
+            text: Some(text),
+            metadata: json!({
+                "source": "ocr",
+                "provider_id": reservation.provider.provider_id,
+                "model": reservation.provider.model,
+                "model_version": reservation.provider.version,
+                "input_digest": reservation.input_digest,
+            }),
+            track_id: Some(track_id.clone()),
+            start_ms: Some(start_ms),
+            end_ms: Some(end_ms),
+        }]
+    };
+    crate::content::replace_timed_units_tx(
+        conn,
+        &reservation.version_id,
+        &reservation.asset_id,
+        "ocr_frame",
+        Some(&track_id),
+        Some(("frame_key", &json!(raw_frame_key))),
+        &units,
+        now_text,
+    )
+}
+
+fn sync_transcription_units_tx(
+    conn: &Connection,
+    reservation: &Reservation,
+    context: &TranscriptionContext,
+    result: &Value,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    let chunk_key = format!(
+        "{}:{}-{}",
+        context.track_id, context.start_ms, context.end_ms
+    );
+    let language = result
+        .get("language")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut units = Vec::new();
+    if let Some(segments) = result.get("segments").and_then(Value::as_array) {
+        for (index, segment) in segments.iter().enumerate() {
+            let Some(start_ms) = segment.get("start_ms").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(end_ms) = segment.get("end_ms").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(text) = segment.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut locator = json!({
+                "kind": "transcript_segment",
+                "chunk_key": chunk_key,
+                "track_id": context.track_id,
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "index": index,
+            });
+            if let Some(language) = &language {
+                locator["language"] = json!(language);
+            }
+            let mut metadata = json!({
+                "source": "transcription",
+                "chunk_key": chunk_key,
+                "provider_id": reservation.provider.provider_id,
+                "model": reservation.provider.model,
+                "model_version": reservation.provider.version,
+                "input_digest": reservation.input_digest,
+            });
+            if let Some(language) = &language {
+                metadata["language"] = json!(language);
+            }
+            units.push(crate::content::TimedUnitInput {
+                kind: "transcript_segment".to_string(),
+                file_role: FileRole::Primary,
+                ordinal: 0,
+                relative_path: None,
+                locator,
+                text: Some(text.to_string()),
+                metadata,
+                track_id: Some(context.track_id.clone()),
+                start_ms: Some(start_ms),
+                end_ms: Some(end_ms),
+            });
+        }
+    }
+    crate::content::replace_timed_units_tx(
+        conn,
+        &reservation.version_id,
+        &reservation.asset_id,
+        "transcript_segment",
+        Some(&context.track_id),
+        Some(("chunk_key", &json!(chunk_key))),
+        &units,
+        now_text,
+    )
+}
+
 fn settle_call(
     state: &CoreState,
     reservation: &Reservation,
@@ -10443,7 +11722,7 @@ fn settle_call(
         } => {
             if matches!(
                 reservation.task_kind,
-                TaskKind::SemanticAnalysis | TaskKind::Ocr
+                TaskKind::SemanticAnalysis | TaskKind::Ocr | TaskKind::Transcription
             ) {
                 dirty_after = true;
             }
@@ -10528,6 +11807,39 @@ fn settle_call(
                             ],
                         ),
                     )?;
+                    sync_timed_ocr_units_tx(&tx, reservation, value, &now_text)?;
+                }
+                ValidatedOutput::Transcription(value) => {
+                    let result_json = serde_json::to_string(value).map_err(|error| {
+                        db::internal_error("transcription result encode", error)
+                    })?;
+                    db::map_db(
+                        "transcription result insert",
+                        tx.execute(
+                            "INSERT INTO analysis_results(
+                                task_kind, asset_id, version_id, frame_key, input_digest,
+                                provider_id, model, model_version, result_json, created_at
+                             ) VALUES ('transcription', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                             ON CONFLICT(task_kind, asset_id, version_id, frame_key, input_digest,
+                                         provider_id, model, model_version)
+                             DO UPDATE SET result_json = excluded.result_json,
+                                           created_at = excluded.created_at",
+                            params![
+                                reservation.asset_id,
+                                reservation.version_id,
+                                reservation.frame_key,
+                                reservation.input_digest,
+                                reservation.provider.provider_id,
+                                reservation.provider.model,
+                                reservation.provider.version,
+                                result_json,
+                                now_text,
+                            ],
+                        ),
+                    )?;
+                    if let Some(context) = &reservation.transcription_context {
+                        sync_transcription_units_tx(&tx, reservation, context, value, &now_text)?;
+                    }
                 }
                 ValidatedOutput::Embedding(vector) => {
                     let vector_json = serde_json::to_string(vector)
@@ -10603,7 +11915,7 @@ fn settle_call(
                     store::bump_index_generation(&tx)?;
                     let feeds_search_and_text = matches!(
                         reservation.task_kind,
-                        TaskKind::SemanticAnalysis | TaskKind::Ocr
+                        TaskKind::SemanticAnalysis | TaskKind::Ocr | TaskKind::Transcription
                     );
                     if feeds_search_and_text {
                         store::insert_outbox(

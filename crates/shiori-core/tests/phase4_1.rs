@@ -752,7 +752,7 @@ fn schema_v15_new_library_and_v14_migration() {
     let mut ws = Workspace::start();
     let (asset_id, version_id) = ws.import_sample(SampleCode::D);
     let info = ws.admin.server_info().expect("server info");
-    assert_eq!(info.library_schema_version, 18);
+    assert_eq!(info.library_schema_version, 20);
     {
         let db = open_db(&ws.library);
         for table in ["candidate_sets", "candidate_items", "job_history"] {
@@ -802,6 +802,9 @@ fn schema_v15_new_library_and_v14_migration() {
              DELETE FROM settings WHERE key = \'access_generation\';
              DROP TABLE IF EXISTS content_units;
              DROP TABLE IF EXISTS content_profiles;
+             DROP TABLE IF EXISTS media_frames;
+             DROP TABLE IF EXISTS timed_tracks;
+             DROP TABLE IF EXISTS media_checkpoints;
              CREATE TABLE assets_downgraded AS SELECT * FROM assets;
              CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
              DROP TABLE assets;
@@ -812,7 +815,8 @@ fn schema_v15_new_library_and_v14_migration() {
              ALTER TABLE version_file_refs DROP COLUMN relative_path;
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
-             DELETE FROM schema_migrations WHERE version IN (15, 16, 17, 18);",
+             DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DELETE FROM schema_migrations WHERE version IN (15, 16, 17, 18, 19, 20);",
         )
         .expect("downgrade to v14");
     }
@@ -826,7 +830,7 @@ fn schema_v15_new_library_and_v14_migration() {
     let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &[]);
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        18
+        20
     );
     let backups: Vec<String> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -836,7 +840,7 @@ fn schema_v15_new_library_and_v14_migration() {
         .collect();
     assert_eq!(backups.len(), 1);
     assert!(
-        backups[0].starts_with("migration-v14-to-v18-"),
+        backups[0].starts_with("migration-v14-to-v20-"),
         "{backups:?}"
     );
     let asset = admin
@@ -2006,6 +2010,8 @@ fn find_similar_visual_search_and_no_index_errors() {
             frame_key: None,
             candidate_set_id: None,
             index: None,
+            track_id: None,
+            time_ms: None,
         },
         granularity: None,
         limit: None,
@@ -2032,6 +2038,8 @@ fn find_similar_visual_search_and_no_index_errors() {
             frame_key: None,
             candidate_set_id: None,
             index: None,
+            track_id: None,
+            time_ms: None,
         },
         granularity: None,
         limit: None,
@@ -2066,6 +2074,8 @@ fn find_similar_visual_search_and_no_index_errors() {
         frame_key: None,
         candidate_set_id: None,
         index: None,
+        track_id: None,
+        time_ms: None,
     };
     let result = ws
         .admin
@@ -2258,6 +2268,8 @@ fn find_similar_visual_search_and_no_index_errors() {
                 frame_key: Some("f02".to_string()),
                 candidate_set_id: None,
                 index: None,
+                track_id: None,
+                time_ms: None,
             },
             granularity: Some(FindSimilarGranularity::Frame),
             limit: Some(10),
@@ -2408,6 +2420,8 @@ fn find_similar_visual_search_and_no_index_errors() {
                 frame_key: None,
                 candidate_set_id: Some(set.candidate_set_id.clone()),
                 index: Some(0),
+                track_id: None,
+                time_ms: None,
             },
             granularity: None,
             limit: Some(5),
@@ -2440,6 +2454,8 @@ fn find_similar_visual_search_and_no_index_errors() {
             frame_key: None,
             candidate_set_id: Some(set.candidate_set_id.clone()),
             index: Some(0),
+            track_id: None,
+            time_ms: None,
         },
         granularity: None,
         limit: None,
@@ -2479,6 +2495,8 @@ fn find_similar_visual_search_and_no_index_errors() {
                 frame_key: None,
                 candidate_set_id: Some(set.candidate_set_id),
                 index: Some(0),
+                track_id: None,
+                time_ms: None,
             },
             granularity: None,
             limit: Some(5),
@@ -2509,6 +2527,8 @@ fn find_similar_visual_search_and_no_index_errors() {
             frame_key: None,
             candidate_set_id: Some("x".to_string()),
             index: Some(0),
+            track_id: None,
+            time_ms: None,
         },
         granularity: None,
         limit: None,
@@ -3342,6 +3362,8 @@ fn find_similar_reference_shape_errors_are_uniform() {
             frame_key: None,
             candidate_set_id: None,
             index: None,
+            track_id: None,
+            time_ms: None,
         },
         FindSimilarReference {
             asset_id: Some(String::new()),
@@ -3350,6 +3372,8 @@ fn find_similar_reference_shape_errors_are_uniform() {
             frame_key: None,
             candidate_set_id: None,
             index: None,
+            track_id: None,
+            time_ms: None,
         },
         FindSimilarReference {
             asset_id: None,
@@ -3358,6 +3382,8 @@ fn find_similar_reference_shape_errors_are_uniform() {
             frame_key: None,
             candidate_set_id: Some("set".to_string()),
             index: None,
+            track_id: None,
+            time_ms: None,
         },
         FindSimilarReference {
             asset_id: None,
@@ -3366,6 +3392,8 @@ fn find_similar_reference_shape_errors_are_uniform() {
             frame_key: None,
             candidate_set_id: None,
             index: Some(0),
+            track_id: None,
+            time_ms: None,
         },
         FindSimilarReference {
             asset_id: None,
@@ -3374,6 +3402,8 @@ fn find_similar_reference_shape_errors_are_uniform() {
             frame_key: None,
             candidate_set_id: Some(String::new()),
             index: Some(0),
+            track_id: None,
+            time_ms: None,
         },
         FindSimilarReference {
             asset_id: Some("asset".to_string()),
@@ -3382,6 +3412,8 @@ fn find_similar_reference_shape_errors_are_uniform() {
             frame_key: None,
             candidate_set_id: None,
             index: None,
+            track_id: None,
+            time_ms: None,
         },
         FindSimilarReference {
             asset_id: Some("asset".to_string()),
@@ -3390,6 +3422,8 @@ fn find_similar_reference_shape_errors_are_uniform() {
             frame_key: None,
             candidate_set_id: Some("set".to_string()),
             index: Some(0),
+            track_id: None,
+            time_ms: None,
         },
     ];
     for reference in cases {
@@ -3969,6 +4003,7 @@ fn save_as_cancel_cleans_staging_and_closes_item() {
                     sequence: None,
                     frame_keys: None,
                     timing: None,
+                    timed: None,
                 }),
                 placement: Some(Placement {
                     path: "/saved/cancel-staging".to_string(),

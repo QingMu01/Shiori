@@ -65,6 +65,7 @@ impl CoreState {
                 AssetClass::StaticImage,
                 AssetClass::FrameSequence,
                 AssetClass::Document,
+                AssetClass::TimedMedia,
                 AssetClass::Bundle,
                 AssetClass::Opaque,
             ],

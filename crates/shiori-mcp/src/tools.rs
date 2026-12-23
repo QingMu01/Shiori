@@ -7,16 +7,18 @@ use shiori_api::{
     CandidateDeleteResult, CandidateItemView, CandidateSetListResult, CandidateSetSummary,
     CandidateSetView, CandidateUpdateMetadataResult, CandidatesPreviewResult, CapabilityTier,
     CollectionOperationKind, CollectionOperationStatus, CollectionsUpdateResult,
-    ContentCapabilityView, ContentFormatsResult, ContentInspectResult, ContentPreviewKind,
-    ContentPreviewResult, ContentProfileView, ContentReadResult, ContentReadUnitResult,
-    ContentToolView, ContentUnitView, ContentUnitsPage, ErrorCode, ExportSubmitResult, FacetField,
-    FacetsListResult, FileRole, FindSimilarResult, FrameStructureDiff, FrameStructureMode,
-    FrameStructureSummary, HitReason, ImportCommitResult, ImportPlanResult, ImportWarning,
-    JobCancelResult, JobResult, JobView, LifecycleBatchResult, LifecycleItemStatus,
+    ContentAuditionResult, ContentCapabilityView, ContentFormatsResult, ContentInspectResult,
+    ContentPreviewKind, ContentPreviewResult, ContentProfileView, ContentReadResult,
+    ContentReadUnitResult, ContentTimedTimeline, ContentToolView, ContentUnitView,
+    ContentUnitsPage, ErrorCode, ExportSubmitResult, FacetField, FacetsListResult, FileRole,
+    FindSimilarResult, FrameStructureDiff, FrameStructureMode, FrameStructureSummary, HitReason,
+    ImportCommitResult, ImportPlanResult, ImportWarning, JobCancelResult, JobResult, JobView,
+    LifecycleBatchResult, LifecycleItemStatus, MediaIndexJobResult, MediaIndexStatusView,
     MoveAssetItemStatus, MoveAssetsResult, PlannedVersion, PreviewFrame, PreviewManifest,
-    PreviewReadResult, ProcessingState, Rect, ReplaceContentResult, RightsField, RightsFieldValue,
-    RightsSource, RightsView, SearchCard, SearchResult, SessionCapabilities,
-    SetFrameStructureResult, SetFrameStructureStatus, SimilarReferenceInfo, TechnicalFacts,
+    PreviewReadResult, PreviewsTimedResult, ProcessingState, Rational, Rect, ReplaceContentResult,
+    RightsField, RightsFieldValue, RightsSource, RightsView, SearchCard, SearchResult,
+    SessionCapabilities, SetFrameStructureResult, SetFrameStructureStatus, SimilarReferenceInfo,
+    TechnicalFacts, TimedMatch, TimedPreviewMeta, TimedToolRef, TimedTrackKind, TimedTrackView,
     UpdateMetadataItemStatus, UpdateMetadataResult, VersionOrigin, VersionView,
 };
 
@@ -164,6 +166,177 @@ fn format_reason(reason: &HitReason) -> String {
     )
 }
 
+fn rational_text(value: &Rational) -> String {
+    format!("{}/{}", value.num, value.den)
+}
+
+fn timed_track_kind_str(kind: TimedTrackKind) -> &'static str {
+    kind.as_str()
+}
+
+fn timed_track_text(track: &TimedTrackView) -> String {
+    let mut text = format!(
+        "track_id={} kind={} codec={} stream_index={} time_base={} start_pts={}",
+        track.track_id,
+        timed_track_kind_str(track.kind),
+        track.codec,
+        track.stream_index,
+        rational_text(&track.time_base),
+        track.start_pts
+    );
+    if let Some(duration_ms) = track.duration_ms {
+        text.push_str(&format!(" duration_ms={duration_ms}"));
+    }
+    if let Some(frame_rate) = &track.frame_rate {
+        text.push_str(&format!(" frame_rate={}", rational_text(frame_rate)));
+    }
+    if let (Some(width), Some(height)) = (track.width, track.height) {
+        text.push_str(&format!(" size={width}x{height}"));
+    }
+    if let (Some(width), Some(height)) = (track.display_width, track.display_height) {
+        text.push_str(&format!(" display={width}x{height}"));
+    }
+    if let Some(sar) = &track.sar {
+        text.push_str(&format!(" sar={}", rational_text(sar)));
+    }
+    if let Some(rotation) = track.rotation {
+        text.push_str(&format!(" rotation={rotation}"));
+    }
+    if let Some(language) = &track.language {
+        text.push_str(&format!(" language={language}"));
+    }
+    text
+}
+
+fn timed_tools_text(tools: &[TimedToolRef]) -> String {
+    if tools.is_empty() {
+        return "-".to_string();
+    }
+    tools
+        .iter()
+        .map(|tool| format!("{}@{}", tool.id, tool.version))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn media_index_status_text(label: &str, index: &MediaIndexStatusView) -> String {
+    let warnings = if index.warnings.is_empty() {
+        "-".to_string()
+    } else {
+        index
+            .warnings
+            .iter()
+            .map(|warning| warning.code.clone())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "{label}: version_id={} status={} source_digest={} job_id={} tools=[{}] warnings=[{warnings}] checkpoints={} statistics={} updated_at={}",
+        index.version_id,
+        index.status,
+        index.source_digest,
+        index.job_id.as_deref().unwrap_or("-"),
+        timed_tools_text(&index.tools),
+        index.checkpoints.len(),
+        compact_json(&index.statistics),
+        index.updated_at
+    )
+}
+
+fn format_timed_match(label: &str, timed: &TimedMatch) -> String {
+    let mut line = format!(
+        "{label}: track_id={} track_kind={} start_ms={} end_ms={} hit_basis={}",
+        timed.track_id,
+        timed_track_kind_str(timed.track_kind),
+        timed.start_ms,
+        timed.end_ms,
+        timed.hit_basis.as_str()
+    );
+    if let Some(frame_key) = &timed.frame_key {
+        line.push_str(&format!(" frame_key={frame_key}"));
+    }
+    if let Some(source_pts_ticks) = timed.source_pts_ticks {
+        line.push_str(&format!(" source_pts_ticks={source_pts_ticks}"));
+    }
+    if let Some(time_base) = &timed.time_base {
+        line.push_str(&format!(" time_base={}", rational_text(time_base)));
+    }
+    if let Some(unit_id) = &timed.unit_id {
+        line.push_str(&format!(" unit_id={unit_id}"));
+    }
+    if let Some(similarity) = timed.similarity {
+        line.push_str(&format!(" similarity={similarity}"));
+    }
+    line
+}
+
+fn format_timed_preview_meta(meta: &TimedPreviewMeta) -> Vec<String> {
+    let spec = &meta.spec;
+    let mut spec_line = format!(
+        "timed_spec: start_ms={} end_ms={} sample_rate_hz={}",
+        spec.start_ms,
+        spec.end_ms,
+        rational_text(&spec.sample_rate_hz)
+    );
+    if let Some(track_id) = &spec.track_id {
+        spec_line.push_str(&format!(" track_id={track_id}"));
+    }
+    if let Some(playback_fps) = &spec.playback_fps {
+        spec_line.push_str(&format!(" playback_fps={}", rational_text(playback_fps)));
+    }
+    vec![
+        format!(
+            "timed: track_id={} time_base={} mapping_policy={} columns={} target_count={} extractor={}@{} tools=[{}]",
+            meta.track_id,
+            rational_text(&meta.time_base),
+            meta.mapping_policy,
+            meta.columns,
+            meta.plan.target_count,
+            meta.extractor.id,
+            meta.extractor.version,
+            timed_tools_text(&meta.tools)
+        ),
+        spec_line,
+    ]
+}
+
+fn format_timed_timeline_lines(timeline: &ContentTimedTimeline, indent: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "{indent}timed: duration_ms={} preview_via={} audition_via={} tracks={} timed_index={}",
+        timeline
+            .duration_ms
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        timeline.preview_via,
+        timeline.audition_via,
+        timeline.tracks.len(),
+        timeline
+            .timed_index
+            .as_ref()
+            .map(|index| index.status.as_str())
+            .unwrap_or("-")
+    ));
+    for track in &timeline.tracks {
+        lines.push(format!("{indent}{}", timed_track_text(track)));
+    }
+    if let Some(index) = &timeline.timed_index {
+        lines.push(format!(
+            "{indent}{}",
+            media_index_status_text("timed_index", index)
+        ));
+    }
+    for count in &timeline.unit_counts {
+        lines.push(format!(
+            "{indent}timed_unit_count: track_id={} kind={} count={}",
+            count.track_id.as_deref().unwrap_or("-"),
+            count.kind,
+            count.count
+        ));
+    }
+    lines
+}
+
 fn format_inline_mapping(preview: &PreviewManifest) -> String {
     preview
         .frames
@@ -298,8 +471,26 @@ fn format_card(index: usize, card: &SearchCard) -> String {
             if let Some(text_sha256) = &location.text_sha256 {
                 line.push_str(&format!(" text_sha256={text_sha256}"));
             }
+            if let Some(track_id) = &location.track_id {
+                line.push_str(&format!(" track_id={track_id}"));
+            }
+            if let Some(start_ms) = location.start_ms {
+                line.push_str(&format!(" start_ms={start_ms}"));
+            }
+            if let Some(end_ms) = location.end_ms {
+                line.push_str(&format!(" end_ms={end_ms}"));
+            }
             lines.push(line);
         }
+    }
+    if let Some(timed) = &card.timed_match {
+        lines.push(format_timed_match("timed_match", timed));
+    }
+    for (index, timed) in card.timed_matches.iter().enumerate() {
+        lines.push(format_timed_match(
+            &format!("timed_matches[{index}]"),
+            timed,
+        ));
     }
     lines.join("\n")
 }
@@ -630,6 +821,27 @@ fn format_preview_frame(frame: &PreviewFrame) -> String {
     if let Some(pivot) = frame.pivot {
         text.push_str(&format!(" pivot=({},{})", pivot.x, pivot.y));
     }
+    if let Some(target_time) = &frame.target_time {
+        text.push_str(&format!(" target_time={}", rational_text(target_time)));
+    }
+    if let Some(target_time_ms) = frame.target_time_ms {
+        text.push_str(&format!(" target_time_ms={target_time_ms}"));
+    }
+    if let Some(source_pts_ticks) = frame.source_pts_ticks {
+        text.push_str(&format!(" source_pts_ticks={source_pts_ticks}"));
+    }
+    if let Some(source_pts_time_base) = &frame.source_pts_time_base {
+        text.push_str(&format!(
+            " source_pts_time_base={}",
+            rational_text(source_pts_time_base)
+        ));
+    }
+    if let Some(source_frame_key) = &frame.source_frame_key {
+        text.push_str(&format!(" source_frame_key={source_frame_key}"));
+    }
+    if let Some(decode_index) = frame.decode_index {
+        text.push_str(&format!(" decode_index={decode_index}"));
+    }
     text
 }
 
@@ -650,6 +862,9 @@ fn format_preview_manifest(manifest: &PreviewManifest) -> String {
             manifest.processor.id, manifest.processor.version
         ),
     ];
+    if let Some(meta) = &manifest.timed {
+        lines.extend(format_timed_preview_meta(meta));
+    }
     for frame in &manifest.frames {
         lines.push(format_preview_frame(frame));
     }
@@ -674,6 +889,47 @@ fn candidate_preview_metadata(result: &CandidatesPreviewResult) -> Value {
 
 fn get_previews(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
     let object = arguments_object(arguments)?;
+    if let Some(timed) = object.get("timed").and_then(Value::as_object) {
+        let mut params = Map::new();
+        for key in ["asset_id", "version_id", "kind", "columns", "background"] {
+            if let Some(value) = object.get(key) {
+                params.insert(key.to_string(), value.clone());
+            }
+        }
+        for key in ["track_id", "start_ms", "end_ms", "sample_rate_hz"] {
+            if let Some(value) = timed.get(key) {
+                params.insert(key.to_string(), value.clone());
+            }
+        }
+        // playback_fps is accepted for schema symmetry with TimedSamplingSpec but
+        // previews.timed does not consume it; Core only accepts preview params.
+        let raw = config.call_value("previews.timed", Value::Object(params))?;
+        let result: PreviewsTimedResult = parse_result(raw)?;
+        let read_raw = config.call_value(
+            "previews.read",
+            json!({ "preview_id": result.preview.preview_id }),
+        )?;
+        let read: PreviewReadResult = parse_result(read_raw)?;
+        let structured = json!({
+            "preview": read.preview,
+            "mime": read.mime,
+            "byte_length": read.byte_length,
+            "image_sha256": read.image_sha256,
+        });
+        let content = vec![
+            text_block(format_preview_manifest(&read.preview)),
+            image_block(read.data_base64.clone(), read.mime.clone()),
+            resource_link(
+                format!("shiori://preview/{}", read.preview.preview_id),
+                format!("preview {}", read.preview.preview_id),
+                "image/png".to_string(),
+            ),
+        ];
+        return Ok(ToolOutput {
+            content,
+            structured,
+        });
+    }
     if let Some(candidate_set_id) = object.get("candidate_set_id") {
         let mut params = Map::new();
         params.insert("candidate_set_id".to_string(), candidate_set_id.clone());
@@ -933,6 +1189,63 @@ fn list_facets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, Cor
     })
 }
 
+fn format_media_index_job_text(result: &MediaIndexJobResult) -> String {
+    let warnings = if result.warnings.is_empty() {
+        "-".to_string()
+    } else {
+        result
+            .warnings
+            .iter()
+            .map(|warning| warning.code.clone())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut lines = vec![format!(
+        "result: media_index asset_id={} version_id={} status={} source_digest={} stages={} warnings=[{warnings}] tool_missing={} checkpoints={} statistics={}",
+        result.asset_id,
+        result.version_id,
+        result.status,
+        result.source_digest,
+        result.stages.len(),
+        result.tool_missing,
+        result.checkpoints.len(),
+        compact_json(&result.statistics)
+    )];
+    for (index, stage) in result.stages.iter().enumerate() {
+        let stage_warnings = if stage.warnings.is_empty() {
+            "-".to_string()
+        } else {
+            stage
+                .warnings
+                .iter()
+                .map(|warning| warning.code.clone())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        lines.push(format!(
+            "  stage[{index}]: stage={} status={} units={} frames={} warnings=[{stage_warnings}]",
+            stage.stage, stage.status, stage.units, stage.frames
+        ));
+    }
+    for (index, checkpoint) in result.checkpoints.iter().enumerate() {
+        let range = match (checkpoint.range_start_ms, checkpoint.range_end_ms) {
+            (Some(start), Some(end)) => format!("{start}-{end}"),
+            (Some(start), None) => format!("{start}-"),
+            _ => "-".to_string(),
+        };
+        lines.push(format!(
+            "  checkpoint[{index}]: key={} track_id={} stage={} range_ms={range} status={} digest={} updated_at={}",
+            checkpoint.checkpoint_key,
+            checkpoint.track_id.as_deref().unwrap_or("-"),
+            checkpoint.stage,
+            checkpoint.status,
+            checkpoint.output_digest.as_deref().unwrap_or("-"),
+            checkpoint.updated_at
+        ));
+    }
+    lines.join("\n")
+}
+
 fn get_job(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
     let raw = config.call_value("jobs.get", arguments.clone())?;
     let job: JobView = parse_result(raw.clone())?;
@@ -1076,6 +1389,9 @@ fn get_job(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreErr
                     result.created_blob_count,
                     result.total_bytes
                 ));
+            }
+            JobResult::MediaIndex(result) => {
+                lines.push(format_media_index_job_text(result));
             }
         }
     }
@@ -1962,8 +2278,18 @@ fn export_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, C
         config.call_value_with_key("assets.export", Value::Object(params), idempotency_key)?;
     let result: ExportSubmitResult = parse_result(raw.clone())?;
     let output_count: u32 = result.items.iter().map(|item| item.output_count).sum();
+    let timed_mode = arguments
+        .get("spec")
+        .and_then(|spec| spec.get("mode"))
+        .and_then(Value::as_str)
+        == Some("timed_frames");
+    let mode_text = if timed_mode {
+        format!(" mode=timed_frames timed_frames={output_count}")
+    } else {
+        String::new()
+    };
     let text = format!(
-        "phase=queued job_id={} delivery_id={} target_path={} processor={}@{} items={} output_count={}\nartifacts are not published yet; use get_job to query progress, delivery status and per-item results",
+        "phase=queued job_id={} delivery_id={} target_path={} processor={}@{} items={} output_count={}{mode_text}\nartifacts are not published yet; use get_job to query progress, delivery status and per-item results",
         result.job_id,
         result.delivery_id,
         result.target_path,
@@ -1990,6 +2316,18 @@ fn format_similar_reference_text(reference: &SimilarReferenceInfo) -> String {
     }
     if let Some(sequence) = &reference.sequence {
         line.push_str(&format!(" sequence={sequence}"));
+    }
+    if let Some(track_id) = &reference.track_id {
+        line.push_str(&format!(" track_id={track_id}"));
+    }
+    if let Some(time_ms) = reference.time_ms {
+        line.push_str(&format!(" time_ms={time_ms}"));
+    }
+    if let Some(start_ms) = reference.start_ms {
+        line.push_str(&format!(" start_ms={start_ms}"));
+    }
+    if let Some(end_ms) = reference.end_ms {
+        line.push_str(&format!(" end_ms={end_ms}"));
     }
     if let Some(candidate_set_id) = &reference.candidate_set_id {
         line.push_str(&format!(" candidate_set_id={candidate_set_id}"));
@@ -2596,6 +2934,7 @@ fn content_preview_kind_str(kind: ContentPreviewKind) -> &'static str {
         ContentPreviewKind::Table => "table",
         ContentPreviewKind::Subtitles => "subtitles",
         ContentPreviewKind::ArchiveEntries => "archive_entries",
+        ContentPreviewKind::TimedTimeline => "timed_timeline",
         ContentPreviewKind::Unsupported => "unsupported",
     }
 }
@@ -2708,6 +3047,15 @@ fn format_content_unit(index: usize, unit: &ContentUnitView) -> String {
     if let Some(text_sha256) = &unit.text_sha256 {
         line.push_str(&format!(" text_sha256={text_sha256}"));
     }
+    if let Some(track_id) = &unit.track_id {
+        line.push_str(&format!(" track_id={track_id}"));
+    }
+    if let Some(start_ms) = unit.start_ms {
+        line.push_str(&format!(" start_ms={start_ms}"));
+    }
+    if let Some(end_ms) = unit.end_ms {
+        line.push_str(&format!(" end_ms={end_ms}"));
+    }
     line
 }
 
@@ -2797,6 +3145,15 @@ fn format_content_inspect_text(result: &ContentInspectResult) -> String {
             }
         ),
     ];
+    if !result.tracks.is_empty() {
+        lines.push(format!("tracks: {}", result.tracks.len()));
+        for track in &result.tracks {
+            lines.push(format!("  {}", timed_track_text(track)));
+        }
+    }
+    if let Some(index) = &result.timed_index {
+        lines.push(media_index_status_text("timed_index", index));
+    }
     if let Some(page) = &result.units {
         lines.push(format_content_units_page(page, ""));
     }
@@ -2943,6 +3300,9 @@ fn format_content_preview_text(result: &ContentPreviewResult) -> String {
         }
         lines.push(line);
     }
+    if let Some(timeline) = &result.timed {
+        lines.extend(format_timed_timeline_lines(timeline, ""));
+    }
     lines.join("\n")
 }
 
@@ -3031,6 +3391,55 @@ fn inspect_content(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput,
             let result: ContentPreviewResult = parse_result(raw.clone())?;
             Ok(ToolOutput {
                 content: vec![text_block(format_content_preview_text(&result))],
+                structured: raw,
+            })
+        }
+        "audition" => {
+            let params = action_params(
+                arguments,
+                &[
+                    "asset_id",
+                    "version_id",
+                    "track_id",
+                    "start_ms",
+                    "end_ms",
+                    "duration_ms",
+                    "sample_rate_hz",
+                    "channels",
+                    "inline",
+                ],
+            );
+            let raw = config.call_value("content.audition", params)?;
+            let result: ContentAuditionResult = parse_result(raw.clone())?;
+            let mut text = format!(
+                "asset_id: {}\nversion_id: {}\ntrack_id: {}\nformat: {} mime: {} sample_rate_hz: {} channels: {}\nstart_ms: {} end_ms: {} duration_ms: {}\nbyte_length: {} sha256: {}\ncache_key: {}\nprocessor: {}@{}\ntools: [{}]",
+                result.asset_id,
+                result.version_id,
+                result.track_id,
+                result.format,
+                result.mime,
+                result.sample_rate_hz,
+                result.channels,
+                result.start_ms,
+                result.end_ms,
+                result.duration_ms,
+                result.byte_length,
+                result.sha256,
+                result.cache_key,
+                result.processor.id,
+                result.processor.version,
+                timed_tools_text(&result.tools)
+            );
+            if result.data_base64.is_some() {
+                text.push_str(&format!(
+                    "\naudio bytes ({}, {} bytes, base64) are in structuredContent.data_base64 and are not echoed in text; request inline=false for metadata and cache_key only",
+                    result.mime, result.byte_length
+                ));
+            } else {
+                text.push_str("\naudio bytes omitted (inline=false); reuse the same request to read the cached clip");
+            }
+            Ok(ToolOutput {
+                content: vec![text_block(text)],
                 structured: raw,
             })
         }

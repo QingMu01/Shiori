@@ -611,6 +611,12 @@ pub fn plan_preview(input: &PreviewInput<'_>) -> Result<PreviewPlan, ApiError> {
             trim: frame.trim,
             source_size: frame.source_size,
             pivot: frame.pivot,
+            target_time: None,
+            target_time_ms: None,
+            source_pts_ticks: None,
+            source_pts_time_base: None,
+            source_frame_key: None,
+            decode_index: None,
         });
     }
     let manifest = PreviewManifest {
@@ -624,6 +630,7 @@ pub fn plan_preview(input: &PreviewInput<'_>) -> Result<PreviewPlan, ApiError> {
         height: layout.height,
         processor: descriptor.reference(),
         frames,
+        timed: None,
     };
     Ok(PreviewPlan {
         manifest,
@@ -1182,6 +1189,11 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
     if source.version.frame_map.mode == shiori_api::FrameStructureMode::None
         || source.version.frame_map.frames.is_empty()
     {
+        let preview_method = if source.asset_class == shiori_api::AssetClass::TimedMedia {
+            "previews.timed"
+        } else {
+            "content.preview"
+        };
         let mut details = serde_json::Map::new();
         details.insert(
             "reason".to_string(),
@@ -1193,7 +1205,7 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
         );
         details.insert(
             "preview_method".to_string(),
-            serde_json::json!("content.preview"),
+            serde_json::json!(preview_method),
         );
         if let Some(capability) = source.capability {
             details.insert(
@@ -1201,16 +1213,18 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
                 serde_json::to_value(capability).unwrap_or(serde_json::Value::Null),
             );
         }
-        let mut error = shiori_api::ApiError::new(
-            shiori_api::ErrorCode::UnsupportedType,
-            "previews.get is only supported for frame assets; use content.preview",
-        )
-        .with_detail("reason", "unsupported_asset_class")
-        .with_detail(
-            "asset_class",
-            crate::assets::asset_class_as_str(source.asset_class),
-        )
-        .with_detail("preview_method", "content.preview");
+        let message = if preview_method == "previews.timed" {
+            "previews.get is only supported for frame assets; use previews.timed"
+        } else {
+            "previews.get is only supported for frame assets; use content.preview"
+        };
+        let mut error = shiori_api::ApiError::new(shiori_api::ErrorCode::UnsupportedType, message)
+            .with_detail("reason", "unsupported_asset_class")
+            .with_detail(
+                "asset_class",
+                crate::assets::asset_class_as_str(source.asset_class),
+            )
+            .with_detail("preview_method", preview_method);
         if let Some(capability) = details.get("capability") {
             error = error.with_detail("capability", capability.clone());
         }
@@ -1436,7 +1450,23 @@ fn read_committed(
     };
     let path = preview_file_path(state.library.root(), preview_id);
     match fs::read(&path) {
-        Ok(bytes) => return Ok((manifest, bytes)),
+        Ok(bytes) => {
+            // A cache hit still repairs a missing/stale derived index digest.
+            let content_sha = sha256_hex(&bytes);
+            let now_text = now_rfc3339();
+            let conn = state.db.lock();
+            db::map_db(
+                "preview cache index digest repair",
+                conn.execute(
+                    "UPDATE derived_outputs
+                     SET content_sha256 = ?1, generated_at = ?2
+                     WHERE cache_key = ?3 AND output_kind = 'preview'
+                       AND (content_sha256 IS NULL OR content_sha256 = '' OR content_sha256 != ?1)",
+                    params![content_sha, now_text, preview_id],
+                ),
+            )?;
+            return Ok((manifest, bytes));
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(db::internal_error("preview cache read", error)),
     }
@@ -1447,8 +1477,12 @@ fn read_committed(
             return Err(derived_paused_error(preview_id));
         }
     }
-    let files = load_version_preview_files(state.library.root(), &version)?;
-    let bytes = render_manifest_png(&manifest, &files)?;
+    let bytes = if manifest.timed.is_some() {
+        crate::timed::render_cached_timed_manifest(state, &manifest, &version)?
+    } else {
+        let files = load_version_preview_files(state.library.root(), &version)?;
+        render_manifest_png(&manifest, &files)?
+    };
     write_preview_cache(state.library.root(), preview_id, &bytes)?;
     let now_text = now_rfc3339();
     let content_sha = sha256_hex(&bytes);

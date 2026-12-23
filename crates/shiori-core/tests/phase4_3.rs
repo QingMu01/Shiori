@@ -509,6 +509,9 @@ fn schema_v16_to_v17_migration_seeds_rights_and_new_assets_are_seeded() {
              DELETE FROM settings WHERE key = 'access_generation';
              DROP TABLE IF EXISTS content_units;
              DROP TABLE IF EXISTS content_profiles;
+             DROP TABLE IF EXISTS media_frames;
+             DROP TABLE IF EXISTS timed_tracks;
+             DROP TABLE IF EXISTS media_checkpoints;
              CREATE TABLE assets_downgraded AS SELECT * FROM assets;
              CREATE UNIQUE INDEX idx_assets_downgraded_pk ON assets_downgraded(asset_id);
              DROP TABLE assets;
@@ -519,7 +522,8 @@ fn schema_v16_to_v17_migration_seeds_rights_and_new_assets_are_seeded() {
              ALTER TABLE version_file_refs DROP COLUMN relative_path;
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
-             DELETE FROM schema_migrations WHERE version IN (17, 18);",
+             DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 20);",
         )
         .expect("downgrade to v16");
     }
@@ -528,7 +532,7 @@ fn schema_v16_to_v17_migration_seeds_rights_and_new_assets_are_seeded() {
     meta["schema_version"] = json!(16);
     fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
     ws.restart();
-    assert_eq!(ws.admin.server_info().unwrap().library_schema_version, 18);
+    assert_eq!(ws.admin.server_info().unwrap().library_schema_version, 20);
     let migrated = ws
         .admin
         .admin_rights_get(&AdminRightsGetParams {
@@ -581,7 +585,7 @@ fn schema_v16_to_v17_migration_seeds_rights_and_new_assets_are_seeded() {
     assert!(
         backups
             .iter()
-            .any(|name| name.starts_with("migration-v16-to-v18-")),
+            .any(|name| name.starts_with("migration-v16-to-v20-")),
         "{backups:?}"
     );
 
@@ -2938,6 +2942,8 @@ fn access_candidates_similar_and_coverage_filtering() {
             frame_key: None,
             candidate_set_id: None,
             index: None,
+            track_id: None,
+            time_ms: None,
         },
         granularity: None,
         limit: None,
@@ -2957,6 +2963,8 @@ fn access_candidates_similar_and_coverage_filtering() {
                 frame_key: None,
                 candidate_set_id: Some(alice_set.candidate_set_id.clone()),
                 index: Some(1),
+                track_id: None,
+                time_ms: None,
             },
             granularity: None,
             limit: None,
@@ -3066,7 +3074,7 @@ fn backup_v17_preserves_rights_and_rules_and_rejects_missing_objects() {
             None,
         )
         .expect("backup");
-    assert_eq!(info.library_schema_version, 18);
+    assert_eq!(info.library_schema_version, 20);
     let backup_path = PathBuf::from(&info.path);
     let verified = ws
         .admin
@@ -3089,7 +3097,7 @@ fn backup_v17_preserves_rights_and_rules_and_rejects_missing_objects() {
             None,
         )
         .expect("restore");
-    assert_eq!(restored.library_schema_version, 18);
+    assert_eq!(restored.library_schema_version, 20);
     {
         let db = open_db(&target);
         let (license, known, revision): (Option<String>, i64, i64) = db
@@ -3629,6 +3637,8 @@ fn access_filters_find_similar_results_across_principals() {
                     frame_key: None,
                     candidate_set_id: None,
                     index: None,
+                    track_id: None,
+                    time_ms: None,
                 },
                 granularity: Some(FindSimilarGranularity::Asset),
                 limit: Some(10),
@@ -3682,6 +3692,8 @@ fn access_filters_find_similar_results_across_principals() {
                 frame_key: None,
                 candidate_set_id: None,
                 index: None,
+                track_id: None,
+                time_ms: None,
             },
             granularity: Some(FindSimilarGranularity::Asset),
             limit: Some(1),
@@ -3718,6 +3730,8 @@ fn access_filters_find_similar_results_across_principals() {
             frame_key: None,
             candidate_set_id: None,
             index: None,
+            track_id: None,
+            time_ms: None,
         },
         granularity: Some(FindSimilarGranularity::Asset),
         limit: Some(1),

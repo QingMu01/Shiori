@@ -758,7 +758,7 @@ fn cli_provider_deployment_validation_and_capabilities() {
     // index head is active yet. Policy resolution picks the first enabled
     // capable provider (hybrid-p) whose text task runs locally.
     let tasks = capabilities["tasks"].as_array().unwrap();
-    assert_eq!(tasks.len(), 4);
+    assert_eq!(tasks.len(), 5);
     let text_task = tasks
         .iter()
         .find(|task| task["task_kind"] == "text_embedding")
@@ -777,7 +777,7 @@ fn cli_provider_deployment_validation_and_capabilities() {
             .as_array()
             .unwrap()
             .len(),
-        4
+        5
     );
 
     // Human output lists provider deployment/local/external tasks and heads.

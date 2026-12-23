@@ -120,6 +120,17 @@ test("stage 5.1 content query methods are allowed", () => {
   }
 });
 
+test("stage 5.2 timed preview, audition and media index methods are allowed", () => {
+  const allowed = [
+    "previews.timed",
+    "content.audition",
+    "admin.media_index.submit",
+  ];
+  for (const method of allowed) {
+    assert.equal(isCoreMethod(method), true, method);
+  }
+});
+
 test("shutdown and unexposed upload methods stay out of the whitelist", () => {
   const forbidden = [
     "admin.shutdown",

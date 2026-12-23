@@ -1772,6 +1772,57 @@ pub struct SearchCard {
     /// Present only when document content matched the query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_locations: Option<Vec<ContentLocation>>,
+    /// Best timed-media match (subtitle, transcript, OCR or visual frame).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_match: Option<TimedMatch>,
+    /// All distinct timed-media matches ordered by strength/timeline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timed_matches: Vec<TimedMatch>,
+}
+
+/// Why a timed-media region matched a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimedHitBasis {
+    Subtitle,
+    Transcript,
+    Ocr,
+    FrameVisual,
+    Similar,
+    Unknown,
+}
+
+impl TimedHitBasis {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TimedHitBasis::Subtitle => "subtitle",
+            TimedHitBasis::Transcript => "transcript",
+            TimedHitBasis::Ocr => "ocr",
+            TimedHitBasis::FrameVisual => "frame_visual",
+            TimedHitBasis::Similar => "similar",
+            TimedHitBasis::Unknown => "unknown",
+        }
+    }
+}
+
+/// Time range inside a timed-media track that matched a query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimedMatch {
+    pub track_id: String,
+    pub track_kind: TimedTrackKind,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub hit_basis: TimedHitBasis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_pts_ticks: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_base: Option<Rational>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<f64>,
 }
 
 /// One locatable hit inside a document or bundle content unit.
@@ -1788,6 +1839,12 @@ pub struct ContentLocation {
     pub ordinal: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relative_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
 }
 
 /// Reference match metadata attached to `find_similar` cards.
@@ -1833,6 +1890,13 @@ pub struct FindSimilarReference {
     pub sequence_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_key: Option<String>,
+    /// Reference time in the timed-media track (ms); selects the frame at
+    /// that presentation time when the asset is timed media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_ms: Option<u64>,
+    /// Explicit timed-media track id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_set_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1878,6 +1942,14 @@ pub struct SimilarReferenceInfo {
     pub frame_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_set_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1985,6 +2057,35 @@ pub struct PreviewReadResult {
     pub byte_length: u64,
     pub image_sha256: String,
     pub data_base64: String,
+}
+
+/// Parameters for `previews.timed` (contract §8.61).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewsTimedParams {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PreviewKind>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub sample_rate_hz: Rational,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<PreviewBackground>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewsTimedResult {
+    pub preview: PreviewManifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<InlinePreview>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2230,6 +2331,12 @@ pub struct ContentUnitView {
     pub text_length: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2252,6 +2359,12 @@ pub struct ContentInspectResult {
     pub units_summary: ContentUnitsSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<ContentUnitsPage>,
+    /// Probed timed-media tracks; omitted for non-timed content.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<TimedTrackView>,
+    /// Media index job state for timed media; omitted before or without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_index: Option<MediaIndexStatusView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2309,7 +2422,43 @@ pub enum ContentPreviewKind {
     Table,
     Subtitles,
     ArchiveEntries,
+    TimedTimeline,
     Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentTimedTimeline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<TimedTrackView>,
+    pub preview_via: String,
+    #[serde(default)]
+    pub audition_via: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_index: Option<MediaIndexStatusView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unit_counts: Vec<ContentTimedUnitCount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentTimedUnitCount {
+    pub track_id: Option<String>,
+    pub kind: String,
+    pub count: u32,
+}
+
+impl ContentPreviewKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ContentPreviewKind::DocumentText => "document_text",
+            ContentPreviewKind::Table => "table",
+            ContentPreviewKind::Subtitles => "subtitles",
+            ContentPreviewKind::ArchiveEntries => "archive_entries",
+            ContentPreviewKind::TimedTimeline => "timed_timeline",
+            ContentPreviewKind::Unsupported => "unsupported",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2394,10 +2543,145 @@ pub struct ContentPreviewResult {
     pub cues: Vec<ContentPreviewCue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<ContentPreviewEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed: Option<ContentTimedTimeline>,
     pub truncated: bool,
     #[serde(default)]
     pub warnings: Vec<ContentWarning>,
     pub capability: ContentCapabilityView,
+}
+
+// ---------------------------------------------------------------------------
+// content.audition and timed media index (phase 5.2B)
+// ---------------------------------------------------------------------------
+
+pub const MAX_AUDITION_CLIP_MS: u64 = 30_000;
+pub const DEFAULT_AUDITION_SAMPLE_RATE_HZ: u32 = 16_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentAuditionParams {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
+    pub start_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentAuditionResult {
+    pub asset_id: String,
+    pub version_id: String,
+    pub track_id: String,
+    pub format: String,
+    pub sample_rate_hz: u32,
+    pub channels: u8,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_ms: u64,
+    pub mime: String,
+    pub byte_length: u64,
+    pub sha256: String,
+    pub cache_key: String,
+    pub processor: ProcessorRef,
+    pub tools: Vec<TimedToolRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaIndexStageResult {
+    pub stage: String,
+    pub status: String,
+    #[serde(default)]
+    pub units: u32,
+    #[serde(default)]
+    pub frames: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ContentWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaIndexCheckpointView {
+    pub checkpoint_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_end_ms: Option<u64>,
+    pub status: String,
+    #[serde(default)]
+    pub cursor: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_digest: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaIndexStatusView {
+    pub version_id: String,
+    pub asset_id: String,
+    pub status: String,
+    pub source_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub statistics: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ContentWarning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<TimedToolRef>,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<MediaIndexCheckpointView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaIndexJobResult {
+    pub asset_id: String,
+    pub version_id: String,
+    pub status: String,
+    pub source_digest: String,
+    pub tool_missing: bool,
+    #[serde(default)]
+    pub stages: Vec<MediaIndexStageResult>,
+    #[serde(default)]
+    pub statistics: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ContentWarning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<MediaIndexCheckpointView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaIndexSubmitParams {
+    pub asset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaIndexSubmitResult {
+    pub job_id: String,
+    pub asset_id: String,
+    pub version_id: String,
+    pub reused: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2417,6 +2701,7 @@ pub enum JobResult {
     AnalysisBatch(AnalysisBatchJobResult),
     ExportAssets(ExportJobResult),
     SaveAs(SaveAsJobResult),
+    MediaIndex(MediaIndexJobResult),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2581,6 +2866,7 @@ pub enum TaskKind {
     TextEmbedding,
     VisualEmbedding,
     Ocr,
+    Transcription,
     /// Usage-ledger-only variant for read-time query embeddings; not a
     /// configured provider capability or policy task.
     QueryEmbedding,
@@ -2597,6 +2883,7 @@ impl TaskKind {
             TaskKind::TextEmbedding => "text_embedding",
             TaskKind::VisualEmbedding => "visual_embedding",
             TaskKind::Ocr => "ocr",
+            TaskKind::Transcription => "transcription",
             TaskKind::QueryEmbedding => "query_embedding",
             TaskKind::MultimodalRerank => "multimodal_rerank",
             TaskKind::Unknown => "unknown",
@@ -2615,6 +2902,7 @@ impl<'de> Deserialize<'de> for TaskKind {
             "text_embedding" => TaskKind::TextEmbedding,
             "visual_embedding" => TaskKind::VisualEmbedding,
             "ocr" => TaskKind::Ocr,
+            "transcription" => TaskKind::Transcription,
             "query_embedding" => TaskKind::QueryEmbedding,
             "multimodal_rerank" => TaskKind::MultimodalRerank,
             _ => TaskKind::Unknown,
@@ -4488,6 +4776,7 @@ pub struct ApprovalRevokeParams {
 pub enum ExportMode {
     Frames,
     SourceFiles,
+    TimedFrames,
 }
 
 impl ExportMode {
@@ -4495,6 +4784,7 @@ impl ExportMode {
         match self {
             ExportMode::Frames => "frames",
             ExportMode::SourceFiles => "source_files",
+            ExportMode::TimedFrames => "timed_frames",
         }
     }
 }
@@ -4519,6 +4809,7 @@ pub enum SelectionScope {
     Sequence,
     Frames,
     All,
+    Timed,
 }
 
 impl SelectionScope {
@@ -4527,6 +4818,7 @@ impl SelectionScope {
             SelectionScope::Sequence => "sequence",
             SelectionScope::Frames => "frames",
             SelectionScope::All => "all",
+            SelectionScope::Timed => "timed",
         }
     }
 }
@@ -4554,6 +4846,8 @@ pub struct ExportSpec {
     pub format: Option<ExportFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<ExportSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed: Option<TimedSamplingSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4748,6 +5042,9 @@ pub struct SaveAsSelection {
     pub frame_keys: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing: Option<SaveAsTiming>,
+    /// Timed sampling specification; required when `scope = "timed"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed: Option<TimedSamplingSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4809,7 +5106,33 @@ pub struct ExportManifestItem {
     /// is available. Omitted for legacy PNG frame packages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_format: Option<ExportSourceFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_frames: Option<ExportManifestTimedFrames>,
     pub outputs: Vec<ExportManifestOutput>,
+}
+
+/// Timed-media sampling details for a `timed_frames` export item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportManifestTimedFrames {
+    pub track_id: String,
+    pub time_base: Rational,
+    pub spec: TimedSamplingSpec,
+    pub plan: TimedSamplingPlan,
+    pub frames: Vec<ExportManifestTimedFrame>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportManifestTimedFrame {
+    pub index: u32,
+    pub frame_key: String,
+    pub target_time: Rational,
+    pub target_time_ms: f64,
+    pub source_pts_ticks: i64,
+    pub source_pts_time_base: Rational,
+    pub decode_index: u32,
+    pub source_frame_key: String,
+    pub display_size: Size,
+    pub pixel_sha256: String,
 }
 
 /// Format and parser identity recorded in a package export manifest item.
