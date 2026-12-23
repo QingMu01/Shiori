@@ -14,7 +14,7 @@ use shiori_api::{
     FrameStructureSpec, FrameStructureSummary, IDEMPOTENCY_RETENTION_SECONDS,
     ImportCommitItemResult, ImportCommitJobResult, ImportCommitParams, ImportCommitResult,
     ImportDraftItem, ImportPlanItemResult, ImportPlanResult, ImportPreviewOptions, JobKind,
-    JobOwnerKind, JobStatus, MAX_BATCH_ITEMS, MAX_PREVIEW_COLUMNS, MIN_PREVIEW_COLUMNS,
+    JobOwnerKind, JobResult, JobStatus, MAX_BATCH_ITEMS, MAX_PREVIEW_COLUMNS, MIN_PREVIEW_COLUMNS,
     MetadataFields, Placement, PreviewBackground, SequenceView, TechnicalFacts,
 };
 
@@ -2110,6 +2110,109 @@ fn commit_item(
     }
 }
 
+fn load_import_job_result_items(
+    conn: &Connection,
+    job_id: &str,
+) -> Result<Vec<ImportCommitItemResult>, ApiError> {
+    let mut statement = db::map_db(
+        "import job result items prepare",
+        conn.prepare(
+            "SELECT item_index, result_json FROM job_items
+             WHERE job_id = ?1 ORDER BY item_index ASC",
+        ),
+    )?;
+    let rows = statement
+        .query_map(params![job_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let rows = db::map_db("import job result items query", rows)?;
+    drop(statement);
+    let mut items = Vec::with_capacity(rows.len());
+    for (index, result_json) in rows {
+        let result_json = result_json
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal, "job item result is missing"))?;
+        let item: ImportCommitItemResult = serde_json::from_str(&result_json)
+            .map_err(|error| db::internal_error("job item result decode", error))?;
+        if item.index as i64 != index {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "job item index mismatch",
+            ));
+        }
+        items.push(item);
+    }
+    Ok(items)
+}
+
+fn encode_import_job_result(
+    conn: &Connection,
+    job_id: &str,
+    draft_id: &str,
+) -> Result<Value, ApiError> {
+    let items = load_import_job_result_items(conn, job_id)?;
+    let success_count = items.iter().filter(|item| item.ok).count() as u32;
+    let failure_count = (items.len() as u32).saturating_sub(success_count);
+    let job_result = ImportCommitJobResult {
+        draft_id: draft_id.to_string(),
+        items,
+        success_count,
+        failure_count,
+    };
+    serde_json::to_value(JobResult::ImportCommit(job_result))
+        .map_err(|error| db::internal_error("job result encode", error))
+}
+
+fn load_job_draft_id(conn: &Connection, job_id: &str) -> Result<String, ApiError> {
+    let payload_json: Option<String> = db::map_db(
+        "import job payload read",
+        conn.query_row(
+            "SELECT payload_json FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |row| row.get(0),
+        )
+        .optional(),
+    )?;
+    let Some(payload_json) = payload_json else {
+        return Ok(String::new());
+    };
+    let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+    Ok(payload
+        .get("draft_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string())
+}
+
+/// Closes pending import items as failed (`job_cancelled`) and builds the
+/// terminal summary from the persisted item results, preserving committed
+/// items and their assets.
+pub(crate) fn finalize_cancelled_import_job_tx(
+    conn: &Connection,
+    job_id: &str,
+    now_text: &str,
+) -> Result<Value, ApiError> {
+    let cancel_error = jobs::job_failed_error(job_id, "job_cancelled");
+    jobs::fail_pending_items_quiet(conn, job_id, now_text, |index, payload| {
+        let source = payload
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let item = ImportCommitItemResult {
+            index,
+            source,
+            ok: false,
+            asset_id: None,
+            version_id: None,
+            error: Some(cancel_error.clone()),
+        };
+        serde_json::to_value(&item).map_err(|error| db::internal_error("job item encode", error))
+    })?;
+    let draft_id = load_job_draft_id(conn, job_id)?;
+    encode_import_job_result(conn, job_id, &draft_id)
+}
+
 impl JobRunner for ImportCommitRunner {
     fn kind(&self) -> &'static str {
         "import_commit"
@@ -2138,6 +2241,9 @@ impl JobRunner for ImportCommitRunner {
             if completed.contains_key(&record.index) {
                 continue;
             }
+            if jobs::is_cancel_requested(state, &job.job_id) {
+                return Err(jobs::job_cancelled_error(&job.job_id));
+            }
             match commit_item(state, job, &draft, record) {
                 Ok(()) => {}
                 Err(ItemFailure::Deterministic(error)) => {
@@ -2146,42 +2252,8 @@ impl JobRunner for ImportCommitRunner {
                 Err(ItemFailure::Transient(error)) => return Err(error),
             }
         }
-        let completed = {
-            let conn = state.db.lock();
-            jobs::completed_items(&conn, &job.job_id)?
-        };
-        let mut indices: Vec<u32> = draft
-            .items
-            .iter()
-            .map(|record| record.index)
-            .chain(draft.precheck_failures.iter().map(|failure| failure.index))
-            .collect();
-        indices.sort_unstable();
-        let mut items = Vec::with_capacity(indices.len());
-        let mut success_count = 0u32;
-        let mut failure_count = 0u32;
-        for index in indices {
-            let result_value = completed
-                .get(&index)
-                .and_then(|row| row.result.clone())
-                .ok_or_else(|| ApiError::new(ErrorCode::Internal, "job item result is missing"))?;
-            let item: ImportCommitItemResult = serde_json::from_value(result_value)
-                .map_err(|error| db::internal_error("job item result decode", error))?;
-            if item.ok {
-                success_count += 1;
-            } else {
-                failure_count += 1;
-            }
-            items.push(item);
-        }
-        let job_result = ImportCommitJobResult {
-            draft_id: draft.draft_id,
-            items,
-            success_count,
-            failure_count,
-        };
-        serde_json::to_value(shiori_api::JobResult::ImportCommit(job_result))
-            .map_err(|error| db::internal_error("job result encode", error))
+        let conn = state.db.lock();
+        encode_import_job_result(&conn, &job.job_id, &draft.draft_id)
     }
 }
 

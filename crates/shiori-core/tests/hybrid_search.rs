@@ -5577,7 +5577,13 @@ fn schema_v8_to_v9_upgrade_backfills_v2_derived_stats_and_rebuilds_documents() {
              ALTER TABLE import_drafts DROP COLUMN upload_id;
              ALTER TABLE import_drafts DROP COLUMN source_kind;
              ALTER TABLE assets DROP COLUMN trashed_at_epoch;
-             DELETE FROM settings WHERE key IN ('trash_retention_policy', 'tag_promotion_policy', 'trash_retention_seconds', 'retention_updated_at');",
+             DELETE FROM settings WHERE key IN ('trash_retention_policy', 'tag_promotion_policy', 'trash_retention_seconds', 'retention_updated_at');
+             DROP TABLE IF EXISTS candidate_items;
+             DROP TABLE IF EXISTS candidate_sets;
+             DROP TABLE IF EXISTS job_history;
+             ALTER TABLE jobs DROP COLUMN cancel_requested_at;
+             ALTER TABLE jobs DROP COLUMN cancel_reason;
+",
         )
         .expect("drop post-v8 schema additions");
         db.execute("DELETE FROM schema_migrations WHERE version >= 9", [])

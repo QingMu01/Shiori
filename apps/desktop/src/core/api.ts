@@ -119,10 +119,12 @@ export const api = {
 
   serverInfo: (): Promise<ServerInfo> => call("server.info"),
   sessionInfo: (): Promise<SessionWhoAmIResult> => call("session.info"),
+  sessionCapabilities: (): Promise<Params> => call("session.capabilities"),
   eventsRead: (params: Params): Promise<EventsReadResult> => call("events.read", params),
 
   assetsGet: (params: Params): Promise<AssetsGetResult> => call("assets.get", params),
   assetsSearch: (params: Params): Promise<SearchResult> => call("assets.search", params),
+  assetsFindSimilar: (params: Params): Promise<Params> => call("assets.find_similar", params),
   facetsList: (params: Params = {}): Promise<FacetsListResult> => call("facets.list", params),
   updateMetadata: (params: UpdateMetadataParams, key?: string): Promise<UpdateMetadataResult> =>
     call("assets.update_metadata", params, key),
@@ -135,6 +137,18 @@ export const api = {
     call("collections.list", params),
   collectionsUpdate: (params: Params, key?: string): Promise<CollectionsUpdateResult> =>
     call("collections.update", params, key),
+
+  candidatesCreate: (params: Params, key?: string): Promise<Params> =>
+    call("candidates.create", params, key),
+  candidatesGet: (params: Params): Promise<Params> => call("candidates.get", params),
+  candidatesUpdate: (params: Params, key?: string): Promise<Params> =>
+    call("candidates.update", params, key),
+  candidatesDelete: (params: Params, key?: string): Promise<Params> =>
+    call("candidates.delete", params, key),
+  candidatesList: (params: Params = {}): Promise<Params> => call("candidates.list", params),
+  candidatesPreview: (params: Params): Promise<Params> => call("candidates.preview", params),
+  candidatesUpdateMetadata: (params: Params, key?: string): Promise<Params> =>
+    call("candidates.update_metadata", params, key),
 
   previewsGet: (params: Params): Promise<PreviewManifest> => call("previews.get", params),
   previewsRead: (previewId: string): Promise<PreviewReadResult> =>
@@ -161,6 +175,7 @@ export const api = {
 
   jobsGet: (jobId: string): Promise<JobView> => call("jobs.get", { job_id: jobId }),
   jobsList: (params: Params = {}): Promise<JobsListResult> => call("jobs.list", params),
+  jobsCancel: (params: Params): Promise<Params> => call("jobs.cancel", params),
 
   analysisCoverage: (params: Params = {}): Promise<AnalysisCoverageResult> =>
     call("analysis.coverage", params),

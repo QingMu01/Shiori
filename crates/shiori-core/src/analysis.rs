@@ -4794,6 +4794,37 @@ fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>, ApiError> 
             if unit.status != "queued" || unit.wait_reason.is_some() {
                 continue;
             }
+            if let Some(job_id) = &unit.job_id
+                && let Some(cancelled) = db::map_db(
+                    "dispatch job cancel check",
+                    tx.query_row(
+                        "SELECT 1 FROM jobs
+                         WHERE job_id = ?1
+                           AND (cancel_requested_at IS NOT NULL OR status = 'cancelled')",
+                        params![job_id],
+                        |row| row.get::<_, Option<i64>>(0),
+                    )
+                    .optional(),
+                )?
+                && cancelled.is_some()
+            {
+                let error_json = serde_json::to_string(&json!({
+                    "reason": "job_cancelled",
+                    "message": "job cancelled",
+                }))
+                .map_err(|error| db::internal_error("analysis cancel error encode", error))?;
+                db::map_db(
+                    "dispatch job cancel skip",
+                    tx.execute(
+                        "UPDATE analysis_units
+                         SET status = 'skipped', wait_reason = NULL, error_json = ?1,
+                             finished_at = ?2, updated_at = ?2
+                         WHERE unit_id = ?3 AND status = 'queued'",
+                        params![error_json, now_text, unit_id],
+                    ),
+                )?;
+                continue;
+            }
             let policy = load_policy(&tx, unit.task_kind)?;
             let provider_state = resolve_effective_provider(&tx, unit.task_kind)?;
             let wait = prerequisite_wait_reason(&tx, &unit, &settings, paused, local_minutes)?;
@@ -8280,12 +8311,11 @@ fn set_job_item_failed(
     Ok(())
 }
 
-fn finalize_analysis_job(
+fn build_analysis_job_result(
     conn: &Connection,
     job_id: &str,
     payload: &Value,
-    now_text: &str,
-) -> Result<(), ApiError> {
+) -> Result<Value, ApiError> {
     let task_kind = payload
         .get("task_kind")
         .and_then(Value::as_str)
@@ -8386,21 +8416,87 @@ fn finalize_analysis_job(
         items: outcomes,
         items_truncated,
     };
-    let result_value = serde_json::to_value(JobResult::AnalysisBatch(job_result))
-        .map_err(|error| db::internal_error("job result encode", error))?;
-    jobs::finish_job(conn, job_id, Some(&result_value), None, now_text)?;
+    serde_json::to_value(JobResult::AnalysisBatch(job_result))
+        .map_err(|error| db::internal_error("job result encode", error))
+}
+
+fn finalize_analysis_job(
+    conn: &Connection,
+    job_id: &str,
+    payload: &Value,
+    now_text: &str,
+    cancelled: bool,
+) -> Result<(), ApiError> {
+    let result_value = build_analysis_job_result(conn, job_id, payload)?;
+    if cancelled {
+        jobs::mark_job_cancelled(conn, job_id, Some(&result_value), now_text)?;
+    } else {
+        jobs::finish_job(conn, job_id, Some(&result_value), None, now_text)?;
+    }
     Ok(())
+}
+
+/// Closes a cancelled analysis job: queued units become skipped and pending
+/// job items become failed (`job_cancelled`) before the result summary is
+/// built from all persisted item outcomes (including prior successes).
+pub(crate) fn finalize_cancelled_analysis_job_tx(
+    conn: &Connection,
+    job_id: &str,
+    now_text: &str,
+) -> Result<Value, ApiError> {
+    jobs::cancel_queued_analysis_units(conn, job_id, now_text)?;
+    let cancel_error = unit_error("job_cancelled", "job cancelled");
+    jobs::fail_pending_items_quiet(conn, job_id, now_text, |_item_index, payload| {
+        let outcome = unit_outcome(
+            payload
+                .get("asset_id")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            payload
+                .get("version_id")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            payload
+                .get("frame_key")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            payload.get("unit_id").and_then(Value::as_i64),
+            "failed",
+            None,
+            Some(&cancel_error),
+            None,
+            None,
+        );
+        serde_json::to_value(&outcome)
+            .map_err(|error| db::internal_error("job item result encode", error))
+    })?;
+    let payload_json: Option<String> = db::map_db(
+        "analysis job payload read",
+        conn.query_row(
+            "SELECT payload_json FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |row| row.get(0),
+        )
+        .optional(),
+    )?;
+    let Some(payload_json) = payload_json else {
+        return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+    };
+    let payload: Value = serde_json::from_str(&payload_json)
+        .map_err(|error| db::internal_error("job payload decode", error))?;
+    build_analysis_job_result(conn, job_id, &payload)
 }
 
 fn reconcile_jobs(state: &CoreState) -> Result<(), ApiError> {
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
     let tx = db::map_db("transaction begin", conn.transaction())?;
-    let jobs_list: Vec<(String, String, String, i64, i64)> = {
+    let jobs_list: Vec<(String, String, String, i64, i64, Option<String>)> = {
         let mut statement = db::map_db(
             "analysis jobs reconcile prepare",
             tx.prepare(
-                "SELECT job_id, status, payload_json, progress_completed, progress_total
+                "SELECT job_id, status, payload_json, progress_completed, progress_total,
+                        cancel_requested_at
                  FROM jobs
                  WHERE kind = 'analysis_batch' AND status IN ('queued', 'running')
                  ORDER BY created_at ASC, rowid ASC",
@@ -8414,14 +8510,21 @@ fn reconcile_jobs(state: &CoreState) -> Result<(), ApiError> {
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
         db::map_db("analysis jobs reconcile", rows)?
     };
-    for (job_id, status, payload_text, completed, total) in jobs_list {
+    for (job_id, status, payload_text, completed, total, cancel_requested_at) in jobs_list {
         let payload: Value = serde_json::from_str(&payload_text).unwrap_or(Value::Null);
+        let cancel_requested = cancel_requested_at.is_some();
         if status == "queued" {
+            if cancel_requested {
+                let result_value = finalize_cancelled_analysis_job_tx(&tx, &job_id, &now_text)?;
+                jobs::mark_job_cancelled(&tx, &job_id, Some(&result_value), &now_text)?;
+                continue;
+            }
             db::map_db(
                 "analysis job promote",
                 tx.execute(
@@ -8431,6 +8534,21 @@ fn reconcile_jobs(state: &CoreState) -> Result<(), ApiError> {
                      WHERE job_id = ?2 AND status = 'queued'",
                     params![now_text, job_id],
                 ),
+            )?;
+            let attempt: i64 = db::map_db(
+                "analysis job attempt read",
+                tx.query_row(
+                    "SELECT attempts FROM jobs WHERE job_id = ?1",
+                    params![job_id],
+                    |row| row.get(0),
+                ),
+            )?;
+            jobs::record_job_history(
+                &tx,
+                &job_id,
+                &now_text,
+                "started",
+                &json!({ "attempt": attempt.max(0) }),
             )?;
             store::insert_event(
                 &tx,
@@ -8443,6 +8561,33 @@ fn reconcile_jobs(state: &CoreState) -> Result<(), ApiError> {
                 }),
             )
             .map_err(|error| db::internal_error("event insert", error))?;
+        }
+        let pending_before = jobs::pending_job_items(&tx, &job_id)?;
+        let mut had_unstarted = false;
+        for (_, _, unit_id) in &pending_before {
+            match unit_id {
+                None => had_unstarted = true,
+                Some(unit_id) => {
+                    if let Some(unit) = load_unit_by_id(&tx, *unit_id as i64)?
+                        && unit.status == "queued"
+                    {
+                        had_unstarted = true;
+                    }
+                }
+            }
+        }
+        let cancel_skipped_before: i64 = db::map_db(
+            "analysis cancel skipped count",
+            tx.query_row(
+                "SELECT COUNT(*) FROM analysis_units
+                 WHERE job_id = ?1 AND status = 'skipped'
+                   AND error_json LIKE '%job_cancelled%'",
+                params![job_id],
+                |row| row.get(0),
+            ),
+        )?;
+        if cancel_requested {
+            jobs::cancel_queued_analysis_units(&tx, &job_id, &now_text)?;
         }
         let pending = jobs::pending_job_items(&tx, &job_id)?;
         for (item_index, _payload, unit_id) in pending {
@@ -8476,6 +8621,28 @@ fn reconcile_jobs(state: &CoreState) -> Result<(), ApiError> {
                 set_job_item_failed(&tx, &job_id, item_index, &outcome, &now_text)?;
                 continue;
             };
+            if cancel_requested
+                && unit.status == "skipped"
+                && unit
+                    .error_json
+                    .as_deref()
+                    .is_some_and(|text| text.contains("job_cancelled"))
+            {
+                let error = unit_error("job_cancelled", "job cancelled");
+                let outcome = unit_outcome(
+                    &unit.asset_id,
+                    &unit.version_id,
+                    &unit.frame_key,
+                    Some(unit.unit_id),
+                    "failed",
+                    None,
+                    Some(&error),
+                    unit.provider_id.as_deref(),
+                    unit.model.as_deref(),
+                );
+                set_job_item_failed(&tx, &job_id, item_index, &outcome, &now_text)?;
+                continue;
+            }
             match unit.status.as_str() {
                 "succeeded" => {
                     let outcome = unit_outcome(
@@ -8547,7 +8714,18 @@ fn reconcile_jobs(state: &CoreState) -> Result<(), ApiError> {
         }
         let remaining = jobs::pending_job_items(&tx, &job_id)?;
         if remaining.is_empty() {
-            finalize_analysis_job(&tx, &job_id, &payload, &now_text)?;
+            let cancel_skipped_now: i64 = db::map_db(
+                "analysis cancel skipped count final",
+                tx.query_row(
+                    "SELECT COUNT(*) FROM analysis_units
+                     WHERE job_id = ?1 AND error_json LIKE '%job_cancelled%'",
+                    params![job_id],
+                    |row| row.get(0),
+                ),
+            )?;
+            let should_cancel = cancel_requested
+                && (had_unstarted || cancel_skipped_before > 0 || cancel_skipped_now > 0);
+            finalize_analysis_job(&tx, &job_id, &payload, &now_text, should_cancel)?;
             continue;
         }
         let mut waiting_outcomes: Vec<(u32, Value)> = Vec::new();
@@ -8585,7 +8763,7 @@ fn reconcile_jobs(state: &CoreState) -> Result<(), ApiError> {
             for (item_index, outcome) in waiting_outcomes {
                 set_job_item_failed(&tx, &job_id, item_index, &outcome, &now_text)?;
             }
-            finalize_analysis_job(&tx, &job_id, &payload, &now_text)?;
+            finalize_analysis_job(&tx, &job_id, &payload, &now_text, false)?;
         }
     }
     db::map_db("transaction commit", tx.commit())?;

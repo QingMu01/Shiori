@@ -1160,25 +1160,65 @@ fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             version,
         }
     };
-    let selection = select_frames(
-        &source.version.frame_map,
-        &source.version.sequences,
-        source.version.default_sequence.as_deref(),
-        parsed.kind,
-        parsed.sequence.as_deref(),
-        parsed.frame_key.as_deref(),
-        parsed.columns,
+    let manifest = build_manifest(
+        state,
+        &source.asset_id,
+        &source.version,
+        PreviewRequest {
+            kind: parsed.kind,
+            background,
+            sequence: parsed.sequence.as_deref(),
+            frame_key: parsed.frame_key.as_deref(),
+            columns: parsed.columns,
+        },
     )?;
-    let processor = processor::selected_processor(parsed.kind)?;
-    if selection.frames.is_empty() {
-        return Err(preview_unsupported_kind(parsed.kind));
+    serde_json::to_value(&manifest).map_err(|error| db::internal_error("manifest encode", error))
+}
+
+/// Parameters shared by `previews.get` and `candidates.preview`.
+pub(crate) struct PreviewRequest<'a> {
+    pub kind: PreviewKind,
+    pub background: PreviewBackground,
+    pub sequence: Option<&'a str>,
+    pub frame_key: Option<&'a str>,
+    pub columns: Option<u32>,
+}
+
+/// Generates a preview manifest for an already-resolved asset version without
+/// performing authentication or resource lookup. Used by `previews.get` and
+/// `candidates.preview` so both share identical rendering and cache keys.
+pub(crate) fn build_manifest(
+    state: &CoreState,
+    asset_id: &str,
+    version: &VersionRow,
+    request: PreviewRequest<'_>,
+) -> Result<PreviewManifest, ApiError> {
+    if !version
+        .file_refs
+        .iter()
+        .any(|file_ref| file_ref.role == shiori_api::FileRole::Primary)
+    {
+        return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
     }
-    let files = load_version_preview_files(state.library.root(), &source.version)?;
+    let selection = select_frames(
+        &version.frame_map,
+        &version.sequences,
+        version.default_sequence.as_deref(),
+        request.kind,
+        request.sequence,
+        request.frame_key,
+        request.columns,
+    )?;
+    let processor = processor::selected_processor(request.kind)?;
+    if selection.frames.is_empty() {
+        return Err(preview_unsupported_kind(request.kind));
+    }
+    let files = load_version_preview_files(state.library.root(), version)?;
     let input = PreviewInput {
-        asset_id: source.asset_id.clone(),
-        version_id: source.version.version_id.clone(),
-        kind: parsed.kind,
-        background,
+        asset_id: asset_id.to_string(),
+        version_id: version.version_id.clone(),
+        kind: request.kind,
+        background: request.background,
         sequence: selection.sequence,
         manifest_sequence: selection.manifest_sequence,
         frames: selection.frames,
@@ -1226,7 +1266,7 @@ fn get_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
             ),
         )?;
     }
-    serde_json::to_value(&manifest).map_err(|error| db::internal_error("manifest encode", error))
+    Ok(manifest)
 }
 
 // ---------------------------------------------------------------------------

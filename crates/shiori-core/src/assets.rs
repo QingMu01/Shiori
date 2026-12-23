@@ -611,7 +611,7 @@ fn load_asset_derivation(
     }))
 }
 
-fn load_asset_view(
+pub(crate) fn load_asset_view(
     conn: &Connection,
     asset: &AssetRow,
     selected_version_id: &str,
@@ -957,15 +957,15 @@ fn machine_suggestions(
 // assets.update_metadata
 // ---------------------------------------------------------------------------
 
-struct UpdateMetadataPrep {
-    asset_id: String,
-    expected_revision: u64,
-    expected_version: Option<String>,
-    mode: MetadataUpdateMode,
+pub(crate) struct UpdateMetadataPrep {
+    pub(crate) asset_id: String,
+    pub(crate) expected_revision: u64,
+    pub(crate) expected_version: Option<String>,
+    pub(crate) mode: MetadataUpdateMode,
     /// Structural errors (unknown or read-only keys, types, lengths,
     /// relation kinds, self references) are reported per item.
-    patch: Result<ParsedPatch, ApiError>,
-    normalized_item: Value,
+    pub(crate) patch: Result<ParsedPatch, ApiError>,
+    pub(crate) normalized_item: Value,
 }
 
 struct UpdateMetadataParsed {
@@ -1034,6 +1034,7 @@ pub(crate) fn update_metadata(
                 normalizer.as_ref(),
                 now_text,
                 request_id,
+                "assets.update_metadata",
                 any_changed,
                 approval,
                 parsed.atomic,
@@ -1253,7 +1254,7 @@ fn check_relation_targets(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_update_metadata_item(
+pub(crate) fn process_update_metadata_item(
     conn: &Connection,
     auth: &AuthContext,
     item: &UpdateMetadataPrep,
@@ -1261,6 +1262,7 @@ fn process_update_metadata_item(
     normalizer: Option<&TagNormalizer>,
     now_text: &str,
     request_id: &str,
+    audit_command: &str,
     any_changed: &mut bool,
     approval: Option<&crate::approvals::ApprovalRow>,
     defer_restricted_approval: bool,
@@ -1393,7 +1395,7 @@ fn process_update_metadata_item(
     let audit = auth.audit_record(
         now_text,
         request_id,
-        "assets.update_metadata",
+        audit_command,
         Some(&resource),
         "ok",
         None,

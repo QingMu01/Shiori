@@ -2,7 +2,7 @@
 
 Shiori 是面向 AI 的本地资产库：Core 持有唯一权威，AI 通过 MCP 操作资产库，人类通过 UI 观察、授权和例外处理。实现使用 Rust 与 Tauri 2，目标平台为 Linux 和 Windows。
 
-当前已交付阶段 0.1–3.3（v1 单机版实现）：阶段 0.1–0.3 的契约文档、`shiori-api`、合成样本与 Core 权威存储/版本/权限/会话/任务/审计/事件/幂等/outbox，阶段 1.1 的入库与预览，阶段 1.2 的只读检索与独立 `shiori-mcp` 适配器，阶段 1.3 的 `single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖率、画面文字 OCR 与长序列语义分段/部分覆盖、索引消费暂停与分析派发解耦的维护开关、派生向量存储/读时查询向量与混合检索，阶段 2 的元数据写工具（`update_metadata`/`update_collections`）、字段策略、人工值保护、复核与回退、集合、标签归一化与自动晋升/换版失效/按批回滚、受控词表、审计读取、任务列表、检索集合/系列过滤与缺失字段键集翻页/扩展 facet、分析批次与覆盖率集合范围，阶段 3.1 的受控上传会话、导入预演/切分确认与自动帧结构检测、替换内容与帧结构版本更新、位置移动、删除/恢复、历史版本恢复、可调整回收站保留期与提前清除/GC、6 个 MCP 内容写工具、CLI 内容/上传/保留命令和桌面导入切分界面，阶段 3.2 的受控导出/交付记录/原子发布、另存为新资产、人工审批与策略门控/绑定重试、备份创建/校验/恢复到新库路径、索引重建、任务诊断、Core 重启/升级，以及阶段 3.3 的 MCP 鉴权回环 HTTP、版本对齐/发布打包/干净安装首搜冒烟脚本、CI 发布工件、安装说明和发布记录均已实现；库 schema 为 v14，`shiori-mcp` 暴露 15 个工具（7 个只读（含导出）、2 个元数据写与 6 个内容写，按档位可见 7/9/15）并支持 stdio 与回环 HTTP，`shiori` CLI 提供 Core 生命周期/重启/升级、会话、导入根、导入、上传、预览、检索、分析、维护、资产内容、保留策略、元数据、集合、字段策略、标签晋升、受控词表、审计、任务查询、导出/交付、另存、审批、备份与任务诊断命令，桌面端为 Tauri 2 + Vue 3 界面，阶段 3.2 的连接页 `ConnectionGate` 与状态页 `StatusView` 可受控启动/停止/重启独立 Core（默认使用与 `shiori-desktop` 同目录的 `shiori-core`，CLI 仍可启动/重启/升级）；0.2.0 桌面体验迭代起，主流程为 `WelcomeView` 与“素材库/导入/智能体/待处理/设置”五视图，设置内“系统与诊断”保留 `StatusView` 的停止/重启；`shiori-mcp` 支持以素材库目录（`SHIORI_LIBRARY_DIR`/`--library`）启动，按解析到的运行时目录（默认或显式覆盖）核对库身份并在 Core 未运行时启动或复用独立 Core（stdio 与回环 HTTP）。2026-12-20 本地 Linux 最终验收记录见 [docs/handbook/04-acceptance.md](docs/handbook/04-acceptance.md)，Windows 原生/Arch 实机/GitHub Actions 实跑/真实模型等待验证项见 [docs/release/v1.md](docs/release/v1.md)。阶段 4.1 及之后的完整版能力尚未实现，与文末“当前实现状态”一致。开始工作前先阅读：
+当前已交付阶段 0.1–3.3（v1 单机版实现）：阶段 0.1–0.3 的契约文档、`shiori-api`、合成样本与 Core 权威存储/版本/权限/会话/任务/审计/事件/幂等/outbox，阶段 1.1 的入库与预览，阶段 1.2 的只读检索与独立 `shiori-mcp` 适配器，阶段 1.3 的 `single`/`grid`/`explicit`/`files` 帧模式、模型分析调度/预算/覆盖率、画面文字 OCR 与长序列语义分段/部分覆盖、索引消费暂停与分析派发解耦的维护开关、派生向量存储/读时查询向量与混合检索，阶段 2 的元数据写工具（`update_metadata`/`update_collections`）、字段策略、人工值保护、复核与回退、集合、标签归一化与自动晋升/换版失效/按批回滚、受控词表、审计读取、任务列表、检索集合/系列过滤与缺失字段键集翻页/扩展 facet、分析批次与覆盖率集合范围，阶段 3.1 的受控上传会话、导入预演/切分确认与自动帧结构检测、替换内容与帧结构版本更新、位置移动、删除/恢复、历史版本恢复、可调整回收站保留期与提前清除/GC、6 个 MCP 内容写工具、CLI 内容/上传/保留命令和桌面导入切分界面，阶段 3.2 的受控导出/交付记录/原子发布、另存为新资产、人工审批与策略门控/绑定重试、备份创建/校验/恢复到新库路径、索引重建、任务诊断、Core 重启/升级，以及阶段 3.3 的 MCP 鉴权回环 HTTP、版本对齐/发布打包/干净安装首搜冒烟脚本、CI 发布工件、安装说明和发布记录均已实现；阶段 4.1 的会话候选集（捕获版本/修订/序列/帧与解析状态、按捕获引用预览与经策略写回）、参考帧相似检索 `find_similar`（复用视觉索引、同源/近似副本与编号预览）、`session.capabilities` 能力查询与任务取消/只追加任务历史也已实现；库 schema 为 v15，`shiori-mcp` 暴露 19 个工具（11 个只读（含导出、相似检索、候选集管理、任务取消与能力查询）、2 个元数据写与 6 个内容写，按档位可见 11/13/19）并支持 stdio 与回环 HTTP，`shiori` CLI 提供 Core 生命周期/重启/升级、会话、导入根、导入、上传、预览、检索、能力、候选集、相似检索、分析、维护、资产内容、保留策略、元数据、集合、字段策略、标签晋升、受控词表、审计、任务查询/取消、导出/交付、另存、审批、备份与任务诊断命令，桌面端为 Tauri 2 + Vue 3 界面，阶段 3.2 的连接页 `ConnectionGate` 与状态页 `StatusView` 可受控启动/停止/重启独立 Core（默认使用与 `shiori-desktop` 同目录的 `shiori-core`，CLI 仍可启动/重启/升级）；0.2.0 桌面体验迭代起，主流程为 `WelcomeView` 与“素材库/导入/智能体/待处理/设置”五视图，设置内“系统与诊断”保留 `StatusView` 的停止/重启；`shiori-mcp` 支持以素材库目录（`SHIORI_LIBRARY_DIR`/`--library`）启动，按解析到的运行时目录（默认或显式覆盖）核对库身份并在 Core 未运行时启动或复用独立 Core（stdio 与回环 HTTP）。2026-12-20 本地 Linux 最终验收记录见 [docs/handbook/04-acceptance.md](docs/handbook/04-acceptance.md)，Windows 原生/Arch 实机/GitHub Actions 实跑/真实模型等待验证项见 [docs/release/v1.md](docs/release/v1.md)。阶段 4.2 及之后的完整版能力尚未实现，与文末“当前实现状态”一致。开始工作前先阅读：
 
 - [docs/DESIGN.md](docs/DESIGN.md)：系统设计基准。
 - [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)：技术基线、第一版交付范围、暂缓能力、实施顺序与验收条件。
@@ -18,7 +18,7 @@ crates/
   shiori-api/       Core API 契约类型、协议信封与同步客户端（不依赖 Core）
   shiori-core/      Core 库（shiori_core）与 shiori-core 常驻进程；含库/运行目录、会话、权限、事件、导入与预览、分析调度、混合检索、内容与生命周期、直接导出/另存、审批、备份恢复、索引维护/诊断与样本模块
   shiori-cli/       CLI 可执行文件 shiori（Core 生命周期/重启/升级、会话、导入根、导入、上传、资产内容、保留策略、预览、检索、分析、维护、元数据、集合、策略、受控词表、审计、任务查询、导出、审批与备份）
-  shiori-mcp/       MCP 适配器可执行文件 shiori-mcp（stdio 与鉴权回环 HTTP，6 个只读查询工具 + 只读导出工具、2 个元数据写工具、6 个内容写工具与资源读取，按档位可见 7/9/15）
+  shiori-mcp/       MCP 适配器可执行文件 shiori-mcp（stdio 与鉴权回环 HTTP，11 个只读工具（含查询、导出、相似检索、候选集管理、任务取消与能力查询）、2 个元数据写工具、6 个内容写工具与资源读取，按档位可见 11/13/19）
 apps/desktop/
   src/              Vue 3 + TypeScript + Vite + Tailwind CSS 4 + daisyUI 5 前端
   src-tauri/        Tauri 2 应用（根 Cargo workspace 成员）
@@ -189,7 +189,7 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 
 - 内容写工具与 Core 方法：`assets.replace_content`、`assets.set_frame_structure`（预演差异与新 `structure_update` 版本）、`assets.move`（位置唯一性与 `expected_placement`）、`assets.trash`/`assets.restore`（位置冲突与可选恢复位置）、`assets.restore_version`（历史版本恢复为新 `restore` 版本）；`assets.frame_structure.detect`（同级图集描述 + 透明投影/间隙/周期候选 + `single` 回退）。
 - 受控上传与保留：`admin.upload_session.create/list/put/seal/cancel`（绑定会话/目标的一次性分块上传与清理）、`admin.retention.get/set/purge`（可调整回收站保留期、重算截止时间、管理员提前清除与 GC 审计）；导入预演支持 `upload_id`、条目 `placement` 与预览底色/列数。
-- MCP 与 CLI：阶段 3.1 时 `shiori-mcp` 暴露 14 个工具（6 只读 + 2 元数据写 + 6 内容写，按档位为 6/8/14；阶段 3.2/3.3 已扩展为 15 个，见下）；CLI 增加 `upload`、`asset get/detect/replace-content/set-frame-structure/restore-version/move/trash/restore` 与 `retention get/set/purge`。
+- MCP 与 CLI：阶段 3.1 时 `shiori-mcp` 暴露 14 个工具（6 只读 + 2 元数据写 + 6 内容写，按档位为 6/8/14；阶段 3.2/3.3 扩展为 15 个、阶段 4.1 扩展为 19 个，见下）；CLI 增加 `upload`、`asset get/detect/replace-content/set-frame-structure/restore-version/move/trash/restore` 与 `retention get/set/purge`。
 - 桌面端：新增“导入与切分”视图（自动检测候选、可修正帧结构/序列、棋盘格/浅色/深色草稿预览、槽位/帧条与播放模拟、提交导入任务），整理页支持移动、移入回收站、按 ID 恢复与历史版本恢复，管理设置增加保留策略与提前清除。
 
 阶段 3.2 已实现（交付与运维，库 schema v14）：
@@ -201,9 +201,9 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 
 阶段 3.3 已实现（单机发布）：
 
-- MCP 回环 HTTP：`shiori-mcp http --runtime-dir DIR --listen IP:PORT [--allow-origin ORIGIN]... [--ready-file FILE]`；仅字面量回环 IP、显式 token 仅环境变量（无显式 token 时自动打开只读会话，自动模式将 bearer token 写入私有 ready-file）、Host/Origin/Authorization/`Content-Type`/`Accept`/4 MiB 校验、JSON-RPC 单对象或 batch≤32、SSE 通知、无 GET/DELETE 端，与 stdio 共享同一工具面与 Server 状态（15 个工具，0.2.0 起档位 7/9/15）。
+- MCP 回环 HTTP：`shiori-mcp http --runtime-dir DIR --listen IP:PORT [--allow-origin ORIGIN]... [--ready-file FILE]`；仅字面量回环 IP、显式 token 仅环境变量（无显式 token 时自动打开只读会话，自动模式将 bearer token 写入私有 ready-file）、Host/Origin/Authorization/`Content-Type`/`Accept`/4 MiB 校验、JSON-RPC 单对象或 batch≤32、SSE 通知、无 GET/DELETE 端，与 stdio 共享同一工具面与 Server 状态（阶段 3.3 为 15 个工具、0.2.0 起档位 7/9/15；阶段 4.1 扩展为 19 个工具、档位 11/13/19，见下）。
 - 发布脚本与文档：`scripts/check-versions.mjs` 校验版本/契约/schema/工具面/Tauri 对齐；`scripts/package-release.mjs` 构建 `tar.gz`/`zip` 工件（`RELEASE.json`、`SHA256SUMS`、`INSTALL.md`、桌面资源）并 `--verify`/`--extract-dir`；`scripts/release-smoke.mjs` 执行干净安装首搜冒烟（stdio 与 HTTP MCP）；CI 配置 Linux/Windows 原生 `release`/`release-smoke` 矩阵与 Arch 容器打包/安装冒烟，并上传工件；`packaging/release/INSTALL.md` 与 `docs/release/v1.md` 记录安装、升级、恢复与本地发布验证记录；2026-12-20 本地 Linux 实测结果与未验证项见 `docs/handbook/04-acceptance.md` 与 `docs/release/v1.md`。
-- 当前限制：Windows 原生运行、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制与真实外部模型等未验证项以 `docs/release/v1.md` 为准（未执行前不标记为已验证）；阶段 4.1 及以后完整版能力尚未实现。
+- 当前限制：Windows 原生运行、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制与真实外部模型等未验证项以 `docs/release/v1.md` 为准（未执行前不标记为已验证）；阶段 4.2 及以后完整版能力尚未实现。
 
 0.1.1 迭代已实现（应用版本 0.1.1，库 schema 仍为 v14）：
 
@@ -218,6 +218,14 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 - 直接导出：`export_assets`/`assets.export` 为只读能力，调用方直接指定库与运行时目录之外的绝对 `target_dir`（可选相对子目录），无需输出根登记或会话授权；Core 校验路径并保留清单、交付记录与原子发布。
 - 桥接与测试：Rust 桥接提供 `library_open`/`library_create`、`import_upload_prepare`/`import_upload_abort`/`import_upload_cancel`、原生对话框、`desktop_preferences_get/save`、`desktop_info`、`mcp_config_preview`/`mcp_config_install`（仅接受文件选择器选中的配置路径）、`mcp_http_start`/`mcp_http_status`/`mcp_http_stop`/`mcp_http_stop_all`（仅回环 HTTP MCP 托管，随 Core 生命周期/智能体删除撤销停止）；测试 132 项前端（`pnpm --dir apps/desktop test`）与 46 项桌面 Rust（`cargo test -p shiori-desktop --locked`）。
 - Core 补充：`admin.upload_session.create` 可选 `session_id`（admin 所有上传会话）、`admin.trash.list`、data 通道节流更新 `last_used_at`；MCP 15 工具与档位 7/9/15；输出根实体/会话输出范围与对应审批动作已移除。设计书 v0.19 §3.1/§3.3/§5.3/§6.3/§6.5/§7.5/§7.7/§8，MCP v0.22 §1/§8；新增只读直接导出与 MCP 库目录自动启动/复用 Core、库不匹配/资源读取拒绝/固定 token 跨库/自定义运行时测试（计数见下），验收记录见 [docs/handbook/04-acceptance.md](docs/handbook/04-acceptance.md#020-桌面体验迭代验收记录2026-12-22)。
+
+阶段 4.1 已实现（连续选材与任务控制，库 schema v15，Core API v0.31、MCP v0.23、设计书 v0.20）：
+
+- 会话候选集：`candidates.create/get/update/delete/list/preview/update_metadata` 与 `CandidateSetView`/候选状态（`valid`/`version_changed`/`trashed`/`missing`/`frame_missing`/`sequence_missing`/`unauthorized`），每所有者最多 16 集、容量 1–200、TTL 60–604800 秒，惰性过期清理与会话隔离（其他会话 `not_found`）；候选项捕获版本/修订/序列/帧并支持按捕获版本预览与经字段策略/审批/人工值保护/修订校验写回（`stale_version`/`stale_revision`）。
+- 参考帧相似检索与能力查询：`assets.find_similar` 复用当前视觉索引、硬过滤、同源/近似副本选项、资产/帧粒度、编号预览与绑定游标；`session.capabilities`（data/admin）返回有效档位、允许方法（按档位过滤）、任务范围、候选集限额与支持类型/预览/大小上限，不含令牌。
+- 任务取消与历史：`jobs.cancel` 区分排队取消、执行中协作取消、已取消幂等与终态（保留已发布输出摘要，返回 `published_outputs`）；任务创建/开始/重试/终态/取消请求与完成写入只追加 `job_history`，`jobs.get` 返回 `history`、`cancel_requested_at` 与 `cancel_reason`；分析批次取消阻止未启动单元派发并允许在途调用正常结算；data 会话仅可取消自己任务（可见非自有 `out_of_scope`/`job_not_owned`，不可见统一 `not_found`）。
+- MCP 与 CLI：MCP 工具面 19 个（11/13/19 档位），新增只读 `find_similar`、`manage_candidates`（六动作严格校验与预览图块）、`cancel_job`、`get_capabilities`（`visible_tools`），并为 `get_assets`/`get_previews`/`update_metadata` 增加候选引用模式（旧调用兼容）；stdio 与回环 HTTP 行为一致，工具矩阵与 `tools/list_changed` 覆盖 11/13/19；CLI 增加 `capabilities`、`candidate create/get/update/delete/list/preview/write-metadata`、`find-similar` 与 `job cancel`；桌面管理通道白名单与薄 API 包装同步（`apps/desktop/src/core/methods.ts`、`src-tauri/src/lib.rs`、`api.ts` 及 `methods.test.ts`），不做大型 UI 改动。
+- 文档与测试：MCP 契约 v0.23 §3.16–§3.19 与候选参数、`scripts/check-versions.mjs` 工具面 19/11/13/19、发布/冒烟脚本工具面同步；新增 `crates/shiori-mcp/tests/phase4_1.rs` 与 `crates/shiori-cli/tests/phase4_1.rs`，Core `crates/shiori-core/tests/phase4_1.rs` 覆盖迁移、候选集、相似检索、能力与任务取消/历史；验收记录见 [docs/handbook/04-acceptance.md](docs/handbook/04-acceptance.md#阶段-41-实测验收记录2026-12-23)。
 
 ## Git 约定
 

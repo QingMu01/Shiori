@@ -2067,6 +2067,22 @@ fn inspect_catalog(
             )),
         );
     }
+    if db_schema.is_some_and(|version| version >= 15) {
+        let missing_v15: Vec<&'static str> = ["candidate_sets", "candidate_items", "job_history"]
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        if !missing_v15.is_empty() {
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(format!(
+                    "catalog is missing required schema v15 tables: {}",
+                    missing_v15.join(", ")
+                )),
+            );
+        }
+    }
 
     if let Some(manifest) = manifest
         && (missing.is_empty() || !legacy_v1)
@@ -3029,6 +3045,8 @@ fn apply_restore_postprocessing(
         "analysis_units",
         "analysis_results",
         "analysis_vectors",
+        "candidate_items",
+        "candidate_sets",
     ] {
         db::map_db(
             "restore clear table",
@@ -3090,6 +3108,13 @@ fn apply_restore_postprocessing(
                  WHERE job_id = ?2 AND status = 'pending'",
                 params![now_text, job_id],
             ),
+        )?;
+        crate::jobs::record_job_history(
+            &tx,
+            job_id,
+            now_text,
+            "failed",
+            &serde_json::json!({ "reason": "library_restored" }),
         )?;
     }
 
@@ -3264,6 +3289,30 @@ fn validate_restored_catalog(
         return Err(reference_failure(format!(
             "staged catalog schema {schema} is not current schema {CURRENT_SCHEMA_VERSION}"
         )));
+    }
+    let table_exists = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![name],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count > 0)
+        .unwrap_or(false)
+    };
+    if schema >= 15 {
+        let missing_v15: Vec<&'static str> = ["candidate_sets", "candidate_items", "job_history"]
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        if !missing_v15.is_empty() {
+            return Err(ValidationFailure {
+                code: "catalog_integrity_failed",
+                detail: format!(
+                    "staged catalog is missing required schema v15 tables: {}",
+                    missing_v15.join(", ")
+                ),
+            });
+        }
     }
 
     let mut asset_ids: BTreeSet<String> = BTreeSet::new();

@@ -2114,6 +2114,108 @@ fn save_manifest_window(
     Ok(())
 }
 
+fn finalize_export_cancelled(
+    state: &CoreState,
+    job: &ClaimedJob,
+    delivery: &DeliveryRow,
+    results: Vec<ExportJobItemResult>,
+    cancel_error: &ApiError,
+) -> Result<(), ApiError> {
+    let success_count = results.iter().filter(|item| item.ok).count() as u32;
+    let failure_count = results.iter().filter(|item| !item.ok).count() as u32;
+    let result = ExportJobResult {
+        delivery_id: delivery.delivery_id.clone(),
+        target_path: delivery.target_path.clone(),
+        manifest_sha256: String::new(),
+        manifest_size_bytes: 0,
+        items: results.clone(),
+        success_count,
+        failure_count,
+        aborted: true,
+    };
+    let result_value = serde_json::to_value(JobResult::ExportAssets(result))
+        .map_err(|error| db::internal_error("job result encode", error))?;
+    let error_json = serde_json::to_string(cancel_error)
+        .map_err(|error| db::internal_error("job error encode", error))?;
+    let now_text = now_rfc3339();
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let owner = load_worker_owner(&tx, delivery)?;
+    db::map_db(
+        "export delivery cancel update",
+        tx.execute(
+            "UPDATE export_deliveries
+             SET status = 'failed', failed_at = ?1, error_json = ?2,
+                 manifest_schema = NULL, manifest_sha256 = NULL, manifest_size_bytes = NULL,
+                 manifest_json = NULL, output_count = 0, total_bytes = 0,
+                 started_at = COALESCE(started_at, ?1)
+             WHERE delivery_id = ?3",
+            params![now_text, error_json, delivery.delivery_id],
+        ),
+    )?;
+    db::map_db(
+        "export delivery items cancel reset",
+        tx.execute(
+            "UPDATE export_delivery_items
+             SET status = 'failed', output_count = 0, output_bytes = 0, error_json = ?1
+             WHERE delivery_id = ?2",
+            params![error_json, delivery.delivery_id],
+        ),
+    )?;
+    mark_job_items_results(&tx, &job.job_id, &results, cancel_error, &now_text)?;
+    let resource = format!("delivery:{}", delivery.delivery_id);
+    store::insert_audit(
+        &tx,
+        &worker_audit_record(
+            &owner,
+            &now_text,
+            &job.job_id,
+            "assets.export.publish",
+            &resource,
+            "error",
+            Some(cancel_error.code.as_str()),
+            json!({
+                "delivery_id": delivery.delivery_id,
+                "job_id": job.job_id,
+                "target_path": delivery.target_path,
+                "reason": "job_cancelled",
+            }),
+        ),
+    )
+    .map_err(|error| db::internal_error("audit insert", error))?;
+    store::insert_event(
+        &tx,
+        "export.failed",
+        &now_text,
+        &json!({
+            "delivery_id": delivery.delivery_id,
+            "job_id": job.job_id,
+            "target_path": delivery.target_path,
+            "reason": "job_cancelled",
+        }),
+    )
+    .map_err(|error| db::internal_error("event insert", error))?;
+    jobs::mark_job_cancelled(&tx, &job.job_id, Some(&result_value), &now_text)?;
+    db::map_db("transaction commit", tx.commit())?;
+    Ok(())
+}
+
+fn export_cancel_requested(state: &CoreState, job_id: &str) -> bool {
+    jobs::is_cancel_requested(state, job_id)
+}
+
+fn finalize_export_cancellation(
+    state: &CoreState,
+    job: &ClaimedJob,
+    delivery: &DeliveryRow,
+    rows: &[DeliveryItemRow],
+) -> Result<(), ApiError> {
+    let cancel_error = jobs::job_failed_error(&job.job_id, "job_cancelled");
+    let results = results_from_delivery_rows(rows, &cancel_error);
+    cleanup_working_dirs(state, &job.job_id, delivery);
+    finalize_export_cancelled(state, job, delivery, results, &cancel_error)
+}
+
 fn finalize_export_failure(
     state: &CoreState,
     job: &ClaimedJob,
@@ -2828,6 +2930,10 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
     if let Some(handled) = handle_recovery(state, job, &delivery)? {
         return Ok(handled);
     }
+    if export_cancel_requested(state, &job.job_id) {
+        finalize_export_cancellation(state, job, &delivery, &rows)?;
+        return Ok(Value::Null);
+    }
     let target = PathBuf::from(&delivery.target_path);
     let target_preexisting = fs::symlink_metadata(&target).is_ok();
     if !target_preexisting && let Some(reason) = publish_precheck_reason(state, &delivery)? {
@@ -2884,6 +2990,9 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
     let mut processor_budget = ExportProcessorBudget::new(base_elapsed_ms);
     let processor_result: Result<(), ApiError> = (|| {
         for row in &rows {
+            if export_cancel_requested(state, &job.job_id) {
+                return Err(jobs::job_cancelled_error(&job.job_id));
+            }
             let outcome = process_export_item(
                 state,
                 row,
@@ -2915,7 +3024,17 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
             processor_elapsed_ms,
         )?;
     }
-    processor_result?;
+    processor_result.or_else(|error| {
+        if error.details.get("reason").and_then(Value::as_str) == Some("job_cancelled") {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    })?;
+    if export_cancel_requested(state, &job.job_id) {
+        finalize_export_cancellation(state, job, &delivery, &rows)?;
+        return Ok(Value::Null);
+    }
     let fallback = ApiError::new(ErrorCode::Internal, "export item failed");
     if any_failed {
         let reason = if results.iter().any(|item| {
@@ -2931,6 +3050,10 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
         };
         cleanup_working_dirs(state, &job.job_id, &delivery);
         finalize_export_failure(state, job, &delivery, reason, results, &fallback)?;
+        return Ok(Value::Null);
+    }
+    if export_cancel_requested(state, &job.job_id) {
+        finalize_export_cancellation(state, job, &delivery, &rows)?;
         return Ok(Value::Null);
     }
     let manifest = ExportManifest {
@@ -3005,6 +3128,11 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
         return Ok(Value::Null);
     }
     fault::trigger("export.after_staging_before_rename");
+    if export_cancel_requested(state, &job.job_id) {
+        let _ = fs::remove_dir_all(&staging);
+        finalize_export_cancellation(state, job, &delivery, &rows)?;
+        return Ok(Value::Null);
+    }
     if let Some(reason) = publish_precheck_reason(state, &delivery)? {
         let _ = fs::remove_dir_all(&staging);
         cleanup_working_dirs(state, &job.job_id, &delivery);
@@ -3050,7 +3178,11 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
 fn run_export_job(state: &CoreState, job: &ClaimedJob) -> Result<Value, ApiError> {
     match run_export_job_inner(state, job) {
         Ok(value) => Ok(value),
-        Err(error) if error.code == ErrorCode::Internal && job.attempts >= 3 => {
+        Err(error)
+            if error.code == ErrorCode::Internal
+                && job.attempts >= 3
+                && !jobs::is_cancel_requested(state, &job.job_id) =>
+        {
             let delivery = {
                 let conn = state.db.lock();
                 load_delivery_by_job(&conn, &job.job_id)?

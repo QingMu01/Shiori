@@ -1,19 +1,25 @@
 #![allow(dead_code)]
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use shiori_api::{
-    AddImportRootParams, ApiClient, CapabilityTier, FrameOrder, FrameStructureMode,
-    FrameStructureSpec, GetJobParams, GridSpec, ImportCommitItemResult, ImportCommitParams,
-    ImportManifest, ImportManifestItem, ImportPlanParams, IssueSessionParams, IssueSessionResult,
-    JobResult, JobStatus, MetadataFields, PrincipalKind, PrincipalRef, SearchFilters, SearchParams,
-    SequenceSpec,
+    AddImportRootParams, AnalysisBatchParams, AnalysisPolicy, AnalysisProviderKind,
+    AnalysisTrigger, ApiClient, CapabilityTier, FrameOrder, FrameStructureMode, FrameStructureSpec,
+    GetJobParams, GridSpec, ImportCommitItemResult, ImportCommitParams, ImportManifest,
+    ImportManifestItem, ImportPlanParams, IssueSessionParams, IssueSessionResult, JobResult,
+    JobStatus, JobView, MetadataFields, PrincipalKind, PrincipalRef, SearchFilters, SearchParams,
+    SequenceSpec, SetAnalysisProviderParams, SetAnalysisSettingsParams, TaskKind,
 };
 use tempfile::TempDir;
 
@@ -254,7 +260,16 @@ impl CoreProc {
     }
 
     pub fn start(library: &Path, runtime: &Path, log: &Path) -> (Self, ApiClient) {
-        let mut proc = Self::spawn(library, runtime, log, &[]);
+        Self::start_with_env(library, runtime, log, &[])
+    }
+
+    pub fn start_with_env(
+        library: &Path,
+        runtime: &Path,
+        log: &Path,
+        envs: &[(&str, &str)],
+    ) -> (Self, ApiClient) {
+        let mut proc = Self::spawn(library, runtime, log, envs);
         let admin = proc.wait_ready();
         (proc, admin)
     }
@@ -444,13 +459,17 @@ pub fn wait_index_ready(admin: &mut ApiClient, expected_active: u64) {
 
 impl Fixture {
     pub fn setup() -> Self {
+        Self::setup_with_env(&[])
+    }
+
+    pub fn setup_with_env(envs: &[(&str, &str)]) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let library = tmp.path().join("library");
         let runtime = tmp.path().join("runtime");
         let log = tmp.path().join("core.log");
         let samples_root = tmp.path().join("samples");
         let samples = write_samples(&samples_root);
-        let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+        let (proc, mut admin) = CoreProc::start_with_env(&library, &runtime, &log, envs);
         let root_id = add_root(&mut admin, &samples_root);
         let (import_job_id, items) =
             commit_manifest(&mut admin, &root_id, samples.manifest.clone());
@@ -710,4 +729,329 @@ pub fn target_filters() -> SearchFilters {
         loop_play: Some(false),
         ..SearchFilters::default()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn insert_job_row(
+    library: &Path,
+    job_id: &str,
+    kind: &str,
+    status: &str,
+    owner_kind: &str,
+    owner_session_id: Option<&str>,
+    library_visible: bool,
+    payload: Value,
+    result: Option<Value>,
+    job_items: &[(u32, Option<u64>)],
+) {
+    let mut db = Connection::open(library.join("catalog.db")).expect("open catalog");
+    db.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    let tx = db.transaction().expect("db tx");
+    let now = "2026-12-23T10:00:00Z";
+    tx.execute(
+        "INSERT INTO jobs(
+            job_id, kind, status, owner_kind, owner_session_id, library_visible,
+            progress_completed, progress_total, result_json, error_json, attempts,
+            payload_json, created_at, started_at, finished_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, NULL, 0, ?9, ?10, NULL, NULL, ?10)",
+        rusqlite::params![
+            job_id,
+            kind,
+            status,
+            owner_kind,
+            owner_session_id,
+            if library_visible { 1i64 } else { 0i64 },
+            job_items.len() as i64,
+            result.map(|value| value.to_string()),
+            payload.to_string(),
+            now,
+        ],
+    )
+    .expect("insert job");
+    for (index, unit_id) in job_items {
+        tx.execute(
+            "INSERT INTO job_items(job_id, item_index, payload_json, status, updated_at, unit_id)
+             VALUES (?1, ?2, '{}', 'pending', ?3, ?4)",
+            rusqlite::params![job_id, *index as i64, now, unit_id.map(|v| v as i64)],
+        )
+        .expect("insert job item");
+    }
+    tx.execute(
+        "INSERT INTO job_history(job_id, at, kind, detail_json)
+         VALUES (?1, ?2, 'queued', '{}')",
+        rusqlite::params![job_id, now],
+    )
+    .expect("insert job history");
+    tx.commit().expect("commit job insert");
+}
+
+pub struct VisualStub {
+    pub endpoint: String,
+    pub calls: Arc<Mutex<Vec<Value>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VisualStub {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_calls = Arc::clone(&calls);
+        let server_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !server_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let calls = Arc::clone(&server_calls);
+                        std::thread::spawn(move || handle_visual_stub_connection(stream, &calls));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            endpoint: format!("http://{addr}"),
+            calls,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn calls_with_task(&self, task: &str) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.get("task_kind").and_then(Value::as_str) == Some(task))
+            .count()
+    }
+}
+
+impl Drop for VisualStub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_visual_stub_connection(mut stream: TcpStream, calls: &Arc<Mutex<Vec<Value>>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                raw.extend_from_slice(&chunk[..read]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let text = String::from_utf8_lossy(&raw[..pos]);
+                    for line in text.lines().skip(1) {
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let Some(end) = header_end else {
+        return;
+    };
+    let body = &raw[end..(end + content_length).min(raw.len())];
+    let Ok(request) = serde_json::from_slice::<Value>(body) else {
+        return;
+    };
+    calls.lock().unwrap().push(request.clone());
+    let task_kind = request
+        .get("task_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let (status, response) = if task_kind == "visual_embedding" {
+        let image = request["input"]["image_base64"]
+            .as_str()
+            .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+            .unwrap_or_default();
+        let embedding: Vec<Value> = visual_vector_from_png(&image)
+            .into_iter()
+            .map(|value| json!((value * 1000.0).round() / 1000.0))
+            .collect();
+        (200, json!({ "embedding": embedding }))
+    } else {
+        (400, json!({ "error": "unsupported task" }))
+    };
+    let body_bytes = serde_json::to_vec(&response).unwrap_or_default();
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        if (200..300).contains(&status) {
+            "OK"
+        } else {
+            "Error"
+        },
+        body_bytes.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&body_bytes);
+    let _ = stream.flush();
+}
+
+fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buffer = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buffer).ok()?;
+    let raw = &buffer[..info.buffer_size()];
+    let pixels = (info.width as usize) * (info.height as usize);
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw[..pixels * 4].to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(pixels * 4);
+            for pixel in raw[..pixels * 3].as_chunks::<3>().0 {
+                out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some((info.width, info.height, rgba))
+}
+
+fn visual_vector_from_png(bytes: &[u8]) -> Vec<f32> {
+    let Some((width, height, rgba)) = decode_png_rgba(bytes) else {
+        return vec![0.0f32; 8];
+    };
+    let total = (width as usize * height as usize).max(1) as f64;
+    let mut visible = 0usize;
+    let mut gray_white = 0usize;
+    let mut warm = 0usize;
+    let mut cool = 0usize;
+    let mut dark = 0usize;
+    let mut y_sum = 0.0f64;
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let index = (y * width as usize + x) * 4;
+            let (r, g, b, a) = (
+                rgba[index],
+                rgba[index + 1],
+                rgba[index + 2],
+                rgba[index + 3],
+            );
+            if a == 0 {
+                continue;
+            }
+            visible += 1;
+            y_sum += (y as f64) / height as f64;
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let sat = max.saturating_sub(min);
+            if sat < 32 {
+                if max >= 96 {
+                    gray_white += 1;
+                } else {
+                    dark += 1;
+                }
+            } else if r >= g && r >= b {
+                warm += 1;
+            } else {
+                cool += 1;
+            }
+        }
+    }
+    let visible_f = visible.max(1) as f64;
+    let centroid_y = if visible > 0 { y_sum / visible_f } else { 0.5 };
+    let coverage = visible as f64 / total;
+    vec![
+        (gray_white as f64 / visible_f) * 2.0,
+        (warm as f64 / visible_f) * 2.0,
+        (cool as f64 / visible_f) * 2.0,
+        (dark as f64 / visible_f) * 2.0,
+        1.5 * (1.0 - centroid_y),
+        1.5 * centroid_y,
+        coverage,
+        1.0 - coverage,
+    ]
+    .into_iter()
+    .map(|value| value as f32)
+    .collect()
+}
+
+pub fn configure_visual_provider(admin: &mut ApiClient, endpoint: &str) {
+    admin
+        .analysis_provider_set(
+            &SetAnalysisProviderParams {
+                provider_id: "stub".to_string(),
+                kind: AnalysisProviderKind::HttpJson,
+                endpoint: endpoint.to_string(),
+                model: "stub-visual".to_string(),
+                version: "1".to_string(),
+                capabilities: vec![TaskKind::VisualEmbedding],
+                cost_cents_per_call: 1,
+                api_key_env: None,
+                enabled: Some(true),
+            },
+            None,
+        )
+        .expect("set provider");
+    admin
+        .analysis_settings_set(
+            &SetAnalysisSettingsParams {
+                timezone: Some("UTC".to_string()),
+                daily_budget_cents: Some(10_000),
+                max_concurrency: Some(4),
+            },
+            None,
+        )
+        .expect("set settings");
+    admin
+        .analysis_policy_set(
+            &AnalysisPolicy {
+                task_kind: TaskKind::VisualEmbedding,
+                enabled: true,
+                trigger: AnalysisTrigger::Manual,
+                windows: None,
+                provider_id: Some("stub".to_string()),
+                outbound_authorized: true,
+            },
+            None,
+        )
+        .expect("set policy");
+}
+
+pub fn analyze_visual(admin: &mut ApiClient, asset_ids: &[String]) -> JobView {
+    let submit = admin
+        .analysis_batch_submit(
+            &AnalysisBatchParams {
+                task_kind: TaskKind::VisualEmbedding,
+                asset_ids: Some(asset_ids.to_vec()),
+                retry_failed: Some(false),
+                asset_class: None,
+                collection_id: None,
+            },
+            None,
+        )
+        .expect("batch submit");
+    wait_job(admin, &submit.job_id)
 }

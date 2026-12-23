@@ -405,7 +405,7 @@ fn backup_create_verify_manifest_and_path_guards() {
     let info = ws.backup(&destination, None);
     assert!(uuid::Uuid::parse_str(&info.backup_id).is_ok());
     assert_eq!(info.library_id, ws.admin.server_info().unwrap().library_id);
-    assert_eq!(info.library_schema_version, 14);
+    assert_eq!(info.library_schema_version, 15);
     let canonical_parent = fs::canonicalize(destination.parent().unwrap()).unwrap();
     assert_eq!(
         PathBuf::from(&info.path),
@@ -1223,7 +1223,7 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
         .admin_backup_restore(&restore_params, Some("restore-key-1"))
         .expect("restore");
     assert_eq!(result.library_id, library_id);
-    assert_eq!(result.library_schema_version, 14);
+    assert_eq!(result.library_schema_version, 15);
     assert_eq!(result.backup_id, info.backup_id);
     assert_eq!(result.snapshot_sha256, info.snapshot_sha256);
     assert_eq!(result.blobs_verified, info.blob_count);
@@ -1472,8 +1472,8 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
         assert_eq!(detail["sessions_revoked"], json!(result.sessions_revoked));
         assert_eq!(detail["derived_cleared"], json!(true));
         assert_eq!(detail["rebuild_required"], json!(true));
-        assert_eq!(detail["previous_schema_version"], json!(14));
-        assert_eq!(detail["library_schema_version"], json!(14));
+        assert_eq!(detail["previous_schema_version"], json!(15));
+        assert_eq!(detail["library_schema_version"], json!(15));
         let (last_type, last_data): (String, String) = db
             .query_row(
                 "SELECT event_type, data_json FROM events ORDER BY seq DESC LIMIT 1",
@@ -1496,7 +1496,7 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
         assert!(dirs_ok, "derived/tmp/backups must be empty dirs");
         let meta: Value =
             serde_json::from_slice(&fs::read(target.join("library.json")).unwrap()).unwrap();
-        assert_eq!(meta["schema_version"], json!(14));
+        assert_eq!(meta["schema_version"], json!(15));
         assert_eq!(meta["library_id"], json!(library_id));
         let _ = audit_before_backup;
     }
@@ -1507,7 +1507,7 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
     let (proc2, mut admin2) = CoreProc::start_clock(&target, &runtime2, &log2, &ws.clock);
     let info2 = admin2.server_info().expect("restored server info");
     assert_eq!(info2.library_id, library_id);
-    assert_eq!(info2.library_schema_version, 14);
+    assert_eq!(info2.library_schema_version, 15);
     let events = admin2
         .events_read(&EventsReadParams {
             after_seq: Some(0),
@@ -1902,7 +1902,12 @@ fn downgrade_to_v13(library: &Path) {
              DROP TABLE IF EXISTS session_output_roots;
              DROP TABLE IF EXISTS output_roots;
              DELETE FROM settings WHERE key = 'approval_policy';
-             DELETE FROM schema_migrations WHERE version = 14;",
+             DROP TABLE IF EXISTS candidate_items;
+             DROP TABLE IF EXISTS candidate_sets;
+             DROP TABLE IF EXISTS job_history;
+             ALTER TABLE jobs DROP COLUMN cancel_requested_at;
+             ALTER TABLE jobs DROP COLUMN cancel_reason;
+             DELETE FROM schema_migrations WHERE version IN (14, 15);",
         )
         .expect("downgrade db");
     }
@@ -2040,12 +2045,12 @@ fn backup_restore_migrates_v13_backup_and_cleans_failed_migration() {
         )
         .expect("restore v13");
     assert_eq!(restored.library_id, original_library_id);
-    assert_eq!(restored.library_schema_version, 14);
+    assert_eq!(restored.library_schema_version, 15);
     assert!(
         restored
             .warnings
             .iter()
-            .any(|warning| warning.contains("migrated from v13 to v14")),
+            .any(|warning| warning.contains("migrated from v13 to v15")),
         "{restored:?}"
     );
     {
@@ -2055,7 +2060,7 @@ fn backup_restore_migrates_v13_backup_and_cleans_failed_migration() {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         let policy: String = db
             .query_row(
                 "SELECT value FROM settings WHERE key = 'approval_policy'",
@@ -2074,7 +2079,7 @@ fn backup_restore_migrates_v13_backup_and_cleans_failed_migration() {
         assert_eq!(restored_asset, 1);
         let meta: Value =
             serde_json::from_slice(&fs::read(target.join("library.json")).unwrap()).unwrap();
-        assert_eq!(meta["schema_version"], json!(14));
+        assert_eq!(meta["schema_version"], json!(15));
     }
     let runtime3 = control.tmp_path("runtime-v13");
     let log3 = control.tmp_path("core-v13.log");
@@ -2121,7 +2126,7 @@ fn backup_restore_migrates_v13_backup_and_cleans_failed_migration() {
 }
 
 #[test]
-fn schema_v13_to_v14_migration_failure_rolls_back_and_retry_succeeds() {
+fn schema_v13_to_v15_migration_failure_rolls_back_and_retry_succeeds() {
     let mut ws = Workspace::start();
     let (asset_id, version_id) = ws.import_sample(SampleCode::D);
     ws.wait_derived_ready(std::slice::from_ref(&version_id));
@@ -2175,13 +2180,13 @@ fn schema_v13_to_v14_migration_failure_rolls_back_and_retry_succeeds() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(backups.len(), 1);
-    assert!(backups[0].starts_with("migration-v13-to-v14-"));
+    assert!(backups[0].starts_with("migration-v13-to-v15-"));
     drop(proc);
 
     // Retrying succeeds and creates a fresh pre-migration backup.
     let (proc2, mut admin) = CoreProc::start_env(&library, &runtime, &log, &[]);
     let info = admin.server_info().expect("info");
-    assert_eq!(info.library_schema_version, 14);
+    assert_eq!(info.library_schema_version, 15);
     let backups: Vec<String> = fs::read_dir(library.join("backups"))
         .expect("backups")
         .flatten()
@@ -2192,7 +2197,7 @@ fn schema_v13_to_v14_migration_failure_rolls_back_and_retry_succeeds() {
     assert!(
         backups
             .iter()
-            .all(|name| name.starts_with("migration-v13-to-v14-"))
+            .all(|name| name.starts_with("migration-v13-to-v15-"))
     );
     let asset = admin
         .assets_get(&AssetsGetParams {
@@ -2588,12 +2593,25 @@ fn maintenance_rebuild_index_search_and_all_scope() {
 #[test]
 fn jobs_diagnose_findings_limits_and_read_only() {
     let mut ws = Workspace::start();
+    // Fresh-library migrations schedule a reconcile pass; wait for the
+    // background worker to drain it before asserting the clean baseline.
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    while ws
+        .admin
+        .admin_jobs_diagnose(&DiagnoseJobsParams::default())
+        .expect("clean diagnose")
+        .reconcile
+        .search_documents_reconcile
+    {
+        assert!(Instant::now() < ready_deadline, "startup reconcile timeout");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // Clean state.
     let clean = ws
         .admin
         .admin_jobs_diagnose(&DiagnoseJobsParams::default())
         .expect("clean diagnose");
-    assert_eq!(clean.server.library_schema_version, 14, "{clean:?}");
+    assert_eq!(clean.server.library_schema_version, 15, "{clean:?}");
     assert!(!clean.server.derived_paused);
     assert!(!clean.server.index_paused);
     assert_eq!(
@@ -3528,10 +3546,10 @@ fn migration_committed_catalog_with_stale_library_meta_restarts() {
     );
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        14
+        15
     );
     let meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
-    assert_eq!(meta["schema_version"], json!(14));
+    assert_eq!(meta["schema_version"], json!(15));
     let asset = admin
         .assets_get(&AssetsGetParams {
             items: vec![AssetGetRequest {

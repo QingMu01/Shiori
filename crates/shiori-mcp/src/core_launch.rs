@@ -427,17 +427,17 @@ mod tests {
         assert!(validate_library_dir(&dir.to_string_lossy()).is_err());
         fs::write(dir.join("library.json"), b"{not json").expect("write marker");
         assert!(validate_library_dir(&dir.to_string_lossy()).is_err());
-        fs::write(dir.join("library.json"), b"{\"schema_version\":14}").expect("write marker");
+        fs::write(dir.join("library.json"), b"{\"schema_version\":15}").expect("write marker");
         assert!(validate_library_dir(&dir.to_string_lossy()).is_err());
         fs::write(
             dir.join("library.json"),
-            b"{\"library_id\":\"not-a-uuid\",\"schema_version\":14}",
+            b"{\"library_id\":\"not-a-uuid\",\"schema_version\":15}",
         )
         .expect("write marker");
         assert!(validate_library_dir(&dir.to_string_lossy()).is_err());
         fs::write(
             dir.join("library.json"),
-            b"{\"library_id\":\"018f4c2a-0000-7000-8000-0000000000ff\",\"schema_version\":14}",
+            b"{\"library_id\":\"018f4c2a-0000-7000-8000-0000000000ff\",\"schema_version\":15}",
         )
         .expect("write marker");
         let binding = validate_library_dir(&dir.to_string_lossy()).expect("valid library");

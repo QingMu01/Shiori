@@ -500,9 +500,11 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
         method,
         "server.info"
             | "session.info"
+            | "session.capabilities"
             | "events.read"
             | "assets.get"
             | "assets.search"
+            | "assets.find_similar"
             | "facets.list"
             | "previews.get"
             | "previews.read"
@@ -510,6 +512,9 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "jobs.get"
             | "jobs.list"
             | "collections.list"
+            | "candidates.get"
+            | "candidates.list"
+            | "candidates.preview"
             | "analysis.coverage"
             | "assets.frame_structure.detect"
             | "deliveries.list"
@@ -553,6 +558,28 @@ fn dispatch_authenticated(
             (result, false)
         }
         "session.info" => (session_info(auth), false),
+        "session.capabilities" => (sessions::capabilities(state, auth), false),
+        "candidates.create" => {
+            crate::candidates::create(state, auth, params_value, idempotency_key, request_id)
+        }
+        "candidates.get" => crate::candidates::get(state, auth, params_value),
+        "candidates.update" => {
+            crate::candidates::update(state, auth, params_value, idempotency_key, request_id)
+        }
+        "candidates.delete" => {
+            crate::candidates::delete(state, auth, params_value, idempotency_key, request_id)
+        }
+        "candidates.list" => crate::candidates::list(state, auth, params_value),
+        "candidates.preview" => crate::candidates::preview(state, auth, params_value),
+        "candidates.update_metadata" => crate::candidates::update_metadata(
+            state,
+            auth,
+            params_value,
+            idempotency_key,
+            request_id,
+        ),
+        "assets.find_similar" => crate::similar::find_similar(state, auth, params_value),
+        "jobs.cancel" => crate::jobs::cancel(state, auth, params_value),
         "events.read" => (events_read(state, params_value), false),
         "admin.server.info" => {
             let result = state.admin_server_info().and_then(|info| {

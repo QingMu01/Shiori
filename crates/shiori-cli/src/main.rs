@@ -16,34 +16,40 @@ use shiori_api::{
     ApprovalRevokeParams, ApprovalStatus, ApprovalSummary, ApprovalView, AssetClass,
     AssetGetRequest, AssetView, AssetsGetParams, AuditOutcome, AuditReadParams, AuditReadResult,
     BackupCreateParams, BackupInfo, BackupRestoreParams, BackupVerifyParams, BackupVerifyResult,
-    CapabilityTier, ClientError, CollectionOperation, CollectionOperationKind,
-    CollectionsListParams, CollectionsListResult, CollectionsUpdateParams, CollectionsUpdateResult,
-    ControlledTermSetParams, CreateUploadSessionParams, DeliveriesGetParams, DeliveriesListParams,
-    DeliveryStatus, DeliverySummary, DeliveryView, DetectFrameStructureParams,
-    DetectFrameStructureResult, DiagnoseJobsParams, ExportSubmitResult, FieldPolicyMode,
-    FieldPolicySetParams, FileSpec, FrameStructureCandidateSource, FrameStructureDiff,
-    FrameStructureMode, FrameStructureSpec, FrameStructureSummary, GetAnalysisPolicyParams,
-    GetFieldPolicyParams, GetJobParams, ImportCommitParams, ImportCommitResult, ImportManifest,
-    ImportPlanParams, ImportPlanResult, ImportPreviewOptions, IssueSessionParams,
-    JobDiagnoseResult, JobKind, JobResult, JobStatus, JobView, JobsListParams, JobsListResult,
-    LifecycleBatchParams, LifecycleBatchResult, LifecycleItemRequest, LifecycleItemStatus,
-    LifecycleState, ListUploadSessionsParams, MachineSuggestions, MetadataUpdateMode,
-    MoveAssetItem, MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult, Placement,
-    PlannedVersion, PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams,
-    PreviewReadResult, PreviewsGetParams, PrincipalKind, PrincipalRef, PurgeBatchResult,
-    PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams, RebuildIndexParams,
-    RebuildIndexResult, RebuildIndexScope, RefreshSessionParams, RemoveAnalysisProviderParams,
-    RemoveImportRootParams, ReplaceContentParams, ReplaceContentResult, RestoreResult,
-    RestoreVersionParams, RestoreVersionResult, RestoreVersionStatus, RetentionPolicy,
-    RevertMetadataItem, RevertMetadataParams, ReviewItemStatus, ReviewMetadataItem,
-    ReviewMetadataParams, RevokeSessionParams, SaveAsSubmitResult, SessionListParams,
-    SessionStatus, SetAnalysisProviderParams, SetAnalysisSettingsParams, SetFrameStructureParams,
-    SetFrameStructureResult, SetFrameStructureStatus, SetRetentionPolicyParams, SetTierParams,
-    TagPromotionListParams, TagPromotionListResult, TagPromotionPolicy, TagPromotionRevertParams,
-    TagPromotionRevertResult, TagPromotionSetParams, TaskKind, UpdateMetadataItem,
-    UpdateMetadataParams, UpdateMetadataResult, UploadCancelParams, UploadPutParams,
-    UploadPutResult, UploadSealParams, UploadSessionInfo, UploadSessionStatus, VersionOrigin,
-    VersionView,
+    CancelJobParams, CandidateItemView, CandidateRefInput, CandidateSetListResult,
+    CandidateSetSummary, CandidateSetView, CandidateUpdateMetadataItem,
+    CandidateUpdateMetadataResult, CandidateUpdateMode, CandidatesCreateParams,
+    CandidatesGetParams, CandidatesListParams, CandidatesPreviewParams, CandidatesPreviewResult,
+    CandidatesUpdateMetadataParams, CandidatesUpdateParams, CapabilityTier, ClientError,
+    CollectionOperation, CollectionOperationKind, CollectionsListParams, CollectionsListResult,
+    CollectionsUpdateParams, CollectionsUpdateResult, ControlledTermSetParams,
+    CreateUploadSessionParams, DeliveriesGetParams, DeliveriesListParams, DeliveryStatus,
+    DeliverySummary, DeliveryView, DetectFrameStructureParams, DetectFrameStructureResult,
+    DiagnoseJobsParams, ExportSubmitResult, FieldPolicyMode, FieldPolicySetParams, FileSpec,
+    FindSimilarGranularity, FindSimilarParams, FindSimilarReference, FindSimilarResult,
+    FrameStructureCandidateSource, FrameStructureDiff, FrameStructureMode, FrameStructureSpec,
+    FrameStructureSummary, GetAnalysisPolicyParams, GetFieldPolicyParams, GetJobParams,
+    ImportCommitParams, ImportCommitResult, ImportManifest, ImportPlanParams, ImportPlanResult,
+    ImportPreviewOptions, IssueSessionParams, JobCancelResult, JobDiagnoseResult, JobKind,
+    JobResult, JobStatus, JobView, JobsListParams, JobsListResult, LifecycleBatchParams,
+    LifecycleBatchResult, LifecycleItemRequest, LifecycleItemStatus, LifecycleState,
+    ListUploadSessionsParams, MachineSuggestions, MetadataUpdateMode, MoveAssetItem,
+    MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult, Placement, PlannedVersion,
+    PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams, PreviewReadResult,
+    PreviewsGetParams, PrincipalKind, PrincipalRef, PurgeBatchResult, PurgeItemStatus,
+    PurgeRetentionItem, PurgeRetentionParams, RebuildIndexParams, RebuildIndexResult,
+    RebuildIndexScope, RefreshSessionParams, RemoveAnalysisProviderParams, RemoveImportRootParams,
+    ReplaceContentParams, ReplaceContentResult, RestoreResult, RestoreVersionParams,
+    RestoreVersionResult, RestoreVersionStatus, RetentionPolicy, RevertMetadataItem,
+    RevertMetadataParams, ReviewItemStatus, ReviewMetadataItem, ReviewMetadataParams,
+    RevokeSessionParams, SaveAsSubmitResult, SearchFilters, SearchPreviewRequest,
+    SessionListParams, SessionStatus, SetAnalysisProviderParams, SetAnalysisSettingsParams,
+    SetFrameStructureParams, SetFrameStructureResult, SetFrameStructureStatus,
+    SetRetentionPolicyParams, SetTierParams, TagPromotionListParams, TagPromotionListResult,
+    TagPromotionPolicy, TagPromotionRevertParams, TagPromotionRevertResult, TagPromotionSetParams,
+    TaskKind, UpdateMetadataItem, UpdateMetadataParams, UpdateMetadataResult, UploadCancelParams,
+    UploadPutParams, UploadPutResult, UploadSealParams, UploadSessionInfo, UploadSessionStatus,
+    VersionOrigin, VersionView,
 };
 
 #[derive(Parser)]
@@ -103,6 +109,49 @@ enum Commands {
     Preview {
         #[command(subcommand)]
         command: PreviewCommands,
+    },
+    /// Query the current channel capabilities
+    Capabilities,
+    /// Create and manage session-scoped candidate sets
+    Candidate {
+        #[command(subcommand)]
+        command: CandidateCommands,
+    },
+    /// Find assets or frames visually similar to a reference
+    FindSimilar {
+        /// Reference object as JSON, or a path to a JSON file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        reference: String,
+        /// Granularity: asset or frame
+        #[arg(long, default_value = "asset", value_name = "asset|frame")]
+        granularity: String,
+        /// Maximum number of results (1-50)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Filters as a JSON object, or a path to a JSON file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        filters: Option<String>,
+        /// Request a numbered preview of the given kind
+        #[arg(long, value_name = "frame|contact_sheet|filmstrip|slot_overlay")]
+        preview_kind: Option<String>,
+        /// Preview background: checkerboard, light or dark
+        #[arg(long, value_name = "checkerboard|light|dark")]
+        preview_background: Option<String>,
+        /// Preview contact-sheet columns
+        #[arg(long)]
+        preview_columns: Option<u32>,
+        /// Inline preview image bytes (JSON output only)
+        #[arg(long)]
+        preview_inline: bool,
+        /// Include the reference asset itself in results
+        #[arg(long)]
+        include_same_asset: bool,
+        /// Include assets whose primary Blob is identical to the reference
+        #[arg(long)]
+        include_identical_sources: bool,
+        /// Opaque pagination cursor
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Search active assets by query and structured filters
     Search {
@@ -928,11 +977,99 @@ enum RetentionCommands {
 }
 
 #[derive(Subcommand)]
+enum CandidateCommands {
+    /// Create a candidate set from ordered asset references
+    Create {
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        items: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        ttl_seconds: Option<u64>,
+        #[arg(long)]
+        capacity: Option<u32>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Show one candidate set with per-item resolution states
+    Get {
+        #[arg(long)]
+        candidate_set_id: String,
+    },
+    /// Replace or append candidate references with an expected revision
+    Update {
+        #[arg(long)]
+        candidate_set_id: String,
+        #[arg(long)]
+        expected_revision: u64,
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        items: String,
+        #[arg(long, default_value = "replace", value_name = "replace|append")]
+        mode: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Delete a candidate set
+    Delete {
+        #[arg(long)]
+        candidate_set_id: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// List candidate sets owned by the current channel
+    List {
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Preview a candidate item using its captured version
+    Preview {
+        #[arg(long)]
+        candidate_set_id: String,
+        #[arg(long)]
+        index: u32,
+        #[arg(long, value_name = "frame|contact_sheet|filmstrip|slot_overlay")]
+        kind: String,
+        #[arg(long)]
+        sequence: Option<String>,
+        #[arg(long)]
+        frame_key: Option<String>,
+        #[arg(long, value_name = "checkerboard|light|dark")]
+        background: Option<String>,
+        #[arg(long)]
+        columns: Option<u32>,
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Write metadata back through captured candidate references
+    WriteMetadata {
+        #[arg(long)]
+        candidate_set_id: String,
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        items: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        atomic: bool,
+        #[arg(long)]
+        approval_id: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum JobCommands {
     /// Show a background job's status, progress and result
     Get {
         #[arg(long)]
         job_id: String,
+    },
+    /// Cancel a queued or running job (or inspect terminal cancel outcome)
+    Cancel {
+        #[arg(long)]
+        job_id: String,
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// List visible background jobs
     List {
@@ -1271,8 +1408,42 @@ fn run(cli: Cli, runtime_dir: PathBuf) -> Result<(), CliError> {
         Commands::Upload { command } => cmd_upload(&runtime_dir, cli.json, command),
         Commands::Asset { command } => cmd_asset(&runtime_dir, cli.json, command),
         Commands::Retention { command } => cmd_retention(&runtime_dir, cli.json, command),
+        Commands::Capabilities => cmd_capabilities(&runtime_dir, cli.json),
+        Commands::Candidate { command } => cmd_candidate(&runtime_dir, cli.json, command),
+        Commands::FindSimilar {
+            reference,
+            granularity,
+            limit,
+            filters,
+            preview_kind,
+            preview_background,
+            preview_columns,
+            preview_inline,
+            include_same_asset,
+            include_identical_sources,
+            cursor,
+        } => cmd_find_similar(
+            &runtime_dir,
+            cli.json,
+            FindSimilarArgs {
+                reference,
+                granularity,
+                limit,
+                filters,
+                preview_kind,
+                preview_background,
+                preview_columns,
+                preview_inline,
+                include_same_asset,
+                include_identical_sources,
+                cursor,
+            },
+        ),
         Commands::Job { command } => match command {
             JobCommands::Get { job_id } => cmd_job_get(&runtime_dir, cli.json, job_id),
+            JobCommands::Cancel { job_id, reason } => {
+                cmd_job_cancel(&runtime_dir, cli.json, job_id, reason)
+            }
             JobCommands::List {
                 status,
                 kind,
@@ -6699,6 +6870,656 @@ fn cmd_backup(
                 print_restore_result_human(&result);
             }
         }
+    }
+    Ok(())
+}
+
+fn cmd_capabilities(runtime_dir: &Path, json_output: bool) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    let capabilities = client
+        .session_capabilities()
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&capabilities)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+        return Ok(());
+    }
+    let tier = capabilities
+        .effective_tier
+        .map(capability_tier_name)
+        .unwrap_or("admin");
+    println!("Admin channel: {}", capabilities.is_admin);
+    println!(
+        "Principal: {}:{}",
+        serde_json::to_value(capabilities.principal.kind)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default(),
+        capabilities.principal.id
+    );
+    println!("Effective tier: {tier}");
+    println!("Library: {}", capabilities.library_id);
+    if let Some(session) = &capabilities.session {
+        println!(
+            "Session: {} status={} expires={}",
+            session.session_id,
+            session_status_name(session.status),
+            session_expiry_text(session)
+        );
+    }
+    println!(
+        "Job scope: view={} cancel={}",
+        serde_json::to_value(capabilities.job_scope.view)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default(),
+        serde_json::to_value(capabilities.job_scope.cancel)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default()
+    );
+    println!(
+        "Candidate sets: max_sets={} capacity={}..{} default_capacity={} ttl_seconds={}..{} default_ttl_seconds={}",
+        capabilities.candidate_sets.max_sets,
+        capabilities.candidate_sets.min_capacity,
+        capabilities.candidate_sets.max_capacity,
+        capabilities.candidate_sets.default_capacity,
+        capabilities.candidate_sets.min_ttl_seconds,
+        capabilities.candidate_sets.max_ttl_seconds,
+        capabilities.candidate_sets.default_ttl_seconds
+    );
+    println!("Allowed methods: {}", capabilities.allowed_methods.len());
+    Ok(())
+}
+
+fn parse_candidate_update_mode(text: &str) -> Result<CandidateUpdateMode, CliError> {
+    match text {
+        "replace" => Ok(CandidateUpdateMode::Replace),
+        "append" => Ok(CandidateUpdateMode::Append),
+        other => Err(CliError::with_code(
+            format!("invalid mode `{other}` (expected replace or append)"),
+            2,
+        )),
+    }
+}
+
+fn parse_candidate_items(raw: &str) -> Result<Vec<CandidateRefInput>, CliError> {
+    let values = load_items_value(raw, "items", "items")?;
+    values
+        .into_iter()
+        .map(|value| {
+            serde_json::from_value::<CandidateRefInput>(value)
+                .map_err(|error| CliError::new(format!("invalid candidate item: {error}")))
+        })
+        .collect()
+}
+
+fn print_candidate_item_line(item: &CandidateItemView) {
+    let mut line = format!(
+        "[{}] {} version={} item_id={} state={} available={} captured_revision={}",
+        item.index,
+        item.asset_id,
+        item.version_id,
+        item.item_id,
+        item.state.as_str(),
+        item.available,
+        item.metadata_revision
+    );
+    if let Some(sequence_name) = &item.sequence_name {
+        line.push_str(&format!(" sequence={sequence_name}"));
+    }
+    if let Some(frame_key) = &item.frame_key {
+        line.push_str(&format!(" frame_key={frame_key}"));
+    }
+    if let Some(state_reason) = &item.state_reason {
+        line.push_str(&format!(" reason={state_reason}"));
+    }
+    if let Some(current_version_id) = &item.current_version_id {
+        line.push_str(&format!(" current_version={current_version_id}"));
+    }
+    if let Some(hint) = &item.hint {
+        line.push_str(&format!(" hint={hint}"));
+    }
+    println!("{line}");
+}
+
+fn print_candidate_set_human(view: &CandidateSetView) {
+    println!(
+        "Candidate set: {} (name={})",
+        view.candidate_set_id,
+        view.name.as_deref().unwrap_or("-")
+    );
+    println!(
+        "Owner: {} session={}",
+        view.owner_kind.as_str(),
+        view.owner_session_id.as_deref().unwrap_or("-")
+    );
+    println!(
+        "Revision: {} Capacity: {} Count: {} (valid={}, invalid={})",
+        view.revision, view.capacity, view.count, view.valid_count, view.invalid_count
+    );
+    println!(
+        "Created: {} Updated: {} Expires: {}",
+        view.created_at, view.updated_at, view.expires_at
+    );
+    for item in &view.items {
+        print_candidate_item_line(item);
+    }
+}
+
+fn print_candidate_summary_human(set: &CandidateSetSummary) {
+    println!(
+        "{}  name={} owner={} session={} revision={} capacity={} count={} (valid={}, invalid={}) expires={}",
+        set.candidate_set_id,
+        set.name.as_deref().unwrap_or("-"),
+        set.owner_kind.as_str(),
+        set.owner_session_id.as_deref().unwrap_or("-"),
+        set.revision,
+        set.capacity,
+        set.count,
+        set.valid_count,
+        set.invalid_count,
+        set.expires_at
+    );
+}
+
+fn print_candidate_preview_human(result: &CandidatesPreviewResult) {
+    println!(
+        "Candidate item: set={} index={} item={}",
+        result.candidate_set_id, result.index, result.item_id
+    );
+    println!(
+        "Asset: {}  Version (captured): {}",
+        result.asset_id, result.version_id
+    );
+    println!("State: {}", result.state.as_str());
+    if let Some(sequence_name) = &result.sequence_name {
+        println!("Sequence: {sequence_name}");
+    }
+    if let Some(frame_key) = &result.frame_key {
+        println!("Frame key: {frame_key}");
+    }
+    if let Some(state_reason) = &result.state_reason {
+        println!("State reason: {state_reason}");
+    }
+    if let Some(current_version_id) = &result.current_version_id {
+        println!("Current version: {current_version_id}");
+    }
+    if let Some(hint) = &result.hint {
+        println!("Hint: {hint}");
+    }
+}
+
+fn print_candidate_update_metadata_human(result: &CandidateUpdateMetadataResult) {
+    println!(
+        "Status: {} (dry_run={}, atomic={}, success={}, failure={})",
+        result.status.as_str(),
+        result.dry_run,
+        result.atomic,
+        result.success_count,
+        result.failure_count
+    );
+    for item in &result.items {
+        if item.ok {
+            let detail = serde_json::json!({
+                "status": item.status,
+                "applied": item.applied,
+                "changed_fields": item.changed_fields,
+                "skipped_fields": item.skipped_fields,
+                "metadata_revision": item.metadata_revision,
+            });
+            println!(
+                "[{}] {} ok {}",
+                item.index,
+                item.asset_id,
+                serde_json::to_string(&detail).unwrap_or_default()
+            );
+        } else {
+            let error = item
+                .error
+                .as_ref()
+                .map(|error| client_error_message(ClientError::Api(error.clone())))
+                .unwrap_or_else(|| "internal: error".to_string());
+            println!("[{}] {} failed {}", item.index, item.asset_id, error);
+        }
+    }
+}
+
+fn cmd_candidate(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: CandidateCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        CandidateCommands::Create {
+            items,
+            name,
+            ttl_seconds,
+            capacity,
+            idempotency_key,
+        } => {
+            let params = CandidatesCreateParams {
+                name,
+                capacity,
+                ttl_seconds,
+                items: Some(parse_candidate_items(&items)?),
+            };
+            let view = client
+                .candidates_create(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&view)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_candidate_set_human(&view);
+            }
+        }
+        CandidateCommands::Get { candidate_set_id } => {
+            let view = client
+                .candidates_get(&CandidatesGetParams {
+                    candidate_set_id,
+                    include_assets: None,
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&view)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_candidate_set_human(&view);
+            }
+        }
+        CandidateCommands::Update {
+            candidate_set_id,
+            expected_revision,
+            items,
+            mode,
+            idempotency_key,
+        } => {
+            let params = CandidatesUpdateParams {
+                candidate_set_id,
+                expected_revision: Some(expected_revision),
+                name: None,
+                capacity: None,
+                ttl_seconds: None,
+                mode: Some(parse_candidate_update_mode(&mode)?),
+                items: Some(parse_candidate_items(&items)?),
+            };
+            let view = client
+                .candidates_update(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&view)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_candidate_set_human(&view);
+            }
+        }
+        CandidateCommands::Delete {
+            candidate_set_id,
+            idempotency_key,
+        } => {
+            let result = client
+                .candidates_delete(
+                    &shiori_api::CandidatesDeleteParams { candidate_set_id },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!(
+                    "Candidate set {} deleted={}",
+                    result.candidate_set_id, result.deleted
+                );
+            }
+        }
+        CandidateCommands::List { limit } => {
+            let result: CandidateSetListResult = client
+                .candidates_list(&CandidatesListParams {
+                    include_assets: None,
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            let result = if let Some(limit) = limit {
+                CandidateSetListResult {
+                    sets: result.sets.into_iter().take(limit as usize).collect(),
+                }
+            } else {
+                result
+            };
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else if result.sets.is_empty() {
+                println!("No candidate sets");
+            } else {
+                for set in &result.sets {
+                    print_candidate_summary_human(set);
+                }
+            }
+        }
+        CandidateCommands::Preview {
+            candidate_set_id,
+            index,
+            kind,
+            sequence,
+            frame_key,
+            background,
+            columns,
+            output,
+        } => {
+            let kind = parse_preview_kind(&kind)?;
+            let background = match background.as_deref() {
+                Some(text) => Some(parse_preview_background(text)?),
+                None => None,
+            };
+            let result = client
+                .candidates_preview(&CandidatesPreviewParams {
+                    candidate_set_id,
+                    index,
+                    kind,
+                    sequence,
+                    frame_key,
+                    background,
+                    columns,
+                })
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if let Some(output) = &output {
+                let read = client
+                    .previews_read(&PreviewReadParams {
+                        preview_id: result.preview.preview_id.clone(),
+                    })
+                    .map_err(|error| CliError::new(client_error_message(error)))?;
+                let bytes = decode_base64_std(&read.data_base64)?;
+                write_local_file(output, &bytes)?;
+            }
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_candidate_preview_human(&result);
+                preview_manifest_human(&result.preview);
+                if let Some(output) = &output {
+                    println!("Wrote PNG to {}", output.display());
+                }
+            }
+        }
+        CandidateCommands::WriteMetadata {
+            candidate_set_id,
+            items,
+            dry_run,
+            atomic,
+            approval_id,
+            idempotency_key,
+        } => {
+            let values = load_items_value(&items, "items", "items")?;
+            let items = values
+                .into_iter()
+                .map(|value| {
+                    serde_json::from_value::<CandidateUpdateMetadataItem>(value).map_err(|error| {
+                        CliError::new(format!("invalid candidate metadata item: {error}"))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let result = client
+                .candidates_update_metadata(
+                    &CandidatesUpdateMetadataParams {
+                        candidate_set_id,
+                        dry_run: Some(dry_run),
+                        atomic: Some(atomic),
+                        approval_id,
+                        items,
+                    },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_candidate_update_metadata_human(&result);
+            }
+        }
+    }
+    Ok(())
+}
+
+struct FindSimilarArgs {
+    reference: String,
+    granularity: String,
+    limit: Option<u32>,
+    filters: Option<String>,
+    preview_kind: Option<String>,
+    preview_background: Option<String>,
+    preview_columns: Option<u32>,
+    preview_inline: bool,
+    include_same_asset: bool,
+    include_identical_sources: bool,
+    cursor: Option<String>,
+}
+
+fn cmd_find_similar(
+    runtime_dir: &Path,
+    json_output: bool,
+    args: FindSimilarArgs,
+) -> Result<(), CliError> {
+    let granularity = match args.granularity.as_str() {
+        "asset" => FindSimilarGranularity::Asset,
+        "frame" => FindSimilarGranularity::Frame,
+        other => {
+            return Err(CliError::with_code(
+                format!("invalid granularity `{other}` (expected asset or frame)"),
+                2,
+            ));
+        }
+    };
+    let reference_value = load_json_or_file(&args.reference, "reference")?;
+    let reference: FindSimilarReference = serde_json::from_value(reference_value)
+        .map_err(|error| CliError::new(format!("invalid reference: {error}")))?;
+    let filters = match args.filters {
+        Some(raw) => {
+            let value = load_json_or_file(&raw, "filters")?;
+            Some(
+                serde_json::from_value::<SearchFilters>(value)
+                    .map_err(|error| CliError::new(format!("invalid filters: {error}")))?,
+            )
+        }
+        None => None,
+    };
+    let preview = match args.preview_kind {
+        Some(kind) => {
+            let kind = parse_preview_kind(&kind)?;
+            let background = match args.preview_background.as_deref() {
+                Some(text) => Some(parse_preview_background(text)?),
+                None => None,
+            };
+            Some(SearchPreviewRequest {
+                kind,
+                background,
+                inline: args.preview_inline.then_some(true),
+                columns: args.preview_columns,
+            })
+        }
+        None => None,
+    };
+    let params = FindSimilarParams {
+        reference,
+        granularity: Some(granularity),
+        limit: args.limit,
+        filters,
+        preview,
+        exclude_same_asset: args.include_same_asset.then_some(false),
+        include_identical_sources: args.include_identical_sources.then_some(true),
+        cursor: args.cursor,
+    };
+    let mut client = admin_client(runtime_dir)?;
+    let result = client
+        .assets_find_similar(&params)
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+        return Ok(());
+    }
+    print_find_similar_human(&result);
+    Ok(())
+}
+
+fn print_find_similar_human(result: &FindSimilarResult) {
+    let mut reference = format!(
+        "Reference: {} @ {} frames=[{}]",
+        result.reference.asset_id,
+        result.reference.version_id,
+        result.reference.frames.join(",")
+    );
+    if let Some(frame_key) = &result.reference.frame_key {
+        reference.push_str(&format!(" frame_key={frame_key}"));
+    }
+    if let Some(sequence) = &result.reference.sequence {
+        reference.push_str(&format!(" sequence={sequence}"));
+    }
+    if let Some(candidate_set_id) = &result.reference.candidate_set_id {
+        reference.push_str(&format!(" candidate_set_id={candidate_set_id}"));
+    }
+    if let Some(candidate_index) = result.reference.candidate_index {
+        reference.push_str(&format!(" candidate_index={candidate_index}"));
+    }
+    if let Some(candidate_state) = result.reference.candidate_state {
+        reference.push_str(&format!(" candidate_state={}", candidate_state.as_str()));
+    }
+    if let Some(hint) = &result.reference.hint {
+        reference.push_str(&format!(" hint={hint}"));
+    }
+    println!("{reference}");
+    println!(
+        "Results: {} (has_more={}, truncated={}, index_generation={})",
+        result.items.len(),
+        result.has_more,
+        result.truncated,
+        result.index_generation
+    );
+    let modes: Vec<String> = result
+        .retrieval
+        .modes_used
+        .iter()
+        .map(|mode| mode.as_str().to_string())
+        .collect();
+    println!(
+        "Retrieval: modes=[{}] coverage=active:{}, lexical:{}, semantic:{}, semantic_partial:{}, features:{}, text_vectors:{}, visual_vectors:{}",
+        modes.join(","),
+        result.retrieval.coverage.total_active,
+        result.retrieval.coverage.lexical_indexed,
+        result.retrieval.coverage.semantic_indexed,
+        result.retrieval.coverage.semantic_partial,
+        result.retrieval.coverage.derived_features_indexed,
+        result.retrieval.coverage.text_vector_indexed,
+        result.retrieval.coverage.visual_vector_indexed
+    );
+    for note in &result.retrieval.notes {
+        println!("  note: {note}");
+    }
+    for (index, card) in result.items.iter().enumerate() {
+        let mut identity = format!("{} @ {}", card.asset_id, card.version_id);
+        if let Some(frame_key) = &card.frame_key {
+            identity.push_str(&format!(" frame={frame_key}"));
+        }
+        if let Some(sequence) = &card.sequence {
+            identity.push_str(&format!(" sequence={sequence}"));
+        }
+        println!("[{:>2}] {identity}", index + 1);
+        if let Some(title) = &card.title {
+            println!("     title: {title}");
+        }
+        if let Some(reference) = &card.similar_reference {
+            println!(
+                "     similar_reference: {} @ {} frame={} similarity={}",
+                reference.reference_asset_id,
+                reference.reference_version_id,
+                reference.reference_frame_key.as_deref().unwrap_or("-"),
+                reference.similarity
+            );
+        }
+        if !card.reasons.is_empty() {
+            let reasons = card
+                .reasons
+                .iter()
+                .map(|reason| {
+                    format!(
+                        "{}:{} - {}",
+                        reason.kind.as_str(),
+                        reason.field,
+                        reason.detail
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            println!("     reasons: {reasons}");
+        }
+        if let Some(preview) = &card.preview_ref {
+            println!("     preview: {}", preview.preview_id);
+        }
+    }
+    for suggestion in &result.suggestions {
+        println!("Suggestion: {suggestion}");
+    }
+    if let Some(cursor) = &result.next_cursor {
+        println!("Next cursor: {cursor}");
+    }
+}
+
+fn print_job_cancel_human(result: &JobCancelResult) {
+    println!("Job: {}", result.job_id);
+    println!("Kind: {}", result.kind.as_str());
+    println!("Cancel outcome: {}", result.cancel_outcome.as_str());
+    println!(
+        "Status: {} (previous {}, cancelled={})",
+        result.status.as_str(),
+        result.previous_status.as_str(),
+        result.cancelled
+    );
+    if let Some(reason) = &result.reason {
+        println!("Reason: {reason}");
+    }
+    println!("Message: {}", result.message);
+    if result.published_outputs.is_empty() {
+        println!("Published outputs: none");
+    } else {
+        println!("Published outputs: {}", result.published_outputs.len());
+        for (index, output) in result.published_outputs.iter().enumerate() {
+            println!(
+                "  [{}] kind={} id={} status={} summary={}",
+                index, output.kind, output.id, output.status, output.summary
+            );
+        }
+    }
+}
+
+fn cmd_job_cancel(
+    runtime_dir: &Path,
+    json_output: bool,
+    job_id: String,
+    reason: Option<String>,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    let result = client
+        .jobs_cancel(&CancelJobParams { job_id, reason })
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else {
+        print_job_cancel_human(&result);
     }
     Ok(())
 }

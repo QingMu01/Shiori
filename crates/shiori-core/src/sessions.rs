@@ -161,6 +161,85 @@ pub fn find_session_by_token_hash(
     )
 }
 
+/// Builds `session.capabilities` for the current authenticated context. Never
+/// includes session tokens, secrets or quota internals beyond the session view.
+pub(crate) fn capabilities(
+    state: &CoreState,
+    auth: &crate::dispatch::AuthContext,
+) -> Result<Value, ApiError> {
+    let now = now_epoch();
+    let (is_admin, principal, effective_tier, session) = match auth {
+        crate::dispatch::AuthContext::Admin => (true, admin_principal_ref(), None, None),
+        crate::dispatch::AuthContext::Session(row) => (
+            false,
+            row.principal.clone(),
+            Some(row.tier),
+            Some(row.info_at(now)),
+        ),
+    };
+    let mut allowed_methods: Vec<String> = auth::ALL_METHOD_NAMES
+        .iter()
+        .filter(|method| {
+            let Some(spec) = auth::method_spec(method) else {
+                return false;
+            };
+            if is_admin {
+                true
+            } else {
+                !spec.admin_only
+                    && effective_tier
+                        .is_some_and(|tier| auth::tier_allows(tier, spec.required_tier))
+            }
+        })
+        .map(|method| (*method).to_string())
+        .collect();
+    allowed_methods.sort();
+    let job_scope = if is_admin {
+        shiori_api::JobScopeInfo {
+            view: shiori_api::JobViewScope::All,
+            cancel: shiori_api::JobCancelScope::All,
+        }
+    } else {
+        shiori_api::JobScopeInfo {
+            view: shiori_api::JobViewScope::OwnOrLibraryVisible,
+            cancel: shiori_api::JobCancelScope::Own,
+        }
+    };
+    let candidate_sets = shiori_api::CandidateSetLimits {
+        max_sets: shiori_api::MAX_CANDIDATE_SETS_PER_OWNER,
+        min_capacity: shiori_api::MIN_CANDIDATE_CAPACITY,
+        max_capacity: shiori_api::MAX_CANDIDATE_CAPACITY,
+        default_capacity: shiori_api::DEFAULT_CANDIDATE_CAPACITY,
+        min_ttl_seconds: shiori_api::MIN_CANDIDATE_TTL_SECONDS,
+        max_ttl_seconds: shiori_api::MAX_CANDIDATE_TTL_SECONDS,
+        default_ttl_seconds: shiori_api::DEFAULT_CANDIDATE_TTL_SECONDS,
+    };
+    let result = shiori_api::SessionCapabilities {
+        is_admin,
+        principal,
+        effective_tier,
+        session,
+        library_id: state.library_id().to_string(),
+        allowed_methods,
+        job_scope,
+        candidate_sets,
+        supported_asset_classes: vec![
+            shiori_api::AssetClass::StaticImage,
+            shiori_api::AssetClass::FrameSequence,
+        ],
+        supported_preview_kinds: vec![
+            shiori_api::PreviewKind::Frame,
+            shiori_api::PreviewKind::ContactSheet,
+            shiori_api::PreviewKind::Filmstrip,
+            shiori_api::PreviewKind::SlotOverlay,
+        ],
+        max_request_bytes: shiori_api::MAX_REQUEST_BYTES as u64,
+        max_response_bytes: shiori_api::MAX_RESPONSE_BYTES as u64,
+        max_content_read_bytes: shiori_api::MAX_CONTENT_READ_BYTES,
+    };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("encode", error))
+}
+
 pub fn admin_principal_ref() -> PrincipalRef {
     PrincipalRef {
         kind: PrincipalKind::Human,

@@ -72,6 +72,24 @@ test("stage 3.2/3.3 delivery, approval and operations methods are allowed", () =
   }
 });
 
+test("stage 4.1 capabilities, candidate-set, similarity and job cancel methods are allowed", () => {
+  const allowed = [
+    "session.capabilities",
+    "candidates.create",
+    "candidates.get",
+    "candidates.update",
+    "candidates.delete",
+    "candidates.list",
+    "candidates.preview",
+    "candidates.update_metadata",
+    "assets.find_similar",
+    "jobs.cancel",
+  ];
+  for (const method of allowed) {
+    assert.equal(isCoreMethod(method), true, method);
+  }
+});
+
 test("shutdown and unexposed upload methods stay out of the whitelist", () => {
   const forbidden = [
     "admin.shutdown",

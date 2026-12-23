@@ -124,6 +124,16 @@ const ALLOWED_METHODS: &[&str] = &[
     "admin.maintenance.rebuild_index",
     "admin.jobs.diagnose",
     "admin.trash.list",
+    "session.capabilities",
+    "candidates.create",
+    "candidates.get",
+    "candidates.update",
+    "candidates.delete",
+    "candidates.list",
+    "candidates.preview",
+    "candidates.update_metadata",
+    "assets.find_similar",
+    "jobs.cancel",
 ];
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);

@@ -78,6 +78,34 @@ fn placement_schema() -> Value {
     })
 }
 
+fn candidate_ref_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "asset_id": { "type": "string" },
+            "version_id": { "type": "string" },
+            "sequence_name": { "type": "string" },
+            "frame_key": { "type": "string" }
+        },
+        "required": ["asset_id"]
+    })
+}
+
+fn search_preview_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "kind": { "type": "string", "enum": ["contact_sheet", "filmstrip"] },
+            "background": { "type": "string", "enum": ["checkerboard", "light", "dark"] },
+            "inline": { "type": "boolean" },
+            "columns": { "type": "integer", "minimum": 1, "maximum": 16 }
+        },
+        "required": ["kind"]
+    })
+}
+
 pub fn tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
@@ -128,9 +156,16 @@ pub fn tool_defs() -> Vec<ToolDef> {
                             },
                             "required": ["asset_id"]
                         }
+                    },
+                    "candidate_set_id": { "type": "string" },
+                    "candidate_indexes": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 200,
+                        "uniqueItems": true,
+                        "items": { "type": "integer", "minimum": 0 }
                     }
-                },
-                "required": ["items"]
+                }
             }),
         },
         ToolDef {
@@ -147,9 +182,11 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     "sequence": { "type": "string" },
                     "frame_key": { "type": "string" },
                     "background": { "type": "string", "enum": ["checkerboard", "light", "dark"] },
-                    "columns": { "type": "integer", "minimum": 1, "maximum": 16 }
+                    "columns": { "type": "integer", "minimum": 1, "maximum": 16 },
+                    "candidate_set_id": { "type": "string" },
+                    "candidate_index": { "type": "integer", "minimum": 0 }
                 },
-                "required": ["asset_id", "kind"]
+                "required": ["kind"]
             }),
         },
         ToolDef {
@@ -217,6 +254,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     "dry_run": { "type": "boolean" },
                     "atomic": { "type": "boolean" },
                     "approval_id": { "type": "string" },
+                    "candidate_set_id": { "type": "string" },
                     "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "items": {
                         "type": "array",
@@ -226,6 +264,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                             "type": "object",
                             "additionalProperties": false,
                             "properties": {
+                                "index": { "type": "integer", "minimum": 0 },
                                 "asset_id": { "type": "string" },
                                 "expected_metadata_revision": { "type": "integer", "minimum": 1 },
                                 "expected_version": { "type": "string" },
@@ -245,8 +284,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                                         ]
                                     }
                                 }
-                            },
-                            "required": ["asset_id", "expected_metadata_revision"]
+                            }
                         }
                     }
                 },
@@ -522,6 +560,95 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "required": ["target_dir", "items"]
             }),
         },
+        ToolDef {
+            name: "find_similar",
+            description: "Find active assets or frames visually similar to a reference asset/frame or candidate-set item using the current visual index.",
+            min_tier: CapabilityTier::ReadOnly,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "reference": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "asset_id": { "type": "string" },
+                            "version_id": { "type": "string" },
+                            "sequence_name": { "type": "string" },
+                            "frame_key": { "type": "string" },
+                            "candidate_set_id": { "type": "string" },
+                            "index": { "type": "integer", "minimum": 0 }
+                        }
+                    },
+                    "granularity": { "type": "string", "enum": ["asset", "frame"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                    "filters": search_filters_schema(),
+                    "preview": search_preview_schema(),
+                    "exclude_same_asset": { "type": "boolean" },
+                    "include_identical_sources": { "type": "boolean" },
+                    "cursor": { "type": "string" }
+                },
+                "required": ["reference"]
+            }),
+        },
+        ToolDef {
+            name: "manage_candidates",
+            description: "Create, read, update, list, preview or delete session-scoped candidate sets of ordered asset/frame references.",
+            min_tier: CapabilityTier::ReadOnly,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create", "get", "update", "delete", "list", "preview"]
+                    },
+                    "candidate_set_id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "capacity": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 604800 },
+                    "items": {
+                        "type": "array",
+                        "items": candidate_ref_schema()
+                    },
+                    "expected_revision": { "type": "integer", "minimum": 1 },
+                    "mode": { "type": "string", "enum": ["replace", "append"] },
+                    "include_assets": { "type": "boolean" },
+                    "index": { "type": "integer", "minimum": 0 },
+                    "kind": { "type": "string", "enum": ["frame", "contact_sheet", "filmstrip", "slot_overlay"] },
+                    "sequence": { "type": "string" },
+                    "frame_key": { "type": "string" },
+                    "background": { "type": "string", "enum": ["checkerboard", "light", "dark"] },
+                    "columns": { "type": "integer", "minimum": 1, "maximum": 16 },
+                    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
+                },
+                "required": ["action"]
+            }),
+        },
+        ToolDef {
+            name: "cancel_job",
+            description: "Request cancellation of a queued or running job owned by this session, or read cancellation outcome and published outputs for a terminal job.",
+            min_tier: CapabilityTier::ReadOnly,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "job_id": { "type": "string" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["job_id"]
+            }),
+        },
+        ToolDef {
+            name: "get_capabilities",
+            description: "Read this session's effective tier, job scope, candidate-set limits and visible MCP tools.",
+            min_tier: CapabilityTier::ReadOnly,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            }),
+        },
     ]
 }
 
@@ -530,6 +657,14 @@ pub fn tool_schema(name: &str) -> Option<Value> {
         .into_iter()
         .find(|definition| definition.name == name)
         .map(|definition| definition.input_schema)
+}
+
+pub fn visible_tool_names(tier: CapabilityTier) -> Vec<&'static str> {
+    tool_defs()
+        .into_iter()
+        .filter(|definition| tier_allows(definition.min_tier, tier))
+        .map(|definition| definition.name)
+        .collect()
 }
 
 fn invalid(message: String, field: &str, reason: &str) -> ApiError {
@@ -785,17 +920,249 @@ fn validate_idempotency_key(arguments: &Value) -> Result<(), ApiError> {
     }
 }
 
+fn require_field(
+    object: &serde_json::Map<String, Value>,
+    name: &str,
+    prefix: &str,
+) -> Result<(), ApiError> {
+    if object.contains_key(name) {
+        Ok(())
+    } else {
+        let field = join_path(prefix, name);
+        Err(invalid(
+            format!("missing required argument `{field}`"),
+            &field,
+            "missing_field",
+        ))
+    }
+}
+
+fn forbid_field(
+    object: &serde_json::Map<String, Value>,
+    name: &str,
+    prefix: &str,
+) -> Result<(), ApiError> {
+    if object.contains_key(name) {
+        let field = join_path(prefix, name);
+        Err(invalid(
+            format!("unknown argument `{field}`"),
+            &field,
+            "unknown_field",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_get_assets(arguments: &Value) -> Result<(), ApiError> {
+    let Some(object) = arguments.as_object() else {
+        return Ok(());
+    };
+    let has_candidate = object.contains_key("candidate_set_id");
+    let has_indexes = object.contains_key("candidate_indexes");
+    if has_candidate {
+        if object.contains_key("items") {
+            return Err(invalid(
+                "items cannot be combined with candidate_set_id".to_string(),
+                "items",
+                "invalid_value",
+            ));
+        }
+        return Ok(());
+    }
+    if has_indexes {
+        return Err(invalid(
+            "candidate_indexes requires candidate_set_id".to_string(),
+            "candidate_set_id",
+            "missing_field",
+        ));
+    }
+    if !object.contains_key("items") {
+        return Err(invalid(
+            "missing required argument `items`".to_string(),
+            "items",
+            "missing_field",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_get_previews(arguments: &Value) -> Result<(), ApiError> {
+    let Some(object) = arguments.as_object() else {
+        return Ok(());
+    };
+    let has_candidate_set = object.contains_key("candidate_set_id");
+    let has_candidate_index = object.contains_key("candidate_index");
+    if has_candidate_set || has_candidate_index {
+        if !has_candidate_set {
+            return Err(invalid(
+                "missing required argument `candidate_set_id`".to_string(),
+                "candidate_set_id",
+                "missing_field",
+            ));
+        }
+        if !has_candidate_index {
+            return Err(invalid(
+                "missing required argument `candidate_index`".to_string(),
+                "candidate_index",
+                "missing_field",
+            ));
+        }
+        for forbidden in ["asset_id", "version_id"] {
+            if object.contains_key(forbidden) {
+                return Err(invalid(
+                    format!("`{forbidden}` is not allowed with candidate_set_id"),
+                    forbidden,
+                    "invalid_value",
+                ));
+            }
+        }
+        return Ok(());
+    }
+    if !object.contains_key("asset_id") {
+        return Err(invalid(
+            "missing required argument `asset_id`".to_string(),
+            "asset_id",
+            "missing_field",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_find_similar(arguments: &Value) -> Result<(), ApiError> {
+    let Some(reference) = arguments.get("reference").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let has_asset = reference.contains_key("asset_id");
+    let has_candidate_set = reference.contains_key("candidate_set_id");
+    let has_index = reference.contains_key("index");
+    let invalid_reference = || {
+        invalid(
+            "reference must provide asset_id or candidate_set_id with index".to_string(),
+            "reference",
+            "invalid_reference",
+        )
+    };
+    if has_candidate_set || has_index {
+        if !(has_candidate_set && has_index) {
+            return Err(invalid_reference());
+        }
+        if has_asset
+            || reference.contains_key("version_id")
+            || reference.contains_key("sequence_name")
+            || reference.contains_key("frame_key")
+        {
+            return Err(invalid_reference());
+        }
+        return Ok(());
+    }
+    if has_asset {
+        return Ok(());
+    }
+    Err(invalid_reference())
+}
+
+fn validate_manage_candidates(arguments: &Value) -> Result<(), ApiError> {
+    validate_idempotency_key(arguments)?;
+    let Some(object) = arguments.as_object() else {
+        return Ok(());
+    };
+    let Some(action) = object.get("action").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let allowed: &[&str] = match action {
+        "create" => &[
+            "action",
+            "name",
+            "capacity",
+            "ttl_seconds",
+            "items",
+            "idempotency_key",
+        ],
+        "get" => &["action", "candidate_set_id", "include_assets"],
+        "update" => &[
+            "action",
+            "candidate_set_id",
+            "expected_revision",
+            "name",
+            "capacity",
+            "ttl_seconds",
+            "mode",
+            "items",
+            "idempotency_key",
+        ],
+        "delete" => &["action", "candidate_set_id", "idempotency_key"],
+        "list" => &["action", "include_assets"],
+        "preview" => &[
+            "action",
+            "candidate_set_id",
+            "index",
+            "kind",
+            "sequence",
+            "frame_key",
+            "background",
+            "columns",
+        ],
+        _ => return Ok(()),
+    };
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(invalid(
+                format!("unknown argument `{key}` for `{action}`"),
+                key,
+                "unknown_field",
+            ));
+        }
+    }
+    match action {
+        "get" | "update" | "delete" => require_field(object, "candidate_set_id", "")?,
+        "preview" => {
+            require_field(object, "candidate_set_id", "")?;
+            require_field(object, "index", "")?;
+            require_field(object, "kind", "")?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn validate_update_metadata(arguments: &Value) -> Result<(), ApiError> {
     validate_idempotency_key(arguments)?;
+    let candidate_mode = arguments
+        .as_object()
+        .is_some_and(|object| object.contains_key("candidate_set_id"));
     let Some(items) = arguments.get("items").and_then(Value::as_array) else {
         return Ok(());
     };
+    if candidate_mode {
+        for (index, item) in items.iter().enumerate() {
+            let Some(object) = item.as_object() else {
+                continue;
+            };
+            let prefix = format!("items[{index}]");
+            require_field(object, "index", &prefix)?;
+            require_field(object, "patch", &prefix)?;
+            for forbidden in [
+                "asset_id",
+                "expected_metadata_revision",
+                "expected_version",
+                "revert_to",
+                "fields",
+            ] {
+                forbid_field(object, forbidden, &prefix)?;
+            }
+        }
+        return Ok(());
+    }
     let mut action: Option<&str> = None;
     for (index, item) in items.iter().enumerate() {
         let Some(object) = item.as_object() else {
             continue;
         };
         let prefix = format!("items[{index}]");
+        forbid_field(object, "index", &prefix)?;
+        require_field(object, "asset_id", &prefix)?;
+        require_field(object, "expected_metadata_revision", &prefix)?;
         let has_patch = object.contains_key("patch");
         let has_revert = object.contains_key("revert_to");
         match (has_patch, has_revert) {
@@ -1028,6 +1395,10 @@ pub fn validate_tool_arguments(tool: &str, arguments: &Value) -> Result<(), ApiE
     }
     validate_value(&schema, arguments, "")?;
     match tool {
+        "get_assets" => validate_get_assets(arguments),
+        "get_previews" => validate_get_previews(arguments),
+        "find_similar" => validate_find_similar(arguments),
+        "manage_candidates" => validate_manage_candidates(arguments),
         "update_metadata" => validate_update_metadata(arguments),
         "update_collections" => validate_update_collections(arguments),
         "import_assets" => validate_import_assets(arguments),

@@ -98,6 +98,10 @@ fn tools_list_schema_visibility_and_session_restart() {
         "list_facets",
         "get_job",
         "export_assets",
+        "find_similar",
+        "manage_candidates",
+        "cancel_job",
+        "get_capabilities",
     ];
     let write_names = [
         "search_assets",
@@ -109,6 +113,10 @@ fn tools_list_schema_visibility_and_session_restart() {
         "update_metadata",
         "update_collections",
         "export_assets",
+        "find_similar",
+        "manage_candidates",
+        "cancel_job",
+        "get_capabilities",
     ];
     let content_names = [
         "import_assets",
@@ -122,7 +130,16 @@ fn tools_list_schema_visibility_and_session_restart() {
         .iter()
         .chain(["update_metadata", "update_collections"].iter())
         .chain(content_names.iter())
-        .chain(["export_assets"].iter())
+        .chain(
+            [
+                "export_assets",
+                "find_similar",
+                "manage_candidates",
+                "cancel_job",
+                "get_capabilities",
+            ]
+            .iter(),
+        )
         .copied()
         .collect();
     for (session, expected_names) in [
@@ -246,7 +263,7 @@ fn tools_list_schema_visibility_and_session_restart() {
         );
 
         let get_assets = by_name("get_assets");
-        assert_eq!(get_assets["inputSchema"]["required"], json!(["items"]));
+        assert!(get_assets["inputSchema"].get("required").is_none());
         assert_eq!(
             get_assets["inputSchema"]["properties"]["items"]["minItems"],
             json!(1)
@@ -256,10 +273,7 @@ fn tools_list_schema_visibility_and_session_restart() {
             json!(100)
         );
         let get_previews = by_name("get_previews");
-        assert_eq!(
-            get_previews["inputSchema"]["required"],
-            json!(["asset_id", "kind"])
-        );
+        assert_eq!(get_previews["inputSchema"]["required"], json!(["kind"]));
         assert_eq!(
             get_previews["inputSchema"]["properties"]["kind"]["enum"],
             json!(["frame", "contact_sheet", "filmstrip", "slot_overlay"])
@@ -313,7 +327,7 @@ fn tools_list_schema_visibility_and_session_restart() {
         for hidden in ["admin.session.list", "replace_content"] {
             assert!(!names.contains(&hidden), "unexpected tool {hidden}");
         }
-        if expected_names.len() >= 8 {
+        if expected_names.contains(&"update_metadata") {
             let update_metadata = by_name("update_metadata");
             assert_eq!(update_metadata["inputSchema"]["required"], json!(["items"]));
             let update_collections = by_name("update_collections");
@@ -322,7 +336,7 @@ fn tools_list_schema_visibility_and_session_restart() {
                 json!(["operations"])
             );
         }
-        if expected_names.len() == 15 {
+        if expected_names.len() == 19 {
             let import_assets = by_name("import_assets");
             assert!(import_assets["inputSchema"].get("required").is_none());
             let replace = by_name("replace_asset_content");
@@ -387,12 +401,12 @@ fn tools_list_schema_visibility_and_session_restart() {
     let mut first = McpClient::start(&fixture.runtime, &mw.token);
     first.initialize_and_notify();
     let first_list = first.request("tools/list", json!({}));
-    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(first_list["result"]["tools"].as_array().unwrap().len(), 13);
     drop(first);
     let mut second = McpClient::start(&fixture.runtime, &mw.token);
     second.initialize_and_notify();
     let second_list = second.request("tools/list", json!({}));
-    assert_eq!(second_list["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(second_list["result"]["tools"].as_array().unwrap().len(), 13);
     drop(second);
 
     fixture.stop();

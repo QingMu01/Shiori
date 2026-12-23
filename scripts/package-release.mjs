@@ -19,11 +19,11 @@ import { collectVersionState, REPO_ROOT } from "./check-versions.mjs";
 
 const RELEASE_SCHEMA = "shiori.release.v1";
 const TARGETS = ["linux-x64", "windows-x64"];
-const EXPECTED_TOOL_COUNT = 15;
+const EXPECTED_TOOL_COUNT = 19;
 const EXPECTED_TIER_COUNTS = {
-  read_only: 7,
-  metadata_write: 9,
-  full_content_write: 15,
+  read_only: 11,
+  metadata_write: 13,
+  full_content_write: 19,
 };
 const REQUIRED_CONTRACT_KEYS = ["core_api", "mcp", "design", "implementation"];
 

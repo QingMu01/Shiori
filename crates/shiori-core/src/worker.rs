@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use shiori_api::{ApiError, JobStatus};
+use shiori_api::{ApiError, JobKind, JobStatus};
 
 use crate::db;
 use crate::derived;
@@ -154,6 +154,27 @@ fn process_one_job(state: &CoreState) -> Result<bool, ApiError> {
     let finish_now = now_rfc3339();
     let mut conn = state.db.lock();
     let tx = db::map_db("transaction begin", conn.transaction())?;
+    if jobs::is_cancel_requested_in_tx(&tx, &claimed.job_id)? {
+        let result_value = match outcome.as_ref() {
+            Ok(result) => Some(result.clone()),
+            Err(_) => match claimed.kind {
+                JobKind::ImportCommit => Some(crate::import::finalize_cancelled_import_job_tx(
+                    &tx,
+                    &claimed.job_id,
+                    &finish_now,
+                )?),
+                JobKind::SaveAs => crate::save_as::finalize_cancelled_save_as_job_tx(
+                    &tx,
+                    &claimed.job_id,
+                    &finish_now,
+                )?,
+                _ => None,
+            },
+        };
+        jobs::mark_job_cancelled(&tx, &claimed.job_id, result_value.as_ref(), &finish_now)?;
+        db::map_db("transaction commit", tx.commit())?;
+        return Ok(true);
+    }
     match outcome {
         Ok(result) => {
             jobs::finish_job(&tx, &claimed.job_id, Some(&result), None, &finish_now)?;

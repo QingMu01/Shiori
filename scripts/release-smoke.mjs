@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 在干净临时库 + 独立 Core 上运行发布冒烟：
-// 导入合成 PNG → 首个搜索 → asset get → stdio MCP（7 个只读工具 + search_assets）
+// 导入合成 PNG → 首个搜索 → asset get → stdio MCP（11 个只读工具 + search_assets）
 // → 回环 HTTP MCP（initialize/tools/list/search_assets + 错误 Host 403）→ core stop。
 //
 // 用法：
@@ -21,17 +21,21 @@ import { fileURLToPath } from "node:url";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const READ_ONLY_TOOLS = [
+  "cancel_job",
   "export_assets",
+  "find_similar",
   "get_assets",
+  "get_capabilities",
   "get_job",
   "get_previews",
   "list_facets",
+  "manage_candidates",
   "read_content",
   "search_assets",
 ];
 const SEARCH_TOKEN = "smokeprobe";
-const EXPECTED_TOOL_COUNT = 15;
-const EXPECTED_TIER_COUNTS = { read_only: 7, metadata_write: 9, full_content_write: 15 };
+const EXPECTED_TOOL_COUNT = 19;
+const EXPECTED_TIER_COUNTS = { read_only: 11, metadata_write: 13, full_content_write: 19 };
 
 const USAGE = `用法:
   node scripts/release-smoke.mjs --bin-dir <DIR> [选项]

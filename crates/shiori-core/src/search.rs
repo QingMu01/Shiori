@@ -108,7 +108,7 @@ fn invalid(message: impl Into<String>, field: &str, reason: &str) -> ApiError {
 }
 
 #[derive(Debug, Clone)]
-struct AliasGroup {
+pub(crate) struct AliasGroup {
     canonical: String,
     aliases: Vec<String>,
 }
@@ -124,7 +124,7 @@ impl AliasGroup {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct LexicalDoc {
+pub(crate) struct LexicalDoc {
     filename: String,
     title: String,
     summary: String,
@@ -139,31 +139,31 @@ struct LexicalDoc {
 }
 
 #[derive(Debug, Clone)]
-struct Candidate {
-    asset_id: String,
-    asset_class: AssetClass,
-    metadata: MetadataFields,
-    metadata_revision: u64,
-    version: VersionRow,
-    doc: LexicalDoc,
-    search_index_state: ProcessingState,
-    semantic: Option<analysis::SemanticEvidence>,
-    derived: Option<DerivedFeatures>,
-    text_vector: Option<Vec<f32>>,
-    visual_vectors: Vec<(String, Vec<f32>)>,
+pub(crate) struct Candidate {
+    pub(crate) asset_id: String,
+    pub(crate) asset_class: AssetClass,
+    pub(crate) metadata: MetadataFields,
+    pub(crate) metadata_revision: u64,
+    pub(crate) version: VersionRow,
+    pub(crate) doc: LexicalDoc,
+    pub(crate) search_index_state: ProcessingState,
+    pub(crate) semantic: Option<analysis::SemanticEvidence>,
+    pub(crate) derived: Option<DerivedFeatures>,
+    pub(crate) text_vector: Option<Vec<f32>>,
+    pub(crate) visual_vectors: Vec<(String, Vec<f32>)>,
 }
 
 #[derive(PartialEq)]
-struct SearchProviders {
-    text: Option<analysis::ProviderIdentity>,
-    visual: Option<analysis::ProviderIdentity>,
-    semantic: Option<analysis::ProviderIdentity>,
-    ocr: Option<analysis::ProviderIdentity>,
-    rerank: bool,
+pub(crate) struct SearchProviders {
+    pub(crate) text: Option<analysis::ProviderIdentity>,
+    pub(crate) visual: Option<analysis::ProviderIdentity>,
+    pub(crate) semantic: Option<analysis::ProviderIdentity>,
+    pub(crate) ocr: Option<analysis::ProviderIdentity>,
+    pub(crate) rerank: bool,
 }
 
 impl SearchProviders {
-    fn load(conn: &Connection) -> Result<Self, ApiError> {
+    pub(crate) fn load(conn: &Connection) -> Result<Self, ApiError> {
         Ok(Self {
             text: analysis::effective_provider_identity(conn, TaskKind::TextEmbedding)?,
             visual: analysis::effective_provider_identity(conn, TaskKind::VisualEmbedding)?,
@@ -174,9 +174,9 @@ impl SearchProviders {
     }
 }
 
-type ActiveRevision = (String, String, u64);
+pub(crate) type ActiveRevision = (String, String, u64);
 
-fn active_revisions(conn: &Connection) -> Result<Vec<ActiveRevision>, ApiError> {
+pub(crate) fn active_revisions(conn: &Connection) -> Result<Vec<ActiveRevision>, ApiError> {
     let mut statement = db::map_db(
         "active asset revisions prepare",
         conn.prepare(
@@ -191,23 +191,23 @@ fn active_revisions(conn: &Connection) -> Result<Vec<ActiveRevision>, ApiError> 
     db::map_db("active asset revisions query", rows)
 }
 
-struct Snapshot {
-    candidates: Vec<Candidate>,
-    aliases: Vec<AliasGroup>,
-    normalizer: crate::metadata::TagNormalizer,
-    derived_paused: bool,
-    index_generation: u64,
-    total_active: u64,
-    lexical_indexed: u64,
-    semantic_indexed: u64,
-    semantic_partial: u64,
-    derived_features_indexed: u64,
-    text_vector_indexed: u64,
-    visual_vector_indexed: u64,
-    providers: SearchProviders,
-    revisions: Vec<ActiveRevision>,
-    text_provider_state: &'static str,
-    visual_provider_state: &'static str,
+pub(crate) struct Snapshot {
+    pub(crate) candidates: Vec<Candidate>,
+    pub(crate) aliases: Vec<AliasGroup>,
+    pub(crate) normalizer: crate::metadata::TagNormalizer,
+    pub(crate) derived_paused: bool,
+    pub(crate) index_generation: u64,
+    pub(crate) total_active: u64,
+    pub(crate) lexical_indexed: u64,
+    pub(crate) semantic_indexed: u64,
+    pub(crate) semantic_partial: u64,
+    pub(crate) derived_features_indexed: u64,
+    pub(crate) text_vector_indexed: u64,
+    pub(crate) visual_vector_indexed: u64,
+    pub(crate) providers: SearchProviders,
+    pub(crate) revisions: Vec<ActiveRevision>,
+    pub(crate) text_provider_state: &'static str,
+    pub(crate) visual_provider_state: &'static str,
 }
 
 struct IndexedSearchDoc {
@@ -412,7 +412,7 @@ fn load_candidate_derived(
     Ok(serde_json::from_value::<DerivedFeatures>(derived.clone()).ok())
 }
 
-fn load_current_vector(
+pub(crate) fn load_current_vector(
     conn: &Connection,
     task_kind: &str,
     asset_id: &str,
@@ -468,7 +468,7 @@ fn primary_filename(version: &VersionRow) -> String {
 }
 
 #[allow(clippy::type_complexity)]
-fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
+pub(crate) fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
     let aliases = load_alias_groups(conn)?;
     let derived_paused = derived::derived_paused_conn(conn)?;
     let index_generation = store::get_setting(conn, "index_generation")?
@@ -789,7 +789,7 @@ fn parse_mode_text(text: &str) -> Option<FrameStructureMode> {
     }
 }
 
-fn parse_filters(raw: &Value) -> Result<SearchFilters, ApiError> {
+pub(crate) fn parse_filters(raw: &Value) -> Result<SearchFilters, ApiError> {
     let Some(object) = raw.as_object() else {
         return Err(invalid(
             "filters must be an object",
@@ -1002,10 +1002,10 @@ fn match_sequence<'a>(
     })
 }
 
-struct FilterOutcome {
-    matched: bool,
-    matched_sequence: Option<String>,
-    reasons: Vec<HitReason>,
+pub(crate) struct FilterOutcome {
+    pub(crate) matched: bool,
+    pub(crate) matched_sequence: Option<String>,
+    pub(crate) reasons: Vec<HitReason>,
 }
 
 fn filter_reason(field: &str, detail: String) -> HitReason {
@@ -1016,7 +1016,7 @@ fn filter_reason(field: &str, detail: String) -> HitReason {
     }
 }
 
-fn evaluate_filters(
+pub(crate) fn evaluate_filters(
     candidate: &Candidate,
     filters: &SearchFilters,
     normalizer: &crate::metadata::TagNormalizer,
@@ -3063,11 +3063,11 @@ fn understand_query(
 // Request parsing
 // ---------------------------------------------------------------------------
 
-struct ParsedPreview {
-    kind: PreviewKind,
-    background: PreviewBackground,
-    inline: bool,
-    columns: Option<u32>,
+pub(crate) struct ParsedPreview {
+    pub(crate) kind: PreviewKind,
+    pub(crate) background: PreviewBackground,
+    pub(crate) inline: bool,
+    pub(crate) columns: Option<u32>,
 }
 
 struct ParsedSearch {
@@ -3079,7 +3079,7 @@ struct ParsedSearch {
     result_level: SearchResultLevel,
 }
 
-fn parse_preview_request(raw: &Value) -> Result<ParsedPreview, ApiError> {
+pub(crate) fn parse_preview_request(raw: &Value) -> Result<ParsedPreview, ApiError> {
     let Some(object) = raw.as_object() else {
         return Err(invalid(
             "preview must be an object",
@@ -3506,7 +3506,7 @@ fn decode_cursor(
 // Cards and previews
 // ---------------------------------------------------------------------------
 
-fn facts_for(candidate: &Candidate, matched_sequence: Option<&str>) -> SearchFacts {
+pub(crate) fn facts_for(candidate: &Candidate, matched_sequence: Option<&str>) -> SearchFacts {
     let facts = &candidate.version.technical_facts;
     let summary = &candidate.version.summary;
     let sequence = matched_sequence.and_then(|name| {
@@ -3567,12 +3567,12 @@ struct PendingPreviewIndex {
     content_sha256: String,
 }
 
-struct CardWork {
-    candidate_index: usize,
-    card: SearchCard,
+pub(crate) struct CardWork {
+    pub(crate) candidate_index: usize,
+    pub(crate) card: SearchCard,
 }
 
-fn push_unique(reasons: &mut Vec<String>, reason: &str) {
+pub(crate) fn push_unique(reasons: &mut Vec<String>, reason: &str) {
     if !reasons.iter().any(|existing| existing == reason) {
         reasons.push(reason.to_string());
     }
@@ -3624,12 +3624,12 @@ fn upsert_preview_index(
     Ok(())
 }
 
-struct PreviewApplyResult {
-    inline_requested: bool,
-    inline_omitted: bool,
+pub(crate) struct PreviewApplyResult {
+    pub(crate) inline_requested: bool,
+    pub(crate) inline_omitted: bool,
 }
 
-fn apply_search_previews(
+pub(crate) fn apply_search_previews(
     state: &CoreState,
     request: &ParsedPreview,
     cards: &mut [CardWork],
@@ -3905,26 +3905,26 @@ struct FilterMatch {
 }
 
 #[derive(Debug, Clone)]
-struct SequenceFrameInfo {
-    frame_key: String,
-    sequence: Option<String>,
-    order: usize,
-    frame_index: u32,
-    frame_label: u32,
-    time_ms: Option<f64>,
-    height: u32,
+pub(crate) struct SequenceFrameInfo {
+    pub(crate) frame_key: String,
+    pub(crate) sequence: Option<String>,
+    pub(crate) order: usize,
+    pub(crate) frame_index: u32,
+    pub(crate) frame_label: u32,
+    pub(crate) time_ms: Option<f64>,
+    pub(crate) height: u32,
 }
 
-struct ScoredAsset {
-    candidate_index: usize,
-    final_score: f64,
-    fused_score: f64,
-    evidence_score: f64,
-    lexical_score: i64,
-    vector_similarity: Option<f64>,
-    matched_sequence: Option<String>,
-    matched_frame_key: Option<String>,
-    reasons: Vec<HitReason>,
+pub(crate) struct ScoredAsset {
+    pub(crate) candidate_index: usize,
+    pub(crate) final_score: f64,
+    pub(crate) fused_score: f64,
+    pub(crate) evidence_score: f64,
+    pub(crate) lexical_score: i64,
+    pub(crate) vector_similarity: Option<f64>,
+    pub(crate) matched_sequence: Option<String>,
+    pub(crate) matched_frame_key: Option<String>,
+    pub(crate) reasons: Vec<HitReason>,
 }
 
 struct ScoredFrame {
@@ -3960,7 +3960,7 @@ impl ResultConfidence {
     }
 }
 
-fn hit_reason(
+pub(crate) fn hit_reason(
     kind: HitReasonKind,
     field: impl Into<String>,
     detail: impl Into<String>,
@@ -3986,7 +3986,7 @@ fn dedup_reasons(reasons: Vec<HitReason>) -> Vec<HitReason> {
     output
 }
 
-fn cosine_similarity(left: &[f32], right: &[f32]) -> Option<f64> {
+pub(crate) fn cosine_similarity(left: &[f32], right: &[f32]) -> Option<f64> {
     if left.len() != right.len() || left.is_empty() {
         return None;
     }
@@ -4007,7 +4007,7 @@ fn cosine_similarity(left: &[f32], right: &[f32]) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-fn near_duplicate(left: &Candidate, right: &Candidate) -> bool {
+pub(crate) fn near_duplicate(left: &Candidate, right: &Candidate) -> bool {
     if left.asset_class != right.asset_class
         || left.metadata != right.metadata
         || left.doc.ocr != right.doc.ocr
@@ -4093,7 +4093,7 @@ fn collapse_visual_duplicates(
     }
 }
 
-fn frame_lookup<'a>(version: &'a VersionRow, frame_key: &str) -> Option<&'a FrameView> {
+pub(crate) fn frame_lookup<'a>(version: &'a VersionRow, frame_key: &str) -> Option<&'a FrameView> {
     version
         .frame_map
         .frames
@@ -4101,14 +4101,17 @@ fn frame_lookup<'a>(version: &'a VersionRow, frame_key: &str) -> Option<&'a Fram
         .find(|frame| frame.key == frame_key)
 }
 
-fn sequence_by_name<'a>(version: &'a VersionRow, name: &str) -> Option<&'a SequenceView> {
+pub(crate) fn sequence_by_name<'a>(
+    version: &'a VersionRow,
+    name: &str,
+) -> Option<&'a SequenceView> {
     version
         .sequences
         .iter()
         .find(|sequence| sequence.name == name)
 }
 
-fn sequence_time_ms(sequence: &SequenceView, position: usize) -> Option<f64> {
+pub(crate) fn sequence_time_ms(sequence: &SequenceView, position: usize) -> Option<f64> {
     if let Some(fps) = sequence.fps {
         return (fps > 0.0).then(|| position as f64 * 1000.0 / fps);
     }
@@ -4141,7 +4144,7 @@ fn candidate_frame_key_set(
         .collect()
 }
 
-fn candidate_frames(
+pub(crate) fn candidate_frames(
     candidate: &Candidate,
     matched_sequence: Option<&str>,
 ) -> Vec<SequenceFrameInfo> {
@@ -4748,7 +4751,7 @@ fn build_understanding_notes(snapshot: &Snapshot, understanding: &Understanding)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_asset_card(
+pub(crate) fn build_asset_card(
     candidate: &Candidate,
     candidate_index: usize,
     matched_sequence: Option<String>,
@@ -4789,6 +4792,7 @@ fn build_asset_card(
         },
         preview_ref: None,
         inline_preview: None,
+        similar_reference: None,
     };
     CardWork {
         candidate_index,
@@ -4797,7 +4801,7 @@ fn build_asset_card(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_frame_card(
+pub(crate) fn build_frame_card(
     candidate: &Candidate,
     candidate_index: usize,
     frame: &SequenceFrameInfo,
@@ -4838,6 +4842,7 @@ fn build_frame_card(
         },
         preview_ref: None,
         inline_preview: None,
+        similar_reference: None,
     };
     CardWork {
         candidate_index,

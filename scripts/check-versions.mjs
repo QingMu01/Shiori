@@ -11,11 +11,11 @@ import { fileURLToPath } from "node:url";
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 export const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "..");
 
-const EXPECTED_TOOL_COUNT = 15;
+const EXPECTED_TOOL_COUNT = 19;
 const EXPECTED_TIER_COUNTS = {
-  read_only: 7,
-  metadata_write: 9,
-  full_content_write: 15,
+  read_only: 11,
+  metadata_write: 13,
+  full_content_write: 19,
 };
 
 function readText(root, relativePath, errors) {

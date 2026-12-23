@@ -27,3 +27,4 @@ windows-sys = { version = "0.59.0", features = [
 serde_json = "1.0.154"
 shiori-api = { path = "../shiori-api" }
 tempfile = "3.27.0"
+rusqlite = { version = "0.37.0", features = ["bundled"] }

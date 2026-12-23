@@ -93,6 +93,7 @@ pub fn enforce_batch_quota(
         | "assets.restore"
         | "assets.move"
         | "assets.export"
+        | "candidates.update_metadata"
         | "admin.retention.purge" => params.get("items").and_then(Value::as_array),
         "collections.update" => params.get("operations").and_then(Value::as_array),
         _ => None,

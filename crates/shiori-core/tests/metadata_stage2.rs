@@ -2675,7 +2675,12 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
              ALTER TABLE import_drafts DROP COLUMN source_kind;
              ALTER TABLE assets DROP COLUMN trashed_at_epoch;
              DELETE FROM settings WHERE key IN ('trash_retention_seconds', 'retention_updated_at');
-             DELETE FROM schema_migrations WHERE version IN (11, 12, 13, 14);",
+             DROP TABLE IF EXISTS candidate_items;
+             DROP TABLE IF EXISTS candidate_sets;
+             DROP TABLE IF EXISTS job_history;
+             ALTER TABLE jobs DROP COLUMN cancel_requested_at;
+             ALTER TABLE jobs DROP COLUMN cancel_reason;
+             DELETE FROM schema_migrations WHERE version IN (11, 12, 13, 14, 15);",
         )
         .expect("downgrade schema to v10");
     }
@@ -2690,7 +2695,7 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        14
+        15
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -2704,7 +2709,7 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v10-to-v14-")
+            .starts_with("migration-v10-to-v15-")
     );
 
     let policies = admin.admin_field_policy_list().expect("policies");
@@ -3176,7 +3181,12 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
         .expect("seed promotion");
         db.execute_batch(
             "DROP TABLE IF EXISTS tag_promotion_tags;
-             DELETE FROM schema_migrations WHERE version IN (13, 14);",
+             DROP TABLE IF EXISTS candidate_items;
+             DROP TABLE IF EXISTS candidate_sets;
+             DROP TABLE IF EXISTS job_history;
+             ALTER TABLE jobs DROP COLUMN cancel_requested_at;
+             ALTER TABLE jobs DROP COLUMN cancel_reason;
+             DELETE FROM schema_migrations WHERE version IN (13, 14, 15);",
         )
         .expect("downgrade schema to v12");
     }
@@ -3188,7 +3198,7 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
     let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        14
+        15
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -3203,7 +3213,7 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
         .to_string_lossy()
         .to_string();
     assert!(
-        backup_name.starts_with("migration-v12-to-v14-"),
+        backup_name.starts_with("migration-v12-to-v15-"),
         "{backup_name}"
     );
     {

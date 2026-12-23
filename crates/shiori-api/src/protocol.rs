@@ -71,6 +71,16 @@ pub const TRASH_RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
 pub const MIN_TRASH_RETENTION_SECONDS: u64 = 0;
 pub const MAX_TRASH_RETENTION_SECONDS: u64 = 365 * 24 * 60 * 60;
 
+/// Session candidate-set limits (contract §8.47).
+pub const MAX_CANDIDATE_SETS_PER_OWNER: u32 = 16;
+pub const MIN_CANDIDATE_CAPACITY: u32 = 1;
+pub const MAX_CANDIDATE_CAPACITY: u32 = 200;
+pub const DEFAULT_CANDIDATE_CAPACITY: u32 = 200;
+pub const MIN_CANDIDATE_TTL_SECONDS: u64 = 60;
+pub const MAX_CANDIDATE_TTL_SECONDS: u64 = 604800;
+pub const DEFAULT_CANDIDATE_TTL_SECONDS: u64 = 86400;
+pub const MAX_CANDIDATE_NAME_CHARS: usize = 120;
+
 /// Defaults and bounds for `admin.trash.list` (contract §8.45).
 pub const DEFAULT_TRASH_LIST_LIMIT: u32 = 50;
 pub const MAX_TRASH_LIST_LIMIT: u32 = 100;

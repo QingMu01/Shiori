@@ -85,6 +85,16 @@ export const CORE_METHODS = [
   "admin.maintenance.rebuild_index",
   "admin.jobs.diagnose",
   "admin.trash.list",
+  "session.capabilities",
+  "candidates.create",
+  "candidates.get",
+  "candidates.update",
+  "candidates.delete",
+  "candidates.list",
+  "candidates.preview",
+  "candidates.update_metadata",
+  "assets.find_similar",
+  "jobs.cancel",
 ] as const;
 
 export type CoreMethod = (typeof CORE_METHODS)[number];

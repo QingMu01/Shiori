@@ -97,12 +97,32 @@ impl MethodSpec {
 /// one place.
 pub fn method_spec(method: &str) -> Option<MethodSpec> {
     let spec = match method {
-        "server.info" | "session.info" | "session.open" | "events.read" | "assets.get"
-        | "assets.search" | "facets.list" | "previews.get" | "previews.read" | "content.read"
-        | "jobs.get" | "jobs.list" | "collections.list" | "analysis.coverage"
-        | "deliveries.list" | "deliveries.get" => {
-            MethodSpec::regular(CapabilityTier::ReadOnly, false)
+        "server.info"
+        | "session.info"
+        | "session.open"
+        | "session.capabilities"
+        | "events.read"
+        | "assets.get"
+        | "assets.search"
+        | "assets.find_similar"
+        | "facets.list"
+        | "previews.get"
+        | "previews.read"
+        | "content.read"
+        | "jobs.get"
+        | "jobs.list"
+        | "jobs.cancel"
+        | "collections.list"
+        | "analysis.coverage"
+        | "deliveries.list"
+        | "deliveries.get"
+        | "candidates.get"
+        | "candidates.list"
+        | "candidates.preview" => MethodSpec::regular(CapabilityTier::ReadOnly, false),
+        "candidates.create" | "candidates.update" | "candidates.delete" => {
+            MethodSpec::regular(CapabilityTier::ReadOnly, true)
         }
+        "candidates.update_metadata" => MethodSpec::regular(CapabilityTier::MetadataWrite, true),
         "assets.export" => MethodSpec::regular(CapabilityTier::ReadOnly, true),
         "assets.update_metadata"
         | "assets.revert_metadata"
@@ -182,6 +202,110 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
     };
     Some(spec)
 }
+
+/// Every method known to the capability matrix, used by `session.capabilities`
+/// to enumerate the methods available to the current session.
+pub const ALL_METHOD_NAMES: &[&str] = &[
+    "server.info",
+    "session.info",
+    "session.open",
+    "session.capabilities",
+    "events.read",
+    "assets.get",
+    "assets.search",
+    "assets.find_similar",
+    "facets.list",
+    "previews.get",
+    "previews.read",
+    "content.read",
+    "jobs.get",
+    "jobs.list",
+    "jobs.cancel",
+    "assets.update_metadata",
+    "assets.revert_metadata",
+    "assets.review_metadata",
+    "collections.list",
+    "collections.update",
+    "candidates.create",
+    "candidates.get",
+    "candidates.update",
+    "candidates.delete",
+    "candidates.list",
+    "candidates.preview",
+    "candidates.update_metadata",
+    "assets.import.plan",
+    "assets.import.commit",
+    "assets.replace_content",
+    "assets.trash",
+    "assets.restore",
+    "assets.restore_version",
+    "assets.set_frame_structure",
+    "assets.move",
+    "assets.frame_structure.detect",
+    "assets.export",
+    "deliveries.list",
+    "deliveries.get",
+    "assets.save_as",
+    "approval.request",
+    "admin.approval.policy.get",
+    "admin.approval.policy.set",
+    "admin.approval.list",
+    "admin.approval.get",
+    "admin.approval.decide",
+    "admin.approval.execute",
+    "admin.approval.revoke",
+    "admin.backup.create",
+    "admin.backup.verify",
+    "admin.backup.restore",
+    "admin.maintenance.rebuild_index",
+    "admin.jobs.diagnose",
+    "admin.upload_session.create",
+    "admin.upload_session.list",
+    "admin.upload_session.put",
+    "admin.upload_session.seal",
+    "admin.upload_session.cancel",
+    "admin.retention.get",
+    "admin.retention.set",
+    "admin.retention.purge",
+    "admin.trash.list",
+    "analysis.coverage",
+    "admin.analysis.provider.set",
+    "admin.analysis.provider.list",
+    "admin.analysis.provider.remove",
+    "admin.analysis.settings.get",
+    "admin.analysis.settings.set",
+    "admin.analysis.policy.get",
+    "admin.analysis.policy.list",
+    "admin.analysis.policy.set",
+    "admin.analysis.batch.preview",
+    "admin.analysis.batch.submit",
+    "admin.analysis.usage",
+    "admin.field_policy.get",
+    "admin.field_policy.list",
+    "admin.field_policy.set",
+    "admin.tag_promotion.get",
+    "admin.tag_promotion.set",
+    "admin.tag_promotion.list",
+    "admin.tag_promotion.revert",
+    "admin.controlled_terms.list",
+    "admin.controlled_terms.set",
+    "admin.audit.read",
+    "admin.maintenance.gc",
+    "admin.maintenance.pause_derived",
+    "admin.maintenance.resume_derived",
+    "admin.maintenance.pause_index",
+    "admin.maintenance.resume_index",
+    "admin.server.info",
+    "admin.shutdown",
+    "admin.session.issue",
+    "admin.session.list",
+    "admin.session.refresh",
+    "admin.session.set_tier",
+    "admin.session.revoke",
+    "admin.import_root.add",
+    "admin.import_root.list",
+    "admin.import_root.remove",
+];
 
 pub fn capability_error(
     required: CapabilityTier,

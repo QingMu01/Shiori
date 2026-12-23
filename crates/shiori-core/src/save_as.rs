@@ -1530,6 +1530,10 @@ fn build_save_as_files(
     let mut created_blob_count = 0u32;
     let mut total_bytes = 0u64;
     for (slot, spec) in frame_specs.iter().enumerate() {
+        if jobs::is_cancel_requested(state, &job.job_id) {
+            let _ = fs::remove_dir_all(save_as_derived_dir(state.library.root(), &job.job_id));
+            return Err(jobs::job_cancelled_error(&job.job_id));
+        }
         let source_file = find_source_file(
             &files,
             spec.source_frame.source_file,
@@ -1667,6 +1671,44 @@ fn finalize_save_as_failure(
     drop(conn);
     let _ = fs::remove_dir_all(save_as_derived_dir(state.library.root(), &job.job_id));
     Ok(())
+}
+
+/// Closes any pending save_as item as failed (`job_cancelled`) and returns a
+/// `SaveAsJobResult` summary only when the asset item already succeeded.
+pub(crate) fn finalize_cancelled_save_as_job_tx(
+    conn: &Connection,
+    job_id: &str,
+    now_text: &str,
+) -> Result<Option<Value>, ApiError> {
+    let cancel_error = jobs::job_failed_error(job_id, "job_cancelled");
+    jobs::fail_pending_items_quiet(conn, job_id, now_text, |_index, _payload| {
+        Ok(json!({ "ok": false, "error": cancel_error }))
+    })?;
+    let item: Option<(String, Option<String>)> = db::map_db(
+        "save_as cancel result read",
+        conn.query_row(
+            "SELECT status, result_json FROM job_items
+             WHERE job_id = ?1 AND item_index = 0",
+            params![job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional(),
+    )?;
+    let Some((status, result_json)) = item else {
+        return Ok(None);
+    };
+    if status != "succeeded" {
+        return Ok(None);
+    }
+    let Some(result_json) = result_json else {
+        return Ok(None);
+    };
+    let Ok(result) = serde_json::from_str::<SaveAsJobResult>(&result_json) else {
+        return Ok(None);
+    };
+    serde_json::to_value(JobResult::SaveAs(result))
+        .map(Some)
+        .map_err(|error| db::internal_error("job result encode", error))
 }
 
 fn insert_save_as_commit(
@@ -1962,6 +2004,10 @@ fn insert_save_as_commit(
 }
 
 fn run_save_as_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, ApiError> {
+    if jobs::is_cancel_requested(state, &job.job_id) {
+        let _ = fs::remove_dir_all(save_as_derived_dir(state.library.root(), &job.job_id));
+        return Err(jobs::job_cancelled_error(&job.job_id));
+    }
     let plan = parse_plan_payload(job)?;
     let _ = fs::remove_dir_all(save_as_derived_dir(state.library.root(), &job.job_id));
     let version = {
@@ -2002,6 +2048,9 @@ fn run_save_as_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, A
         }
     };
     let commit_result: Result<Option<SaveAsJobResult>, ApiError> = (|| {
+        if jobs::is_cancel_requested(state, &job.job_id) {
+            return Err(jobs::job_cancelled_error(&job.job_id));
+        }
         let mut conn = state.db.lock();
         let tx = db::map_db("transaction begin", conn.transaction())?;
         recheck_source_version(
@@ -2051,7 +2100,11 @@ fn run_save_as_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, A
 fn run_save_as_job(state: &CoreState, job: &ClaimedJob) -> Result<Value, ApiError> {
     match run_save_as_job_inner(state, job) {
         Ok(value) => Ok(value),
-        Err(error) if error.code == ErrorCode::Internal && job.attempts >= 3 => {
+        Err(error)
+            if error.code == ErrorCode::Internal
+                && job.attempts >= 3
+                && !jobs::is_cancel_requested(state, &job.job_id) =>
+        {
             finalize_save_as_failure(state, job, "internal", None)?;
             Ok(Value::Null)
         }

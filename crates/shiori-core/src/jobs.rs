@@ -10,12 +10,13 @@ use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use shiori_api::{
-    ApiError, DEFAULT_DIAGNOSE_LIMIT, DEFAULT_DIAGNOSE_STALE_AFTER_SECONDS, DiagnoseJobsParams,
-    ErrorCode, GetJobParams, JobDiagnoseFinding, JobDiagnoseItem, JobDiagnoseOutbox,
-    JobDiagnoseQueue, JobDiagnoseReconcile, JobDiagnoseResult, JobDiagnoseServer, JobKind,
-    JobOwner, JobOwnerKind, JobProgress, JobResult, JobStatus, JobSummary, JobView, JobsListParams,
-    JobsListResult, MAX_DIAGNOSE_LIMIT, MAX_DIAGNOSE_STALE_AFTER_SECONDS,
-    MIN_DIAGNOSE_STALE_AFTER_SECONDS,
+    ApiError, CancelJobParams, DEFAULT_DIAGNOSE_LIMIT, DEFAULT_DIAGNOSE_STALE_AFTER_SECONDS,
+    DiagnoseJobsParams, ErrorCode, GetJobParams, JobCancelOutcome, JobCancelResult,
+    JobDiagnoseFinding, JobDiagnoseItem, JobDiagnoseOutbox, JobDiagnoseQueue, JobDiagnoseReconcile,
+    JobDiagnoseResult, JobDiagnoseServer, JobHistoryEntry, JobKind, JobOwner, JobOwnerKind,
+    JobProgress, JobResult, JobStatus, JobSummary, JobView, JobsListParams, JobsListResult,
+    MAX_DIAGNOSE_LIMIT, MAX_DIAGNOSE_STALE_AFTER_SECONDS, MIN_DIAGNOSE_STALE_AFTER_SECONDS,
+    PublishedJobOutput,
 };
 
 use crate::db;
@@ -147,6 +148,58 @@ pub fn parse_status(status: &str) -> Option<JobStatus> {
     }
 }
 
+pub fn record_job_history(
+    conn: &Connection,
+    job_id: &str,
+    at: &str,
+    kind: &str,
+    detail: &Value,
+) -> Result<(), ApiError> {
+    let detail_json = serde_json::to_string(detail)
+        .map_err(|error| db::internal_error("job history detail encode", error))?;
+    db::map_db(
+        "job history insert",
+        conn.execute(
+            "INSERT INTO job_history(job_id, at, kind, detail_json) VALUES (?1, ?2, ?3, ?4)",
+            params![job_id, at, kind, detail_json],
+        ),
+    )?;
+    Ok(())
+}
+
+pub fn load_job_history(conn: &Connection, job_id: &str) -> Result<Vec<JobHistoryEntry>, ApiError> {
+    let mut statement = db::map_db(
+        "job history prepare",
+        conn.prepare(
+            "SELECT seq, at, kind, detail_json FROM job_history
+             WHERE job_id = ?1 ORDER BY seq ASC",
+        ),
+    )?;
+    let rows = statement
+        .query_map(params![job_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let rows = db::map_db("job history query", rows)?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for (seq, at, kind, detail_json) in rows {
+        let detail: Value = serde_json::from_str(&detail_json)
+            .unwrap_or_else(|_| Value::Object(Default::default()));
+        entries.push(JobHistoryEntry {
+            seq: seq.max(0) as u64,
+            at,
+            kind,
+            detail,
+        });
+    }
+    Ok(entries)
+}
+
 /// Persists a queued job and its pending items. Authority-mutating callers
 /// such as import commit invoke this inside their short transaction.
 pub fn insert_job(conn: &Connection, job: &NewJob, items: &[JobItemInput]) -> Result<(), ApiError> {
@@ -198,7 +251,15 @@ pub fn insert_job(conn: &Connection, job: &NewJob, items: &[JobItemInput]) -> Re
             ),
         )?;
     }
-    internal_event(conn, &job.job_id, "queued", 0, total, &job.created_at)
+    internal_event(conn, &job.job_id, "queued", 0, total, &job.created_at)?;
+    record_job_history(
+        conn,
+        &job.job_id,
+        &job.created_at,
+        "queued",
+        &serde_json::json!({ "total": total }),
+    )?;
+    Ok(())
 }
 
 fn internal_event(
@@ -445,17 +506,69 @@ pub fn finish_job(
         total.max(0) as u32,
         now_text,
     )?;
+    let mut history_detail = serde_json::json!({
+        "status": status_as_str(final_status),
+        "completed": completed.max(0),
+        "total": total.max(0),
+    });
+    if let Some(error) = error
+        && let Some(object) = history_detail.as_object_mut()
+    {
+        object.insert(
+            "error_code".to_string(),
+            Value::String(error.code.as_str().to_string()),
+        );
+        if let Some(reason) = error.details.get("reason").and_then(Value::as_str) {
+            object.insert("reason".to_string(), Value::String(reason.to_string()));
+        }
+    }
+    record_job_history(
+        conn,
+        job_id,
+        now_text,
+        status_as_str(final_status),
+        &history_detail,
+    )?;
     Ok(())
 }
 
 pub fn recover_interrupted(conn: &Connection, now_text: &str) -> Result<usize, ApiError> {
-    db::map_db(
-        "job recovery",
-        conn.execute(
-            "UPDATE jobs SET status = 'queued', updated_at = ?1 WHERE status = 'running'",
-            params![now_text],
-        ),
-    )
+    let running: Vec<(String, i64)> = {
+        let mut statement = db::map_db(
+            "job recovery prepare",
+            conn.prepare(
+                "SELECT job_id, attempts FROM jobs WHERE status = 'running' ORDER BY job_id ASC",
+            ),
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        db::map_db("job recovery query", rows)?
+    };
+    for (job_id, attempts) in &running {
+        db::map_db(
+            "job recovery",
+            conn.execute(
+                "UPDATE jobs SET status = 'queued', updated_at = ?1
+                 WHERE job_id = ?2 AND status = 'running'",
+                params![now_text, job_id],
+            ),
+        )?;
+        record_job_history(
+            conn,
+            job_id,
+            now_text,
+            "retry",
+            &serde_json::json!({
+                "attempt": (*attempts).max(0),
+                "error_code": ErrorCode::Internal.as_str(),
+                "reason": "interrupted",
+            }),
+        )?;
+    }
+    Ok(running.len())
 }
 
 pub fn queued_jobs(conn: &Connection) -> Result<Vec<(String, String)>, ApiError> {
@@ -537,6 +650,13 @@ pub fn claim_job_in_tx(
         total.max(0) as u32,
         now_text,
     )?;
+    record_job_history(
+        conn,
+        job_id,
+        now_text,
+        "started",
+        &serde_json::json!({ "attempt": attempts.max(0) }),
+    )?;
     Ok(Some(ClaimedJob {
         job_id: job_id.to_string(),
         kind,
@@ -616,6 +736,17 @@ pub fn requeue_or_fail(
             completed.max(0) as u32,
             total.max(0) as u32,
             now_text,
+        )?;
+        record_job_history(
+            conn,
+            job_id,
+            now_text,
+            "retry",
+            &serde_json::json!({
+                "attempt": attempts,
+                "error_code": error.code.as_str(),
+                "reason": error.details.get("reason").cloned().unwrap_or(Value::Null),
+            }),
         )?;
         Ok(JobStatus::Queued)
     } else {
@@ -968,12 +1099,15 @@ pub fn load_job_view(conn: &Connection, job_id: &str) -> Result<Option<JobView>,
         String,
         Option<String>,
         Option<String>,
+        Option<String>,
+        Option<String>,
     )> = db::map_db(
         "job view read",
         conn.query_row(
             "SELECT job_id, kind, status, owner_kind, owner_session_id, library_visible,
                     progress_completed, progress_total, result_json, error_json,
-                    attempts, created_at, started_at, finished_at
+                    attempts, created_at, started_at, finished_at,
+                    cancel_requested_at, cancel_reason
              FROM jobs WHERE job_id = ?1",
             params![job_id],
             |row| {
@@ -992,6 +1126,8 @@ pub fn load_job_view(conn: &Connection, job_id: &str) -> Result<Option<JobView>,
                     row.get(11)?,
                     row.get(12)?,
                     row.get(13)?,
+                    row.get(14)?,
+                    row.get(15)?,
                 ))
             },
         )
@@ -1012,6 +1148,8 @@ pub fn load_job_view(conn: &Connection, job_id: &str) -> Result<Option<JobView>,
         created_at,
         started_at,
         finished_at,
+        cancel_requested_at,
+        cancel_reason,
     )) = row
     else {
         return Ok(None);
@@ -1041,6 +1179,7 @@ pub fn load_job_view(conn: &Connection, job_id: &str) -> Result<Option<JobView>,
         ),
         None => None,
     };
+    let history = load_job_history(conn, &job_id)?;
     Ok(Some(JobView {
         job_id,
         kind,
@@ -1060,6 +1199,9 @@ pub fn load_job_view(conn: &Connection, job_id: &str) -> Result<Option<JobView>,
             session_id: owner_session_id,
         },
         library_visible: library_visible != 0,
+        cancel_requested_at,
+        cancel_reason,
+        history,
     }))
 }
 
@@ -1133,6 +1275,553 @@ pub fn pending_job_items(
         ));
     }
     Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// Cancellation support (contract §8.50)
+// ---------------------------------------------------------------------------
+
+/// Marks all pending job items failed with caller-provided results and
+/// refreshes progress without emitting a separate job event; cancellation
+/// callers record the single terminal event and history themselves.
+pub fn fail_pending_items_quiet<F>(
+    conn: &Connection,
+    job_id: &str,
+    now_text: &str,
+    mut build_result: F,
+) -> Result<u32, ApiError>
+where
+    F: FnMut(u32, &Value) -> Result<Value, ApiError>,
+{
+    let pending = pending_job_items(conn, job_id)?;
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    for (index, payload, _) in &pending {
+        let value = build_result(*index, payload)?;
+        let result_json = serde_json::to_string(&value)
+            .map_err(|error| db::internal_error("job item result encode", error))?;
+        db::map_db(
+            "job item cancel fail",
+            conn.execute(
+                "UPDATE job_items
+                 SET status = 'failed', result_json = ?1, updated_at = ?2
+                 WHERE job_id = ?3 AND item_index = ?4 AND status = 'pending'",
+                params![result_json, now_text, job_id, *index as i64],
+            ),
+        )?;
+    }
+    let completed: i64 = db::map_db(
+        "job cancel progress read",
+        conn.query_row(
+            "SELECT COUNT(*) FROM job_items WHERE job_id = ?1 AND status != 'pending'",
+            params![job_id],
+            |row| row.get(0),
+        ),
+    )?;
+    db::map_db(
+        "job cancel progress update",
+        conn.execute(
+            "UPDATE jobs SET progress_completed = ?1, updated_at = ?2 WHERE job_id = ?3",
+            params![completed.max(0), now_text, job_id],
+        ),
+    )?;
+    Ok(pending.len() as u32)
+}
+
+pub fn job_cancelled_error(job_id: &str) -> ApiError {
+    ApiError::new(ErrorCode::Internal, "job cancelled")
+        .with_detail("reason", "job_cancelled")
+        .with_detail("job_id", job_id)
+}
+
+pub fn is_cancel_requested_in_tx(conn: &Connection, job_id: &str) -> Result<bool, ApiError> {
+    let requested: Option<Option<String>> = db::map_db(
+        "job cancel state read",
+        conn.query_row(
+            "SELECT cancel_requested_at FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |row| row.get(0),
+        )
+        .optional(),
+    )?;
+    Ok(requested.flatten().is_some())
+}
+
+pub fn is_cancel_requested(state: &CoreState, job_id: &str) -> bool {
+    let conn = state.db.lock();
+    is_cancel_requested_in_tx(&conn, job_id).unwrap_or(false)
+}
+
+pub fn check_cancelled(state: &CoreState, job_id: &str) -> Result<(), ApiError> {
+    if is_cancel_requested(state, job_id) {
+        Err(job_cancelled_error(job_id))
+    } else {
+        Ok(())
+    }
+}
+
+/// Marks every queued analysis unit bound to `job_id` as skipped so the
+/// scheduler never dispatches it after cancellation. Running calls are left
+/// alone and settle normally.
+pub fn cancel_queued_analysis_units(
+    conn: &Connection,
+    job_id: &str,
+    now_text: &str,
+) -> Result<u64, ApiError> {
+    let error_json = serde_json::to_string(&serde_json::json!({
+        "reason": "job_cancelled",
+        "message": "job cancelled",
+    }))
+    .map_err(|error| db::internal_error("analysis cancel error encode", error))?;
+    let changed = db::map_db(
+        "analysis units cancel",
+        conn.execute(
+            "UPDATE analysis_units
+             SET status = 'skipped', wait_reason = NULL, error_json = ?1,
+                 finished_at = ?2, updated_at = ?2
+             WHERE job_id = ?3 AND status = 'queued'",
+            params![error_json, now_text, job_id],
+        ),
+    )?;
+    Ok(changed as u64)
+}
+
+/// Transitions a non-terminal job to `cancelled`. Terminal jobs are left
+/// untouched so published outputs are never discarded.
+pub fn mark_job_cancelled(
+    conn: &Connection,
+    job_id: &str,
+    result: Option<&Value>,
+    now_text: &str,
+) -> Result<bool, ApiError> {
+    let row: Option<(String, i64, i64, Option<String>)> = db::map_db(
+        "job cancel finalize read",
+        conn.query_row(
+            "SELECT status, progress_completed, progress_total, cancel_reason
+             FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional(),
+    )?;
+    let Some((status_text, completed, total, cancel_reason)) = row else {
+        return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+    };
+    let Some(status) = parse_status(&status_text) else {
+        return Err(ApiError::new(ErrorCode::Internal, "invalid job status"));
+    };
+    if status.is_terminal() {
+        return Ok(false);
+    }
+    let result_json = match result {
+        Some(value) => Some(
+            serde_json::to_string(value)
+                .map_err(|error| db::internal_error("job result encode", error))?,
+        ),
+        None => None,
+    };
+    db::map_db(
+        "job cancel finalize",
+        conn.execute(
+            "UPDATE jobs
+             SET status = 'cancelled', result_json = COALESCE(?1, result_json),
+                 error_json = NULL, finished_at = ?2, updated_at = ?2
+             WHERE job_id = ?3
+               AND status NOT IN ('succeeded', 'partial', 'failed', 'cancelled')",
+            params![result_json, now_text, job_id],
+        ),
+    )?;
+    internal_event(
+        conn,
+        job_id,
+        "cancelled",
+        completed.max(0) as u32,
+        total.max(0) as u32,
+        now_text,
+    )?;
+    let mut detail = serde_json::Map::new();
+    if let Some(reason) = cancel_reason {
+        detail.insert("reason".to_string(), Value::String(reason));
+    }
+    record_job_history(conn, job_id, now_text, "cancelled", &Value::Object(detail))?;
+    Ok(true)
+}
+
+fn published_outputs_from_result(
+    job_id: &str,
+    result: Option<&JobResult>,
+) -> Vec<PublishedJobOutput> {
+    match result {
+        Some(JobResult::ExportAssets(export)) => {
+            if export.aborted {
+                Vec::new()
+            } else {
+                vec![PublishedJobOutput {
+                    kind: "delivery".to_string(),
+                    id: export.delivery_id.clone(),
+                    status: "delivered".to_string(),
+                    summary: format!(
+                        "target_path={}; outputs={}; manifest_sha256={}",
+                        export.target_path, export.success_count, export.manifest_sha256
+                    ),
+                }]
+            }
+        }
+        Some(JobResult::SaveAs(save)) => vec![PublishedJobOutput {
+            kind: "asset".to_string(),
+            id: save.asset_id.clone(),
+            status: "created".to_string(),
+            summary: format!(
+                "version_id={}; source_asset_id={}; frames={}",
+                save.version_id, save.source_asset_id, save.frame_count
+            ),
+        }],
+        Some(JobResult::ImportCommit(import)) => import
+            .items
+            .iter()
+            .filter(|item| item.ok && item.asset_id.is_some())
+            .map(|item| PublishedJobOutput {
+                kind: "asset".to_string(),
+                id: item.asset_id.clone().unwrap_or_default(),
+                status: "imported".to_string(),
+                summary: format!("source={}; index={}", item.source, item.index),
+            })
+            .collect(),
+        Some(JobResult::AnalysisBatch(analysis)) => vec![PublishedJobOutput {
+            kind: "analysis_results".to_string(),
+            id: job_id.to_string(),
+            status: "completed".to_string(),
+            summary: format!(
+                "task_kind={}; succeeded={}; failed={}; total={}",
+                analysis.task_kind.as_str(),
+                analysis.counts.succeeded,
+                analysis.counts.failed,
+                analysis.counts.total
+            ),
+        }],
+        None => Vec::new(),
+    }
+}
+
+pub(crate) fn cancel(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+) -> (Result<Value, ApiError>, bool) {
+    (cancel_inner(state, auth, values), false)
+}
+
+fn cancel_visibility_error() -> ApiError {
+    ApiError::new(ErrorCode::OutOfScope, "job is not owned by this session")
+        .with_detail("reason", "job_not_owned")
+}
+
+#[allow(clippy::type_complexity)]
+fn cancel_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Value, ApiError> {
+    params::check_known_keys(values, &["job_id", "reason"], "jobs.cancel params")?;
+    let parsed: CancelJobParams = params::deserialize(values)?;
+    if parsed.job_id.is_empty() {
+        return Err(params::invalid_params("job_id must not be empty")
+            .with_detail("field", "job_id")
+            .with_detail("reason", "invalid_value"));
+    }
+    if let Some(reason) = &parsed.reason
+        && reason.chars().count() > 512
+    {
+        return Err(
+            params::invalid_params("reason must be at most 512 characters")
+                .with_detail("field", "reason")
+                .with_detail("reason", "too_long"),
+        );
+    }
+    let now_text = now_rfc3339();
+    let mut conn = state.db.lock();
+    let row: Option<(
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = db::map_db(
+        "job cancel lookup",
+        conn.query_row(
+            "SELECT kind, status, owner_kind, owner_session_id, library_visible,
+                    result_json, cancel_requested_at, cancel_reason
+             FROM jobs WHERE job_id = ?1",
+            params![parsed.job_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )
+        .optional(),
+    )?;
+    let Some((
+        kind_text,
+        status_text,
+        owner_kind,
+        owner_session_id,
+        library_visible,
+        result_json,
+        existing_requested,
+        existing_reason,
+    )) = row
+    else {
+        return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+    };
+    if !auth.is_admin() {
+        let own = match auth.session() {
+            Some(session) => {
+                owner_kind == "session"
+                    && owner_session_id.as_deref() == Some(session.session_id.as_str())
+            }
+            None => false,
+        };
+        if !own {
+            if library_visible != 0 {
+                return Err(cancel_visibility_error());
+            }
+            return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+        }
+    }
+    let Some(kind) = parse_kind(&kind_text) else {
+        return Err(ApiError::new(ErrorCode::Internal, "unsupported job kind"));
+    };
+    let Some(previous_status) = parse_status(&status_text) else {
+        return Err(ApiError::new(ErrorCode::Internal, "invalid job status"));
+    };
+    let parsed_result: Option<JobResult> = match result_json {
+        Some(text) => Some(
+            serde_json::from_str::<JobResult>(&text)
+                .map_err(|error| db::internal_error("job result decode", error))?,
+        ),
+        None => None,
+    };
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let (status, outcome, cancelled, reason_out, message) = match previous_status {
+        JobStatus::Queued => {
+            let changed = db::map_db(
+                "job cancel queued",
+                tx.execute(
+                    "UPDATE jobs
+                     SET status = 'cancelled', finished_at = ?1, updated_at = ?1,
+                         cancel_reason = COALESCE(?2, cancel_reason)
+                     WHERE job_id = ?3 AND status = 'queued'",
+                    params![now_text, parsed.reason, parsed.job_id],
+                ),
+            )?;
+            if changed > 0 {
+                cancel_queued_analysis_units(&tx, &parsed.job_id, &now_text)?;
+                if kind == JobKind::ExportAssets {
+                    let cancel_error = job_failed_error(&parsed.job_id, "job_cancelled");
+                    let error_json = serde_json::to_string(&cancel_error)
+                        .map_err(|error| db::internal_error("job error encode", error))?;
+                    db::map_db(
+                        "job cancel delivery update",
+                        tx.execute(
+                            "UPDATE export_deliveries
+                             SET status = 'failed', failed_at = ?1, error_json = ?2,
+                                 manifest_schema = NULL, manifest_sha256 = NULL,
+                                 manifest_size_bytes = NULL, manifest_json = NULL,
+                                 output_count = 0, total_bytes = 0,
+                                 started_at = COALESCE(started_at, ?1)
+                             WHERE job_id = ?3 AND status IN ('queued', 'running')",
+                            params![now_text, error_json, parsed.job_id],
+                        ),
+                    )?;
+                    db::map_db(
+                        "job cancel delivery items update",
+                        tx.execute(
+                            "UPDATE export_delivery_items
+                             SET status = 'failed', output_count = 0, output_bytes = 0,
+                                 error_json = ?1
+                             WHERE delivery_id IN (
+                                 SELECT delivery_id FROM export_deliveries WHERE job_id = ?2
+                             )",
+                            params![error_json, parsed.job_id],
+                        ),
+                    )?;
+                }
+                let queued_result: Option<Value> = match kind {
+                    JobKind::ImportCommit => Some(crate::import::finalize_cancelled_import_job_tx(
+                        &tx,
+                        &parsed.job_id,
+                        &now_text,
+                    )?),
+                    JobKind::SaveAs => crate::save_as::finalize_cancelled_save_as_job_tx(
+                        &tx,
+                        &parsed.job_id,
+                        &now_text,
+                    )?,
+                    JobKind::AnalysisBatch => {
+                        Some(crate::analysis::finalize_cancelled_analysis_job_tx(
+                            &tx,
+                            &parsed.job_id,
+                            &now_text,
+                        )?)
+                    }
+                    JobKind::ExportAssets => {
+                        let cancel_error = job_failed_error(&parsed.job_id, "job_cancelled");
+                        fail_pending_items_quiet(
+                            &tx,
+                            &parsed.job_id,
+                            &now_text,
+                            |_index, _payload| {
+                                serde_json::to_value(&cancel_error)
+                                    .map_err(|error| db::internal_error("job item encode", error))
+                            },
+                        )?;
+                        None
+                    }
+                    JobKind::Unknown => None,
+                };
+                if let Some(result_value) = &queued_result {
+                    let result_json = serde_json::to_string(result_value)
+                        .map_err(|error| db::internal_error("job result encode", error))?;
+                    db::map_db(
+                        "job cancel result update",
+                        tx.execute(
+                            "UPDATE jobs SET result_json = ?1 WHERE job_id = ?2",
+                            params![result_json, parsed.job_id],
+                        ),
+                    )?;
+                }
+                let (completed, total): (i64, i64) = db::map_db(
+                    "job cancel progress read",
+                    tx.query_row(
+                        "SELECT progress_completed, progress_total FROM jobs WHERE job_id = ?1",
+                        params![parsed.job_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    ),
+                )?;
+                internal_event(
+                    &tx,
+                    &parsed.job_id,
+                    "cancelled",
+                    completed.max(0) as u32,
+                    total.max(0) as u32,
+                    &now_text,
+                )?;
+                let mut detail = serde_json::Map::new();
+                if let Some(reason) = &parsed.reason {
+                    detail.insert("reason".to_string(), Value::String(reason.clone()));
+                }
+                detail.insert(
+                    "previous_status".to_string(),
+                    Value::String("queued".to_string()),
+                );
+                record_job_history(
+                    &tx,
+                    &parsed.job_id,
+                    &now_text,
+                    "cancelled",
+                    &Value::Object(detail),
+                )?;
+            }
+            (
+                JobStatus::Cancelled,
+                JobCancelOutcome::Cancelled,
+                true,
+                parsed.reason.clone(),
+                "job cancelled".to_string(),
+            )
+        }
+        JobStatus::Running => {
+            if existing_requested.is_none() {
+                db::map_db(
+                    "job cancel request",
+                    tx.execute(
+                        "UPDATE jobs
+                         SET cancel_requested_at = ?1, cancel_reason = ?2, updated_at = ?1
+                         WHERE job_id = ?3 AND status = 'running'",
+                        params![now_text, parsed.reason, parsed.job_id],
+                    ),
+                )?;
+                cancel_queued_analysis_units(&tx, &parsed.job_id, &now_text)?;
+                let pending_items: i64 = db::map_db(
+                    "job cancel pending items",
+                    tx.query_row(
+                        "SELECT COUNT(*) FROM job_items WHERE job_id = ?1 AND status = 'pending'",
+                        params![parsed.job_id],
+                        |row| row.get(0),
+                    ),
+                )?;
+                record_job_history(
+                    &tx,
+                    &parsed.job_id,
+                    &now_text,
+                    "cancel_requested",
+                    &serde_json::json!({
+                        "reason": parsed.reason,
+                        "pending_items": pending_items.max(0),
+                    }),
+                )?;
+            }
+            (
+                previous_status,
+                JobCancelOutcome::CancelRequested,
+                false,
+                Some(
+                    parsed
+                        .reason
+                        .clone()
+                        .or(existing_reason)
+                        .unwrap_or_default(),
+                )
+                .filter(|value| !value.is_empty()),
+                "cancellation requested; in-flight work will settle and the job ends cancelled"
+                    .to_string(),
+            )
+        }
+        JobStatus::Cancelled => (
+            previous_status,
+            JobCancelOutcome::AlreadyCancelled,
+            true,
+            existing_reason,
+            "job was already cancelled".to_string(),
+        ),
+        JobStatus::Succeeded | JobStatus::Partial | JobStatus::Failed => (
+            previous_status,
+            JobCancelOutcome::AlreadyTerminal,
+            false,
+            None,
+            "job is already finished; published outputs are preserved".to_string(),
+        ),
+    };
+    let published_outputs = if matches!(
+        outcome,
+        JobCancelOutcome::AlreadyTerminal | JobCancelOutcome::AlreadyCancelled
+    ) {
+        published_outputs_from_result(&parsed.job_id, parsed_result.as_ref())
+    } else {
+        Vec::new()
+    };
+    db::map_db("transaction commit", tx.commit())?;
+    drop(conn);
+    let result = JobCancelResult {
+        job_id: parsed.job_id,
+        kind,
+        previous_status,
+        status,
+        cancel_outcome: outcome,
+        cancelled,
+        reason: reason_out,
+        published_outputs,
+        message,
+    };
+    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
 }
 
 // ---------------------------------------------------------------------------

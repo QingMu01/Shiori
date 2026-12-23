@@ -190,7 +190,7 @@ fn content_tool_visibility_hidden_calls_and_unknown_tool() {
         CapabilityTier::FullContentWrite,
     );
 
-    for (session, expected_count) in [(&ro, 7usize), (&mw, 9), (&fw, 15)] {
+    for (session, expected_count) in [(&ro, 11usize), (&mw, 13), (&fw, 19)] {
         let mut client = McpClient::start(&fixture.runtime, &session.token);
         client.initialize_and_notify();
         let response = client.request("tools/list", json!({}));
@@ -201,7 +201,7 @@ fn content_tool_visibility_hidden_calls_and_unknown_tool() {
             let present = tools.iter().any(|tool| tool["name"] == json!(name));
             assert_eq!(
                 present,
-                expected_count == 15,
+                expected_count == 19,
                 "tool {name} presence for {expected_count} tools"
             );
         }

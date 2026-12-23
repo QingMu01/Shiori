@@ -243,6 +243,70 @@ impl ApiClient {
         self.call("session.info", &EmptyParams {})
     }
 
+    pub fn session_capabilities(&mut self) -> Result<SessionCapabilities, ClientError> {
+        self.call("session.capabilities", &EmptyParams {})
+    }
+
+    pub fn candidates_create(
+        &mut self,
+        params: &CandidatesCreateParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<CandidateSetView, ClientError> {
+        self.call_with_key("candidates.create", params, idempotency_key)
+    }
+
+    pub fn candidates_get(
+        &mut self,
+        params: &CandidatesGetParams,
+    ) -> Result<CandidateSetView, ClientError> {
+        self.call("candidates.get", params)
+    }
+
+    pub fn candidates_update(
+        &mut self,
+        params: &CandidatesUpdateParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<CandidateSetView, ClientError> {
+        self.call_with_key("candidates.update", params, idempotency_key)
+    }
+
+    pub fn candidates_delete(
+        &mut self,
+        params: &CandidatesDeleteParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<CandidateDeleteResult, ClientError> {
+        self.call_with_key("candidates.delete", params, idempotency_key)
+    }
+
+    pub fn candidates_list(
+        &mut self,
+        params: &CandidatesListParams,
+    ) -> Result<CandidateSetListResult, ClientError> {
+        self.call("candidates.list", params)
+    }
+
+    pub fn candidates_preview(
+        &mut self,
+        params: &CandidatesPreviewParams,
+    ) -> Result<CandidatesPreviewResult, ClientError> {
+        self.call("candidates.preview", params)
+    }
+
+    pub fn candidates_update_metadata(
+        &mut self,
+        params: &CandidatesUpdateMetadataParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<CandidateUpdateMetadataResult, ClientError> {
+        self.call_with_key("candidates.update_metadata", params, idempotency_key)
+    }
+
+    pub fn assets_find_similar(
+        &mut self,
+        params: &FindSimilarParams,
+    ) -> Result<FindSimilarResult, ClientError> {
+        self.call("assets.find_similar", params)
+    }
+
     pub fn admin_server_info(&mut self) -> Result<AdminServerInfo, ClientError> {
         self.call("admin.server.info", &EmptyParams {})
     }
@@ -597,6 +661,13 @@ impl ApiClient {
 
     pub fn jobs_get(&mut self, params: &GetJobParams) -> Result<JobView, ClientError> {
         self.call("jobs.get", params)
+    }
+
+    pub fn jobs_cancel(
+        &mut self,
+        params: &CancelJobParams,
+    ) -> Result<JobCancelResult, ClientError> {
+        self.call("jobs.cancel", params)
     }
 
     pub fn jobs_list(&mut self, params: &JobsListParams) -> Result<JobsListResult, ClientError> {

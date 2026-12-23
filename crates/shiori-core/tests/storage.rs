@@ -3876,7 +3876,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
 
     let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
     let info = admin.server_info().expect("server info after migration");
-    assert_eq!(info.library_schema_version, 14);
+    assert_eq!(info.library_schema_version, 15);
     assert_eq!(info.library_id, library_id);
     assert_eq!(info.index_generation, 7);
     assert!(info.derived_paused);
@@ -3897,7 +3897,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v1-to-v14-")
+            .starts_with("migration-v1-to-v15-")
     );
     let backup_meta: Value = serde_json::from_slice(
         &fs::read(backup_dir.join("library.json")).expect("backup library.json"),
@@ -3919,7 +3919,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
 
     let meta: Value =
         serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
-    assert_eq!(meta["schema_version"], json!(14));
+    assert_eq!(meta["schema_version"], json!(15));
 
     let mut data_client = ApiClient::connect_data(&runtime, &token).expect("connect legacy token");
     let who = data_client.session_info().expect("legacy session info");
@@ -3948,7 +3948,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(schema_version, 14);
+        assert_eq!(schema_version, 15);
     }
     proc.stop();
 
@@ -3959,7 +3959,7 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        14
+        15
     );
     let backup_count = fs::read_dir(&backups_root)
         .unwrap()
@@ -4089,7 +4089,7 @@ fn failed_migration_rolls_back_all_pending_steps_and_keeps_v1_library() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v1-to-v14-")
+            .starts_with("migration-v1-to-v15-")
     );
     let backup_db =
         Connection::open(backup_dirs[0].join("catalog.db")).expect("open backup catalog.db");
@@ -4110,7 +4110,7 @@ fn fresh_library_does_not_create_migration_backup() {
             .server_info()
             .expect("fresh library info")
             .library_schema_version,
-        14
+        15
     );
     proc.stop();
     assert!(
@@ -5164,11 +5164,17 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
              ALTER TABLE import_drafts DROP COLUMN upload_id;
              ALTER TABLE import_drafts DROP COLUMN source_kind;
              ALTER TABLE assets DROP COLUMN trashed_at_epoch;
-             DELETE FROM settings WHERE key IN ('trash_retention_seconds', 'retention_updated_at');",
+             DELETE FROM settings WHERE key IN ('trash_retention_seconds', 'retention_updated_at');
+             DROP TABLE IF EXISTS candidate_items;
+             DROP TABLE IF EXISTS candidate_sets;
+             DROP TABLE IF EXISTS job_history;
+             ALTER TABLE jobs DROP COLUMN cancel_requested_at;
+             ALTER TABLE jobs DROP COLUMN cancel_reason;
+",
         )
         .expect("drop v12 schema additions");
         db.execute(
-            "DELETE FROM schema_migrations WHERE version IN (7, 8, 9, 10, 11, 12, 13, 14)",
+            "DELETE FROM schema_migrations WHERE version IN (7, 8, 9, 10, 11, 12, 13, 14, 15)",
             [],
         )
         .expect("downgrade schema marker");
@@ -5184,7 +5190,7 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        14
+        15
     );
     let backups: Vec<PathBuf> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -5198,7 +5204,7 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v6-to-v14-")
+            .starts_with("migration-v6-to-v15-")
     );
 
     let asset = admin
@@ -5347,8 +5353,14 @@ fn downgrade_library_to_v9(library: &Path) {
              ALTER TABLE import_drafts DROP COLUMN source_kind;
              ALTER TABLE assets DROP COLUMN trashed_at_epoch;
              DELETE FROM settings WHERE key IN ('trash_retention_seconds', 'retention_updated_at');
+             DROP TABLE IF EXISTS candidate_items;
+             DROP TABLE IF EXISTS candidate_sets;
+             DROP TABLE IF EXISTS job_history;
+             ALTER TABLE jobs DROP COLUMN cancel_requested_at;
+             ALTER TABLE jobs DROP COLUMN cancel_reason;
+
              INSERT OR REPLACE INTO settings(key, value) VALUES ('search_documents_reconcile', 'false');
-             DELETE FROM schema_migrations WHERE version IN (10, 11, 12, 13, 14);",
+             DELETE FROM schema_migrations WHERE version IN (10, 11, 12, 13, 14, 15);",
         )
         .expect("downgrade schema to v9");
     }
@@ -5403,7 +5415,7 @@ fn schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        14
+        15
     );
     let backups: Vec<PathBuf> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -5418,7 +5430,7 @@ fn schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup() {
         .to_string_lossy()
         .to_string();
     assert!(
-        backup_name.starts_with("migration-v9-to-v14-"),
+        backup_name.starts_with("migration-v9-to-v15-"),
         "unexpected backup name {backup_name}"
     );
     let backup_meta: Value = serde_json::from_slice(
@@ -5453,7 +5465,7 @@ fn schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup() {
     }
     let meta: Value =
         serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
-    assert_eq!(meta["schema_version"], json!(14));
+    assert_eq!(meta["schema_version"], json!(15));
 
     let db = open_db(&library);
     let schema_version: i64 = db
@@ -5461,7 +5473,7 @@ fn schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(schema_version, 14);
+    assert_eq!(schema_version, 15);
     let ocr_policy: (i64, String, i64) = db
         .query_row(
             "SELECT enabled, trigger, outbound_authorized
@@ -5617,7 +5629,7 @@ fn failed_schema_v9_to_v10_migration_rolls_back_and_keeps_backup() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v9-to-v14-")
+            .starts_with("migration-v9-to-v15-")
     );
     let backup_db =
         Connection::open(backup_dirs[0].join("catalog.db")).expect("open backup catalog.db");
@@ -5640,7 +5652,7 @@ fn schema_v9_to_v10_migration_marks_search_rebuild_before_worker_runs() {
     {
         let mut db = open_db(&library);
         let version = shiori_core::db::migrate(&mut db).expect("apply v10 migration");
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         let reconcile: String = db
             .query_row(
                 "SELECT value FROM settings WHERE key = 'search_documents_reconcile'",
@@ -5670,7 +5682,7 @@ fn schema_v9_to_v10_migration_marks_search_rebuild_before_worker_runs() {
 }
 
 #[test]
-fn schema_v13_migrates_to_v14_with_backup_preserved_rows_and_idempotent_restart() {
+fn schema_v13_migrates_to_v15_with_backup_preserved_rows_and_idempotent_restart() {
     let (_tmp, library, runtime, log, samples_root) = make_workspace();
     let seeded = seed_sample_asset(&library, &samples_root, SampleCode::D, &single_spec());
     let asset_count_before = {
@@ -5688,7 +5700,12 @@ fn schema_v13_migrates_to_v14_with_backup_preserved_rows_and_idempotent_restart(
              DROP TABLE IF EXISTS session_output_roots;
              DROP TABLE IF EXISTS output_roots;
              DELETE FROM settings WHERE key = 'approval_policy';
-             DELETE FROM schema_migrations WHERE version = 14;",
+             DROP TABLE IF EXISTS candidate_items;
+             DROP TABLE IF EXISTS candidate_sets;
+             DROP TABLE IF EXISTS job_history;
+             ALTER TABLE jobs DROP COLUMN cancel_requested_at;
+             ALTER TABLE jobs DROP COLUMN cancel_reason;
+             DELETE FROM schema_migrations WHERE version IN (14, 15);",
         )
         .expect("downgrade to schema v13");
     }
@@ -5703,7 +5720,7 @@ fn schema_v13_migrates_to_v14_with_backup_preserved_rows_and_idempotent_restart(
             .server_info()
             .expect("server info")
             .library_schema_version,
-        14
+        15
     );
     let backups: Vec<PathBuf> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -5717,7 +5734,7 @@ fn schema_v13_migrates_to_v14_with_backup_preserved_rows_and_idempotent_restart(
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v13-to-v14-")
+            .starts_with("migration-v13-to-v15-")
     );
     let backup_meta: Value = serde_json::from_slice(
         &fs::read(backups[0].join("library.json")).expect("backup library.json"),
@@ -5792,7 +5809,7 @@ fn schema_v13_migrates_to_v14_with_backup_preserved_rows_and_idempotent_restart(
     }
     let meta: Value =
         serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
-    assert_eq!(meta["schema_version"], json!(14));
+    assert_eq!(meta["schema_version"], json!(15));
     proc.stop();
 
     // Restarting an already current library does not create another backup.
@@ -5802,7 +5819,7 @@ fn schema_v13_migrates_to_v14_with_backup_preserved_rows_and_idempotent_restart(
             .server_info()
             .expect("server info")
             .library_schema_version,
-        14
+        15
     );
     let backup_count = fs::read_dir(library.join("backups"))
         .expect("backups")

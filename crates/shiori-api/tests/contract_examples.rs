@@ -194,7 +194,7 @@ fn admin_session_and_server_dtos() {
         "api_version": "1",
         "server_version": "0.1.0",
         "library_id": "018f4c2a-0000-7000-8000-0000000000ff",
-        "library_schema_version": 14,
+        "library_schema_version": 15,
         "started_at": "2026-12-17T10:00:00Z",
         "index_generation": 7,
         "derived_paused": false,
@@ -211,7 +211,7 @@ fn admin_session_and_server_dtos() {
             "api_version": "1",
             "server_version": "0.1.0",
             "library_id": "018f4c2a-0000-7000-8000-0000000000ff",
-            "library_schema_version": 14,
+            "library_schema_version": 15,
             "started_at": "2026-12-17T10:00:00Z",
             "index_generation": 0,
             "derived_paused": false,
@@ -578,7 +578,8 @@ fn import_plan_and_job_dtos() {
             }
         },
         "owner": { "kind": "admin" },
-        "library_visible": true
+        "library_visible": true,
+        "history": []
     }));
     assert_eq!(job.status, JobStatus::Partial);
     assert!(job.owner.session_id.is_none());
@@ -1577,6 +1578,10 @@ fn unknown_enum_values_decode_forward_compatibly() {
     assert_eq!(reason.kind, HitReasonKind::Unknown);
     assert_eq!(reason.kind.as_str(), "unknown");
     assert_eq!(serde_json::to_value(reason.kind).unwrap(), json!("unknown"));
+    assert_eq!(
+        serde_json::to_value(HitReasonKind::Similar).unwrap(),
+        json!("similar")
+    );
 
     let card: SearchCard = serde_json::from_value(json!({
         "asset_id": "018f4c2a-0000-7000-8000-000000000001",
@@ -2787,4 +2792,161 @@ fn content_lifecycle_stage3_dtos_roundtrip() {
             "placement": { "path": "/restored" }
         }]
     }));
+}
+
+#[test]
+fn session_capabilities_and_candidate_dtos_roundtrip() {
+    let capabilities: SessionCapabilities = roundtrip(json!({
+        "is_admin": false,
+        "principal": { "kind": "ai", "id": "agent-claude" },
+        "effective_tier": "read_only",
+        "session": {
+            "session_id": "018f4c2a-0000-7000-8000-0000000000aa",
+            "principal": { "kind": "ai", "id": "agent-claude" },
+            "adapter": "mcp",
+            "tier": "read_only",
+            "scope": { "library_id": "018f4c2a-0000-7000-8000-0000000000ff" },
+            "status": "active",
+            "created_at": "2026-12-17T10:00:00Z",
+            "expires_at": "9999-12-31T23:59:59Z",
+            "never_expires": true,
+            "quota": {}
+        },
+        "library_id": "018f4c2a-0000-7000-8000-0000000000ff",
+        "allowed_methods": ["assets.find_similar", "assets.get", "session.capabilities"],
+        "job_scope": { "view": "own_or_library_visible", "cancel": "own" },
+        "candidate_sets": {
+            "max_sets": 16,
+            "min_capacity": 1,
+            "max_capacity": 200,
+            "default_capacity": 200,
+            "min_ttl_seconds": 60,
+            "max_ttl_seconds": 604800,
+            "default_ttl_seconds": 86400
+        },
+        "supported_asset_classes": ["static_image", "frame_sequence"],
+        "supported_preview_kinds": ["frame", "contact_sheet", "filmstrip", "slot_overlay"],
+        "max_request_bytes": 4194304,
+        "max_response_bytes": 67108864,
+        "max_content_read_bytes": 16777216
+    }));
+    assert_eq!(capabilities.candidate_sets.max_sets, 16);
+    assert_eq!(capabilities.job_scope.cancel, JobCancelScope::Own);
+
+    let set: CandidateSetView = roundtrip(json!({
+        "candidate_set_id": "018f4c2a-0000-7000-8000-0000000000dd",
+        "name": "round one",
+        "owner_kind": "session",
+        "owner_session_id": "018f4c2a-0000-7000-8000-0000000000aa",
+        "owner_principal": { "kind": "ai", "id": "agent-claude" },
+        "revision": 2,
+        "capacity": 200,
+        "count": 1,
+        "valid_count": 1,
+        "invalid_count": 0,
+        "created_at": "2026-12-23T10:00:00Z",
+        "updated_at": "2026-12-23T10:01:00Z",
+        "expires_at": "2026-12-24T10:00:00Z",
+        "items": [{
+            "index": 0,
+            "item_id": "018f4c2a-0000-7000-8000-0000000000ee",
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "version_id": "018f4c2a-0000-7000-8000-000000000002",
+            "sequence_name": "default",
+            "frame_key": "f00",
+            "metadata_revision": 3,
+            "available": true,
+            "state": "valid",
+            "current_version_id": "018f4c2a-0000-7000-8000-000000000002",
+            "current_metadata_revision": 3
+        }]
+    }));
+    assert_eq!(set.items[0].state, CandidateItemState::Valid);
+
+    let state: CandidateItemState = serde_json::from_value(json!("future_state")).unwrap();
+    assert_eq!(state, CandidateItemState::Unknown);
+    assert_eq!(state.as_str(), "unknown");
+}
+
+#[test]
+fn find_similar_and_job_cancel_dtos_roundtrip() {
+    let result: FindSimilarResult = roundtrip(json!({
+        "reference": {
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "version_id": "018f4c2a-0000-7000-8000-000000000002",
+            "frames": ["f00"],
+            "frame_key": "f00",
+            "sequence": "default"
+        },
+        "items": [{
+            "asset_id": "018f4c2a-0000-7000-8000-000000000003",
+            "version_id": "018f4c2a-0000-7000-8000-000000000004",
+            "asset_class": "frame_sequence",
+            "tags": [],
+            "facts": {
+                "source_width": 64,
+                "source_height": 64,
+                "frame_structure_mode": "single",
+                "slot_count": 1,
+                "empty_slot_count": 0,
+                "has_alpha_channel": true,
+                "transparent_pixel_count": 0,
+                "is_fully_opaque": true
+            },
+            "reasons": [{ "kind": "similar", "field": "visual_similarity", "detail": "similar" }],
+            "processing": { "previews": "ready", "search_index": "ready", "derived_paused": false },
+            "similar_reference": {
+                "reference_asset_id": "018f4c2a-0000-7000-8000-000000000001",
+                "reference_version_id": "018f4c2a-0000-7000-8000-000000000002",
+                "reference_frame_key": "f00",
+                "reference_sequence": "default",
+                "similarity": 0.99
+            }
+        }],
+        "index_generation": 4,
+        "retrieval": {
+            "modes_used": ["visual_vector"],
+            "coverage": {
+                "total_active": 2,
+                "lexical_indexed": 2,
+                "semantic_indexed": 0,
+                "derived_features_indexed": 2,
+                "text_vector_indexed": 0,
+                "visual_vector_indexed": 2
+            },
+            "notes": []
+        },
+        "has_more": false,
+        "truncated": false,
+        "truncation_reasons": [],
+        "suggestions": []
+    }));
+    assert_eq!(
+        result.items[0]
+            .similar_reference
+            .as_ref()
+            .unwrap()
+            .similarity,
+        0.99
+    );
+
+    let cancel: JobCancelResult = roundtrip(json!({
+        "job_id": "018f4c2a-0000-7000-8000-0000000000bb",
+        "kind": "export_assets",
+        "previous_status": "queued",
+        "status": "cancelled",
+        "cancel_outcome": "cancelled",
+        "cancelled": true,
+        "reason": "no longer needed",
+        "published_outputs": [],
+        "message": "job cancelled"
+    }));
+    assert_eq!(cancel.cancel_outcome, JobCancelOutcome::Cancelled);
+    let history: JobHistoryEntry = roundtrip(json!({
+        "seq": 1,
+        "at": "2026-12-23T10:00:00Z",
+        "kind": "queued",
+        "detail": { "total": 1 }
+    }));
+    assert_eq!(history.kind, "queued");
 }

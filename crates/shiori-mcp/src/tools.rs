@@ -3,15 +3,18 @@
 
 use serde_json::{Map, Value, json};
 use shiori_api::{
-    ApiError, AssetClass, AssetView, AssetsGetResult, CollectionOperationKind,
-    CollectionOperationStatus, CollectionsUpdateResult, ContentReadResult, ErrorCode,
-    ExportSubmitResult, FacetField, FacetsListResult, FileRole, FrameStructureDiff,
-    FrameStructureMode, FrameStructureSummary, HitReason, ImportCommitResult, ImportPlanResult,
-    ImportWarning, JobResult, JobView, LifecycleBatchResult, LifecycleItemStatus,
-    MoveAssetItemStatus, MoveAssetsResult, PlannedVersion, PreviewFrame, PreviewManifest,
-    PreviewReadResult, ProcessingState, Rect, ReplaceContentResult, SearchCard, SearchResult,
-    SetFrameStructureResult, SetFrameStructureStatus, TechnicalFacts, UpdateMetadataItemStatus,
-    UpdateMetadataResult, VersionOrigin, VersionView,
+    ApiError, AssetClass, AssetGetItemResult, AssetView, AssetsGetResult, BatchStatus,
+    CandidateDeleteResult, CandidateItemView, CandidateSetListResult, CandidateSetSummary,
+    CandidateSetView, CandidateUpdateMetadataResult, CandidatesPreviewResult, CapabilityTier,
+    CollectionOperationKind, CollectionOperationStatus, CollectionsUpdateResult, ContentReadResult,
+    ErrorCode, ExportSubmitResult, FacetField, FacetsListResult, FileRole, FindSimilarResult,
+    FrameStructureDiff, FrameStructureMode, FrameStructureSummary, HitReason, ImportCommitResult,
+    ImportPlanResult, ImportWarning, JobCancelResult, JobResult, JobView, LifecycleBatchResult,
+    LifecycleItemStatus, MoveAssetItemStatus, MoveAssetsResult, PlannedVersion, PreviewFrame,
+    PreviewManifest, PreviewReadResult, ProcessingState, Rect, ReplaceContentResult, SearchCard,
+    SearchResult, SessionCapabilities, SetFrameStructureResult, SetFrameStructureStatus,
+    SimilarReferenceInfo, TechnicalFacts, UpdateMetadataItemStatus, UpdateMetadataResult,
+    VersionOrigin, VersionView,
 };
 
 use crate::core_client::{CoreConfig, CoreError, parse_result};
@@ -78,6 +81,10 @@ pub fn execute_tool(
         "delete_assets" => delete_assets(config, arguments),
         "restore_assets" => restore_assets(config, arguments),
         "export_assets" => export_assets(config, arguments),
+        "find_similar" => find_similar(config, arguments),
+        "manage_candidates" => manage_candidates(config, arguments),
+        "cancel_job" => cancel_job(config, arguments),
+        "get_capabilities" => get_capabilities(config, arguments),
         _ => Err(CoreError::Api(unknown_tool_error(name))),
     }
 }
@@ -224,6 +231,19 @@ fn format_card(index: usize, card: &SearchCard) -> String {
             .join("; ");
         lines.push(format!("reasons: {reasons}"));
     }
+    if let Some(reference) = &card.similar_reference {
+        let mut line = format!(
+            "similar_reference: reference_asset_id={} reference_version_id={} similarity={}",
+            reference.reference_asset_id, reference.reference_version_id, reference.similarity
+        );
+        if let Some(frame_key) = &reference.reference_frame_key {
+            line.push_str(&format!(" reference_frame_key={frame_key}"));
+        }
+        if let Some(sequence) = &reference.reference_sequence {
+            line.push_str(&format!(" reference_sequence={sequence}"));
+        }
+        lines.push(line);
+    }
     lines.push(format!(
         "processing: previews={} search_index={} derived_paused={}",
         processing_state_str(card.processing.previews),
@@ -307,22 +327,26 @@ fn search_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, C
     }
     let mut content = vec![text_block(summary)];
     for (index, card) in result.items.iter().enumerate() {
-        content.push(text_block(format_card(index, card)));
-        if let Some(inline) = &card.inline_preview {
-            content.push(image_block(inline.data_base64.clone(), "image/png"));
-        }
-        if let Some(preview_ref) = &card.preview_ref {
-            content.push(resource_link(
-                format!("shiori://preview/{}", preview_ref.preview_id),
-                format!("preview {}", preview_ref.preview_id),
-                "image/png".to_string(),
-            ));
-        }
+        append_card_content(&mut content, index, card);
     }
     Ok(ToolOutput {
         content,
         structured: raw,
     })
+}
+
+fn append_card_content(content: &mut Vec<Value>, index: usize, card: &SearchCard) {
+    content.push(text_block(format_card(index, card)));
+    if let Some(inline) = &card.inline_preview {
+        content.push(image_block(inline.data_base64.clone(), "image/png"));
+    }
+    if let Some(preview_ref) = &card.preview_ref {
+        content.push(resource_link(
+            format!("shiori://preview/{}", preview_ref.preview_id),
+            format!("preview {}", preview_ref.preview_id),
+            "image/png".to_string(),
+        ));
+    }
 }
 
 fn format_technical_facts(facts: &TechnicalFacts) -> String {
@@ -419,9 +443,7 @@ fn format_asset_view(view: &AssetView) -> String {
     lines.join("\n")
 }
 
-fn get_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
-    let raw = config.call_value("assets.get", arguments.clone())?;
-    let result: AssetsGetResult = parse_result(raw.clone())?;
+fn format_assets_get_text(result: &AssetsGetResult) -> String {
     let mut lines = Vec::new();
     for item in &result.items {
         lines.push(format!("asset_id: {}", item.asset_id));
@@ -446,8 +468,85 @@ fn get_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, Core
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_default()
     ));
+    lines.join("\n")
+}
+
+fn get_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let object = arguments_object(arguments)?;
+    if let Some(candidate_set_id) = object.get("candidate_set_id").and_then(Value::as_str) {
+        let raw_get = config.call_value(
+            "candidates.get",
+            json!({ "candidate_set_id": candidate_set_id, "include_assets": true }),
+        )?;
+        let view: CandidateSetView = parse_result(raw_get)?;
+        let requested: Vec<u32> = match object.get("candidate_indexes").and_then(Value::as_array) {
+            Some(indexes) => indexes
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|value| value as u32)
+                .collect(),
+            None => view.items.iter().map(|item| item.index).collect(),
+        };
+        let mut items = Vec::with_capacity(requested.len());
+        for index in requested {
+            let Some(item) = view.items.iter().find(|item| item.index == index) else {
+                return Err(CoreError::Api(
+                    ApiError::new(ErrorCode::NotFound, "resource not found")
+                        .with_detail("reason", "candidate_item_not_found")
+                        .with_detail("index", index),
+                ));
+            };
+            let (ok, error, asset) = if let Some(asset) = item.asset.clone() {
+                (true, None, Some(asset))
+            } else {
+                let reason = item
+                    .state_reason
+                    .clone()
+                    .unwrap_or_else(|| "candidate_asset_missing".to_string());
+                (
+                    false,
+                    Some(
+                        ApiError::new(ErrorCode::NotFound, "resource not found")
+                            .with_detail("reason", reason)
+                            .with_detail("index", index),
+                    ),
+                    None,
+                )
+            };
+            items.push(AssetGetItemResult {
+                asset_id: item.asset_id.clone(),
+                ok,
+                error,
+                asset,
+                suggestions: None,
+            });
+        }
+        let success_count = items.iter().filter(|item| item.ok).count() as u32;
+        let failure_count = items.len() as u32 - success_count;
+        let status = if failure_count == 0 {
+            BatchStatus::Succeeded
+        } else if success_count == 0 {
+            BatchStatus::Failed
+        } else {
+            BatchStatus::Partial
+        };
+        let result = AssetsGetResult {
+            items,
+            success_count,
+            failure_count,
+            status,
+        };
+        let raw = serde_json::to_value(&result).unwrap_or(Value::Null);
+        let text = format_assets_get_text(&result);
+        return Ok(ToolOutput {
+            content: vec![text_block(text)],
+            structured: raw,
+        });
+    }
+    let raw = config.call_value("assets.get", arguments.clone())?;
+    let result: AssetsGetResult = parse_result(raw.clone())?;
     Ok(ToolOutput {
-        content: vec![text_block(lines.join("\n"))],
+        content: vec![text_block(format_assets_get_text(&result))],
         structured: raw,
     })
 }
@@ -517,7 +616,67 @@ fn format_preview_manifest(manifest: &PreviewManifest) -> String {
     lines.join("\n")
 }
 
+fn capability_tier_str(tier: CapabilityTier) -> &'static str {
+    match tier {
+        CapabilityTier::ReadOnly => "read_only",
+        CapabilityTier::MetadataWrite => "metadata_write",
+        CapabilityTier::FullContentWrite => "full_content_write",
+    }
+}
+
+fn candidate_preview_metadata(result: &CandidatesPreviewResult) -> Value {
+    let mut metadata = serde_json::to_value(result).unwrap_or(Value::Null);
+    if let Some(object) = metadata.as_object_mut() {
+        object.remove("preview");
+    }
+    metadata
+}
+
 fn get_previews(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let object = arguments_object(arguments)?;
+    if let Some(candidate_set_id) = object.get("candidate_set_id") {
+        let mut params = Map::new();
+        params.insert("candidate_set_id".to_string(), candidate_set_id.clone());
+        if let Some(index) = object.get("candidate_index") {
+            params.insert("index".to_string(), index.clone());
+        }
+        for key in ["kind", "sequence", "frame_key", "background", "columns"] {
+            if let Some(value) = object.get(key) {
+                params.insert(key.to_string(), value.clone());
+            }
+        }
+        let raw = config.call_value("candidates.preview", Value::Object(params))?;
+        let result: CandidatesPreviewResult = parse_result(raw)?;
+        let read_raw = config.call_value(
+            "previews.read",
+            json!({ "preview_id": result.preview.preview_id }),
+        )?;
+        let read: PreviewReadResult = parse_result(read_raw)?;
+        let metadata = candidate_preview_metadata(&result);
+        let mut text = format_candidate_preview_text(&result);
+        text.push('\n');
+        text.push_str(&format_preview_manifest(&read.preview));
+        let structured = json!({
+            "preview": read.preview,
+            "mime": read.mime,
+            "byte_length": read.byte_length,
+            "image_sha256": read.image_sha256,
+            "candidate": metadata,
+        });
+        let content = vec![
+            text_block(text),
+            image_block(read.data_base64.clone(), read.mime.clone()),
+            resource_link(
+                format!("shiori://preview/{}", read.preview.preview_id),
+                format!("preview {}", read.preview.preview_id),
+                "image/png".to_string(),
+            ),
+        ];
+        return Ok(ToolOutput {
+            content,
+            structured,
+        });
+    }
     let manifest_raw = config.call_value("previews.get", arguments.clone())?;
     let manifest: PreviewManifest = parse_result(manifest_raw)?;
     let read_raw = config.call_value(
@@ -993,6 +1152,44 @@ fn update_metadata(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput,
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    if let Some(candidate_set_id) = object.get("candidate_set_id") {
+        let mut params = Map::new();
+        params.insert("candidate_set_id".to_string(), candidate_set_id.clone());
+        for key in ["dry_run", "atomic", "approval_id"] {
+            if let Some(value) = object.get(key) {
+                params.insert(key.to_string(), value.clone());
+            }
+        }
+        let mapped_items: Vec<Value> = items
+            .iter()
+            .filter_map(Value::as_object)
+            .map(|item| {
+                let mut mapped = Map::new();
+                if let Some(index) = item.get("index") {
+                    mapped.insert("index".to_string(), index.clone());
+                }
+                if let Some(mode) = item.get("mode") {
+                    mapped.insert("mode".to_string(), mode.clone());
+                }
+                if let Some(patch) = item.get("patch") {
+                    mapped.insert("patch".to_string(), patch.clone());
+                }
+                Value::Object(mapped)
+            })
+            .collect();
+        params.insert("items".to_string(), Value::Array(mapped_items));
+        let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
+        let raw = config.call_value_with_key(
+            "candidates.update_metadata",
+            Value::Object(params),
+            idempotency_key,
+        )?;
+        let result: CandidateUpdateMetadataResult = parse_result(raw.clone())?;
+        return Ok(ToolOutput {
+            content: vec![text_block(format_candidate_update_metadata_text(&result))],
+            structured: raw,
+        });
+    }
     let is_revert = items.iter().any(|item| item.get("revert_to").is_some());
     let mut params = Map::new();
     if let Some(dry_run) = object.get("dry_run") {
@@ -1737,5 +1934,497 @@ fn export_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, C
     Ok(ToolOutput {
         content: vec![text_block(text)],
         structured: raw,
+    })
+}
+
+fn format_similar_reference_text(reference: &SimilarReferenceInfo) -> String {
+    let mut line = format!(
+        "reference: asset_id={} version_id={} frames=[{}]",
+        reference.asset_id,
+        reference.version_id,
+        reference.frames.join(",")
+    );
+    if let Some(frame_key) = &reference.frame_key {
+        line.push_str(&format!(" frame_key={frame_key}"));
+    }
+    if let Some(sequence) = &reference.sequence {
+        line.push_str(&format!(" sequence={sequence}"));
+    }
+    if let Some(candidate_set_id) = &reference.candidate_set_id {
+        line.push_str(&format!(" candidate_set_id={candidate_set_id}"));
+    }
+    if let Some(candidate_index) = reference.candidate_index {
+        line.push_str(&format!(" candidate_index={candidate_index}"));
+    }
+    if let Some(candidate_state) = reference.candidate_state {
+        line.push_str(&format!(" candidate_state={}", candidate_state.as_str()));
+    }
+    if let Some(state_reason) = &reference.state_reason {
+        line.push_str(&format!(" state_reason={state_reason}"));
+    }
+    if let Some(hint) = &reference.hint {
+        line.push_str(&format!(" hint={hint}"));
+    }
+    line
+}
+
+fn find_similar(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let raw = config.call_value("assets.find_similar", arguments.clone())?;
+    let result: FindSimilarResult = parse_result(raw.clone())?;
+    let modes = result
+        .retrieval
+        .modes_used
+        .iter()
+        .map(|mode| mode.as_str().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut summary = format!(
+        "Find similar: {}\ncards: {} (has_more={}, truncated={}, truncation_reasons={}, index_generation={})\nretrieval: modes=[{modes}] coverage=total_active:{}, lexical_indexed:{}, semantic_indexed:{}, derived_features_indexed:{}, text_vector_indexed:{}, visual_vector_indexed:{} notes={}",
+        format_similar_reference_text(&result.reference),
+        result.items.len(),
+        result.has_more,
+        result.truncated,
+        result.truncation_reasons.join(","),
+        result.index_generation,
+        result.retrieval.coverage.total_active,
+        result.retrieval.coverage.lexical_indexed,
+        result.retrieval.coverage.semantic_indexed,
+        result.retrieval.coverage.derived_features_indexed,
+        result.retrieval.coverage.text_vector_indexed,
+        result.retrieval.coverage.visual_vector_indexed,
+        result.retrieval.notes.join("; "),
+    );
+    if let Some(cursor) = &result.next_cursor {
+        summary.push_str(&format!("\nnext_cursor: {cursor}"));
+    }
+    if !result.suggestions.is_empty() {
+        summary.push_str(&format!("\nsuggestions: {}", result.suggestions.join("; ")));
+    }
+    let mut content = vec![text_block(summary)];
+    for (index, card) in result.items.iter().enumerate() {
+        append_card_content(&mut content, index, card);
+    }
+    Ok(ToolOutput {
+        content,
+        structured: raw,
+    })
+}
+
+fn format_candidate_item(item: &CandidateItemView) -> String {
+    let mut line = format!(
+        "[{}] {} version={} item_id={} state={} available={} captured_revision={}",
+        item.index,
+        item.asset_id,
+        item.version_id,
+        item.item_id,
+        item.state.as_str(),
+        item.available,
+        item.metadata_revision
+    );
+    if let Some(sequence_name) = &item.sequence_name {
+        line.push_str(&format!(" sequence={sequence_name}"));
+    }
+    if let Some(frame_key) = &item.frame_key {
+        line.push_str(&format!(" frame_key={frame_key}"));
+    }
+    if let Some(state_reason) = &item.state_reason {
+        line.push_str(&format!(" reason={state_reason}"));
+    }
+    if let Some(current_version_id) = &item.current_version_id {
+        line.push_str(&format!(" current_version={current_version_id}"));
+    }
+    if let Some(hint) = &item.hint {
+        line.push_str(&format!(" hint={hint}"));
+    }
+    line
+}
+
+fn format_candidate_set_text(view: &CandidateSetView) -> String {
+    let mut lines = vec![
+        format!("candidate_set_id: {}", view.candidate_set_id),
+        format!("name: {}", view.name.as_deref().unwrap_or("-")),
+        format!(
+            "owner_kind: {} owner_session_id: {}",
+            view.owner_kind.as_str(),
+            view.owner_session_id.as_deref().unwrap_or("-")
+        ),
+        format!(
+            "revision: {} capacity: {} count: {} valid: {} invalid: {}",
+            view.revision, view.capacity, view.count, view.valid_count, view.invalid_count
+        ),
+        format!(
+            "created_at: {} updated_at: {} expires_at: {}",
+            view.created_at, view.updated_at, view.expires_at
+        ),
+    ];
+    for item in &view.items {
+        lines.push(format_candidate_item(item));
+    }
+    lines.join("\n")
+}
+
+fn format_candidate_summary(set: &CandidateSetSummary) -> String {
+    format!(
+        "{} name={} owner={} session={} revision={} capacity={} count={} valid={} invalid={} expires_at={}",
+        set.candidate_set_id,
+        set.name.as_deref().unwrap_or("-"),
+        set.owner_kind.as_str(),
+        set.owner_session_id.as_deref().unwrap_or("-"),
+        set.revision,
+        set.capacity,
+        set.count,
+        set.valid_count,
+        set.invalid_count,
+        set.expires_at
+    )
+}
+
+fn format_candidate_preview_text(result: &CandidatesPreviewResult) -> String {
+    let mut lines = vec![
+        format!("candidate_set_id: {}", result.candidate_set_id),
+        format!("index: {}", result.index),
+        format!("item_id: {}", result.item_id),
+        format!("asset_id: {}", result.asset_id),
+        format!("version_id: {}", result.version_id),
+        format!("state: {}", result.state.as_str()),
+    ];
+    if let Some(sequence_name) = &result.sequence_name {
+        lines.push(format!("sequence: {sequence_name}"));
+    }
+    if let Some(frame_key) = &result.frame_key {
+        lines.push(format!("frame_key: {frame_key}"));
+    }
+    if let Some(state_reason) = &result.state_reason {
+        lines.push(format!("state_reason: {state_reason}"));
+    }
+    if let Some(current_version_id) = &result.current_version_id {
+        lines.push(format!("current_version_id: {current_version_id}"));
+    }
+    if let Some(hint) = &result.hint {
+        lines.push(format!("hint: {hint}"));
+    }
+    lines.join("\n")
+}
+
+fn format_candidate_update_metadata_text(result: &CandidateUpdateMetadataResult) -> String {
+    let mut lines = vec![format!(
+        "dry_run={} atomic={} status={} success={} failure={}",
+        result.dry_run,
+        result.atomic,
+        result.status.as_str(),
+        result.success_count,
+        result.failure_count
+    )];
+    for item in &result.items {
+        if item.ok {
+            let revision = item
+                .metadata_revision
+                .map(|revision| revision.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let mut line = format!(
+                "[{}] {} {} applied={} revision={revision}",
+                item.index,
+                item.asset_id,
+                update_status_str(item.status),
+                item.applied
+            );
+            if !item.changed_fields.is_empty() {
+                line.push_str(&format!(" changed=[{}]", item.changed_fields.join(",")));
+            }
+            if !item.skipped_fields.is_empty() {
+                line.push_str(&format!(" skipped=[{}]", item.skipped_fields.join(",")));
+            }
+            lines.push(line);
+        } else {
+            let mut line = format!("[{}] {} failed", item.index, item.asset_id);
+            match &item.error {
+                Some(error) => {
+                    let code = error.code.as_str();
+                    line.push_str(&format!(
+                        " error: {code}: {}",
+                        error_reason_or_message(error)
+                    ));
+                    let current = error.details.get("current");
+                    if code == "stale_revision"
+                        && let Some(revision) = current
+                            .and_then(|current| current.get("metadata_revision"))
+                            .and_then(Value::as_u64)
+                    {
+                        line.push_str(&format!(" current_revision={revision}"));
+                    } else if code == "stale_version"
+                        && let Some(version_id) = current
+                            .and_then(|current| current.get("current_version_id"))
+                            .and_then(Value::as_str)
+                    {
+                        line.push_str(&format!(" current_version={version_id}"));
+                    }
+                }
+                None => line.push_str(" error: internal: error"),
+            }
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+fn manage_candidates(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let object = arguments_object(arguments)?;
+    let action = object
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
+    match action {
+        "create" => {
+            let mut params = Map::new();
+            for key in ["name", "capacity", "ttl_seconds", "items"] {
+                if let Some(value) = object.get(key) {
+                    params.insert(key.to_string(), value.clone());
+                }
+            }
+            let raw = config.call_value_with_key(
+                "candidates.create",
+                Value::Object(params),
+                idempotency_key,
+            )?;
+            let view: CandidateSetView = parse_result(raw.clone())?;
+            Ok(ToolOutput {
+                content: vec![text_block(format_candidate_set_text(&view))],
+                structured: raw,
+            })
+        }
+        "get" => {
+            let mut params = Map::new();
+            params.insert(
+                "candidate_set_id".to_string(),
+                object
+                    .get("candidate_set_id")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            if let Some(include_assets) = object.get("include_assets") {
+                params.insert("include_assets".to_string(), include_assets.clone());
+            }
+            let raw = config.call_value("candidates.get", Value::Object(params))?;
+            let view: CandidateSetView = parse_result(raw.clone())?;
+            Ok(ToolOutput {
+                content: vec![text_block(format_candidate_set_text(&view))],
+                structured: raw,
+            })
+        }
+        "update" => {
+            let mut params = Map::new();
+            for key in [
+                "candidate_set_id",
+                "expected_revision",
+                "name",
+                "capacity",
+                "ttl_seconds",
+                "mode",
+                "items",
+            ] {
+                if let Some(value) = object.get(key) {
+                    params.insert(key.to_string(), value.clone());
+                }
+            }
+            let raw = config.call_value_with_key(
+                "candidates.update",
+                Value::Object(params),
+                idempotency_key,
+            )?;
+            let view: CandidateSetView = parse_result(raw.clone())?;
+            Ok(ToolOutput {
+                content: vec![text_block(format_candidate_set_text(&view))],
+                structured: raw,
+            })
+        }
+        "delete" => {
+            let params = json!({
+                "candidate_set_id": object.get("candidate_set_id").cloned().unwrap_or(Value::Null),
+            });
+            let raw = config.call_value_with_key("candidates.delete", params, idempotency_key)?;
+            let result: CandidateDeleteResult = parse_result(raw.clone())?;
+            let text = format!(
+                "candidate_set_id={} deleted={}",
+                result.candidate_set_id, result.deleted
+            );
+            Ok(ToolOutput {
+                content: vec![text_block(text)],
+                structured: raw,
+            })
+        }
+        "list" => {
+            let mut params = Map::new();
+            if let Some(include_assets) = object.get("include_assets") {
+                params.insert("include_assets".to_string(), include_assets.clone());
+            }
+            let raw = config.call_value("candidates.list", Value::Object(params))?;
+            let result: CandidateSetListResult = parse_result(raw.clone())?;
+            let mut lines = vec![format!("candidate_sets: {}", result.sets.len())];
+            for set in &result.sets {
+                lines.push(format_candidate_summary(set));
+            }
+            Ok(ToolOutput {
+                content: vec![text_block(lines.join("\n"))],
+                structured: raw,
+            })
+        }
+        "preview" => {
+            let mut params = Map::new();
+            for key in [
+                "candidate_set_id",
+                "index",
+                "kind",
+                "sequence",
+                "frame_key",
+                "background",
+                "columns",
+            ] {
+                if let Some(value) = object.get(key) {
+                    params.insert(key.to_string(), value.clone());
+                }
+            }
+            let raw = config.call_value("candidates.preview", Value::Object(params))?;
+            let result: CandidatesPreviewResult = parse_result(raw.clone())?;
+            let read_raw = config.call_value(
+                "previews.read",
+                json!({ "preview_id": result.preview.preview_id }),
+            )?;
+            let read: PreviewReadResult = parse_result(read_raw)?;
+            let mut text = format_candidate_preview_text(&result);
+            text.push('\n');
+            text.push_str(&format_preview_manifest(&read.preview));
+            text.push_str(&format!(
+                "\npng: {} bytes sha256={}",
+                read.byte_length, read.image_sha256
+            ));
+            let content = vec![
+                text_block(text),
+                image_block(read.data_base64.clone(), read.mime.clone()),
+                resource_link(
+                    format!("shiori://preview/{}", read.preview.preview_id),
+                    format!("preview {}", read.preview.preview_id),
+                    "image/png".to_string(),
+                ),
+            ];
+            Ok(ToolOutput {
+                content,
+                structured: raw,
+            })
+        }
+        _ => Err(CoreError::Api(ApiError::new(
+            ErrorCode::InvalidRequest,
+            format!("unknown manage_candidates action `{action}`"),
+        ))),
+    }
+}
+
+fn cancel_job(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let raw = config.call_value("jobs.cancel", arguments.clone())?;
+    let result: JobCancelResult = parse_result(raw.clone())?;
+    let mut lines = vec![
+        format!("job_id: {}", result.job_id),
+        format!("kind: {}", result.kind.as_str()),
+        format!("cancel_outcome: {}", result.cancel_outcome.as_str()),
+        format!(
+            "status: {} previous_status: {} cancelled: {}",
+            result.status.as_str(),
+            result.previous_status.as_str(),
+            result.cancelled
+        ),
+        format!("message: {}", result.message),
+    ];
+    if let Some(reason) = &result.reason {
+        lines.push(format!("reason: {reason}"));
+    }
+    if result.published_outputs.is_empty() {
+        lines.push("published_outputs: none".to_string());
+    } else {
+        lines.push(format!(
+            "published_outputs: {}",
+            result.published_outputs.len()
+        ));
+        for (index, output) in result.published_outputs.iter().enumerate() {
+            lines.push(format!(
+                "  [{index}] kind={} id={} status={} summary={}",
+                output.kind, output.id, output.status, output.summary
+            ));
+        }
+    }
+    Ok(ToolOutput {
+        content: vec![text_block(lines.join("\n"))],
+        structured: raw,
+    })
+}
+
+fn get_capabilities(config: &CoreConfig, _arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let raw = config.call_value("session.capabilities", json!({}))?;
+    let capabilities: SessionCapabilities = parse_result(raw.clone())?;
+    let tier = capabilities
+        .effective_tier
+        .unwrap_or(CapabilityTier::ReadOnly);
+    let visible_tools = crate::schema::visible_tool_names(tier);
+    let mut structured = raw;
+    if let Some(object) = structured.as_object_mut() {
+        object.insert("visible_tools".to_string(), json!(visible_tools));
+    }
+    let tier_text = capabilities
+        .effective_tier
+        .map(capability_tier_str)
+        .unwrap_or("admin");
+    let mut lines = vec![
+        format!("is_admin: {}", capabilities.is_admin),
+        format!(
+            "principal: {}:{}",
+            serde_json::to_value(capabilities.principal.kind)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_default(),
+            capabilities.principal.id
+        ),
+        format!("effective_tier: {tier_text}"),
+        format!("library_id: {}", capabilities.library_id),
+    ];
+    if let Some(session) = &capabilities.session {
+        lines.push(format!(
+            "session_id: {} status: {} expires_at: {} never_expires: {}",
+            session.session_id,
+            serde_json::to_value(session.status)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_default(),
+            session.expires_at,
+            session.never_expires
+        ));
+    }
+    lines.push(format!(
+        "job_scope: view={} cancel={}",
+        serde_json::to_value(capabilities.job_scope.view)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default(),
+        serde_json::to_value(capabilities.job_scope.cancel)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default(),
+    ));
+    lines.push(format!(
+        "candidate_sets: max_sets={} capacity={}..{} default_capacity={} ttl_seconds={}..{} default_ttl_seconds={}",
+        capabilities.candidate_sets.max_sets,
+        capabilities.candidate_sets.min_capacity,
+        capabilities.candidate_sets.max_capacity,
+        capabilities.candidate_sets.default_capacity,
+        capabilities.candidate_sets.min_ttl_seconds,
+        capabilities.candidate_sets.max_ttl_seconds,
+        capabilities.candidate_sets.default_ttl_seconds,
+    ));
+    lines.push(format!("visible_tools: {}", visible_tools.join(",")));
+    lines.push(format!(
+        "allowed_methods_count: {}",
+        capabilities.allowed_methods.len()
+    ));
+    Ok(ToolOutput {
+        content: vec![text_block(lines.join("\n"))],
+        structured,
     })
 }

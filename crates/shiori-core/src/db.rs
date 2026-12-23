@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 14;
+pub const CURRENT_SCHEMA_VERSION: u32 = 15;
 
 struct Migration {
     version: u32,
@@ -75,6 +75,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 14,
         sql: V14_SCHEMA,
+    },
+    Migration {
+        version: 15,
+        sql: V15_SCHEMA,
     },
 ];
 
@@ -1004,6 +1008,56 @@ INSERT OR IGNORE INTO settings(key, value) VALUES (
     'approval_policy',
     '{"bulk_delete_threshold":10,"approval_ttl_seconds":3600,"restricted_field_approval":true,"max_pending_per_session":20}'
 );
+"#;
+
+const V15_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS candidate_sets (
+    candidate_set_id TEXT PRIMARY KEY,
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('session', 'admin')),
+    owner_session_id TEXT,
+    owner_principal_kind TEXT NOT NULL CHECK (owner_principal_kind IN ('ai', 'human')),
+    owner_principal_id TEXT NOT NULL,
+    name TEXT,
+    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    capacity INTEGER NOT NULL CHECK (capacity >= 1 AND capacity <= 200),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    expires_epoch INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_candidate_sets_owner
+    ON candidate_sets(owner_session_id, expires_epoch);
+CREATE INDEX IF NOT EXISTS idx_candidate_sets_expires
+    ON candidate_sets(expires_epoch);
+
+CREATE TABLE IF NOT EXISTS candidate_items (
+    candidate_set_id TEXT NOT NULL
+        REFERENCES candidate_sets(candidate_set_id) ON DELETE CASCADE,
+    item_index INTEGER NOT NULL CHECK (item_index >= 0),
+    item_id TEXT NOT NULL UNIQUE,
+    asset_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    sequence_name TEXT,
+    frame_key TEXT,
+    metadata_revision INTEGER NOT NULL CHECK (metadata_revision >= 1),
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (candidate_set_id, item_index)
+);
+CREATE INDEX IF NOT EXISTS idx_candidate_items_asset
+    ON candidate_items(asset_id);
+
+CREATE TABLE IF NOT EXISTS job_history (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_job_history_job
+    ON job_history(job_id, seq);
+
+ALTER TABLE jobs ADD COLUMN cancel_requested_at TEXT;
+ALTER TABLE jobs ADD COLUMN cancel_reason TEXT;
 "#;
 
 pub struct Database {
