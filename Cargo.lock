@@ -3030,6 +3030,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "shiori-api",
+ "shiori-hub",
  "tempfile",
  "uuid",
  "windows-sys 0.59.0",

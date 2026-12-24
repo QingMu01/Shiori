@@ -1659,6 +1659,69 @@ CREATE INDEX IF NOT EXISTS idx_conflict_decisions_created
 INSERT OR IGNORE INTO settings(key, value) VALUES ('event_stream_epoch', '0');
 "#;
 
+/// Test-only helper that builds a catalog using the production migration SQL
+/// up to `target_version`. It never changes normal migration behavior and is
+/// omitted from release builds.
+#[cfg(debug_assertions)]
+pub fn apply_migrations_up_to(
+    conn: &mut Connection,
+    target_version: u32,
+) -> Result<u32, StartupError> {
+    let map_err = |context: &'static str, error: rusqlite::Error| {
+        StartupError::with_source(
+            StartupErrorKind::Runtime,
+            context,
+            std::io::Error::other(error.to_string()),
+        )
+    };
+    if target_version == 0 || target_version > CURRENT_SCHEMA_VERSION {
+        return Err(StartupError::new(
+            StartupErrorKind::InvalidArguments,
+            format!(
+                "historical schema version {target_version} is outside 1..={CURRENT_SCHEMA_VERSION}"
+            ),
+        ));
+    }
+    let needs_fk_off = MIGRATIONS.iter().any(|migration| {
+        migration.version <= target_version && migration.requires_foreign_keys_off
+    });
+    if needs_fk_off {
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .map_err(|error| map_err("failed to suspend foreign keys", error))?;
+    }
+    let result = (|| -> Result<(), StartupError> {
+        let tx = conn
+            .transaction()
+            .map_err(|error| map_err("failed to begin historical migration transaction", error))?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );",
+        )
+        .map_err(|error| map_err("failed to create schema_migrations", error))?;
+        for migration in MIGRATIONS {
+            if migration.version > target_version {
+                break;
+            }
+            tx.execute_batch(migration.sql)
+                .map_err(|error| map_err("failed to apply historical migration", error))?;
+            tx.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
+                (migration.version, now_rfc3339()),
+            )
+            .map_err(|error| map_err("failed to record historical migration", error))?;
+        }
+        tx.commit()
+            .map_err(|error| map_err("failed to commit historical migration", error))
+    })();
+    if needs_fk_off {
+        let _ = conn.pragma_update(None, "foreign_keys", "ON");
+    }
+    result?;
+    Ok(target_version)
+}
+
 pub struct Database {
     conn: Mutex<Connection>,
 }
