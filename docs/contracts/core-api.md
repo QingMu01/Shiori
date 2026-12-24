@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.44 |
+| 版本 | v0.45 |
 | 日期 | 2026-12-24 |
-| 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 交付与运维、阶段 3.3 单机发布、阶段 4.1 连续选材、阶段 4.2 模型切换/索引代次、阶段 4.3 权利事实/独立读取访问控制、阶段 5.1 格式适配、阶段 5.2A 时间媒体与采样交付、阶段 5.2B 时间媒体检索/字幕/转写/试听、阶段 5.3 模型与骨骼动画、阶段 6.1 多库协调/跨库移动及阶段 6.2A 远程 TCP 传输/多租户归属与主机接管 Core/API 与协调器、CLI 及阶段 6.2B 独立只读检索服务 Core/API 与 `shiori-search` 及阶段 6.3 实时协作与冲突处理 Core/API（`events.watch`、`assets.merge_metadata`、`assets.merge_frame_structure`、`admin.conflict_decisions.list`、schema v23）均已实现；库 schema 当前 v23（v22→v23 迁移）；MCP 工具面保持 21/13/15/21（阶段 6.3 不新增 MCP 工具）；桌面端同步管理通道白名单/薄包装（未新增协作 UI）） |
+| 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 交付与运维、阶段 3.3 单机发布、阶段 4.1 连续选材、阶段 4.2 模型切换/索引代次、阶段 4.3 权利事实/独立读取访问控制、阶段 5.1 格式适配、阶段 5.2A 时间媒体与采样交付、阶段 5.2B 时间媒体检索/字幕/转写/试听、阶段 5.3 模型与骨骼动画、阶段 6.1 多库协调/跨库移动及阶段 6.2A 远程 TCP 传输/多租户归属与主机接管 Core/API 与协调器、CLI 及阶段 6.2B 独立只读检索服务 Core/API 与 `shiori-search` 及阶段 6.3 实时协作与冲突处理 Core/API（`events.watch`、`assets.merge_metadata`、`assets.merge_frame_structure`、`admin.conflict_decisions.list`、schema v23）及阶段 7 历史库升级/联合验收文档签收均已完成；库 schema 当前 v23（v22→v23 迁移，阶段 7 未改变 schema）；MCP 工具面保持 21/13/15/21（阶段 6.3/7 不新增 MCP 工具）；桌面端同步管理通道白名单/薄包装（未新增协作或跨库移动 UI）；完整版本地开发与自动验收已完成，Windows 原生/Arch 实机/CI 实跑/真实外部模型/发布版桌面工件仍未验证） |
 | 协议版本 | `1` |
-| 设计依据 | [设计书 v0.35](../DESIGN.md) · [实现与交付计划 v0.33](../IMPLEMENTATION.md) |
+| 设计依据 | [设计书 v0.35](../DESIGN.md) · [实现与交付计划 v0.34](../IMPLEMENTATION.md) |
 | 对应类型 | `crates/shiori-api` |
 
 本文定义 Core daemon 的本地传输、通道鉴权、方法、错误、存储语义、合成样本和预览/指纹规则。接口字段、错误码和信封以本文为准；实现、测试与 `crates/shiori-api` 的 DTO 必须与本文同步。设计行为以设计书为准，交付范围以实现计划为准。
@@ -3181,6 +3181,7 @@ type ExportManifestItem = {
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.45 | 2026-12-24 | 阶段 7 文档签收与版本引用对齐（设计书 v0.35、实现与交付计划 v0.34；库 schema 保持 v23，无新接口语义）：更新文头状态为阶段 7 历史库升级/联合验收与完整版本地验收完成，保持“当前契约定为 23”与 MCP 工具面 21/13/15/21 不变；阶段 7 历史库升级与联合流程测试仅使用既有 API/存储语义，未修改本契约方法、DTO 或错误码。 |
 | v0.44 | 2026-12-24 | 阶段 6.3 实时协作 Core/API 与契约（设计书 v0.35、实现计划 v0.33，库 schema v23）：§1.3 增加 v23 迁移与备份校验/恢复说明；§4 增加 `events.watch`、`assets.merge_metadata`、`assets.merge_frame_structure` 与仅 admin 的 `admin.conflict_decisions.list`；§8.1 schema 23；§6.2 乐观并发补充基线/合并前置校验；§8.7 事件操作人/差异/决定过滤与 `stream_epoch`，新增 `events.watch` 长轮询、超时/关闭/会话撤销/访问代次返回语义；§8.11/§8.33 指向合并命令；§8.42 v23 决定表/列/行校验与恢复保留、事件流代次递增；新增 §8.69 `assets.merge_metadata`/`assets.merge_frame_structure` 参数、状态、冲突选择、人工值校验、字段策略/人工值保护/ACL、`dry_run`/幂等、决定记录/审计/事件语义与 DTO/错误，§8.70 `admin.conflict_decisions.list` 游标分页与视图；同步 MCP 文头引用（工具面保持 21/13/15/21）。 |
 | v0.43 | 2026-12-24 | 阶段 6.2B 独立只读检索服务审查修复（设计书 v0.34、实现计划 v0.32，库 schema 保持 v22 无迁移）：§8.68 快照 schema v2（`ocr_content` 分段、写前文档/字节上限）、逐候选 `fields_mask`/带因子 `query_units`/`literal_filename` 排序与进程内一致评分、请求级总 deadline/写超时/`timeout`/槽位回收、解析归一化缓存与加载前后指纹闭环、Core 快照摘要/代次缓存与离线跳过重建、响应 `matched_terms`/计数/截断严格校验、截断/复核不一致/非环回开关复核降级与新增稳定原因、`--shutdown-on-stdin-eof` 优雅关闭、快照摘要 `shiori-search` 打包；同步 MCP 文头引用。 |
 | v0.42 | 2026-12-24 | 阶段 6.2A 审查修复（设计书 v0.33、实现计划 v0.31，库 schema 保持 v22 无迁移）：§2.1 补充 TCP 连接上限/空闲与写超时/优雅关闭语义与可选覆盖环境变量；§3/§8.4 禁止 TCP data 通道匿名 `session.open`（`tcp_bootstrap_disabled`），要求 admin 签发会话；§4 增加 `admin.tenant.ensure`；§8.66 增加原子租户绑定/幂等/`tenant_mismatch` 语义；§8.67 增加 Hub 跨租户全局重复拒绝与状态锁复检、每次操作复核 Core 租户/实例身份、`library add` 数据通道实例校验、令牌文件绝对化与 `admin_token_*` 字段统一（兼容旧 `admin_auth_*`）、failover 写权释放证明（`write_ownership_unverified`、拒绝超时/目录缺失/锁未释放、仅接受明确拒绝连接）、transfer 配额锁内复检与缺失大小重算、`core restart/upgrade` 保留非环回监听开关；同步 MCP 文头引用。 |

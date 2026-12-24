@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.4 |
+| 版本 | v0.5 |
 | 日期 | 2026-12-24 |
 | 阶段 | 4.1 至 7，完整版 |
 | 输入 | [v1 交付物](./02-v1.md) · [完整交付范围](../IMPLEMENTATION.md) |
@@ -39,6 +39,8 @@ flowchart TD
 
 **验收**　两个会话创建不同顺序的候选集。在其中一个会话查看预览期间换版、移入回收站并撤销部分授权。检查编号对应的版本、失效提示和写回结果。取消一个长任务，另一个会话仍能完成相似检索。复核候选、引用和任务的会话归属。
 
+> 阶段 4.1 已实现（库 schema v15、Core API v0.31、MCP v0.23；MCP 新增只读 `find_similar`/`manage_candidates`/`cancel_job`/`get_capabilities` 与候选引用模式，CLI 增加 `capabilities`、`candidate`、`find-similar` 与 `job cancel`，桌面同步白名单/薄包装）；验收记录见[阶段 4.1 实测验收记录](./04-acceptance.md#阶段-41-实测验收记录2026-12-23)。
+
 ## 4.2 模型切换
 
 1. 为外部、本地与混合部署列出能力表，记录文本编码、图文共享空间、分析、转写和重排的可用组合。确定哪些任务能在本地完成，哪些任务获准调用外部模型。
@@ -47,6 +49,8 @@ flowchart TD
 
 **验收**　断开外部服务完成一次本地选材，再用同一素材执行混合检索。对照模型切换前后的资产 ID、版本、Blob 哈希、人工描述与帧引用，核对重建范围和检索质量。审核纯本地任务的外部调用次数为零。在定时窗口中途切换视觉模型，检查剩余批次、两代模型的覆盖率和累计费用。[调度验收](./04-acceptance.md#延后分析与批量补标)
 
+> 阶段 4.2 已实现（库 schema v16、Core API v0.32；提供方部署/本地能力/共享图文空间、外部与本地用量/出域标记、索引头/代次/回滚、切换预演/提交/激活/回滚、固定单元调度与冻结样本比较；CLI 增加 `analysis capabilities`/`switch`/`index` 与 `provider set` 部署参数，交付时 MCP 工具面保持 19 个、桌面新方法桥接未同步）；验收记录见[阶段 4.2 实测验收记录](./04-acceptance.md#阶段-42-实测验收记录2026-12-23)。
+
 ## 4.3 权利与读取范围
 
 1. **权利事实。** 从来源凭据、许可范围、适用期限和复核情况等业务样本确定字段、取值、未知值、字段来源与负责主体。明确哪些字段可用于查询，哪些判断需要人工处理。为 v1 存量记录设计可追溯的迁移与补录流程。
@@ -54,6 +58,8 @@ flowchart TD
 3. **全路径实施。** 先将范围和可读字段应用到候选、排序证据及 facet 计数，再覆盖预览、OCR、摘要、历史版本、资源、导出、缓存、任务和事件。缺失字段筛选与覆盖率只统计获准读取的字段和资产。加入 4.1 的候选集与相似检索后重跑这组用例。
 
 **验收**　给两个主体配置不同可见范围，在同一库执行同一句查询。逐项核对候选、计数、摘要和预览内容。调整普通标签与集合成员后复测访问范围。对权利字段执行授权修订、未知值补录和回滚，复查来源及审计。
+
+> 阶段 4.3 已实现（库 schema v17、Core API v0.33、MCP v0.25；7 个权利字段显式已知/未知、修订/历史/来源/复核与 `get_rights`、独立访问规则与全路径过滤；CLI `rights`/`access-rule` 命令，桌面仅同步白名单/薄包装）；验收记录见[阶段 4.3 实测验收记录](./04-acceptance.md#阶段-43-实测验收记录2026-12-23)。
 
 ## 5.1 格式适配
 
@@ -69,7 +75,7 @@ flowchart TD
 
 **验收**　每个格式族都从真实格式的合成文件开始，保留读取器版本、源文件清单、定位结果和导出复验记录。按格式记录支持范围，遇到未知类型返回明确的能力信息。单个包失败时，核对同批次其余包的导入结果。
 
-> 阶段 5.1 已落地 Core/API 与库 schema v18、MCP 工具面（21 工具与档位 13/15/21，`inspect_content` 封装 `content.*`、搜索格式过滤与 `content_locations` 定位提示）、CLI `content formats/inspect/units/read-unit/preview` 命令及桌面管理通道白名单/薄包装同步（未新增内容格式 UI）：格式支持版本矩阵、解析状态（含缺外部工具 `tool_missing` 降级）、内容定位符与受控预览见设计书 §12 与 Core API §8.59–§8.60；各格式族正常/缺件/换版/损坏样本、工具版本与实测验收记录见[阶段 5.1 实测验收记录](./04-acceptance.md#阶段-51-实测验收记录2026-12-23)。视频/音频（5.2）与模型/骨骼动画（5.3）格式仍待后续阶段。
+> 阶段 5.1 已落地 Core/API 与库 schema v18、MCP 工具面（21 工具与档位 13/15/21，`inspect_content` 封装 `content.*`、搜索格式过滤与 `content_locations` 定位提示）、CLI `content formats/inspect/units/read-unit/preview` 命令及桌面管理通道白名单/薄包装同步（未新增内容格式 UI）：格式支持版本矩阵、解析状态（含缺外部工具 `tool_missing` 降级）、内容定位符与受控预览见设计书 §12 与 Core API §8.59–§8.60；各格式族正常/缺件/换版/损坏样本、工具版本与实测验收记录见[阶段 5.1 实测验收记录](./04-acceptance.md#阶段-51-实测验收记录2026-12-23)。视频/音频（5.2）与模型/骨骼动画（5.3）见后续小节，均已实现。
 
 ## 5.2 视频与音频
 
@@ -79,7 +85,7 @@ flowchart TD
 
 **验收**　用包含两处相似画面和两段同词对白的短片，分别从画面、字幕和声音检索。验证定位、试听、导出时间范围和源版本一致。替换视频后核对新旧片段的来源，另测纯音频、静音视频、可变帧率及转写失败。
 
-> 阶段 5.2 已落地 Core/API 与库 schema v20（5.2A 时间媒体导入/轨道探测/共享采样计划/定时预览/导出/另存，5.2B `media_index` 检查点任务、字幕/转写/OCR/画面相似检索、`content.audition` 与 `admin.media_index.submit`）、MCP 工具面保持 21 与档位 13/15/21（`inspect_content` 试听与时间线、`get_previews` 定时预览、`export_assets` `timed_frames`、`find_similar` 时间参考、`search_assets` 时间定位、`get_job` 媒体索引摘要）、CLI `content audition`/`preview timed`/`media index submit`/`analysis` 转录支持与 timed 导出/另存透传及桌面白名单/薄包装同步（未新增时间媒体 UI）。实现语义见设计书 §13–§14 与 Core API §8.61–§8.63；合成火花视频 `[3.200, 3.700)`@24Hz 12 帧预览/导出/另存、字幕/转写/OCR/画面相似检索、媒体索引检查点/取消/重启与工具缺失/纯音频/静音/VFR/转写失败降级证据见[阶段 5.2 实测验收记录](./04-acceptance.md#阶段-52-实测验收记录2026-12-24)。模型/骨骼动画（5.3）见下节；后续 6.x 能力仍待实现。
+> 阶段 5.2 已落地 Core/API 与库 schema v20（5.2A 时间媒体导入/轨道探测/共享采样计划/定时预览/导出/另存，5.2B `media_index` 检查点任务、字幕/转写/OCR/画面相似检索、`content.audition` 与 `admin.media_index.submit`）、MCP 工具面保持 21 与档位 13/15/21（`inspect_content` 试听与时间线、`get_previews` 定时预览、`export_assets` `timed_frames`、`find_similar` 时间参考、`search_assets` 时间定位、`get_job` 媒体索引摘要）、CLI `content audition`/`preview timed`/`media index submit`/`analysis` 转录支持与 timed 导出/另存透传及桌面白名单/薄包装同步（未新增时间媒体 UI）。实现语义见设计书 §13–§14 与 Core API §8.61–§8.63；合成火花视频 `[3.200, 3.700)`@24Hz 12 帧预览/导出/另存、字幕/转写/OCR/画面相似检索、媒体索引检查点/取消/重启与工具缺失/纯音频/静音/VFR/转写失败降级证据见[阶段 5.2 实测验收记录](./04-acceptance.md#阶段-52-实测验收记录2026-12-24)。模型/骨骼动画（5.3）见下节；阶段 6.1–6.3 与阶段 7 见后续小节并已实现。
 
 ### 从火花视频交付序列帧
 
@@ -103,7 +109,7 @@ flowchart TD
 
 **验收**　对三类素材各执行一次导入、查找、预览、换版、历史读取和导出。验证同名贴图按包内角色正确解析，历史封面和原文件来自同一版本。
 
-> 阶段 5.3 已落地 Core/API 与库 schema v21（`asset_classes.model` 支持、glTF/GLB/OBJ/Spine 3.8/4.x/Live2D model3 及独立二进制包报告格式、`model_*`/`spine_*`/`live2d_*` 内容单元、内置确定性渲染器与 `shiori-texture-thumb` 降级、`previews.model`/`content.preview kind=model`/`content.inspect` 模型摘要、模型过滤/facet 与 `content_locations`、换版/历史/导出复验/备份恢复懒重建/ACL）、MCP（21 工具与 13/15/21 档位不变，`get_previews` 模型模式、`inspect_content` 模型摘要/`kind=model`/`selector`、`search_assets` 六个模型过滤字段、`list_facets` 显式模型 facet）、CLI（`preview model`、`content preview --kind model/--selector` 与 `content inspect/units` 模型输出、`search --filters` 模型字段）及桌面管理通道白名单/薄包装同步（未新增模型 UI）。实现语义见设计书 §15 与 Core API §8.64；合成 glTF/GLB/OBJ/Spine/Live2D 样本的导入/检索/预览/换版/历史/导出复验、渲染器禁用/渲染失败/坏几何/缺件/二进制包降级证据见[阶段 5.3 实测验收记录](./04-acceptance.md#阶段-53-实测验收记录2026-12-24)。后续 6.x 能力仍待实现。
+> 阶段 5.3 已落地 Core/API 与库 schema v21（`asset_classes.model` 支持、glTF/GLB/OBJ/Spine 3.8/4.x/Live2D model3 及独立二进制包报告格式、`model_*`/`spine_*`/`live2d_*` 内容单元、内置确定性渲染器与 `shiori-texture-thumb` 降级、`previews.model`/`content.preview kind=model`/`content.inspect` 模型摘要、模型过滤/facet 与 `content_locations`、换版/历史/导出复验/备份恢复懒重建/ACL）、MCP（21 工具与 13/15/21 档位不变，`get_previews` 模型模式、`inspect_content` 模型摘要/`kind=model`/`selector`、`search_assets` 六个模型过滤字段、`list_facets` 显式模型 facet）、CLI（`preview model`、`content preview --kind model/--selector` 与 `content inspect/units` 模型输出、`search --filters` 模型字段）及桌面管理通道白名单/薄包装同步（未新增模型 UI）。实现语义见设计书 §15 与 Core API §8.64；合成 glTF/GLB/OBJ/Spine/Live2D 样本的导入/检索/预览/换版/历史/导出复验、渲染器禁用/渲染失败/坏几何/缺件/二进制包降级证据见[阶段 5.3 实测验收记录](./04-acceptance.md#阶段-53-实测验收记录2026-12-24)。阶段 6.1–6.3 与阶段 7 见后续小节并已实现。
 
 ## 6.1 多库
 
@@ -113,7 +119,7 @@ flowchart TD
 
 **验收**　在两个库放入同名不同内容、不同名相同内容和共享历史样本。分别在传输中、目标已提交和源库状态变更后中断。恢复后逐一核对可用副本、身份映射、幂等结果和两端审计。让一个库离线，检查查询覆盖说明和其他库的可用性。
 
-> 阶段 6.1 已落地 Core/API/协调器/CLI、桌面只读多库视图与库 schema v22：`crates/shiori-hub` 协调器（`--hub-dir`/`SHIORI_HUB_DIR` 原子状态、库注册/探测/离线、跨库检索按库 RRF/FileRef 内容指纹去重/绑定索引代次游标/路由读取、transfer `plan`/`commit`/`resume`/`status` 状态机）、Core 仅 admin 的 `admin.transfer.preflight/export/import/finalize/status` 与 `transfer_receipts` 回执表（自包含 `transfer.json`+`blobs/<sha256>` 包、路径安全/摘要/原子发布、幂等与冲突、目标先接收后源移入回收站并保留版本可恢复、两端事件与审计、备份 v22 校验并保留回执）、CLI `shiori hub library/search/asset/preview/content(read/inspect)/transfer` 命令、桌面端 `admin.transfer.*` 白名单/薄包装与素材库页只读“多库”标签（已注册库在线/离线/身份/schema 与跨库检索来源库/重复来源/覆盖说明，无库注册或跨库移动 UI）；MCP 工具面保持 21 与档位 13/15/21（MCP 单库绑定，不新增多库工具）。实现语义见设计书 §16 与 Core API §8.65；真实双 Core 的库探测/离线覆盖/去重/共享版本/分页与索引代次冲突/路由读取/三种中断与恢复/包校验失败与按回执重建/冲突/源恢复/两端与 hub 审计测试见 `crates/shiori-core/tests/phase6_1.rs`、Hub 单元测试与 `crates/shiori-cli/tests/phase6_1.rs`（4 项）；验收记录、测试计数与未验证项（不同模型空间仅验证 RRF 合并说明、Windows/Arch/CI、跨库移动 UI 与真实多库桌面手工走查）见[阶段 6.1 实测验收记录](./04-acceptance.md#阶段-61-实测验收记录2026-12-24)；阶段 6.2 见下，6.3 实时协作与阶段 7 仍待后续。
+> 阶段 6.1 已落地 Core/API/协调器/CLI、桌面只读多库视图与库 schema v22：`crates/shiori-hub` 协调器（`--hub-dir`/`SHIORI_HUB_DIR` 原子状态、库注册/探测/离线、跨库检索按库 RRF/FileRef 内容指纹去重/绑定索引代次游标/路由读取、transfer `plan`/`commit`/`resume`/`status` 状态机）、Core 仅 admin 的 `admin.transfer.preflight/export/import/finalize/status` 与 `transfer_receipts` 回执表（自包含 `transfer.json`+`blobs/<sha256>` 包、路径安全/摘要/原子发布、幂等与冲突、目标先接收后源移入回收站并保留版本可恢复、两端事件与审计、备份 v22 校验并保留回执）、CLI `shiori hub library/search/asset/preview/content(read/inspect)/transfer` 命令、桌面端 `admin.transfer.*` 白名单/薄包装与素材库页只读“多库”标签（已注册库在线/离线/身份/schema 与跨库检索来源库/重复来源/覆盖说明，无库注册或跨库移动 UI）；MCP 工具面保持 21 与档位 13/15/21（MCP 单库绑定，不新增多库工具）。实现语义见设计书 §16 与 Core API §8.65；真实双 Core 的库探测/离线覆盖/去重/共享版本/分页与索引代次冲突/路由读取/三种中断与恢复/包校验失败与按回执重建/冲突/源恢复/两端与 hub 审计测试见 `crates/shiori-core/tests/phase6_1.rs`、Hub 单元测试与 `crates/shiori-cli/tests/phase6_1.rs`（10 项）；验收记录、测试计数与未验证项（不同模型空间仅验证 RRF 合并说明、Windows/Arch/CI、跨库移动 UI 与真实多库桌面手工走查）见[阶段 6.1 实测验收记录](./04-acceptance.md#阶段-61-实测验收记录2026-12-24)；阶段 6.2 见下；阶段 6.3 实时协作与阶段 7 联合验收已实现，分别见[阶段 6.3 实测验收记录](./04-acceptance.md#阶段-63-实测验收记录2026-12-24)与[阶段 7 联合验收记录](./04-acceptance.md#阶段-7-联合验收记录2026-12-24)。
 
 ## 6.2 远程与多租户
 
@@ -124,7 +130,7 @@ flowchart TD
 
 **验收**　在两台主机为两个租户建立同名库、同名资产和相同的搜索任务。核对每个主体看到的列表、计数、预览、任务及结果与预期清单完全一致。恢复其中一方的库，复验另一方正在运行的查询和写入。
 
-> 阶段 6.2（6.2A/6.2B）已落地 Core/API/协调器/CLI、桌面只读状态与库 schema v22（Core API v0.43、MCP v0.34、设计书 v0.34、实现计划 v0.32，MCP 工具面保持 21/13/15/21）：6.2A 可选环回 TCP `--data-listen`/`--admin-listen` 与运行时描述符、TCP 连接上限/空闲与写超时/排空关闭、禁止 TCP data 匿名 `session.open` 并由 admin 签发委托会话、非环回 `SHIORI_ALLOW_REMOTE_BIND=1` 显式开关；`admin.tenant.get/set/ensure/stats` 与 `admin.server.info` 租户/监听字段；Hub 租户归属/配额/全命令隔离/跨租户全局重复拒绝/每次操作复核身份与租户/令牌来源（不泄密）；`library failover` 写权释放严格证明（`write_ownership_unverified`/`old_core_still_online`）、新 Core 库标识/租户/schema/data 会话验证与原子注册更新、单租户备份恢复接管隔离；CLI `--tenant`、`hub tenant list/get/set-quota`、`hub library failover` 与 `core restart/upgrade` 保留监听及非环回开关。6.2B `<library>/derived/search_service/snapshot.json` schema v2（字段分段/含 OCR 内容单元、写前上限/私有目录原子写）、独立 `shiori-search`（只读快照、仅环回、单行 NDJSON、候选/字段掩码/代次校验、请求级总时限/写超时/并发槽位/指纹缓存/优雅关闭、不打开数据库或 Blob）、仅 admin 的 `admin.search_service.get/set/sync`（默认关闭、回环校验、非环回开关每次复核、幂等/审计/`search_service.changed`）、`assets.search` 严格复核响应并降级进程内词法路径（`retrieval.search_service`/`notes`）、备份恢复/损坏或删除按需重建；CLI `search-service get/set/sync`（稳定输出/幂等/审计/恢复重建/关闭行为不变）；桌面 `admin.tenant.ensure` 与 `admin.search_service.*` 白名单/薄包装及设置“系统与诊断”只读搜索服务状态；`shiori-search` 纳入发布归档、Arch 包、安装说明与冒烟（debug 工件打包/校验/冒烟本地通过）。测试见 `crates/shiori-core/tests/phase6_2a.rs`（5 项）、`phase6_2b.rs`（8 项）与 `search_service` 单元（11 项）、Hub 单元（11 项）、`crates/shiori-cli/tests/phase6_2.rs`（12 项）及桌面/前端测试；workspace 588 项、验收记录与未验证项（真实 TLS 终止代理/跨主机网络、Windows/Arch/CI 实跑、真实外部模型、release profile 工件）见[阶段 6.2 实测验收记录](./04-acceptance.md#阶段-62-实测验收记录2026-12-24)。阶段 6.3 见下；阶段 7 尚未实现。
+> 阶段 6.2（6.2A/6.2B）已落地 Core/API/协调器/CLI、桌面只读状态与库 schema v22（Core API v0.43、MCP v0.34、设计书 v0.34、实现计划 v0.32，MCP 工具面保持 21/13/15/21）：6.2A 可选环回 TCP `--data-listen`/`--admin-listen` 与运行时描述符、TCP 连接上限/空闲与写超时/排空关闭、禁止 TCP data 匿名 `session.open` 并由 admin 签发委托会话、非环回 `SHIORI_ALLOW_REMOTE_BIND=1` 显式开关；`admin.tenant.get/set/ensure/stats` 与 `admin.server.info` 租户/监听字段；Hub 租户归属/配额/全命令隔离/跨租户全局重复拒绝/每次操作复核身份与租户/令牌来源（不泄密）；`library failover` 写权释放严格证明（`write_ownership_unverified`/`old_core_still_online`）、新 Core 库标识/租户/schema/data 会话验证与原子注册更新、单租户备份恢复接管隔离；CLI `--tenant`、`hub tenant list/get/set-quota`、`hub library failover` 与 `core restart/upgrade` 保留监听及非环回开关。6.2B `<library>/derived/search_service/snapshot.json` schema v2（字段分段/含 OCR 内容单元、写前上限/私有目录原子写）、独立 `shiori-search`（只读快照、仅环回、单行 NDJSON、候选/字段掩码/代次校验、请求级总时限/写超时/并发槽位/指纹缓存/优雅关闭、不打开数据库或 Blob）、仅 admin 的 `admin.search_service.get/set/sync`（默认关闭、回环校验、非环回开关每次复核、幂等/审计/`search_service.changed`）、`assets.search` 严格复核响应并降级进程内词法路径（`retrieval.search_service`/`notes`）、备份恢复/损坏或删除按需重建；CLI `search-service get/set/sync`（稳定输出/幂等/审计/恢复重建/关闭行为不变）；桌面 `admin.tenant.ensure` 与 `admin.search_service.*` 白名单/薄包装及设置“系统与诊断”只读搜索服务状态；`shiori-search` 纳入发布归档、Arch 包、安装说明与冒烟（debug 工件打包/校验/冒烟本地通过）。测试见 `crates/shiori-core/tests/phase6_2a.rs`（5 项）、`phase6_2b.rs`（8 项）与 `search_service` 单元（11 项）、Hub 单元（11 项）、`crates/shiori-cli/tests/phase6_2.rs`（12 项）及桌面/前端测试；workspace 588 项、验收记录与未验证项（真实 TLS 终止代理/跨主机网络、Windows/Arch/CI 实跑、真实外部模型、release profile 工件）见[阶段 6.2 实测验收记录](./04-acceptance.md#阶段-62-实测验收记录2026-12-24)。阶段 6.3 见下，阶段 7 见下节并已实现。
 
 ## 6.3 实时协作
 
@@ -134,7 +140,7 @@ flowchart TD
 
 **验收**　两个人类客户端和两个 AI 会话共同完成查找、标注、审批、交付及撤销。比较重连后的视图与 Core 的权威查询，核对版本、修订和审计逐项对应。
 
-> 阶段 6.3 已落地 Core/API、CLI、桌面适配与验收（库 schema v23，Core API v0.44、MCP v0.35、设计书 v0.35、实现计划 v0.33，MCP 工具面保持 21/13/15/21）：`events.watch` 长轮询与 `stream_epoch`/缺口/重复/actor/差异可见性；`assets.merge_metadata` 三方合并（local/current/manual、人工值校验、字段策略与人工值保护、`needs_resolution`、`dry_run`、幂等、`conflict_decisions`/审计/事件）；`assets.merge_frame_structure`（历史基线、`stale_version`、规范化差异、不可变新版本、决定记录）；`admin.conflict_decisions.list`；schema v23 迁移与备份校验/恢复递增事件流代次；CLI `events watch`/`asset merge-metadata`/`asset merge-frame-structure`/`conflict-decisions list`；桌面白名单/薄包装、事件流改为 `events.watch` 长轮询与 seq 去重/epoch 重置、元数据编辑器冲突合并面板（帧结构合并无桌面 UI，由 CLI/API 提供）。测试见 `crates/shiori-core/tests/phase6_3.rs`（5 项）、`crates/shiori-cli/tests/phase6_3.rs`（5 项）、前端 157 项与构建、桌面/MCP 回归；验收记录、测试计数与未验证项（真实多进程桌面 UI 手工走查、Windows/Arch/CI、真实外部模型、release profile 工件）见[阶段 6.3 实测验收记录](./04-acceptance.md#阶段-63-实测验收记录2026-12-24)。阶段 7 联合验收尚未实现。
+> 阶段 6.3 已落地 Core/API、CLI、桌面适配与验收（库 schema v23，Core API v0.44、MCP v0.35、设计书 v0.35、实现计划 v0.33，MCP 工具面保持 21/13/15/21）：`events.watch` 长轮询与 `stream_epoch`/缺口/重复/actor/差异可见性；`assets.merge_metadata` 三方合并（local/current/manual、人工值校验、字段策略与人工值保护、`needs_resolution`、`dry_run`、幂等、`conflict_decisions`/审计/事件）；`assets.merge_frame_structure`（历史基线、`stale_version`、规范化差异、不可变新版本、决定记录）；`admin.conflict_decisions.list`；schema v23 迁移与备份校验/恢复递增事件流代次；CLI `events watch`/`asset merge-metadata`/`asset merge-frame-structure`/`conflict-decisions list`；桌面白名单/薄包装、事件流改为 `events.watch` 长轮询与 seq 去重/epoch 重置、元数据编辑器冲突合并面板（帧结构合并无桌面 UI，由 CLI/API 提供）。测试见 `crates/shiori-core/tests/phase6_3.rs`（9 项，含复审补充 4 项）、`crates/shiori-cli/tests/phase6_3.rs`（5 项）、前端 157 项与构建、桌面/MCP 回归；验收记录、测试计数与未验证项（真实多进程桌面 UI 手工走查、Windows/Arch/CI、真实外部模型、release profile 工件）见[阶段 6.3 实测验收记录](./04-acceptance.md#阶段-63-实测验收记录2026-12-24)。阶段 7 见下节，已实现并完成本地自动验收。
 
 ## 7 联合验收
 
@@ -145,3 +151,5 @@ flowchart TD
 3. 在处理中切换模型、重启 Worker、让一个客户端断开后重连。核对候选来源、导出与预览、版本历史、权限、任务进度和审计。最后从备份恢复并重新定位历史帧与媒体片段。
 
 将联合流程与每个格式的独立验收记录关联到设计覆盖表。逐项附上可运行的版本、复现入口、实测结果和报告位置。[验收与设计覆盖表](./04-acceptance.md)
+
+> 阶段 7 已实现并完成本地自动验收（库 schema v23、Core API v0.45、MCP v0.36、设计书 v0.35、实现与交付计划 v0.34）：`crates/shiori-core/tests/phase7.rs`（5 项）覆盖 MVP schema v4 与 v1 schema v14 历史样本库自动迁移与旧任务/旧资产复跑、迁移失败回滚与未来 schema 退出码 4，以及 `joint_workflow_fresh_environment`/`joint_workflow_upgraded_v14_environment` 对上述三步的联合工作流（双库+真实 Hub+两租户、权利/访问控制、检索/`find_similar`/候选集/时间媒体/转写/试听、人类确认/帧结构合并、模型与 Spine/glTF 选定、Hub 跨库移动中断恢复、frames/timed_frames/source_files 导出与清单哈希、模型切换/回滚、Core kill/restart 恢复、`events.watch` 断线重连/epoch/审计、备份恢复与历史帧/媒体重定位、Hub failover）；ffmpeg 缺失时按条件跳过并保留无 PATH 跳过验证。记录、命令、测试计数与未验证项（Windows/Arch/CI 实跑、真实外部模型、真实专用 3D/Spine/Live2D 运行时、真实跨主机/TLS 代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release 工件未重建）见[阶段 7 联合验收记录](./04-acceptance.md#阶段-7-联合验收记录2026-12-24)与[设计覆盖表](./04-acceptance.md#设计覆盖表)。

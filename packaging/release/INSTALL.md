@@ -1,8 +1,8 @@
 # Shiori 0.2.0 测试版安装与使用说明
 
-本文对应 Shiori 0.2.0 测试版（内部 v1 单机版交付；应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI，`shiori-mcp` 是独立 MCP 适配器，`shiori-search` 是可选独立只读检索服务，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI、MCP 与只读检索服务不依赖 UI 运行。
+本文对应 Shiori 0.2.0 测试版（完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已完成本地开发与自动验收；完整版 release profile 工件尚未重建，应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI（内置多库协调器 `shiori-hub` 库），`shiori-mcp` 是独立 MCP 适配器（21 个工具、档位 13/15/21），`shiori-search` 是可选独立只读检索服务，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI、MCP 与只读检索服务不依赖 UI 运行。
 
-> 平台验证状态以仓库 `docs/release/v1.md` 的发布记录为准；本文说明安装与操作方式，不替代发布验收记录。
+> 平台验证状态以仓库 `docs/release/v1.md` 的发布记录为准；本文说明安装与操作方式，不替代发布验收记录。完整版各阶段本地 Linux 自动验收记录、未验证项与阶段 7 联合验收见 `docs/handbook/04-acceptance.md`。
 
 ## 1. 发布工件
 
@@ -454,8 +454,8 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 ## 8. 已知限制与能力边界
 
 - 当前 0.2.0 测试版运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）、文档/表格/字幕/归档文件包、`timed_media` 视频/音频容器（受控 FFmpeg/ffprobe），以及模型/骨骼动画文件包（glTF/GLB、OBJ/MTL、Spine 3.8/4.x 骨架+图集、Live2D model3；`spine_skel`/`moc3`/`fbx`/`blend` 仅识别与头部报告，不在内置渲染器中解码，专用运行时加载未验证）。模型预览使用内置确定性渲染器，不等同于完整 3D/Spine/Live2D 运行时（不模拟 IK/约束/网格变形或 moc3 姿态）。
-- 多库与远程多租户：每个 Core 仍只服务一个库；可通过 `shiori hub` 向协调器注册多个独立 Core、按租户隔离地跨库检索与跨库移动、租户配额与主机接管（`library failover`），桌面“素材库 > 多库”提供只读库状态与跨库检索（不含库注册或跨库移动/租户 UI）。Core/CLI/Hub 支持可选环回 TCP 与显式非环回开关，但不内置 TLS；真实 TLS 终止代理、SSH 隧道与跨主机部署不在当前验证范围。多人实时协作（阶段 6.3）已提供 `events.watch` 长轮询、`asset merge-metadata`/`merge-frame-structure`、`conflict-decisions list` 与桌面事件流/元数据冲突合并面板（帧结构合并仅 CLI/API）；真实多进程桌面 UI 手工走查与 Windows/Arch/CI 实跑未验证。
-- 权限为三档会话能力 + 字段策略 + 权利事实与独立读取访问规则 + 直接导出目标路径安全 + 人工审批；不提供集合/字段级 ACL（Collection/Tag 是元数据，不参与访问控制）。
+- 多库与远程多租户：每个 Core 仍只服务一个库；可通过 `shiori hub` 向协调器注册多个独立 Core、按租户隔离地跨库检索与跨库移动、租户配额与主机接管（`library failover`），桌面“素材库 > 多库”提供只读库状态与跨库检索（不含库注册或跨库移动/租户 UI）。Core/CLI/Hub 支持可选环回 TCP 与显式非环回开关，但不内置 TLS；真实 TLS 终止代理、SSH 隧道与跨主机部署不在当前验证范围。多人实时协作（阶段 6.3）已提供 `events.watch` 长轮询、`asset merge-metadata`/`merge-frame-structure`、`conflict-decisions list` 与桌面事件流/元数据冲突合并面板（帧结构合并仅 CLI/API）；阶段 7 历史库升级与联合工作流已通过本地自动测试，完整版 release profile 工件尚未重建；真实多进程桌面 UI 手工走查与 Windows/Arch/CI 实跑未验证。
+- 权限为三档会话能力 + 字段策略 + 权利事实与独立读取访问规则 + 直接导出目标路径安全 + 人工审批；资源/字段/集合读取隔离由独立访问规则实现（Collection/Tag 本身仍为元数据，不参与访问控制），系统不提供 DRM 或自动合规裁决。
 - 独立只读检索服务 `shiori-search` 为可选部署（默认关闭），只计算词法候选并始终经 Core 复核；不可用/超时/截断/复核不一致时自动降级进程内词法检索。
 - 模型提供方当前通过 HTTP 接口接入；真实外部模型未在发布冒烟中验证，需按实际配置评估。
 - 桌面端使用系统 WebView（Linux WebKitGTK / Windows WebView2）；原生窗口行为、文件对话框、拖拽与浅色/深色等系统主题依赖平台组件，需在真实图形桌面会话中验证；浏览器联调环境不能使用本地素材库创建/打开与原生对话框。

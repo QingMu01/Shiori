@@ -4,6 +4,21 @@
 
 Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版本与权限集中在单一 Core 进程，AI 通过 MCP 检索和操作资产，人类通过桌面 UI 创建/打开素材库、导入素材、连接 AI、授权智能体并处理审批待办。
 
+> **当前状态（2026-12-24）**：完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已实现并完成本地 Linux 自动验收（库 schema v23；MCP 21 个工具、档位可见 13/15/21；Core API v0.45、MCP v0.36、设计书 v0.35、实现与交付计划 v0.34、验收记录 v0.26）。本地验收覆盖阶段 7 历史库升级（MVP schema v4 与 v1 schema v14 样本库）与联合工作流；未验证项（Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件重建）不得视为已验证。详见[验收手册的阶段 7 联合验收记录](docs/handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)与[设计覆盖表](docs/handbook/04-acceptance.md#设计覆盖表)。
+
+## 完整版概览
+
+- **连续选材与任务控制**（4.1）：会话候选集（捕获版本/修订/序列/帧、解析状态、按捕获引用预览与受策略写回）、参考帧相似检索 `find_similar`、会话能力查询、任务取消与历史。
+- **模型切换与索引代次**（4.2）：外部/本地/混合部署与任务局部性、外部/本地用量与出域日志、索引头/代次/回滚、切换预演/固定批次/激活/回滚、冻结样本比较。
+- **权利事实与独立访问控制**（4.3）：7 个可按字段区分已知/未知的权利字段、修订/补录/回退历史与来源、按主体绑定资源/字段/集合的读取规则及全路径过滤。
+- **格式适配与内容定位**（5.1）：资产类别注册表、不可变文件包与文件角色、Aseprite/TexturePacker/LibGDX/Spine 图集、Godot/Unity 描述、文本/表格/字幕/HTML/SVG/PDF/ZIP 解析与带定位符的内容单元、受控预览与导出。
+- **视频与音频**（5.2）：`timed_media` 导入与受控 FFmpeg/ffprobe 探测、共享有理采样计划、定时预览/导出/另存、`media_index` 检查点长任务、侧载/内嵌字幕、转写、帧 OCR/画面相似检索、`content.audition` 与时间定位。
+- **模型与骨骼动画**（5.3）：glTF/GLB/OBJ、Spine 3.8/4.x、Live2D model3 文件包解析与内容单元、内置确定性渲染器与降级、模型过滤/facet、换版/历史/导出复验。
+- **多库协调**（6.1）：独立 `shiori-hub` 协调器、库注册/探测/离线覆盖、跨库 RRF 合并与内容指纹去重/索引代次游标/路由读取、自包含跨库移动包与 `plan/commit/resume` 中断恢复。
+- **远程部署与多租户**（6.2）：环回 TCP 数据/管理入口与显式非环回开关、租户归属/配额/跨租户隔离、主机接管 `library failover` 与单租户恢复、独立只读检索服务 `shiori-search`（词法候选始终经 Core 复核并自动降级）。
+- **实时协作**（6.3）：`events.watch` 长轮询与 `stream_epoch`/缺口检测/操作人差异、元数据三方合并 `assets.merge_metadata`、播放语义合并 `assets.merge_frame_structure`、`conflict_decisions` 决定记录与备份恢复代次递增。
+- **联合验收**（7）：MVP/v1 历史样本库升级、旧任务复跑、空环境与升级环境的跨库/跨媒体/多租户/模型切换/重启恢复/事件重连/备份恢复/Hub failover 联合流程，见[阶段 7 联合验收记录](docs/handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)。
+
 ## 设计重点
 
 - **单一权威**：只有 Core 修改权威状态（元数据、版本、内容、权限、审计）；UI、MCP、CLI 和 Worker 都通过 Core 工作。
@@ -24,6 +39,41 @@ Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版
 - **桌面流程**：面向普通用户的桌面端覆盖创建/打开素材库、受控上传导入与切分确认、连接 AI 与智能体授权、待处理审批与任务、回收站恢复和设置诊断；窗口关闭后 Core 与后台任务继续运行。
 - **人工审批与可恢复性**：超出授权或策略阈值的操作需要绑定参数的人工审批；版本、回收站、备份与恢复覆盖完整生命周期。
 - **实时协作与冲突处理**：`events.watch` 在单请求内长轮询增量事件（操作人 `actor`、元数据变更字段与修订差异、`stream_epoch`/缺口检测、隐藏事件推进游标）；断线重连按 `after_seq` 重试并按 `seq` 去重，`gap` 或 `stream_epoch` 变化（库恢复后递增）时失效并重读视图。元数据使用基线修订三方合并（`assets.merge_metadata`：local/current/manual 选择、人工值校验、字段策略与人工值保护、未解决返回 `needs_resolution` 且不写权威、`dry_run` 与幂等），播放语义使用历史版本基线合并（`assets.merge_frame_structure`：`stale_version` 冲突返回当前版本摘要、规范化后创建不可变新版本）；每次实际合并写入 `conflict_decisions`（`admin.conflict_decisions.list` 可分页查询）并记录审计与事件。
+
+## 安装与二进制
+
+完整版组件包括：
+
+- `shiori-core`：常驻权威 Core（含可选独立只读检索服务 `shiori-search` 二进制，归属 `crates/shiori-core`）。
+- `shiori-search`：可选只读检索服务，仅监听字面量环回地址、只读 Core 物化的派生快照，默认关闭（见下文）。
+- `shiori`：管理/脚本 CLI，内置多库协调器 `shiori-hub` 库（不单独发布二进制）。
+- `shiori-mcp`：独立 MCP 适配器（stdio 与鉴权回环 HTTP，21 个工具、档位 13/15/21）。
+- `shiori-desktop`：Tauri 2 桌面应用。
+
+从源码构建需要 Rust、Node.js、pnpm 与 Tauri 平台依赖（见“开发”）。发布工件（Linux `tar.gz`、Windows `zip`、Arch `.pkg.tar.zst`）由 `scripts/package-release.mjs`/`scripts/package-arch.mjs` 生成，包含 `shiori-core`、`shiori-search`、`shiori`、`shiori-mcp`、`shiori-desktop`、`INSTALL.md`、`RELEASE.json` 与 `SHA256SUMS`；安装、升级、备份恢复与 MCP 配置详见 [包装与安装说明](packaging/release/INSTALL.md)。完整版本地验收已通过，但完整版 release profile 工件尚未重建；[v1 发布记录](docs/release/v1.md) 保留当时发布事实。
+
+### 最小快速开始
+
+```bash
+# 启动独立 Core（库/运行时目录自选，CLI 与桌面使用一致路径）
+shiori --runtime-dir "$RUNTIME" core start --library "$LIBRARY"
+
+# 通过 CLI 导入素材、检索并读取预览/内容
+shiori --runtime-dir "$RUNTIME" import-root add "$IMPORT_ROOT"
+shiori --runtime-dir "$RUNTIME" import plan --root-id "$ROOT_ID" --manifest manifest.json --json
+shiori --runtime-dir "$RUNTIME" import commit --draft-id "$DRAFT_ID" --wait --json
+shiori --runtime-dir "$RUNTIME" search "向上爆发" --json
+shiori --runtime-dir "$RUNTIME" preview get --asset-id "$ASSET" --kind frame --json
+
+# 启动 MCP（以素材库目录为入口，自动启动/复用 Core 并核验库身份）
+SHIORI_LIBRARY_DIR="$LIBRARY" shiori-mcp
+
+# 多库协调（两个独立 Core 注册后跨库检索/移动）
+shiori --hub-dir "$HUB_DIR" hub library add --alias library-a --library "$LIB_A" --runtime-dir "$RUNTIME_A"
+shiori --hub-dir "$HUB_DIR" hub search "向上爆发" --library library-a --json
+```
+
+更多命令（上传/审批/导出/时间媒体/模型/权利/访问规则/检索服务/协作合并/备份/多租户与主机接管）见下文对应章节与 `shiori --help`。
 
 ## 架构概览
 
@@ -92,8 +142,9 @@ shiori --runtime-dir "$RUNTIME" search-service set --enabled false --json
 | [MCP 契约](docs/contracts/mcp.md) | MCP 适配器 stdio/HTTP 行为、工具 schema、可见性、资源 URI 与错误映射 |
 | [实现与交付计划](docs/IMPLEMENTATION.md) | 技术基线、交付阶段、验收条件与后续能力 |
 | [安装与使用说明](packaging/release/INSTALL.md) | 发布工件校验、安装/升级/备份恢复、MCP 配置与已知限制 |
-| [发布记录](docs/release/v1.md) | 当前版本验证、工件与平台检查清单 |
-| [验收手册](docs/handbook/04-acceptance.md) | 各交付点的验收范围、结果与设计覆盖表 |
+| [发布记录](docs/release/v1.md) | v1/0.1.x/0.2.0 发布记录与检查清单（历史；完整版状态与未验证项见验收手册） |
+| [验收手册](docs/handbook/04-acceptance.md) | 各交付点的验收范围、结果、阶段 4.1–7 记录、阶段 7 联合验收与设计覆盖表 |
+| [完整版手册](docs/handbook/03-full.md) | 阶段 4.1–7 连续选材、模型切换、权利/访问、格式、音视频、模型动画、多库、远程租户与实时协作的验收步骤 |
 | [混合检索评估报告](docs/reports/v1-retrieval-eval.md) | 词法基线与混合检索的指标、阈值断言与复现方式 |
 | [AGENTS.md](AGENTS.md) | 仓库开发约定、实现与测试命令、注释与 Git 约定 |
 
@@ -184,6 +235,13 @@ shiori --runtime-dir "$RUNTIME" conflict-decisions list --asset-id "$ASSET" --ki
 ```
 
 `needs_resolution` 表示仍有未解决冲突且未写入权威、幂等记录、审计、事件或决定记录；`dry_run` 不写入任何状态；实际合并写入 `conflict_decisions` 并发出 `asset.metadata_merged`/`asset.frame_structure_merged` 事件。桌面元数据编辑器在 `stale_revision` 时提供三方合并面板；帧结构合并当前由 CLI/API 提供（桌面无帧结构编辑入口）。MCP 工具面保持 21 个与档位 13/15/21（AI 继续使用 `update_metadata`/`set_frame_structure` 并接收 `stale_revision`/`stale_version`，合并入口面向人类 CLI/UI）。
+
+## 限制与未验证项
+
+- **未验证平台/部署**：Windows 原生构建与运行、Arch 实机 makepkg/pacman 安装、GitHub Actions 实跑、真实跨主机远程部署与 TLS 终止代理、真实外部模型供应商质量/延迟/计费、真实专用 3D/Spine/Live2D 游戏引擎运行时加载导出包，以及发布版桌面二进制与原生 GUI 手工点击走查均未验证；完整版 release profile 工件尚未重建。本地 Linux 自动测试通过不代表未执行平台的结果。
+- **模型与渲染边界**：内置模型渲染器是确定性的静态/拼图预览，不模拟完整 3D/Spine IK/约束/网格变形或 Live2D moc3 姿态；独立二进制模型包（`spine_skel`/`moc3`/`fbx`/`blend`）仅做识别与头部报告；模型视觉向量/跨模态重排未单独实现。
+- **桌面范围**：保持五视图；多库仅提供只读库状态与跨库检索（库注册/跨库移动走 CLI）、事件流为 `events.watch` 长轮询、元数据冲突提供合并面板；帧结构合并、租户管理与权限/访问规则仍通过 CLI/API；未执行真实多进程桌面 UI 手工走查。
+- **协作与安全边界**：Core 不内置 TLS，非环回监听/检索服务/直连需显式环境开关并置于受保护传输之后；访问规则提供资源/字段/集合读取隔离，系统不承担数字版权管理（DRM）或自动合规裁决。
 
 ## 开发
 
