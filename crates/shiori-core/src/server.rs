@@ -3,14 +3,14 @@
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use shiori_api::{
     ApiError, ApiResponse, Channel, ErrorCode, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 
-use crate::dispatch;
+use crate::dispatch::{self, TransportKind};
 use crate::endpoint::{Listener, Stream};
 use crate::log;
 use crate::state::CoreState;
@@ -18,13 +18,57 @@ use crate::state::CoreState;
 enum FrameRead {
     Frame(Vec<u8>),
     TooLarge,
+    Timeout,
     Eof,
     Io(io::Error),
 }
 
 const READ_CHUNK: usize = 8192;
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_MAX_CONNECTIONS: usize = 128;
+/// Wake read loops periodically so shutdown can close idle connections even
+/// when their configured idle timeout is long.
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-fn read_frame(stream: &mut Stream, pending: &mut Vec<u8>, max: usize) -> FrameRead {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConnectionTimeouts {
+    idle: Duration,
+    write: Duration,
+}
+
+fn env_millis(name: &str, default: Duration) -> Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(default)
+}
+
+fn connection_timeouts() -> ConnectionTimeouts {
+    ConnectionTimeouts {
+        idle: env_millis("SHIORI_CONNECTION_IDLE_TIMEOUT_MS", DEFAULT_IDLE_TIMEOUT),
+        write: env_millis("SHIORI_CONNECTION_WRITE_TIMEOUT_MS", DEFAULT_WRITE_TIMEOUT),
+    }
+}
+
+fn max_connections() -> usize {
+    std::env::var("SHIORI_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MAX_CONNECTIONS)
+}
+
+fn read_frame(
+    stream: &mut Stream,
+    pending: &mut Vec<u8>,
+    max: usize,
+    idle: Duration,
+    shutdown: &crate::shutdown::Shutdown,
+) -> FrameRead {
+    let deadline = Instant::now() + idle;
     loop {
         if let Some(position) = pending.iter().position(|byte| *byte == b'\n') {
             let line_len = position + 1;
@@ -43,11 +87,36 @@ fn read_frame(stream: &mut Stream, pending: &mut Vec<u8>, max: usize) -> FrameRe
             pending.clear();
             return FrameRead::TooLarge;
         }
+        if shutdown.is_requested() {
+            return FrameRead::Eof;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return FrameRead::Timeout;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let slice = remaining
+            .min(SHUTDOWN_POLL_INTERVAL)
+            .max(Duration::from_millis(1));
+        if let Err(error) = stream.set_read_timeout(Some(slice)) {
+            return FrameRead::Io(error);
+        }
         let mut chunk = [0u8; READ_CHUNK];
         match stream.read(&mut chunk) {
             Ok(0) => return FrameRead::Eof,
             Ok(read) => pending.extend_from_slice(&chunk[..read]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                if shutdown.is_requested() {
+                    return FrameRead::Eof;
+                }
+                if Instant::now() >= deadline {
+                    return FrameRead::Timeout;
+                }
+            }
             Err(error) => return FrameRead::Io(error),
         }
     }
@@ -99,14 +168,39 @@ fn log_response(channel: Channel, response: &ApiResponse, started: Instant) {
     log::info("request_completed", &fields);
 }
 
-pub fn handle_connection(state: Arc<CoreState>, channel: Channel, mut stream: Stream) {
+pub(crate) fn handle_connection(
+    state: Arc<CoreState>,
+    channel: Channel,
+    mut stream: Stream,
+    timeouts: ConnectionTimeouts,
+) {
+    if let Err(error) = stream.set_write_timeout(Some(timeouts.write)) {
+        log::warn(
+            "connection_write_timeout_set_failed",
+            &[("detail", Value::String(error.to_string()))],
+        );
+    }
+    let transport = if stream.is_tcp() {
+        TransportKind::Tcp
+    } else {
+        TransportKind::Local
+    };
     let mut pending = Vec::new();
     loop {
-        match read_frame(&mut stream, &mut pending, MAX_REQUEST_BYTES) {
+        if state.shutdown.is_requested() {
+            break;
+        }
+        match read_frame(
+            &mut stream,
+            &mut pending,
+            MAX_REQUEST_BYTES,
+            timeouts.idle,
+            &state.shutdown,
+        ) {
             FrameRead::Frame(line) => {
                 let guard = state.shutdown.enter();
                 let started = Instant::now();
-                let outcome = dispatch::handle_line(&state, channel, &line);
+                let outcome = dispatch::handle_line_on(&state, channel, transport, &line);
                 let write_result = send_response(&mut stream, &outcome.response);
                 log_response(channel, &outcome.response, started);
                 drop(guard);
@@ -151,6 +245,7 @@ pub fn handle_connection(state: Arc<CoreState>, channel: Channel, mut stream: St
                 drop(guard);
                 break;
             }
+            FrameRead::Timeout => break,
             FrameRead::Eof => break,
             FrameRead::Io(error) => {
                 if error.kind() != io::ErrorKind::ConnectionReset {
@@ -166,6 +261,8 @@ pub fn handle_connection(state: Arc<CoreState>, channel: Channel, mut stream: St
 }
 
 pub fn spawn_accept_loop(state: Arc<CoreState>, channel: Channel, listener: Listener) {
+    let timeouts = connection_timeouts();
+    let max_connections = max_connections();
     let result = thread::Builder::new()
         .name(match channel {
             Channel::Admin => "shiori-admin-accept".to_string(),
@@ -177,10 +274,34 @@ pub fn spawn_accept_loop(state: Arc<CoreState>, channel: Channel, listener: List
                 if shutdown.is_requested() {
                     break;
                 }
+                let Some(connection_guard) = shutdown.try_register_connection(max_connections)
+                else {
+                    log::warn(
+                        "connection_limit_reached",
+                        &[
+                            (
+                                "channel",
+                                Value::String(
+                                    match channel {
+                                        Channel::Admin => "admin",
+                                        Channel::Data => "data",
+                                    }
+                                    .to_string(),
+                                ),
+                            ),
+                            ("limit", Value::from(max_connections as u64)),
+                        ],
+                    );
+                    drop(stream);
+                    continue;
+                };
                 let connection_state = state.clone();
                 let spawn_result = thread::Builder::new()
                     .name("shiori-connection".to_string())
-                    .spawn(move || handle_connection(connection_state, channel, stream));
+                    .spawn(move || {
+                        let _guard = connection_guard;
+                        handle_connection(connection_state, channel, stream, timeouts);
+                    });
                 if let Err(error) = spawn_result {
                     log::error(
                         "connection_thread_spawn_failed",

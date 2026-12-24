@@ -1,9 +1,10 @@
-//! Phase 6.2A CLI + hub end-to-end tests: tenant ownership, tenant-scoped
-//! search/routing/transfers, quotas, remote TCP transport and host failover.
+//! Phase 6.2A/B CLI + hub end-to-end tests: tenant ownership, tenant-scoped
+//! search/routing/transfers, quotas, remote TCP transport, host failover and
+//! the independent read-only search service.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -70,6 +71,42 @@ struct Core {
 impl Core {
     fn start(base: &Path, name: &str, tcp: bool) -> Self {
         Self::start_at(base, name, None, None, tcp)
+    }
+
+    fn start_with_env(base: &Path, name: &str, envs: &[(&str, &str)]) -> Self {
+        let library = base.join(name).join("library");
+        let runtime = base.join(name).join("runtime");
+        let library_str = library.to_string_lossy().into_owned();
+        let runtime_str = runtime.to_string_lossy().into_owned();
+        let args = [
+            "--runtime-dir",
+            &runtime_str,
+            "core",
+            "start",
+            "--library",
+            &library_str,
+            "--json",
+        ];
+        let started = parse_json(&run_raw_env(&args, envs));
+        assert_eq!(started["started"], json!(true), "{started}");
+        let token = fs::read_to_string(runtime.join("admin.token"))
+            .expect("read admin token")
+            .trim()
+            .to_string();
+        Self {
+            library,
+            runtime,
+            stopped: false,
+            data_address: started
+                .get("data_listen")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            admin_address: started
+                .get("admin_listen")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            token,
+        }
     }
 
     fn start_at(
@@ -419,6 +456,50 @@ fn add_tcp_library(
     hub_json_env(hub_dir, tenant, &refs, envs)
 }
 
+fn start_existing_core(library: &Path, runtime: &Path) -> Core {
+    let library_str = library.to_string_lossy().into_owned();
+    let runtime_str = runtime.to_string_lossy().into_owned();
+    let args = [
+        "--runtime-dir",
+        &runtime_str,
+        "core",
+        "start",
+        "--library",
+        &library_str,
+        "--data-listen",
+        "127.0.0.1:0",
+        "--admin-listen",
+        "127.0.0.1:0",
+        "--json",
+    ];
+    let started = parse_json(&run_raw(&args));
+    assert_eq!(started["started"], json!(true), "{started}");
+    let token = fs::read_to_string(runtime.join("admin.token"))
+        .expect("read admin token")
+        .trim()
+        .to_string();
+    Core {
+        library: library.to_path_buf(),
+        runtime: runtime.to_path_buf(),
+        stopped: false,
+        data_address: started["data_listen"].as_str().map(str::to_string),
+        admin_address: started["admin_listen"].as_str().map(str::to_string),
+        token,
+    }
+}
+
+fn run_in_dir_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(shiori_bin());
+    command
+        .current_dir(cwd)
+        .args(args)
+        .env("SHIORI_CORE_BIN", core_bin());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("run shiori")
+}
+
 fn tenant_entry<'a>(list: &'a Value, tenant: &str) -> &'a Value {
     list["tenants"]
         .as_array()
@@ -525,6 +606,38 @@ fn tenant_isolation_quota_tcp_transport_and_tenant_management() {
         "{non_loopback}"
     );
     assert!(!non_loopback.contains(&alpha_token));
+    // With the explicit remote-connect opt-in the address passes validation
+    // and fails only because nothing is listening there.
+    let non_loopback_allowed = hub_failure_env(
+        &hub_dir,
+        "alpha",
+        &[
+            "library",
+            "add",
+            "--alias",
+            "remote",
+            "--library",
+            &alpha.library.to_string_lossy(),
+            "--runtime-dir",
+            &alpha.runtime.to_string_lossy(),
+            "--data-address",
+            "0.0.0.0:41000",
+            "--admin-address",
+            "127.0.0.1:41001",
+        ],
+        &[
+            (alpha_token_env, alpha_token.as_str()),
+            ("SHIORI_ALLOW_REMOTE_HUB_CONNECT", "1"),
+        ],
+    );
+    assert!(
+        !non_loopback_allowed.contains("remote_address_not_allowed"),
+        "{non_loopback_allowed}"
+    );
+    assert!(
+        non_loopback_allowed.contains("library_offline"),
+        "{non_loopback_allowed}"
+    );
 
     // Second alpha library and beta library (same alias across tenants).
     let added_second = add_tcp_library(
@@ -1600,4 +1713,1191 @@ fn failover_accepts_an_offline_old_library() {
     assert_eq!(search["items"][0]["library_id"], json!(expected_library_id));
     restored.stop();
     old.mark_stopped();
+}
+
+#[test]
+fn token_file_relative_path_is_absolutized_and_fields_match_contract() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let hub_dir = tmp.path().join("hub");
+    let core = Core::start(tmp.path(), "filecore", true);
+    let tokens_dir = tmp.path().join("tokens");
+    fs::create_dir_all(&tokens_dir).expect("tokens dir");
+    let relative = "tokens/filecore-admin.token";
+    let absolute = tokens_dir.join("filecore-admin.token");
+    fs::write(&absolute, format!("{}\n", core.token)).expect("write token file");
+    let canonical = fs::canonicalize(&absolute).expect("canonical token path");
+
+    let args: Vec<String> = vec![
+        "--hub-dir".to_string(),
+        hub_dir.to_string_lossy().into_owned(),
+        "--tenant".to_string(),
+        "alpha".to_string(),
+        "--json".to_string(),
+        "hub".to_string(),
+        "library".to_string(),
+        "add".to_string(),
+        "--alias".to_string(),
+        "main".to_string(),
+        "--library".to_string(),
+        core.library.to_string_lossy().into_owned(),
+        "--runtime-dir".to_string(),
+        core.runtime.to_string_lossy().into_owned(),
+        "--data-address".to_string(),
+        core.data_address.clone().expect("data address"),
+        "--admin-address".to_string(),
+        core.admin_address.clone().expect("admin address"),
+        "--admin-token-file".to_string(),
+        relative.to_string(),
+    ];
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_in_dir_env(tmp.path(), &refs, &[]);
+    let added = parse_json(&output);
+    assert_eq!(
+        added["library"]["admin_token_file"],
+        json!(canonical.to_string_lossy())
+    );
+    assert!(added["library"].get("admin_token_env").is_none());
+    assert!(added["library"].get("admin_auth_file").is_none());
+    assert!(added["library"].get("admin_auth_env").is_none());
+
+    let state_text = fs::read_to_string(hub_dir.join("hub.json")).expect("hub state");
+    assert!(
+        !state_text.contains(&core.token),
+        "token value must never enter hub state"
+    );
+    assert!(!state_text.contains("admin_auth_file"), "{state_text}");
+    assert!(!state_text.contains("admin_auth_env"), "{state_text}");
+    let state: Value = serde_json::from_str(&state_text).expect("state json");
+    assert_eq!(
+        state["libraries"][0]["admin_token_file"],
+        json!(canonical.to_string_lossy())
+    );
+
+    // Subsequent hub commands run from another working directory and still
+    // find the token file through the stored absolute path.
+    let probe = hub_json(&hub_dir, "alpha", &["library", "probe", "--alias", "main"]);
+    assert_eq!(probe["libraries"][0]["online"], json!(true), "{probe}");
+    let listed = hub_json(&hub_dir, "alpha", &["library", "list"]);
+    assert_eq!(
+        listed["libraries"][0]["admin_token_file"],
+        json!(canonical.to_string_lossy())
+    );
+}
+
+#[test]
+fn library_add_rejects_mismatched_data_channel_instance() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let hub_dir = tmp.path().join("hub");
+    let mut old = Core::start(tmp.path(), "data-old", true);
+    let token_env = "SHIORI_HUB_TEST_DATA_MISMATCH";
+    let old_envs = [(token_env, old.token.as_str())];
+
+    let backup_dir = tmp.path().join("data-backup");
+    old.admin()
+        .admin_backup_create(
+            &BackupCreateParams {
+                destination: backup_dir.to_string_lossy().into_owned(),
+            },
+            None,
+        )
+        .expect("backup old");
+    let restored_dir = tmp.path().join("data-restored");
+    old.admin()
+        .admin_backup_restore(
+            &BackupRestoreParams {
+                backup_path: backup_dir.to_string_lossy().into_owned(),
+                target_path: restored_dir.to_string_lossy().into_owned(),
+                expected_snapshot_sha256: None,
+            },
+            None,
+        )
+        .expect("restore old");
+    let restored_runtime = tmp.path().join("data-restored-runtime");
+    let mut restored = start_existing_core(&restored_dir, &restored_runtime);
+    assert_eq!(restored.library_id(), old.library_id());
+
+    // Admin endpoint is the original Core while the data endpoint belongs to
+    // the restored copy with the same library_id but a different instance.
+    let failure = hub_failure_env(
+        &hub_dir,
+        "default",
+        &[
+            "library",
+            "add",
+            "--alias",
+            "main",
+            "--library",
+            &old.library.to_string_lossy(),
+            "--runtime-dir",
+            &old.runtime.to_string_lossy(),
+            "--data-address",
+            restored.data_address.as_deref().expect("restored data"),
+            "--admin-address",
+            old.admin_address.as_deref().expect("old admin"),
+            "--admin-token-env",
+            token_env,
+        ],
+        &old_envs,
+    );
+    assert!(failure.contains("library_mismatch"), "{failure}");
+    let listed = hub_json_env(&hub_dir, "default", &["library", "list"], &old_envs);
+    assert_eq!(listed["libraries"].as_array().unwrap().len(), 0);
+
+    // Correct endpoints then register successfully.
+    let added = add_tcp_library(
+        &hub_dir,
+        "default",
+        "main",
+        &old,
+        &old_envs,
+        Some(token_env),
+        None,
+        true,
+    );
+    assert_eq!(added["library"]["library_id"], json!(old.library_id()));
+    restored.stop();
+    old.stop();
+}
+
+#[test]
+fn concurrent_tenant_add_has_one_winner_and_rebind_blocks_hub_operations() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let hub_dir = tmp.path().join("hub");
+    let mut main = Core::start(tmp.path(), "race-main", true);
+    let mut second = Core::start(tmp.path(), "race-second", true);
+    let token_env = "SHIORI_HUB_TEST_RACE_TOKEN";
+    let main_token = main.token.clone();
+    let hub_str = hub_dir.to_string_lossy().into_owned();
+    let library_str = main.library.to_string_lossy().into_owned();
+    let runtime_str = main.runtime.to_string_lossy().into_owned();
+    let data = main.data_address.clone().expect("data");
+    let admin = main.admin_address.clone().expect("admin");
+
+    let spawn_add = |tenant: &'static str| {
+        let hub_str = hub_str.clone();
+        let library_str = library_str.clone();
+        let runtime_str = runtime_str.clone();
+        let data = data.clone();
+        let admin = admin.clone();
+        let token = main_token.clone();
+        std::thread::spawn(move || {
+            let mut command = Command::new(shiori_bin());
+            command
+                .args([
+                    "--hub-dir",
+                    &hub_str,
+                    "--tenant",
+                    tenant,
+                    "--json",
+                    "hub",
+                    "library",
+                    "add",
+                    "--alias",
+                    "main",
+                    "--library",
+                    &library_str,
+                    "--runtime-dir",
+                    &runtime_str,
+                    "--data-address",
+                    &data,
+                    "--admin-address",
+                    &admin,
+                    "--admin-token-env",
+                    token_env,
+                ])
+                .env("SHIORI_CORE_BIN", core_bin())
+                .env(token_env, token);
+            command.output().expect("run add")
+        })
+    };
+    let first = spawn_add("alpha");
+    let second_handle = spawn_add("beta");
+    let outputs = [
+        ("alpha", first.join().expect("join alpha")),
+        ("beta", second_handle.join().expect("join beta")),
+    ];
+    let mut winner: Option<&'static str> = None;
+    let mut loser: Option<&'static str> = None;
+    for (tenant, output) in &outputs {
+        if output.status.success() {
+            assert!(winner.is_none(), "only one tenant may register the Core");
+            winner = Some(tenant);
+            let value: Value = serde_json::from_slice(&output.stdout).expect("success json");
+            assert_eq!(value["library"]["alias"], json!("main"));
+            assert_eq!(value["library"]["tenant_id"], json!(tenant));
+        } else {
+            loser = Some(tenant);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("tenant_mismatch"), "{stderr}");
+        }
+    }
+    let winner = winner.expect("one tenant must win");
+    let loser = loser.expect("one tenant must lose");
+    assert_eq!(
+        main.admin()
+            .admin_tenant_get()
+            .expect("bound tenant")
+            .tenant_id
+            .as_deref(),
+        Some(winner)
+    );
+    let winner_list = hub_json(&hub_dir, winner, &["library", "list"]);
+    assert_eq!(winner_list["libraries"].as_array().unwrap().len(), 1);
+    let loser_list = hub_json(&hub_dir, loser, &["library", "list"]);
+    assert_eq!(loser_list["libraries"].as_array().unwrap().len(), 0);
+
+    // Register a second library for the same tenant so transfer planning can
+    // resolve both endpoints before checking the source session.
+    let second_token_file = tmp.path().join("race-second.token");
+    fs::write(&second_token_file, format!("{}\n", second.token)).expect("write second token");
+    let added_second = add_tcp_library(
+        &hub_dir,
+        winner,
+        "second",
+        &second,
+        &[],
+        None,
+        Some(&second_token_file),
+        true,
+    );
+    assert_eq!(added_second["library"]["tenant_id"], json!(winner));
+
+    // Admin rebinding a Core after registration makes every Hub operation
+    // re-check and fail with tenant_mismatch.
+    main.admin()
+        .admin_tenant_set(
+            &TenantSetParams {
+                tenant_id: "intruder".to_string(),
+            },
+            None,
+        )
+        .expect("rebind main core");
+    let main_envs = [(token_env, main_token.as_str())];
+    let probe = hub_json_env(
+        &hub_dir,
+        winner,
+        &["library", "probe", "--alias", "main"],
+        &main_envs,
+    );
+    assert_eq!(probe["libraries"][0]["online"], json!(true), "{probe}");
+    assert_eq!(probe["libraries"][0]["matches_registration"], json!(false));
+    assert_eq!(
+        probe["libraries"][0]["error_code"],
+        json!("tenant_mismatch")
+    );
+    let search_failure = hub_failure_env(&hub_dir, winner, &["search", "anything"], &main_envs);
+    assert!(
+        search_failure.contains("tenant_mismatch"),
+        "{search_failure}"
+    );
+    let route_failure = hub_failure_env(
+        &hub_dir,
+        winner,
+        &[
+            "asset",
+            "get",
+            "--library",
+            "main",
+            "--asset-id",
+            "00000000-0000-7000-8000-000000000000",
+        ],
+        &main_envs,
+    );
+    assert!(route_failure.contains("tenant_mismatch"), "{route_failure}");
+    let transfer_failure = hub_failure_env(
+        &hub_dir,
+        winner,
+        &[
+            "transfer",
+            "plan",
+            "--source",
+            "main",
+            "--target",
+            "second",
+            "--asset-id",
+            "00000000-0000-7000-8000-000000000000",
+        ],
+        &main_envs,
+    );
+    assert!(
+        transfer_failure.contains("tenant_mismatch"),
+        "{transfer_failure}"
+    );
+    second.stop();
+    main.stop();
+}
+
+#[test]
+fn failover_requires_verified_write_ownership_release() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let hub_dir = tmp.path().join("hub");
+    let mut old = Core::start(tmp.path(), "verify-old", true);
+    let token_env = "SHIORI_HUB_TEST_FAILOVER_VERIFY";
+    let old_token = old.token.clone();
+    let old_envs = [(token_env, old_token.as_str())];
+    add_tcp_library(
+        &hub_dir,
+        "default",
+        "main",
+        &old,
+        &old_envs,
+        Some(token_env),
+        None,
+        true,
+    );
+
+    let backup_dir = tmp.path().join("verify-backup");
+    old.admin()
+        .admin_backup_create(
+            &BackupCreateParams {
+                destination: backup_dir.to_string_lossy().into_owned(),
+            },
+            None,
+        )
+        .expect("backup old");
+    let restored_dir = tmp.path().join("verify-restored");
+    old.admin()
+        .admin_backup_restore(
+            &BackupRestoreParams {
+                backup_path: backup_dir.to_string_lossy().into_owned(),
+                target_path: restored_dir.to_string_lossy().into_owned(),
+                expected_snapshot_sha256: None,
+            },
+            None,
+        )
+        .expect("restore old");
+    let restored_runtime = tmp.path().join("verify-restored-runtime");
+    let mut restored = start_existing_core(&restored_dir, &restored_runtime);
+
+    old.stop();
+    // The endpoint is gone but another process still holds core.lock: failover
+    // must refuse after the timeout and leave the registration unchanged.
+    let lock_path = old.library.join("core.lock");
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open core.lock");
+    lock_file.lock().expect("hold core.lock");
+    let failover_args = [
+        "library",
+        "failover",
+        "--alias",
+        "main",
+        "--library",
+        &restored_dir.to_string_lossy(),
+        "--runtime-dir",
+        &restored_runtime.to_string_lossy(),
+        "--timeout-seconds",
+        "1",
+    ];
+    let held_failure = hub_failure_env(&hub_dir, "default", &failover_args, &old_envs);
+    assert!(
+        held_failure.contains("old_core_still_online"),
+        "{held_failure}"
+    );
+    lock_file.unlock().expect("release core.lock");
+    drop(lock_file);
+
+    // An unreachable/timing-out old endpoint with no explicit shutdown evidence
+    // must be rejected as unverified rather than treated as offline.
+    let state_path = hub_dir.join("hub.json");
+    let original_state: Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("read state")).expect("state json");
+    let original_admin = original_state["libraries"][0]["admin_address"].clone();
+    let mut edited = original_state.clone();
+    edited["libraries"][0]["admin_address"] = json!("192.0.2.1:1");
+    fs::write(&state_path, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+    let unreachable_envs = [
+        (token_env, old_token.as_str()),
+        ("SHIORI_ALLOW_REMOTE_HUB_CONNECT", "1"),
+    ];
+    let unreachable_failure =
+        hub_failure_env(&hub_dir, "default", &failover_args, &unreachable_envs);
+    assert!(
+        unreachable_failure.contains("write_ownership_unverified"),
+        "{unreachable_failure}"
+    );
+    let mut restored_state = original_state;
+    restored_state["libraries"][0]["admin_address"] = original_admin;
+    fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&restored_state).unwrap(),
+    )
+    .unwrap();
+
+    // A missing library directory cannot provide lock proof and has no
+    // shutdown evidence, so it is rejected as unverified.
+    let hidden_library = tmp.path().join("verify-old-hidden");
+    fs::rename(&old.library, &hidden_library).expect("hide library dir");
+    let missing_dir_failure = hub_failure_env(&hub_dir, "default", &failover_args, &old_envs);
+    assert!(
+        missing_dir_failure.contains("write_ownership_unverified"),
+        "{missing_dir_failure}"
+    );
+    fs::rename(&hidden_library, &old.library).expect("restore library dir");
+    let listed = hub_json_env(&hub_dir, "default", &["library", "list"], &old_envs);
+    assert_eq!(
+        listed["libraries"][0]["runtime_dir"],
+        json!(old.runtime.to_string_lossy())
+    );
+    restored.stop();
+    old.mark_stopped();
+}
+
+#[test]
+fn transfer_missing_size_is_recomputed_and_resume_rechecks_quota() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let hub_dir = tmp.path().join("hub");
+    let mut source = Core::start(tmp.path(), "size-source", true);
+    let mut target = Core::start(tmp.path(), "size-target", true);
+    let source_token_file = tmp.path().join("size-source.token");
+    let target_token_file = tmp.path().join("size-target.token");
+    fs::write(&source_token_file, format!("{}\n", source.token)).expect("source token");
+    fs::write(&target_token_file, format!("{}\n", target.token)).expect("target token");
+    add_tcp_library(
+        &hub_dir,
+        "default",
+        "source",
+        &source,
+        &[],
+        None,
+        Some(&source_token_file),
+        true,
+    );
+    add_tcp_library(
+        &hub_dir,
+        "default",
+        "target",
+        &target,
+        &[],
+        None,
+        Some(&target_token_file),
+        true,
+    );
+    let root = tmp.path().join("size-root");
+    fs::create_dir_all(&root).unwrap();
+    let root_id = add_root(&source, &root);
+    write_file(&root, "transfer.png", &make_png(77));
+    let asset = import_asset(&source, &root_id, "transfer.png", "Transfer Size", "/s");
+    let plan = hub_json(
+        &hub_dir,
+        "default",
+        &[
+            "transfer",
+            "plan",
+            "--source",
+            "source",
+            "--target",
+            "target",
+            "--asset-id",
+            &asset.asset_id,
+        ],
+    );
+    let transfer_id = plan["transfer_id"]
+        .as_str()
+        .expect("transfer id")
+        .to_string();
+    let original_size = plan["total_size_bytes"].as_u64().expect("size");
+    assert!(original_size > 0);
+
+    // Drop the stored size to simulate an older/partial record; quota checks
+    // must recompute it instead of treating the transfer as zero bytes.
+    let state_path = hub_dir.join("hub.json");
+    let mut state: Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("state")).expect("state json");
+    let record = state["transfers"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|record| record["transfer_id"] == json!(transfer_id))
+        .expect("transfer record");
+    record.as_object_mut().unwrap().remove("total_size_bytes");
+    fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+
+    // Simulate a concurrent quota reduction while commit is waiting for the
+    // hub state lock: the in-lock recheck must reject the already-started
+    // commit instead of applying the stale pre-lock quota snapshot.
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(hub_dir.join(".hub.lock"))
+        .expect("open hub lock");
+    lock_file.lock().expect("hold hub lock");
+    let hub_args = [
+        "--hub-dir",
+        &hub_dir.to_string_lossy(),
+        "--tenant",
+        "default",
+        "--json",
+        "hub",
+        "transfer",
+        "commit",
+        "--transfer-id",
+        &transfer_id,
+    ];
+    let mut commit_child = Command::new(shiori_bin());
+    commit_child
+        .args(hub_args)
+        .env("SHIORI_CORE_BIN", core_bin())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let commit_child = commit_child.spawn().expect("spawn concurrent commit");
+    std::thread::sleep(Duration::from_millis(150));
+    let mut locked_state: Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("state")).expect("state json");
+    locked_state["tenant_quotas"]["default"] =
+        json!({ "max_libraries": 2, "max_transfer_bytes": 1 });
+    fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&locked_state).unwrap(),
+    )
+    .unwrap();
+    lock_file.unlock().expect("release hub lock");
+    drop(lock_file);
+    let commit_output = commit_child.wait_with_output().expect("wait commit child");
+    assert!(
+        !commit_output.status.success(),
+        "concurrent quota reduction must block commit: stdout={} stderr={}",
+        String::from_utf8_lossy(&commit_output.stdout),
+        String::from_utf8_lossy(&commit_output.stderr)
+    );
+    let commit_blocked = String::from_utf8_lossy(&commit_output.stderr).into_owned();
+    assert!(
+        commit_blocked.contains("quota_exceeded"),
+        "{commit_blocked}"
+    );
+    assert!(
+        commit_blocked.contains("max_transfer_bytes"),
+        "{commit_blocked}"
+    );
+    let resume_blocked = hub_failure(
+        &hub_dir,
+        "default",
+        &["transfer", "resume", "--transfer-id", &transfer_id],
+    );
+    assert!(
+        resume_blocked.contains("quota_exceeded"),
+        "{resume_blocked}"
+    );
+
+    hub_json(&hub_dir, "default", &["tenant", "set-quota", "--clear"]);
+    let committed = hub_json(
+        &hub_dir,
+        "default",
+        &["transfer", "commit", "--transfer-id", &transfer_id],
+    );
+    assert_eq!(committed["state"], json!("completed"), "{committed}");
+    let final_state: Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("state")).expect("state json");
+    let restored_record = final_state["transfers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["transfer_id"] == json!(transfer_id))
+        .expect("transfer record");
+    assert_eq!(
+        restored_record["total_size_bytes"].as_u64(),
+        Some(original_size)
+    );
+    target.stop();
+    source.stop();
+}
+
+#[test]
+fn core_restart_preserves_tcp_listeners_and_remote_bind_opt_in() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let library = tmp.path().join("restart-library");
+    let runtime = tmp.path().join("restart-runtime");
+    let runtime_str = runtime.to_string_lossy().into_owned();
+    let library_str = library.to_string_lossy().into_owned();
+    let start_args = [
+        "--runtime-dir",
+        &runtime_str,
+        "core",
+        "start",
+        "--library",
+        &library_str,
+        "--data-listen",
+        "127.0.0.1:0",
+        "--admin-listen",
+        "127.0.0.1:0",
+        "--json",
+    ];
+    let started = parse_json(&run_raw(&start_args));
+    let data_addr = started["data_listen"]
+        .as_str()
+        .expect("data listen")
+        .to_string();
+    let admin_addr = started["admin_listen"]
+        .as_str()
+        .expect("admin listen")
+        .to_string();
+    let restarted = parse_json(&run_raw(&[
+        "--runtime-dir",
+        &runtime_str,
+        "core",
+        "restart",
+        "--json",
+    ]));
+    assert_eq!(restarted["data_listen"], json!(data_addr));
+    assert_eq!(restarted["admin_listen"], json!(admin_addr));
+    let token = fs::read_to_string(runtime.join("admin.token"))
+        .expect("admin token")
+        .trim()
+        .to_string();
+    let mut admin = ApiClient::connect_admin_tcp(&admin_addr, token.clone())
+        .expect("reconnect admin tcp after restart");
+    assert!(admin.admin_server_info().is_ok());
+    let _ = run_raw(&["--runtime-dir", &runtime_str, "core", "stop", "--json"]);
+
+    // Non-loopback listeners were explicitly opted into before restart; the
+    // restart request itself carries no env var but must preserve the opt-in.
+    let remote_runtime = tmp.path().join("remote-runtime");
+    let remote_library = tmp.path().join("remote-library");
+    let remote_runtime_str = remote_runtime.to_string_lossy().into_owned();
+    let remote_library_str = remote_library.to_string_lossy().into_owned();
+    let remote_start_args = [
+        "--runtime-dir",
+        &remote_runtime_str,
+        "core",
+        "start",
+        "--library",
+        &remote_library_str,
+        "--data-listen",
+        "0.0.0.0:0",
+        "--admin-listen",
+        "0.0.0.0:0",
+        "--json",
+    ];
+    let remote_started = parse_json(&run_raw_env(
+        &remote_start_args,
+        &[("SHIORI_ALLOW_REMOTE_BIND", "1")],
+    ));
+    let remote_data = remote_started["data_listen"]
+        .as_str()
+        .expect("remote data listen")
+        .to_string();
+    let remote_admin = remote_started["admin_listen"]
+        .as_str()
+        .expect("remote admin listen")
+        .to_string();
+    assert!(remote_data.starts_with("0.0.0.0:"), "{remote_data}");
+    assert!(remote_admin.starts_with("0.0.0.0:"), "{remote_admin}");
+    let remote_restarted = parse_json(&run_raw(&[
+        "--runtime-dir",
+        &remote_runtime_str,
+        "core",
+        "restart",
+        "--json",
+    ]));
+    assert_eq!(remote_restarted["data_listen"], json!(remote_data));
+    assert_eq!(remote_restarted["admin_listen"], json!(remote_admin));
+    let _ = run_raw(&[
+        "--runtime-dir",
+        &remote_runtime_str,
+        "core",
+        "stop",
+        "--json",
+    ]);
+}
+
+#[test]
+fn cross_tenant_duplicate_runtime_dir_is_rejected() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let hub_dir = tmp.path().join("hub");
+    let mut first = Core::start(tmp.path(), "dup-first", true);
+    let first_token_file = tmp.path().join("dup-first.token");
+    fs::write(&first_token_file, format!("{}\n", first.token)).expect("first token");
+    add_tcp_library(
+        &hub_dir,
+        "alpha",
+        "main",
+        &first,
+        &[],
+        None,
+        Some(&first_token_file),
+        true,
+    );
+    first.stop();
+
+    // Start a different library in the same runtime directory; the Hub must
+    // reject a second tenant registering that runtime path even though the
+    // Core/library identity is new.
+    let second_library = tmp.path().join("dup-second").join("library");
+    let second = start_existing_core(&second_library, &first.runtime);
+    let second_token_file = tmp.path().join("dup-second.token");
+    fs::write(&second_token_file, format!("{}\n", second.token)).expect("second token");
+    let failure = hub_failure(
+        &hub_dir,
+        "beta",
+        &[
+            "library",
+            "add",
+            "--alias",
+            "main",
+            "--library",
+            &second.library.to_string_lossy(),
+            "--runtime-dir",
+            &first.runtime.to_string_lossy(),
+            "--data-address",
+            second.data_address.as_deref().expect("second data"),
+            "--admin-address",
+            second.admin_address.as_deref().expect("second admin"),
+            "--admin-token-file",
+            &second_token_file.to_string_lossy(),
+        ],
+    );
+    assert!(failure.contains("runtime_dir_exists"), "{failure}");
+    let alpha_list = hub_json(&hub_dir, "alpha", &["library", "list"]);
+    assert_eq!(alpha_list["libraries"].as_array().unwrap().len(), 1);
+    let beta_list = hub_json(&hub_dir, "beta", &["library", "list"]);
+    assert_eq!(beta_list["libraries"].as_array().unwrap().len(), 0);
+    let mut second = second;
+    second.stop();
+    first.mark_stopped();
+}
+
+fn search_service_raw(core: &Core, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let runtime = core.runtime.to_string_lossy().into_owned();
+    let mut full: Vec<String> = vec![
+        "--runtime-dir".to_string(),
+        runtime,
+        "search-service".to_string(),
+    ];
+    full.extend(args.iter().map(|arg| arg.to_string()));
+    let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+    run_raw_env(&refs, envs)
+}
+
+fn cli_search(core: &Core, query: &str) -> Value {
+    let runtime = core.runtime.to_string_lossy().into_owned();
+    let output = run_raw(&[
+        "--runtime-dir",
+        &runtime,
+        "--json",
+        "search",
+        query,
+        "--limit",
+        "10",
+    ]);
+    parse_json(&output)
+}
+
+#[test]
+fn search_service_cli_config_sync_audit_and_restore_rebuild() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let core = Core::start(tmp.path(), "search-cli", false);
+    let sample_root = tmp.path().join("search-samples");
+    write_file(&sample_root, "alpha.png", &make_png(1));
+    write_file(&sample_root, "beta.png", &make_png(2));
+    let root_id = add_root(&core, &sample_root);
+    let alpha = import_asset(&core, &root_id, "alpha.png", "Alpha Search Sample", "/");
+    let beta = import_asset(&core, &root_id, "beta.png", "Beta Search Sample", "/");
+    wait_search(&core, "Alpha", 1);
+    assert_ne!(alpha.asset_id, beta.asset_id);
+
+    // Baseline query with the search service off.
+    let baseline = cli_search(&core, "Alpha");
+    let baseline_ids: Vec<String> = baseline["items"]
+        .as_array()
+        .expect("baseline items")
+        .iter()
+        .map(|item| item["asset_id"].as_str().expect("asset id").to_string())
+        .collect();
+    assert_eq!(baseline_ids, vec![alpha.asset_id.clone()]);
+    assert!(
+        baseline["retrieval"].get("search_service").is_none(),
+        "{baseline}"
+    );
+
+    // Default configuration: disabled, no endpoint, no snapshot.
+    let initial = parse_json(&search_service_raw(&core, &["--json", "get"], &[]));
+    assert_eq!(initial["enabled"], json!(false));
+    assert!(initial.get("endpoint").is_none(), "{initial}");
+    assert_eq!(initial["snapshot_exists"], json!(false));
+    assert_eq!(initial["snapshot_valid"], json!(false));
+    assert_eq!(initial["snapshot_in_sync"], json!(false));
+    assert_eq!(initial["snapshot_document_count"], json!(0));
+    let human_get = search_service_raw(&core, &["get"], &[]);
+    assert!(human_get.status.success());
+    let human_text = String::from_utf8_lossy(&human_get.stdout);
+    assert!(human_text.contains("enabled=false"), "{human_text}");
+    assert!(human_text.contains("snapshot_exists=false"), "{human_text}");
+
+    // Validation: endpoint required when enabling, literal loopback by default.
+    let missing_endpoint = search_service_raw(&core, &["--json", "set", "--enabled", "true"], &[]);
+    assert!(!missing_endpoint.status.success());
+    let stderr = String::from_utf8_lossy(&missing_endpoint.stderr);
+    assert!(stderr.contains("endpoint_required"), "{stderr}");
+    for (endpoint, expected) in [
+        ("http://127.0.0.1:8080", "invalid_endpoint"),
+        ("localhost:8080", "invalid_endpoint"),
+        ("127.0.0.1:0", "invalid_endpoint"),
+        ("192.0.2.10:9000", "non_loopback_endpoint"),
+    ] {
+        let output = search_service_raw(
+            &core,
+            &["--json", "set", "--enabled", "true", "--endpoint", endpoint],
+            &[],
+        );
+        assert!(!output.status.success(), "{endpoint} unexpectedly accepted");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{endpoint}: {stderr}");
+        assert!(!stderr.contains("Alpha Search Sample"), "{stderr}");
+    }
+
+    // Explicit opt-in on the Core process accepts a non-loopback endpoint;
+    // restarting Core without the switch makes sync reject it again.
+    let mut remote = Core::start_with_env(
+        tmp.path(),
+        "search-cli-remote",
+        &[("SHIORI_ALLOW_REMOTE_SEARCH_SERVICE", "1")],
+    );
+    let remote_set = parse_json(&search_service_raw(
+        &remote,
+        &[
+            "--json",
+            "set",
+            "--enabled",
+            "true",
+            "--endpoint",
+            "192.0.2.10:9000",
+        ],
+        &[],
+    ));
+    assert_eq!(remote_set["enabled"], json!(true));
+    assert_eq!(remote_set["endpoint"], json!("192.0.2.10:9000"));
+    assert_eq!(remote_set["changed"], json!(true));
+    let remote_runtime = remote.runtime.to_string_lossy().into_owned();
+    let restarted = parse_json(&run_raw(&[
+        "--runtime-dir",
+        &remote_runtime,
+        "--json",
+        "core",
+        "restart",
+    ]));
+    assert_eq!(restarted["restarted"], json!(true));
+    let sync_rejected = search_service_raw(&remote, &["--json", "sync"], &[]);
+    assert!(!sync_rejected.status.success());
+    let stderr = String::from_utf8_lossy(&sync_rejected.stderr);
+    assert!(stderr.contains("non_loopback_endpoint"), "{stderr}");
+    remote.stop();
+
+    // Loopback configuration, idempotent replay and conflict.
+    let first = parse_json(&search_service_raw(
+        &core,
+        &[
+            "--json",
+            "set",
+            "--enabled",
+            "true",
+            "--endpoint",
+            "127.0.0.1:19001",
+            "--idempotency-key",
+            "ss-set-1",
+        ],
+        &[],
+    ));
+    assert_eq!(first["enabled"], json!(true));
+    assert_eq!(first["endpoint"], json!("127.0.0.1:19001"));
+    assert_eq!(first["changed"], json!(true));
+    let replay = parse_json(&search_service_raw(
+        &core,
+        &[
+            "--json",
+            "set",
+            "--enabled",
+            "true",
+            "--endpoint",
+            "127.0.0.1:19001",
+            "--idempotency-key",
+            "ss-set-1",
+        ],
+        &[],
+    ));
+    assert_eq!(replay, first);
+    let unchanged = parse_json(&search_service_raw(
+        &core,
+        &[
+            "--json",
+            "set",
+            "--enabled",
+            "true",
+            "--endpoint",
+            "127.0.0.1:19001",
+        ],
+        &[],
+    ));
+    assert_eq!(unchanged["changed"], json!(false));
+    let conflict = search_service_raw(
+        &core,
+        &[
+            "--json",
+            "set",
+            "--enabled",
+            "true",
+            "--endpoint",
+            "127.0.0.1:19002",
+            "--idempotency-key",
+            "ss-set-1",
+        ],
+        &[],
+    );
+    assert!(!conflict.status.success());
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        stderr.contains("idempotency_key_reused_with_different_params"),
+        "{stderr}"
+    );
+
+    // Successful changes are audited and emit events.
+    let mut admin = core.admin();
+    let audit = admin
+        .admin_audit_read(&AuditReadParams {
+            command: Some("admin.search_service.set".to_string()),
+            limit: Some(50),
+            ..AuditReadParams::default()
+        })
+        .expect("audit");
+    assert_eq!(
+        audit
+            .events
+            .iter()
+            .filter(|event| event.result == AuditOutcome::Ok)
+            .count(),
+        1
+    );
+    let events = admin
+        .events_read(&EventsReadParams {
+            after_seq: Some(0),
+            limit: Some(200),
+        })
+        .expect("events");
+    assert_eq!(
+        events
+            .events
+            .iter()
+            .filter(|event| event.event_type == "search_service.changed")
+            .count(),
+        1
+    );
+
+    // Explicit sync writes a private schema v2 snapshot and reports stable fields.
+    let sync = parse_json(&search_service_raw(
+        &core,
+        &["--json", "sync", "--idempotency-key", "ss-sync-1"],
+        &[],
+    ));
+    assert_eq!(sync["library_id"], json!(core.library_id()));
+    assert_eq!(sync["document_count"], json!(2));
+    assert_eq!(sync["snapshot_sha256"].as_str().expect("sha").len(), 64);
+    assert!(is_rfc3339_like(
+        sync["generated_at"].as_str().expect("generated_at")
+    ));
+    let snapshot_path = PathBuf::from(sync["snapshot_path"].as_str().expect("snapshot path"));
+    assert!(snapshot_path.ends_with("derived/search_service/snapshot.json"));
+    let snapshot_bytes = fs::read(&snapshot_path).expect("snapshot bytes");
+    let snapshot: Value = serde_json::from_slice(&snapshot_bytes).expect("snapshot json");
+    assert_eq!(snapshot["schema_version"], json!(2));
+    assert_eq!(
+        snapshot["documents"].as_array().expect("documents").len(),
+        2
+    );
+    let sync_replay = parse_json(&search_service_raw(
+        &core,
+        &["--json", "sync", "--idempotency-key", "ss-sync-1"],
+        &[],
+    ));
+    assert_eq!(sync_replay, sync);
+    let human_sync = search_service_raw(&core, &["sync", "--idempotency-key", "ss-sync-1"], &[]);
+    assert!(human_sync.status.success());
+    let human_text = String::from_utf8_lossy(&human_sync.stdout);
+    assert!(human_text.contains("document_count=2"), "{human_text}");
+    assert!(human_text.contains("index_generation="), "{human_text}");
+    assert!(human_text.contains("snapshot_sha256="), "{human_text}");
+
+    let status = parse_json(&search_service_raw(&core, &["--json", "get"], &[]));
+    assert_eq!(status["enabled"], json!(true));
+    assert_eq!(status["snapshot_exists"], json!(true));
+    assert_eq!(status["snapshot_valid"], json!(true));
+    assert_eq!(status["snapshot_in_sync"], json!(true));
+    assert_eq!(status["snapshot_document_count"], json!(2));
+    assert_eq!(status["snapshot_sha256"], sync["snapshot_sha256"]);
+    assert_eq!(
+        status["snapshot_index_generation"],
+        sync["index_generation"]
+    );
+
+    let sync_audit = admin
+        .admin_audit_read(&AuditReadParams {
+            command: Some("admin.search_service.sync".to_string()),
+            limit: Some(50),
+            ..AuditReadParams::default()
+        })
+        .expect("sync audit");
+    assert_eq!(
+        sync_audit
+            .events
+            .iter()
+            .filter(|event| event.result == AuditOutcome::Ok)
+            .count(),
+        1
+    );
+
+    // Backup/restore preserves the service configuration while clearing the
+    // derived snapshot; sync rebuilds it in the restored library.
+    let backup_dir = tmp.path().join("search-backup");
+    let backup_dir_str = backup_dir.to_string_lossy().into_owned();
+    let runtime_str = core.runtime.to_string_lossy().into_owned();
+    let backup_output = run_raw(&[
+        "--runtime-dir",
+        &runtime_str,
+        "--json",
+        "backup",
+        "create",
+        "--destination",
+        &backup_dir_str,
+    ]);
+    let backup = parse_json(&backup_output);
+    assert_eq!(backup["library_id"], json!(core.library_id()));
+    let restored_library = tmp.path().join("search-restored-library");
+    let restored_library_str = restored_library.to_string_lossy().into_owned();
+    let restore_output = run_raw(&[
+        "--runtime-dir",
+        &runtime_str,
+        "--json",
+        "backup",
+        "restore",
+        "--backup-path",
+        &backup_dir_str,
+        "--target-path",
+        &restored_library_str,
+    ]);
+    let restore = parse_json(&restore_output);
+    assert_eq!(restore["library_id"], backup["library_id"]);
+    assert_eq!(restore["derived_cleared"], json!(true));
+    assert!(
+        !restored_library
+            .join("derived/search_service/snapshot.json")
+            .exists()
+    );
+    let restored_runtime = tmp.path().join("search-restored-runtime");
+    let restored = start_existing_core(&restored_library, &restored_runtime);
+    let restored_status = parse_json(&search_service_raw(&restored, &["--json", "get"], &[]));
+    assert_eq!(restored_status["enabled"], json!(true));
+    assert_eq!(restored_status["endpoint"], json!("127.0.0.1:19001"));
+    assert_eq!(restored_status["snapshot_exists"], json!(false));
+    assert_eq!(restored_status["snapshot_valid"], json!(false));
+    assert_eq!(restored_status["snapshot_in_sync"], json!(false));
+    wait_search(&restored, "Alpha", 1);
+    let restored_sync = parse_json(&search_service_raw(&restored, &["--json", "sync"], &[]));
+    assert_eq!(restored_sync["document_count"], json!(2));
+    let restored_after = parse_json(&search_service_raw(&restored, &["--json", "get"], &[]));
+    assert_eq!(restored_after["snapshot_valid"], json!(true));
+    assert_eq!(restored_after["snapshot_in_sync"], json!(true));
+
+    // Turning the service off leaves query behavior unchanged.
+    let disabled = parse_json(&search_service_raw(
+        &core,
+        &["--json", "set", "--enabled", "false"],
+        &[],
+    ));
+    assert_eq!(disabled["enabled"], json!(false));
+    assert_eq!(disabled["changed"], json!(true));
+    let after_disable = parse_json(&search_service_raw(&core, &["--json", "get"], &[]));
+    assert_eq!(after_disable["enabled"], json!(false));
+    let after = cli_search(&core, "Alpha");
+    let after_ids: Vec<String> = after["items"]
+        .as_array()
+        .expect("after items")
+        .iter()
+        .map(|item| item["asset_id"].as_str().expect("asset id").to_string())
+        .collect();
+    assert_eq!(after_ids, baseline_ids);
+    assert!(
+        after["retrieval"].get("search_service").is_none(),
+        "{after}"
+    );
+}
+
+#[test]
+fn cli_help_and_usage_errors_stay_consistent() {
+    let start_help = run_raw(&["core", "start", "--help"]);
+    assert!(start_help.status.success());
+    let start_text = String::from_utf8_lossy(&start_help.stdout);
+    for needle in [
+        "--data-listen",
+        "--admin-listen",
+        "SHIORI_ALLOW_REMOTE_BIND=1",
+        "loopback",
+    ] {
+        assert!(
+            start_text.contains(needle),
+            "missing {needle}: {start_text}"
+        );
+    }
+    for command in ["restart", "upgrade"] {
+        let help = run_raw(&["core", command, "--help"]);
+        assert!(help.status.success(), "core {command} --help failed");
+        let text = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            text.contains("preserves TCP listeners"),
+            "missing listener note: {text}"
+        );
+        assert!(
+            text.contains("SHIORI_ALLOW_REMOTE_BIND=1"),
+            "missing remote bind note: {text}"
+        );
+    }
+    let search_help = run_raw(&["search-service", "set", "--help"]);
+    assert!(search_help.status.success());
+    let search_text = String::from_utf8_lossy(&search_help.stdout);
+    for needle in [
+        "--enabled <true|false>",
+        "--endpoint",
+        "--idempotency-key",
+        "SHIORI_ALLOW_REMOTE_SEARCH_SERVICE=1",
+    ] {
+        assert!(
+            search_text.contains(needle),
+            "missing {needle}: {search_text}"
+        );
+    }
+    let missing = run_raw(&["search-service", "set", "--endpoint", "127.0.0.1:19001"]);
+    assert!(!missing.status.success());
+    assert_eq!(missing.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("--enabled"), "{stderr}");
+    let tenant_help = run_raw(&["hub", "tenant", "--help"]);
+    assert!(tenant_help.status.success());
+    let tenant_text = String::from_utf8_lossy(&tenant_help.stdout);
+    for needle in ["list", "get", "set-quota"] {
+        assert!(
+            tenant_text.contains(needle),
+            "missing {needle}: {tenant_text}"
+        );
+    }
+    let failover_help = run_raw(&["hub", "library", "failover", "--help"]);
+    assert!(failover_help.status.success());
+    let failover_text = String::from_utf8_lossy(&failover_help.stdout);
+    for needle in [
+        "--alias",
+        "--library",
+        "--runtime-dir",
+        "--data-address",
+        "--admin-address",
+        "--admin-token-file",
+        "--timeout-seconds",
+    ] {
+        assert!(
+            failover_text.contains(needle),
+            "missing {needle}: {failover_text}"
+        );
+    }
+    let unknown = run_raw(&["hub", "tenant", "not-a-command"]);
+    assert!(!unknown.status.success());
+    assert_eq!(unknown.status.code(), Some(2));
 }

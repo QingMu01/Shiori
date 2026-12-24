@@ -1,11 +1,13 @@
 //! Core-side configuration, snapshot synchronization and client for the
 //! independent read-only search service (contract §8.68).
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,11 +21,13 @@ use crate::db;
 use crate::dispatch::AuthContext;
 use crate::params;
 use crate::search_service::{
-    CLIENT_CONNECT_TIMEOUT, CLIENT_IO_TIMEOUT, MAX_SERVICE_ID_CHARS, MAX_SERVICE_LIMIT,
-    MAX_SERVICE_REQUEST_BYTES, MAX_SERVICE_RESPONSE_BYTES, MAX_SERVICE_TERMS,
+    CLIENT_CONNECT_TIMEOUT, CLIENT_TOTAL_TIMEOUT, FileFingerprint, MAX_MATCHED_TERMS,
+    MAX_SERVICE_ID_CHARS, MAX_SERVICE_LIMIT, MAX_SERVICE_REQUEST_BYTES, MAX_SERVICE_RESPONSE_BYTES,
+    MAX_SERVICE_TERM_CHARS, MAX_SERVICE_TERMS, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_DOCUMENTS,
     ParsedServiceResponse, SNAPSHOT_SCHEMA_VERSION, SearchServiceCandidateRef,
-    SearchServiceRequest, SearchServiceSuccessResponse, SnapshotFile, load_snapshot_with_bytes,
-    parse_service_response, read_snapshot_header, validate_snapshot,
+    SearchServiceRequest, SearchServiceSuccessResponse, SnapshotFile, file_fingerprint,
+    load_snapshot_with_bytes, normalize_text, parse_service_response, read_snapshot_header,
+    validate_snapshot,
 };
 use crate::state::CoreState;
 use crate::store;
@@ -66,6 +70,12 @@ fn invalid_endpoint(reason: &str, message: impl Into<String>) -> ApiError {
         .with_detail("reason", reason)
 }
 
+fn remote_service_allowed() -> bool {
+    std::env::var(ALLOW_REMOTE_ENV)
+        .map(|value| value == "1")
+        .unwrap_or(false)
+}
+
 fn validate_endpoint(raw: &str) -> Result<String, ApiError> {
     if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_control) {
         return Err(invalid_endpoint(
@@ -85,20 +95,26 @@ fn validate_endpoint(raw: &str) -> Result<String, ApiError> {
             "endpoint port must not be zero",
         ));
     }
-    if !address.ip().is_loopback() {
-        let allowed = std::env::var(ALLOW_REMOTE_ENV)
-            .map(|value| value == "1")
-            .unwrap_or(false);
-        if !allowed {
-            return Err(invalid_endpoint(
-                "non_loopback_endpoint",
-                format!(
-                    "refusing non-loopback search service endpoint: set {ALLOW_REMOTE_ENV}=1 only when an equivalent protected transport is in place"
-                ),
-            ));
-        }
+    if !address.ip().is_loopback() && !remote_service_allowed() {
+        return Err(invalid_endpoint(
+            "non_loopback_endpoint",
+            format!(
+                "refusing non-loopback search service endpoint: set {ALLOW_REMOTE_ENV}=1 only when an equivalent protected transport is in place"
+            ),
+        ));
     }
     Ok(address.to_string())
+}
+
+fn service_address(raw: &str) -> Result<SocketAddr, FallbackReason> {
+    let address: SocketAddr = raw.parse().map_err(|_| FallbackReason::InvalidResponse)?;
+    if address.port() == 0 {
+        return Err(FallbackReason::InvalidResponse);
+    }
+    if !address.ip().is_loopback() && !remote_service_allowed() {
+        return Err(FallbackReason::EndpointNotAllowed);
+    }
+    Ok(address)
 }
 
 pub(crate) fn get(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
@@ -261,6 +277,37 @@ struct SyncOutcome {
     snapshot_path: String,
 }
 
+fn snapshot_limit_error(reason: &str, limit: u64, actual: u64) -> ApiError {
+    ApiError::new(
+        ErrorCode::InvalidRequest,
+        "library exceeds the search service snapshot limits",
+    )
+    .with_detail("reason", reason)
+    .with_detail("limit", limit)
+    .with_detail("actual", actual)
+}
+
+pub(crate) fn enforce_snapshot_limits(
+    document_count: usize,
+    byte_len: usize,
+) -> Result<(), ApiError> {
+    if document_count > MAX_SNAPSHOT_DOCUMENTS {
+        return Err(snapshot_limit_error(
+            "snapshot_documents_exceeded",
+            MAX_SNAPSHOT_DOCUMENTS as u64,
+            document_count as u64,
+        ));
+    }
+    if byte_len as u64 > MAX_SNAPSHOT_BYTES {
+        return Err(snapshot_limit_error(
+            "snapshot_bytes_exceeded",
+            MAX_SNAPSHOT_BYTES,
+            byte_len as u64,
+        ));
+    }
+    Ok(())
+}
+
 fn build_and_write_snapshot(state: &CoreState) -> Result<SyncOutcome, ApiError> {
     // Content profiles/units may be lazily rebuilt after restore; repair them
     // outside any database lock before constructing derived search documents.
@@ -275,6 +322,7 @@ fn build_and_write_snapshot(state: &CoreState) -> Result<SyncOutcome, ApiError> 
             documents,
         )
     };
+    enforce_snapshot_limits(documents.len(), 0)?;
     let generated_at = now_rfc3339();
     let file = SnapshotFile {
         schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -292,6 +340,7 @@ fn build_and_write_snapshot(state: &CoreState) -> Result<SyncOutcome, ApiError> 
     let document_count = file.documents.len() as u64;
     let bytes =
         serde_json::to_vec(&file).map_err(|error| db::internal_error("snapshot encode", error))?;
+    enforce_snapshot_limits(file.documents.len(), bytes.len())?;
     let path = snapshot_path(state.library.root());
     if let Some(parent) = path.parent() {
         crate::fsutil::ensure_private_dir(parent).map_err(|error| {
@@ -304,6 +353,12 @@ fn build_and_write_snapshot(state: &CoreState) -> Result<SyncOutcome, ApiError> 
     crate::fsutil::write_atomic_private(&path, &bytes)
         .map_err(|error| db::internal_error("snapshot write", error))?;
     let snapshot_sha256 = sha256_hex(&bytes);
+    cache_snapshot_digest(
+        &path,
+        &library_id,
+        index_generation,
+        snapshot_sha256.clone(),
+    );
     Ok(SyncOutcome {
         library_id,
         index_generation,
@@ -357,6 +412,19 @@ fn sync_inner(
             store::check_idempotency(&conn, &principal, METHOD, key, &hash, now)?
         {
             return Ok(replayed);
+        }
+    }
+    {
+        let conn = state.db.lock();
+        let config = read_config(&conn)?;
+        if config.enabled {
+            let Some(endpoint) = config.endpoint.as_deref() else {
+                return Err(invalid_endpoint(
+                    "endpoint_required",
+                    "endpoint is required when the search service is enabled",
+                ));
+            };
+            validate_endpoint(endpoint)?;
         }
     }
     let outcome = build_and_write_snapshot(state)?;
@@ -425,6 +493,9 @@ pub(crate) enum FallbackReason {
     SnapshotUnavailable,
     GenerationChanged,
     ServiceRejected,
+    Truncated,
+    ReviewMismatch,
+    EndpointNotAllowed,
 }
 
 impl FallbackReason {
@@ -440,6 +511,9 @@ impl FallbackReason {
             FallbackReason::SnapshotUnavailable => "snapshot_unavailable",
             FallbackReason::GenerationChanged => "generation_changed",
             FallbackReason::ServiceRejected => "service_rejected",
+            FallbackReason::Truncated => "truncated",
+            FallbackReason::ReviewMismatch => "review_mismatch",
+            FallbackReason::EndpointNotAllowed => "endpoint_not_allowed",
         }
     }
 }
@@ -498,6 +572,50 @@ fn sync_snapshot_for_query(
     Ok(outcome.snapshot_sha256)
 }
 
+#[derive(Clone)]
+struct SnapshotDigestEntry {
+    library_id: String,
+    index_generation: u64,
+    fingerprint: FileFingerprint,
+    sha256: String,
+}
+
+fn digest_cache() -> &'static Mutex<HashMap<PathBuf, SnapshotDigestEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, SnapshotDigestEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_snapshot_digest(path: &Path, library_id: &str, generation: u64, sha256: String) {
+    let Ok(fingerprint) = file_fingerprint(path) else {
+        return;
+    };
+    let mut cache = digest_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.insert(
+        path.to_path_buf(),
+        SnapshotDigestEntry {
+            library_id: library_id.to_string(),
+            index_generation: generation,
+            fingerprint,
+            sha256,
+        },
+    );
+}
+
+fn cached_snapshot_digest(path: &Path, library_id: &str, generation: u64) -> Option<String> {
+    let fingerprint = file_fingerprint(path).ok()?;
+    let cache = digest_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.get(path).and_then(|entry| {
+        (entry.library_id == library_id
+            && entry.index_generation == generation
+            && entry.fingerprint == fingerprint)
+            .then(|| entry.sha256.clone())
+    })
+}
+
 fn stream_file_sha256(path: &Path) -> Result<String, ()> {
     use sha2::{Digest, Sha256};
     let mut file = fs::File::open(path).map_err(|_| ())?;
@@ -513,6 +631,38 @@ fn stream_file_sha256(path: &Path) -> Result<String, ()> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+fn read_snapshot_digest_stable(path: &Path) -> Result<(String, FileFingerprint), ()> {
+    for _ in 0..16 {
+        let before = file_fingerprint(path).map_err(|_| ())?;
+        let sha = stream_file_sha256(path)?;
+        let after = file_fingerprint(path).map_err(|_| ())?;
+        if before == after {
+            return Ok((sha, after));
+        }
+    }
+    Err(())
+}
+
+fn snapshot_digest_for_query(path: &Path, library_id: &str, generation: u64) -> Result<String, ()> {
+    if let Some(sha) = cached_snapshot_digest(path, library_id, generation) {
+        return Ok(sha);
+    }
+    let (sha, fingerprint) = read_snapshot_digest_stable(path)?;
+    let mut cache = digest_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.insert(
+        path.to_path_buf(),
+        SnapshotDigestEntry {
+            library_id: library_id.to_string(),
+            index_generation: generation,
+            fingerprint,
+            sha256: sha.clone(),
+        },
+    );
+    Ok(sha)
+}
+
 fn snapshot_matches(path: &Path, library_id: &str, generation: u64) -> bool {
     match read_snapshot_header(path) {
         Ok(header) => {
@@ -524,18 +674,33 @@ fn snapshot_matches(path: &Path, library_id: &str, generation: u64) -> bool {
     }
 }
 
-fn read_response_line(stream: &mut TcpStream) -> Result<Vec<u8>, CallError> {
+fn probe_service(address: SocketAddr) -> Result<(), CallError> {
+    TcpStream::connect_timeout(&address, CLIENT_CONNECT_TIMEOUT)
+        .map(|_| ())
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                CallError::Timeout
+            } else {
+                CallError::Unavailable
+            }
+        })
+}
+
+fn read_response_line(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, CallError> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CallError::Timeout);
+        }
+        if stream.set_read_timeout(Some(remaining)).is_err() {
+            return Err(CallError::Unavailable);
+        }
         let read = match stream.read(&mut chunk) {
-            Ok(0) => {
-                if buffer.is_empty() {
-                    return Err(CallError::ProtocolError);
-                }
-                return Err(CallError::ProtocolError);
-            }
+            Ok(0) => return Err(CallError::ProtocolError),
             Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock
                     || error.kind() == std::io::ErrorKind::TimedOut =>
@@ -562,6 +727,20 @@ fn read_response_line(stream: &mut TcpStream) -> Result<Vec<u8>, CallError> {
     }
 }
 
+fn request_needles(request: &SearchServiceRequest) -> std::collections::HashSet<String> {
+    match &request.query_units {
+        Some(units) => units
+            .iter()
+            .map(|unit| normalize_text(&unit.term))
+            .collect(),
+        None => request
+            .terms
+            .iter()
+            .map(|term| normalize_text(term))
+            .collect(),
+    }
+}
+
 fn validate_success_response(
     response: &SearchServiceSuccessResponse,
     request: &SearchServiceRequest,
@@ -575,21 +754,44 @@ fn validate_success_response(
     if response.index_generation != request.index_generation {
         return Err(CallError::SnapshotStale);
     }
-    if response.results.len() > request.limit as usize {
+    let limit = request.limit as usize;
+    if response.results.len() > limit {
         return Err(CallError::InvalidResponse);
     }
     if response.total_matched < response.results.len() as u64 {
         return Err(CallError::InvalidResponse);
     }
+    if response.truncated {
+        if response.results.len() != limit
+            || response.total_matched <= response.results.len() as u64
+        {
+            return Err(CallError::InvalidResponse);
+        }
+    } else if response.total_matched != response.results.len() as u64 {
+        return Err(CallError::InvalidResponse);
+    }
+    let needles = request_needles(request);
     for row in &response.results {
         if row.asset_id.is_empty()
             || row.version_id.is_empty()
             || row.asset_id.chars().count() > MAX_SERVICE_ID_CHARS
             || row.version_id.chars().count() > MAX_SERVICE_ID_CHARS
             || row.score < 0
-            || row.matched_terms.len() > MAX_SERVICE_TERMS
+            || row.matched_terms.len() > MAX_MATCHED_TERMS
         {
             return Err(CallError::InvalidResponse);
+        }
+        let mut seen = std::collections::HashSet::new();
+        for term in &row.matched_terms {
+            if term.is_empty()
+                || term.chars().count() > MAX_SERVICE_TERM_CHARS
+                || term.chars().any(char::is_control)
+                || normalize_text(term) != *term
+                || !needles.contains(term)
+                || !seen.insert(term.as_str())
+            {
+                return Err(CallError::InvalidResponse);
+            }
         }
     }
     Ok(())
@@ -599,16 +801,25 @@ fn call_service_once(
     address: SocketAddr,
     request: &SearchServiceRequest,
 ) -> Result<SearchServiceSuccessResponse, CallError> {
-    let mut stream =
-        TcpStream::connect_timeout(&address, CLIENT_CONNECT_TIMEOUT).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                CallError::Timeout
-            } else {
-                CallError::Unavailable
-            }
-        })?;
-    let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
+    let deadline = Instant::now() + CLIENT_TOTAL_TIMEOUT;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(CallError::Timeout);
+    }
+    let connect_timeout = remaining.min(CLIENT_CONNECT_TIMEOUT);
+    let mut stream = TcpStream::connect_timeout(&address, connect_timeout).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            CallError::Timeout
+        } else {
+            CallError::Unavailable
+        }
+    })?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(CallError::Timeout);
+    }
+    let _ = stream.set_write_timeout(Some(remaining));
+    let _ = stream.set_read_timeout(Some(remaining));
     let _ = stream.set_nodelay(true);
     let mut frame = serde_json::to_vec(request).map_err(|_| CallError::ProtocolError)?;
     frame.push(b'\n');
@@ -626,7 +837,7 @@ fn call_service_once(
             },
         );
     }
-    let line = read_response_line(&mut stream)?;
+    let line = read_response_line(&mut stream, deadline)?;
     match parse_service_response(&line).map_err(|_| CallError::ProtocolError)? {
         ParsedServiceResponse::Success(response) => {
             validate_success_response(&response, request)?;
@@ -635,6 +846,7 @@ fn call_service_once(
         ParsedServiceResponse::Error(error) => match error.code.as_str() {
             "snapshot_stale" => Err(CallError::SnapshotStale),
             "snapshot_unavailable" => Err(CallError::SnapshotUnavailable),
+            "timeout" => Err(CallError::Timeout),
             "invalid_request" | "request_too_large" | "response_too_large" | "server_busy" => {
                 Err(CallError::ServiceRejected)
             }
@@ -645,22 +857,29 @@ fn call_service_once(
 
 /// Sends a lexical candidate request to the configured service, syncing the
 /// derived snapshot first (or after a stale/unavailable response) once.
-/// Connection and protocol failures degrade to the in-process lexical path.
+/// Connection, deadline and protocol failures degrade to the in-process path.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn query_with_sync(
     state: &CoreState,
     config: &SearchServiceConfig,
     expected_generation: u64,
     candidates: Vec<SearchServiceCandidateRef>,
     terms: Vec<String>,
+    query_units: Option<Vec<crate::search_service::SearchServiceQueryUnit>>,
+    literal_filename: Option<String>,
     limit: u32,
 ) -> Result<ServiceUsed, FallbackReason> {
     let Some(endpoint) = config.endpoint.as_deref() else {
         return Err(FallbackReason::InvalidResponse);
     };
-    let address: SocketAddr = endpoint
-        .parse()
-        .map_err(|_| FallbackReason::InvalidResponse)?;
-    if terms.len() > MAX_SERVICE_TERMS || limit == 0 || limit > MAX_SERVICE_LIMIT {
+    let address = service_address(endpoint)?;
+    if terms.len() > MAX_SERVICE_TERMS
+        || query_units
+            .as_ref()
+            .is_some_and(|units| units.len() > MAX_SERVICE_TERMS)
+        || limit == 0
+        || limit > MAX_SERVICE_LIMIT
+    {
         return Err(FallbackReason::ProtocolError);
     }
     let library_id = state.library_id().to_string();
@@ -669,20 +888,41 @@ pub(crate) fn query_with_sync(
         library_id: library_id.clone(),
         index_generation: expected_generation,
         terms,
+        query_units,
+        literal_filename,
         candidate_ids: candidates,
         limit,
     };
-    let mut sha = if snapshot_matches(&path, &library_id, expected_generation) {
-        stream_file_sha256(&path).map_err(|_| FallbackReason::SnapshotSyncFailed)?
-    } else {
-        match sync_snapshot_for_query(state, expected_generation, &library_id) {
-            Ok(sha) => sha,
-            Err(SyncForQueryError::GenerationChanged) => {
-                return Err(FallbackReason::GenerationChanged);
+    let cached_sha = cached_snapshot_digest(&path, &library_id, expected_generation);
+    let matches = cached_sha.is_some() || snapshot_matches(&path, &library_id, expected_generation);
+    if matches {
+        match call_service_once(address, &request) {
+            Ok(response) => {
+                let sha = match cached_sha {
+                    Some(sha) => sha,
+                    None => snapshot_digest_for_query(&path, &library_id, expected_generation)
+                        .map_err(|_| FallbackReason::SnapshotSyncFailed)?,
+                };
+                return Ok(ServiceUsed {
+                    index_generation: expected_generation,
+                    snapshot_sha256: sha,
+                    response,
+                });
             }
-            Err(SyncForQueryError::Failed) => {
-                return Err(FallbackReason::SnapshotSyncFailed);
-            }
+            Err(CallError::SnapshotStale) | Err(CallError::SnapshotUnavailable) => {}
+            Err(error) => return Err(error.fallback_reason()),
+        }
+    } else if let Err(error) = probe_service(address) {
+        // Avoid rebuilding a large snapshot locally when the service is down.
+        return Err(error.fallback_reason());
+    }
+    let sha = match sync_snapshot_for_query(state, expected_generation, &library_id) {
+        Ok(sha) => sha,
+        Err(SyncForQueryError::GenerationChanged) => {
+            return Err(FallbackReason::GenerationChanged);
+        }
+        Err(SyncForQueryError::Failed) => {
+            return Err(FallbackReason::SnapshotSyncFailed);
         }
     };
     match call_service_once(address, &request) {
@@ -691,26 +931,148 @@ pub(crate) fn query_with_sync(
             snapshot_sha256: sha,
             response,
         }),
-        Err(CallError::SnapshotStale) | Err(CallError::SnapshotUnavailable) => {
-            let synced = sync_snapshot_for_query(state, expected_generation, &library_id);
-            sha = match synced {
-                Ok(sha) => sha,
-                Err(SyncForQueryError::GenerationChanged) => {
-                    return Err(FallbackReason::GenerationChanged);
-                }
-                Err(SyncForQueryError::Failed) => {
-                    return Err(FallbackReason::SnapshotSyncFailed);
-                }
-            };
-            match call_service_once(address, &request) {
-                Ok(response) => Ok(ServiceUsed {
-                    index_generation: expected_generation,
-                    snapshot_sha256: sha,
-                    response,
-                }),
-                Err(error) => Err(error.fallback_reason()),
-            }
-        }
         Err(error) => Err(error.fallback_reason()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_limits_reject_before_write() {
+        assert!(enforce_snapshot_limits(1, 1).is_ok());
+        let docs = enforce_snapshot_limits(MAX_SNAPSHOT_DOCUMENTS + 1, 0).unwrap_err();
+        assert_eq!(docs.details["reason"], "snapshot_documents_exceeded");
+        assert_eq!(docs.details["limit"], MAX_SNAPSHOT_DOCUMENTS as u64);
+        let bytes = enforce_snapshot_limits(1, MAX_SNAPSHOT_BYTES as usize + 1).unwrap_err();
+        assert_eq!(bytes.details["reason"], "snapshot_bytes_exceeded");
+        assert_eq!(bytes.details["limit"], MAX_SNAPSHOT_BYTES);
+    }
+
+    fn sample_request(limit: u32, terms: Vec<&str>) -> SearchServiceRequest {
+        SearchServiceRequest {
+            library_id: "lib-1".to_string(),
+            index_generation: 5,
+            terms: terms.into_iter().map(str::to_string).collect(),
+            query_units: None,
+            literal_filename: None,
+            candidate_ids: Vec::new(),
+            limit,
+        }
+    }
+
+    fn sample_response(
+        results: Vec<crate::search_service::SearchServiceResultRow>,
+        total_matched: u64,
+        truncated: bool,
+    ) -> SearchServiceSuccessResponse {
+        SearchServiceSuccessResponse {
+            ok: true,
+            library_id: "lib-1".to_string(),
+            index_generation: 5,
+            results,
+            total_matched,
+            truncated,
+        }
+    }
+
+    fn row(asset_id: &str, terms: Vec<&str>) -> crate::search_service::SearchServiceResultRow {
+        crate::search_service::SearchServiceResultRow {
+            asset_id: asset_id.to_string(),
+            version_id: "ver-1".to_string(),
+            score: 100,
+            matched_terms: terms.into_iter().map(str::to_string).collect(),
+        }
+    }
+
+    #[test]
+    fn response_validation_rejects_inconsistent_and_illegal_fields() {
+        let request = sample_request(20, vec!["zephyr"]);
+        assert!(
+            validate_success_response(
+                &sample_response(vec![row("a", vec!["zephyr"])], 1, false),
+                &request
+            )
+            .is_ok()
+        );
+        // matched_terms: duplicate, control, non-normalized, foreign, too many.
+        for bad in [
+            vec!["zephyr", "zephyr"],
+            vec!["zephyr\n"],
+            vec!["ZEPHYR"],
+            vec!["other"],
+        ] {
+            let response = sample_response(vec![row("a", bad)], 1, false);
+            assert!(matches!(
+                validate_success_response(&response, &request),
+                Err(CallError::InvalidResponse)
+            ));
+        }
+        let mut terms: Vec<String> = (0..17).map(|index| format!("t{index}")).collect();
+        let many_request = sample_request(20, terms.iter().map(String::as_str).collect());
+        let response = sample_response(
+            vec![row("a", terms.iter().map(String::as_str).collect())],
+            1,
+            false,
+        );
+        assert!(matches!(
+            validate_success_response(&response, &many_request),
+            Err(CallError::InvalidResponse)
+        ));
+        terms.truncate(16);
+        let response = sample_response(
+            vec![row("a", terms.iter().map(String::as_str).collect())],
+            1,
+            false,
+        );
+        assert!(validate_success_response(&response, &many_request).is_ok());
+
+        // total_matched and truncated consistency.
+        let mismatch = sample_response(vec![row("a", vec!["zephyr"])], 2, false);
+        assert!(matches!(
+            validate_success_response(&mismatch, &request),
+            Err(CallError::InvalidResponse)
+        ));
+        let inconsistent_truncated = sample_response(vec![row("a", vec!["zephyr"])], 2, true);
+        assert!(matches!(
+            validate_success_response(&inconsistent_truncated, &request),
+            Err(CallError::InvalidResponse)
+        ));
+        let limit_request = sample_request(2, vec!["zephyr"]);
+        let rows: Vec<_> = (0..2)
+            .map(|index| row(&format!("a{index}"), vec!["zephyr"]))
+            .collect();
+        let valid_truncated = sample_response(rows.clone(), 3, true);
+        assert!(validate_success_response(&valid_truncated, &limit_request).is_ok());
+        let invalid_truncated_total = sample_response(rows, 2, true);
+        assert!(matches!(
+            validate_success_response(&invalid_truncated_total, &limit_request),
+            Err(CallError::InvalidResponse)
+        ));
+    }
+
+    #[test]
+    fn digest_cache_hits_unchanged_and_invalidates_on_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("snapshot.json");
+        fs::write(&path, b"one").unwrap();
+        cache_snapshot_digest(&path, "lib-1", 1, "sha-one".to_string());
+        assert_eq!(
+            cached_snapshot_digest(&path, "lib-1", 1).as_deref(),
+            Some("sha-one")
+        );
+        assert!(cached_snapshot_digest(&path, "lib-1", 2).is_none());
+        assert!(cached_snapshot_digest(&path, "lib-2", 1).is_none());
+        fs::write(&path, b"two-longer").unwrap();
+        assert!(cached_snapshot_digest(&path, "lib-1", 1).is_none());
+        let computed = snapshot_digest_for_query(&path, "lib-1", 1).unwrap();
+        assert_eq!(computed.len(), 64);
+        assert_eq!(
+            cached_snapshot_digest(&path, "lib-1", 1).as_deref(),
+            Some(computed.as_str())
+        );
+        fs::remove_file(&path).unwrap();
+        assert!(cached_snapshot_digest(&path, "lib-1", 1).is_none());
     }
 }

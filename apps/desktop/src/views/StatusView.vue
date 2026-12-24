@@ -14,6 +14,11 @@ import {
   JOB_STATUS_LABELS,
   label,
 } from "../core/labels.ts";
+import {
+  searchServiceEndpointLabel,
+  searchServiceSnapshotSummary,
+  searchServiceStateLabel,
+} from "../core/searchService.ts";
 import { makeError, newIdempotencyKey, normalizeError } from "../core/transport.ts";
 import type {
   AdminServerInfo,
@@ -22,6 +27,7 @@ import type {
   GcResult,
   JobDiagnoseResult,
   RebuildIndexResult,
+  SearchServiceStatus,
 } from "../core/types.ts";
 import { connection, restartCore, stopCore } from "../stores/connection.ts";
 import { POLL_INTERVAL_MS, events } from "../stores/events.ts";
@@ -40,6 +46,8 @@ type ConfirmKind =
   | null;
 
 const info = ref<AdminServerInfo | null>(connection.server);
+const searchService = ref<SearchServiceStatus | null>(null);
+const searchServiceError = ref<ApiError | null>(null);
 const loader = useLoader();
 // `server.info` only reports the full derived pause; the index switch is
 // remembered from the toggle result until the next explicit change.
@@ -62,11 +70,21 @@ const busy = ref(false);
 const server = computed(() => info.value?.server ?? null);
 const derivedPaused = computed(() => server.value?.derived_paused ?? null);
 
+async function refreshSearchService(): Promise<void> {
+  searchServiceError.value = null;
+  try {
+    searchService.value = await api.adminSearchServiceGet();
+  } catch (error) {
+    searchServiceError.value = normalizeError(error);
+  }
+}
+
 async function refresh(): Promise<void> {
   const result = await loader.run(() => api.adminServerInfo());
   if (!result) return;
   info.value = result;
   connection.server = result;
+  void refreshSearchService();
 }
 
 onMounted(() => {
@@ -300,6 +318,66 @@ const cursorRows = computed(() => [
           </div>
         </div>
         <JsonDetails v-if="server" :value="server" label="查看完整 server.info" />
+      </div>
+    </section>
+
+    <section class="card bg-base-100 shadow-sm">
+      <div class="card-body gap-3">
+        <div class="flex items-center justify-between">
+          <h2 class="card-title text-base">独立只读检索服务</h2>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            :disabled="loader.loading.value"
+            @click="refreshSearchService"
+          >
+            刷新
+          </button>
+        </div>
+        <div class="text-xs text-base-content/60">
+          仅只读展示可选检索服务（<code class="rounded bg-base-200 px-1">shiori-search</code>）的配置与派生快照状态；修改配置或重建快照请使用 CLI
+          <code class="rounded bg-base-200 px-1">shiori search-service set|sync</code> 或管理 API。默认关闭时检索完全在 Core 内完成。
+        </div>
+        <ErrorNotice v-if="searchServiceError" :error="searchServiceError" title="读取搜索服务状态失败" />
+        <template v-if="searchService">
+          <div class="flex flex-wrap items-center gap-2 text-sm">
+            <Badge :text="searchServiceStateLabel(searchService)" :tone="searchService.enabled ? 'success' : 'ghost'" />
+            <Badge
+              :text="searchServiceSnapshotSummary(searchService)"
+              :tone="searchService.enabled ? (searchService.snapshot_valid && searchService.snapshot_in_sync ? 'success' : 'warning') : 'ghost'"
+            />
+            <span class="text-base-content/60">endpoint</span>
+            <span class="font-mono break-all">{{ searchServiceEndpointLabel(searchService) }}</span>
+          </div>
+          <div class="grid gap-x-8 gap-y-1 text-sm sm:grid-cols-2">
+            <div class="contents">
+              <span class="text-base-content/60">快照路径</span>
+              <span class="font-mono break-all">{{ searchService.snapshot_path }}</span>
+            </div>
+            <div class="contents">
+              <span class="text-base-content/60">文档数</span>
+              <span>{{ formatNumber(searchService.snapshot_document_count) }}</span>
+            </div>
+            <div class="contents">
+              <span class="text-base-content/60">当前索引代次</span>
+              <span>{{ formatNumber(searchService.current_index_generation) }}</span>
+            </div>
+            <div class="contents">
+              <span class="text-base-content/60">快照索引代次</span>
+              <span>{{ searchService.snapshot_index_generation === undefined ? "—" : formatNumber(searchService.snapshot_index_generation) }}</span>
+            </div>
+            <div class="contents">
+              <span class="text-base-content/60">快照生成时间</span>
+              <span>{{ searchService.snapshot_generated_at ? formatTime(searchService.snapshot_generated_at) : "—" }}</span>
+            </div>
+            <div class="contents">
+              <span class="text-base-content/60">快照 SHA-256</span>
+              <span class="font-mono break-all">{{ searchService.snapshot_sha256 ?? "—" }}</span>
+            </div>
+          </div>
+          <JsonDetails :value="searchService" label="查看 SearchServiceStatus JSON" />
+        </template>
+        <div v-else-if="!searchServiceError" class="text-xs text-base-content/60">尚未读取搜索服务状态。</div>
       </div>
     </section>
 

@@ -90,6 +90,9 @@ import type {
   SaveAsParams,
   SaveAsSubmitResult,
   SearchResult,
+  SearchServiceSetResult,
+  SearchServiceStatus,
+  SearchServiceSyncResult,
   ServerInfo,
   SessionListResult,
   SessionResult,
@@ -323,4 +326,13 @@ export const api = {
     call("admin.tenant.get", params),
   adminTenantSet: (params: Params, key?: string): Promise<Params> =>
     call("admin.tenant.set", params, key),
+  adminTenantEnsure: (params: Params, key?: string): Promise<Params> =>
+    call("admin.tenant.ensure", params, key),
+
+  adminSearchServiceGet: (params: Params = {}): Promise<SearchServiceStatus> =>
+    call("admin.search_service.get", params),
+  adminSearchServiceSet: (params: Params, key?: string): Promise<SearchServiceSetResult> =>
+    call("admin.search_service.set", params, key),
+  adminSearchServiceSync: (params: Params = {}, key?: string): Promise<SearchServiceSyncResult> =>
+    call("admin.search_service.sync", params, key),
 };

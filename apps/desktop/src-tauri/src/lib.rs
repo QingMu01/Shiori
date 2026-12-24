@@ -160,6 +160,10 @@ const ALLOWED_METHODS: &[&str] = &[
     "admin.transfer.status",
     "admin.tenant.get",
     "admin.tenant.set",
+    "admin.tenant.ensure",
+    "admin.search_service.get",
+    "admin.search_service.set",
+    "admin.search_service.sync",
 ];
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);

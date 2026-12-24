@@ -1254,6 +1254,14 @@ impl ApiClient {
         self.call_with_key("admin.tenant.set", params, idempotency_key)
     }
 
+    pub fn admin_tenant_ensure(
+        &mut self,
+        params: &TenantEnsureParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<TenantEnsureResult, ClientError> {
+        self.call_with_key("admin.tenant.ensure", params, idempotency_key)
+    }
+
     pub fn admin_tenant_stats(&mut self) -> Result<TenantStatsResult, ClientError> {
         self.call("admin.tenant.stats", &EmptyParams {})
     }

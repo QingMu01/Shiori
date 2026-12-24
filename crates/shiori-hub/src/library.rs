@@ -2,12 +2,13 @@
 //! and host takeover (`library.failover`).
 
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shiori_api::{LATEST_LIBRARY_SCHEMA_VERSION, ServerInfo, TenantSetParams};
+use shiori_api::{ClientError, LATEST_LIBRARY_SCHEMA_VERSION, ServerInfo, TenantEnsureParams};
 
 use crate::Hub;
 use crate::error::HubError;
@@ -234,7 +235,16 @@ fn validate_transport_options(
                         .with_detail("reason", "invalid_value"),
                 );
             }
-            Some(trimmed.to_string())
+            let absolute = std::path::absolute(Path::new(trimmed)).map_err(|error| {
+                HubError::new(
+                    "invalid_request",
+                    format!("failed to resolve admin_token_file: {error}"),
+                )
+                .with_detail("field", "admin_token_file")
+                .with_detail("reason", "invalid_value")
+            })?;
+            let resolved = fs::canonicalize(&absolute).unwrap_or(absolute);
+            Some(resolved.to_string_lossy().into_owned())
         }
         None => None,
     };
@@ -276,9 +286,147 @@ fn record_auth_fields(options: &LibraryTransportOptions) -> Value {
     json!({
         "data_address": options.data_address,
         "admin_address": options.admin_address,
-        "admin_auth_env": options.admin_token_env,
-        "admin_auth_file": options.admin_token_file,
+        "admin_token_env": options.admin_token_env,
+        "admin_token_file": options.admin_token_file,
     })
+}
+
+struct RegistrationIdentity<'a> {
+    alias: &'a str,
+    tenant: &'a str,
+    library_id: &'a str,
+    library_dir: &'a str,
+    runtime_dir: &'a str,
+    data_address: Option<&'a str>,
+    admin_address: Option<&'a str>,
+}
+
+fn addresses_match(left: &str, right: &str) -> bool {
+    match (left.parse::<SocketAddr>(), right.parse::<SocketAddr>()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+fn conflict_with_existing(
+    code: &str,
+    reason: &str,
+    message: String,
+    existing: &LibraryRecord,
+) -> HubError {
+    HubError::new(code, message)
+        .with_detail("reason", reason)
+        .with_detail("existing_alias", existing.alias.clone())
+        .with_detail(
+            "existing_tenant_id",
+            existing.tenant_id_or_default().to_string(),
+        )
+}
+
+/// Rejects duplicate registrations across every tenant: library identity,
+/// runtime/library paths and configured endpoints are globally exclusive so
+/// tenants cannot alias the same Core or storage. Same-tenant alias conflicts
+/// keep their dedicated reason; registering another tenant's Core reports
+/// `tenant_mismatch` to match the Core tenant binding.
+fn check_registration_conflicts(
+    state: &HubState,
+    proposed: &RegistrationIdentity<'_>,
+) -> Result<(), HubError> {
+    for existing in &state.libraries {
+        if existing.tenant_id_or_default() == proposed.tenant && existing.alias == proposed.alias {
+            return Err(HubError::new(
+                "conflict",
+                format!("library alias `{}` already exists", proposed.alias),
+            )
+            .with_detail("reason", "alias_exists")
+            .with_detail("alias", proposed.alias.to_string())
+            .with_detail("existing_library_id", existing.library_id.clone()));
+        }
+    }
+    for existing in &state.libraries {
+        let existing_tenant = existing.tenant_id_or_default();
+        if existing.library_id == proposed.library_id {
+            if existing_tenant != proposed.tenant {
+                return Err(HubError::new(
+                    "tenant_mismatch",
+                    format!(
+                        "Core serving library {} is already registered to tenant `{existing_tenant}`, not `{}`",
+                        proposed.library_id, proposed.tenant
+                    ),
+                )
+                .with_detail("reason", "tenant_mismatch")
+                .with_detail("expected_tenant", proposed.tenant.to_string())
+                .with_detail("actual_tenant", existing_tenant.to_string())
+                .with_detail("existing_alias", existing.alias.clone())
+                .with_detail("existing_tenant_id", existing_tenant.to_string()));
+            }
+            return Err(HubError::new(
+                "conflict",
+                format!(
+                    "library {} is already registered as `{}`",
+                    proposed.library_id, existing.alias
+                ),
+            )
+            .with_detail("reason", "library_id_exists")
+            .with_detail("alias", existing.alias.clone())
+            .with_detail("library_id", proposed.library_id.to_string()));
+        }
+        if paths_match(
+            Path::new(&existing.runtime_dir),
+            Path::new(proposed.runtime_dir),
+        ) {
+            return Err(conflict_with_existing(
+                "conflict",
+                "runtime_dir_exists",
+                format!(
+                    "runtime directory {} is already registered as `{}`",
+                    proposed.runtime_dir, existing.alias
+                ),
+                existing,
+            ));
+        }
+        if paths_match(
+            Path::new(&existing.library_dir),
+            Path::new(proposed.library_dir),
+        ) {
+            return Err(conflict_with_existing(
+                "conflict",
+                "library_dir_exists",
+                format!(
+                    "library directory {} is already registered as `{}`",
+                    proposed.library_dir, existing.alias
+                ),
+                existing,
+            ));
+        }
+        if let (Some(new), Some(old)) = (proposed.data_address, existing.data_address.as_deref())
+            && addresses_match(new, old)
+        {
+            return Err(conflict_with_existing(
+                "conflict",
+                "data_address_exists",
+                format!(
+                    "data address {new} is already registered as `{}`",
+                    existing.alias
+                ),
+                existing,
+            ));
+        }
+        if let (Some(new), Some(old)) = (proposed.admin_address, existing.admin_address.as_deref())
+            && addresses_match(new, old)
+        {
+            return Err(conflict_with_existing(
+                "conflict",
+                "admin_address_exists",
+                format!(
+                    "admin address {new} is already registered as `{}`",
+                    existing.alias
+                ),
+                existing,
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn verify_remote_info(
@@ -423,71 +571,49 @@ impl Hub {
             .with_detail("library_id", info.server.library_id.clone()));
         }
         ensure_library_quota(&snapshot, &tenant)?;
+        let proposed = RegistrationIdentity {
+            alias: &alias,
+            tenant: &tenant,
+            library_id: &info.server.library_id,
+            library_dir: &provisional.library_dir,
+            runtime_dir: &provisional.runtime_dir,
+            data_address: transport.data_address.as_deref(),
+            admin_address: transport.admin_address.as_deref(),
+        };
+        check_registration_conflicts(&snapshot, &proposed)?;
 
-        let core_tenant = client
-            .admin_tenant_get()
-            .map_err(|error| map_admin_call_error(&provisional, "admin.tenant.get", error))?;
-        match core_tenant.tenant_id {
-            Some(existing) if existing != tenant => {
-                return Err(HubError::new(
-                    "tenant_mismatch",
-                    format!(
-                        "Core at {} belongs to tenant `{existing}`, not `{tenant}`",
-                        provisional.runtime_dir
-                    ),
-                )
-                .with_detail("reason", "tenant_mismatch")
-                .with_detail("expected_tenant", tenant.clone())
-                .with_detail("actual_tenant", existing));
-            }
-            Some(_) => {}
-            None => {
-                client
-                    .admin_tenant_set(
-                        &TenantSetParams {
-                            tenant_id: tenant.clone(),
-                        },
-                        None,
-                    )
-                    .map_err(|error| {
-                        map_admin_call_error(&provisional, "admin.tenant.set", error)
-                    })?;
-            }
-        }
+        client
+            .admin_tenant_ensure(
+                &TenantEnsureParams {
+                    tenant_id: tenant.clone(),
+                },
+                None,
+            )
+            .map_err(|error| map_tenant_ensure_error(&provisional, &tenant, error))?;
 
         let record = LibraryRecord {
             library_id: info.server.library_id.clone(),
             ..provisional
         };
-        verify_admin_info(&record, &info)?;
+        let info_after = client
+            .admin_server_info()
+            .map_err(|error| map_admin_call_error(&record, "admin.server.info", error))?;
+        verify_remote_info(&record, &info_after, "requested")?;
+        verify_admin_info(&record, &info_after)?;
+        // Confirm the configured data transport belongs to the same Core
+        // instance before persisting the registration.
+        let _data = open_data_session(&record, &snapshot.principal)?;
         let stored = self.update_state(|state| {
-            if let Some(existing) = state
-                .libraries
-                .iter()
-                .find(|lib| lib.tenant_id_or_default() == tenant && lib.alias == alias)
-            {
-                return Err(HubError::new(
-                    "conflict",
-                    format!("library alias `{alias}` already exists"),
-                )
-                .with_detail("reason", "alias_exists")
-                .with_detail("alias", alias)
-                .with_detail("existing_library_id", existing.library_id.clone()));
-            }
-            if let Some(existing) = state.libraries.iter().find(|lib| {
-                lib.tenant_id_or_default() == tenant && lib.library_id == record.library_id
-            }) {
-                return Err(HubError::new(
-                    "conflict",
-                    format!(
-                        "library {} is already registered as `{}`",
-                        record.library_id, existing.alias
-                    ),
-                )
-                .with_detail("reason", "library_id_exists")
-                .with_detail("alias", existing.alias.clone())
-                .with_detail("library_id", record.library_id.clone()));
-            }
+            let proposed = RegistrationIdentity {
+                alias: &record.alias,
+                tenant: &tenant,
+                library_id: &record.library_id,
+                library_dir: &record.library_dir,
+                runtime_dir: &record.runtime_dir,
+                data_address: transport.data_address.as_deref(),
+                admin_address: transport.admin_address.as_deref(),
+            };
+            check_registration_conflicts(state, &proposed)?;
             ensure_library_quota(state, &tenant)?;
             state.libraries.push(record.clone());
             let mut detail = json!({
@@ -652,17 +778,23 @@ impl Hub {
         let core_tenant = client
             .admin_tenant_get()
             .map_err(|error| map_admin_call_error(&new_record, "admin.tenant.get", error))?;
-        if core_tenant.tenant_id.as_deref() != Some(old_tenant.as_str()) {
+        let actual_tenant = core_tenant.tenant_id.as_deref().unwrap_or("default");
+        if actual_tenant != old_tenant.as_str() {
             return Err(HubError::new(
                 "tenant_mismatch",
                 format!(
-                    "replacement Core tenant {:?} does not match registered tenant `{old_tenant}`",
-                    core_tenant.tenant_id
+                    "replacement Core tenant `{actual_tenant}` does not match registered tenant `{old_tenant}`"
                 ),
             )
             .with_detail("reason", "tenant_mismatch")
             .with_detail("expected_tenant", old_tenant.clone())
-            .with_detail("actual_tenant", core_tenant.tenant_id.clone()));
+            .with_detail(
+                "actual_tenant",
+                core_tenant
+                    .tenant_id
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string()),
+            ));
         }
         verify_admin_info(&new_record, &info)?;
         // Confirm the data channel is reachable and scoped to the same library.
@@ -722,59 +854,86 @@ fn map_admin_call_error(
     crate::error::core_client_error(&record.alias, &record.library_id, context, error)
 }
 
-#[cfg(unix)]
-fn library_lock_held(library: &Path) -> bool {
-    use std::os::unix::io::AsRawFd;
-    let path = library.join("core.lock");
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true);
-    match options.open(&path) {
-        Ok(file) => {
-            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if result == 0 {
-                let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-                false
-            } else {
-                let error = std::io::Error::last_os_error();
-                error
-                    .raw_os_error()
-                    .is_some_and(|code| code == libc::EWOULDBLOCK || code == libc::EAGAIN)
-            }
+fn map_tenant_ensure_error(
+    record: &LibraryRecord,
+    expected_tenant: &str,
+    error: ClientError,
+) -> HubError {
+    match error {
+        ClientError::Api(api)
+            if api.code == shiori_api::ErrorCode::Conflict
+                && api.details.get("reason").and_then(Value::as_str) == Some("tenant_mismatch") =>
+        {
+            let actual = api
+                .details
+                .get("existing")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            HubError::new(
+                "tenant_mismatch",
+                format!(
+                    "Core at {} belongs to tenant `{actual}`, not `{expected_tenant}`",
+                    record.runtime_dir
+                ),
+            )
+            .with_detail("reason", "tenant_mismatch")
+            .with_detail("expected_tenant", expected_tenant.to_string())
+            .with_detail("actual_tenant", actual.to_string())
+            .with_detail("library_alias", record.alias.clone())
+            .with_detail("library_id", record.library_id.clone())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
+        other => map_admin_call_error(record, "admin.tenant.ensure", other),
     }
 }
 
-#[cfg(windows)]
-fn library_lock_held(library: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LockProof {
+    Released,
+    Held,
+    Unverified(String),
+}
+
+/// Proves whether the local library write lock can be exclusively acquired.
+/// Missing directories, missing lock files and I/O errors are unverified, not
+/// released: failover must never race an instance whose ownership is unknown.
+fn probe_library_lock(library: &Path) -> LockProof {
+    if !library.is_dir() {
+        return LockProof::Unverified(format!(
+            "library directory {} is not visible",
+            library.display()
+        ));
+    }
     let path = library.join("core.lock");
-    match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .open(&path)
-    {
-        Ok(_) => false,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
+    let file = match fs::OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return LockProof::Unverified("core.lock is missing".to_string());
+        }
+        Err(error) => {
+            return LockProof::Unverified(format!("failed to open core.lock: {error}"));
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            LockProof::Released
+        }
+        Err(std::fs::TryLockError::WouldBlock) => LockProof::Held,
+        Err(std::fs::TryLockError::Error(error)) => {
+            LockProof::Unverified(format!("failed to probe core.lock: {error}"))
+        }
     }
 }
 
-#[cfg(not(any(unix, windows)))]
-fn library_lock_held(_library: &Path) -> bool {
-    false
-}
-
-/// True once the old Core's local lock file is no longer held (or the library
-/// path is not visible locally, e.g. a remote registration).
-fn old_core_lock_released(old: &LibraryRecord) -> bool {
-    let library = Path::new(&old.library_dir);
-    if !library.exists() {
-        return true;
-    }
-    !library_lock_held(library)
+fn write_ownership_unverified(old: &LibraryRecord, detail: impl Into<String>) -> HubError {
+    HubError::new(
+        "write_ownership_unverified",
+        "old Core write ownership could not be verified; refusing failover",
+    )
+    .with_detail("reason", "write_ownership_unverified")
+    .with_detail("library_alias", old.alias.clone())
+    .with_detail("library_id", old.library_id.clone())
+    .with_detail("detail", detail.into())
 }
 
 fn old_core_still_online_error(old: &LibraryRecord) -> HubError {
@@ -787,7 +946,70 @@ fn old_core_still_online_error(old: &LibraryRecord) -> HubError {
     .with_detail("library_id", old.library_id.clone())
 }
 
+fn connect_outcome(error: &HubError) -> Option<&str> {
+    error.details.get("connect_outcome").and_then(Value::as_str)
+}
+
+fn endpoint_definitely_down(error: &HubError) -> bool {
+    error.code == "library_offline"
+        && matches!(
+            connect_outcome(error),
+            Some("connection_refused" | "endpoint_missing")
+        )
+}
+
+fn wait_lock_released(old: &LibraryRecord, deadline: Instant) -> Result<(), HubError> {
+    loop {
+        match probe_library_lock(Path::new(&old.library_dir)) {
+            LockProof::Released => return Ok(()),
+            LockProof::Unverified(reason) => {
+                return Err(write_ownership_unverified(old, reason));
+            }
+            LockProof::Held => {
+                if Instant::now() >= deadline {
+                    return Err(old_core_still_online_error(old));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+fn wait_endpoint_and_lock_released(
+    old: &LibraryRecord,
+    timeout: Duration,
+    directory_visible: bool,
+) -> Result<(), HubError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let outcome = match probe_admin(old) {
+            Ok(_) => "online".to_string(),
+            Err(error) if endpoint_definitely_down(&error) => {
+                if directory_visible {
+                    return wait_lock_released(old, deadline);
+                }
+                // Remote/invisible library directory: explicit shutdown plus a
+                // refused endpoint is the strongest available evidence.
+                return Ok(());
+            }
+            Err(error) => connect_outcome(&error)
+                .unwrap_or(error.code.as_str())
+                .to_string(),
+        };
+        if Instant::now() >= deadline {
+            return Err(write_ownership_unverified(
+                old,
+                format!(
+                    "old Core endpoint did not report a refused connection before timeout (last outcome: {outcome})"
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn shutdown_old_core(old: &LibraryRecord, timeout: Duration) -> Result<(bool, bool), HubError> {
+    let directory_visible = Path::new(&old.library_dir).is_dir();
     match probe_admin(old) {
         Ok((mut client, info)) => {
             verify_admin_info(old, &info)?;
@@ -797,38 +1019,29 @@ fn shutdown_old_core(old: &LibraryRecord, timeout: Duration) -> Result<(bool, bo
                     .with_detail("library_alias", old.alias.clone())
                     .with_detail("library_id", old.library_id.clone())
             })?;
+            wait_endpoint_and_lock_released(old, timeout, directory_visible)?;
+            Ok((true, true))
+        }
+        Err(error) if error.code == "admin_token_unavailable" => Err(error),
+        Err(error) if endpoint_definitely_down(&error) => {
+            if !directory_visible {
+                return Err(write_ownership_unverified(
+                    old,
+                    "library directory is not visible and no explicit shutdown evidence is available",
+                ));
+            }
             let deadline = Instant::now() + timeout;
-            loop {
-                let offline = matches!(
-                    probe_admin(old),
-                    Err(error) if error.code == "library_offline"
-                );
-                if offline && old_core_lock_released(old) {
-                    return Ok((true, true));
-                }
-                if Instant::now() >= deadline {
-                    return Err(old_core_still_online_error(old));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
+            wait_lock_released(old, deadline)?;
+            Ok((false, false))
         }
-        Err(error) if error.code == "library_offline" => {
-            if old_core_lock_released(old) {
-                Ok((false, false))
-            } else {
-                // Endpoint is gone but another process still holds the write
-                // lock; refuse takeover rather than racing a dying instance.
-                let deadline = Instant::now() + timeout;
-                while Instant::now() < deadline {
-                    if old_core_lock_released(old) {
-                        return Ok((false, false));
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(old_core_still_online_error(old))
-            }
-        }
-        Err(error) => Err(error),
+        Err(error) => Err(write_ownership_unverified(
+            old,
+            format!(
+                "old Core endpoint could not be verified as stopped: {} ({})",
+                error.message,
+                connect_outcome(&error).unwrap_or(error.code.as_str())
+            ),
+        )),
     }
 }
 
@@ -914,7 +1127,8 @@ pub fn library_ref(record: &LibraryRecord) -> LibraryRef {
 pub fn probe_library_record(record: &LibraryRecord) -> LibraryProbeResult {
     match probe_admin(record) {
         Ok((_client, info)) => {
-            let matches = verify_admin_info(record, &info).is_ok();
+            let mismatch = verify_admin_info(record, &info).err();
+            let matches = mismatch.is_none();
             LibraryProbeResult {
                 alias: record.alias.clone(),
                 library_id: record.library_id.clone(),
@@ -925,8 +1139,8 @@ pub fn probe_library_record(record: &LibraryRecord) -> LibraryProbeResult {
                 schema_version: Some(info.server.library_schema_version),
                 server: Some(info.server.clone()),
                 matches_registration: Some(matches),
-                error_code: (!matches).then(|| "library_mismatch".to_string()),
-                error: (!matches).then(|| "core identity does not match registration".to_string()),
+                error_code: mismatch.as_ref().map(|error| error.code.clone()),
+                error: mismatch.map(|error| error.message),
             }
         }
         Err(error) => LibraryProbeResult {
@@ -947,4 +1161,167 @@ pub fn probe_library_record(record: &LibraryRecord) -> LibraryProbeResult {
 
 pub fn parse_library_refs(record: &LibraryRecord) -> Value {
     json!(LibraryRef::from(record))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(
+        alias: &str,
+        tenant: &str,
+        library_id: &str,
+        library_dir: &str,
+        runtime_dir: &str,
+        data_address: Option<&str>,
+        admin_address: Option<&str>,
+    ) -> LibraryRecord {
+        LibraryRecord {
+            alias: alias.to_string(),
+            library_id: library_id.to_string(),
+            library_dir: library_dir.to_string(),
+            runtime_dir: runtime_dir.to_string(),
+            tenant_id: tenant.to_string(),
+            name: None,
+            weight: 1.0,
+            added_at: "2026-12-24T00:00:00Z".to_string(),
+            data_address: data_address.map(str::to_string),
+            admin_address: admin_address.map(str::to_string),
+            admin_token_env: None,
+            admin_token_file: None,
+        }
+    }
+
+    fn proposed<'a>(
+        alias: &'a str,
+        tenant: &'a str,
+        library_id: &'a str,
+        library_dir: &'a str,
+        runtime_dir: &'a str,
+        data_address: Option<&'a str>,
+        admin_address: Option<&'a str>,
+    ) -> RegistrationIdentity<'a> {
+        RegistrationIdentity {
+            alias,
+            tenant,
+            library_id,
+            library_dir,
+            runtime_dir,
+            data_address,
+            admin_address,
+        }
+    }
+
+    #[test]
+    fn registration_conflicts_reject_cross_tenant_and_cross_alias_duplicates() {
+        let mut state = HubState::default();
+        state.libraries.push(record(
+            "main",
+            "alpha",
+            "lib-alpha",
+            "/data/alpha/library",
+            "/run/alpha",
+            Some("127.0.0.1:41000"),
+            Some("127.0.0.1:41001"),
+        ));
+
+        // Same alias in another tenant is fine when identity differs.
+        check_registration_conflicts(
+            &state,
+            &proposed(
+                "main",
+                "beta",
+                "lib-beta",
+                "/data/beta/library",
+                "/run/beta",
+                Some("127.0.0.1:42000"),
+                Some("127.0.0.1:42001"),
+            ),
+        )
+        .expect("distinct tenant identity");
+
+        for (label, proposal, reason) in [
+            (
+                "same library id other tenant",
+                proposed(
+                    "other",
+                    "beta",
+                    "lib-alpha",
+                    "/data/beta/library",
+                    "/run/beta",
+                    None,
+                    None,
+                ),
+                "tenant_mismatch",
+            ),
+            (
+                "same runtime dir other alias",
+                proposed(
+                    "other",
+                    "alpha",
+                    "lib-other",
+                    "/data/other/library",
+                    "/run/alpha",
+                    None,
+                    None,
+                ),
+                "runtime_dir_exists",
+            ),
+            (
+                "same library dir other tenant",
+                proposed(
+                    "other",
+                    "beta",
+                    "lib-other",
+                    "/data/alpha/library",
+                    "/run/other",
+                    None,
+                    None,
+                ),
+                "library_dir_exists",
+            ),
+            (
+                "same data endpoint",
+                proposed(
+                    "other",
+                    "beta",
+                    "lib-other",
+                    "/data/other/library",
+                    "/run/other",
+                    Some("127.0.0.1:41000"),
+                    None,
+                ),
+                "data_address_exists",
+            ),
+            (
+                "same admin endpoint",
+                proposed(
+                    "other",
+                    "beta",
+                    "lib-other",
+                    "/data/other/library",
+                    "/run/other",
+                    None,
+                    Some("127.0.0.1:41001"),
+                ),
+                "admin_address_exists",
+            ),
+            (
+                "same alias same tenant",
+                proposed(
+                    "main",
+                    "alpha",
+                    "lib-other",
+                    "/data/other/library",
+                    "/run/other",
+                    None,
+                    None,
+                ),
+                "alias_exists",
+            ),
+        ] {
+            let error = check_registration_conflicts(&state, &proposal).expect_err(label);
+            assert_eq!(error.details["reason"], json!(reason), "{label}: {error:?}");
+        }
+    }
 }

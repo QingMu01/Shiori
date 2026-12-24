@@ -42,7 +42,7 @@ const EXPECTED_TIER_COUNTS = { read_only: 13, metadata_write: 15, full_content_w
 const USAGE = `用法:
   node scripts/release-smoke.mjs --bin-dir <DIR> [选项]
       选项:
-        --bin-dir DIR         包含 shiori-core / shiori / shiori-mcp / shiori-desktop 的目录
+        --bin-dir DIR         包含 shiori-core / shiori / shiori-mcp / shiori-search / shiori-desktop 的目录
         --platform linux|windows  可执行文件后缀与平台（默认按当前系统）
         --skip-http           跳过回环 HTTP MCP 冒烟（仅阶段性调试；正式 CI 不应跳过）
         --output FILE         将 JSON 摘要同时写入文件
@@ -605,6 +605,7 @@ async function main() {
   const cliPath = path.join(binDir, binaryName("shiori", options.platform));
   const corePath = path.join(binDir, binaryName("shiori-core", options.platform));
   const mcpPath = path.join(binDir, binaryName("shiori-mcp", options.platform));
+  const searchPath = path.join(binDir, binaryName("shiori-search", options.platform));
   const desktopPath = path.join(binDir, binaryName("shiori-desktop", options.platform));
   const summary = {
     schema: "shiori.release-smoke.v1",
@@ -613,6 +614,7 @@ async function main() {
     bin_dir: binDir,
     version: null,
     versions: {},
+    search_binary: null,
     commit: null,
     contract_versions: null,
     library_schema_version: null,
@@ -646,6 +648,7 @@ async function main() {
       ["shiori-core", corePath],
       ["shiori", cliPath],
       ["shiori-mcp", mcpPath],
+      ["shiori-search", searchPath],
       ["shiori-desktop", desktopPath],
     ]) {
       if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
@@ -708,8 +711,31 @@ async function main() {
     if (summary.version !== cliVersion) {
       throw new Error(`RELEASE.json 版本 ${summary.version} 与二进制版本 ${cliVersion} 不一致`);
     }
-    summary.versions = { cli: cliVersion, core: coreVersion };
-    log(`版本 ${cliVersion}（CLI/Core 一致）`);
+    const searchVersionResult = runCommand(searchPath, ["--version"], { timeoutMs: 15000 });
+    const searchVersion = /(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/.exec(searchVersionResult.stdout)?.[1] ?? null;
+    if (searchVersionResult.status !== 0 || !searchVersion) {
+      throw new Error(
+        `shiori-search --version 失败（exit=${searchVersionResult.status}）: ${truncate(searchVersionResult.stderr || searchVersionResult.stdout)}`,
+      );
+    }
+    if (searchVersion !== cliVersion) {
+      throw new Error(`shiori-search 版本 ${searchVersion} 与 CLI ${cliVersion} 不一致`);
+    }
+    const searchHelpResult = runCommand(searchPath, ["--help"], { timeoutMs: 15000 });
+    const searchHelp = searchHelpResult.stdout || "";
+    if (
+      searchHelpResult.status !== 0 ||
+      !searchHelp.includes("--snapshot") ||
+      !searchHelp.includes("--listen") ||
+      !searchHelp.includes("--shutdown-on-stdin-eof")
+    ) {
+      throw new Error(
+        `shiori-search --help 失败或缺少必需参数: ${truncate(searchHelpResult.stderr || searchHelp)}`,
+      );
+    }
+    summary.search_binary = { version: searchVersion, help_ok: true };
+    summary.versions = { cli: cliVersion, core: coreVersion, search: searchVersion };
+    log(`版本 ${cliVersion}（CLI/Core/Search 一致）`);
 
     // 2. 临时库、合成样本与清单
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "shiori-release-smoke-"));

@@ -1,10 +1,12 @@
 //! Independent read-only lexical search service (design §16.7, contract §8.68).
 //!
 //! Usage: shiori-search --snapshot PATH --listen IP:PORT [--ready-file FILE]
+//!        [--shutdown-on-stdin-eof]
 //!
 //! The process only reads the derived snapshot file at the given path. It
 //! never opens `catalog.db`, Blobs or any other library file.
 
+use std::io::Read;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use shiori_core::search_service::{load_snapshot_file, parse_loopback_listen, serve_listener};
 
-const USAGE: &str = "usage: shiori-search --snapshot <path> --listen <ip:port> [--ready-file <path>]\n\nRuns the Shiori read-only derived snapshot search service on a literal loopback address.";
+const USAGE: &str = "usage: shiori-search --snapshot <path> --listen <ip:port> [--ready-file <path>] [--shutdown-on-stdin-eof]\n\nRuns the Shiori read-only derived snapshot search service on a literal loopback address.\n--shutdown-on-stdin-eof requests a graceful stop (ready-file cleanup) when stdin closes;\nUnix builds also stop on SIGINT/SIGTERM.";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -37,6 +39,21 @@ struct Options {
     snapshot: PathBuf,
     listen: String,
     ready_file: Option<PathBuf>,
+    shutdown_on_stdin_eof: bool,
+}
+
+fn watch_stdin_eof() {
+    std::thread::spawn(|| {
+        let mut stdin = std::io::stdin();
+        let mut buffer = [0u8; 256];
+        loop {
+            match stdin.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        STOP_REQUESTED.store(true, Ordering::SeqCst);
+    });
 }
 
 fn parse_args() -> Result<Option<Options>, String> {
@@ -44,6 +61,7 @@ fn parse_args() -> Result<Option<Options>, String> {
     let mut snapshot: Option<PathBuf> = None;
     let mut listen: Option<String> = None;
     let mut ready_file: Option<PathBuf> = None;
+    let mut shutdown_on_stdin_eof = false;
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!("{USAGE}");
@@ -52,6 +70,10 @@ fn parse_args() -> Result<Option<Options>, String> {
         if arg == "--version" || arg == "-V" {
             println!("shiori-search {}", env!("CARGO_PKG_VERSION"));
             return Ok(None);
+        }
+        if arg == "--shutdown-on-stdin-eof" {
+            shutdown_on_stdin_eof = true;
+            continue;
         }
         let (flag, inline_value) = match arg.split_once('=') {
             Some((flag, value)) => (flag.to_string(), Some(value.to_string())),
@@ -96,6 +118,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         snapshot,
         listen,
         ready_file,
+        shutdown_on_stdin_eof,
     }))
 }
 
@@ -129,6 +152,9 @@ fn main() -> ExitCode {
         }
     };
     install_signal_handlers();
+    if options.shutdown_on_stdin_eof {
+        watch_stdin_eof();
+    }
     match serve_listener(
         listener,
         &options.snapshot,

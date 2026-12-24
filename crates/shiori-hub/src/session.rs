@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use serde_json::Value;
 use shiori_api::{
-    AdminServerInfo, ApiClient, Channel, ClientError, IssueSessionResult, OpenSessionParams,
-    PrincipalRef,
+    AdminServerInfo, ApiClient, CapabilityTier, Channel, ClientError, ErrorCode,
+    IssueSessionParams, IssueSessionResult, OpenSessionParams, PrincipalRef,
 };
 
 use crate::error::{HubError, core_client_error};
@@ -73,6 +73,16 @@ pub fn validate_transport_address(addr: &str, field: &str) -> Result<String, Hub
         .with_detail("field", field)
         .with_detail("reason", "invalid_address")
     })?;
+    if let SocketAddr::V6(v6) = socket
+        && v6.ip().to_ipv4_mapped().is_some()
+    {
+        return Err(HubError::new(
+            "invalid_request",
+            format!("{field} must not use an IPv4-mapped IPv6 address"),
+        )
+        .with_detail("field", field)
+        .with_detail("reason", "mapped_address_not_allowed"));
+    }
     if !socket.ip().is_loopback() && !remote_connect_allowed() {
         return Err(HubError::new(
             "invalid_request",
@@ -164,6 +174,30 @@ fn resolve_admin_token(record: &LibraryRecord) -> Result<String, HubError> {
     )
 }
 
+/// Classifies a connect-stage I/O failure so failover only treats an endpoint
+/// as definitively stopped when the OS refused the connection or the local
+/// endpoint is absent; timeouts and unreachable networks remain unverified.
+pub fn connect_failure_outcome(error: &ClientError) -> &'static str {
+    match error {
+        ClientError::Io(io) => io_failure_outcome(io),
+        ClientError::Protocol(_) => "protocol_error",
+        ClientError::FrameTooLarge { .. } => "protocol_error",
+        ClientError::Api(_) => "api_error",
+    }
+}
+
+fn io_failure_outcome(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::ConnectionRefused => "connection_refused",
+        std::io::ErrorKind::NotFound => "endpoint_missing",
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "timeout",
+        std::io::ErrorKind::NetworkUnreachable
+        | std::io::ErrorKind::HostUnreachable
+        | std::io::ErrorKind::AddrNotAvailable => "unreachable",
+        _ => "io_error",
+    }
+}
+
 /// Connects to the record's admin channel using the configured transport.
 pub fn connect_admin_record(record: &LibraryRecord) -> Result<ApiClient, HubError> {
     let token = match resolve_admin_token(record) {
@@ -182,13 +216,16 @@ pub fn connect_admin_record(record: &LibraryRecord) -> Result<ApiClient, HubErro
     };
     match record_admin_address(record)? {
         Some(addr) => ApiClient::connect_admin_tcp(&addr, token).map_err(|error| {
+            let outcome = connect_failure_outcome(&error);
             library_offline(
                 record,
                 format!("failed to connect to Core at {addr}: {error}"),
             )
+            .with_detail("connect_outcome", outcome)
         }),
         None => ApiClient::connect_admin_with_token(Path::new(&record.runtime_dir), token).map_err(
             |error| {
+                let outcome = connect_failure_outcome(&error);
                 library_offline(
                     record,
                     format!(
@@ -196,6 +233,7 @@ pub fn connect_admin_record(record: &LibraryRecord) -> Result<ApiClient, HubErro
                         record.runtime_dir
                     ),
                 )
+                .with_detail("connect_outcome", outcome)
             },
         ),
     }
@@ -264,9 +302,14 @@ pub fn library_unavailable(
 
 pub fn probe_admin(record: &LibraryRecord) -> Result<(ApiClient, AdminServerInfo), HubError> {
     let mut client = connect_admin_record(record)?;
-    let info = client
-        .admin_server_info()
-        .map_err(|error| library_offline(record, error.to_string()))?;
+    let info = client.admin_server_info().map_err(|error| {
+        let outcome = match &error {
+            ClientError::Io(io) => io_failure_outcome(io),
+            ClientError::Api(_) => "api_error",
+            ClientError::Protocol(_) | ClientError::FrameTooLarge { .. } => "protocol_error",
+        };
+        library_offline(record, error.to_string()).with_detail("connect_outcome", outcome)
+    })?;
     Ok((client, info))
 }
 
@@ -305,6 +348,20 @@ pub fn verify_admin_info(record: &LibraryRecord, info: &AdminServerInfo) -> Resu
             ),
         ));
     }
+    let expected_tenant = record.tenant_id_or_default();
+    let actual_tenant = info.tenant_id.as_deref().unwrap_or("default");
+    if expected_tenant != actual_tenant {
+        return Err(library_unavailable(
+            record,
+            "tenant_mismatch",
+            format!(
+                "core belongs to tenant `{actual_tenant}` but registration expects `{expected_tenant}`"
+            ),
+        )
+        .with_detail("reason", "tenant_mismatch")
+        .with_detail("expected_tenant", expected_tenant.to_string())
+        .with_detail("actual_tenant", actual_tenant.to_string()));
+    }
     Ok(())
 }
 
@@ -314,34 +371,160 @@ pub fn connect_verified_admin(record: &LibraryRecord) -> Result<ApiClient, HubEr
     Ok(client)
 }
 
+fn data_identity_error(record: &LibraryRecord, context: &str, error: ClientError) -> HubError {
+    match &error {
+        ClientError::Api(api)
+            if matches!(
+                api.code,
+                ErrorCode::Unauthenticated | ErrorCode::OutOfScope
+            ) =>
+        {
+            HubError::new(
+                "library_mismatch",
+                format!(
+                    "data channel at {} did not recognize the session issued by the registered Core",
+                    record.runtime_dir
+                ),
+            )
+            .with_detail("reason", "data_identity_mismatch")
+            .with_detail("context", context)
+            .with_detail("library_alias", record.alias.clone())
+            .with_detail("library_id", record.library_id.clone())
+            .with_detail("api_code", api.code.as_str())
+        }
+        _ => core_client_error(&record.alias, &record.library_id, context, error),
+    }
+}
+
+fn verify_data_identity(
+    record: &LibraryRecord,
+    admin_info: &AdminServerInfo,
+    issued: &IssueSessionResult,
+    principal: &PrincipalRef,
+    data: &mut ApiClient,
+) -> Result<(), HubError> {
+    let server = data
+        .server_info()
+        .map_err(|error| data_identity_error(record, "server.info", error))?;
+    if server.library_id != record.library_id || server.library_id != admin_info.server.library_id {
+        return Err(HubError::new(
+            "library_mismatch",
+            format!(
+                "data channel serves library {} while admin channel serves {}",
+                server.library_id, admin_info.server.library_id
+            ),
+        )
+        .with_detail("reason", "data_library_mismatch")
+        .with_detail("expected_library_id", record.library_id.clone())
+        .with_detail("served_library_id", server.library_id.clone()));
+    }
+    if server.started_at != admin_info.server.started_at {
+        return Err(HubError::new(
+            "library_mismatch",
+            "data channel belongs to a different Core instance than the admin channel",
+        )
+        .with_detail("reason", "data_instance_mismatch")
+        .with_detail("expected_started_at", admin_info.server.started_at.clone())
+        .with_detail("actual_started_at", server.started_at.clone()));
+    }
+    if let (Some(expected), Some(actual)) = (admin_info.server.pid, server.pid)
+        && expected != actual
+    {
+        return Err(HubError::new(
+            "library_mismatch",
+            "data channel belongs to a different Core process than the admin channel",
+        )
+        .with_detail("reason", "data_instance_mismatch")
+        .with_detail("expected_pid", expected)
+        .with_detail("actual_pid", actual));
+    }
+    let who = data
+        .session_info()
+        .map_err(|error| data_identity_error(record, "session.info", error))?;
+    let Some(session) = who.session else {
+        return Err(HubError::new(
+            "library_mismatch",
+            "data channel did not report the delegated session",
+        )
+        .with_detail("reason", "data_session_mismatch"));
+    };
+    if who.is_admin
+        || session.session_id != issued.session.session_id
+        || session.scope.library_id != record.library_id
+    {
+        return Err(HubError::new(
+            "library_mismatch",
+            "data channel session identity does not match the issued session",
+        )
+        .with_detail("reason", "data_session_mismatch")
+        .with_detail("expected_session_id", issued.session.session_id.clone())
+        .with_detail("actual_session_id", session.session_id.clone())
+        .with_detail("expected_library_id", record.library_id.clone())
+        .with_detail("actual_library_id", session.scope.library_id.clone()));
+    }
+    if session.principal != *principal {
+        return Err(HubError::new(
+            "library_mismatch",
+            "data channel session principal does not match the requested principal",
+        )
+        .with_detail("reason", "data_session_mismatch"));
+    }
+    Ok(())
+}
+
 pub fn open_data_session(
     record: &LibraryRecord,
     principal: &PrincipalRef,
 ) -> Result<ApiClient, HubError> {
-    let mut public = connect_data_public_record(record)?;
-    let params = OpenSessionParams {
-        principal: principal.clone(),
-        adapter: "shiori-hub".to_string(),
-        client_name: Some("shiori-hub".to_string()),
+    let (mut admin, admin_info) = probe_admin(record)?;
+    verify_admin_info(record, &admin_info)?;
+    let issued = match record_data_address(record)? {
+        Some(_addr) => {
+            let params = IssueSessionParams {
+                principal: principal.clone(),
+                adapter: "shiori-hub".to_string(),
+                client_name: Some("shiori-hub".to_string()),
+                tier: Some(CapabilityTier::ReadOnly),
+                scope: None,
+                ttl_seconds: None,
+                quota: None,
+            };
+            admin.admin_session_issue(&params).map_err(|error| {
+                core_client_error(
+                    &record.alias,
+                    &record.library_id,
+                    "admin.session.issue",
+                    error,
+                )
+            })?
+        }
+        None => {
+            let mut public = connect_data_public_record(record)?;
+            let params = OpenSessionParams {
+                principal: principal.clone(),
+                adapter: "shiori-hub".to_string(),
+                client_name: Some("shiori-hub".to_string()),
+            };
+            public.call("session.open", &params).map_err(|error| {
+                core_client_error(&record.alias, &record.library_id, "session.open", error)
+            })?
+        }
     };
-    let opened: IssueSessionResult = public.call("session.open", &params).map_err(|error| {
-        core_client_error(&record.alias, &record.library_id, "session.open", error)
-    })?;
-    // The data channel is unauthenticated bootstrap; confirm the Core at the
-    // registered runtime actually serves the registered library before any
-    // read or transfer uses the session identity.
-    if opened.session.scope.library_id != record.library_id {
+    if issued.session.scope.library_id != record.library_id {
         return Err(library_unavailable(
             record,
             "library_mismatch",
             format!(
                 "data session at {} is scoped to library {} but registration expects {}",
-                record.runtime_dir, opened.session.scope.library_id, record.library_id
+                record.runtime_dir, issued.session.scope.library_id, record.library_id
             ),
         )
-        .with_detail("served_library_id", opened.session.scope.library_id.clone()));
+        .with_detail("reason", "data_library_mismatch")
+        .with_detail("served_library_id", issued.session.scope.library_id.clone()));
     }
-    connect_data_record(record, opened.token)
+    let mut data = connect_data_record(record, issued.token.clone())?;
+    verify_data_identity(record, &admin_info, &issued, principal, &mut data)?;
+    Ok(data)
 }
 
 pub fn call_admin_value(
@@ -377,4 +560,62 @@ pub fn timed<T>(label: &str, f: impl FnOnce() -> T) -> (T, u64) {
 
 pub fn client_error_to_hub(record: &LibraryRecord, context: &str, error: ClientError) -> HubError {
     core_client_error(&record.alias, &record.library_id, context, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::net::{SocketAddr, TcpListener};
+
+    #[test]
+    fn transport_address_rules_accept_only_literal_loopback() {
+        assert_eq!(
+            validate_transport_address("127.0.0.1:41000", "data_address").unwrap(),
+            "127.0.0.1:41000"
+        );
+        assert_eq!(
+            validate_transport_address("127.10.0.1:41000", "data_address").unwrap(),
+            "127.10.0.1:41000"
+        );
+        assert_eq!(
+            validate_transport_address("[::1]:41000", "admin_address").unwrap(),
+            "[::1]:41000"
+        );
+        for (addr, reason) in [
+            ("localhost:41000", "invalid_address"),
+            ("example.com:41000", "invalid_address"),
+            ("0.0.0.0:41000", "remote_address_not_allowed"),
+            ("[::]:41000", "remote_address_not_allowed"),
+            ("[::ffff:127.0.0.1]:41000", "mapped_address_not_allowed"),
+            (" 127.0.0.1:41000", "invalid_address"),
+        ] {
+            let error = validate_transport_address(addr, "data_address").unwrap_err();
+            assert_eq!(error.details["reason"], serde_json::json!(reason), "{addr}");
+        }
+    }
+
+    #[test]
+    fn connect_outcomes_distinguish_refused_from_timeout_and_unreachable() {
+        let refused = ClientError::Io(io::Error::from(io::ErrorKind::ConnectionRefused));
+        assert_eq!(connect_failure_outcome(&refused), "connection_refused");
+        let missing = ClientError::Io(io::Error::from(io::ErrorKind::NotFound));
+        assert_eq!(connect_failure_outcome(&missing), "endpoint_missing");
+        let timeout = ClientError::Io(io::Error::from(io::ErrorKind::TimedOut));
+        assert_eq!(connect_failure_outcome(&timeout), "timeout");
+        let unreachable = ClientError::Io(io::Error::from(io::ErrorKind::NetworkUnreachable));
+        assert_eq!(connect_failure_outcome(&unreachable), "unreachable");
+    }
+
+    #[test]
+    fn tcp_connect_to_closed_port_is_classified_as_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr: SocketAddr = listener.local_addr().expect("addr");
+        drop(listener);
+        let error = match ApiClient::connect_admin_tcp(&addr.to_string(), "token") {
+            Ok(_) => panic!("closed port must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(connect_failure_outcome(&error), "connection_refused");
+    }
 }

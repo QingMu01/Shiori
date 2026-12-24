@@ -117,6 +117,36 @@ export interface AdminServerInfo {
   library_path: string;
 }
 
+export interface SearchServiceStatus {
+  enabled: boolean;
+  endpoint?: string;
+  snapshot_path: string;
+  snapshot_exists: boolean;
+  snapshot_valid: boolean;
+  snapshot_library_id?: string;
+  snapshot_index_generation?: number;
+  snapshot_generated_at?: string;
+  snapshot_sha256?: string;
+  snapshot_document_count: number;
+  current_index_generation: number;
+  snapshot_in_sync: boolean;
+}
+
+export interface SearchServiceSetResult {
+  enabled: boolean;
+  endpoint?: string;
+  changed: boolean;
+}
+
+export interface SearchServiceSyncResult {
+  library_id: string;
+  index_generation: number;
+  document_count: number;
+  snapshot_sha256: string;
+  generated_at: string;
+  snapshot_path: string;
+}
+
 export interface PrincipalRef {
   kind: PrincipalKind;
   id: string;

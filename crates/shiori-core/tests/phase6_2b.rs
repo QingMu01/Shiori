@@ -6,7 +6,7 @@
 //! standalone service protocol/limits.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -141,7 +141,8 @@ impl SearchProc {
             .arg(listen)
             .arg("--ready-file")
             .arg(ready)
-            .stdin(Stdio::null())
+            .arg("--shutdown-on-stdin-eof")
+            .stdin(Stdio::piped())
             .stdout(Stdio::from(file))
             .stderr(Stdio::from(err_file))
             .spawn()
@@ -194,14 +195,9 @@ impl SearchProc {
         if self.finished {
             return;
         }
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(self.child.id() as i32, libc::SIGTERM);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = self.child.kill();
-        }
+        // Closing stdin requests a cross-platform graceful shutdown and
+        // ready-file cleanup; SIGTERM remains available on Unix.
+        drop(self.child.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if self.child.try_wait().expect("try_wait").is_some() {
@@ -247,6 +243,10 @@ struct Workspace {
 
 impl Workspace {
     fn start() -> Self {
+        Self::start_with_envs(&[])
+    }
+
+    fn start_with_envs(extra_envs: &[(&str, &str)]) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let library = tmp.path().join("library");
         let runtime = tmp.path().join("runtime");
@@ -254,10 +254,11 @@ impl Workspace {
         let root = tmp.path().join("import-root");
         fs::create_dir_all(&root).expect("import root");
         samples::write_sample_tree(&root).expect("write sample tree");
-        let envs = [
+        let mut envs = vec![
             ("SHIORI_ALLOW_TEST_FAULTS", "1"),
             ("SHIORI_TEST_CLOCK_RFC3339", TEST_CLOCK),
         ];
+        envs.extend_from_slice(extra_envs);
         let mut proc = CoreProc::spawn(&library, &runtime, &log, &envs);
         let admin = proc.wait_ready();
         Self {
@@ -401,7 +402,11 @@ impl Workspace {
     /// generation is stable, avoiding benign generation bumps during parity
     /// assertions.
     fn wait_index_settled(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        self.wait_index_settled_for(Duration::from_secs(20));
+    }
+
+    fn wait_index_settled_for(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
         loop {
             let diag = self
                 .admin
@@ -469,6 +474,19 @@ impl Workspace {
         if let Some(proc) = self.proc.as_mut() {
             proc.stop();
         }
+    }
+
+    fn restart(&mut self) {
+        self.stop();
+        let log = self._tmp.path().join("core-restart.log");
+        let envs = [
+            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+            ("SHIORI_TEST_CLOCK_RFC3339", TEST_CLOCK),
+        ];
+        let mut proc = CoreProc::spawn(&self.library, &self.runtime, &log, &envs);
+        let admin = proc.wait_ready();
+        self.proc = Some(proc);
+        self.admin = admin;
     }
 }
 
@@ -619,6 +637,12 @@ enum FakeBehavior {
     BadJson,
     Huge,
     Hang,
+    SlowDrip,
+    TimeoutError,
+    TotalMismatch {
+        a_id: String,
+        a_version: String,
+    },
     StaleThenValid {
         a_id: String,
         a_version: String,
@@ -690,7 +714,11 @@ fn handle_fake(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(stream.try_clone().expect("clone fake stream"));
     let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
+    match reader.read_line(&mut line) {
+        Ok(0) | Err(_) => return,
+        Ok(_) => {}
+    }
+    if line.trim().is_empty() {
         return;
     }
     let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
@@ -705,6 +733,25 @@ fn handle_fake(
         .get("index_generation")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    if matches!(mode, FakeBehavior::SlowDrip) {
+        let response = json!({
+            "ok": true,
+            "library_id": library_id,
+            "index_generation": generation,
+            "results": [],
+            "total_matched": 0,
+            "truncated": false
+        });
+        let mut bytes = serde_json::to_vec(&response).unwrap();
+        bytes.push(b'\n');
+        for byte in bytes {
+            if stream.write_all(&[byte]).is_err() || stream.flush().is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        return;
+    }
     let payload: Vec<u8> = match mode {
         FakeBehavior::MaliciousRows {
             a_id,
@@ -769,6 +816,31 @@ fn handle_fake(
         FakeBehavior::Hang => {
             std::thread::sleep(Duration::from_millis(2500));
             b"{\"ok\":false,\"error\":{\"code\":\"server_busy\",\"message\":\"slow\"}}\n".to_vec()
+        }
+        FakeBehavior::SlowDrip => unreachable!("handled before payload"),
+        FakeBehavior::TimeoutError => {
+            let response = json!({
+                "ok": false,
+                "error": {"code": "timeout", "message": "request timed out"}
+            });
+            let mut bytes = serde_json::to_vec(&response).unwrap();
+            bytes.push(b'\n');
+            bytes
+        }
+        FakeBehavior::TotalMismatch { a_id, a_version } => {
+            let response = json!({
+                "ok": true,
+                "library_id": library_id,
+                "index_generation": generation,
+                "results": [
+                    {"asset_id": a_id, "version_id": a_version, "score": 100, "matched_terms": ["zephyr"]}
+                ],
+                "total_matched": 2,
+                "truncated": false
+            });
+            let mut bytes = serde_json::to_vec(&response).unwrap();
+            bytes.push(b'\n');
+            bytes
         }
         FakeBehavior::StaleThenValid {
             a_id,
@@ -1586,7 +1658,9 @@ fn search_service_review_drops_out_of_scope_and_rejects_invalid_responses() {
     let filtered = search_full(&mut session, "zephyr");
     assert_eq!(search_ids(&filtered), vec![a.clone()]);
     assert_eq!(filtered.items[0].version_id, a_v);
-    assert_service_used(&filtered);
+    // Any returned row rejected by local review falls back to the in-process
+    // lexical path so the candidate set stays exact.
+    assert_service_fallback(&filtered, Some("review_mismatch"));
     assert!(!search_ids(&filtered).contains(&c));
     assert!(!search_ids(&filtered).contains(&b));
     assert_eq!(malicious.requests().len(), 1);
@@ -1695,6 +1769,61 @@ fn search_service_review_drops_out_of_scope_and_rejects_invalid_responses() {
         started.elapsed()
     );
     drop(hang);
+
+    // Slow-drip response: total deadline bounds the whole read loop and maps
+    // to timeout (never response_too_large).
+    let slow_drip = FakeService::start(FakeBehavior::SlowDrip);
+    ws.admin
+        .admin_search_service_set(
+            &SearchServiceSetParams {
+                enabled: true,
+                endpoint: Some(slow_drip.endpoint.clone()),
+            },
+            None,
+        )
+        .expect("set slow drip endpoint");
+    let started = Instant::now();
+    let result = assert_query_still_safe(&mut session);
+    assert_service_fallback(&result, Some("timeout"));
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "slow-drip timeout took {:?}",
+        started.elapsed()
+    );
+    drop(slow_drip);
+
+    // Service-reported timeout maps to the stable timeout reason.
+    let timeout_error = FakeService::start(FakeBehavior::TimeoutError);
+    ws.admin
+        .admin_search_service_set(
+            &SearchServiceSetParams {
+                enabled: true,
+                endpoint: Some(timeout_error.endpoint.clone()),
+            },
+            None,
+        )
+        .expect("set timeout-error endpoint");
+    let result = assert_query_still_safe(&mut session);
+    assert_service_fallback(&result, Some("timeout"));
+    drop(timeout_error);
+
+    // total_matched inconsistent with returned results is rejected.
+    let mismatch = FakeService::start(FakeBehavior::TotalMismatch {
+        a_id: a.clone(),
+        a_version: a_v.clone(),
+    });
+    ws.admin
+        .admin_search_service_set(
+            &SearchServiceSetParams {
+                enabled: true,
+                endpoint: Some(mismatch.endpoint.clone()),
+            },
+            None,
+        )
+        .expect("set mismatch endpoint");
+    let result = assert_query_still_safe(&mut session);
+    assert_service_fallback(&result, Some("invalid_response"));
+    drop(mismatch);
 
     // Offline endpoint: connection failure fallback, query succeeds.
     let offline = free_loopback_endpoint();
@@ -1916,6 +2045,7 @@ fn shiori_search_binary_is_isolated_deterministic_and_bounded() {
         semantic_scenes: Vec::new(),
         ocr: Vec::new(),
         content: Vec::new(),
+        ocr_content: Vec::new(),
     };
     let mut d1 = doc("asset-a", "ver-1");
     d1.title = "Quartz".to_string();
@@ -2020,6 +2150,44 @@ fn shiori_search_binary_is_isolated_deterministic_and_bounded() {
     assert_eq!(response["results"], json!([]));
     assert_eq!(response["total_matched"], json!(0));
 
+    // Field masks gate OCR and hidden metadata in service scoring.
+    let masked_ocr = serde_json::to_vec(&json!({
+        "library_id": "isolated-lib",
+        "index_generation": 3,
+        "terms": ["quartz"],
+        "candidate_ids": [{
+            "asset_id": "asset-e",
+            "version_id": "ver-5",
+            "fields_mask": shiori_core::search_service::ALL_FIELDS_MASK
+                & !(shiori_core::search_service::FIELD_OCR
+                    | shiori_core::search_service::FIELD_OCR_CONTENT)
+        }],
+        "limit": 10
+    }))
+    .unwrap();
+    let mut masked_line = masked_ocr;
+    masked_line.push(b'\n');
+    let response = tcp_exchange(&endpoint, &masked_line);
+    assert_eq!(response["results"], json!([]));
+    assert_eq!(response["total_matched"], json!(0));
+    let title_only = serde_json::to_vec(&json!({
+        "library_id": "isolated-lib",
+        "index_generation": 3,
+        "terms": ["quartz"],
+        "candidate_ids": [{
+            "asset_id": "asset-a",
+            "version_id": "ver-1",
+            "fields_mask": shiori_core::search_service::ALL_FIELDS_MASK
+                & !shiori_core::search_service::FIELD_TITLE
+        }],
+        "limit": 10
+    }))
+    .unwrap();
+    let mut title_line = title_only;
+    title_line.push(b'\n');
+    let response = tcp_exchange(&endpoint, &title_line);
+    assert_eq!(response["total_matched"], json!(0));
+
     // Library/generation mismatch, malformed JSON and invalid request fields.
     for (body, expected) in [
         (
@@ -2112,6 +2280,71 @@ fn shiori_search_binary_is_isolated_deterministic_and_bounded() {
     assert!(!isolated.join("catalog.db").exists());
     assert!(!isolated.join("blobs").exists());
 
+    // Slow request lines hit the per-request deadline, receive a stable
+    // timeout error, and release their connection slot for later requests.
+    let address: SocketAddr = endpoint.parse().unwrap();
+    let mut slow = TcpStream::connect(address).expect("connect slow client");
+    slow.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    slow.write_all(b"{").unwrap();
+    slow.flush().unwrap();
+    let started = Instant::now();
+    let mut slow_buf = [0u8; 2048];
+    let read = slow.read(&mut slow_buf).unwrap_or(0);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1500),
+        "timed out too early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "timed out too late: {elapsed:?}"
+    );
+    assert!(read > 0, "timeout response must be sent when possible");
+    let timeout_response: Value =
+        serde_json::from_slice(&slow_buf[..read]).expect("timeout response JSON");
+    assert_eq!(timeout_response["ok"], json!(false));
+    assert_eq!(timeout_response["error"]["code"], json!("timeout"));
+    drop(slow);
+    let mut line = serde_json::to_vec(&request(4, &["quartz"], &all_candidates, 10)).unwrap();
+    line.push(b'\n');
+    let after_timeout = tcp_exchange(&endpoint, &line);
+    assert_eq!(after_timeout["ok"], json!(true), "{after_timeout:?}");
+
+    // Fill all connection slots with stalled clients, observe server_busy,
+    // then confirm slots recover after the deadline.
+    let mut stalled = Vec::new();
+    for _ in 0..shiori_core::search_service::MAX_CONCURRENT_CONNECTIONS {
+        let mut stream = TcpStream::connect(address).expect("connect stalled");
+        stream.write_all(b"{").unwrap();
+        stream.flush().unwrap();
+        stalled.push(stream);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let mut busy = TcpStream::connect(address).expect("connect busy probe");
+    busy.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    busy.write_all(&line).unwrap();
+    busy.flush().unwrap();
+    let mut busy_reader = BufReader::new(busy);
+    let mut busy_line = String::new();
+    busy_reader
+        .read_line(&mut busy_line)
+        .expect("busy response");
+    let busy_response: Value = serde_json::from_str(busy_line.trim()).expect("busy JSON");
+    assert_eq!(busy_response["error"]["code"], json!("server_busy"));
+    let recovery_deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let probe = tcp_exchange(&endpoint, &line);
+        if probe["ok"] == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < recovery_deadline,
+            "connection slots did not recover: {probe:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(stalled);
+
     service.stop();
     assert!(
         !ready.exists(),
@@ -2152,6 +2385,292 @@ fn shiori_search_binary_is_isolated_deterministic_and_bounded() {
             .wait_timeout_hack(Duration::from_secs(5))
             .is_some_and(|status| !status.success())
     );
+}
+
+#[test]
+fn search_service_parity_aliases_phrases_filenames_and_field_acl() {
+    let mut ws = Workspace::start();
+    for name in [
+        "docs/phrase_one.md",
+        "docs/phrase_two.md",
+        "docs/alias.md",
+        "docs/literal.md",
+        "docs/body.md",
+        "docs/field.md",
+    ] {
+        ws.write(name, b"# Doc\n\nplain body.\n");
+    }
+    let mut import_doc = |source: &str,
+                          title: &str,
+                          summary: &str,
+                          description: &str,
+                          tags: Vec<String>|
+     -> String {
+        let item = ImportManifestItem {
+            source: source.to_string(),
+            files: None,
+            metadata: Some(MetadataFields {
+                title: Some(title.to_string()),
+                summary: Some(summary.to_string()),
+                description: Some(description.to_string()),
+                tags,
+                ..MetadataFields::default()
+            }),
+            placement: None,
+            frame_structure: None,
+        };
+        ws.import_items(vec![item]).remove(0).0
+    };
+    let phrase_one = import_doc("docs/phrase_one.md", "Shared", "other", "other", vec![]);
+    let phrase_two = import_doc(
+        "docs/phrase_two.md",
+        "Other",
+        "shared ember",
+        "other",
+        vec![],
+    );
+    let alias = import_doc(
+        "docs/alias.md",
+        "Neutral",
+        "neutral summary",
+        "neutral description",
+        vec!["向上爆发".to_string()],
+    );
+    let literal_exact = import_doc("docs/literal.md", "Markdown", "plain", "plain", vec![]);
+    let literal_body = import_doc(
+        "docs/body.md",
+        "literal.md literal.md literal.md",
+        "literal.md",
+        "plain",
+        vec![],
+    );
+    let field_asset = import_doc(
+        "docs/field.md",
+        "SecretTitleToken",
+        "visiblefield",
+        "field description",
+        vec!["group-field".to_string()],
+    );
+    ws.wait_index_settled();
+
+    let baseline_phrase = search_full(&mut ws.admin, "shared ember");
+    assert_eq!(
+        search_ids(&baseline_phrase),
+        vec![phrase_two.clone(), phrase_one.clone()]
+    );
+    let baseline_alias = search_full(&mut ws.admin, "upward burst");
+    assert!(search_ids(&baseline_alias).contains(&alias));
+    let baseline_filename = search_full(&mut ws.admin, "literal.md");
+    assert_eq!(baseline_filename.items[0].asset_id, literal_exact);
+    assert!(search_ids(&baseline_filename).contains(&literal_body));
+
+    let (_sid, mut field_session) = ws.issue_session("field-acl-agent", CapabilityTier::ReadOnly);
+    ws.admin
+        .admin_access_rule_set(
+            &AccessRuleSetParams {
+                rule_id: None,
+                expected_revision: None,
+                principal_kind: PrincipalKind::Ai,
+                principal_id: "field-acl-agent".to_string(),
+                effect: AccessEffect::Allow,
+                resource_scope: AccessResourceScope::All,
+                asset_ids: None,
+                placement_prefix: None,
+                field_scope: AccessFieldScope::All,
+                fields: None,
+                collection_scope: AccessCollectionScope::All,
+                collection_ids: None,
+            },
+            None,
+        )
+        .expect("allow all fields");
+    ws.admin
+        .admin_access_rule_set(
+            &AccessRuleSetParams {
+                rule_id: None,
+                expected_revision: None,
+                principal_kind: PrincipalKind::Ai,
+                principal_id: "field-acl-agent".to_string(),
+                effect: AccessEffect::Deny,
+                resource_scope: AccessResourceScope::All,
+                asset_ids: None,
+                placement_prefix: None,
+                field_scope: AccessFieldScope::Names,
+                fields: Some(vec!["title".to_string()]),
+                collection_scope: AccessCollectionScope::All,
+                collection_ids: None,
+            },
+            None,
+        )
+        .expect("deny title");
+    ws.wait_index_settled();
+    let baseline_hidden = search_full(&mut field_session, "SecretTitleToken");
+    assert!(search_ids(&baseline_hidden).is_empty());
+    let baseline_visible = search_full(&mut field_session, "visiblefield");
+    assert_eq!(search_ids(&baseline_visible), vec![field_asset.clone()]);
+
+    ws.admin.admin_search_service_sync(None).expect("sync");
+    let ready = ws._tmp.path().join("search-parity.ready");
+    let (mut service, endpoint) = SearchProc::start(&ws.snapshot_path(), &ready);
+    ws.set_service(true, Some(&endpoint));
+
+    let phrase = search_full(&mut ws.admin, "shared ember");
+    assert_eq!(search_ids(&phrase), search_ids(&baseline_phrase));
+    assert_service_used(&phrase);
+    let alias_result = search_full(&mut ws.admin, "upward burst");
+    assert_eq!(search_ids(&alias_result), search_ids(&baseline_alias));
+    assert_service_used(&alias_result);
+    let filename = search_full(&mut ws.admin, "literal.md");
+    assert_eq!(search_ids(&filename), search_ids(&baseline_filename));
+    assert_eq!(filename.items[0].asset_id, literal_exact);
+    assert_service_used(&filename);
+
+    // Hidden title must not participate in service scoring either: the
+    // service returns no match and stays on the used path.
+    let hidden = search_full(&mut field_session, "SecretTitleToken");
+    assert!(search_ids(&hidden).is_empty());
+    assert_service_used(&hidden);
+    let visible = search_full(&mut field_session, "visiblefield");
+    assert_eq!(search_ids(&visible), vec![field_asset.clone()]);
+    assert_service_used(&visible);
+    let admin_hidden = search_full(&mut ws.admin, "SecretTitleToken");
+    assert_eq!(search_ids(&admin_hidden), vec![field_asset]);
+    assert_service_used(&admin_hidden);
+
+    service.stop();
+    assert!(!ready.exists(), "ready file must be cleaned on shutdown");
+}
+
+#[test]
+fn search_service_large_result_truncation_falls_back_with_parity() {
+    let mut ws = Workspace::start();
+    // Keep derived consumption paused so importing 201 fixtures does not
+    // spend the test budget on background preview/index work; lexical search
+    // and snapshot materialization fall back to authoritative metadata.
+    ws.admin
+        .admin_maintenance_pause_derived(None)
+        .expect("pause derived");
+    let mut items = Vec::new();
+    for index in 0..201 {
+        let relative = format!("bulk/doc_{index:03}.bin");
+        ws.write(&relative, b"opaque");
+        items.push(ImportManifestItem {
+            source: relative,
+            files: None,
+            metadata: Some(MetadataFields {
+                title: Some(format!("Bulk {index}")),
+                summary: Some("bulkneedle summary".to_string()),
+                description: Some(format!("bulkneedle description {index}")),
+                tags: vec!["bulk".to_string()],
+                ..MetadataFields::default()
+            }),
+            placement: None,
+            frame_structure: None,
+        });
+    }
+    for chunk in items.chunks(100) {
+        ws.import_items(chunk.to_vec());
+    }
+
+    let baseline = search_full(&mut ws.admin, "bulkneedle");
+    assert_eq!(baseline.items.len(), 50);
+
+    ws.admin.admin_search_service_sync(None).expect("sync");
+    let ready = ws._tmp.path().join("search-large.ready");
+    let (mut service, endpoint) = SearchProc::start(&ws.snapshot_path(), &ready);
+    ws.admin
+        .admin_search_service_set(
+            &SearchServiceSetParams {
+                enabled: true,
+                endpoint: Some(endpoint.clone()),
+            },
+            None,
+        )
+        .expect("enable service");
+    let result = search_full(&mut ws.admin, "bulkneedle");
+    assert_eq!(search_ids(&result), search_ids(&baseline));
+    assert_eq!(result.has_more, baseline.has_more);
+    assert_eq!(result.truncated, baseline.truncated);
+    assert_eq!(result.truncation_reasons, baseline.truncation_reasons);
+    assert_service_fallback(&result, Some("truncated"));
+
+    service.stop();
+    assert!(!ready.exists(), "ready file must be cleaned on shutdown");
+}
+
+#[test]
+fn search_service_rechecks_non_loopback_endpoint_at_use_and_after_restore() {
+    let mut ws = Workspace::start_with_envs(&[("SHIORI_ALLOW_REMOTE_SEARCH_SERVICE", "1")]);
+    let (a, _a_v) = ws.import_sample(SampleCode::A, "Zephyr Alpha", "zephyr alpha", &["group-a"]);
+    ws.wait_index_settled();
+    let baseline = search_full(&mut ws.admin, "zephyr");
+    assert_eq!(search_ids(&baseline), vec![a.clone()]);
+
+    ws.admin
+        .admin_search_service_set(
+            &SearchServiceSetParams {
+                enabled: true,
+                endpoint: Some("192.0.2.10:9000".to_string()),
+            },
+            None,
+        )
+        .expect("set remote endpoint while allowed");
+    // Restart Core without the explicit switch; the stored non-loopback
+    // endpoint must be rejected before any connection attempt.
+    ws.restart();
+    let blocked = search_full(&mut ws.admin, "zephyr");
+    assert_eq!(search_ids(&blocked), vec![a.clone()]);
+    assert_service_fallback(&blocked, Some("endpoint_not_allowed"));
+    let sync_error = expect_api_error(ws.admin.admin_search_service_sync(None));
+    assert_eq!(sync_error.code, ErrorCode::InvalidRequest);
+    assert_eq!(sync_error.details["reason"], json!("non_loopback_endpoint"));
+
+    // The restored library keeps the setting but rechecks the current switch.
+    let backup_dir = ws._tmp.path().join("remote-backup");
+    let backup = ws
+        .admin
+        .admin_backup_create(
+            &BackupCreateParams {
+                destination: backup_dir.to_string_lossy().into_owned(),
+            },
+            None,
+        )
+        .expect("backup create");
+    let restored = ws._tmp.path().join("remote-restored");
+    let restore = ws
+        .admin
+        .admin_backup_restore(
+            &BackupRestoreParams {
+                backup_path: backup_dir.to_string_lossy().into_owned(),
+                target_path: restored.to_string_lossy().into_owned(),
+                expected_snapshot_sha256: None,
+            },
+            None,
+        )
+        .expect("restore");
+    assert_eq!(restore.library_id, backup.library_id);
+    ws.stop();
+    let restored_runtime = ws._tmp.path().join("remote-runtime");
+    let restored_log = ws._tmp.path().join("remote-core.log");
+    let envs = [
+        ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_CLOCK_RFC3339", TEST_CLOCK),
+    ];
+    let mut restored_proc = CoreProc::spawn(&restored, &restored_runtime, &restored_log, &envs);
+    let mut restored_admin = restored_proc.wait_ready();
+    wait_admin_index_settled(&mut restored_admin);
+    let status = restored_admin
+        .admin_search_service_get()
+        .expect("restored status");
+    assert!(status.enabled);
+    assert_eq!(status.endpoint.as_deref(), Some("192.0.2.10:9000"));
+    let restored_result = search_full(&mut restored_admin, "zephyr");
+    assert_eq!(search_ids(&restored_result), vec![a]);
+    assert_service_fallback(&restored_result, Some("endpoint_not_allowed"));
+    let sync_error = expect_api_error(restored_admin.admin_search_service_sync(None));
+    assert_eq!(sync_error.code, ErrorCode::InvalidRequest);
+    assert_eq!(sync_error.details["reason"], json!("non_loopback_endpoint"));
+    restored_proc.stop();
 }
 
 trait ChildWaitTimeout {

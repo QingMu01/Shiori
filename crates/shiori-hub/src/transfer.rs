@@ -551,6 +551,87 @@ impl Hub {
         Ok(())
     }
 
+    fn missing_transfer_size_error(&self, transfer_id: &str) -> HubError {
+        HubError::new("conflict", "transfer record is missing total_size_bytes")
+            .with_detail("reason", "missing_total_size_bytes")
+            .with_detail("transfer_id", transfer_id.to_string())
+    }
+
+    fn ensure_transfer_quota_for_record(
+        &self,
+        state: &HubState,
+        record: &TransferRecord,
+    ) -> Result<(), HubError> {
+        let Some(total_size_bytes) = record.total_size_bytes else {
+            return Err(self.missing_transfer_size_error(&record.transfer_id));
+        };
+        self.ensure_transfer_quota(state, total_size_bytes)
+    }
+
+    fn resolve_transfer_size(
+        &self,
+        state: &HubState,
+        record: &TransferRecord,
+    ) -> Result<u64, HubError> {
+        if let Some(total_size_bytes) = record.total_size_bytes {
+            return Ok(total_size_bytes);
+        }
+        // Older records may predate the size field; recompute from the source
+        // asset instead of treating a missing value as zero bytes.
+        let source =
+            resolve_library_for_tenant(state, &record.source.library_id, &self.tenant_id)?.clone();
+        let mut client = connect_verified_admin(&source)?;
+        let asset = admin_asset_get(&mut client, &source, &record.asset_id)?;
+        let total = asset
+            .version
+            .file_refs
+            .iter()
+            .map(|file| file.size_bytes)
+            .sum();
+        Ok(total)
+    }
+
+    fn recheck_transfer_quota_by_id(&self, transfer_id: &str) -> Result<(), HubError> {
+        let state = self.load_state()?;
+        let tenant = self.tenant_id.clone();
+        let record = state
+            .transfers
+            .iter()
+            .find(|record| {
+                record.transfer_id == transfer_id && record.tenant_id_or_default() == tenant
+            })
+            .cloned()
+            .ok_or_else(|| {
+                HubError::new(
+                    "not_found",
+                    format!("transfer `{transfer_id}` was not found"),
+                )
+                .with_detail("reason", "transfer_not_found")
+            })?;
+        let total_size_bytes = self.resolve_transfer_size(&state, &record)?;
+        self.ensure_transfer_quota(&state, total_size_bytes)?;
+        let transfer_id_owned = transfer_id.to_string();
+        self.update_state(|state| {
+            let Some(record) = state.transfers.iter_mut().find(|record| {
+                record.transfer_id == transfer_id_owned && record.tenant_id_or_default() == tenant
+            }) else {
+                return Err(HubError::new(
+                    "not_found",
+                    format!("transfer `{transfer_id_owned}` was not found"),
+                )
+                .with_detail("reason", "transfer_not_found"));
+            };
+            if record.total_size_bytes.is_none() {
+                record.total_size_bytes = Some(total_size_bytes);
+                record.updated_at = now_rfc3339();
+            }
+            let size = record
+                .total_size_bytes
+                .ok_or_else(|| self.missing_transfer_size_error(&transfer_id_owned))?;
+            self.ensure_transfer_quota(state, size)
+        })
+    }
+
     fn build_plan(
         &self,
         params: &TransferPlanParams,
@@ -734,6 +815,7 @@ impl Hub {
         let record_copy = record.clone();
         let tenant = self.tenant_id.clone();
         self.update_state(|state| {
+            self.ensure_transfer_quota_for_record(state, &record)?;
             state.transfers.push(record);
             push_audit_for_tenant(
                 state,
@@ -777,7 +859,6 @@ impl Hub {
                         .with_detail("reason", "transfer_not_found")
                         .with_detail("transfer_id", transfer_id.clone())
                     })?;
-                self.ensure_transfer_quota(&state, record.total_size_bytes.unwrap_or(0))?;
                 if let Some(source) = &params.source {
                     let selected = resolve_library_for_tenant(&state, source, &tenant)?;
                     if selected.library_id != record.source.library_id {
@@ -840,6 +921,7 @@ impl Hub {
                     let record_copy = record.clone();
                     let tenant = self.tenant_id.clone();
                     self.update_state(|state| {
+                        self.ensure_transfer_quota_for_record(state, &record)?;
                         state.transfers.push(record);
                         push_audit_for_tenant(
                             state,
@@ -865,6 +947,7 @@ impl Hub {
                 let record_copy = record.clone();
                 let tenant = self.tenant_id.clone();
                 self.update_state(|state| {
+                    self.ensure_transfer_quota_for_record(state, &record)?;
                     state.transfers.push(record);
                     push_audit_for_tenant(
                         state,
@@ -881,6 +964,7 @@ impl Hub {
                 plan.transfer_id
             }
         };
+        self.recheck_transfer_quota_by_id(&transfer_id)?;
         self.execute_transfer(&transfer_id, stop_after.as_deref())
     }
 
@@ -892,7 +976,7 @@ impl Hub {
     ) -> Result<TransferRecord, HubError> {
         let tenant = self.tenant_id.clone();
         self.update_state(|state| {
-            let Some(record) = state.transfers.iter_mut().find(|record| {
+            let Some(index) = state.transfers.iter().position(|record| {
                 record.transfer_id == transfer_id && record.tenant_id_or_default() == tenant
             }) else {
                 return Err(HubError::new(
@@ -901,9 +985,20 @@ impl Hub {
                 )
                 .with_detail("reason", "transfer_not_found"));
             };
-            update(record);
-            record.updated_at = now_rfc3339();
-            let snapshot = record.clone();
+            update(&mut state.transfers[index]);
+            if audit_op.is_some() {
+                let total_size_bytes = state.transfers[index].total_size_bytes;
+                match total_size_bytes {
+                    Some(total_size_bytes) => {
+                        self.ensure_transfer_quota(state, total_size_bytes)?;
+                    }
+                    None => {
+                        return Err(self.missing_transfer_size_error(transfer_id));
+                    }
+                }
+            }
+            state.transfers[index].updated_at = now_rfc3339();
+            let snapshot = state.transfers[index].clone();
             if let Some(op) = audit_op {
                 push_audit_for_tenant(
                     state,
@@ -1098,6 +1193,7 @@ impl Hub {
             })
             .cloned()
             .ok_or_else(|| HubError::new("not_found", "transfer not found"))?;
+        self.ensure_transfer_quota_for_record(&state, &record)?;
         let source =
             resolve_library_for_tenant(&state, &record.source.library_id, &self.tenant_id)?.clone();
         let target =
@@ -1179,6 +1275,7 @@ impl Hub {
             })
             .cloned()
             .ok_or_else(|| HubError::new("not_found", "transfer not found"))?;
+        self.ensure_transfer_quota_for_record(&state, &record)?;
         let target =
             resolve_library_for_tenant(&state, &record.target.library_id, &self.tenant_id)?.clone();
         let placement_override = record
@@ -1239,6 +1336,7 @@ impl Hub {
             })
             .cloned()
             .ok_or_else(|| HubError::new("not_found", "transfer not found"))?;
+        self.ensure_transfer_quota_for_record(&state, &record)?;
         let Some(package_digest) = record.package_digest.clone() else {
             return Err(HubError::new(
                 "conflict",
@@ -1398,7 +1496,7 @@ impl Hub {
                 )
                 .with_detail("reason", "transfer_not_found")
             })?;
-        self.ensure_transfer_quota(&state, record.total_size_bytes.unwrap_or(0))?;
+        self.recheck_transfer_quota_by_id(transfer_id)?;
         // A stored plan has no side effects until commit starts. Never export a
         // pure plan or a blocked plan from resume; blocked plans report their
         // blockers, pure plans are a no-op.

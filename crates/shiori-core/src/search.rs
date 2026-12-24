@@ -954,35 +954,73 @@ pub(crate) fn snapshot_documents_from_snapshot(
     snapshot
         .candidates
         .iter()
-        .map(|candidate| crate::search_service::SnapshotDocument {
-            asset_id: candidate.asset_id.clone(),
-            version_id: candidate.version.version_id.clone(),
-            filename: candidate.doc.filename.clone(),
-            title: candidate.doc.title.clone(),
-            summary: candidate.doc.summary.clone(),
-            description: candidate.doc.description.clone(),
-            tags: candidate.doc.tags.clone(),
-            aliases: candidate.doc.aliases.clone(),
-            semantic_summary: candidate.doc.semantic_summary.clone(),
-            semantic_description: candidate.doc.semantic_description.clone(),
-            semantic_tags: candidate.doc.semantic_tags.clone(),
-            semantic_scenes: candidate.doc.semantic_scenes.clone(),
-            ocr: candidate
-                .doc
-                .ocr
-                .iter()
-                .filter(|entry| !entry.text.is_empty())
-                .map(|entry| entry.text.clone())
-                .collect(),
-            content: candidate
-                .doc
-                .content
-                .iter()
-                .filter(|entry| !entry.text.is_empty())
-                .map(|entry| entry.text.clone())
-                .collect(),
+        .map(|candidate| {
+            let mut content = Vec::new();
+            let mut ocr_content = Vec::new();
+            for entry in &candidate.doc.content {
+                if entry.text.is_empty() {
+                    continue;
+                }
+                if entry.kind == "ocr_frame" {
+                    ocr_content.push(entry.text.clone());
+                } else {
+                    content.push(entry.text.clone());
+                }
+            }
+            crate::search_service::SnapshotDocument {
+                asset_id: candidate.asset_id.clone(),
+                version_id: candidate.version.version_id.clone(),
+                filename: candidate.doc.filename.clone(),
+                title: candidate.doc.title.clone(),
+                summary: candidate.doc.summary.clone(),
+                description: candidate.doc.description.clone(),
+                tags: candidate.doc.tags.clone(),
+                aliases: candidate.doc.aliases.clone(),
+                semantic_summary: candidate.doc.semantic_summary.clone(),
+                semantic_description: candidate.doc.semantic_description.clone(),
+                semantic_tags: candidate.doc.semantic_tags.clone(),
+                semantic_scenes: candidate.doc.semantic_scenes.clone(),
+                ocr: candidate
+                    .doc
+                    .ocr
+                    .iter()
+                    .filter(|entry| !entry.text.is_empty())
+                    .map(|entry| entry.text.clone())
+                    .collect(),
+                content,
+                ocr_content,
+            }
         })
         .collect()
+}
+
+/// Snapshots the candidate's readable scoring fields as a compact bitmask so
+/// hidden metadata, derived suggestions, OCR and OCR-bearing content units do
+/// not affect service scoring.
+pub(crate) fn service_candidate_fields_mask(candidate: &Candidate) -> u32 {
+    use crate::search_service::*;
+    let Some(readable) = candidate.readable_fields.as_ref() else {
+        return ALL_FIELDS_MASK;
+    };
+    let mut mask = FIELD_FILENAME | FIELD_CONTENT;
+    let mut allow = |field: &str, bits: u32| {
+        if readable.contains(field) {
+            mask |= bits;
+        }
+    };
+    allow("title", FIELD_TITLE);
+    allow("summary", FIELD_SUMMARY);
+    allow("description", FIELD_DESCRIPTION);
+    allow("tags", FIELD_TAGS | FIELD_ALIASES);
+    allow(
+        "machine_suggestions",
+        FIELD_SEMANTIC_SUMMARY
+            | FIELD_SEMANTIC_DESCRIPTION
+            | FIELD_SEMANTIC_TAGS
+            | FIELD_SEMANTIC_SCENES,
+    );
+    allow("ocr", FIELD_OCR | FIELD_OCR_CONTENT);
+    mask
 }
 
 // ---------------------------------------------------------------------------
@@ -2518,6 +2556,50 @@ fn evaluate_lexical(
         .max_by(|(key_a, a), (key_b, b)| a.score.cmp(&b.score).then_with(|| key_b.cmp(key_a)))
         .map(|(key, _)| key.clone());
     hit
+}
+
+fn locally_matched_terms(candidate: &Candidate, units: &[QueryUnit]) -> Vec<String> {
+    let doc = &candidate.doc;
+    let tags_text = normalize_text(&format!("{} {}", doc.tags.join(" "), doc.aliases.join(" ")));
+    let field_texts = [
+        normalize_text(&doc.title),
+        tags_text,
+        normalize_text(&doc.filename),
+        normalize_text(&doc.summary),
+        normalize_text(&doc.semantic_tags.join(" ")),
+        normalize_text(&doc.description),
+        normalize_text(&doc.semantic_summary),
+        normalize_text(&doc.semantic_description),
+        normalize_text(&doc.semantic_scenes.join(" ")),
+    ];
+    let ocr_texts: Vec<String> = doc
+        .ocr
+        .iter()
+        .map(|entry| normalize_text(&entry.text))
+        .filter(|text| !text.is_empty())
+        .collect();
+    let content_texts: Vec<String> = doc
+        .content
+        .iter()
+        .map(|entry| normalize_text(&entry.text))
+        .filter(|text| !text.is_empty())
+        .collect();
+    let mut matched_terms = Vec::new();
+    for unit in units {
+        let needle = &unit.needle;
+        let matched = field_texts
+            .iter()
+            .any(|text| !text.is_empty() && text.contains(needle))
+            || ocr_texts.iter().any(|text| text.contains(needle))
+            || content_texts.iter().any(|text| text.contains(needle));
+        if matched
+            && matched_terms.len() < MAX_MATCHED_TERMS
+            && !matched_terms.iter().any(|term| term == needle)
+        {
+            matched_terms.push(needle.clone());
+        }
+    }
+    matched_terms
 }
 
 fn locator_summary(locator: &Value) -> String {
@@ -6406,13 +6488,29 @@ fn search_snapshot(
             snapshot.search_service.enabled && snapshot.search_service.endpoint.is_some();
         let mut use_service = service_enabled && !filtered.is_empty();
         let mut service_terms: Vec<String> = Vec::new();
+        let mut service_query_units: Option<Vec<crate::search_service::SearchServiceQueryUnit>> =
+            None;
+        let mut service_local_units: Option<Vec<QueryUnit>> = None;
         let mut service_fallback: Option<crate::search_service_core::FallbackReason> = None;
         if use_service {
             let units = build_query_units(Some(query_phrase), &understanding.terms, &aliases);
-            service_terms = units.into_iter().map(|unit| unit.needle).collect();
-            if service_terms.len() > MAX_SERVICE_TERMS {
+            if units.len() > MAX_SERVICE_TERMS {
                 use_service = false;
                 service_fallback = Some(crate::search_service_core::FallbackReason::ProtocolError);
+            } else if units.is_empty() {
+                use_service = false;
+            } else {
+                service_terms = units.iter().map(|unit| unit.needle.clone()).collect();
+                service_query_units = Some(
+                    units
+                        .iter()
+                        .map(|unit| crate::search_service::SearchServiceQueryUnit {
+                            term: unit.needle.clone(),
+                            factor: unit.factor,
+                        })
+                        .collect(),
+                );
+                service_local_units = Some(units);
             }
         }
         let mut service_outcome_used = false;
@@ -6437,9 +6535,16 @@ fn search_snapshot(
                     crate::search_service::SearchServiceCandidateRef {
                         asset_id: candidate.asset_id.clone(),
                         version_id: candidate.version.version_id.clone(),
+                        fields_mask: service_candidate_fields_mask(candidate),
                     }
                 })
                 .collect();
+            let service_literal_filename = literal_filename
+                .filter(|name| {
+                    name.chars().count() <= crate::search_service::MAX_LITERAL_FILENAME_CHARS
+                        && !name.chars().any(char::is_control)
+                })
+                .map(str::to_string);
             let limit = crate::search_service::MAX_SERVICE_LIMIT;
             match crate::search_service_core::query_with_sync(
                 state,
@@ -6447,61 +6552,88 @@ fn search_snapshot(
                 snapshot.index_generation,
                 candidates,
                 service_terms,
+                service_query_units,
+                service_literal_filename,
                 limit,
             ) {
                 Ok(used) => {
-                    let mut seen = HashSet::new();
-                    for row in &used.response.results {
-                        let Some(index) = filtered_map
-                            .get(&(row.asset_id.as_str(), row.version_id.as_str()))
-                            .copied()
-                        else {
-                            continue;
-                        };
-                        let candidate = &snapshot.candidates[index];
-                        if candidate.version.version_id != row.version_id || !seen.insert(index) {
-                            continue;
-                        }
-                        let mut hit = evaluate_lexical(
-                            candidate,
-                            query_phrase,
-                            &understanding.terms,
-                            &aliases,
-                        );
-                        if hit.score <= 0 {
-                            continue;
-                        }
-                        if !row.matched_terms.is_empty() {
-                            let terms: Vec<&str> = row
-                                .matched_terms
-                                .iter()
-                                .take(MAX_MATCHED_TERMS)
-                                .map(String::as_str)
-                                .collect();
-                            let detail: String =
-                                format!("search service matched terms: {}", terms.join(", "))
-                                    .chars()
-                                    .take(512)
-                                    .collect();
-                            hit.shared_reasons.push(HitReason {
-                                kind: HitReasonKind::Lexical,
-                                field: "search_service".to_string(),
-                                detail,
-                            });
-                        }
-                        hits.push((index, hit));
-                    }
+                    let mut review_ok = true;
+                    let mut review_reason =
+                        crate::search_service_core::FallbackReason::ReviewMismatch;
+                    let mut verified: Vec<(usize, LexicalHit, Vec<String>)> = Vec::new();
                     if used.response.truncated {
-                        route_truncated = true;
+                        review_ok = false;
+                        review_reason = crate::search_service_core::FallbackReason::Truncated;
+                    } else if used.response.total_matched != used.response.results.len() as u64 {
+                        review_ok = false;
+                        review_reason = crate::search_service_core::FallbackReason::InvalidResponse;
+                    } else {
+                        let local_units = service_local_units.as_deref().unwrap_or(&[]);
+                        let mut seen = HashSet::new();
+                        for row in &used.response.results {
+                            let Some(index) = filtered_map
+                                .get(&(row.asset_id.as_str(), row.version_id.as_str()))
+                                .copied()
+                            else {
+                                review_ok = false;
+                                break;
+                            };
+                            let candidate = &snapshot.candidates[index];
+                            if candidate.version.version_id != row.version_id || !seen.insert(index)
+                            {
+                                review_ok = false;
+                                break;
+                            }
+                            let hit = evaluate_lexical(
+                                candidate,
+                                query_phrase,
+                                &understanding.terms,
+                                &aliases,
+                            );
+                            if hit.score <= 0 {
+                                review_ok = false;
+                                break;
+                            }
+                            let local_terms = locally_matched_terms(candidate, local_units);
+                            if row.matched_terms != local_terms {
+                                review_ok = false;
+                                break;
+                            }
+                            verified.push((index, hit, row.matched_terms.clone()));
+                        }
                     }
-                    push_unique(&mut notes, "search_service_used");
-                    service_status = Some(RetrievalSearchService {
-                        status: "used".to_string(),
-                        index_generation: Some(used.index_generation),
-                        snapshot_sha256: Some(used.snapshot_sha256),
-                        reason: None,
-                    });
-                    service_outcome_used = true;
+                    if review_ok {
+                        for (index, mut hit, matched_terms) in verified {
+                            if !matched_terms.is_empty() {
+                                let terms: Vec<&str> = matched_terms
+                                    .iter()
+                                    .take(MAX_MATCHED_TERMS)
+                                    .map(String::as_str)
+                                    .collect();
+                                let detail: String =
+                                    format!("search service matched terms: {}", terms.join(", "))
+                                        .chars()
+                                        .take(512)
+                                        .collect();
+                                hit.shared_reasons.push(HitReason {
+                                    kind: HitReasonKind::Lexical,
+                                    field: "search_service".to_string(),
+                                    detail,
+                                });
+                            }
+                            hits.push((index, hit));
+                        }
+                        push_unique(&mut notes, "search_service_used");
+                        service_status = Some(RetrievalSearchService {
+                            status: "used".to_string(),
+                            index_generation: Some(used.index_generation),
+                            snapshot_sha256: Some(used.snapshot_sha256),
+                            reason: None,
+                        });
+                        service_outcome_used = true;
+                    } else {
+                        service_fallback = Some(review_reason);
+                    }
                 }
                 Err(reason) => {
                     service_fallback = Some(reason);

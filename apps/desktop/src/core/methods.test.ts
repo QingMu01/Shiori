@@ -148,8 +148,16 @@ test("stage 6.1 transfer methods are allowed", () => {
   }
 });
 
-test("stage 6.2 tenant methods are allowed", () => {
-  for (const method of ["admin.tenant.get", "admin.tenant.set"]) {
+test("stage 6.2 tenant and search service methods are allowed", () => {
+  const allowed = [
+    "admin.tenant.get",
+    "admin.tenant.set",
+    "admin.tenant.ensure",
+    "admin.search_service.get",
+    "admin.search_service.set",
+    "admin.search_service.sync",
+  ];
+  for (const method of allowed) {
     assert.equal(isCoreMethod(method), true, method);
   }
 });

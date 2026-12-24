@@ -6,8 +6,8 @@
 
 use serde_json::Value;
 use shiori_api::{
-    ApiError, ErrorCode, IDEMPOTENCY_RETENTION_SECONDS, TenantGetResult, TenantSetParams,
-    TenantSetResult, TenantStatsResult,
+    ApiError, ErrorCode, IDEMPOTENCY_RETENTION_SECONDS, TenantEnsureParams, TenantEnsureResult,
+    TenantGetResult, TenantSetParams, TenantSetResult, TenantStatsResult,
 };
 
 use crate::db;
@@ -126,6 +126,113 @@ fn set_inner(
         .map_err(|error| db::internal_error("audit insert", error))?;
     }
     let result = TenantSetResult { tenant_id, changed };
+    let value = serde_json::to_value(&result)
+        .map_err(|error| db::internal_error("result encode", error))?;
+    if let Some(key) = idempotency_key {
+        store::record_idempotency(
+            &tx,
+            &principal,
+            METHOD,
+            key,
+            &hash,
+            &value,
+            &now_text,
+            now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+        )?;
+    }
+    db::map_db("transaction commit", tx.commit())?;
+    Ok(value)
+}
+
+pub(crate) fn ensure(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> (Result<Value, ApiError>, bool) {
+    match ensure_inner(state, auth, values, idempotency_key, request_id) {
+        Ok(value) => (Ok(value), true),
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn ensure_inner(
+    state: &CoreState,
+    auth: &AuthContext,
+    values: &Value,
+    idempotency_key: Option<&str>,
+    request_id: &str,
+) -> Result<Value, ApiError> {
+    const METHOD: &str = "admin.tenant.ensure";
+    params::check_known_keys(values, &["tenant_id"], "tenant ensure params")?;
+    let parsed: TenantEnsureParams = params::deserialize(values)?;
+    let tenant_id = validate_tenant_id(&parsed.tenant_id)?;
+
+    let now = now_epoch();
+    let now_text = now_rfc3339();
+    let principal = auth.idempotency_principal();
+    let hash = store::params_hash(values);
+
+    let mut conn = state.db.lock();
+    let tx = db::map_db("transaction begin", conn.transaction())?;
+    if let Some(key) = idempotency_key
+        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+    {
+        db::map_db("transaction commit", tx.commit())?;
+        return Ok(replayed);
+    }
+    let existing = read_tenant_id(&tx)?;
+    let result = match existing.as_deref() {
+        Some(current) if current == tenant_id.as_str() => TenantEnsureResult {
+            tenant_id: tenant_id.clone(),
+            changed: false,
+        },
+        Some(current) => {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!("library is already bound to tenant `{current}`, not `{tenant_id}`"),
+            )
+            .with_detail("reason", "tenant_mismatch")
+            .with_detail("existing", current.to_string())
+            .with_detail("requested", tenant_id));
+        }
+        None => {
+            store::set_setting(&tx, TENANT_ID_SETTING, &tenant_id)?;
+            store::insert_event(
+                &tx,
+                "tenant.changed",
+                &now_text,
+                &serde_json::json!({
+                    "tenant_id": tenant_id,
+                    "previous": existing,
+                }),
+            )
+            .map_err(|error| db::internal_error("event insert", error))?;
+            let resource = format!("tenant:{tenant_id}");
+            store::insert_audit(
+                &tx,
+                &auth.audit_record(
+                    &now_text,
+                    request_id,
+                    METHOD,
+                    Some(&resource),
+                    "ok",
+                    None,
+                    serde_json::json!({
+                        "tenant_id": tenant_id,
+                        "previous": existing,
+                        "changed": true,
+                    }),
+                ),
+            )
+            .map_err(|error| db::internal_error("audit insert", error))?;
+            TenantEnsureResult {
+                tenant_id: tenant_id.clone(),
+                changed: true,
+            }
+        }
+    };
     let value = serde_json::to_value(&result)
         .map_err(|error| db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {

@@ -217,6 +217,7 @@ jobs:
               test -x /usr/bin/shiori
               test -x /usr/bin/shiori-core
               test -x /usr/bin/shiori-mcp
+              test -x /usr/bin/shiori-search
               test -x /usr/bin/shiori-desktop
               test -f /usr/share/applications/shiori.desktop
               find /usr/share/icons/hicolor -path "*/apps/shiori.png" | grep .

@@ -6,7 +6,7 @@
 #   cd packaging/arch && makepkg -f
 #
 # Tauri 2 没有 pacman 打包目标，因此这里用 makepkg 把 release 构建的
-# shiori-desktop、Core、CLI、MCP 与桌面资源安装到标准路径。
+# shiori-desktop、Core、CLI、MCP、独立只读检索服务与桌面资源安装到标准路径。
 
 pkgname=shiori-asset-library
 pkgver=0.2.0
@@ -53,6 +53,7 @@ package() {
   install -Dm755 "$repo/target/release/shiori-core" "$pkgdir/usr/bin/shiori-core"
   install -Dm755 "$repo/target/release/shiori" "$pkgdir/usr/bin/shiori"
   install -Dm755 "$repo/target/release/shiori-mcp" "$pkgdir/usr/bin/shiori-mcp"
+  install -Dm755 "$repo/target/release/shiori-search" "$pkgdir/usr/bin/shiori-search"
 
   install -Dm644 "$startdir/shiori.desktop" \
     "$pkgdir/usr/share/applications/shiori.desktop"

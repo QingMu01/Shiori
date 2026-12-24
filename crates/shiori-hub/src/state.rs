@@ -37,19 +37,22 @@ pub struct LibraryRecord {
     pub data_address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_address: Option<String>,
-    /// Name of an environment variable holding the admin token. Serialized
-    /// without the word "token" so hub state never looks like it stores a
-    /// secret; the value itself is never persisted.
+    /// Name of an environment variable holding the admin token. Only the
+    /// variable name is recorded; the value is never persisted. Older state
+    /// files used the `admin_auth_*` field names and remain readable.
     #[serde(
         default,
-        rename = "admin_auth_env",
+        rename = "admin_token_env",
+        alias = "admin_auth_env",
         skip_serializing_if = "Option::is_none"
     )]
     pub admin_token_env: Option<String>,
-    /// Path to a file holding the admin token. Only the path is recorded.
+    /// Absolute path to a file holding the admin token. Only the path is
+    /// recorded; older state files used `admin_auth_file`.
     #[serde(
         default,
-        rename = "admin_auth_file",
+        rename = "admin_token_file",
+        alias = "admin_auth_file",
         skip_serializing_if = "Option::is_none"
     )]
     pub admin_token_file: Option<String>,
@@ -732,6 +735,47 @@ mod tests {
         assert_eq!(recovered_missing.audit.len(), 1);
         assert_eq!(recovered_missing.audit[0].op, "first");
         assert!(state_file(&dir).is_file());
+    }
+
+    #[test]
+    fn legacy_admin_auth_fields_load_and_serialize_as_contract_names() {
+        let legacy = json!({
+            "schema_version": 1,
+            "principal": { "kind": "ai", "id": "shiori-hub" },
+            "libraries": [{
+                "alias": "main",
+                "library_id": "lib-1",
+                "library_dir": "/tmp/library",
+                "runtime_dir": "/tmp/runtime",
+                "tenant_id": "alpha",
+                "weight": 1.0,
+                "added_at": "2026-12-24T00:00:00Z",
+                "data_address": "127.0.0.1:41000",
+                "admin_address": "127.0.0.1:41001",
+                "admin_auth_env": "SHIORI_ADMIN_TOKEN",
+                "admin_auth_file": "/tmp/admin.token"
+            }],
+            "transfers": [],
+            "tenant_quotas": {},
+            "audit": [],
+            "updated_at": "2026-12-24T00:00:00Z"
+        });
+        let state: HubState = serde_json::from_value(legacy).expect("load legacy state");
+        let library = &state.libraries[0];
+        assert_eq!(
+            library.admin_token_env.as_deref(),
+            Some("SHIORI_ADMIN_TOKEN")
+        );
+        assert_eq!(
+            library.admin_token_file.as_deref(),
+            Some("/tmp/admin.token")
+        );
+        let serialized = serde_json::to_value(&state).expect("serialize state");
+        let record = &serialized["libraries"][0];
+        assert_eq!(record["admin_token_env"], json!("SHIORI_ADMIN_TOKEN"));
+        assert_eq!(record["admin_token_file"], json!("/tmp/admin.token"));
+        assert!(record.get("admin_auth_env").is_none());
+        assert!(record.get("admin_auth_file").is_none());
     }
 
     #[test]

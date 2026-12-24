@@ -21,6 +21,12 @@ pub struct DispatchResponse {
     pub close_connection: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    Local,
+    Tcp,
+}
+
 pub(crate) enum AuthContext {
     Admin,
     Session(Box<SessionRow>),
@@ -151,6 +157,15 @@ impl AuthContext {
 }
 
 pub fn handle_line(state: &CoreState, channel: Channel, line: &[u8]) -> DispatchResponse {
+    handle_line_on(state, channel, TransportKind::Local, line)
+}
+
+pub fn handle_line_on(
+    state: &CoreState,
+    channel: Channel,
+    transport: TransportKind,
+    line: &[u8],
+) -> DispatchResponse {
     let parsed: Value = match serde_json::from_slice(line) {
         Ok(value) => value,
         Err(_) => {
@@ -349,6 +364,13 @@ pub fn handle_line(state: &CoreState, channel: Channel, line: &[u8]) -> Dispatch
         let failure = if channel != Channel::Data {
             params::invalid_params("session.open is only available on the data channel")
                 .with_detail("reason", "data_channel_only")
+        } else if transport == TransportKind::Tcp {
+            params::invalid_params(
+                "session.open is disabled on the TCP data channel; issue a session through the admin channel",
+            )
+            .with_detail("reason", "tcp_bootstrap_disabled")
+            .with_detail("channel", "data")
+            .with_detail("transport", "tcp")
         } else if token.is_some() {
             params::invalid_params("session.open does not accept a token")
                 .with_detail("field", "token")
@@ -729,6 +751,9 @@ fn dispatch_authenticated(
         "admin.tenant.get" => crate::tenant::get(state, params_value),
         "admin.tenant.set" => {
             crate::tenant::set(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.tenant.ensure" => {
+            crate::tenant::ensure(state, auth, params_value, idempotency_key, request_id)
         }
         "admin.tenant.stats" => crate::tenant::stats(state, params_value),
         "admin.search_service.get" => crate::search_service_core::get(state, params_value),

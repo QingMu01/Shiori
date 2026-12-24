@@ -1,6 +1,6 @@
 # Shiori 0.2.0 测试版安装与使用说明
 
-本文对应 Shiori 0.2.0 测试版（内部 v1 单机版交付；应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI，`shiori-mcp` 是独立 MCP 适配器，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI 与 MCP 不依赖 UI 运行。
+本文对应 Shiori 0.2.0 测试版（内部 v1 单机版交付；应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI，`shiori-mcp` 是独立 MCP 适配器，`shiori-search` 是可选独立只读检索服务，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI、MCP 与只读检索服务不依赖 UI 运行。
 
 > 平台验证状态以仓库 `docs/release/v1.md` 的发布记录为准；本文说明安装与操作方式，不替代发布验收记录。
 
@@ -16,7 +16,7 @@ Linux 与 Windows 原生工件按以下名称生成：
 
 `tar.gz`/`zip` 解压后顶层包含：
 
-- `shiori-core`、`shiori`、`shiori-mcp`、`shiori-desktop`（Windows 为 `.exe`）
+- `shiori-core`、`shiori`、`shiori-mcp`、`shiori-search`、`shiori-desktop`（Windows 为 `.exe`）
 - `INSTALL.md`：本文件
 - `RELEASE.json`：应用版本、源码提交、契约版本、库 schema 版本、工具面（当前 21 个、档位 13/15/21）、工件哈希、升级说明与已验证模型组合
 - `SHA256SUMS`：归档内除自身外所有文件（含 `RELEASE.json`）的 SHA-256，格式为 `<hash>  <相对路径>`
@@ -94,7 +94,7 @@ Expand-Archive .\shiori-<version>-windows-x64.zip -DestinationPath "$env:LOCALAP
 $env:PATH = "$env:LOCALAPPDATA\Programs\Shiori;$env:PATH"
 ```
 
-之后可直接运行 `shiori.exe`、`shiori-core.exe`、`shiori-mcp.exe`、`shiori-desktop.exe`，或使用完整路径。`shiori.exe` 默认使用同目录的 `shiori-core.exe`，也可用 `SHIORI_CORE_BIN` 覆盖。
+之后可直接运行 `shiori.exe`、`shiori-core.exe`、`shiori-mcp.exe`、`shiori-search.exe`、`shiori-desktop.exe`，或使用完整路径。`shiori.exe` 默认使用同目录的 `shiori-core.exe`，也可用 `SHIORI_CORE_BIN` 覆盖。
 
 ### Arch Linux / CachyOS（pacman 包）
 
@@ -102,7 +102,7 @@ $env:PATH = "$env:LOCALAPPDATA\Programs\Shiori;$env:PATH"
 sudo pacman -U shiori-asset-library-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst
 ```
 
-包内文件位于 `/usr/bin/shiori-{core,desktop}`、`/usr/bin/shiori`、`/usr/bin/shiori-mcp`、`/usr/share/applications/shiori.desktop` 与 `/usr/share/icons/hicolor/*/apps/shiori.png`。依赖清单见 `PKGBUILD`。Arch 包名为 `shiori-asset-library` 以避免与 AUR 的同名书签管理器 `shiori` 冲突（应用名和二进制名不变）；若曾安装旧 Arch 包 `shiori`，先执行 `sudo pacman -Rns shiori` 再安装。卸载：`sudo pacman -Rns shiori-asset-library`。
+包内文件位于 `/usr/bin/shiori-{core,desktop}`、`/usr/bin/shiori`、`/usr/bin/shiori-mcp`、`/usr/bin/shiori-search`、`/usr/share/applications/shiori.desktop` 与 `/usr/share/icons/hicolor/*/apps/shiori.png`。依赖清单见 `PKGBUILD`。Arch 包名为 `shiori-asset-library` 以避免与 AUR 的同名书签管理器 `shiori` 冲突（应用名和二进制名不变）；若曾安装旧 Arch 包 `shiori`，先执行 `sudo pacman -Rns shiori` 再安装。卸载：`sudo pacman -Rns shiori-asset-library`。
 
 ### 发布方校验（仓库源码脚本）
 
@@ -316,6 +316,23 @@ shiori-mcp http \
 - `Host` 必须匹配实际监听的 loopback authority，否则 `403`（`host_not_allowed`）；缺少/错误 token 返回 `401`（`unauthenticated`）；不提供 `GET`/`DELETE` 会话端点，不启用 CORS 预检。
 - 错误 Host/Origin、请求体超限（4 MiB）、非法方法/路径/媒体类型均有固定 HTTP 错误码，详见 `docs/contracts/mcp.md` §1.3。
 
+### 独立只读检索服务（`shiori-search`，可选）
+
+`shiori-search` 只读 Core 物化的派生快照（`<library>/derived/search_service/snapshot.json`），不打开 `catalog.db`、Blob 或载荷目录，仅监听字面量环回地址。默认关闭时 `assets.search` 完全在 Core 内完成；启用并同步快照后按 `admin.search_service.get/set/sync`（或 CLI `shiori search-service get|set|sync`）配置。可执行文件在发布归档与 Arch 包中随其他二进制一并安装；桌面“设置 → 系统与诊断”只读展示服务配置、快照有效/同步状态、文档数、代次、生成时间与 SHA-256（修改配置与重建快照使用 CLI 或管理 API）：
+
+```bash
+shiori --runtime-dir "$RUNTIME" search-service get --json
+shiori --runtime-dir "$RUNTIME" search-service set --enabled true --endpoint 127.0.0.1:41888 --idempotency-key service-1 --json
+shiori --runtime-dir "$RUNTIME" search-service sync --idempotency-key snapshot-1 --json
+shiori-search --snapshot /path/to/library/derived/search_service/snapshot.json \
+  --listen 127.0.0.1:41888 --ready-file /run/user/1000/shiori-search.ready --shutdown-on-stdin-eof
+```
+
+- `search-service set --enabled true` 必须提供字面量环回 `--endpoint IP:PORT`（端口非 0）；`get`/`sync` 支持 `--json`，`sync` 输出 `index_generation`/`document_count`/`snapshot_sha256` 等快照信息。错误以非零退出码返回且不泄露资产内容或库路径。
+- 优雅关闭：Unix 下 `SIGINT`/`SIGTERM` 停止；跨平台（包括 Windows）可加 `--shutdown-on-stdin-eof`，关闭 stdin（进程标准输入 EOF）时退出并删除 ready-file。
+- 服务不可达、超时、坏协议、响应超限/非法、结果被截断或本地复核不一致时，Core 自动降级进程内词法路径并在 `retrieval.search_service`/`notes` 说明；超过 200 条命中或无法保证候选一致时同样回退，避免结果丢失。关闭服务（`--enabled false`）后查询行为与未启用时一致。
+- 非环回 endpoint 仅在显式设置 `SHIORI_ALLOW_REMOTE_SEARCH_SERVICE=1` 时允许，且每次查询/同步都会复核当前开关；请置于 TLS 终止代理或 SSH 隧道等受保护传输之后。
+
 ### 多库协调（`shiori hub`）
 
 每个素材库仍由独立 Core 服务。`shiori` CLI 内置 `hub` 子命令，默认使用用户状态目录（Linux：`$XDG_STATE_HOME/shiori-hub` 或 `~/.local/state/shiori-hub`；Windows：`%LOCALAPPDATA%\Shiori\hub`），也可用全局 `--hub-dir` 或 `SHIORI_HUB_DIR` 指定；所有 `hub` 命令支持 `--json`。协调器只保存库注册表、传输进度和协调审计，不打开库数据库或 Blob。
@@ -333,7 +350,22 @@ shiori hub transfer plan --source a --target b --asset-id <ID> --json
 shiori hub transfer commit --transfer-id <TID> [--stop-after export|import|finalize] --json
 shiori hub transfer resume --transfer-id <TID> --json
 shiori hub transfer status --transfer-id <TID> --json
+
+# 远程 TCP 与多租户（全局 --tenant；令牌来源可用 env/file，默认读取运行时 admin.token）
+shiori --runtime-dir /run/user/1000/shiori-a core start --library /data/lib-a \
+  --data-listen 127.0.0.1:0 --admin-listen 127.0.0.1:0 --json
+shiori --hub-dir /var/lib/shiori-hub --tenant alpha hub library add --alias a \
+  --library /data/lib-a --runtime-dir /run/user/1000/shiori-a \
+  --data-address 127.0.0.1:41001 --admin-address 127.0.0.1:41002 \
+  --admin-token-env SHIORI_A_ADMIN_TOKEN
+shiori --hub-dir /var/lib/shiori-hub --tenant alpha hub tenant get --json
+shiori --hub-dir /var/lib/shiori-hub --tenant alpha hub tenant set-quota --max-libraries 4 --max-transfer-bytes 536870912
+# 旧 Core 释放写权并验证新 Core 后原子更新注册
+shiori --hub-dir /var/lib/shiori-hub --tenant alpha hub library failover --alias a \
+  --library /data/lib-a-restored --runtime-dir /run/user/1000/shiori-a-restored --json
 ```
+
+非环回 Core 监听需显式 `SHIORI_ALLOW_REMOTE_BIND=1`，Hub 非环回直连需 `SHIORI_ALLOW_REMOTE_HUB_CONNECT=1`，且都应置于 TLS 终止代理或 SSH 隧道之后（Core 不内置 TLS）。`core restart`/`core upgrade` 保留原 TCP 监听地址；若原监听为非环回，会向后继 Core 传递该显式开关。Hub 全部库/检索/路由/转移/接管命令按租户范围隔离，令牌值不会出现在状态、日志、JSON 或错误中。
 
 跨库检索由各库按自身权限/生命周期过滤和召回，协调器以库权重 RRF 合并、按内容指纹去重并绑定各库索引代次分页；离线库在 `coverage` 中说明。跨库移动按 `export → import → finalize` 执行：目标库先校验自包含包（`transfer.json` + `blobs/<sha256>`）并接收，源库随后在版本/元数据修订核对一致后移入回收站（版本与 Blob 保留，可用 `asset restore` 恢复）。MCP 保持单库绑定与 21 个工具（档位 13/15/21），多库操作不经 MCP。
 
@@ -354,7 +386,7 @@ shiori hub transfer status --transfer-id <TID> --json
    shiori --runtime-dir <RUNTIME> backup verify --path <BACKUP_DIR>
    ```
    备份目录自包含：`backup.json` 清单、一致的 SQLite 快照、`library.json` 与未物理清除资产引用的 Blob；不含派生索引、临时目录、旧备份、锁、运行时或秘密值。
-3. **替换二进制**：用新版本覆盖 `shiori-core`、`shiori`、`shiori-mcp`、`shiori-desktop`（保持同目录结构；Windows 保持 `.exe`）。若只升级 Core，请确保 CLI/MCP 与 Core 的协议兼容。
+3. **替换二进制**：用新版本覆盖 `shiori-core`、`shiori`、`shiori-mcp`、`shiori-search`、`shiori-desktop`（保持同目录结构；Windows 保持 `.exe`）。若只升级 Core，请确保 CLI/MCP 与 Core 的协议兼容。
 4. **启动并自动迁移**：用新版本执行
    ```bash
    shiori --runtime-dir <RUNTIME> core start --library <LIBRARY>
@@ -383,7 +415,7 @@ shiori hub transfer status --transfer-id <TID> --json
    ```
    `core upgrade` 会先核对运行中的库与 `--library` 一致，调用 `admin.shutdown` 停止旧 Core，再由新 Core 启动、自动迁移并等待就绪；迁移备份与失败行为同路径 A。成功后按路径 A 第 5 步验证。
 
-`core restart [--library <LIBRARY>] [--timeout-seconds 10]` 仅重启当前二进制：通过旧 Core 的 `admin.server.info` 读取库与运行时路径，调用 `admin.shutdown` 等待端点消失，再用同一 `shiori-core`（`SHIORI_CORE_BIN` 或同目录）以相同参数启动并等待就绪；同样要求旧 Core 正在运行，Core 已停止时请改用 `core start --library <LIBRARY>`。`core upgrade --core-bin <新 shiori-core 路径> [--library <LIBRARY>] [--timeout-seconds 10]` 使用 `--core-bin`（或 `SHIORI_CORE_BIN`/同目录）替代新二进制，先停旧 Core 再由新 Core 启动迁移并等待就绪；成功输出版本/schema 与迁移备份目录，失败输出新 Core 退出码和最近迁移备份目录并返回对应非零退出码，不自动回滚。两者都不依赖 systemd。
+`core restart [--library <LIBRARY>] [--timeout-seconds 10]` 仅重启当前二进制：通过旧 Core 的 `admin.server.info` 读取库与运行时路径及已启用的 TCP 监听地址，调用 `admin.shutdown` 等待端点消失，再用同一 `shiori-core`（`SHIORI_CORE_BIN` 或同目录）以相同参数启动并等待就绪（原监听为非环回时向后继 Core 传递 `SHIORI_ALLOW_REMOTE_BIND=1`）；同样要求旧 Core 正在运行，Core 已停止时请改用 `core start --library <LIBRARY>`。`core upgrade --core-bin <新 shiori-core 路径> [--library <LIBRARY>] [--timeout-seconds 10]` 使用 `--core-bin`（或 `SHIORI_CORE_BIN`/同目录）替代新二进制，先停旧 Core 再由新 Core 启动迁移并等待就绪；成功输出版本/schema 与迁移备份目录，失败输出新 Core 退出码和最近迁移备份目录并返回对应非零退出码，不自动回滚。两者都不依赖 systemd。
 
 ### 迁移中断与高版本 schema
 
@@ -422,9 +454,9 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 ## 8. 已知限制与能力边界
 
 - 当前 0.2.0 测试版运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）、文档/表格/字幕/归档文件包、`timed_media` 视频/音频容器（受控 FFmpeg/ffprobe），以及模型/骨骼动画文件包（glTF/GLB、OBJ/MTL、Spine 3.8/4.x 骨架+图集、Live2D model3；`spine_skel`/`moc3`/`fbx`/`blend` 仅识别与头部报告，不在内置渲染器中解码，专用运行时加载未验证）。模型预览使用内置确定性渲染器，不等同于完整 3D/Spine/Live2D 运行时（不模拟 IK/约束/网格变形或 moc3 姿态）。
-- 单机多库：每个 Core 仍只服务一个本地库；可通过 `shiori hub` 向协调器注册多个独立 Core、跨库检索与跨库移动，桌面“素材库 > 多库”提供只读库状态与跨库检索（不含库注册或跨库移动 UI）。远程多租户、多人实时协作不在当前测试版范围。
-- 权限为三档会话能力 + 字段策略 + 直接导出目标路径安全 + 人工审批；不实现集合/字段级 ACL（Collection/Tag 是元数据，不参与访问控制）。
-- 会话候选集持续引用、参考帧相似检索（`find_similar`）与具体权利/合规字段为当前版本暂缓能力。
+- 多库与远程多租户：每个 Core 仍只服务一个库；可通过 `shiori hub` 向协调器注册多个独立 Core、按租户隔离地跨库检索与跨库移动、租户配额与主机接管（`library failover`），桌面“素材库 > 多库”提供只读库状态与跨库检索（不含库注册或跨库移动/租户 UI）。Core/CLI/Hub 支持可选环回 TCP 与显式非环回开关，但不内置 TLS；真实 TLS 终止代理、SSH 隧道与跨主机部署、多人实时协作（阶段 6.3）不在当前验证范围。
+- 权限为三档会话能力 + 字段策略 + 权利事实与独立读取访问规则 + 直接导出目标路径安全 + 人工审批；不提供集合/字段级 ACL（Collection/Tag 是元数据，不参与访问控制）。
+- 独立只读检索服务 `shiori-search` 为可选部署（默认关闭），只计算词法候选并始终经 Core 复核；不可用/超时/截断/复核不一致时自动降级进程内词法检索。
 - 模型提供方当前通过 HTTP 接口接入；真实外部模型未在发布冒烟中验证，需按实际配置评估。
 - 桌面端使用系统 WebView（Linux WebKitGTK / Windows WebView2）；原生窗口行为、文件对话框、拖拽与浅色/深色等系统主题依赖平台组件，需在真实图形桌面会话中验证；浏览器联调环境不能使用本地素材库创建/打开与原生对话框。
 - Linux 与 Windows 原生构建/冒烟、Arch 包安装验证以 `docs/release/v1.md` 的实际发布记录和 CI 运行结果为准（2026-12-22 已记录 0.2.0 本地 Linux 自动测试；原生对话框/拖拽/Tauri 窗口点击、Windows 原生、Arch 实装、CI 实跑与真实外部模型待验证）；本地开发环境验证不代表未执行平台的最终结果。

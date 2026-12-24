@@ -61,7 +61,8 @@ use shiori_api::{
     RestoreVersionStatus, RetentionPolicy, RevertMetadataItem, RevertMetadataParams,
     ReviewItemStatus, ReviewMetadataItem, ReviewMetadataParams, RevokeSessionParams, RightsField,
     RightsFieldUpdate, RightsGetParams, RightsHistoryEntry, RightsSource, RightsView,
-    SaveAsSubmitResult, SearchFilters, SearchPreviewRequest, SessionListParams, SessionStatus,
+    SaveAsSubmitResult, SearchFilters, SearchPreviewRequest, SearchServiceSetParams,
+    SearchServiceStatus, SearchServiceSyncResult, SessionListParams, SessionStatus,
     SetAnalysisProviderParams, SetAnalysisSettingsParams, SetFrameStructureParams,
     SetFrameStructureResult, SetFrameStructureStatus, SetRetentionPolicyParams, SetTierParams,
     TagPromotionListParams, TagPromotionListResult, TagPromotionPolicy, TagPromotionRevertParams,
@@ -286,6 +287,11 @@ enum Commands {
         #[command(subcommand)]
         command: AccessRuleCommands,
     },
+    /// Configure and synchronize the optional independent read-only search service
+    SearchService {
+        #[command(subcommand)]
+        command: SearchServiceCommands,
+    },
     /// Coordinate multiple libraries: registration, cross-library search and transfers
     Hub {
         #[command(subcommand)]
@@ -389,6 +395,28 @@ enum AccessRuleCommands {
         rule_id: String,
         #[arg(long)]
         expected_revision: Option<u64>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SearchServiceCommands {
+    /// Show search service configuration and snapshot status
+    Get,
+    /// Enable or disable the independent search service and set its endpoint
+    Set {
+        /// Enable or disable the independent search service (true|false)
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        enabled: bool,
+        /// Service endpoint (IP:PORT; literal loopback unless SHIORI_ALLOW_REMOTE_SEARCH_SERVICE=1)
+        #[arg(long, value_name = "ADDR")]
+        endpoint: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Rebuild the derived snapshot and report its generation, document count and hash
+    Sync {
         #[arg(long)]
         idempotency_key: Option<String>,
     },
@@ -1047,16 +1075,20 @@ enum HubTransferCommands {
 #[derive(Subcommand)]
 enum CoreCommands {
     /// Start a Core daemon for a library
+    ///
+    /// Optional TCP listeners accept literal loopback addresses by default; set
+    /// SHIORI_ALLOW_REMOTE_BIND=1 only when a TLS proxy or SSH tunnel protects
+    /// the listener (Core does not terminate TLS itself).
     Start {
         #[arg(long, value_name = "DIR")]
         library: PathBuf,
         /// Run in the foreground instead of detaching
         #[arg(long)]
         foreground: bool,
-        /// Optional data-channel TCP listener (IP:PORT)
+        /// Optional data-channel TCP listener (IP:PORT; loopback unless SHIORI_ALLOW_REMOTE_BIND=1)
         #[arg(long, value_name = "ADDR")]
         data_listen: Option<String>,
-        /// Optional admin-channel TCP listener (IP:PORT)
+        /// Optional admin-channel TCP listener (IP:PORT; loopback unless SHIORI_ALLOW_REMOTE_BIND=1)
         #[arg(long, value_name = "ADDR")]
         admin_listen: Option<String>,
     },
@@ -1064,7 +1096,8 @@ enum CoreCommands {
     Status,
     /// Ask the running Core daemon to shut down
     Stop,
-    /// Restart the running Core daemon
+    /// Restart the running Core daemon (preserves TCP listeners and forwards
+    /// SHIORI_ALLOW_REMOTE_BIND=1 when a saved listener is non-loopback)
     Restart {
         #[arg(long, value_name = "DIR")]
         library: Option<PathBuf>,
@@ -1072,7 +1105,8 @@ enum CoreCommands {
         timeout_seconds: Option<u64>,
     },
     /// Stop the running Core and start a new Core binary (including schema
-    /// migration backup and forward migration)
+    /// migration backup and forward migration; preserves TCP listeners and
+    /// forwards SHIORI_ALLOW_REMOTE_BIND=1 when a saved listener is non-loopback)
     Upgrade {
         #[arg(long, value_name = "DIR")]
         library: Option<PathBuf>,
@@ -2282,6 +2316,7 @@ fn run(cli: Cli, runtime_dir: PathBuf, hub_dir: PathBuf) -> Result<(), CliError>
         Commands::Backup { command } => cmd_backup(&runtime_dir, cli.json, command),
         Commands::Rights { command } => cmd_rights(&runtime_dir, cli.json, command),
         Commands::AccessRule { command } => cmd_access_rule(&runtime_dir, cli.json, command),
+        Commands::SearchService { command } => cmd_search_service(&runtime_dir, cli.json, command),
         Commands::Search {
             query,
             filters,
@@ -2655,6 +2690,7 @@ fn cmd_core_start(
         &log_path,
         data_listen,
         admin_listen,
+        false,
     )?;
     let pid = child.id();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2687,6 +2723,12 @@ fn cmd_core_start(
                 println!("Library ID: {}", info.server.library_id);
                 println!("Library: {}", info.library_path);
                 println!("Runtime: {}", info.runtime_dir);
+                if let Some(addr) = &info.data_listen {
+                    println!("Data listen: {addr}");
+                }
+                if let Some(addr) = &info.admin_listen {
+                    println!("Admin listen: {addr}");
+                }
             }
             drop(child);
             return Ok(());
@@ -2727,6 +2769,12 @@ fn cmd_core_status(runtime_dir: &Path, json_output: bool) -> Result<(), CliError
                     info.server.server_version, info.server.library_schema_version
                 );
                 println!("Started: {}", info.server.started_at);
+                if let Some(addr) = &info.data_listen {
+                    println!("Data listen: {addr}");
+                }
+                if let Some(addr) = &info.admin_listen {
+                    println!("Admin listen: {addr}");
+                }
             }
             Ok(())
         }
@@ -2883,6 +2931,12 @@ fn configure_detached(command: &mut Command) {
     }
 }
 
+fn listen_addr_is_non_loopback(addr: Option<&str>) -> bool {
+    addr.and_then(|value| value.parse::<std::net::SocketAddr>().ok())
+        .is_some_and(|addr| !addr.ip().is_loopback())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_detached_core(
     binary: &Path,
     library: &Path,
@@ -2890,6 +2944,7 @@ fn spawn_detached_core(
     log_path: &Path,
     data_listen: Option<&str>,
     admin_listen: Option<&str>,
+    preserve_remote_bind: bool,
 ) -> Result<std::process::Child, CliError> {
     ensure_runtime_dir(runtime)?;
     let mut options = OpenOptions::new();
@@ -2912,6 +2967,12 @@ fn spawn_detached_core(
     }
     if let Some(addr) = admin_listen {
         command.arg("--admin-listen").arg(addr);
+    }
+    if preserve_remote_bind {
+        // The running Core was started with an explicit non-loopback opt-in;
+        // restart/upgrade keeps the same listener contract even when the CLI
+        // process itself does not carry the variable.
+        command.env("SHIORI_ALLOW_REMOTE_BIND", "1");
     }
     command
         .stdin(Stdio::null())
@@ -3188,6 +3249,12 @@ fn print_core_ready_info(
     println!("Library: {}", info.library_path);
     println!("Runtime: {}", info.runtime_dir);
     println!("Schema version: {}", info.server.library_schema_version);
+    if let Some(addr) = &info.data_listen {
+        println!("Data listen: {addr}");
+    }
+    if let Some(addr) = &info.admin_listen {
+        println!("Admin listen: {addr}");
+    }
     if let Some(backup) = migration_backup {
         println!("Migration backup: {}", backup.display());
     }
@@ -3203,6 +3270,8 @@ fn cmd_core_restart(
     let timeout = Duration::from_secs(timeout_seconds.unwrap_or(10));
     let (library_path, runtime_path, data_listen, admin_listen) =
         stop_running_core(runtime_dir, library.as_deref())?;
+    let preserve_remote_bind = listen_addr_is_non_loopback(data_listen.as_deref())
+        || listen_addr_is_non_loopback(admin_listen.as_deref());
     let binary = core_binary()?;
     let log_path = runtime_path.join("core.log");
     let mut child = spawn_detached_core(
@@ -3212,6 +3281,7 @@ fn cmd_core_restart(
         &log_path,
         data_listen.as_deref(),
         admin_listen.as_deref(),
+        preserve_remote_bind,
     )?;
     let pid = child.id();
     match wait_core_ready(&mut child, &runtime_path, &log_path, timeout) {
@@ -3251,6 +3321,8 @@ fn cmd_core_upgrade(
     let binary = resolve_upgrade_binary(core_bin.as_deref())?;
     let (library_path, runtime_path, data_listen, admin_listen) =
         stop_running_core(runtime_dir, library.as_deref())?;
+    let preserve_remote_bind = listen_addr_is_non_loopback(data_listen.as_deref())
+        || listen_addr_is_non_loopback(admin_listen.as_deref());
     let before_backups = backup_dir_names(&library_path);
     let log_path = runtime_path.join("core.log");
     let mut child = spawn_detached_core(
@@ -3260,6 +3332,7 @@ fn cmd_core_upgrade(
         &log_path,
         data_listen.as_deref(),
         admin_listen.as_deref(),
+        preserve_remote_bind,
     )?;
     let pid = child.id();
     match wait_core_ready(&mut child, &runtime_path, &log_path, timeout) {
@@ -10942,6 +11015,104 @@ fn print_access_rule_human(rule: &AccessRuleView) {
         enum_text!(&rule.updated_by.kind),
         rule.updated_by.principal_id.as_deref().unwrap_or("-")
     );
+}
+
+fn print_search_service_status(status: &SearchServiceStatus) {
+    println!("enabled={}", status.enabled);
+    println!("endpoint={}", status.endpoint.as_deref().unwrap_or("none"));
+    println!("snapshot_path={}", status.snapshot_path);
+    println!("snapshot_exists={}", status.snapshot_exists);
+    println!("snapshot_valid={}", status.snapshot_valid);
+    println!(
+        "snapshot_library_id={}",
+        status.snapshot_library_id.as_deref().unwrap_or("none")
+    );
+    println!(
+        "snapshot_index_generation={}",
+        status
+            .snapshot_index_generation
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "none".to_string())
+    );
+    println!(
+        "snapshot_generated_at={}",
+        status.snapshot_generated_at.as_deref().unwrap_or("none")
+    );
+    println!(
+        "snapshot_sha256={}",
+        status.snapshot_sha256.as_deref().unwrap_or("none")
+    );
+    println!("snapshot_document_count={}", status.snapshot_document_count);
+    println!(
+        "current_index_generation={}",
+        status.current_index_generation
+    );
+    println!("snapshot_in_sync={}", status.snapshot_in_sync);
+}
+
+fn print_search_service_sync(result: &SearchServiceSyncResult) {
+    println!("library_id={}", result.library_id);
+    println!("index_generation={}", result.index_generation);
+    println!("document_count={}", result.document_count);
+    println!("snapshot_sha256={}", result.snapshot_sha256);
+    println!("generated_at={}", result.generated_at);
+    println!("snapshot_path={}", result.snapshot_path);
+}
+
+fn cmd_search_service(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: SearchServiceCommands,
+) -> Result<(), CliError> {
+    let mut client = admin_client(runtime_dir)?;
+    match command {
+        SearchServiceCommands::Get => {
+            let status = client
+                .admin_search_service_get()
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&status)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_search_service_status(&status);
+            }
+        }
+        SearchServiceCommands::Set {
+            enabled,
+            endpoint,
+            idempotency_key,
+        } => {
+            let result = client
+                .admin_search_service_set(
+                    &SearchServiceSetParams { enabled, endpoint },
+                    idempotency_key.as_deref(),
+                )
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                println!("enabled={}", result.enabled);
+                println!("endpoint={}", result.endpoint.as_deref().unwrap_or("none"));
+                println!("changed={}", result.changed);
+            }
+        }
+        SearchServiceCommands::Sync { idempotency_key } => {
+            let result = client
+                .admin_search_service_sync(idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_search_service_sync(&result);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cmd_access_rule(

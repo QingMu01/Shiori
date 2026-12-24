@@ -454,6 +454,18 @@ fn tcp_listeners_authentication_limits_concurrency_and_shutdown() {
         .expect("admin token")
         .trim()
         .to_string();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["admin.tcp", "data.tcp", "admin.token"] {
+            let mode = fs::metadata(runtime.join(name))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{name} must be private");
+        }
+    }
 
     // Admin TCP: invalid token rejected, correct token accepted.
     let mut wrong_admin =
@@ -467,10 +479,27 @@ fn tcp_listeners_authentication_limits_concurrency_and_shutdown() {
     let tcp_info = tcp_admin.admin_server_info().expect("tcp admin info");
     assert_eq!(tcp_info.server.library_id, uds_info.server.library_id);
 
-    // Data TCP: public session.open then authenticated call; wrong token fails.
+    // Data TCP: anonymous bootstrap/read is rejected; an admin-issued session
+    // token is required.
     let mut public = ApiClient::connect_data_tcp_public(&data_addr).expect("data public tcp");
-    let opened = public
-        .session_open(&OpenSessionParams {
+    let refused = expect_api_error(public.session_open(&OpenSessionParams {
+        principal: PrincipalRef {
+            kind: PrincipalKind::Ai,
+            id: "tcp-agent".to_string(),
+            display_name: None,
+        },
+        adapter: "test".to_string(),
+        client_name: None,
+    }));
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert_eq!(refused.details["reason"], json!("tcp_bootstrap_disabled"));
+    let mut anonymous =
+        ApiClient::connect_data_tcp(&data_addr, "").expect("connect anonymous data tcp");
+    let anonymous_error = expect_api_error(anonymous.server_info());
+    assert_eq!(anonymous_error.code, ErrorCode::Unauthenticated);
+    assert_eq!(anonymous_error.details["reason"], json!("missing_token"));
+    let opened = tcp_admin
+        .admin_session_issue(&IssueSessionParams {
             principal: PrincipalRef {
                 kind: PrincipalKind::Ai,
                 id: "tcp-agent".to_string(),
@@ -478,8 +507,13 @@ fn tcp_listeners_authentication_limits_concurrency_and_shutdown() {
             },
             adapter: "test".to_string(),
             client_name: None,
+            tier: Some(CapabilityTier::ReadOnly),
+            scope: None,
+            ttl_seconds: None,
+            quota: None,
         })
-        .expect("session open over tcp");
+        .expect("admin issue session for tcp data");
+    assert_eq!(opened.session.tier, CapabilityTier::ReadOnly);
     let mut wrong_data =
         ApiClient::connect_data_tcp(&data_addr, "shiori_bad_token").expect("connect wrong data");
     let error = expect_api_error(wrong_data.server_info());
@@ -488,6 +522,27 @@ fn tcp_listeners_authentication_limits_concurrency_and_shutdown() {
         ApiClient::connect_data_tcp(&data_addr, opened.token.clone()).expect("data tcp");
     let data_info = data_tcp.server_info().expect("data tcp server info");
     assert_eq!(data_info.library_id, uds_info.server.library_id);
+    let who = data_tcp.session_info().expect("data tcp session info");
+    assert!(!who.is_admin);
+    assert_eq!(
+        who.session.expect("session").session_id,
+        opened.session.session_id
+    );
+
+    // Local Unix socket data channel keeps self-service session.open.
+    let mut uds_public = ApiClient::connect_data_public(&runtime).expect("uds public data");
+    let uds_opened = uds_public
+        .session_open(&OpenSessionParams {
+            principal: PrincipalRef {
+                kind: PrincipalKind::Ai,
+                id: "local-agent".to_string(),
+                display_name: None,
+            },
+            adapter: "test".to_string(),
+            client_name: None,
+        })
+        .expect("local session open");
+    assert_eq!(uds_opened.session.tier, CapabilityTier::ReadOnly);
 
     // Oversized request frame returns frame_too_large and closes the TCP link.
     let mut raw = TcpStream::connect(&admin_addr).expect("raw tcp");
@@ -553,6 +608,236 @@ fn tcp_listeners_authentication_limits_concurrency_and_shutdown() {
     assert!(
         offline.is_err(),
         "admin TCP stayed reachable after shutdown"
+    );
+}
+
+#[test]
+fn tenant_ensure_is_atomic_idempotent_and_rejects_rebind() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let library = tmp.path().join("library");
+    let runtime = tmp.path().join("runtime");
+    let log = tmp.path().join("core.log");
+    let (mut core, mut admin) = CoreProc::start(&library, &runtime, &log, &[]);
+
+    let first = admin
+        .admin_tenant_ensure(
+            &TenantEnsureParams {
+                tenant_id: "tenant-a".to_string(),
+            },
+            Some("ensure-key-1"),
+        )
+        .expect("first ensure");
+    assert_eq!(first.tenant_id, "tenant-a");
+    assert!(first.changed);
+    assert_eq!(
+        admin.admin_tenant_get().expect("get").tenant_id.as_deref(),
+        Some("tenant-a")
+    );
+    let replay = admin
+        .admin_tenant_ensure(
+            &TenantEnsureParams {
+                tenant_id: "tenant-a".to_string(),
+            },
+            Some("ensure-key-1"),
+        )
+        .expect("idempotent replay");
+    assert_eq!(replay.tenant_id, "tenant-a");
+    assert!(replay.changed);
+    let same = admin
+        .admin_tenant_ensure(
+            &TenantEnsureParams {
+                tenant_id: "tenant-a".to_string(),
+            },
+            None,
+        )
+        .expect("same tenant");
+    assert!(!same.changed);
+    let conflict = expect_api_error(admin.admin_tenant_ensure(
+        &TenantEnsureParams {
+            tenant_id: "tenant-b".to_string(),
+        },
+        None,
+    ));
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+    assert_eq!(conflict.details["reason"], json!("tenant_mismatch"));
+    assert_eq!(conflict.details["existing"], json!("tenant-a"));
+    assert_eq!(conflict.details["requested"], json!("tenant-b"));
+    let audit = admin
+        .admin_audit_read(&AuditReadParams {
+            command: Some("admin.tenant.ensure".to_string()),
+            limit: Some(50),
+            ..AuditReadParams::default()
+        })
+        .expect("audit read");
+    assert_eq!(
+        audit
+            .events
+            .iter()
+            .filter(|event| event.result == AuditOutcome::Ok)
+            .count(),
+        1,
+        "ensure must not duplicate audit"
+    );
+    let events = admin
+        .events_read(&EventsReadParams {
+            after_seq: Some(0),
+            limit: Some(100),
+        })
+        .expect("events read");
+    assert_eq!(
+        events
+            .events
+            .iter()
+            .filter(|event| event.event_type == "tenant.changed")
+            .count(),
+        1
+    );
+    core.stop();
+
+    // Concurrent ensure calls on a fresh Core: exactly one tenant wins and
+    // every loser receives tenant_mismatch.
+    let race_library = tmp.path().join("race-library");
+    let race_runtime = tmp.path().join("race-runtime");
+    let race_log = tmp.path().join("race.log");
+    let (mut race_core, _race_admin) =
+        CoreProc::start(&race_library, &race_runtime, &race_log, &[]);
+    let race_token = fs::read_to_string(race_runtime.join("admin.token"))
+        .expect("race admin token")
+        .trim()
+        .to_string();
+    let mut handles = Vec::new();
+    for index in 0..8u32 {
+        let runtime = race_runtime.clone();
+        let token = race_token.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut client = ApiClient::connect_admin_with_token(&runtime, token).expect("connect");
+            let tenant_id = format!("race-{index}");
+            match client.admin_tenant_ensure(
+                &TenantEnsureParams {
+                    tenant_id: tenant_id.clone(),
+                },
+                None,
+            ) {
+                Ok(result) => Ok(result.tenant_id),
+                Err(ClientError::Api(error)) => Err((error.code, json!(error.details))),
+                Err(other) => Err((ErrorCode::Internal, json!({ "other": other.to_string() }))),
+            }
+        }));
+    }
+    let mut winners = Vec::new();
+    let mut mismatches = 0;
+    for handle in handles {
+        match handle.join().expect("join") {
+            Ok(tenant) => winners.push(tenant),
+            Err((code, details)) => {
+                assert_eq!(code, ErrorCode::Conflict, "{details}");
+                assert_eq!(details["reason"], json!("tenant_mismatch"));
+                mismatches += 1;
+            }
+        }
+    }
+    assert_eq!(winners.len(), 1, "exactly one tenant must win: {winners:?}");
+    assert_eq!(mismatches, 7);
+    let mut verify = ApiClient::connect_admin(&race_runtime).expect("verify admin");
+    assert_eq!(
+        verify
+            .admin_tenant_get()
+            .expect("tenant")
+            .tenant_id
+            .as_deref(),
+        Some(winners[0].as_str())
+    );
+    race_core.stop();
+}
+
+fn connection_closed(stream: &mut TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout");
+    let mut buffer = [0u8; 1];
+    match stream.read(&mut buffer) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+        ),
+    }
+}
+
+#[test]
+fn tcp_connection_limit_idle_timeout_and_draining_shutdown() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let library = tmp.path().join("library");
+    let runtime = tmp.path().join("runtime");
+    let log = tmp.path().join("core.log");
+    let mut core = CoreProc::spawn(
+        &library,
+        &runtime,
+        &log,
+        &["--admin-listen", "127.0.0.1:0"],
+        &[
+            ("SHIORI_MAX_CONNECTIONS", "4"),
+            ("SHIORI_CONNECTION_IDLE_TIMEOUT_MS", "400"),
+            ("SHIORI_CONNECTION_WRITE_TIMEOUT_MS", "1000"),
+        ],
+    );
+    let admin = core.wait_ready();
+    drop(admin);
+    let admin_addr = read_descriptor(&runtime, "admin.tcp");
+    let admin_token = fs::read_to_string(runtime.join("admin.token"))
+        .expect("admin token")
+        .trim()
+        .to_string();
+    // Let the readiness connection release its slot.
+    std::thread::sleep(Duration::from_millis(150));
+
+    let mut idle_streams: Vec<TcpStream> = Vec::new();
+    for _ in 0..4 {
+        idle_streams.push(TcpStream::connect(&admin_addr).expect("idle tcp connect"));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+
+    // The fifth connection is accepted by the OS backlog but must be closed
+    // immediately because the global connection limit is reached.
+    let mut overflow = TcpStream::connect(&admin_addr).expect("overflow tcp connect");
+    assert!(
+        connection_closed(&mut overflow),
+        "connection above the limit must be closed"
+    );
+
+    // Idle connections are closed after the configured idle timeout, which
+    // releases their slots again.
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        connection_closed(&mut idle_streams[0]),
+        "idle connection must time out"
+    );
+    idle_streams.clear();
+    std::thread::sleep(Duration::from_millis(200));
+    let mut recovered = ApiClient::connect_admin_tcp(&admin_addr, admin_token.clone())
+        .expect("recovered admin tcp");
+    assert!(recovered.admin_server_info().is_ok());
+
+    // Open another idle connection and shut down: the Core stops accepting,
+    // drains active connections quickly and exits without waiting the full
+    // in-flight timeout.
+    let mut idle = TcpStream::connect(&admin_addr).expect("idle before shutdown");
+    let started = Instant::now();
+    let mut shutdown_admin =
+        ApiClient::connect_admin_tcp(&admin_addr, admin_token).expect("shutdown admin tcp");
+    let shutdown = shutdown_admin.admin_shutdown().expect("shutdown");
+    assert!(shutdown.shutting_down);
+    let status = core.wait_exit(Duration::from_secs(4)).expect("core exit");
+    assert!(status.success(), "{status}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "shutdown took too long: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        connection_closed(&mut idle),
+        "active connection must be closed during shutdown"
     );
 }
 

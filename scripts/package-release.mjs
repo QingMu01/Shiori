@@ -574,7 +574,7 @@ function verifyArchiveFile(archivePath, options = {}) {
   }
 
   const binaryExtension = fileTarget === "windows-x64" ? ".exe" : "";
-  for (const stem of ["shiori-core", "shiori", "shiori-mcp", "shiori-desktop"]) {
+  for (const stem of ["shiori-core", "shiori", "shiori-mcp", "shiori-search", "shiori-desktop"]) {
     const binaryName = `${stem}${binaryExtension}`;
     if (!entries.has(binaryName)) {
       throw new Error(`归档缺少可执行文件 ${binaryName}`);
@@ -732,7 +732,7 @@ function gitCommit(root) {
 function buildPayloadEntries(root, target, binDir) {
   const extension = target === "windows-x64" ? ".exe" : "";
   const entries = new Map();
-  for (const stem of ["shiori-core", "shiori", "shiori-mcp", "shiori-desktop"]) {
+  for (const stem of ["shiori-core", "shiori", "shiori-mcp", "shiori-search", "shiori-desktop"]) {
     const fileName = `${stem}${extension}`;
     const sourcePath = path.join(binDir, fileName);
     if (!fs.existsSync(sourcePath) || !fs.statSync(sourcePath).isFile()) {

@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.33 |
+| 版本 | v0.34 |
 | 日期 | 2026-12-24 |
 | 状态 | 接口真源（阶段 1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 `export_assets`、阶段 3.3 回环 HTTP、阶段 4.1 连续选材与任务控制、阶段 4.2 模型切换、阶段 4.3 权利事实/独立读取访问控制、阶段 5.1 格式适配与内容定位、阶段 5.2A 时间媒体与采样交付及阶段 5.2B 时间媒体检索/字幕/转写/试听 Core/API 与适配验收、阶段 5.3 模型与骨骼动画 Core/API 与适配验收及阶段 6.1 多库协调/跨库移动 Core/API 与协调器、CLI 及阶段 6.2A 远程 TCP/多租户归属/主机接管 Core/API 与协调器、CLI 及阶段 6.2B 独立只读检索服务 Core/API（MCP 工具面不变，远程访问经本地运行时或 TLS/SSH 隧道）均已实现；底层 Core API 库 schema v22）；工具表覆盖 13 个只读工具（含导出、相似检索、候选集管理、任务取消、能力查询、权利读取与内容格式/单元/受控预览/试听/模型检查）、2 个元数据写工具与 6 个内容工具，共 21 个；工具面与档位 13/15/21 保持不变，阶段 5.3 扩展 `get_previews`（模型预览与选择器）、`inspect_content`（模型摘要/`kind=model`/选择器/渲染器）、`search_assets`（模型过滤与模型内容定位摘要）与 `list_facets`（显式模型 facet） |
-| 设计依据 | [设计书 v0.32](../DESIGN.md) · [Core API 契约](./core-api.md) v0.41 · [实现与交付计划 v0.31](../IMPLEMENTATION.md) |
+| 设计依据 | [设计书 v0.34](../DESIGN.md) · [Core API 契约](./core-api.md) v0.43 · [实现与交付计划 v0.32](../IMPLEMENTATION.md) |
 | 实现位置 | `crates/shiori-mcp`（MCP 适配器，独立进程；21 个工具） |
 
 本文定义 MCP 适配器与 AI 客户端之间的协议、启动配置、本机 stdio 与鉴权回环 HTTP 传输、`initialize`/`tools/list`/`tools/call`/`resources/list`/`resources/read` 行为、21 个工具 schema、资源 URI 与错误映射。底层请求/响应字段以 [Core API 契约](./core-api.md) 和 `crates/shiori-api` 为准。
@@ -1363,6 +1363,7 @@
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.34 | 2026-12-24 | 同步阶段 6.2B 审查修复文档引用（设计书 v0.34、Core API v0.43、实现与交付计划 v0.32）；工具面保持 21 与档位 13/15/21，本契约工具 schema 不变。 |
 | v0.32 | 2026-12-24 | 同步阶段 6.1 文档引用版本（设计书 v0.29、Core API v0.39、实现与交付计划 v0.29）；库 schema v22 与跨库转移 Core API 已实现，本契约工具面保持 21 个与档位 13/15/21 不变（多库 MCP 工具留待后续决定）。 |
 | v0.31 | 2026-12-24 | 阶段 5.3 模型与骨骼动画 MCP 适配：工具面保持 21 与档位 13/15/21；`get_previews` 增加模型模式（`kind = "model"` 或 `model` 选择器，与 `timed`/候选/序列/帧键互斥，支持 `view`/`views`、`time_ms`/`sample_ms` 别名互斥，映射 `previews.model` + `previews.read`，文本展示 family/渲染器/主渲染器/fallback/规范化 selector/警告与降级原因）；`inspect_content` 扩展 `formats` 渲染器能力、`inspect` 模型摘要与 `render_state`/材质/动作/皮肤/表情/动作组/贴图/依赖文本、`units` 按 `model_*`/`spine_*`/`live2d_*` kind 过滤、`preview` 的 `kind = "model"` 与 `selector`（返回 `ContentPreviewResult.model` 摘要与 `previews[]` 引用，不内嵌图片）；`search_assets` 过滤 schema/透传新增 `model_family`/`model_action`/`model_skin`/`model_expression`/`model_material`/`model_motion_group` 并文本输出模型 `content_locations`；`list_facets` 显式字段支持六个模型 facet（默认 12 项不变）；禁用渲染器时存在贴图返回 `shiori-texture-thumb` 降级清单、无贴图返回 `unsupported_type`/`renderer_unavailable`；新增 `crates/shiori-mcp/tests/phase5_3.rs` 覆盖工具面/schema 校验、模型 inspect/units/preview/search/facet/ACL 与渲染器禁用降级；同步设计书 v0.28、Core API v0.38、实现计划 v0.28；Core API v0.38 的模型依赖精确路径、预算截断、降级选择器校验与渲染器重建错误语义由适配器原样透传。 |
 | v0.30 | 2026-12-24 | 阶段 5.2 时间媒体 MCP 适配：工具面保持 21 与档位 13/15/21；`inspect_content` 增加 `audition`（映射 `content.audition`，返回元数据与 `structuredContent.data_base64`，文本不回显大对象）并扩展 `inspect`/`units`/`preview` 的轨道、时间线、媒体索引与时间定位文本摘要；`get_previews` 支持可选 `timed` 定时帧条/联络表（映射 `previews.timed` + `previews.read`，校验 kind/模式互斥，`playback_fps` 仅作提示不透传）；`export_assets` 支持 `spec.mode = "timed_frames"` 与 `spec.timed` 透传并显示 timed 帧数；`find_similar` 参考支持 `track_id`/`time_ms` 并在文本展示参考时间与 `timed_match(s)`；`search_assets` 文本卡片展示 `timed_match`/`timed_matches` 与带轨道/时间的 `content_locations`（无新过滤字段/facet）；`get_job` 展示 `media_index` 阶段与检查点摘要；新增 `crates/shiori-mcp/tests/phase5_2.rs`（工具面/schema 校验、空 PATH `tool_missing`、侧载字幕检索、定时预览/导出/试听/相似参考；FFmpeg 条件跳过诚实），更新 `phase5_1` schema 断言；同步设计书 v0.26、Core API v0.36、实现计划 v0.27。 |

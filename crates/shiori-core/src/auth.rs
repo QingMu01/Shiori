@@ -232,6 +232,7 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.transfer.import"
         | "admin.transfer.finalize"
         | "admin.tenant.set"
+        | "admin.tenant.ensure"
         | "admin.search_service.set"
         | "admin.search_service.sync" => MethodSpec::admin(true),
         _ => return None,
@@ -373,6 +374,7 @@ pub const ALL_METHOD_NAMES: &[&str] = &[
     "admin.transfer.status",
     "admin.tenant.get",
     "admin.tenant.set",
+    "admin.tenant.ensure",
     "admin.tenant.stats",
     "admin.search_service.get",
     "admin.search_service.set",

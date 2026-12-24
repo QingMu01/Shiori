@@ -120,6 +120,10 @@ export const CORE_METHODS = [
   "admin.transfer.status",
   "admin.tenant.get",
   "admin.tenant.set",
+  "admin.tenant.ensure",
+  "admin.search_service.get",
+  "admin.search_service.set",
+  "admin.search_service.sync",
 ] as const;
 
 export type CoreMethod = (typeof CORE_METHODS)[number];

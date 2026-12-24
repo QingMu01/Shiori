@@ -324,6 +324,7 @@ pub fn run_daemon(options: CoreOptions) -> Result<(), StartupError> {
         let _ = handle.join();
     }
     state.shutdown.wait_for_in_flight(Duration::from_secs(5));
+    state.shutdown.wait_for_connections(Duration::from_secs(2));
     endpoint::cleanup_endpoints(runtime.dir());
     log::info("core_stopped", &[("pid", Value::from(std::process::id()))]);
     Ok(())

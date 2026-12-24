@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 /// Snapshot format version written by Core and required by `shiori-search`.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 
 /// Maximum snapshot file size read by the service and Core status reads.
 pub const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
@@ -36,12 +36,17 @@ pub const MAX_SERVICE_ID_CHARS: usize = 128;
 pub const MAX_MATCHED_TERMS: usize = 16;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 
-/// Server-side per-connection read/write timeout.
+/// Server-side per-connection read/write timeout (legacy alias; request
+/// handling is bounded by `SERVICE_REQUEST_DEADLINE`).
 pub const SERVICE_IO_TIMEOUT: Duration = Duration::from_millis(2000);
+/// Overall server deadline for reading, evaluating and preparing one response.
+pub const SERVICE_REQUEST_DEADLINE: Duration = Duration::from_millis(2000);
+/// Server-side response write timeout.
+pub const SERVICE_WRITE_TIMEOUT: Duration = Duration::from_millis(2000);
 /// Client connect timeout used by Core.
 pub const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1000);
-/// Client read/write timeout used by Core.
-pub const CLIENT_IO_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Client total deadline covering connect, request write and the whole response.
+pub const CLIENT_TOTAL_TIMEOUT: Duration = Duration::from_millis(2000);
 
 pub const SERVICE_ERROR_INVALID_REQUEST: &str = "invalid_request";
 pub const SERVICE_ERROR_REQUEST_TOO_LARGE: &str = "request_too_large";
@@ -49,6 +54,31 @@ pub const SERVICE_ERROR_RESPONSE_TOO_LARGE: &str = "response_too_large";
 pub const SERVICE_ERROR_SNAPSHOT_UNAVAILABLE: &str = "snapshot_unavailable";
 pub const SERVICE_ERROR_SNAPSHOT_STALE: &str = "snapshot_stale";
 pub const SERVICE_ERROR_SERVER_BUSY: &str = "server_busy";
+pub const SERVICE_ERROR_TIMEOUT: &str = "timeout";
+
+/// Field bits carried per candidate in `SearchServiceRequest.candidate_ids`.
+/// Core derives the mask from the caller's readable fields so hidden metadata,
+/// derived suggestions, OCR and OCR-bearing content units never affect scoring.
+pub const FIELD_FILENAME: u32 = 1 << 0;
+pub const FIELD_TITLE: u32 = 1 << 1;
+pub const FIELD_SUMMARY: u32 = 1 << 2;
+pub const FIELD_DESCRIPTION: u32 = 1 << 3;
+pub const FIELD_TAGS: u32 = 1 << 4;
+pub const FIELD_ALIASES: u32 = 1 << 5;
+pub const FIELD_SEMANTIC_SUMMARY: u32 = 1 << 6;
+pub const FIELD_SEMANTIC_DESCRIPTION: u32 = 1 << 7;
+pub const FIELD_SEMANTIC_TAGS: u32 = 1 << 8;
+pub const FIELD_SEMANTIC_SCENES: u32 = 1 << 9;
+pub const FIELD_OCR: u32 = 1 << 10;
+pub const FIELD_CONTENT: u32 = 1 << 11;
+pub const FIELD_OCR_CONTENT: u32 = 1 << 12;
+pub const ALL_FIELDS_MASK: u32 = (1 << 13) - 1;
+pub const MAX_LITERAL_FILENAME_CHARS: usize = 1024;
+pub const MAX_SERVICE_QUERY_FACTOR: i64 = 1000;
+
+fn default_fields_mask() -> u32 {
+    ALL_FIELDS_MASK
+}
 
 /// Derived snapshot written to `<library>/derived/search_service/snapshot.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +122,10 @@ pub struct SnapshotDocument {
     pub ocr: Vec<String>,
     #[serde(default)]
     pub content: Vec<String>,
+    /// OCR-bearing content units (`kind = "ocr_frame"`), kept separate so
+    /// the OCR field gate applies without hiding ordinary resource content.
+    #[serde(default)]
+    pub ocr_content: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,15 +173,31 @@ impl SnapshotLoadError {
     }
 }
 
+/// Prepared lexical unit sent by Core (`term` normalized like Core lexical
+/// text; `factor` mirrors Core's term/phrase/alias weights).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchServiceQueryUnit {
+    pub term: String,
+    pub factor: i64,
+}
+
 /// Request sent by Core for one query's visible candidate range and terms.
 /// `terms` are the normalized lexical query units (terms, phrase and
-/// controlled-term aliases) Core derived for this query.
+/// controlled-term aliases) Core derived for this query; optional
+/// `query_units` carries the same units with Core's factors so service score
+/// order matches the in-process evaluator, and `literal_filename` mirrors
+/// Core's exact/case-insensitive filename ordering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchServiceRequest {
     pub library_id: String,
     pub index_generation: u64,
     pub terms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_units: Option<Vec<SearchServiceQueryUnit>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub literal_filename: Option<String>,
     pub candidate_ids: Vec<SearchServiceCandidateRef>,
     pub limit: u32,
 }
@@ -157,6 +207,8 @@ pub struct SearchServiceRequest {
 pub struct SearchServiceCandidateRef {
     pub asset_id: String,
     pub version_id: String,
+    #[serde(default = "default_fields_mask")]
+    pub fields_mask: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,75 +311,162 @@ pub struct ScoredDocument {
     pub matched_terms: Vec<String>,
 }
 
-/// Deterministic lexical scoring over derived document fields. Field weights
-/// mirror Core's in-process lexical evaluator; each request term contributes
-/// with the same base factor so single-term ranking matches in-process order.
-pub fn score_document(terms: &[String], doc: &SnapshotDocument) -> Option<ScoredDocument> {
-    if terms.is_empty() {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueryUnit {
+    needle: String,
+    factor: i64,
+}
+
+struct PreparedDocument {
+    raw_filename: String,
+    filename: String,
+    title: String,
+    summary: String,
+    description: String,
+    tags: String,
+    aliases: String,
+    tags_aliases: String,
+    semantic_summary: String,
+    semantic_description: String,
+    semantic_tags: String,
+    semantic_scenes: String,
+    ocr: Vec<String>,
+    content: Vec<String>,
+    ocr_content: Vec<String>,
+}
+
+impl PreparedDocument {
+    fn from_snapshot(doc: &SnapshotDocument) -> Self {
+        let tags_text = doc.tags.join(" ");
+        let aliases_text = doc.aliases.join(" ");
+        let normalize_list = |items: &[String]| -> Vec<String> {
+            items
+                .iter()
+                .map(|text| normalize_text(text))
+                .filter(|text| !text.is_empty())
+                .collect()
+        };
+        Self {
+            raw_filename: doc.filename.clone(),
+            filename: normalize_text(&doc.filename),
+            title: normalize_text(&doc.title),
+            summary: normalize_text(&doc.summary),
+            description: normalize_text(&doc.description),
+            tags: normalize_text(&tags_text),
+            aliases: normalize_text(&aliases_text),
+            tags_aliases: normalize_text(&format!("{tags_text} {aliases_text}")),
+            semantic_summary: normalize_text(&doc.semantic_summary),
+            semantic_description: normalize_text(&doc.semantic_description),
+            semantic_tags: normalize_text(&doc.semantic_tags.join(" ")),
+            semantic_scenes: normalize_text(&doc.semantic_scenes.join(" ")),
+            ocr: normalize_list(&doc.ocr),
+            content: normalize_list(&doc.content),
+            ocr_content: normalize_list(&doc.ocr_content),
+        }
+    }
+}
+
+fn score_prepared_units(
+    units: &[QueryUnit],
+    doc: &PreparedDocument,
+    fields_mask: u32,
+) -> Option<ScoredDocument> {
+    if units.is_empty() {
         return None;
     }
-    let tags_text = normalize_text(&format!("{} {}", doc.tags.join(" "), doc.aliases.join(" ")));
-    let fields: [(&str, i64); 9] = [
-        (&doc.title, 10),
-        (&tags_text, 8),
-        (&doc.filename, 6),
-        (&doc.summary, 4),
-        (&doc.semantic_tags.join(" "), 5),
-        (&doc.description, 2),
-        (&doc.semantic_summary, 3),
-        (&doc.semantic_description, 2),
-        (&doc.semantic_scenes.join(" "), 3),
+    let tags_allowed = fields_mask & FIELD_TAGS != 0;
+    let aliases_allowed = fields_mask & FIELD_ALIASES != 0;
+    let tags_text = match (tags_allowed, aliases_allowed) {
+        (true, true) => doc.tags_aliases.as_str(),
+        (true, false) => doc.tags.as_str(),
+        (false, true) => doc.aliases.as_str(),
+        (false, false) => "",
+    };
+    let fields: [(bool, &str, i64); 9] = [
+        (fields_mask & FIELD_TITLE != 0, doc.title.as_str(), 10),
+        (tags_allowed || aliases_allowed, tags_text, 8),
+        (fields_mask & FIELD_FILENAME != 0, doc.filename.as_str(), 6),
+        (fields_mask & FIELD_SUMMARY != 0, doc.summary.as_str(), 4),
+        (
+            fields_mask & FIELD_SEMANTIC_TAGS != 0,
+            doc.semantic_tags.as_str(),
+            5,
+        ),
+        (
+            fields_mask & FIELD_DESCRIPTION != 0,
+            doc.description.as_str(),
+            2,
+        ),
+        (
+            fields_mask & FIELD_SEMANTIC_SUMMARY != 0,
+            doc.semantic_summary.as_str(),
+            3,
+        ),
+        (
+            fields_mask & FIELD_SEMANTIC_DESCRIPTION != 0,
+            doc.semantic_description.as_str(),
+            2,
+        ),
+        (
+            fields_mask & FIELD_SEMANTIC_SCENES != 0,
+            doc.semantic_scenes.as_str(),
+            3,
+        ),
     ];
-    let normalized_fields: Vec<(String, i64)> = fields
-        .iter()
-        .map(|(text, weight)| (normalize_text(text), *weight))
-        .collect();
-    let normalized_ocr: Vec<String> = doc.ocr.iter().map(|text| normalize_text(text)).collect();
-    let normalized_content: Vec<String> = doc
-        .content
-        .iter()
-        .map(|text| normalize_text(text))
-        .collect();
+    let ocr_allowed = fields_mask & FIELD_OCR != 0;
+    let content_allowed = fields_mask & FIELD_CONTENT != 0;
+    let ocr_content_allowed = fields_mask & FIELD_OCR_CONTENT != 0;
     let mut score: i64 = 0;
     let mut matched_terms: Vec<String> = Vec::new();
-    for term in terms {
-        let needle = normalize_text(term);
+    for unit in units {
+        let needle = unit.needle.as_str();
         if needle.is_empty() {
             continue;
         }
+        let factor = unit.factor;
         let mut matched = false;
-        for (field_text, weight) in &normalized_fields {
-            if field_text.is_empty() {
+        for (allowed, text, weight) in fields {
+            if !allowed || text.is_empty() {
                 continue;
             }
-            if let Some(occurrences) = occurrence_count(field_text, &needle) {
+            if let Some(occurrences) = occurrence_count(text, needle) {
                 let occurrences = occurrences.min(4) as i64;
                 matched = true;
-                score += weight * 100 + occurrences * weight * 10;
+                score += weight * factor + occurrences * weight * 10;
             }
         }
-        for text in &normalized_ocr {
-            if text.is_empty() {
-                continue;
-            }
-            if let Some(occurrences) = occurrence_count(text, &needle) {
-                let occurrences = occurrences.min(4) as i64;
-                matched = true;
-                score += 7 * 100 + occurrences * 7 * 10;
-            }
-        }
-        for text in &normalized_content {
-            if text.is_empty() {
-                continue;
-            }
-            if let Some(occurrences) = occurrence_count(text, &needle) {
-                let occurrences = occurrences.min(4) as i64;
-                matched = true;
-                score += 3 * 100 + occurrences * 3 * 10;
+        if ocr_allowed {
+            for text in &doc.ocr {
+                if let Some(occurrences) = occurrence_count(text, needle) {
+                    let occurrences = occurrences.min(4) as i64;
+                    matched = true;
+                    score += 7 * factor + occurrences * 7 * 10;
+                }
             }
         }
-        if matched && matched_terms.len() < MAX_MATCHED_TERMS && !matched_terms.contains(&needle) {
-            matched_terms.push(needle);
+        if content_allowed {
+            for text in &doc.content {
+                if let Some(occurrences) = occurrence_count(text, needle) {
+                    let occurrences = occurrences.min(4) as i64;
+                    matched = true;
+                    score += 3 * factor + occurrences * 3 * 10;
+                }
+            }
+        }
+        if ocr_content_allowed {
+            for text in &doc.ocr_content {
+                if let Some(occurrences) = occurrence_count(text, needle) {
+                    let occurrences = occurrences.min(4) as i64;
+                    matched = true;
+                    score += 3 * factor + occurrences * 3 * 10;
+                }
+            }
+        }
+        if matched
+            && matched_terms.len() < MAX_MATCHED_TERMS
+            && !matched_terms.iter().any(|term| term == needle)
+        {
+            matched_terms.push(needle.to_string());
         }
     }
     if score <= 0 {
@@ -337,6 +476,22 @@ pub fn score_document(terms: &[String], doc: &SnapshotDocument) -> Option<Scored
         score,
         matched_terms,
     })
+}
+
+/// Deterministic lexical scoring over derived document fields. Field weights
+/// mirror Core's in-process lexical evaluator; legacy callers score all fields
+/// with factor 100.
+pub fn score_document(terms: &[String], doc: &SnapshotDocument) -> Option<ScoredDocument> {
+    let units: Vec<QueryUnit> = terms
+        .iter()
+        .map(|term| QueryUnit {
+            needle: normalize_text(term),
+            factor: 100,
+        })
+        .filter(|unit| !unit.needle.is_empty())
+        .collect();
+    let prepared = PreparedDocument::from_snapshot(doc);
+    score_prepared_units(&units, &prepared, ALL_FIELDS_MASK)
 }
 
 fn occurrence_count(haystack: &str, needle: &str) -> Option<usize> {
@@ -371,14 +526,54 @@ pub fn normalize_request_terms(terms: &[String]) -> Result<Vec<String>, ServiceE
     Ok(normalized)
 }
 
+struct PreparedQuery {
+    units: Vec<QueryUnit>,
+    needles: Vec<String>,
+}
+
+fn normalize_query_units(units: &[SearchServiceQueryUnit]) -> Result<Vec<QueryUnit>, ServiceError> {
+    if units.len() > MAX_SERVICE_TERMS {
+        return Err(ServiceError::invalid("too many query units"));
+    }
+    if units.is_empty() {
+        return Err(ServiceError::invalid("query_units must not be empty"));
+    }
+    let mut normalized = Vec::with_capacity(units.len());
+    let mut seen = HashSet::new();
+    for unit in units {
+        if unit.term.trim().is_empty() {
+            return Err(ServiceError::invalid("query unit term must not be empty"));
+        }
+        if unit.term.chars().count() > MAX_SERVICE_TERM_CHARS {
+            return Err(ServiceError::invalid("query unit term is too long"));
+        }
+        if unit.factor <= 0 || unit.factor > MAX_SERVICE_QUERY_FACTOR {
+            return Err(ServiceError::invalid("query unit factor is out of range"));
+        }
+        let needle = normalize_text(&unit.term);
+        if needle.is_empty() {
+            return Err(ServiceError::invalid("query unit term must not be empty"));
+        }
+        if !seen.insert(needle.clone()) {
+            return Err(ServiceError::invalid("duplicate query unit"));
+        }
+        normalized.push(QueryUnit {
+            needle,
+            factor: unit.factor,
+        });
+    }
+    Ok(normalized)
+}
+
 fn id_valid(value: &str) -> bool {
     !value.trim().is_empty()
         && value.chars().count() <= MAX_SERVICE_ID_CHARS
         && !value.chars().any(char::is_control)
 }
 
-/// Validates request structure and limits before touching the snapshot.
-pub fn validate_request(request: &SearchServiceRequest) -> Result<Vec<String>, ServiceError> {
+fn validate_and_prepare_request(
+    request: &SearchServiceRequest,
+) -> Result<PreparedQuery, ServiceError> {
     if !id_valid(&request.library_id) {
         return Err(ServiceError::invalid("library_id is invalid"));
     }
@@ -393,7 +588,31 @@ pub fn validate_request(request: &SearchServiceRequest) -> Result<Vec<String>, S
             return Err(ServiceError::invalid("candidate id is invalid"));
         }
     }
-    normalize_request_terms(&request.terms)
+    if let Some(name) = &request.literal_filename
+        && (name.trim().is_empty()
+            || name.chars().count() > MAX_LITERAL_FILENAME_CHARS
+            || name.chars().any(char::is_control))
+    {
+        return Err(ServiceError::invalid("literal_filename is invalid"));
+    }
+    let normalized_terms = normalize_request_terms(&request.terms)?;
+    let units = match &request.query_units {
+        Some(units) => normalize_query_units(units)?,
+        None => normalized_terms
+            .iter()
+            .map(|needle| QueryUnit {
+                needle: needle.clone(),
+                factor: 100,
+            })
+            .collect(),
+    };
+    let needles = units.iter().map(|unit| unit.needle.clone()).collect();
+    Ok(PreparedQuery { units, needles })
+}
+
+/// Validates request structure and limits before touching the snapshot.
+pub fn validate_request(request: &SearchServiceRequest) -> Result<Vec<String>, ServiceError> {
+    validate_and_prepare_request(request).map(|query| query.needles)
 }
 
 /// Validates snapshot structure, identity fields and duplicate documents.
@@ -427,61 +646,108 @@ pub fn validate_snapshot(snapshot: &SnapshotFile) -> Result<(), SnapshotLoadErro
     Ok(())
 }
 
+struct PreparedSnapshot {
+    library_id: String,
+    index_generation: u64,
+    documents: HashMap<String, HashMap<String, PreparedDocument>>,
+}
+
+impl PreparedSnapshot {
+    fn from_snapshot(snapshot: &SnapshotFile) -> Self {
+        let mut documents: HashMap<String, HashMap<String, PreparedDocument>> =
+            HashMap::with_capacity(snapshot.documents.len());
+        for document in &snapshot.documents {
+            documents
+                .entry(document.asset_id.clone())
+                .or_default()
+                .insert(
+                    document.version_id.clone(),
+                    PreparedDocument::from_snapshot(document),
+                );
+        }
+        Self {
+            library_id: snapshot.library_id.clone(),
+            index_generation: snapshot.index_generation,
+            documents,
+        }
+    }
+
+    fn evaluate(
+        &self,
+        request: &SearchServiceRequest,
+    ) -> Result<SearchServiceSuccessResponse, ServiceError> {
+        let query = validate_and_prepare_request(request)?;
+        if self.library_id != request.library_id
+            || self.index_generation != request.index_generation
+        {
+            return Err(ServiceError::stale());
+        }
+        let literal_filename = request.literal_filename.as_deref();
+        let mut seen = HashSet::new();
+        let mut scored: Vec<(SearchServiceResultRow, (bool, bool))> = Vec::new();
+        for candidate in &request.candidate_ids {
+            let key = (candidate.asset_id.as_str(), candidate.version_id.as_str());
+            if !seen.insert(key) {
+                continue;
+            }
+            let Some(document) = self
+                .documents
+                .get(&candidate.asset_id)
+                .and_then(|versions| versions.get(&candidate.version_id))
+            else {
+                continue;
+            };
+            if let Some(result) =
+                score_prepared_units(&query.units, document, candidate.fields_mask)
+            {
+                let spelling = literal_filename
+                    .map(|name| {
+                        (
+                            document.raw_filename == name,
+                            document.raw_filename.eq_ignore_ascii_case(name),
+                        )
+                    })
+                    .unwrap_or((false, false));
+                scored.push((
+                    SearchServiceResultRow {
+                        asset_id: candidate.asset_id.clone(),
+                        version_id: candidate.version_id.clone(),
+                        score: result.score,
+                        matched_terms: result.matched_terms,
+                    },
+                    spelling,
+                ));
+            }
+        }
+        scored.sort_by(|(left, left_spelling), (right, right_spelling)| {
+            right_spelling
+                .cmp(left_spelling)
+                .then_with(|| right.score.cmp(&left.score))
+                .then_with(|| left.asset_id.cmp(&right.asset_id))
+                .then_with(|| left.version_id.cmp(&right.version_id))
+        });
+        let total_matched = scored.len() as u64;
+        let limit = request.limit as usize;
+        let truncated = scored.len() > limit;
+        let results = scored.into_iter().take(limit).map(|(row, _)| row).collect();
+        Ok(SearchServiceSuccessResponse {
+            ok: true,
+            library_id: self.library_id.clone(),
+            index_generation: self.index_generation,
+            results,
+            total_matched,
+            truncated,
+        })
+    }
+}
+
 /// Evaluates one request against a loaded snapshot. Only documents whose exact
 /// `(asset_id, version_id)` appears in `candidate_ids` can be returned.
 pub fn evaluate_request(
     snapshot: &SnapshotFile,
     request: &SearchServiceRequest,
 ) -> Result<SearchServiceSuccessResponse, ServiceError> {
-    let terms = validate_request(request)?;
-    if snapshot.library_id != request.library_id
-        || snapshot.index_generation != request.index_generation
-    {
-        return Err(ServiceError::stale());
-    }
-    let docs: HashMap<(&str, &str), &SnapshotDocument> = snapshot
-        .documents
-        .iter()
-        .map(|doc| ((doc.asset_id.as_str(), doc.version_id.as_str()), doc))
-        .collect();
-    let mut seen = HashSet::new();
-    let mut results = Vec::new();
-    for candidate in &request.candidate_ids {
-        let key = (candidate.asset_id.as_str(), candidate.version_id.as_str());
-        if !seen.insert(key) {
-            continue;
-        }
-        let Some(document) = docs.get(&key) else {
-            continue;
-        };
-        if let Some(scored) = score_document(&terms, document) {
-            results.push(SearchServiceResultRow {
-                asset_id: candidate.asset_id.clone(),
-                version_id: candidate.version_id.clone(),
-                score: scored.score,
-                matched_terms: scored.matched_terms,
-            });
-        }
-    }
-    results.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| left.asset_id.cmp(&right.asset_id))
-            .then_with(|| left.version_id.cmp(&right.version_id))
-    });
-    let total_matched = results.len() as u64;
-    let limit = request.limit as usize;
-    let truncated = results.len() > limit;
-    results.truncate(limit);
-    Ok(SearchServiceSuccessResponse {
-        ok: true,
-        library_id: snapshot.library_id.clone(),
-        index_generation: snapshot.index_generation,
-        results,
-        total_matched,
-        truncated,
-    })
+    PreparedSnapshot::from_snapshot(snapshot).evaluate(request)
 }
 
 /// Reads and validates a snapshot file, returning the bytes as well so Core
@@ -646,14 +912,8 @@ pub fn parse_loopback_listen(value: &str) -> Result<SocketAddr, &'static str> {
     Ok(address)
 }
 
-struct SnapshotCache {
-    path: PathBuf,
-    fingerprint: Option<FileFingerprint>,
-    snapshot: Option<Arc<SnapshotFile>>,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
+pub(crate) struct FileFingerprint {
     len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
@@ -680,33 +940,98 @@ fn fingerprint(path: &Path) -> io::Result<FileFingerprint> {
     }
 }
 
+/// File fingerprint used by Core to avoid re-hashing an unchanged snapshot.
+pub(crate) fn file_fingerprint(path: &Path) -> io::Result<FileFingerprint> {
+    fingerprint(path)
+}
+
+struct CacheState {
+    fingerprint: Option<FileFingerprint>,
+    snapshot: Option<Arc<PreparedSnapshot>>,
+}
+
+struct SnapshotCache {
+    path: PathBuf,
+    state: Mutex<CacheState>,
+}
+
+fn map_load_error(error: io::Error) -> SnapshotLoadError {
+    SnapshotLoadError::new(if error.kind() == io::ErrorKind::NotFound {
+        SnapshotLoadErrorKind::Missing
+    } else {
+        SnapshotLoadErrorKind::Unreadable
+    })
+}
+
+fn load_prepared_stable(
+    path: &Path,
+) -> Result<(PreparedSnapshot, FileFingerprint), SnapshotLoadError> {
+    for _ in 0..16 {
+        let before = file_fingerprint(path).map_err(map_load_error)?;
+        let snapshot = match load_snapshot_file(path) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let changed = file_fingerprint(path)
+                    .ok()
+                    .is_some_and(|after| after != before);
+                if changed {
+                    continue;
+                }
+                return Err(error);
+            }
+        };
+        let after = file_fingerprint(path).map_err(map_load_error)?;
+        if before == after {
+            return Ok((PreparedSnapshot::from_snapshot(&snapshot), after));
+        }
+    }
+    Err(SnapshotLoadError::new(SnapshotLoadErrorKind::Unreadable))
+}
+
 impl SnapshotCache {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
-            fingerprint: None,
-            snapshot: None,
+            state: Mutex::new(CacheState {
+                fingerprint: None,
+                snapshot: None,
+            }),
         }
     }
 
-    fn current(&mut self) -> Result<Arc<SnapshotFile>, SnapshotLoadError> {
-        let before = fingerprint(&self.path).map_err(|error| {
-            SnapshotLoadError::new(if error.kind() == io::ErrorKind::NotFound {
-                SnapshotLoadErrorKind::Missing
-            } else {
-                SnapshotLoadErrorKind::Unreadable
-            })
-        })?;
-        if let (Some(cached), Some(snapshot)) = (self.fingerprint, &self.snapshot)
-            && cached == before
-        {
-            return Ok(Arc::clone(snapshot));
+    fn current(&self) -> Result<Arc<PreparedSnapshot>, SnapshotLoadError> {
+        for _ in 0..16 {
+            let before = file_fingerprint(&self.path).map_err(map_load_error)?;
+            {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let (Some(cached), Some(snapshot)) = (state.fingerprint, &state.snapshot)
+                    && cached == before
+                {
+                    return Ok(Arc::clone(snapshot));
+                }
+            }
+            // Parse and normalize without holding the cache lock so concurrent
+            // requests are not serialized behind a snapshot reload.
+            let (prepared, after) = load_prepared_stable(&self.path)?;
+            let now = file_fingerprint(&self.path).map_err(map_load_error)?;
+            if now != after {
+                // The file was replaced while preparing; retry so the cached
+                // content is never bound to a newer fingerprint.
+                continue;
+            }
+            let snapshot = Arc::new(prepared);
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.fingerprint = Some(after);
+            state.snapshot = Some(Arc::clone(&snapshot));
+            return Ok(snapshot);
         }
-        let snapshot = Arc::new(load_snapshot_file(&self.path)?);
-        let after = fingerprint(&self.path).unwrap_or(before);
-        self.fingerprint = Some(after);
-        self.snapshot = Some(Arc::clone(&snapshot));
-        Ok(snapshot)
+        Err(SnapshotLoadError::new(SnapshotLoadErrorKind::Unreadable))
     }
 }
 
@@ -724,40 +1049,55 @@ fn error_json(error: &ServiceError) -> String {
     })
 }
 
-fn read_line_limited(stream: &mut TcpStream, max: usize) -> Result<Option<Vec<u8>>, ()> {
+enum ReadLineOutcome {
+    Line(Vec<u8>),
+    Eof,
+    TooLarge,
+    Timeout,
+    Io,
+}
+
+fn read_line_limited(stream: &mut TcpStream, max: usize, deadline: Instant) -> ReadLineOutcome {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return ReadLineOutcome::Timeout;
+        }
+        if stream.set_read_timeout(Some(remaining)).is_err() {
+            return ReadLineOutcome::Io;
+        }
         let read = match stream.read(&mut chunk) {
             Ok(0) => {
                 if buffer.is_empty() {
-                    return Ok(None);
+                    return ReadLineOutcome::Eof;
                 }
-                return Ok(Some(buffer));
+                return ReadLineOutcome::Line(buffer);
             }
             Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error)
-                if error.kind() == io::ErrorKind::Interrupted
-                    || error.kind() == io::ErrorKind::WouldBlock
+                if error.kind() == io::ErrorKind::WouldBlock
                     || error.kind() == io::ErrorKind::TimedOut =>
             {
-                return Err(());
+                return ReadLineOutcome::Timeout;
             }
-            Err(_) => return Err(()),
+            Err(_) => return ReadLineOutcome::Io,
         };
         let slice = &chunk[..read];
         if let Some(offset) = slice.iter().position(|byte| *byte == b'\n') {
             if buffer.len() + offset > max {
-                return Err(());
+                return ReadLineOutcome::TooLarge;
             }
             buffer.extend_from_slice(&slice[..offset]);
             if buffer.last() == Some(&b'\r') {
                 buffer.pop();
             }
-            return Ok(Some(buffer));
+            return ReadLineOutcome::Line(buffer);
         }
         if buffer.len() + read > max {
-            return Err(());
+            return ReadLineOutcome::TooLarge;
         }
         buffer.extend_from_slice(slice);
     }
@@ -780,60 +1120,90 @@ fn write_response(stream: &mut TcpStream, body: &str) -> io::Result<()> {
     stream.flush()
 }
 
-fn handle_connection(mut stream: TcpStream, cache: Arc<Mutex<SnapshotCache>>) {
-    let _ = stream.set_read_timeout(Some(SERVICE_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SERVICE_IO_TIMEOUT));
+fn send_error(stream: &mut TcpStream, error: &ServiceError, short_timeout: bool) {
+    let timeout = if short_timeout {
+        Duration::from_millis(250)
+    } else {
+        SERVICE_WRITE_TIMEOUT
+    };
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = write_response(stream, &error_json(error));
+}
+
+fn handle_connection(mut stream: TcpStream, cache: &SnapshotCache) {
+    let deadline = Instant::now() + SERVICE_REQUEST_DEADLINE;
     let _ = stream.set_nodelay(true);
-    let line = match read_line_limited(&mut stream, MAX_SERVICE_REQUEST_BYTES) {
-        Ok(Some(line)) => line,
-        Ok(None) => return,
-        Err(()) => {
-            let _ = write_response(
+    let line = match read_line_limited(&mut stream, MAX_SERVICE_REQUEST_BYTES, deadline) {
+        ReadLineOutcome::Line(line) => line,
+        ReadLineOutcome::Eof => return,
+        ReadLineOutcome::TooLarge => {
+            send_error(
                 &mut stream,
-                &error_json(&ServiceError::new(
+                &ServiceError::new(
                     SERVICE_ERROR_REQUEST_TOO_LARGE,
-                    "request line is missing or exceeds the size limit",
-                )),
+                    "request line exceeds the size limit",
+                ),
+                false,
             );
             return;
         }
+        ReadLineOutcome::Timeout => {
+            send_error(
+                &mut stream,
+                &ServiceError::new(SERVICE_ERROR_TIMEOUT, "request timed out"),
+                true,
+            );
+            return;
+        }
+        ReadLineOutcome::Io => return,
     };
     if line.len() > MAX_SERVICE_REQUEST_BYTES {
-        let _ = write_response(
+        send_error(
             &mut stream,
-            &error_json(&ServiceError::new(
+            &ServiceError::new(
                 SERVICE_ERROR_REQUEST_TOO_LARGE,
                 "request exceeds the size limit",
-            )),
+            ),
+            false,
         );
         return;
     }
     let request: SearchServiceRequest = match serde_json::from_slice(&line) {
         Ok(request) => request,
         Err(_) => {
-            let _ = write_response(
+            send_error(
                 &mut stream,
-                &error_json(&ServiceError::invalid("request is not valid JSON")),
+                &ServiceError::invalid("request is not valid JSON"),
+                false,
             );
             return;
         }
     };
     if let Err(error) = validate_request(&request) {
-        let _ = write_response(&mut stream, &error_json(&error));
+        let code = error.code;
+        let message = error.message;
+        send_error(&mut stream, &ServiceError::new(code, message), false);
         return;
     }
-    let snapshot = {
-        let mut guard = match cache.lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                let _ = write_response(&mut stream, &error_json(&ServiceError::unavailable()));
-                return;
-            }
-        };
-        guard.current()
-    };
+    if Instant::now() >= deadline {
+        send_error(
+            &mut stream,
+            &ServiceError::new(SERVICE_ERROR_TIMEOUT, "request timed out"),
+            true,
+        );
+        return;
+    }
+    let snapshot = cache.current();
+    if Instant::now() >= deadline {
+        send_error(
+            &mut stream,
+            &ServiceError::new(SERVICE_ERROR_TIMEOUT, "request timed out"),
+            true,
+        );
+        return;
+    }
     let response = match snapshot {
-        Ok(snapshot) => match evaluate_request(&snapshot, &request) {
+        Ok(snapshot) => match snapshot.evaluate(&request) {
             Ok(response) => serde_json::to_string(&response).ok(),
             Err(error) => Some(error_json(&error)),
         },
@@ -843,11 +1213,13 @@ fn handle_connection(mut stream: TcpStream, cache: Arc<Mutex<SnapshotCache>>) {
         ))),
     };
     if let Some(body) = response {
+        let _ = stream.set_write_timeout(Some(SERVICE_WRITE_TIMEOUT));
         let _ = write_response(&mut stream, &body);
     } else {
-        let _ = write_response(
+        send_error(
             &mut stream,
-            &error_json(&ServiceError::invalid("response encoding failed")),
+            &ServiceError::invalid("response encoding failed"),
+            false,
         );
     }
 }
@@ -872,7 +1244,7 @@ pub fn serve_listener(
     if let Some(path) = ready_file {
         write_ready_file(path, bound)?;
     }
-    let cache = Arc::new(Mutex::new(SnapshotCache::new(snapshot_path.to_path_buf())));
+    let cache = Arc::new(SnapshotCache::new(snapshot_path.to_path_buf()));
     let active = Arc::new(AtomicUsize::new(0));
     let result = loop {
         if stop.load(Ordering::SeqCst) {
@@ -906,7 +1278,7 @@ pub fn serve_listener(
                     .name("shiori-search-conn".to_string())
                     .spawn(move || {
                         let _guard = guard;
-                        handle_connection(stream, cache);
+                        handle_connection(stream, &cache);
                     });
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -942,6 +1314,7 @@ mod tests {
             semantic_scenes: vec![],
             ocr: vec![],
             content: vec![],
+            ocr_content: vec![],
         }
     }
 
@@ -954,11 +1327,14 @@ mod tests {
             library_id: library_id.to_string(),
             index_generation: generation,
             terms: vec!["quartz".to_string()],
+            query_units: None,
+            literal_filename: None,
             candidate_ids: candidates
                 .into_iter()
                 .map(|(asset_id, version_id)| SearchServiceCandidateRef {
                     asset_id: asset_id.to_string(),
                     version_id: version_id.to_string(),
+                    fields_mask: ALL_FIELDS_MASK,
                 })
                 .collect(),
             limit: 20,
@@ -1063,6 +1439,229 @@ mod tests {
         let header = parse_header_prefix(&bytes).expect("header");
         assert_eq!(header.library_id, "lib-1");
         assert_eq!(header.index_generation, 7);
-        assert_eq!(header.schema_version, 1);
+        assert_eq!(header.schema_version, SNAPSHOT_SCHEMA_VERSION);
+    }
+    #[test]
+    fn field_masks_and_query_units_match_in_process_rules() {
+        let mut document = doc("asset-1", "version-1");
+        document.title = "Hidden Title Term".to_string();
+        document.summary = "visible summary".to_string();
+        document.ocr = vec!["secret ocr".to_string()];
+        document.ocr_content = vec!["secret ocr content".to_string()];
+        let mut req = request("lib-1", 1, vec![("asset-1", "version-1")]);
+        req.terms = vec!["hidden".to_string()];
+        let hidden = evaluate_request(
+            &SnapshotFile {
+                schema_version: SNAPSHOT_SCHEMA_VERSION,
+                library_id: "lib-1".to_string(),
+                index_generation: 1,
+                generated_at: "2026-12-24T00:00:00Z".to_string(),
+                documents: vec![document.clone()],
+            },
+            &req,
+        )
+        .unwrap();
+        assert_eq!(hidden.results.len(), 1);
+        req.candidate_ids[0].fields_mask = ALL_FIELDS_MASK & !FIELD_TITLE;
+        let masked = evaluate_request(
+            &SnapshotFile {
+                schema_version: SNAPSHOT_SCHEMA_VERSION,
+                library_id: "lib-1".to_string(),
+                index_generation: 1,
+                generated_at: "2026-12-24T00:00:00Z".to_string(),
+                documents: vec![document.clone()],
+            },
+            &req,
+        )
+        .unwrap();
+        assert_eq!(masked.total_matched, 0);
+
+        let mut ocr_req = request("lib-1", 1, vec![("asset-1", "version-1")]);
+        ocr_req.terms = vec!["secret".to_string()];
+        let with_ocr = evaluate_request(
+            &SnapshotFile {
+                schema_version: SNAPSHOT_SCHEMA_VERSION,
+                library_id: "lib-1".to_string(),
+                index_generation: 1,
+                generated_at: "2026-12-24T00:00:00Z".to_string(),
+                documents: vec![document.clone()],
+            },
+            &ocr_req,
+        )
+        .unwrap();
+        assert_eq!(with_ocr.total_matched, 1);
+        ocr_req.candidate_ids[0].fields_mask = ALL_FIELDS_MASK & !(FIELD_OCR | FIELD_OCR_CONTENT);
+        let without_ocr = evaluate_request(
+            &SnapshotFile {
+                schema_version: SNAPSHOT_SCHEMA_VERSION,
+                library_id: "lib-1".to_string(),
+                index_generation: 1,
+                generated_at: "2026-12-24T00:00:00Z".to_string(),
+                documents: vec![document],
+            },
+            &ocr_req,
+        )
+        .unwrap();
+        assert_eq!(without_ocr.total_matched, 0);
+
+        let mut phrase_doc = doc("asset-2", "version-2");
+        phrase_doc.title = "shared".to_string();
+        phrase_doc.summary = "shared ember".to_string();
+        let snapshot = SnapshotFile {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            library_id: "lib-1".to_string(),
+            index_generation: 1,
+            generated_at: "2026-12-24T00:00:00Z".to_string(),
+            documents: vec![phrase_doc],
+        };
+        let mut phrase_req = request("lib-1", 1, vec![("asset-2", "version-2")]);
+        phrase_req.terms = vec!["shared".to_string(), "ember".to_string()];
+        phrase_req.query_units = Some(vec![
+            SearchServiceQueryUnit {
+                term: "shared".to_string(),
+                factor: 100,
+            },
+            SearchServiceQueryUnit {
+                term: "ember".to_string(),
+                factor: 100,
+            },
+            SearchServiceQueryUnit {
+                term: "shared ember".to_string(),
+                factor: 120,
+            },
+        ]);
+        let scored = evaluate_request(&snapshot, &phrase_req).unwrap();
+        // title(10)*100 + 1*10*10; summary(4)*(100+100+120) + 3*4*10
+        assert_eq!(scored.results[0].score, 1100 + (440 + 440 + 520));
+        assert_eq!(
+            scored.results[0].matched_terms,
+            vec![
+                "shared".to_string(),
+                "ember".to_string(),
+                "shared ember".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn literal_filename_controls_result_order() {
+        let mut first = doc("asset-a", "version-1");
+        first.filename = "target.md".to_string();
+        first.title = String::new();
+        first.summary = String::new();
+        first.description = String::new();
+        first.tags.clear();
+        let mut second = doc("asset-b", "version-2");
+        second.filename = "other.md".to_string();
+        second.title = "target.md target.md".to_string();
+        second.summary = String::new();
+        second.description = String::new();
+        second.tags.clear();
+        let snapshot = SnapshotFile {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            library_id: "lib-1".to_string(),
+            index_generation: 1,
+            generated_at: "2026-12-24T00:00:00Z".to_string(),
+            documents: vec![first, second],
+        };
+        let mut req = request(
+            "lib-1",
+            1,
+            vec![("asset-a", "version-1"), ("asset-b", "version-2")],
+        );
+        req.terms = vec!["target.md".to_string()];
+        req.literal_filename = Some("target.md".to_string());
+        let response = evaluate_request(&snapshot, &req).unwrap();
+        assert_eq!(response.results[0].asset_id, "asset-a");
+    }
+
+    #[test]
+    fn prepared_cache_reloads_on_fingerprint_change_and_retries_races() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("snapshot.json");
+        let write = |value: &str| {
+            let snapshot = SnapshotFile {
+                schema_version: SNAPSHOT_SCHEMA_VERSION,
+                library_id: "lib-1".to_string(),
+                index_generation: 1,
+                generated_at: "2026-12-24T00:00:00Z".to_string(),
+                documents: vec![{
+                    let mut d = doc("asset-1", "version-1");
+                    d.title = value.to_string();
+                    d
+                }],
+            };
+            fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        };
+        write("Quartz First");
+        let cache = SnapshotCache::new(path.clone());
+        let first = cache.current().unwrap();
+        let cached = cache.current().unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &cached),
+            "unchanged file must reuse cache"
+        );
+        assert_eq!(
+            first.documents["asset-1"]["version-1"].title,
+            "quartz first"
+        );
+        write("Quartz Second");
+        let second = cache.current().unwrap();
+        assert_eq!(
+            second.documents["asset-1"]["version-1"].title,
+            "quartz second"
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(AtomicUsize::new(0));
+        let writer_path = path.clone();
+        let writer_stop = Arc::clone(&stop);
+        let writer_written = Arc::clone(&written);
+        let writer = thread::spawn(move || {
+            let mut index = 0u64;
+            while !writer_stop.load(Ordering::SeqCst) {
+                let snapshot = SnapshotFile {
+                    schema_version: SNAPSHOT_SCHEMA_VERSION,
+                    library_id: "lib-1".to_string(),
+                    index_generation: 1,
+                    generated_at: "2026-12-24T00:00:00Z".to_string(),
+                    documents: vec![{
+                        let mut d = doc("asset-1", "version-1");
+                        d.title = format!("Quartz Gen {index}");
+                        d
+                    }],
+                };
+                let tmp_path = writer_path.with_extension(format!("tmp-{index}"));
+                fs::write(&tmp_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+                let _ = fs::rename(&tmp_path, &writer_path);
+                writer_written.store((index + 1) as usize, Ordering::SeqCst);
+                index += 1;
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while written.load(Ordering::SeqCst) < 3 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "writer did not replace snapshot"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        for _ in 0..20 {
+            let loaded = cache.current().unwrap();
+            assert!(
+                loaded.documents["asset-1"]["version-1"]
+                    .title
+                    .starts_with("quartz gen")
+            );
+        }
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+        write("Quartz Final");
+        let final_snapshot = cache.current().unwrap();
+        assert_eq!(
+            final_snapshot.documents["asset-1"]["version-1"].title,
+            "quartz final"
+        );
     }
 }

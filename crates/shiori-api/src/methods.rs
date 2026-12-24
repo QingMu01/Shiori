@@ -6240,6 +6240,18 @@ pub struct TenantSetResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantEnsureParams {
+    pub tenant_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantEnsureResult {
+    pub tenant_id: String,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantStatsResult {
     pub library_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
