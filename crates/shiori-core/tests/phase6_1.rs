@@ -1090,6 +1090,36 @@ fn transfer_export_import_finalize_preserves_asset_and_restores_source() {
             .any(|event| event.event_type == "asset.created"
                 && event.data["transfer_id"] == json!("transfer-1"))
     );
+    let imported_event = target_events
+        .events
+        .iter()
+        .find(|event| {
+            event.event_type == "asset.created" && event.data["transfer_id"] == json!("transfer-1")
+        })
+        .expect("imported asset.created");
+    assert_eq!(imported_event.data["actor"]["adapter"], json!("admin"));
+    assert_eq!(
+        imported_event.data["actor"]["principal_id"],
+        json!("local-admin")
+    );
+    for event_type in ["collection.created", "collection.updated"] {
+        let collection_event = target_events
+            .events
+            .iter()
+            .find(|event| event.event_type == event_type)
+            .unwrap_or_else(|| panic!("missing {event_type}"));
+        assert_eq!(
+            collection_event.data["actor"]["adapter"],
+            json!("admin"),
+            "{collection_event:?}"
+        );
+        assert!(collection_event.data.get("token").is_none());
+    }
+    assert!(
+        !serde_json::to_string(imported_event)
+            .unwrap()
+            .contains("token")
+    );
     let audits = source
         .admin
         .admin_audit_read(&AuditReadParams {

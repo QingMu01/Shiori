@@ -2686,7 +2686,7 @@ fn load_worker_owner(
         principal_kind: Some("human".to_string()),
         principal_id: Some(sessions::ADMIN_PRINCIPAL_ID.to_string()),
         session_id: None,
-        adapter: None,
+        adapter: Some("admin".to_string()),
     })
 }
 

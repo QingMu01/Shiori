@@ -4241,6 +4241,22 @@ fn worker_retention_purge_auto_gc_and_open_draft_cleanup() {
         purged_get.items[0].error.as_ref().unwrap().code,
         ErrorCode::NotFound
     );
+    {
+        let db = open_db(&library);
+        let data_json: String = db
+            .query_row(
+                "SELECT data_json FROM events WHERE event_type = 'asset.purged'
+                 ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let data: Value = serde_json::from_str(&data_json).unwrap();
+        assert_eq!(data["asset_id"], json!(purged_asset.asset_id));
+        assert_eq!(data["actor"]["principal_kind"], json!("system"));
+        assert!(data["actor"]["principal_id"].is_string());
+        assert!(data.get("token").is_none());
+    }
     assert!(!blob_path(&library, &purged_asset.blob_sha256).exists());
     assert!(!tmp_residue.exists());
     assert!(!draft_preview_path.exists());
@@ -5207,6 +5223,9 @@ fn schema_v6_file_refs_migrate_to_v7_with_ordinals_and_backup() {
         .expect("drop v12 schema additions");
         db.execute_batch(
             "DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
              DELETE FROM schema_migrations WHERE version IN (7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23)",
         )
         .expect("downgrade schema marker");
@@ -5420,6 +5439,9 @@ fn downgrade_library_to_v9(library: &Path) {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
              DELETE FROM schema_migrations WHERE version IN (10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23);",
         )
         .expect("downgrade schema to v9");
@@ -5794,6 +5816,9 @@ fn schema_v13_migrates_to_v15_with_backup_preserved_rows_and_idempotent_restart(
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
              DELETE FROM schema_migrations WHERE version IN (14, 15, 16, 17, 18, 19, 20, 21, 22, 23);",
         )
         .expect("downgrade to schema v13");

@@ -26,6 +26,12 @@ pub fn event_signal_generation() -> u64 {
 }
 
 fn notify_event_inserted() {
+    notify_event_waiters();
+}
+
+/// Wakes every `events.watch` waiter without inserting an event; used by
+/// shutdown so long-poll requests leave promptly.
+pub fn notify_event_waiters() {
     let mut guard = EVENT_SIGNAL
         .0
         .lock()

@@ -200,7 +200,13 @@ pub(crate) fn handle_connection(
             FrameRead::Frame(line) => {
                 let guard = state.shutdown.enter();
                 let started = Instant::now();
-                let outcome = dispatch::handle_line_on(&state, channel, transport, &line);
+                let outcome = dispatch::handle_line_on_with_peer(
+                    &state,
+                    channel,
+                    transport,
+                    &line,
+                    Some(&|| stream.peer_closed()),
+                );
                 let write_result = send_response(&mut stream, &outcome.response);
                 log_response(channel, &outcome.response, started);
                 drop(guard);

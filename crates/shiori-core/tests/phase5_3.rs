@@ -2963,7 +2963,10 @@ fn schema_v20_to_v21_migration_backup_restore_lazy_rebuild_and_index_rebuild() {
     {
         let db = Connection::open(ws.library.join("catalog.db")).unwrap();
         db.execute_batch(
-            "DELETE FROM schema_migrations WHERE version IN (21, 22, 23);
+            "DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
+             DELETE FROM schema_migrations WHERE version IN (21, 22, 23);
              UPDATE asset_classes
              SET support_status = 'reserved',
                  description = 'Reserved for 3D, Spine and Live2D model packages (phase 5.3).'

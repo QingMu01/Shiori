@@ -1665,6 +1665,26 @@ fn collections_membership_revisions_filters_and_keyset_paging() {
         )
         .unwrap();
     assert!(updated_events >= 1);
+    let mut event_statement = db
+        .prepare("SELECT data_json FROM events WHERE event_type = 'collection.updated'")
+        .unwrap();
+    let event_rows: Vec<String> = event_statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    for row in event_rows {
+        let data: Value = serde_json::from_str(&row).unwrap();
+        assert!(
+            data["actor"]["principal_id"].is_string(),
+            "collection.updated event missing actor: {data}"
+        );
+        assert!(
+            data["actor"]["adapter"].is_string(),
+            "collection.updated event missing adapter: {data}"
+        );
+        assert!(data.get("token").is_none());
+    }
 
     // Filters, facets and keyset paging use the same normalized data.
     // Give asset 4 a collection too so collection filters have two members.
@@ -2714,6 +2734,9 @@ fn schema_v10_migrates_to_v11_with_default_policies_and_backup() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
              DELETE FROM schema_migrations WHERE version IN (11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23);",
         )
         .expect("downgrade schema to v10");
@@ -3250,6 +3273,9 @@ fn schema_v12_migrates_to_v13_with_tag_ownership_backfill() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
              DELETE FROM schema_migrations WHERE version IN (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23);",
         )
         .expect("downgrade schema to v12");

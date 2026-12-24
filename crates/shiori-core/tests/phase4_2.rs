@@ -4072,6 +4072,9 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
              DELETE FROM schema_migrations WHERE version IN (16, 17, 18, 19, 20, 21, 22, 23);",
         )
         .expect("downgrade catalog to v15");

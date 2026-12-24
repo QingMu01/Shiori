@@ -816,6 +816,9 @@ fn schema_v15_new_library_and_v14_migration() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
              DELETE FROM schema_migrations WHERE version IN (15, 16, 17, 18, 19, 20, 21, 22, 23);",
         )
         .expect("downgrade to v14");

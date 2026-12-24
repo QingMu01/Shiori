@@ -13,6 +13,8 @@ export interface CursorState {
   generation: number;
   gapCount: number;
   pages: number;
+  /** Last observed stream epoch; a change means the event stream was reset. */
+  streamEpoch?: number;
 }
 
 /** Which read models the delivered events may have changed. */
@@ -128,19 +130,36 @@ export function addSupplementalImpact(target: SupplementalImpact, addition: Supp
  * which is the same situation for every cached read model.
  */
 export function applyEventPage(state: CursorState, page: EventsReadResult): CursorStep {
-  const events = [...page.events].sort((a, b) => a.seq - b.seq);
   const reset = page.latest_seq < state.afterSeq;
-  const gap = page.gap || reset;
+  // A changed epoch (e.g. after restore) resets the stream even when sequence
+  // numbers continue, so cached read models must reload.
+  const epochChanged =
+    page.stream_epoch !== undefined &&
+    state.streamEpoch !== undefined &&
+    page.stream_epoch !== state.streamEpoch;
+  const seen = new Set<number>();
+  const events = [...page.events]
+    .sort((a, b) => a.seq - b.seq)
+    .filter((event) => {
+      // Reconnected clients may see rows at or before their cursor again.
+      if (!reset && event.seq <= state.afterSeq) return false;
+      if (seen.has(event.seq)) return false;
+      seen.add(event.seq);
+      return true;
+    });
+  const gap = page.gap || reset || epochChanged;
   const lastSeq = events.length > 0 ? events[events.length - 1].seq : state.afterSeq;
   const afterSeq = reset ? Math.max(0, page.latest_seq) : Math.max(state.afterSeq, page.next_seq, lastSeq);
   const stalled = page.has_more && !gap && afterSeq <= state.afterSeq;
+  const nextState: CursorState = {
+    afterSeq,
+    generation: state.generation + (gap ? 1 : 0),
+    gapCount: state.gapCount + (gap ? 1 : 0),
+    pages: state.pages + 1,
+  };
+  if (page.stream_epoch !== undefined) nextState.streamEpoch = page.stream_epoch;
   return {
-    state: {
-      afterSeq,
-      generation: state.generation + (gap ? 1 : 0),
-      gapCount: state.gapCount + (gap ? 1 : 0),
-      pages: state.pages + 1,
-    },
+    state: nextState,
     events,
     gap,
     stalled,

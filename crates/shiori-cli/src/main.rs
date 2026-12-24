@@ -32,44 +32,48 @@ use shiori_api::{
     CandidatesGetParams, CandidatesListParams, CandidatesPreviewParams, CandidatesPreviewResult,
     CandidatesUpdateMetadataParams, CandidatesUpdateParams, CapabilityTier, ClientError,
     CollectionOperation, CollectionOperationKind, CollectionsListParams, CollectionsListResult,
-    CollectionsUpdateParams, CollectionsUpdateResult, ContentAuditionParams, ContentAuditionResult,
-    ContentCapabilityView, ContentFormatsResult, ContentInspectParams, ContentInspectResult,
-    ContentModelSummary, ContentModelTextureView, ContentParseState, ContentPreviewKind,
-    ContentPreviewParams, ContentPreviewResult, ContentPreviewState, ContentProfileView,
-    ContentReadParams, ContentReadUnitParams, ContentReadUnitResult, ContentTimedTimeline,
-    ContentToolView, ContentUnitView, ContentUnitsPage, ContentUnitsParams,
+    CollectionsUpdateParams, CollectionsUpdateResult, ConflictDecisionKind,
+    ConflictDecisionListParams, ConflictDecisionListResult, ContentAuditionParams,
+    ContentAuditionResult, ContentCapabilityView, ContentFormatsResult, ContentInspectParams,
+    ContentInspectResult, ContentModelSummary, ContentModelTextureView, ContentParseState,
+    ContentPreviewKind, ContentPreviewParams, ContentPreviewResult, ContentPreviewState,
+    ContentProfileView, ContentReadParams, ContentReadUnitParams, ContentReadUnitResult,
+    ContentTimedTimeline, ContentToolView, ContentUnitView, ContentUnitsPage, ContentUnitsParams,
     ControlledTermSetParams, CreateUploadSessionParams, DeliveriesGetParams, DeliveriesListParams,
     DeliveryStatus, DeliverySummary, DeliveryView, DetectFrameStructureParams,
-    DetectFrameStructureResult, DiagnoseJobsParams, ExportSubmitResult, FieldPolicyMode,
-    FieldPolicySetParams, FileSpec, FindSimilarGranularity, FindSimilarParams,
-    FindSimilarReference, FindSimilarResult, FrameStructureCandidateSource, FrameStructureDiff,
-    FrameStructureMode, FrameStructureSpec, FrameStructureSummary, GetAnalysisPolicyParams,
-    GetFieldPolicyParams, GetJobParams, ImportCommitParams, ImportCommitResult, ImportManifest,
-    ImportPlanParams, ImportPlanResult, ImportPreviewOptions, IndexHeadView, IssueSessionParams,
-    JobCancelResult, JobDiagnoseResult, JobKind, JobResult, JobStatus, JobView, JobsListParams,
-    JobsListResult, LifecycleBatchParams, LifecycleBatchResult, LifecycleItemRequest,
-    LifecycleItemStatus, LifecycleState, ListUploadSessionsParams, MachineSuggestions,
-    MediaIndexCheckpointView, MediaIndexJobResult, MediaIndexStatusView, MediaIndexSubmitParams,
-    MetadataUpdateMode, ModelPreviewMeta, ModelPreviewSelector, MoveAssetItem, MoveAssetItemStatus,
-    MoveAssetsParams, MoveAssetsResult, Placement, PlannedVersion, PreviewBackground, PreviewKind,
-    PreviewManifest, PreviewReadParams, PreviewReadResult, PreviewsGetParams, PreviewsModelParams,
-    PreviewsModelResult, PreviewsTimedParams, PreviewsTimedResult, PrincipalKind, PrincipalRef,
-    PurgeBatchResult, PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams, Rational,
-    RebuildIndexParams, RebuildIndexResult, RebuildIndexScope, RefreshSessionParams,
-    RemoveAnalysisProviderParams, RemoveImportRootParams, ReplaceContentParams,
-    ReplaceContentResult, RestoreResult, RestoreVersionParams, RestoreVersionResult,
-    RestoreVersionStatus, RetentionPolicy, RevertMetadataItem, RevertMetadataParams,
-    ReviewItemStatus, ReviewMetadataItem, ReviewMetadataParams, RevokeSessionParams, RightsField,
-    RightsFieldUpdate, RightsGetParams, RightsHistoryEntry, RightsSource, RightsView,
-    SaveAsSubmitResult, SearchFilters, SearchPreviewRequest, SearchServiceSetParams,
-    SearchServiceStatus, SearchServiceSyncResult, SessionListParams, SessionStatus,
-    SetAnalysisProviderParams, SetAnalysisSettingsParams, SetFrameStructureParams,
-    SetFrameStructureResult, SetFrameStructureStatus, SetRetentionPolicyParams, SetTierParams,
-    TagPromotionListParams, TagPromotionListResult, TagPromotionPolicy, TagPromotionRevertParams,
-    TagPromotionRevertResult, TagPromotionSetParams, TaskKind, TimedMatch, TimedPreviewMeta,
-    TimedToolRef, TimedTrackView, UpdateMetadataItem, UpdateMetadataParams, UpdateMetadataResult,
-    UploadCancelParams, UploadPutParams, UploadPutResult, UploadSealParams, UploadSessionInfo,
-    UploadSessionStatus, VersionOrigin, VersionView,
+    DetectFrameStructureResult, DiagnoseJobsParams, EventsWatchParams, EventsWatchResult,
+    ExportSubmitResult, FieldPolicyMode, FieldPolicySetParams, FileSpec, FindSimilarGranularity,
+    FindSimilarParams, FindSimilarReference, FindSimilarResult, FrameStructureCandidateSource,
+    FrameStructureDiff, FrameStructureMergeChoice, FrameStructureMergeParams,
+    FrameStructureMergeResult, FrameStructureMergeStatus, FrameStructureMode, FrameStructureSpec,
+    FrameStructureSummary, GetAnalysisPolicyParams, GetFieldPolicyParams, GetJobParams,
+    ImportCommitParams, ImportCommitResult, ImportManifest, ImportPlanParams, ImportPlanResult,
+    ImportPreviewOptions, IndexHeadView, IssueSessionParams, JobCancelResult, JobDiagnoseResult,
+    JobKind, JobResult, JobStatus, JobView, JobsListParams, JobsListResult, LifecycleBatchParams,
+    LifecycleBatchResult, LifecycleItemRequest, LifecycleItemStatus, LifecycleState,
+    ListUploadSessionsParams, MachineSuggestions, MediaIndexCheckpointView, MediaIndexJobResult,
+    MediaIndexStatusView, MediaIndexSubmitParams, MetadataMergeChoice, MetadataMergeParams,
+    MetadataMergeResult, MetadataMergeStatus, MetadataPatch, MetadataUpdateMode, ModelPreviewMeta,
+    ModelPreviewSelector, MoveAssetItem, MoveAssetItemStatus, MoveAssetsParams, MoveAssetsResult,
+    Placement, PlannedVersion, PreviewBackground, PreviewKind, PreviewManifest, PreviewReadParams,
+    PreviewReadResult, PreviewsGetParams, PreviewsModelParams, PreviewsModelResult,
+    PreviewsTimedParams, PreviewsTimedResult, PrincipalKind, PrincipalRef, PurgeBatchResult,
+    PurgeItemStatus, PurgeRetentionItem, PurgeRetentionParams, Rational, RebuildIndexParams,
+    RebuildIndexResult, RebuildIndexScope, RefreshSessionParams, RemoveAnalysisProviderParams,
+    RemoveImportRootParams, ReplaceContentParams, ReplaceContentResult, RestoreResult,
+    RestoreVersionParams, RestoreVersionResult, RestoreVersionStatus, RetentionPolicy,
+    RevertMetadataItem, RevertMetadataParams, ReviewItemStatus, ReviewMetadataItem,
+    ReviewMetadataParams, RevokeSessionParams, RightsField, RightsFieldUpdate, RightsGetParams,
+    RightsHistoryEntry, RightsSource, RightsView, SaveAsSubmitResult, SearchFilters,
+    SearchPreviewRequest, SearchServiceSetParams, SearchServiceStatus, SearchServiceSyncResult,
+    SessionListParams, SessionStatus, SetAnalysisProviderParams, SetAnalysisSettingsParams,
+    SetFrameStructureParams, SetFrameStructureResult, SetFrameStructureStatus,
+    SetRetentionPolicyParams, SetTierParams, TagPromotionListParams, TagPromotionListResult,
+    TagPromotionPolicy, TagPromotionRevertParams, TagPromotionRevertResult, TagPromotionSetParams,
+    TaskKind, TimedMatch, TimedPreviewMeta, TimedToolRef, TimedTrackView, UpdateMetadataItem,
+    UpdateMetadataParams, UpdateMetadataResult, UploadCancelParams, UploadPutParams,
+    UploadPutResult, UploadSealParams, UploadSessionInfo, UploadSessionStatus, VersionOrigin,
+    VersionView,
 };
 use shiori_hub::{
     Hub, HubSearchParams, LibraryFailoverParams, LibraryTransportOptions, TenantQuota,
@@ -261,6 +265,16 @@ enum Commands {
     Audit {
         #[command(subcommand)]
         command: AuditCommands,
+    },
+    /// Watch library events using long polling
+    Events {
+        #[command(subcommand)]
+        command: EventsCommands,
+    },
+    /// Inspect recorded conflict decisions (admin channel)
+    ConflictDecisions {
+        #[command(subcommand)]
+        command: ConflictDecisionCommands,
     },
     /// Submit and inspect controlled exports and deliveries
     Export {
@@ -770,6 +784,44 @@ enum AuditCommands {
         command: Option<String>,
         #[arg(long, value_name = "ok|error")]
         result: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum EventsCommands {
+    /// Wait for events after a cursor, returning immediately when visible events exist
+    Watch {
+        /// Return events with seq greater than this cursor (default 0)
+        #[arg(long)]
+        after_seq: Option<u64>,
+        /// Maximum number of events to return (1-500, default 100)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Maximum wait in milliseconds (0-30000, default 5000; 0 returns immediately)
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        /// Keep watching and print each page as it arrives (Ctrl-C to stop)
+        #[arg(long)]
+        follow: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConflictDecisionCommands {
+    /// List conflict decisions, newest first (admin channel only)
+    List {
+        /// Restrict to one asset ID
+        #[arg(long)]
+        asset_id: Option<String>,
+        /// Restrict to one kind: metadata or frame_structure
+        #[arg(long, value_name = "metadata|frame_structure")]
+        kind: Option<String>,
+        /// Maximum decisions to return (1-200, default 50)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Opaque cursor from the previous page (last decision_id)
+        #[arg(long)]
+        cursor: Option<String>,
     },
 }
 
@@ -1439,6 +1491,56 @@ enum AssetCommands {
         delivery_item_index: Option<u32>,
         #[arg(long)]
         wait: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Three-way merge metadata on top of a base revision
+    ///
+    /// Exits 0 with status=needs_resolution when conflicts remain unresolved;
+    /// inspect `conflicts` in JSON output or the printed conflict lines.
+    MergeMetadata {
+        #[arg(long)]
+        asset_id: String,
+        /// Baseline metadata revision the caller edited from (1..=current)
+        #[arg(long)]
+        base_revision: u64,
+        /// Current metadata revision the caller last read
+        #[arg(long)]
+        expected_revision: u64,
+        /// Metadata patch as a JSON object, or a path to a JSON file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        patch: String,
+        /// Conflict choices as a JSON array, or a path to a JSON file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        choices: Option<String>,
+        /// Validate without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Bound approval id for restricted fields
+        #[arg(long)]
+        approval_id: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Merge playback/frame structure from a historical baseline into a new version
+    MergeFrameStructure {
+        #[arg(long)]
+        asset_id: String,
+        /// Historical version ID the caller edited from
+        #[arg(long)]
+        base_version_id: String,
+        /// Current version ID the caller last read
+        #[arg(long)]
+        expected_version_id: String,
+        /// Frame structure JSON, or a path to a JSON file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        frame_structure: String,
+        /// Optional decision records as a JSON array, or a path to a JSON file
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        choices: Option<String>,
+        /// Validate without writing
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         idempotency_key: Option<String>,
     },
@@ -2311,6 +2413,10 @@ fn run(cli: Cli, runtime_dir: PathBuf, hub_dir: PathBuf) -> Result<(), CliError>
             cmd_controlled_terms(&runtime_dir, cli.json, command)
         }
         Commands::Audit { command } => cmd_audit(&runtime_dir, cli.json, command),
+        Commands::Events { command } => cmd_events(&runtime_dir, cli.json, command),
+        Commands::ConflictDecisions { command } => {
+            cmd_conflict_decisions(&runtime_dir, cli.json, command)
+        }
         Commands::Export { command } => cmd_export(&runtime_dir, cli.json, command),
         Commands::Approval { command } => cmd_approval(&runtime_dir, cli.json, command),
         Commands::Backup { command } => cmd_backup(&runtime_dir, cli.json, command),
@@ -7978,6 +8084,274 @@ fn cmd_audit(
     Ok(())
 }
 
+fn events_watch_human(result: &EventsWatchResult, epoch_change: Option<(u64, u64)>) {
+    if let Some((previous, current)) = epoch_change {
+        println!("stream_epoch_changed={previous}->{current}");
+    }
+    for event in &result.events {
+        println!(
+            "seq={} at={} event_type={} data={}",
+            event.seq, event.at, event.event_type, event.data
+        );
+    }
+    println!(
+        "events={} next_seq={} latest_seq={} oldest_available_seq={} stream_epoch={} has_more={} gap={} timed_out={}",
+        result.events.len(),
+        result.next_seq,
+        result.latest_seq,
+        result.oldest_available_seq,
+        result.stream_epoch,
+        result.has_more,
+        result.gap,
+        result.timed_out
+    );
+}
+
+fn cmd_events(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: EventsCommands,
+) -> Result<(), CliError> {
+    let EventsCommands::Watch {
+        after_seq,
+        limit,
+        timeout_ms,
+        follow,
+    } = command;
+    let mut client = admin_client(runtime_dir)?;
+    let mut cursor = after_seq.unwrap_or(0);
+    let mut seen_epoch: Option<u64> = None;
+    loop {
+        let result = client
+            .events_watch(&EventsWatchParams {
+                after_seq: Some(cursor),
+                limit,
+                timeout_ms,
+            })
+            .map_err(|error| CliError::new(client_error_message(error)))?;
+        let epoch_change = seen_epoch
+            .filter(|previous| *previous != result.stream_epoch)
+            .map(|previous| (previous, result.stream_epoch));
+        seen_epoch = Some(result.stream_epoch);
+        if json_output {
+            let value = serde_json::to_value(&result)
+                .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+            print_json(&value)?;
+        } else {
+            events_watch_human(&result, epoch_change);
+        }
+        if result.next_seq > cursor {
+            cursor = result.next_seq;
+        }
+        if !follow {
+            break;
+        }
+        // A zero timeout cannot block; avoid spinning while following.
+        if timeout_ms == Some(0) && result.events.is_empty() {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_conflict_decisions(
+    runtime_dir: &Path,
+    json_output: bool,
+    command: ConflictDecisionCommands,
+) -> Result<(), CliError> {
+    let ConflictDecisionCommands::List {
+        asset_id,
+        kind,
+        limit,
+        cursor,
+    } = command;
+    let kind = match kind.as_deref() {
+        None => None,
+        Some("metadata") => Some(ConflictDecisionKind::Metadata),
+        Some("frame_structure") => Some(ConflictDecisionKind::FrameStructure),
+        Some(other) => {
+            return Err(CliError::with_code(
+                format!("invalid kind `{other}` (expected metadata or frame_structure)"),
+                2,
+            ));
+        }
+    };
+    let mut client = admin_client(runtime_dir)?;
+    let result: ConflictDecisionListResult = client
+        .admin_conflict_decisions_list(&ConflictDecisionListParams {
+            asset_id,
+            kind,
+            limit,
+            cursor,
+        })
+        .map_err(|error| CliError::new(client_error_message(error)))?;
+    if json_output {
+        let value = serde_json::to_value(&result)
+            .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+        print_json(&value)?;
+    } else if result.decisions.is_empty() {
+        println!("No conflict decisions");
+    } else {
+        for decision in &result.decisions {
+            let actor = decision.actor.to_string();
+            let choices = Value::Array(decision.choices.clone()).to_string();
+            let detail = decision.detail.to_string();
+            println!(
+                "decision_id={} kind={} asset_id={} base_ref={} expected_ref={} result_ref={} created_at={} actor={} choices={} detail={}",
+                decision.decision_id,
+                decision.kind.as_str(),
+                decision.asset_id,
+                decision.base_ref,
+                decision.expected_ref,
+                decision.result_ref.as_deref().unwrap_or("-"),
+                decision.created_at,
+                actor,
+                choices,
+                detail
+            );
+        }
+        println!(
+            "has_more={} decisions={}",
+            result.has_more,
+            result.decisions.len()
+        );
+        if let Some(next_cursor) = &result.next_cursor {
+            println!("next_cursor={next_cursor}");
+        }
+    }
+    Ok(())
+}
+
+fn parse_metadata_merge_choices(raw: &str) -> Result<Vec<MetadataMergeChoice>, CliError> {
+    load_items_value(raw, "choices", "choices")?
+        .into_iter()
+        .map(|value| {
+            serde_json::from_value::<MetadataMergeChoice>(value)
+                .map_err(|error| CliError::new(format!("invalid metadata merge choice: {error}")))
+        })
+        .collect()
+}
+
+fn parse_frame_structure_merge_choices(
+    raw: &str,
+) -> Result<Vec<FrameStructureMergeChoice>, CliError> {
+    load_items_value(raw, "choices", "choices")?
+        .into_iter()
+        .map(|value| {
+            serde_json::from_value::<FrameStructureMergeChoice>(value).map_err(|error| {
+                CliError::new(format!("invalid frame structure merge choice: {error}"))
+            })
+        })
+        .collect()
+}
+
+fn metadata_merge_status_name(status: MetadataMergeStatus) -> &'static str {
+    match status {
+        MetadataMergeStatus::Merged => "merged",
+        MetadataMergeStatus::WouldMerge => "would_merge",
+        MetadataMergeStatus::NoChanges => "no_changes",
+        MetadataMergeStatus::WouldNoChanges => "would_no_changes",
+        MetadataMergeStatus::NeedsResolution => "needs_resolution",
+    }
+}
+
+fn print_metadata_merge_human(result: &MetadataMergeResult) {
+    println!("Status: {}", metadata_merge_status_name(result.status));
+    println!("Asset: {}", result.asset_id);
+    println!("Base revision: {}", result.base_revision);
+    println!("Expected revision: {}", result.expected_revision);
+    println!("Dry run: {}", result.dry_run);
+    if let Some(revision) = result.revision {
+        println!("Revision: {revision}");
+    }
+    if result.applied_fields.is_empty() {
+        println!("Applied fields: none");
+    } else {
+        println!("Applied fields: {}", result.applied_fields.join(","));
+    }
+    if result.decisions.is_empty() {
+        println!("Decisions: none");
+    } else {
+        println!("Decisions: {}", result.decisions.len());
+        for decision in &result.decisions {
+            let chosen = decision
+                .chosen_value
+                .as_ref()
+                .map(Value::to_string)
+                .unwrap_or_else(|| "-".to_string());
+            println!(
+                "  field={} decision={} chosen_value={chosen}",
+                decision.field,
+                decision.decision.as_str()
+            );
+        }
+    }
+    if result.conflicts.is_empty() {
+        println!("Conflicts: none");
+    } else {
+        println!("Conflicts: {}", result.conflicts.len());
+        for conflict in &result.conflicts {
+            println!(
+                "  field={} base={} local={} current={}",
+                conflict.field, conflict.base, conflict.local, conflict.current
+            );
+        }
+    }
+    if let Some(metadata) = &result.metadata {
+        println!("Metadata revision: {}", metadata.revision);
+        if let Ok(Value::Object(fields)) = serde_json::to_value(&metadata.fields) {
+            for (key, value) in fields {
+                println!("  {key}: {value}");
+            }
+        }
+    }
+}
+
+fn frame_structure_merge_status_name(status: FrameStructureMergeStatus) -> &'static str {
+    match status {
+        FrameStructureMergeStatus::Merged => "merged",
+        FrameStructureMergeStatus::WouldMerge => "would_merge",
+        FrameStructureMergeStatus::NoChanges => "no_changes",
+        FrameStructureMergeStatus::WouldNoChanges => "would_no_changes",
+    }
+}
+
+fn print_frame_structure_merge_human(result: &FrameStructureMergeResult) {
+    println!(
+        "Status: {}",
+        frame_structure_merge_status_name(result.status)
+    );
+    println!("Asset: {}", result.asset_id);
+    println!("Base version: {}", result.base_version_id);
+    println!("Expected version: {}", result.expected_version_id);
+    println!("Dry run: {}", result.dry_run);
+    if let Some(version_id) = &result.version_id {
+        println!("Version: {version_id}");
+    }
+    if let Some(version_number) = result.version_number {
+        println!("Version number: {version_number}");
+    }
+    if let Some(summary) = &result.summary {
+        println!("Summary: {}", frame_structure_summary_text(summary));
+    }
+    if let Some(diff) = &result.diff {
+        println!("Diff: {}", frame_structure_diff_text(diff));
+    }
+    println!("Decisions: {}", result.decisions.len());
+    for decision in &result.decisions {
+        let field = decision.field.as_deref().unwrap_or("-");
+        let value = decision
+            .value
+            .as_ref()
+            .map(Value::to_string)
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "  field={field} decision={} value={value}",
+            decision.decision.as_str()
+        );
+    }
+}
+
 fn parse_job_status(text: &str) -> Result<JobStatus, CliError> {
     match text {
         "queued" => Ok(JobStatus::Queued),
@@ -8899,6 +9273,79 @@ fn cmd_asset(
             }
             if let Some(message) = failure {
                 return Err(CliError::new(message));
+            }
+        }
+        AssetCommands::MergeMetadata {
+            asset_id,
+            base_revision,
+            expected_revision,
+            patch,
+            choices,
+            dry_run,
+            approval_id,
+            idempotency_key,
+        } => {
+            let patch_value = load_json_or_file(&patch, "patch")?;
+            if !patch_value.is_object() {
+                return Err(CliError::with_code("--patch must be a JSON object", 2));
+            }
+            let patch = serde_json::from_value::<MetadataPatch>(patch_value)
+                .map_err(|error| CliError::new(format!("invalid metadata patch: {error}")))?;
+            let choices = choices
+                .as_deref()
+                .map(parse_metadata_merge_choices)
+                .transpose()?;
+            let params = MetadataMergeParams {
+                asset_id,
+                base_revision,
+                expected_revision,
+                patch,
+                choices,
+                approval_id,
+                dry_run: dry_run.then_some(true),
+            };
+            let result = client
+                .assets_merge_metadata(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_metadata_merge_human(&result);
+            }
+        }
+        AssetCommands::MergeFrameStructure {
+            asset_id,
+            base_version_id,
+            expected_version_id,
+            frame_structure,
+            choices,
+            dry_run,
+            idempotency_key,
+        } => {
+            let frame_structure = parse_frame_structure_arg(&frame_structure)?;
+            let choices = choices
+                .as_deref()
+                .map(parse_frame_structure_merge_choices)
+                .transpose()?;
+            let params = FrameStructureMergeParams {
+                asset_id,
+                base_version_id,
+                expected_version_id,
+                frame_structure,
+                choices,
+                dry_run: dry_run.then_some(true),
+            };
+            let result = client
+                .assets_merge_frame_structure(&params, idempotency_key.as_deref())
+                .map_err(|error| CliError::new(client_error_message(error)))?;
+            if json_output {
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
+                print_json(&value)?;
+            } else {
+                print_frame_structure_merge_human(&result);
             }
         }
         AssetCommands::Detect {

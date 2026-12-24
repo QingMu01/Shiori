@@ -742,6 +742,9 @@ fn downgrade_to_v18(library: &Path) {
          SET support_status = 'reserved', description = 'Reserved for video and audio assets (phase 5.2).'
          WHERE class_id = 'timed_media';
          DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+         DROP TABLE IF EXISTS transfer_receipts;
+         DROP TABLE IF EXISTS conflict_decisions;
+         DELETE FROM settings WHERE key = 'event_stream_epoch';
          DELETE FROM schema_migrations WHERE version IN (19, 20, 21, 22, 23);",
     )
     .expect("downgrade to v18");

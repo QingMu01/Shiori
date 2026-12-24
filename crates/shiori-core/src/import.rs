@@ -628,7 +628,7 @@ impl DraftOwnerInfo {
                 principal_id: actor
                     .principal_id
                     .unwrap_or_else(|| "local-admin".to_string()),
-                adapter: None,
+                adapter: Some("admin".to_string()),
             },
             AuthContext::Session(row) => Self {
                 owner_kind: "session".to_string(),

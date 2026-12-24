@@ -824,6 +824,15 @@ pub(crate) fn purge_expired_with(
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
         db::map_db("purge select", rows)?
     };
+    let purge_actor = match auth {
+        Some(auth) => auth.event_actor(),
+        None => serde_json::json!({
+            "principal_kind": "system",
+            "principal_id": "retention-policy",
+            "session_id": Value::Null,
+            "adapter": Value::Null,
+        }),
+    };
     for asset_id in &expired {
         db::map_db(
             "asset purge update",
@@ -881,7 +890,7 @@ pub(crate) fn purge_expired_with(
             &tx,
             "asset.purged",
             now_text,
-            &serde_json::json!({ "asset_id": asset_id }),
+            &serde_json::json!({ "asset_id": asset_id, "actor": purge_actor }),
         )
         .map_err(|error| db::internal_error("event insert", error))?;
     }

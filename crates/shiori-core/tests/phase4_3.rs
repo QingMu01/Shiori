@@ -523,6 +523,9 @@ fn schema_v16_to_v17_migration_seeds_rights_and_new_assets_are_seeded() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
              DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 20, 21, 22, 23);",
         )
         .expect("downgrade to v16");
@@ -4304,6 +4307,8 @@ fn access_events_filter_source_references_and_invalidated_fields() {
         .expect("saved asset.created visible");
     assert!(created.data.get("source_asset_id").is_none());
     assert!(created.data.get("source_version_id").is_none());
+    assert_eq!(created.data["actor"]["adapter"], json!("admin"));
+    assert_eq!(created.data["actor"]["principal_id"], json!("local-admin"));
     assert!(!serde_json::to_string(created).unwrap().contains(&source));
 
     let invalidated = reader_events

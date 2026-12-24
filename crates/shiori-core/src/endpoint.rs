@@ -203,6 +203,48 @@ impl Stream {
     }
 }
 
+impl Stream {
+    /// Non-blocking peer liveness probe used by long-poll requests so a
+    /// disconnected client does not keep a server thread and request alive.
+    #[cfg(unix)]
+    pub fn peer_closed(&self) -> bool {
+        use std::os::unix::io::AsRawFd;
+        let fd = match self {
+            Stream::Local(stream) => stream.raw_fd(),
+            Stream::Tcp(stream) => stream.as_raw_fd(),
+        };
+        let mut byte = 0u8;
+        // SAFETY: `fd` is owned by the stream for the duration of this call and
+        // the one-byte buffer lives across the non-blocking peek.
+        let read = unsafe {
+            libc::recv(
+                fd,
+                &mut byte as *mut u8 as *mut libc::c_void,
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if read == 0 {
+            return true;
+        }
+        if read < 0 {
+            let error = io::Error::last_os_error();
+            return matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+            );
+        }
+        false
+    }
+
+    #[cfg(not(unix))]
+    pub fn peer_closed(&self) -> bool {
+        false
+    }
+}
+
 impl io::Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
@@ -328,6 +370,11 @@ mod imp {
     }
 
     impl Stream {
+        pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
+            use std::os::unix::io::AsRawFd;
+            self.inner.as_raw_fd()
+        }
+
         pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
             self.inner.set_read_timeout(timeout)
         }

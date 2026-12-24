@@ -219,6 +219,13 @@ export interface EventsReadResult {
   oldest_available_seq: number;
   has_more: boolean;
   gap: boolean;
+  /** Stream epoch; Core bumps it on restore so clients re-read their views. */
+  stream_epoch?: number;
+}
+
+export interface EventsWatchResult extends EventsReadResult {
+  stream_epoch: number;
+  timed_out: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -512,6 +519,56 @@ export interface UpdateMetadataParams {
   dry_run?: boolean;
   atomic?: boolean;
   items: UpdateMetadataItem[];
+}
+
+export type MergeDecision = "local" | "current" | "manual";
+
+export interface MetadataMergeChoice {
+  field: string;
+  decision: MergeDecision;
+  value?: JsonValue;
+}
+
+export interface MetadataMergeParams {
+  asset_id: string;
+  base_revision: number;
+  expected_revision: number;
+  patch: MetadataPatch;
+  choices?: MetadataMergeChoice[];
+  dry_run?: boolean;
+}
+
+export interface MetadataMergeConflict {
+  field: string;
+  base: JsonValue;
+  local: JsonValue;
+  current: JsonValue;
+}
+
+export interface MetadataMergeDecision {
+  field: string;
+  decision: MergeDecision;
+  chosen_value?: JsonValue;
+}
+
+export type MetadataMergeStatus =
+  | "merged"
+  | "would_merge"
+  | "no_changes"
+  | "would_no_changes"
+  | "needs_resolution";
+
+export interface MetadataMergeResult {
+  asset_id: string;
+  base_revision: number;
+  expected_revision: number;
+  dry_run: boolean;
+  status: MetadataMergeStatus;
+  conflicts: MetadataMergeConflict[];
+  applied_fields: string[];
+  decisions: MetadataMergeDecision[];
+  revision?: number;
+  metadata?: MetadataView;
 }
 
 export interface RevertMetadataParams {
@@ -937,6 +994,42 @@ export interface SetFrameStructureParams {
   expected_version: string;
   frame_structure: FrameStructureSpec;
   dry_run?: boolean;
+}
+
+export interface FrameStructureMergeChoice {
+  field?: string;
+  decision?: MergeDecision;
+  value?: JsonValue;
+}
+
+export interface FrameStructureMergeParams {
+  asset_id: string;
+  base_version_id: string;
+  expected_version_id: string;
+  frame_structure: FrameStructureSpec;
+  choices?: FrameStructureMergeChoice[];
+  dry_run?: boolean;
+}
+
+export interface FrameStructureMergeDecision {
+  field?: string;
+  decision: MergeDecision;
+  value?: JsonValue;
+}
+
+export type FrameStructureMergeStatus = "merged" | "would_merge" | "no_changes" | "would_no_changes";
+
+export interface FrameStructureMergeResult {
+  asset_id: string;
+  base_version_id: string;
+  expected_version_id: string;
+  dry_run: boolean;
+  status: FrameStructureMergeStatus;
+  version_id?: string;
+  version_number?: number;
+  summary?: FrameStructureSummary;
+  diff?: FrameStructureDiff;
+  decisions: FrameStructureMergeDecision[];
 }
 
 export interface SetFrameStructureResult {
@@ -1944,4 +2037,36 @@ export interface McpHttpEndpoint {
   url: string;
   token: string;
   pid: number;
+}
+
+// ---------------------------------------------------------------------------
+// Conflict decisions (contract §8.70)
+// ---------------------------------------------------------------------------
+
+export type ConflictDecisionKind = "metadata" | "frame_structure";
+
+export interface ConflictDecisionView {
+  decision_id: string;
+  asset_id: string;
+  kind: ConflictDecisionKind;
+  base_ref: string;
+  expected_ref: string;
+  result_ref?: string;
+  choices: JsonObject[];
+  actor: JsonObject;
+  created_at: string;
+  detail: JsonObject;
+}
+
+export interface ConflictDecisionListParams {
+  asset_id?: string;
+  kind?: ConflictDecisionKind;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface ConflictDecisionListResult {
+  decisions: ConflictDecisionView[];
+  has_more: boolean;
+  next_cursor?: string;
 }

@@ -6381,6 +6381,8 @@ pub struct MetadataMergeParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choices: Option<Vec<MetadataMergeChoice>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
 }
 

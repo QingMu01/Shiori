@@ -1936,6 +1936,9 @@ fn downgrade_to_v13(library: &Path) {
              CREATE INDEX IF NOT EXISTS idx_assets_lifecycle ON assets(lifecycle, purge_after_epoch);
              CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
              DROP TABLE IF EXISTS asset_classes;
+             DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
              ALTER TABLE version_file_refs DROP COLUMN relative_path;
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
@@ -2220,6 +2223,27 @@ fn schema_v13_to_v15_migration_failure_rolls_back_and_retry_succeeds() {
     let (proc2, mut admin) = CoreProc::start_env(&library, &runtime, &log, &[]);
     let info = admin.server_info().expect("info");
     assert_eq!(info.library_schema_version, 23);
+    {
+        let db = Connection::open(library.join("catalog.db")).unwrap();
+        for table in ["transfer_receipts", "conflict_decisions"] {
+            let present: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(present, 1, "{table} was not recreated by migration");
+        }
+        let epoch: String = db
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'event_stream_epoch'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(epoch, "0");
+    }
     let backups: Vec<String> = fs::read_dir(library.join("backups"))
         .expect("backups")
         .flatten()

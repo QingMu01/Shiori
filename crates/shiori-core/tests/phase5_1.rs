@@ -2378,6 +2378,9 @@ fn schema_v18_migration_backup_restore_and_content_rebuild() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
              DELETE FROM schema_migrations WHERE version IN (18, 19, 20, 21, 22, 23);
              INSERT INTO approvals(
                 approval_id, action, requester_kind, requester_principal_id, params_json,

@@ -1222,6 +1222,7 @@ fn process_members(
                     "revision": next_revision,
                     "added": added,
                     "removed": removed,
+                    "actor": auth.event_actor(),
                 }),
             )
             .map_err(|error| db::internal_error("event insert", error))?;

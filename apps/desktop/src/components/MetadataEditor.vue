@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from "vue";
+import { computed, reactive, ref, shallowRef, watch } from "vue";
 
 import Badge from "./Badge.vue";
 import ErrorNotice from "./ErrorNotice.vue";
@@ -11,12 +11,24 @@ import {
   WRITABLE_RELATION_KINDS,
   type MetadataDraft,
 } from "../core/metadata.ts";
+import {
+  buildMergeChoices,
+  conflictValueText,
+  initialConflictDecisions,
+  type ConflictDecisionDraft,
+} from "../core/metadataMerge.ts";
 import { FIELD_LABELS, RELATION_LABELS, UPDATE_STATUS_LABELS, label } from "../core/labels.ts";
 import { makeError, newIdempotencyKey, normalizeError } from "../core/transport.ts";
 import type {
   ApiError,
   AssetView,
   JsonObject,
+  MergeDecision,
+  MetadataFields,
+  MetadataMergeChoice,
+  MetadataMergeConflict,
+  MetadataMergeParams,
+  MetadataMergeResult,
   MetadataPatch,
   UpdateMetadataItemResult,
   WritableRelationKind,
@@ -35,6 +47,9 @@ const draft = reactive<MetadataDraft>(draftFromAsset(props.asset));
 // a concurrent writer cannot be overwritten silently.
 const baseRevision = ref(props.asset.metadata_revision);
 const baseVersionId = ref(props.asset.current_version_id);
+// Fields as of `baseRevision`; patches and three-way merges are relative to this
+// snapshot, not to whatever `props.asset` was reloaded to in the meantime.
+const baseFields = ref<MetadataFields>(cloneFields(props.asset.metadata.fields));
 const mode = ref<"merge" | "fill_missing">("merge");
 const checkVersion = ref(true);
 const plan = ref<UpdateMetadataItemResult | null>(null);
@@ -48,8 +63,28 @@ const idempotencyKey = ref("");
 const busy = ref(false);
 const newRelationKind = ref<WritableRelationKind>("references");
 const newRelationId = ref("");
+const mergeConflicts = shallowRef<MetadataMergeConflict[]>([]);
+const mergeDrafts = reactive<Record<string, ConflictDecisionDraft>>({});
+const mergePreview = shallowRef<MetadataMergeResult | null>(null);
+const mergePreviewSignature = ref<string | null>(null);
+const mergeBusy = ref(false);
+const mergeError = ref<ApiError | null>(null);
+const mergeManualError = ref<string | null>(null);
 
-const patch = computed<MetadataPatch>(() => buildPatch(draft, props.asset.metadata.fields));
+function cloneFields(fields: MetadataFields): MetadataFields {
+  return JSON.parse(JSON.stringify(fields)) as MetadataFields;
+}
+
+function resetMergeState(): void {
+  mergeConflicts.value = [];
+  for (const key of Object.keys(mergeDrafts)) delete mergeDrafts[key];
+  mergePreview.value = null;
+  mergePreviewSignature.value = null;
+  mergeError.value = null;
+  mergeManualError.value = null;
+}
+
+const patch = computed<MetadataPatch>(() => buildPatch(draft, baseFields.value));
 const patchEmpty = computed(() => isPatchEmpty(patch.value));
 const editableRelations = computed(() => draft.relations.filter((relation) => relation.kind !== "derived_from"));
 const readOnlyRelations = computed(() => draft.relations.filter((relation) => relation.kind === "derived_from"));
@@ -61,10 +96,12 @@ watch(
     Object.assign(draft, draftFromAsset(props.asset));
     baseRevision.value = props.asset.metadata_revision;
     baseVersionId.value = props.asset.current_version_id;
+    baseFields.value = cloneFields(props.asset.metadata.fields);
     plan.value = null;
     outcome.value = null;
     itemError.value = null;
     staleBase.value = false;
+    resetMergeState();
   },
 );
 
@@ -80,11 +117,13 @@ watch(
       rebasePending.value = false;
       baseRevision.value = current.metadata_revision;
       baseVersionId.value = current.current_version_id;
+      baseFields.value = cloneFields(current.metadata.fields);
       plan.value = null;
       plannedPatch.value = null;
       outcome.value = null;
       itemError.value = null;
       staleBase.value = false;
+      resetMergeState();
       return;
     }
     // The asset moved underneath an open edit. Keep the old precondition so
@@ -106,11 +145,13 @@ function startEditing(): void {
   Object.assign(draft, draftFromAsset(props.asset));
   baseRevision.value = props.asset.metadata_revision;
   baseVersionId.value = props.asset.current_version_id;
+  baseFields.value = cloneFields(props.asset.metadata.fields);
   mode.value = "merge";
   plan.value = null;
   outcome.value = null;
   itemError.value = null;
   staleBase.value = false;
+  resetMergeState();
   editing.value = true;
 }
 
@@ -119,6 +160,7 @@ function cancelEditing(): void {
   plan.value = null;
   outcome.value = null;
   itemError.value = null;
+  resetMergeState();
 }
 
 /** One `assets.update_metadata` item; `merge` is the contract default and is left out. */
@@ -204,6 +246,161 @@ const currentValues = computed(() => {
   }
   return { revision: typeof record.metadata_revision === "number" ? record.metadata_revision : undefined, values };
 });
+
+/** Revision Core reported with the stale_revision error, or the latest prop. */
+function staleCurrentRevision(): number {
+  const current = itemError.value?.details.current;
+  if (typeof current === "object" && current !== null) {
+    const record = current as JsonObject;
+    if (typeof record.metadata_revision === "number") return record.metadata_revision;
+  }
+  return props.asset.metadata_revision;
+}
+
+function mergeSignature(): string {
+  return JSON.stringify({ patch: patch.value, drafts: mergeDrafts });
+}
+
+function mergeChoicesOrError(): { ok: true; choices: MetadataMergeChoice[] } | { ok: false } {
+  const built = buildMergeChoices(mergeConflicts.value, mergeDrafts);
+  if (!built.ok) {
+    mergeManualError.value = built.error;
+    return { ok: false };
+  }
+  mergeManualError.value = null;
+  return built;
+}
+
+/** Ask Core for conflicts (without choices) or preview a resolved merge. */
+async function runMergeDryRun(withChoices: boolean): Promise<void> {
+  if (patchEmpty.value) return;
+  let choices: MetadataMergeChoice[] | undefined;
+  if (withChoices) {
+    const built = mergeChoicesOrError();
+    if (!built.ok) return;
+    choices = built.choices;
+  }
+  mergeBusy.value = true;
+  mergeError.value = null;
+  try {
+    const params: MetadataMergeParams = {
+      asset_id: props.asset.asset_id,
+      base_revision: baseRevision.value,
+      expected_revision: staleCurrentRevision(),
+      patch: JSON.parse(JSON.stringify(patch.value)) as MetadataPatch,
+      dry_run: true,
+    };
+    if (choices) params.choices = choices;
+    const result = await api.mergeMetadata(params);
+    if (result.status === "needs_resolution") {
+      mergeConflicts.value = result.conflicts;
+      const next = initialConflictDecisions(result.conflicts);
+      for (const field of Object.keys(next)) {
+        if (mergeDrafts[field]) next[field] = mergeDrafts[field];
+      }
+      for (const key of Object.keys(mergeDrafts)) {
+        if (!(key in next)) delete mergeDrafts[key];
+      }
+      Object.assign(mergeDrafts, next);
+      mergePreview.value = null;
+      mergePreviewSignature.value = null;
+      return;
+    }
+    if (result.status === "would_merge") {
+      mergePreview.value = result;
+      mergePreviewSignature.value = mergeSignature();
+    } else {
+      mergePreview.value = result;
+      mergePreviewSignature.value = null;
+    }
+  } catch (error) {
+    const caught = normalizeError(error);
+    if (caught.code === "stale_revision") {
+      itemError.value = caught;
+      mergeConflicts.value = [];
+      mergePreview.value = null;
+      mergePreviewSignature.value = null;
+    } else {
+      mergeError.value = caught;
+    }
+  } finally {
+    mergeBusy.value = false;
+  }
+}
+
+async function startMerge(): Promise<void> {
+  resetMergeState();
+  await runMergeDryRun(false);
+}
+
+async function commitMerge(): Promise<void> {
+  const preview = mergePreview.value;
+  if (!preview || preview.status !== "would_merge") return;
+  if (mergePreviewSignature.value !== mergeSignature()) return;
+  let choices: MetadataMergeChoice[] | undefined;
+  if (mergeConflicts.value.length > 0) {
+    const built = mergeChoicesOrError();
+    if (!built.ok) return;
+    choices = built.choices;
+  }
+  mergeBusy.value = true;
+  mergeError.value = null;
+  try {
+    const params: MetadataMergeParams = {
+      asset_id: props.asset.asset_id,
+      base_revision: baseRevision.value,
+      expected_revision: preview.expected_revision,
+      patch: JSON.parse(JSON.stringify(patch.value)) as MetadataPatch,
+      dry_run: false,
+    };
+    if (choices) params.choices = choices;
+    const result = await api.mergeMetadata(params, newIdempotencyKey("assets.merge_metadata"));
+    if (result.status === "merged") {
+      notify({
+        kind: "success",
+        title: `已合并元数据${result.revision ? `，当前修订 ${result.revision}` : ""}`,
+      });
+      editing.value = false;
+      plan.value = null;
+      plannedPatch.value = null;
+      outcome.value = null;
+      itemError.value = null;
+      resetMergeState();
+      emit("changed");
+      return;
+    }
+    if (result.status === "no_changes") {
+      notify({ kind: "info", title: "合并结果没有字段变化" });
+      resetMergeState();
+      emit("changed");
+      return;
+    }
+    mergePreview.value = null;
+    mergePreviewSignature.value = null;
+    mergeError.value = makeError("internal", `合并返回了未预期的状态：${result.status}`);
+  } catch (error) {
+    const caught = normalizeError(error);
+    if (caught.code === "stale_revision") {
+      itemError.value = caught;
+      mergeConflicts.value = [];
+      mergePreview.value = null;
+      mergePreviewSignature.value = null;
+    } else {
+      mergeError.value = caught;
+    }
+  } finally {
+    mergeBusy.value = false;
+  }
+}
+
+function setMergeDecision(field: string, decision: MergeDecision): void {
+  const draft = mergeDrafts[field];
+  if (draft) draft.decision = decision;
+}
+
+const mergePreviewReady = computed(
+  () => mergePreview.value?.status === "would_merge" && mergePreviewSignature.value === mergeSignature(),
+);
 
 function addRelation(): void {
   const assetId = newRelationId.value.trim();
@@ -368,6 +565,103 @@ const canCommit = computed(() => plan.value?.ok === true && planMatches.value &&
         <div v-if="isStaleRevision || isStaleVersion" class="flex gap-2">
           <button type="button" class="btn btn-warning btn-sm" :disabled="busy" @click="requestRebase">重新读取后在当前值上重填</button>
           <button type="button" class="btn btn-ghost btn-sm" :disabled="busy" @click="cancelEditing">放弃我的修改</button>
+        </div>
+        <div v-if="isStaleRevision" class="flex flex-col gap-2 rounded border border-warning bg-warning/10 p-2 text-sm">
+          <div>
+            可基于基线修订 <span class="font-mono">{{ baseRevision }}</span> 与当前修订
+            <span class="font-mono">{{ staleCurrentRevision() }}</span> 做三方合并：Core 负责合并判定、字段策略与校验。
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" class="btn btn-warning btn-sm" :disabled="busy || mergeBusy || patchEmpty" @click="startMerge">
+              合并我的修改（三方合并）
+            </button>
+            <span v-if="patchEmpty" class="text-xs text-base-content/60">尚未修改任何字段</span>
+          </div>
+          <ErrorNotice v-if="mergeError" :error="mergeError" title="合并失败" compact />
+          <div v-if="mergeManualError" class="text-xs text-error">{{ mergeManualError }}</div>
+          <div v-if="mergeConflicts.length > 0" class="flex flex-col gap-2">
+            <div class="text-xs text-base-content/70">冲突字段（{{ mergeConflicts.length }}）：选择保留本地、当前或人工合并值；人工值按 JSON 填写，null 表示清空。</div>
+            <div v-for="conflict in mergeConflicts" :key="conflict.field" class="rounded border border-base-300 bg-base-100 p-2">
+              <div class="mb-1 font-medium">{{ label(FIELD_LABELS, conflict.field) }}</div>
+              <div class="overflow-x-auto">
+                <table class="table table-xs">
+                  <thead>
+                    <tr>
+                      <th>基线</th>
+                      <th>我的修改</th>
+                      <th>当前权威</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td class="whitespace-pre-wrap break-words text-xs">{{ conflictValueText(conflict.base) }}</td>
+                      <td class="whitespace-pre-wrap break-words text-xs">{{ conflictValueText(conflict.local) }}</td>
+                      <td class="whitespace-pre-wrap break-words text-xs">{{ conflictValueText(conflict.current) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-if="mergeDrafts[conflict.field]" class="mt-1 flex flex-col gap-1">
+                <div class="flex flex-wrap items-center gap-3 text-xs">
+                  <label class="flex cursor-pointer items-center gap-1">
+                    <input
+                      type="radio"
+                      class="radio radio-xs"
+                      :checked="mergeDrafts[conflict.field].decision === 'local'"
+                      @change="setMergeDecision(conflict.field, 'local')"
+                    />
+                    采用我的修改
+                  </label>
+                  <label class="flex cursor-pointer items-center gap-1">
+                    <input
+                      type="radio"
+                      class="radio radio-xs"
+                      :checked="mergeDrafts[conflict.field].decision === 'current'"
+                      @change="setMergeDecision(conflict.field, 'current')"
+                    />
+                    保留当前权威
+                  </label>
+                  <label class="flex cursor-pointer items-center gap-1">
+                    <input
+                      type="radio"
+                      class="radio radio-xs"
+                      :checked="mergeDrafts[conflict.field].decision === 'manual'"
+                      @change="setMergeDecision(conflict.field, 'manual')"
+                    />
+                    人工合并值（JSON）
+                  </label>
+                </div>
+                <textarea
+                  v-if="mergeDrafts[conflict.field].decision === 'manual'"
+                  v-model="mergeDrafts[conflict.field].manual"
+                  class="textarea textarea-xs font-mono"
+                  rows="2"
+                  spellcheck="false"
+                />
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" class="btn btn-outline btn-xs" :disabled="mergeBusy" @click="runMergeDryRun(true)">
+                预演合并结果
+              </button>
+            </div>
+          </div>
+          <div v-if="mergePreview?.status === 'would_no_changes'" class="text-xs text-base-content/70">
+            合并结果与当前权威一致，无需写入。
+          </div>
+          <div v-if="mergePreview?.status === 'would_merge'" class="flex flex-col gap-1 rounded bg-base-200 p-2">
+            <div class="text-xs">
+              预演：将修改字段
+              <span v-if="mergePreview.applied_fields.length > 0">{{ fieldList(mergePreview.applied_fields) }}</span>
+              <span v-else>无</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" class="btn btn-primary btn-xs" :disabled="mergeBusy || !mergePreviewReady" @click="commitMerge">
+                正式合并
+              </button>
+              <span v-if="!mergePreviewReady" class="text-xs text-warning">选择或补丁在预演后有变化，请重新预演</span>
+            </div>
+          </div>
         </div>
       </div>
     </div>

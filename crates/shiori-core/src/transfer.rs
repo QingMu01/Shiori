@@ -2247,6 +2247,7 @@ fn export_inner(
             "package_digest": snapshot.manifest.package_digest,
             "source_version_id": snapshot.manifest.source_version_id,
             "metadata_revision": snapshot.manifest.metadata_revision,
+            "actor": auth.event_actor(),
         }),
     )
     .map_err(|error| db::internal_error("event insert", error))?;
@@ -2689,7 +2690,8 @@ fn import_inner(
         ));
     }
 
-    insert_imported_asset(&tx, &manifest, &target_placement, &now_text)?;
+    let import_actor = auth.event_actor();
+    insert_imported_asset(&tx, &manifest, &target_placement, &now_text, &import_actor)?;
     let collections = apply_import_collections(&tx, auth, &manifest, request_id, &now_text)?;
     let import_detail = json!({
         "package_dir": package_dir_text,
@@ -2753,6 +2755,7 @@ fn import_inner(
             "metadata_revision": manifest.metadata_revision,
             "version_ids": version_ids,
             "placement": { "path": target_placement.path },
+            "actor": auth.event_actor(),
         }),
     )
     .map_err(|error| db::internal_error("event insert", error))?;
@@ -2864,6 +2867,7 @@ fn insert_imported_asset(
     manifest: &TransferManifest,
     target_placement: &Placement,
     now_text: &str,
+    actor: &Value,
 ) -> Result<(), ApiError> {
     let metadata_fields = &manifest.asset.metadata.fields;
     let scenes_a = serde_json::to_string(&metadata_fields.applicable_scenes)
@@ -3020,6 +3024,7 @@ fn insert_imported_asset(
             "version_id": manifest.source_version_id,
             "origin": "transfer_import",
             "transfer_id": manifest.transfer_id,
+            "actor": actor,
         }),
     )
     .map_err(|error| db::internal_error("event insert", error))?;
@@ -3271,7 +3276,12 @@ fn apply_import_collections(
                     conn,
                     "collection.created",
                     now_text,
-                    &json!({ "collection_id": id, "name": collection.name }),
+                    &json!({
+                        "collection_id": id,
+                        "name": collection.name,
+                        "revision": 1,
+                        "actor": auth.event_actor(),
+                    }),
                 )
                 .map_err(|error| db::internal_error("event insert", error))?;
                 let resource = format!("collection:{id}");
@@ -3332,6 +3342,7 @@ fn apply_import_collections(
                     "revision": next_revision,
                     "added": [manifest.asset_id],
                     "removed": [],
+                    "actor": auth.event_actor(),
                 }),
             )
             .map_err(|error| db::internal_error("event insert", error))?;

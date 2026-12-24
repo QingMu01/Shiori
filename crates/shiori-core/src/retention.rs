@@ -565,7 +565,11 @@ pub(crate) fn apply_purge_tx(
             tx,
             "asset.purged",
             now_text,
-            &json!({ "asset_id": asset_id, "reason": "admin_purge" }),
+            &json!({
+                "asset_id": asset_id,
+                "reason": "admin_purge",
+                "actor": auth.event_actor(),
+            }),
         )
         .map_err(|error| db::internal_error("event insert", error))?;
         any_changed = true;

@@ -39,6 +39,7 @@ pub(crate) const ACTION_RETENTION_PURGE: &str = "admin.retention.purge";
 pub(crate) const ACTION_ASSETS_TRASH: &str = "assets.trash";
 pub(crate) const ACTION_UPDATE_METADATA: &str = "assets.update_metadata";
 pub(crate) const ACTION_REVERT_METADATA: &str = "assets.revert_metadata";
+pub(crate) const ACTION_MERGE_METADATA: &str = "assets.merge_metadata";
 
 const ALL_ACTIONS: &[&str] = &[
     ACTION_SESSION_SET_TIER,
@@ -46,6 +47,7 @@ const ALL_ACTIONS: &[&str] = &[
     ACTION_ASSETS_TRASH,
     ACTION_UPDATE_METADATA,
     ACTION_REVERT_METADATA,
+    ACTION_MERGE_METADATA,
 ];
 
 const EXECUTABLE_ACTIONS: &[&str] = &[ACTION_SESSION_SET_TIER, ACTION_RETENTION_PURGE];
@@ -1222,6 +1224,29 @@ pub(crate) fn metadata_preview_snapshot_for_normalized(
     action: &str,
     normalized_params: &Value,
 ) -> Result<Option<Value>, ApiError> {
+    if action == ACTION_MERGE_METADATA {
+        let Some(asset_id) = normalized_params.get("asset_id").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let Some(asset) = assets::load_asset(conn, asset_id)? else {
+            return Ok(None);
+        };
+        if asset.lifecycle == LifecycleState::Purged {
+            return Ok(None);
+        }
+        let Some(patch) = normalized_params.get("patch") else {
+            return Ok(None);
+        };
+        let Ok(parsed) = metadata::parse_patch(patch) else {
+            return Ok(None);
+        };
+        let fields: Vec<String> = parsed
+            .touched_fields()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        return Ok(Some(metadata_preview_snapshot(conn, &asset, &fields)?));
+    }
     let Some(item) = normalized_params
         .get("items")
         .and_then(Value::as_array)
@@ -2152,6 +2177,70 @@ fn validate_action_params(
                 target_session_id: None,
             })
         }
+        ACTION_MERGE_METADATA => {
+            params::check_known_keys(
+                action_params,
+                &[
+                    "asset_id",
+                    "base_revision",
+                    "expected_revision",
+                    "patch",
+                    "choices",
+                ],
+                "assets.merge_metadata action params",
+            )?;
+            let prep = crate::collab::parse_metadata_merge_request(action_params)?;
+            let scope = crate::access::AccessScope::load(conn, auth)?;
+            let Some(asset) = assets::load_asset(conn, &prep.asset_id)? else {
+                return Err(not_found());
+            };
+            if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) {
+                return Err(not_found());
+            }
+            if asset.lifecycle == LifecycleState::Purged {
+                return Err(not_found());
+            }
+            if asset.lifecycle == LifecycleState::Trashed {
+                return Err(assets::asset_not_active_error());
+            }
+            if asset.metadata_revision != prep.expected_revision {
+                return Err(assets::stale_revision_error(conn, &asset)?);
+            }
+            if prep.base_revision < 1 || prep.base_revision > asset.metadata_revision {
+                return Err(invalid(
+                    "base_revision must be between 1 and the current metadata revision",
+                    "base_revision",
+                    "invalid_base_revision",
+                )
+                .with_detail("current_revision", asset.metadata_revision));
+            }
+            let touched: Vec<String> = prep
+                .patch
+                .touched_fields()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            for field in &touched {
+                if !scope.can_read_field(&asset.asset_id, &asset.placement_path, field) {
+                    return Err(crate::rights::field_out_of_scope(field));
+                }
+            }
+            let requester = requester_from_auth(auth);
+            let restricted = restricted_fields_for(conn, &touched, requester.kind.as_str())?;
+            if restricted.is_empty() {
+                return Err(invalid(
+                    "request does not touch a field restricted for this requester",
+                    "items",
+                    "approval_not_required",
+                ));
+            }
+            let preview = metadata_preview_snapshot(conn, &asset, &touched)?;
+            Ok(ValidatedAction {
+                normalized_params: crate::collab::normalized_metadata_merge_params(action_params)?,
+                preview_snapshot: preview,
+                target_session_id: None,
+            })
+        }
         ACTION_REVERT_METADATA => {
             params::check_known_keys(
                 action_params,
@@ -2268,7 +2357,10 @@ fn check_action_identity(
     if auth.is_admin()
         && matches!(
             action,
-            ACTION_ASSETS_TRASH | ACTION_UPDATE_METADATA | ACTION_REVERT_METADATA
+            ACTION_ASSETS_TRASH
+                | ACTION_UPDATE_METADATA
+                | ACTION_REVERT_METADATA
+                | ACTION_MERGE_METADATA
         )
     {
         return Err(invalid(
@@ -2280,7 +2372,9 @@ fn check_action_identity(
     if let AuthContext::Session(session) = auth {
         let required = match action {
             ACTION_ASSETS_TRASH => Some(CapabilityTier::FullContentWrite),
-            ACTION_UPDATE_METADATA | ACTION_REVERT_METADATA => Some(CapabilityTier::MetadataWrite),
+            ACTION_UPDATE_METADATA | ACTION_REVERT_METADATA | ACTION_MERGE_METADATA => {
+                Some(CapabilityTier::MetadataWrite)
+            }
             _ => None,
         };
         if let Some(required) = required
@@ -3154,7 +3248,7 @@ pub(crate) fn recompute_preview_snapshot(
             let simulation = simulate_trash_normalized(conn, normalized_params)?;
             Ok(Some(simulation.preview_snapshot))
         }
-        ACTION_UPDATE_METADATA | ACTION_REVERT_METADATA => {
+        ACTION_UPDATE_METADATA | ACTION_REVERT_METADATA | ACTION_MERGE_METADATA => {
             metadata_preview_snapshot_for_normalized(conn, action, normalized_params)
         }
         _ => Ok(None),

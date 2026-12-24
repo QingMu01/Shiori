@@ -23,6 +23,7 @@ Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版
 - **受控交付**：导入只接受受控上传或白名单根目录；导出是只读交付能力，直接把新目录原子发布到调用指定的库与运行时目录之外的绝对目标，不覆盖既有目标，并记录版本化清单与交付记录。
 - **桌面流程**：面向普通用户的桌面端覆盖创建/打开素材库、受控上传导入与切分确认、连接 AI 与智能体授权、待处理审批与任务、回收站恢复和设置诊断；窗口关闭后 Core 与后台任务继续运行。
 - **人工审批与可恢复性**：超出授权或策略阈值的操作需要绑定参数的人工审批；版本、回收站、备份与恢复覆盖完整生命周期。
+- **实时协作与冲突处理**：`events.watch` 在单请求内长轮询增量事件（操作人 `actor`、元数据变更字段与修订差异、`stream_epoch`/缺口检测、隐藏事件推进游标）；断线重连按 `after_seq` 重试并按 `seq` 去重，`gap` 或 `stream_epoch` 变化（库恢复后递增）时失效并重读视图。元数据使用基线修订三方合并（`assets.merge_metadata`：local/current/manual 选择、人工值校验、字段策略与人工值保护、未解决返回 `needs_resolution` 且不写权威、`dry_run` 与幂等），播放语义使用历史版本基线合并（`assets.merge_frame_structure`：`stale_version` 冲突返回当前版本摘要、规范化后创建不可变新版本）；每次实际合并写入 `conflict_decisions`（`admin.conflict_decisions.list` 可分页查询）并记录审计与事件。
 
 ## 架构概览
 
@@ -35,8 +36,8 @@ AI 客户端 ──MCP──> MCP 适配器 ─┐
 
 - **Core**：常驻权威进程，持有库目录、SQLite 目录、内容寻址 Blob、审计、任务与 outbox，并维护可重建的检索与预览派生数据；可选独立只读检索服务 `shiori-search`（归属 `crates/shiori-core`）由 Core 配置、物化派生快照并在查询时复核整合，不持有权威状态。
 - **MCP 适配器**：独立进程，提供本机 stdio 与鉴权回环 HTTP 两种传输，按会话档位暴露只读、元数据写和内容写工具（当前 21 个，档位可见 13/15/21，含内容检查/试听/模型摘要与选择器 `inspect_content`、定时与模型预览 `get_previews`、时间参考 `find_similar`、权利读取 `get_rights`、搜索格式/模型过滤/facet 与 `content_locations`/时间定位提示）；可直接以素材库目录（`SHIORI_LIBRARY_DIR`/`--library`）为入口，由适配器按默认运行时（或显式提供的运行时覆盖）启动或复用独立 Core 并核验库身份；桌面端“连接 AI”向导生成的 stdio 配置在默认运行时只包含素材库目录与主体 ID（Core 使用自定义运行时则附带相同运行时覆盖），也可托管本地回环 HTTP MCP 服务并生成对应配置。
-- **CLI**：面向脚本与管理员的 Core 生命周期、库管理、检索、内容（含 `content formats/inspect/units/read-unit/preview/audition`、`preview timed`、`preview model`、`media index submit`、非 PNG/时间媒体/模型文件包导入/解析与转录分析）、权利与访问规则管理、交付、审批、模型分析/索引切换、多库协调（`shiori hub library/search/asset/preview/content/transfer/tenant`）与运维命令入口。
-- **桌面 UI**：Tauri 2 桌面界面，围绕素材库、导入、智能体、待处理与设置五个视图支持普通用户流程；素材库页提供只读“多库”标签展示 Hub 已注册库的在线/离线、身份与 schema 状态，并可跨库检索并查看结果来源库、重复来源与覆盖说明（不提供库注册或跨库移动 UI）。桌面不直接访问数据库、Blob 或派生索引，只通过 Core API 与 Hub 协调器工作。
+- **CLI**：面向脚本与管理员的 Core 生命周期、库管理、检索、内容（含 `content formats/inspect/units/read-unit/preview/audition`、`preview timed`、`preview model`、`media index submit`、非 PNG/时间媒体/模型文件包导入/解析与转录分析）、实时协作（`events watch`、`asset merge-metadata`、`asset merge-frame-structure`、`conflict-decisions list`）、权利与访问规则管理、交付、审批、模型分析/索引切换、多库协调（`shiori hub library/search/asset/preview/content/transfer/tenant`）与运维命令入口。
+- **桌面 UI**：Tauri 2 桌面界面，围绕素材库、导入、智能体、待处理与设置五个视图支持普通用户流程；素材库页提供只读“多库”标签展示 Hub 已注册库的在线/离线、身份与 schema 状态，并可跨库检索并查看结果来源库、重复来源与覆盖说明（不提供库注册或跨库移动 UI）；事件流使用 `events.watch` 长轮询并按 seq 去重、在缺口或事件流代次变化时重读视图；元数据编辑器在修订冲突时提供三方合并面板（选择本地/当前/人工 JSON 值，预演后正式合并）。桌面不直接访问数据库、Blob 或派生索引，只通过 Core API 与 Hub 协调器工作。
 
 ## 技术栈
 
@@ -125,7 +126,7 @@ shiori hub transfer status --transfer-id <transfer_id> --json
 shiori hub transfer list --json
 ```
 
-跨库检索在合并前由各库执行权限、生命周期和过滤；内容指纹去重只比较文件引用（角色/序号/哈希/大小），协调器不读取 Blob 字节。移动按 `export → import → finalize` 顺序执行，目标库验证包与引用后才移入回收站源资产；回执与审计保留在两端 Core 与协调器状态中，备份校验/恢复保留 `transfer_receipts`。MCP 工具面保持 21 个与档位 13/15/21（MCP 为单库绑定，不新增多库工具；多库由协调器 CLI/桌面只读多库视图提供）；库 schema 为 v22。桌面端“素材库 > 多库”使用同一 Hub 状态目录（`SHIORI_HUB_DIR` 或平台用户状态默认）展示已注册库并跨库检索；库注册与跨库移动仍使用 CLI。
+跨库检索在合并前由各库执行权限、生命周期和过滤；内容指纹去重只比较文件引用（角色/序号/哈希/大小），协调器不读取 Blob 字节。移动按 `export → import → finalize` 顺序执行，目标库验证包与引用后才移入回收站源资产；回执与审计保留在两端 Core 与协调器状态中，备份校验/恢复保留 `transfer_receipts`。MCP 工具面保持 21 个与档位 13/15/21（MCP 为单库绑定，不新增多库工具；多库由协调器 CLI/桌面只读多库视图提供）；当前库 schema 为 v23。桌面端“素材库 > 多库”使用同一 Hub 状态目录（`SHIORI_HUB_DIR` 或平台用户状态默认）展示已注册库并跨库检索；库注册与跨库移动仍使用 CLI。
 
 ### 多租户、远程 TCP 与主机接管
 
@@ -149,6 +150,40 @@ shiori --runtime-dir /run/user/1000/shiori/a core restart --json
 ```
 
 隔离边界：目录、内容、索引、任务、输出、配额、事件、审计与备份按租户专属库/Core/运行时/备份隔离，禁止跨租户共享库目录、Blob 或 Core；模型提供方与出域策略按库（即按租户）独立配置。远程 UI/MCP 经本地运行时、受保护隧道或反向代理访问 Core，仍由 Core 校验会话、三档能力、ACL、字段策略与生命周期。
+
+### 实时协作与冲突合并（CLI 与桌面）
+
+协作事件通过 `events.watch` 长轮询获取：有可见事件立即返回，否则在单请求内等待直到出现事件/超时/会话撤销/访问代次变化，结果包含 `events`/`next_seq`/`latest_seq`/`oldest_available_seq`/`has_more`/`gap`/`stream_epoch`/`timed_out`；`data.actor` 含 `principal_kind`/`principal_id`/`session_id`/`adapter`（不含令牌），元数据事件带 `changed_fields`/`metadata_revision`/`previous_revision`。CLI 与桌面可按游标重连并按 `seq` 去重；`gap` 或 `stream_epoch` 变化（库恢复递增）时重读视图。
+
+```bash
+# 立即读取或等待新事件（--follow 持续轮询；文本输出稳定键值，--json 输出完整结果）
+shiori --runtime-dir "$RUNTIME" events watch --after-seq 0 --timeout-ms 0 --json
+shiori --runtime-dir "$RUNTIME" events watch --after-seq "$SEQ" --timeout-ms 5000 --follow
+
+# 元数据三方合并：先用无 choices 预演得到冲突；needs_resolution 退出码为 0，脚本检查 status/conflicts
+shiori --runtime-dir "$RUNTIME" asset merge-metadata \
+  --asset-id "$ASSET" --base-revision 1 --expected-revision 2 \
+  --patch '{"title":"我的标题"}' --json
+shiori --runtime-dir "$RUNTIME" asset merge-metadata \
+  --asset-id "$ASSET" --base-revision 1 --expected-revision 2 \
+  --patch '{"title":"我的标题"}' \
+  --choices '[{"field":"title","decision":"manual","value":"合并后的标题"}]' \
+  --dry-run --json
+shiori --runtime-dir "$RUNTIME" asset merge-metadata \
+  --asset-id "$ASSET" --base-revision 1 --expected-revision 2 \
+  --patch '{"title":"我的标题"}' \
+  --choices choices.json --idempotency-key merge-1 --json
+
+# 播放语义合并：基于历史版本基线、以当前版本为前置；stale_version 非零退出
+shiori --runtime-dir "$RUNTIME" asset merge-frame-structure \
+  --asset-id "$ASSET" --base-version-id "$V1" --expected-version-id "$V2" \
+  --frame-structure frame_structure.json --choices choices.json --dry-run --json
+
+# 查看已记录的决定（仅 admin 通道；按时间倒序、decision_id 游标分页）
+shiori --runtime-dir "$RUNTIME" conflict-decisions list --asset-id "$ASSET" --kind metadata --limit 50 --json
+```
+
+`needs_resolution` 表示仍有未解决冲突且未写入权威、幂等记录、审计、事件或决定记录；`dry_run` 不写入任何状态；实际合并写入 `conflict_decisions` 并发出 `asset.metadata_merged`/`asset.frame_structure_merged` 事件。桌面元数据编辑器在 `stale_revision` 时提供三方合并面板；帧结构合并当前由 CLI/API 提供（桌面无帧结构编辑入口）。MCP 工具面保持 21 个与档位 13/15/21（AI 继续使用 `update_metadata`/`set_frame_structure` 并接收 `stale_revision`/`stale_version`，合并入口面向人类 CLI/UI）。
 
 ## 开发
 

@@ -33,6 +33,8 @@ impl Shutdown {
         if !self.requested.swap(true, Ordering::SeqCst) {
             let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
             self.changed.notify_all();
+            drop(_guard);
+            crate::store::notify_event_waiters();
         }
     }
 

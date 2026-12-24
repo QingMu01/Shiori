@@ -169,3 +169,113 @@ test("impacts merge across events without losing a domain", () => {
   assert.equal(impact.assets, false);
   assert.equal(target.sessions, false);
 });
+
+function watchPage(
+  partial: Partial<EventsReadResult> & { events: Event[]; stream_epoch: number },
+): EventsReadResult {
+  const last = partial.events.length > 0 ? partial.events[partial.events.length - 1].seq : 0;
+  return {
+    next_seq: last,
+    latest_seq: last,
+    oldest_available_seq: 1,
+    has_more: false,
+    gap: false,
+    ...partial,
+  };
+}
+
+test("the first page adopts stream_epoch without treating it as a reset", () => {
+  const state = { afterSeq: 0, generation: 0, gapCount: 0, pages: 1 };
+  const step = applyEventPage(
+    state,
+    watchPage({ events: [event(1, "asset.created")], next_seq: 1, latest_seq: 1, stream_epoch: 2 }),
+  );
+  assert.equal(step.gap, false);
+  assert.equal(step.state.generation, 0);
+  assert.equal(step.state.streamEpoch, 2);
+  assert.equal(step.state.afterSeq, 1);
+});
+
+test("a changed stream_epoch invalidates views even when sequence continues", () => {
+  const state = { afterSeq: 10, generation: 2, gapCount: 1, pages: 4, streamEpoch: 0 };
+  const step = applyEventPage(
+    state,
+    watchPage({
+      events: [event(11, "library.restored")],
+      next_seq: 11,
+      latest_seq: 11,
+      stream_epoch: 1,
+    }),
+  );
+  assert.equal(step.gap, true);
+  assert.equal(step.state.generation, 3);
+  assert.equal(step.state.gapCount, 2);
+  assert.equal(step.state.streamEpoch, 1);
+  assert.equal(step.state.afterSeq, 11);
+  assert.deepEqual(step.events.map((item) => item.seq), [11]);
+});
+
+test("duplicate sequence numbers are dropped on reconnect", () => {
+  const state = { afterSeq: 5, generation: 0, gapCount: 0, pages: 2, streamEpoch: 1 };
+  const step = applyEventPage(
+    state,
+    watchPage({
+      events: [
+        event(4, "asset.created"),
+        event(5, "asset.metadata_updated"),
+        event(6, "asset.metadata_merged"),
+        event(6, "asset.metadata_merged"),
+        event(7, "asset.version_created"),
+      ],
+      next_seq: 7,
+      latest_seq: 7,
+      stream_epoch: 1,
+    }),
+  );
+  assert.deepEqual(step.events.map((item) => item.seq), [6, 7]);
+  assert.equal(step.gap, false);
+  assert.equal(step.state.afterSeq, 7);
+  assert.equal(step.state.generation, 0);
+});
+
+test("reconnecting to a lower tail resets the cursor and drops stale epoch state", () => {
+  const state = { afterSeq: 40, generation: 3, gapCount: 2, pages: 6, streamEpoch: 2 };
+  const step = applyEventPage(
+    state,
+    watchPage({
+      events: [event(1, "asset.created"), event(2, "asset.created")],
+      next_seq: 2,
+      latest_seq: 2,
+      oldest_available_seq: 1,
+      stream_epoch: 3,
+    }),
+  );
+  assert.equal(step.gap, true);
+  assert.equal(step.state.afterSeq, 2);
+  assert.equal(step.state.generation, 4);
+  assert.equal(step.state.streamEpoch, 3);
+  // The new stream's earlier sequence numbers are not duplicates.
+  assert.deepEqual(step.events.map((item) => item.seq), [1, 2]);
+});
+
+test("a gap page keeps deduplicating repeated events and advances once", () => {
+  const state = { afterSeq: 100, generation: 1, gapCount: 1, pages: 3, streamEpoch: 0 };
+  const step = applyEventPage(
+    state,
+    watchPage({
+      events: [event(500, "asset.metadata_merged"), event(501, "asset.frame_structure_merged")],
+      next_seq: 501,
+      latest_seq: 900,
+      oldest_available_seq: 500,
+      has_more: true,
+      gap: true,
+      stream_epoch: 0,
+    }),
+  );
+  assert.equal(step.gap, true);
+  assert.equal(step.stalled, false);
+  assert.equal(step.state.afterSeq, 501);
+  assert.equal(step.state.generation, 2);
+  assert.equal(step.state.gapCount, 2);
+  assert.equal(step.state.streamEpoch, 0);
+});

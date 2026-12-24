@@ -1336,7 +1336,10 @@ fn submit_inner(
     };
     let actor_ref_value = serde_json::to_value(&actor_ref)
         .map_err(|error| db::internal_error("actor encode", error))?;
-    let adapter = auth.session().map(|session| session.adapter.clone());
+    let adapter = match auth {
+        AuthContext::Admin => Some("admin".to_string()),
+        AuthContext::Session(session) => Some(session.adapter.clone()),
+    };
 
     let prepared_timed = match raw.selection.as_ref() {
         Some(selection) if selection.scope == Some(SelectionScope::Timed) => {

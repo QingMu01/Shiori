@@ -1005,6 +1005,9 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
              ) VALUES (50, 'text_embedding', 'a', 'v', 'digest', 'manual', 'queued', 't', 't');
              DELETE FROM analysis_units WHERE unit_id = 50;
              DROP TABLE IF EXISTS media_index_state;
+             DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
              DELETE FROM schema_migrations WHERE version IN (20, 21, 22, 23);",
         )
@@ -1066,6 +1069,24 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
             sequence >= 50,
             "analysis_units AUTOINCREMENT sequence was not preserved: {sequence}"
         );
+        for table in ["transfer_receipts", "conflict_decisions"] {
+            let present: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(present, 1, "{table} was not recreated by migration");
+        }
+        let epoch: String = db
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'event_stream_epoch'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(epoch, "0");
     }
 
     // Provider set accepts transcription and rejects unsupported switch tasks.

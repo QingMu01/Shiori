@@ -162,6 +162,18 @@ test("stage 6.2 tenant and search service methods are allowed", () => {
   }
 });
 
+test("stage 6.3 collaboration and conflict merge methods are allowed", () => {
+  const allowed = [
+    "events.watch",
+    "assets.merge_metadata",
+    "assets.merge_frame_structure",
+    "admin.conflict_decisions.list",
+  ];
+  for (const method of allowed) {
+    assert.equal(isCoreMethod(method), true, method);
+  }
+});
+
 test("shutdown and unexposed upload methods stay out of the whitelist", () => {
   const forbidden = [
     "admin.shutdown",

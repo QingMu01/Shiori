@@ -97,7 +97,7 @@ fn insert_conflict_decision(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct ParsedMergeChoice {
+pub(crate) struct ParsedMergeChoice {
     field: String,
     decision: MergeDecision,
     #[allow(dead_code)]
@@ -105,13 +105,14 @@ struct ParsedMergeChoice {
     value: Option<Value>,
 }
 
-struct MetadataMergePrep {
-    asset_id: String,
-    base_revision: u64,
-    expected_revision: u64,
-    dry_run: bool,
-    patch: ParsedPatch,
-    choices: Vec<ParsedMergeChoice>,
+pub(crate) struct MetadataMergePrep {
+    pub(crate) asset_id: String,
+    pub(crate) base_revision: u64,
+    pub(crate) expected_revision: u64,
+    pub(crate) dry_run: bool,
+    pub(crate) approval_id: Option<String>,
+    pub(crate) patch: ParsedPatch,
+    pub(crate) choices: Vec<ParsedMergeChoice>,
 }
 
 fn parse_metadata_choices(raw: Option<&Value>) -> Result<Vec<ParsedMergeChoice>, ApiError> {
@@ -229,6 +230,7 @@ fn parse_metadata_merge(values: &Value) -> Result<MetadataMergePrep, ApiError> {
             "patch",
             "choices",
             "dry_run",
+            "approval_id",
         ],
         "assets.merge_metadata params",
     )?;
@@ -258,6 +260,7 @@ fn parse_metadata_merge(values: &Value) -> Result<MetadataMergePrep, ApiError> {
         None => return Err(missing_field("expected_revision")),
     };
     let dry_run = params::optional_bool(object, "dry_run")?.unwrap_or(false);
+    let approval_id = metadata_commands::parse_optional_approval_id(object, dry_run)?;
     let raw_patch = object
         .get("patch")
         .cloned()
@@ -270,9 +273,45 @@ fn parse_metadata_merge(values: &Value) -> Result<MetadataMergePrep, ApiError> {
         base_revision,
         expected_revision,
         dry_run,
+        approval_id,
         patch,
         choices,
     })
+}
+
+/// Parses action parameters supplied to `approval.request`; transport
+/// controls such as `dry_run` and `approval_id` are rejected there.
+pub(crate) fn parse_metadata_merge_request(values: &Value) -> Result<MetadataMergePrep, ApiError> {
+    let parsed = parse_metadata_merge(values)?;
+    if parsed.dry_run {
+        return Err(invalid(
+            "dry_run is not allowed in approval action params",
+            "dry_run",
+            "field_not_allowed",
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Canonical merge parameters shared by approval requests and bound retries.
+/// `approval_id` and `dry_run` are transport controls and never part of the
+/// approved payload digest.
+pub(crate) fn normalized_metadata_merge_params(values: &Value) -> Result<Value, ApiError> {
+    let parsed = parse_metadata_merge(values)?;
+    let object = require_object(values, "params")?;
+    let patch = object.get("patch").cloned().unwrap_or_else(|| json!({}));
+    let mut normalized = Map::new();
+    normalized.insert("asset_id".to_string(), Value::String(parsed.asset_id));
+    normalized.insert("base_revision".to_string(), json!(parsed.base_revision));
+    normalized.insert(
+        "expected_revision".to_string(),
+        json!(parsed.expected_revision),
+    );
+    normalized.insert("patch".to_string(), patch);
+    if let Some(choices) = object.get("choices") {
+        normalized.insert("choices".to_string(), choices.clone());
+    }
+    Ok(Value::Object(normalized))
 }
 
 struct MergePlanEntry {
@@ -396,6 +435,11 @@ fn merge_metadata_inner(
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "assets.merge_metadata";
     let parsed = parse_metadata_merge(values)?;
+    if parsed.approval_id.is_some()
+        && let Err(error) = crate::approvals::expire_due(state)
+    {
+        return Err(error);
+    }
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
@@ -412,6 +456,28 @@ fn merge_metadata_inner(
         drop(conn);
         return Ok(value);
     }
+    let approval_row = match &parsed.approval_id {
+        Some(approval_id) => {
+            let normalized_params = normalized_metadata_merge_params(values)?;
+            let current_preview = crate::approvals::recompute_preview_snapshot(
+                &tx,
+                crate::approvals::ACTION_MERGE_METADATA,
+                &normalized_params,
+                now,
+            )?;
+            Some(crate::approvals::resolve_retry_tx(
+                &tx,
+                auth,
+                crate::approvals::ACTION_MERGE_METADATA,
+                approval_id,
+                &normalized_params,
+                current_preview.as_ref(),
+                now,
+                &now_text,
+            )?)
+        }
+        None => None,
+    };
 
     let normalizer = crate::controlled_terms::load_normalizer(&tx)?;
     let resolved_patch = metadata::resolve_patch(&parsed.patch, &normalizer)?;
@@ -421,13 +487,6 @@ fn merge_metadata_inner(
         let error = metadata_commands::stale_revision_error_for_auth(&tx, auth, &asset)?;
         return Err(error);
     }
-    let touched: Vec<String> = parsed
-        .patch
-        .touched_fields()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    metadata_commands::metadata_access_error(&tx, auth, &asset, &touched)?;
     if parsed.base_revision < 1 || parsed.base_revision > asset.metadata_revision {
         return Err(invalid(
             "base_revision must be between 1 and the current metadata revision",
@@ -436,6 +495,13 @@ fn merge_metadata_inner(
         )
         .with_detail("current_revision", asset.metadata_revision));
     }
+    let touched: Vec<String> = parsed
+        .patch
+        .touched_fields()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    metadata_commands::metadata_access_error(&tx, auth, &asset, &touched)?;
 
     let base_fields = if parsed.base_revision == asset.metadata_revision {
         asset.metadata.clone()
@@ -558,18 +624,46 @@ fn merge_metadata_inner(
     }
     let diff = metadata::diff_fields(&asset.metadata, &new_fields)?;
     let applied_fields = diff.changed_fields.clone();
-    let mut decisions: Vec<MetadataMergeDecision> = Vec::with_capacity(plan.len());
-    for entry in &plan {
-        let chosen = metadata::field_value_json(&new_fields, &entry.field).unwrap_or(Value::Null);
-        let mut chosen = chosen;
-        filter_choice_value(&tx, &scope, &entry.field, &mut chosen)?;
-        decisions.push(MetadataMergeDecision {
-            field: entry.field.clone(),
-            decision: entry.decision,
-            chosen_value: Some(chosen),
-        });
+    let decisions: Vec<MetadataMergeDecision> = plan
+        .iter()
+        .map(|entry| {
+            let chosen =
+                metadata::field_value_json(&new_fields, &entry.field).unwrap_or(Value::Null);
+            MetadataMergeDecision {
+                field: entry.field.clone(),
+                decision: entry.decision,
+                chosen_value: Some(chosen),
+            }
+        })
+        .collect();
+    let full_metadata = assets::load_metadata_view(&tx, &asset)?;
+
+    if approval_row.is_none()
+        && let Err(error) = field_policy::check_field_policies(&tx, &touched, auth)
+    {
+        let normalized_params = normalized_metadata_merge_params(values)?;
+        let preview = crate::approvals::metadata_preview_snapshot(&tx, &asset, &touched)?;
+        let error = crate::approvals::attach_restricted_approval_tx(
+            &tx,
+            auth,
+            crate::approvals::ACTION_MERGE_METADATA,
+            &normalized_params,
+            &preview,
+            parsed.dry_run,
+            &now_text,
+            request_id,
+            error,
+        )?;
+        if parsed.dry_run {
+            drop(tx);
+            drop(conn);
+        } else {
+            // The rejection still commits a newly requested approval row.
+            db::map_db("transaction commit", tx.commit())?;
+            drop(conn);
+        }
+        return Err(error);
     }
-    let current_metadata = metadata_commands::load_metadata_view_for_auth(&tx, auth, &asset)?;
 
     if applied_fields.is_empty() {
         let result = MetadataMergeResult {
@@ -586,10 +680,11 @@ fn merge_metadata_inner(
             applied_fields,
             decisions,
             revision: Some(asset.metadata_revision),
-            metadata: Some(current_metadata),
+            metadata: Some(full_metadata),
         };
-        let value = serde_json::to_value(&result)
+        let full_value = serde_json::to_value(&result)
             .map_err(|error| db::internal_error("result encode", error))?;
+        let response = sanitize_metadata_merge_replay(&tx, auth, full_value.clone())?;
         if parsed.dry_run {
             drop(tx);
         } else {
@@ -600,18 +695,29 @@ fn merge_metadata_inner(
                     METHOD,
                     key,
                     &hash,
-                    &value,
+                    &full_value,
                     &now_text,
                     now + IDEMPOTENCY_RETENTION_SECONDS as i64,
+                )?;
+            }
+            if let Some(row) = &approval_row {
+                crate::approvals::consume_bound_retry_tx(
+                    &tx,
+                    row,
+                    &full_value,
+                    shiori_api::BatchStatus::Succeeded,
+                    1,
+                    0,
+                    &now_text,
+                    Some(&auth.event_actor()),
                 )?;
             }
             db::map_db("transaction commit", tx.commit())?;
         }
         drop(conn);
-        return Ok(value);
+        return Ok(response);
     }
 
-    field_policy::check_field_policies(&tx, &touched, auth)?;
     if let Some(error) =
         metadata_commands::human_value_protection(&tx, &asset, &applied_fields, auth)?
     {
@@ -652,12 +758,14 @@ fn merge_metadata_inner(
             applied_fields,
             decisions,
             revision: Some(asset.metadata_revision),
-            metadata: Some(current_metadata),
+            metadata: Some(full_metadata),
         };
+        let full_value = serde_json::to_value(&result)
+            .map_err(|error| db::internal_error("result encode", error))?;
+        let response = sanitize_metadata_merge_replay(&tx, auth, full_value)?;
         drop(tx);
         drop(conn);
-        return serde_json::to_value(&result)
-            .map_err(|error| db::internal_error("result encode", error));
+        return Ok(response);
     }
 
     let decision_id = uuid::Uuid::new_v4().to_string();
@@ -679,6 +787,20 @@ fn merge_metadata_inner(
         .collect();
     let source = auth.field_source(&now_text, asset.current_version_id.as_deref());
     let resource = format!("asset:{}", asset.asset_id);
+    let mut audit_detail = Map::new();
+    audit_detail.insert("base_revision".to_string(), json!(parsed.base_revision));
+    audit_detail.insert(
+        "expected_revision".to_string(),
+        json!(parsed.expected_revision),
+    );
+    audit_detail.insert("decision_id".to_string(), json!(decision_id));
+    audit_detail.insert("decisions".to_string(), json!(decisions));
+    if let Some(approval) = &approval_row {
+        audit_detail.insert(
+            "approval_id".to_string(),
+            Value::String(approval.approval_id.clone()),
+        );
+    }
     let audit = auth.audit_record(
         &now_text,
         request_id,
@@ -686,12 +808,7 @@ fn merge_metadata_inner(
         Some(&resource),
         "ok",
         None,
-        json!({
-            "base_revision": parsed.base_revision,
-            "expected_revision": parsed.expected_revision,
-            "decision_id": decision_id,
-            "decisions": decisions,
-        }),
+        Value::Object(audit_detail),
     );
     let mut event_extra = Map::new();
     event_extra.insert("base_revision".to_string(), json!(parsed.base_revision));
@@ -739,7 +856,7 @@ fn merge_metadata_inner(
     updated.metadata = metadata::diff_fields(&asset.metadata, &new_fields)?.fields;
     updated.metadata_revision = commit.revision;
     updated.updated_at = now_text.clone();
-    let metadata = metadata_commands::load_metadata_view_for_auth(&tx, auth, &updated)?;
+    let full_updated_metadata = assets::load_metadata_view(&tx, &updated)?;
     let result = MetadataMergeResult {
         asset_id: asset.asset_id.clone(),
         base_revision: parsed.base_revision,
@@ -750,9 +867,9 @@ fn merge_metadata_inner(
         applied_fields: commit.changed_fields.clone(),
         decisions,
         revision: Some(commit.revision),
-        metadata: Some(metadata),
+        metadata: Some(full_updated_metadata),
     };
-    let value = serde_json::to_value(&result)
+    let full_value = serde_json::to_value(&result)
         .map_err(|error| db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
         store::record_idempotency(
@@ -761,16 +878,29 @@ fn merge_metadata_inner(
             METHOD,
             key,
             &hash,
-            &value,
+            &full_value,
             &now_text,
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
+    if let Some(row) = &approval_row {
+        crate::approvals::consume_bound_retry_tx(
+            &tx,
+            row,
+            &full_value,
+            shiori_api::BatchStatus::Succeeded,
+            1,
+            0,
+            &now_text,
+            Some(&auth.event_actor()),
+        )?;
+    }
+    let response = sanitize_metadata_merge_replay(&tx, auth, full_value)?;
     crate::fault::trigger("tx.after_authority_writes_before_commit");
     db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     crate::fault::trigger("response.after_commit_before_send");
-    Ok(value)
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -931,7 +1061,6 @@ fn merge_stale_version_error(
                 "current_version_id": current_version.version_id,
                 "version_number": current_version.version_number,
                 "frame_structure_summary": current_version.summary,
-                "version": current_version.view(),
             }),
         )
 }

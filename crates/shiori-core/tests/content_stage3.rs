@@ -3820,6 +3820,12 @@ fn retention_clock_expiry_shared_blob_worker_and_admin_controls() {
         })
         .expect("asset.purged event");
     assert_eq!(purge_event.data["reason"], json!("admin_purge"));
+    assert_eq!(purge_event.data["actor"]["adapter"], json!("admin"));
+    assert_eq!(
+        purge_event.data["actor"]["principal_id"],
+        json!("local-admin")
+    );
+    assert!(purge_event.data.get("token").is_none());
 
     // Purge shared B; now the shared blob is collected.
     admin
@@ -4417,6 +4423,9 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
              DELETE FROM schema_migrations WHERE version IN (12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23);",
         )
         .expect("downgrade schema to v11");

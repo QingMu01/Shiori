@@ -1390,6 +1390,12 @@ fn export_frames_source_files_manifest_limits_and_validation() {
         delivered_event.data["manifest_sha256"],
         json!(result.manifest_sha256)
     );
+    assert_eq!(delivered_event.data["actor"]["adapter"], json!("mcp"));
+    assert_eq!(
+        delivered_event.data["actor"]["principal_id"],
+        json!("export-user")
+    );
+    assert!(delivered_event.data.get("token").is_none());
     assert_eq!(delivered_event.data["output_count"], json!(7));
     assert_eq!(
         PathBuf::from(delivered_event.data["target_path"].as_str().unwrap()),

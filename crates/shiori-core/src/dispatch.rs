@@ -185,6 +185,18 @@ pub fn handle_line_on(
     transport: TransportKind,
     line: &[u8],
 ) -> DispatchResponse {
+    handle_line_on_with_peer(state, channel, transport, line, None)
+}
+
+/// Same as [`handle_line_on`] with an optional peer-liveness probe used by
+/// long-poll requests to stop waiting when the client disconnects.
+pub fn handle_line_on_with_peer(
+    state: &CoreState,
+    channel: Channel,
+    transport: TransportKind,
+    line: &[u8],
+    peer_closed: Option<&dyn Fn() -> bool>,
+) -> DispatchResponse {
     let parsed: Value = match serde_json::from_slice(line) {
         Ok(value) => value,
         Err(_) => {
@@ -486,6 +498,7 @@ pub fn handle_line_on(
                     &params_value,
                     idempotency_key.as_deref(),
                     &request_id,
+                    peer_closed,
                 )
             }
         }
@@ -599,6 +612,7 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_authenticated(
     state: &CoreState,
     channel: Channel,
@@ -607,6 +621,7 @@ fn dispatch_authenticated(
     params_value: &Value,
     idempotency_key: Option<&str>,
     request_id: &str,
+    peer_closed: Option<&dyn Fn() -> bool>,
 ) -> (Result<Value, ApiError>, bool) {
     match method {
         "server.info" => {
@@ -639,7 +654,7 @@ fn dispatch_authenticated(
         "assets.find_similar" => crate::similar::find_similar(state, auth, params_value),
         "jobs.cancel" => crate::jobs::cancel(state, auth, params_value),
         "events.read" => (events_read(state, auth, params_value), false),
-        "events.watch" => (events_watch(state, auth, params_value), false),
+        "events.watch" => (events_watch(state, auth, params_value, peer_closed), false),
         "admin.conflict_decisions.list" => {
             crate::collab::list_conflict_decisions(state, params_value)
         }
@@ -1231,6 +1246,7 @@ fn events_watch(
     state: &CoreState,
     auth: &AuthContext,
     params_value: &Value,
+    peer_closed: Option<&dyn Fn() -> bool>,
 ) -> Result<Value, ApiError> {
     params::check_known_keys(
         params_value,
@@ -1294,7 +1310,8 @@ fn events_watch(
         let done = timeout_ms == 0
             || std::time::Instant::now() >= deadline
             || state.shutdown.is_requested()
-            || access_changed;
+            || access_changed
+            || peer_closed.is_some_and(|check| check());
         if done {
             let result = shiori_api::EventsWatchResult {
                 events: Vec::new(),
@@ -1313,10 +1330,11 @@ fn events_watch(
             continue;
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let wait = remaining.min(std::time::Duration::from_millis(50));
+        let wait = remaining.min(std::time::Duration::from_millis(250));
         if wait.is_zero() {
             continue;
         }
+        crate::fault::watch_waiting();
         let _ = store::wait_for_event_change(observed, wait);
     }
 }
@@ -1443,7 +1461,9 @@ fn event_visible_for_access(
                 object.insert(key.to_string(), Value::Array(visible));
             }
         }
-        if let Some(Value::Array(items)) = object.get("decisions").cloned() {
+        if event.event_type == "asset.metadata_merged"
+            && let Some(Value::Array(items)) = object.get("decisions").cloned()
+        {
             let had_items = !items.is_empty();
             let mut visible = Vec::with_capacity(items.len());
             for item in items {

@@ -1,7 +1,9 @@
 /**
- * Event cursor poller: the single place that reads `events.read`. It advances
- * the cursor, detects gaps and turns delivered events into per-domain
- * "invalidation generations" that views watch to re-read their own read models.
+ * Event stream watcher: the single place that calls `events.watch`. It runs a
+ * long-poll loop, advances the cursor, detects gaps and epoch resets, and
+ * turns delivered events into per-domain "invalidation generations" that views
+ * watch to re-read their own read models. Reconnection retries from the same
+ * cursor; duplicate sequence numbers are dropped by `applyEventPage`.
  */
 
 import { reactive } from "vue";
@@ -21,6 +23,7 @@ import { normalizeError } from "../core/transport.ts";
 import type { ApiError, Event } from "../core/types.ts";
 
 export const POLL_INTERVAL_MS = 2000;
+export const WATCH_TIMEOUT_MS = 5000;
 export const PAGE_LIMIT = 200;
 const RING_SIZE = 300;
 const MAX_PAGES_PER_CYCLE = 50;
@@ -31,6 +34,7 @@ export interface EventsState {
   afterSeq: number;
   latestSeq: number;
   oldestAvailableSeq: number;
+  streamEpoch: number;
   hasMore: boolean;
   /** Total invalidation generation (every gap bumps it). */
   generation: number;
@@ -56,6 +60,7 @@ function initialState(): EventsState {
     afterSeq: 0,
     latestSeq: 0,
     oldestAvailableSeq: 0,
+    streamEpoch: 0,
     hasMore: false,
     generation: 0,
     gapCount: 0,
@@ -74,7 +79,9 @@ function initialState(): EventsState {
 
 export const events = reactive<EventsState>(initialState());
 
-let timer: ReturnType<typeof setTimeout> | null = null;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let retryResolve: (() => void) | null = null;
+let activeLoop = 0;
 
 /** Make every read model stale; used after (re)connecting. */
 export function invalidateAll(): void {
@@ -114,14 +121,25 @@ async function pollCycle(): Promise<void> {
   const supplemental = emptySupplementalImpact();
   try {
     for (let page = 0; page < MAX_PAGES_PER_CYCLE; page += 1) {
-      const result = await api.eventsRead({ after_seq: events.afterSeq, limit: PAGE_LIMIT });
+      const result = await api.eventsWatch({
+        after_seq: events.afterSeq,
+        limit: PAGE_LIMIT,
+        timeout_ms: page === 0 ? WATCH_TIMEOUT_MS : 0,
+      });
       const step = applyEventPage(
-        { afterSeq: events.afterSeq, generation: events.generation, gapCount: events.gapCount, pages: 1 },
+        {
+          afterSeq: events.afterSeq,
+          generation: events.generation,
+          gapCount: events.gapCount,
+          pages: 1,
+          streamEpoch: events.streamEpoch,
+        },
         result,
       );
       events.afterSeq = step.state.afterSeq;
       events.generation = step.state.generation;
       events.gapCount = step.state.gapCount;
+      events.streamEpoch = result.stream_epoch;
       events.latestSeq = result.latest_seq;
       events.oldestAvailableSeq = result.oldest_available_seq;
       events.hasMore = result.has_more;
@@ -133,7 +151,7 @@ async function pollCycle(): Promise<void> {
         supplemental.sessions = supplemental.jobs = supplemental.approvals = true;
         supplemental.deliveries = true;
       }
-      if (!result.has_more || step.stalled) break;
+      if (result.timed_out || !result.has_more || step.stalled) break;
     }
     events.error = null;
   } catch (error) {
@@ -147,13 +165,24 @@ async function pollCycle(): Promise<void> {
   }
 }
 
-function schedule(): void {
-  timer = setTimeout(async () => {
-    timer = null;
-    if (!events.running) return;
+function waitBeforeRetry(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    retryResolve = resolve;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      retryResolve = null;
+      resolve();
+    }, ms);
+  });
+}
+
+async function watchLoop(token: number): Promise<void> {
+  while (events.running && token === activeLoop) {
     await pollCycle();
-    if (events.running) schedule();
-  }, POLL_INTERVAL_MS);
+    if (!events.running || token !== activeLoop) return;
+    // On transport errors retry from the same cursor after a short backoff.
+    if (events.error) await waitBeforeRetry(POLL_INTERVAL_MS);
+  }
 }
 
 /**
@@ -168,14 +197,22 @@ export function startEvents(fromSeq: number): void {
   fresh.running = true;
   Object.assign(events, fresh);
   invalidateAll();
-  schedule();
+  activeLoop += 1;
+  const token = activeLoop;
+  void watchLoop(token);
 }
 
 export function stopEvents(): void {
   events.running = false;
-  if (timer !== null) {
-    clearTimeout(timer);
-    timer = null;
+  activeLoop += 1;
+  if (retryTimer !== null) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  if (retryResolve) {
+    const resolve = retryResolve;
+    retryResolve = null;
+    resolve();
   }
 }
 

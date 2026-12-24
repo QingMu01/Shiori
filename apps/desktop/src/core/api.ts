@@ -43,6 +43,8 @@ import type {
   BackupVerifyResult,
   CollectionsListResult,
   CollectionsUpdateResult,
+  ConflictDecisionListParams,
+  ConflictDecisionListResult,
   ControlledTerm,
   DeliveriesGetParams,
   DeliveriesListParams,
@@ -52,6 +54,7 @@ import type {
   DetectFrameStructureResult,
   DiagnoseJobsParams,
   EventsReadResult,
+  EventsWatchResult,
   ExportParams,
   ExportSubmitResult,
   FacetsListResult,
@@ -66,8 +69,12 @@ import type {
   JobDiagnoseResult,
   JobView,
   JobsListResult,
+  FrameStructureMergeParams,
+  FrameStructureMergeResult,
   LifecycleBatchParams,
   LifecycleBatchResult,
+  MetadataMergeParams,
+  MetadataMergeResult,
   MoveAssetsParams,
   MoveAssetsResult,
   Params,
@@ -124,6 +131,7 @@ export const api = {
   sessionInfo: (): Promise<SessionWhoAmIResult> => call("session.info"),
   sessionCapabilities: (): Promise<Params> => call("session.capabilities"),
   eventsRead: (params: Params): Promise<EventsReadResult> => call("events.read", params),
+  eventsWatch: (params: Params): Promise<EventsWatchResult> => call("events.watch", params),
 
   assetsGet: (params: Params): Promise<AssetsGetResult> => call("assets.get", params),
   assetsSearch: (params: Params): Promise<SearchResult> => call("assets.search", params),
@@ -136,6 +144,12 @@ export const api = {
     call("assets.revert_metadata", params, key),
   reviewMetadata: (params: ReviewMetadataParams, key?: string): Promise<ReviewMetadataResult> =>
     call("assets.review_metadata", params, key),
+  mergeMetadata: (params: MetadataMergeParams, key?: string): Promise<MetadataMergeResult> =>
+    call("assets.merge_metadata", params, key),
+  mergeFrameStructure: (
+    params: FrameStructureMergeParams,
+    key?: string,
+  ): Promise<FrameStructureMergeResult> => call("assets.merge_frame_structure", params, key),
 
   collectionsList: (params: Params = {}): Promise<CollectionsListResult> =>
     call("collections.list", params),
@@ -251,6 +265,9 @@ export const api = {
   adminControlledTermsSet: (params: Params, key: string): Promise<{ term: ControlledTerm }> =>
     call("admin.controlled_terms.set", params, key),
   adminAuditRead: (params: Params = {}): Promise<AuditReadResult> => call("admin.audit.read", params),
+  adminConflictDecisionsList: (
+    params: ConflictDecisionListParams = {},
+  ): Promise<ConflictDecisionListResult> => call("admin.conflict_decisions.list", params),
 
   adminRetentionGet: (): Promise<RetentionPolicy> => call("admin.retention.get"),
   adminRetentionSet: (params: Params, key?: string): Promise<RetentionPolicy> =>

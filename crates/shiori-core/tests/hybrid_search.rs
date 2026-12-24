@@ -5636,7 +5636,11 @@ fn schema_v8_to_v9_upgrade_backfills_v2_derived_stats_and_rebuilds_documents() {
         )
         .expect("drop post-v8 schema additions");
         db.execute_batch(
-            "DELETE FROM analysis_policies WHERE task_kind = 'transcription'; DELETE FROM schema_migrations WHERE version >= 9",
+            "DELETE FROM analysis_policies WHERE task_kind = 'transcription';
+             DROP TABLE IF EXISTS transfer_receipts;
+             DROP TABLE IF EXISTS conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
+             DELETE FROM schema_migrations WHERE version >= 9",
         )
         .expect("downgrade schema marker");
     }

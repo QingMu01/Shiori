@@ -54,6 +54,29 @@ pub fn model_render_failure() -> bool {
     }
 }
 
+/// Test-only marker written right before `events.watch` blocks so integration
+/// tests can trigger ACL/session/shutdown changes without timing races.
+pub fn watch_waiting() {
+    #[cfg(debug_assertions)]
+    {
+        if !test_faults_allowed() {
+            return;
+        }
+        let Ok(path) = std::env::var("SHIORI_TEST_WATCH_MARKER") else {
+            return;
+        };
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "waiting");
+            let _ = file.flush();
+        }
+    }
+}
+
 /// Artificial delay applied inside the media index frame loop so tests can
 /// cancel or interrupt a running long task between checkpoints.
 pub fn media_index_delay() -> Duration {
