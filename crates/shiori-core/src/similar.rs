@@ -1390,6 +1390,7 @@ fn compute_similar(
             visual_space_id: snapshot.providers.visual_space_id.clone(),
         },
         notes,
+        search_service: None,
     };
     let truncated = has_more || inline_omitted;
     let result = FindSimilarResult {

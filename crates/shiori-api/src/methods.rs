@@ -1646,11 +1646,29 @@ pub struct RetrievalCoverage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetrievalSearchService {
+    /// `used` when the independent search service supplied lexical candidates
+    /// and `fallback` when Core degraded to the in-process lexical path.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetrievalInfo {
     pub modes_used: Vec<RetrievalMode>,
     pub coverage: RetrievalCoverage,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// Present only when the optional independent search service was enabled
+    /// for this query (contract §8.68); omitted for old clients and when
+    /// disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_service: Option<RetrievalSearchService>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -6232,4 +6250,55 @@ pub struct TenantStatsResult {
     pub jobs: u64,
     pub audit_events: u64,
     pub events: u64,
+}
+
+// ---------------------------------------------------------------------------
+// admin.search_service.* (contract §8.68)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchServiceStatus {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    pub snapshot_path: String,
+    pub snapshot_exists: bool,
+    pub snapshot_valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_library_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_index_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_generated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_sha256: Option<String>,
+    pub snapshot_document_count: u64,
+    pub current_index_generation: u64,
+    pub snapshot_in_sync: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchServiceSetParams {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchServiceSetResult {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchServiceSyncResult {
+    pub library_id: String,
+    pub index_generation: u64,
+    pub document_count: u64,
+    pub snapshot_sha256: String,
+    pub generated_at: String,
+    pub snapshot_path: String,
 }

@@ -180,7 +180,8 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.transfer.preflight"
         | "admin.transfer.status"
         | "admin.tenant.get"
-        | "admin.tenant.stats" => MethodSpec::admin(false),
+        | "admin.tenant.stats"
+        | "admin.search_service.get" => MethodSpec::admin(false),
         "approval.request" => MethodSpec::regular(CapabilityTier::ReadOnly, true),
         "admin.approval.policy.get" | "admin.approval.list" | "admin.approval.get" => {
             MethodSpec::admin(false)
@@ -230,7 +231,9 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.transfer.export"
         | "admin.transfer.import"
         | "admin.transfer.finalize"
-        | "admin.tenant.set" => MethodSpec::admin(true),
+        | "admin.tenant.set"
+        | "admin.search_service.set"
+        | "admin.search_service.sync" => MethodSpec::admin(true),
         _ => return None,
     };
     Some(spec)
@@ -371,6 +374,9 @@ pub const ALL_METHOD_NAMES: &[&str] = &[
     "admin.tenant.get",
     "admin.tenant.set",
     "admin.tenant.stats",
+    "admin.search_service.get",
+    "admin.search_service.set",
+    "admin.search_service.sync",
 ];
 
 pub fn capability_error(

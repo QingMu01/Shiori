@@ -14,6 +14,7 @@ Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版
 - **格式适配与内容定位**：PNG 之外的图集/引擎描述（Aseprite、TexturePacker、LibGDX、Spine、Godot、Unity）与文档/表格/字幕（文本、Markdown、CSV/TSV、SRT/WebVTT/ASS、HTML、SVG、PDF、ZIP）以文件包保存为不可变版本，解析为可重建的内容 profile 与带稳定定位符（页、段落、单元格、cue 时间、归档条目、HTML/SVG 静态元素）的内容单元；`content.*` 查询提供格式能力与外部工具版本、解析/预览状态、单元分页、字符范围读取与受控预览，HTML/SVG 只输出静态文本、不执行或返回脚本；搜索支持 `format_id`/`format_subtype` 过滤并返回 `content_locations` 多处定位，PDF/ZIP 缺外部工具时以 `tool_missing` 降级且源文件仍可读取与导出。
 - **时间媒体与 FFmpeg**：视频/音频容器以不可变文件包保存为 `timed_media`，由受控 `ffprobe`/`ffmpeg` 探测轨道、时间基、显示几何与逐帧时间戳；共享有理数采样计划驱动定时帧条/联络表预览、`timed_frames` 导出与序列帧另存（`frame_sequence` + FileRefs/FrameMap/Sequence/`derived_from`）；`media_index` 任务索引侧载/内嵌字幕与故事板帧，支持 OCR、转写与画面相似检索、受控 WAV 试听 `content.audition` 及起止时间定位（`timed_match`/`content_locations`）；工具缺失/损坏/纯音频/静音以 `tool_missing`/`no_video_track` 降级且源文件仍可读可导出。
 - **模型与骨骼动画**：3D glTF/GLB 与 OBJ/MTL、Spine 3.8/4.x 骨架+图集包与 Live2D model3 包以不可变文件包保存为 `model`，独立二进制模型包（`spine_skel`/`moc3`/`fbx`/`blend`）只做识别与头部报告；解析为可重建的模型摘要与 `model_*`/`spine_*`/`live2d_*` 内容单元，内置确定性渲染器（`shiori-model-raster`/`shiori-spine-collage`/`shiori-live2d-sheet`）提供多视图/皮肤/动作/贴图页预览，渲染器禁用时以 `shiori-texture-thumb` 降级并保留源文件可读可导出；搜索支持 `model_family`/`model_action`/`model_skin`/`model_expression`/`model_material`/`model_motion_group` 过滤与显式 facet，`content.*`/`previews.model` 可按版本复验换版、历史与导出包。
+- **独立只读检索服务**：可选 `shiori-search` 进程只读取 Core 物化的派生快照（`<library>/derived/search_service/snapshot.json` schema v1，私有原子写），在 Core 给定的可见候选 `(asset_id, version_id)` 范围与当前版本/索引代次内计算词法候选；仅监听字面量环回地址、单行 NDJSON、限额/超时/并发与稳定错误，不打开 `catalog.db`/Blob/其他派生文件。Core 以 `admin.search_service.get/set/sync` 配置/同步并复核响应（库标识/代次/候选范围/当前版本/ACL），服务不可达/超时/坏协议/非法或超大响应/持续陈旧时自动降级进程内词法路径并在 `retrieval.search_service`/`notes` 说明；默认关闭，关闭时行为不变。
 - **远程部署与多租户**：每个租户使用专属库、Core、运行时与备份；Core 可选启用环回 TCP 数据/管理监听（实际地址写入运行时 `data.tcp`/`admin.tcp`，默认仅字面量环回，非环回须显式 `SHIORI_ALLOW_REMOTE_BIND=1` 且置于 TLS 终止代理或 SSH 隧道之后，Core 不内置 TLS），`admin.tenant.get/set` 记录库租户归属并由 Hub 校验/配额约束（`max_libraries`/`max_transfer_bytes`）。Hub 所有库、检索、路由与跨库移动操作按租户过滤，跨租户引用不可见/返回 `out_of_scope`；库注册可经 TCP 地址或运行时描述符与 env/文件/默认令牌来源连接，令牌值不落状态/日志/输出。`library failover` 在确认旧 Core 优雅停止并释放写权后验证新 Core 的库标识/租户/schema 并原子更新注册，支持备份恢复到新路径后的主机接管。
 - **多库与跨库移动**：每个素材库由独立权威 Core 拥有；独立协调器 `shiori-hub` 只保存库注册表、传输进度与协调审计并通过 Core API 工作。跨库检索由各库在自身权限与生命周期范围内召回，按库排名 RRF 合并（`weight/(60+rank)`，不比较不同模型空间的原始分数）、按 FileRef 内容指纹去重、使用绑定各库索引代次的分页游标，并在结果卡保留库归属以便预览/内容读取路由回原库；离线库在覆盖率中说明且不影响其他在线库。跨库移动采用自包含文件包与 export/import/finalize/status 回执：先校验摘要/Blob/引用并原子发布，目标库接收并校验后才将源资产移入回收站（保留版本与恢复），支持位置覆盖、目标冲突与 `source_changed` 保护，协调器 `plan/commit/resume` 在步骤间中断或状态未保存时按两端回执恢复。
 - **面向 AI 的检索**：结构化过滤、词法检索、文本与视觉向量、帧级索引和渐进式预览相结合；模型输出只进入可重建的派生层。
@@ -32,7 +33,7 @@ AI 客户端 ──MCP──> MCP 适配器 ─┐
                                                      └─ Workers / 派生索引
 ```
 
-- **Core**：常驻权威进程，持有库目录、SQLite 目录、内容寻址 Blob、审计、任务与 outbox，并维护可重建的检索与预览派生数据。
+- **Core**：常驻权威进程，持有库目录、SQLite 目录、内容寻址 Blob、审计、任务与 outbox，并维护可重建的检索与预览派生数据；可选独立只读检索服务 `shiori-search`（归属 `crates/shiori-core`）由 Core 配置、物化派生快照并在查询时复核整合，不持有权威状态。
 - **MCP 适配器**：独立进程，提供本机 stdio 与鉴权回环 HTTP 两种传输，按会话档位暴露只读、元数据写和内容写工具（当前 21 个，档位可见 13/15/21，含内容检查/试听/模型摘要与选择器 `inspect_content`、定时与模型预览 `get_previews`、时间参考 `find_similar`、权利读取 `get_rights`、搜索格式/模型过滤/facet 与 `content_locations`/时间定位提示）；可直接以素材库目录（`SHIORI_LIBRARY_DIR`/`--library`）为入口，由适配器按默认运行时（或显式提供的运行时覆盖）启动或复用独立 Core 并核验库身份；桌面端“连接 AI”向导生成的 stdio 配置在默认运行时只包含素材库目录与主体 ID（Core 使用自定义运行时则附带相同运行时覆盖），也可托管本地回环 HTTP MCP 服务并生成对应配置。
 - **CLI**：面向脚本与管理员的 Core 生命周期、库管理、检索、内容（含 `content formats/inspect/units/read-unit/preview/audition`、`preview timed`、`preview model`、`media index submit`、非 PNG/时间媒体/模型文件包导入/解析与转录分析）、权利与访问规则管理、交付、审批、模型分析/索引切换、多库协调（`shiori hub library/search/asset/preview/content/transfer/tenant`）与运维命令入口。
 - **桌面 UI**：Tauri 2 桌面界面，围绕素材库、导入、智能体、待处理与设置五个视图支持普通用户流程；素材库页提供只读“多库”标签展示 Hub 已注册库的在线/离线、身份与 schema 状态，并可跨库检索并查看结果来源库、重复来源与覆盖说明（不提供库注册或跨库移动 UI）。桌面不直接访问数据库、Blob 或派生索引，只通过 Core API 与 Hub 协调器工作。
@@ -50,7 +51,7 @@ AI 客户端 ──MCP──> MCP 适配器 ─┐
 ```text
 crates/
   shiori-api/    Core API 契约类型、协议信封与同步客户端
-  shiori-core/   Core 库与 shiori-core 常驻进程
+  shiori-core/   Core 库、shiori-core 常驻进程与独立只读检索服务 shiori-search
   shiori-cli/    CLI 可执行文件 shiori
   shiori-hub/    多库协调器库（库注册/探测、跨库检索合并去重、跨库移动状态机）
   shiori-mcp/    MCP 适配器可执行文件 shiori-mcp
@@ -58,6 +59,22 @@ apps/desktop/    Tauri 2 + Vue 3 桌面界面与桌面壳
 packaging/       Arch Linux 打包配方与发布安装说明
 scripts/         版本校验、发布打包与干净安装冒烟脚本
 docs/            设计书、实现计划、接口契约、验收手册、发布记录与评估报告
+```
+
+
+### 独立只读检索服务（可选，默认关闭）
+
+Core 与 `shiori-search` 分进程部署；服务只读取 Core 同步的只读派生快照，权限、候选范围、版本与最终结果始终由 Core 复核。默认关闭时检索完全在 Core 内完成。通过 admin 通道的 `admin.search_service.get/set/sync` 配置并同步快照后启动服务（仅字面量环回地址；端口 0 时实际地址写入私有 ready-file）：
+
+```bash
+# 管理员 Core API：查看状态、启用回环服务并同步快照（CLI/桌面按钮留待后续适配）
+# admin.search_service.set {"enabled": true, "endpoint": "127.0.0.1:41888"}
+# admin.search_service.sync {}
+
+# 独立部署只读服务（只读 snapshot，不打开数据库/Blob；ready-file 内容为实际 IP:PORT）
+shiori-search --snapshot /data/lib/derived/search_service/snapshot.json --listen 127.0.0.1:41888 --ready-file /run/user/1000/shiori-search.ready
+
+# 关闭服务或不可达/超时/坏响应时，assets.search 自动降级为进程内词法检索并在 notes 记录
 ```
 
 ## 文档

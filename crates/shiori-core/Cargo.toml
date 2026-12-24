@@ -12,6 +12,10 @@ path = "src/lib.rs"
 name = "shiori-core"
 path = "src/main.rs"
 
+[[bin]]
+name = "shiori-search"
+path = "src/bin/shiori-search.rs"
+
 [dependencies]
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }

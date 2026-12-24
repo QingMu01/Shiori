@@ -1257,6 +1257,29 @@ impl ApiClient {
     pub fn admin_tenant_stats(&mut self) -> Result<TenantStatsResult, ClientError> {
         self.call("admin.tenant.stats", &EmptyParams {})
     }
+
+    pub fn admin_search_service_get(&mut self) -> Result<SearchServiceStatus, ClientError> {
+        self.call("admin.search_service.get", &EmptyParams {})
+    }
+
+    pub fn admin_search_service_set(
+        &mut self,
+        params: &SearchServiceSetParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<SearchServiceSetResult, ClientError> {
+        self.call_with_key("admin.search_service.set", params, idempotency_key)
+    }
+
+    pub fn admin_search_service_sync(
+        &mut self,
+        idempotency_key: Option<&str>,
+    ) -> Result<SearchServiceSyncResult, ClientError> {
+        self.call_with_key(
+            "admin.search_service.sync",
+            &EmptyParams {},
+            idempotency_key,
+        )
+    }
 }
 
 /// Reads and trims an admin token from an explicit file path.

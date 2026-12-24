@@ -62,6 +62,8 @@ pub mod runtime;
 pub mod samples;
 pub mod save_as;
 pub mod search;
+pub mod search_service;
+pub mod search_service_core;
 pub mod server;
 pub mod sessions;
 pub mod shutdown;

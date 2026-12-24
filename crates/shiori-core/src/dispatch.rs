@@ -552,6 +552,7 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "admin.transfer.status"
             | "admin.tenant.get"
             | "admin.tenant.stats"
+            | "admin.search_service.get"
     )
 }
 
@@ -730,6 +731,13 @@ fn dispatch_authenticated(
             crate::tenant::set(state, auth, params_value, idempotency_key, request_id)
         }
         "admin.tenant.stats" => crate::tenant::stats(state, params_value),
+        "admin.search_service.get" => crate::search_service_core::get(state, params_value),
+        "admin.search_service.set" => {
+            crate::search_service_core::set(state, auth, params_value, idempotency_key, request_id)
+        }
+        "admin.search_service.sync" => {
+            crate::search_service_core::sync(state, auth, params_value, idempotency_key, request_id)
+        }
         "assets.import.plan" => {
             crate::import::plan(state, auth, params_value, idempotency_key, request_id)
         }

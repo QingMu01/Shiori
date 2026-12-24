@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::search_service::{MAX_MATCHED_TERMS, MAX_SERVICE_TERMS};
 use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -17,10 +18,10 @@ use shiori_api::{
     FacetValueType, FacetsListResult, FileRole, FrameStructureMode, FrameView, HitReason,
     HitReasonKind, InlinePreview, LifecycleState, MAX_SEARCH_LIMIT, MetadataFields,
     PreviewBackground, PreviewKind, PreviewManifest, PreviewRef, ProcessingState, ProcessingStatus,
-    Rational, RetrievalCoverage, RetrievalInfo, RetrievalMode, RightsField, RightsReviewStatus,
-    RightsStatus, SearchCard, SearchFacts, SearchFilters, SearchInterpretation, SearchParams,
-    SearchResult, SearchResultLevel, SequenceView, SoftIntent, TaskKind, TimedHitBasis, TimedMatch,
-    TimedTrackKind,
+    Rational, RetrievalCoverage, RetrievalInfo, RetrievalMode, RetrievalSearchService, RightsField,
+    RightsReviewStatus, RightsStatus, SearchCard, SearchFacts, SearchFilters, SearchInterpretation,
+    SearchParams, SearchResult, SearchResultLevel, SequenceView, SoftIntent, TaskKind,
+    TimedHitBasis, TimedMatch, TimedTrackKind,
 };
 
 use crate::access::AccessScope;
@@ -338,6 +339,7 @@ pub(crate) struct Snapshot {
     pub(crate) heads: Vec<analysis::IndexHeadRow>,
     pub(crate) revisions: Vec<ActiveRevision>,
     pub(crate) access_generation: u64,
+    pub(crate) search_service: crate::search_service_core::SearchServiceConfig,
 }
 
 /// Checks the authority/head/alias state a snapshot was built from. Unrelated
@@ -636,6 +638,7 @@ pub(crate) fn load_snapshot_with_overrides(
     let access_generation = store::access_generation(conn)?;
     let providers = SearchProviders::load_with_overrides(conn, overrides)?;
     let heads = analysis::list_index_heads(conn)?;
+    let search_service = crate::search_service_core::read_config(conn)?;
 
     let index_rows: Vec<(
         String,
@@ -939,7 +942,47 @@ pub(crate) fn load_snapshot_with_overrides(
         heads,
         revisions,
         access_generation,
+        search_service,
     })
+}
+
+/// Projects active current-version derived documents into the read-only
+/// snapshot shape consumed by `shiori-search` (contract §8.68).
+pub(crate) fn snapshot_documents_from_snapshot(
+    snapshot: &Snapshot,
+) -> Vec<crate::search_service::SnapshotDocument> {
+    snapshot
+        .candidates
+        .iter()
+        .map(|candidate| crate::search_service::SnapshotDocument {
+            asset_id: candidate.asset_id.clone(),
+            version_id: candidate.version.version_id.clone(),
+            filename: candidate.doc.filename.clone(),
+            title: candidate.doc.title.clone(),
+            summary: candidate.doc.summary.clone(),
+            description: candidate.doc.description.clone(),
+            tags: candidate.doc.tags.clone(),
+            aliases: candidate.doc.aliases.clone(),
+            semantic_summary: candidate.doc.semantic_summary.clone(),
+            semantic_description: candidate.doc.semantic_description.clone(),
+            semantic_tags: candidate.doc.semantic_tags.clone(),
+            semantic_scenes: candidate.doc.semantic_scenes.clone(),
+            ocr: candidate
+                .doc
+                .ocr
+                .iter()
+                .filter(|entry| !entry.text.is_empty())
+                .map(|entry| entry.text.clone())
+                .collect(),
+            content: candidate
+                .doc
+                .content
+                .iter()
+                .filter(|entry| !entry.text.is_empty())
+                .map(|entry| entry.text.clone())
+                .collect(),
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2051,24 +2094,7 @@ fn candidate_field_readable(candidate: &Candidate, field: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 fn normalize_text(input: &str) -> String {
-    let mut output = String::new();
-    let mut pending_space = false;
-    for ch in input.chars() {
-        if ch == '_' || ch == '-' || ch.is_whitespace() {
-            if !output.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if pending_space {
-            output.push(' ');
-            pending_space = false;
-        }
-        for lower in ch.to_lowercase() {
-            output.push(lower);
-        }
-    }
-    output
+    crate::search_service::normalize_text(input)
 }
 
 fn is_query_delimiter(ch: char) -> bool {
@@ -6372,14 +6398,133 @@ fn search_snapshot(
     // Lexical route (includes current valid semantic-derived text).
     let mut lex_ranks: HashMap<usize, usize> = HashMap::new();
     let mut lex_hits = HashMap::new();
+    let mut service_status: Option<RetrievalSearchService> = None;
     if lexical_attempt {
         let query_phrase = query_text.as_str();
         let mut hits = Vec::new();
-        for filter in &filtered {
-            let candidate = &snapshot.candidates[filter.candidate_index];
-            let hit = evaluate_lexical(candidate, query_phrase, &understanding.terms, &aliases);
-            if hit.score > 0 {
-                hits.push((filter.candidate_index, hit));
+        let service_enabled =
+            snapshot.search_service.enabled && snapshot.search_service.endpoint.is_some();
+        let mut use_service = service_enabled && !filtered.is_empty();
+        let mut service_terms: Vec<String> = Vec::new();
+        let mut service_fallback: Option<crate::search_service_core::FallbackReason> = None;
+        if use_service {
+            let units = build_query_units(Some(query_phrase), &understanding.terms, &aliases);
+            service_terms = units.into_iter().map(|unit| unit.needle).collect();
+            if service_terms.len() > MAX_SERVICE_TERMS {
+                use_service = false;
+                service_fallback = Some(crate::search_service_core::FallbackReason::ProtocolError);
+            }
+        }
+        let mut service_outcome_used = false;
+        if use_service {
+            let filtered_map: HashMap<(&str, &str), usize> = filtered
+                .iter()
+                .map(|filter| {
+                    let candidate = &snapshot.candidates[filter.candidate_index];
+                    (
+                        (
+                            candidate.asset_id.as_str(),
+                            candidate.version.version_id.as_str(),
+                        ),
+                        filter.candidate_index,
+                    )
+                })
+                .collect();
+            let candidates = filtered
+                .iter()
+                .map(|filter| {
+                    let candidate = &snapshot.candidates[filter.candidate_index];
+                    crate::search_service::SearchServiceCandidateRef {
+                        asset_id: candidate.asset_id.clone(),
+                        version_id: candidate.version.version_id.clone(),
+                    }
+                })
+                .collect();
+            let limit = crate::search_service::MAX_SERVICE_LIMIT;
+            match crate::search_service_core::query_with_sync(
+                state,
+                &snapshot.search_service,
+                snapshot.index_generation,
+                candidates,
+                service_terms,
+                limit,
+            ) {
+                Ok(used) => {
+                    let mut seen = HashSet::new();
+                    for row in &used.response.results {
+                        let Some(index) = filtered_map
+                            .get(&(row.asset_id.as_str(), row.version_id.as_str()))
+                            .copied()
+                        else {
+                            continue;
+                        };
+                        let candidate = &snapshot.candidates[index];
+                        if candidate.version.version_id != row.version_id || !seen.insert(index) {
+                            continue;
+                        }
+                        let mut hit = evaluate_lexical(
+                            candidate,
+                            query_phrase,
+                            &understanding.terms,
+                            &aliases,
+                        );
+                        if hit.score <= 0 {
+                            continue;
+                        }
+                        if !row.matched_terms.is_empty() {
+                            let terms: Vec<&str> = row
+                                .matched_terms
+                                .iter()
+                                .take(MAX_MATCHED_TERMS)
+                                .map(String::as_str)
+                                .collect();
+                            let detail: String =
+                                format!("search service matched terms: {}", terms.join(", "))
+                                    .chars()
+                                    .take(512)
+                                    .collect();
+                            hit.shared_reasons.push(HitReason {
+                                kind: HitReasonKind::Lexical,
+                                field: "search_service".to_string(),
+                                detail,
+                            });
+                        }
+                        hits.push((index, hit));
+                    }
+                    if used.response.truncated {
+                        route_truncated = true;
+                    }
+                    push_unique(&mut notes, "search_service_used");
+                    service_status = Some(RetrievalSearchService {
+                        status: "used".to_string(),
+                        index_generation: Some(used.index_generation),
+                        snapshot_sha256: Some(used.snapshot_sha256),
+                        reason: None,
+                    });
+                    service_outcome_used = true;
+                }
+                Err(reason) => {
+                    service_fallback = Some(reason);
+                }
+            }
+        }
+        if !service_outcome_used {
+            for filter in &filtered {
+                let candidate = &snapshot.candidates[filter.candidate_index];
+                let hit = evaluate_lexical(candidate, query_phrase, &understanding.terms, &aliases);
+                if hit.score > 0 {
+                    hits.push((filter.candidate_index, hit));
+                }
+            }
+            if let Some(reason) = service_fallback {
+                let code = reason.as_str();
+                push_unique(&mut notes, &format!("search_service_fallback: {code}"));
+                service_status = Some(RetrievalSearchService {
+                    status: "fallback".to_string(),
+                    index_generation: Some(snapshot.index_generation),
+                    snapshot_sha256: None,
+                    reason: Some(code.to_string()),
+                });
             }
         }
         hits.sort_by_key(|(index, hit)| {
@@ -7513,6 +7658,7 @@ fn search_snapshot(
             visual_space_id: snapshot.providers.visual_space_id.clone(),
         },
         notes,
+        search_service: service_status,
     };
 
     let items_empty = cards.is_empty();
