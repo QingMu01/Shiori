@@ -2963,7 +2963,7 @@ fn schema_v20_to_v21_migration_backup_restore_lazy_rebuild_and_index_rebuild() {
     {
         let db = Connection::open(ws.library.join("catalog.db")).unwrap();
         db.execute_batch(
-            "DELETE FROM schema_migrations WHERE version IN (21, 22);
+            "DELETE FROM schema_migrations WHERE version IN (21, 22, 23);
              UPDATE asset_classes
              SET support_status = 'reserved',
                  description = 'Reserved for 3D, Spine and Live2D model packages (phase 5.3).'
@@ -2978,7 +2978,7 @@ fn schema_v20_to_v21_migration_backup_restore_lazy_rebuild_and_index_rebuild() {
 
     ws.restart();
     let info = ws.admin.admin_server_info().expect("info after migration");
-    assert_eq!(info.server.library_schema_version, 22);
+    assert_eq!(info.server.library_schema_version, 23);
     let backups: Vec<String> = fs::read_dir(ws.library.join("backups"))
         .unwrap()
         .flatten()
@@ -2988,7 +2988,7 @@ fn schema_v20_to_v21_migration_backup_restore_lazy_rebuild_and_index_rebuild() {
     assert!(
         backups
             .iter()
-            .any(|name| name.starts_with("migration-v20-to-v22-")),
+            .any(|name| name.starts_with("migration-v20-to-v23-")),
         "{backups:?}"
     );
     {
@@ -3039,7 +3039,7 @@ fn schema_v20_to_v21_migration_backup_restore_lazy_rebuild_and_index_rebuild() {
             Some("backup-v21"),
         )
         .expect("create backup");
-    assert_eq!(backup.library_schema_version, 22);
+    assert_eq!(backup.library_schema_version, 23);
     let verified = ws
         .admin
         .admin_backup_verify(&BackupVerifyParams {
@@ -3047,7 +3047,7 @@ fn schema_v20_to_v21_migration_backup_restore_lazy_rebuild_and_index_rebuild() {
         })
         .expect("verify backup");
     assert!(verified.valid, "{verified:?}");
-    assert_eq!(verified.library_schema_version, Some(22));
+    assert_eq!(verified.library_schema_version, Some(23));
 
     let bad_model = ws._tmp.path().join("bad-v21-model");
     copy_dir_recursive(Path::new(&backup.path), &bad_model);
@@ -3125,7 +3125,7 @@ fn schema_v20_to_v21_migration_backup_restore_lazy_rebuild_and_index_rebuild() {
             Some("restore-v21"),
         )
         .expect("restore backup");
-    assert_eq!(restore.library_schema_version, 22);
+    assert_eq!(restore.library_schema_version, 23);
     assert!(restore.derived_cleared);
     {
         let db = Connection::open(restore_target.join("catalog.db")).unwrap();
@@ -3150,7 +3150,7 @@ fn schema_v20_to_v21_migration_backup_restore_lazy_rebuild_and_index_rebuild() {
         ],
     );
     let restored_info = restored_admin.admin_server_info().expect("restored info");
-    assert_eq!(restored_info.server.library_schema_version, 22);
+    assert_eq!(restored_info.server.library_schema_version, 23);
     // Lazy content rebuild from the restored authoritative package.
     let restored_inspect = restored_admin
         .content_inspect(&ContentInspectParams {

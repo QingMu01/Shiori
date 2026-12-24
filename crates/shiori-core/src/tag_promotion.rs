@@ -687,6 +687,7 @@ fn revert_inner(
                         .into_iter()
                         .collect(),
                     ),
+                    actor: None,
                     now_text: &now_text,
                     explicit_tag_rewrite: false,
                 },
@@ -892,6 +893,7 @@ pub(crate) fn promote_after_semantic_tx(
                     .into_iter()
                     .collect(),
             ),
+            actor: None,
             now_text,
             explicit_tag_rewrite: false,
         },
@@ -1013,6 +1015,7 @@ pub(crate) fn invalidate_on_version_change_tx(
                 )),
                 event_type: metadata_commands::EVENT_METADATA_REVERTED,
                 event_extra: Some(event_extra),
+                actor: None,
                 now_text,
                 explicit_tag_rewrite: false,
             },

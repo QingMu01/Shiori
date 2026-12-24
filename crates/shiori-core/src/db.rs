@@ -12,7 +12,7 @@ use crate::error::{StartupError, StartupErrorKind};
 use crate::time::now_rfc3339;
 
 /// Current library schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 22;
+pub const CURRENT_SCHEMA_VERSION: u32 = 23;
 
 struct Migration {
     version: u32,
@@ -131,6 +131,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 22,
         sql: V22_SCHEMA,
+        requires_foreign_keys_off: false,
+    },
+    Migration {
+        version: 23,
+        sql: V23_SCHEMA,
         requires_foreign_keys_off: false,
     },
 ];
@@ -1632,6 +1637,26 @@ CREATE TABLE IF NOT EXISTS transfer_receipts (
 );
 CREATE INDEX IF NOT EXISTS idx_transfer_receipts_asset
     ON transfer_receipts(asset_id, direction);
+"#;
+
+const V23_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS conflict_decisions (
+    decision_id TEXT PRIMARY KEY,
+    asset_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('metadata', 'frame_structure')),
+    base_ref TEXT NOT NULL,
+    expected_ref TEXT NOT NULL,
+    result_ref TEXT,
+    choices_json TEXT NOT NULL DEFAULT '[]',
+    actor_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_conflict_decisions_asset_kind
+    ON conflict_decisions(asset_id, kind, created_at DESC, decision_id DESC);
+CREATE INDEX IF NOT EXISTS idx_conflict_decisions_created
+    ON conflict_decisions(created_at DESC, decision_id DESC);
+INSERT OR IGNORE INTO settings(key, value) VALUES ('event_stream_epoch', '0');
 "#;
 
 pub struct Database {

@@ -76,6 +76,25 @@ impl AuthContext {
         }
     }
 
+    /// Actor summary embedded in collaboration event payloads. Never includes
+    /// tokens or secrets; matches the audit principal fields.
+    pub(crate) fn event_actor(&self) -> Value {
+        match self {
+            AuthContext::Admin => serde_json::json!({
+                "principal_kind": "human",
+                "principal_id": sessions::ADMIN_PRINCIPAL_ID,
+                "session_id": Value::Null,
+                "adapter": "admin",
+            }),
+            AuthContext::Session(row) => serde_json::json!({
+                "principal_kind": principal_kind_name(row),
+                "principal_id": row.principal.id,
+                "session_id": row.session_id,
+                "adapter": row.adapter,
+            }),
+        }
+    }
+
     pub(crate) fn field_source(
         &self,
         written_at: &str,
@@ -524,6 +543,7 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "session.info"
             | "session.capabilities"
             | "events.read"
+            | "events.watch"
             | "assets.get"
             | "assets.search"
             | "assets.find_similar"
@@ -575,6 +595,7 @@ fn is_read_only_ordinary_method(method: &str) -> bool {
             | "admin.tenant.get"
             | "admin.tenant.stats"
             | "admin.search_service.get"
+            | "admin.conflict_decisions.list"
     )
 }
 
@@ -618,6 +639,10 @@ fn dispatch_authenticated(
         "assets.find_similar" => crate::similar::find_similar(state, auth, params_value),
         "jobs.cancel" => crate::jobs::cancel(state, auth, params_value),
         "events.read" => (events_read(state, auth, params_value), false),
+        "events.watch" => (events_watch(state, auth, params_value), false),
+        "admin.conflict_decisions.list" => {
+            crate::collab::list_conflict_decisions(state, params_value)
+        }
         "admin.server.info" => {
             let result = state.admin_server_info().and_then(|info| {
                 serde_json::to_value(info).map_err(|error| db::internal_error("encode", error))
@@ -793,6 +818,9 @@ fn dispatch_authenticated(
             idempotency_key,
             request_id,
         ),
+        "assets.merge_metadata" => {
+            crate::collab::merge_metadata(state, auth, params_value, idempotency_key, request_id)
+        }
         "jobs.list" => crate::jobs::list(state, auth, params_value),
         "collections.list" => crate::collections::list(state, auth, params_value),
         "collections.update" => {
@@ -836,6 +864,13 @@ fn dispatch_authenticated(
             crate::assets::LifecycleOp::Restore,
         ),
         "assets.set_frame_structure" => crate::assets::set_frame_structure(
+            state,
+            auth,
+            params_value,
+            idempotency_key,
+            request_id,
+        ),
+        "assets.merge_frame_structure" => crate::collab::merge_frame_structure(
             state,
             auth,
             params_value,
@@ -965,42 +1000,57 @@ fn session_info(auth: &AuthContext) -> Result<Value, ApiError> {
     serde_json::to_value(&result).map_err(|error| db::internal_error("encode", error))
 }
 
-fn events_read(
-    state: &CoreState,
-    auth: &AuthContext,
-    params_value: &Value,
-) -> Result<Value, ApiError> {
-    params::check_known_keys(params_value, &["after_seq", "limit"], "events.read params")?;
-    let object = params_value
-        .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
-    let after_seq = params::optional_u64(object, "after_seq")?.unwrap_or(0);
-    let limit = match object.get("limit") {
+struct EventsPage {
+    events: Vec<Event>,
+    next_seq: u64,
+    latest_seq: u64,
+    oldest_available_seq: u64,
+    has_more: bool,
+    gap: bool,
+    stream_epoch: u64,
+    access_generation: u64,
+}
+
+fn parse_events_bounds(
+    object: &Map<String, Value>,
+    after_seq: u64,
+    limit: Option<u32>,
+    method: &str,
+) -> Result<(u64, u32), ApiError> {
+    let limit = match limit {
         None => shiori_api::DEFAULT_EVENTS_LIMIT,
-        Some(value) => {
-            let Some(raw) = value.as_u64() else {
-                return Err(params::invalid_params("limit must be an integer")
-                    .with_detail("field", "limit")
-                    .with_detail("reason", "invalid_type"));
-            };
-            if raw == 0 || raw > shiori_api::MAX_EVENTS_LIMIT as u64 {
+        Some(raw) => {
+            if raw == 0 || raw > shiori_api::MAX_EVENTS_LIMIT {
                 return Err(params::invalid_params("limit must be between 1 and 500")
                     .with_detail("field", "limit")
                     .with_detail("reason", "out_of_range")
                     .with_detail("min", 1)
                     .with_detail("max", shiori_api::MAX_EVENTS_LIMIT));
             }
-            raw as u32
+            raw
         }
     };
-    let _parsed: EventsReadParams = params::deserialize(params_value)?;
+    let _ = (object, method);
+    Ok((after_seq, limit))
+}
 
+fn read_events_page(
+    state: &CoreState,
+    auth: &AuthContext,
+    after_seq: u64,
+    limit: u32,
+) -> Result<EventsPage, ApiError> {
     let conn = state.db.lock();
+    if let Some(row) = auth.session() {
+        recheck_session(&conn, state.library_id(), Some(row.session_id.as_str()))?;
+    }
     let scope = if auth.is_admin() {
         crate::access::AccessScope::admin()
     } else {
         crate::access::AccessScope::load(&conn, auth)?
     };
+    let stream_epoch = store::event_stream_epoch(&conn)?;
+    let access_generation = store::access_generation(&conn)?;
     let (latest_db, oldest, latest_setting) = {
         let (latest_db, oldest) = db::map_db(
             "events bounds",
@@ -1021,15 +1071,16 @@ fn events_read(
     };
     let latest = latest_db.max(latest_setting);
     if latest == 0 {
-        let result = EventsReadResult {
+        return Ok(EventsPage {
             events: Vec::new(),
             next_seq: after_seq,
             latest_seq: 0,
             oldest_available_seq: 0,
             has_more: false,
             gap: false,
-        };
-        return serde_json::to_value(&result).map_err(|error| db::internal_error("encode", error));
+            stream_epoch,
+            access_generation,
+        });
     }
     let gap = after_seq < latest && (oldest == 0 || after_seq.saturating_add(1) < oldest);
     let start = if gap && oldest > 0 {
@@ -1112,15 +1163,162 @@ fn events_read(
     } else {
         last_scanned_seq.max(after_seq)
     };
-    let result = EventsReadResult {
+    Ok(EventsPage {
         events,
         next_seq,
         latest_seq: latest,
         oldest_available_seq: oldest,
         has_more,
         gap,
+        stream_epoch,
+        access_generation,
+    })
+}
+
+fn parse_events_after_seq(
+    object: &Map<String, Value>,
+    limit: &mut Option<u32>,
+) -> Result<u64, ApiError> {
+    let after_seq = params::optional_u64(object, "after_seq")?.unwrap_or(0);
+    *limit = match object.get("limit") {
+        None => None,
+        Some(value) => {
+            let Some(raw) = value.as_u64() else {
+                return Err(params::invalid_params("limit must be an integer")
+                    .with_detail("field", "limit")
+                    .with_detail("reason", "invalid_type"));
+            };
+            if raw == 0 || raw > shiori_api::MAX_EVENTS_LIMIT as u64 {
+                return Err(params::invalid_params("limit must be between 1 and 500")
+                    .with_detail("field", "limit")
+                    .with_detail("reason", "out_of_range")
+                    .with_detail("min", 1)
+                    .with_detail("max", shiori_api::MAX_EVENTS_LIMIT));
+            }
+            Some(raw as u32)
+        }
+    };
+    Ok(after_seq)
+}
+
+fn events_read(
+    state: &CoreState,
+    auth: &AuthContext,
+    params_value: &Value,
+) -> Result<Value, ApiError> {
+    params::check_known_keys(params_value, &["after_seq", "limit"], "events.read params")?;
+    let object = params_value
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    let mut limit = None;
+    let after_seq = parse_events_after_seq(object, &mut limit)?;
+    let _parsed: EventsReadParams = params::deserialize(params_value)?;
+    let (after_seq, limit) = parse_events_bounds(object, after_seq, limit, "events.read")?;
+    let page = read_events_page(state, auth, after_seq, limit)?;
+    let result = EventsReadResult {
+        events: page.events,
+        next_seq: page.next_seq,
+        latest_seq: page.latest_seq,
+        oldest_available_seq: page.oldest_available_seq,
+        has_more: page.has_more,
+        gap: page.gap,
+        stream_epoch: page.stream_epoch,
     };
     serde_json::to_value(&result).map_err(|error| db::internal_error("encode", error))
+}
+
+fn events_watch(
+    state: &CoreState,
+    auth: &AuthContext,
+    params_value: &Value,
+) -> Result<Value, ApiError> {
+    params::check_known_keys(
+        params_value,
+        &["after_seq", "limit", "timeout_ms"],
+        "events.watch params",
+    )?;
+    let object = params_value
+        .as_object()
+        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+    let mut limit = None;
+    let after_seq = parse_events_after_seq(object, &mut limit)?;
+    let timeout_ms = match object.get("timeout_ms") {
+        None => shiori_api::DEFAULT_EVENTS_WATCH_TIMEOUT_MS,
+        Some(value) => {
+            let Some(raw) = value.as_u64() else {
+                return Err(
+                    params::invalid_params("timeout_ms must be a non-negative integer")
+                        .with_detail("field", "timeout_ms")
+                        .with_detail("reason", "invalid_type"),
+                );
+            };
+            if raw > shiori_api::MAX_EVENTS_WATCH_TIMEOUT_MS {
+                return Err(
+                    params::invalid_params("timeout_ms must be between 0 and 30000")
+                        .with_detail("field", "timeout_ms")
+                        .with_detail("reason", "out_of_range")
+                        .with_detail("min", 0)
+                        .with_detail("max", shiori_api::MAX_EVENTS_WATCH_TIMEOUT_MS),
+                );
+            }
+            raw
+        }
+    };
+    let _parsed: shiori_api::EventsWatchParams = params::deserialize(params_value)?;
+    let (_, limit) = parse_events_bounds(object, after_seq, limit, "events.watch")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut cursor = after_seq;
+    let mut baseline_access: Option<u64> = None;
+    loop {
+        let observed = store::event_signal_generation();
+        let page = read_events_page(state, auth, cursor, limit)?;
+        if !page.events.is_empty() {
+            let result = shiori_api::EventsWatchResult {
+                events: page.events,
+                next_seq: page.next_seq,
+                latest_seq: page.latest_seq,
+                oldest_available_seq: page.oldest_available_seq,
+                has_more: page.has_more,
+                gap: page.gap,
+                stream_epoch: page.stream_epoch,
+                timed_out: false,
+            };
+            return serde_json::to_value(&result)
+                .map_err(|error| db::internal_error("encode", error));
+        }
+        if cursor < page.next_seq {
+            cursor = page.next_seq;
+        }
+        let baseline = *baseline_access.get_or_insert(page.access_generation);
+        let access_changed = baseline != page.access_generation;
+        let done = timeout_ms == 0
+            || std::time::Instant::now() >= deadline
+            || state.shutdown.is_requested()
+            || access_changed;
+        if done {
+            let result = shiori_api::EventsWatchResult {
+                events: Vec::new(),
+                next_seq: cursor,
+                latest_seq: page.latest_seq,
+                oldest_available_seq: page.oldest_available_seq,
+                has_more: false,
+                gap: page.gap,
+                stream_epoch: page.stream_epoch,
+                timed_out: true,
+            };
+            return serde_json::to_value(&result)
+                .map_err(|error| db::internal_error("encode", error));
+        }
+        if store::event_signal_generation() != observed {
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let wait = remaining.min(std::time::Duration::from_millis(50));
+        if wait.is_zero() {
+            continue;
+        }
+        let _ = store::wait_for_event_change(observed, wait);
+    }
 }
 
 fn event_field_readable(
@@ -1162,6 +1360,26 @@ fn job_visible_to_auth(
         return Ok(false);
     };
     Ok(owner_kind == "session" && owner_session_id.as_deref() == Some(session.session_id.as_str()))
+}
+
+fn filter_relation_array_for_access(
+    conn: &rusqlite::Connection,
+    scope: &crate::access::AccessScope,
+    value: &Value,
+) -> Result<Value, ApiError> {
+    let Some(items) = value.as_array() else {
+        return Ok(value.clone());
+    };
+    let mut visible = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(asset_id) = item.get("asset_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !scope.is_restricted() || scope.can_read_asset_by_id(conn, asset_id)? {
+            visible.push(item.clone());
+        }
+    }
+    Ok(Value::Array(visible))
 }
 
 fn filter_id_array_for_access(
@@ -1224,6 +1442,29 @@ fn event_visible_for_access(
                 }
                 object.insert(key.to_string(), Value::Array(visible));
             }
+        }
+        if let Some(Value::Array(items)) = object.get("decisions").cloned() {
+            let had_items = !items.is_empty();
+            let mut visible = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(field) = item.get("field").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !event_field_readable(conn, scope, &asset_id, field)? {
+                    continue;
+                }
+                let mut item = item.clone();
+                if field == "relations"
+                    && let Some(chosen) = item.get_mut("chosen_value")
+                {
+                    *chosen = filter_relation_array_for_access(conn, scope, chosen)?;
+                }
+                visible.push(item);
+            }
+            if had_items && visible.is_empty() {
+                return Ok(false);
+            }
+            object.insert("decisions".to_string(), Value::Array(visible));
         }
     }
     if let Some(Value::String(source_asset_id)) = object.get("source_asset_id").cloned()

@@ -707,6 +707,183 @@ impl TagNormalizer {
     }
 }
 
+/// Validates an explicitly chosen merge value for one descriptive field and
+/// returns its canonical JSON form (`None` means the field is cleared). Scalar
+/// fields accept a string or `null`, list fields an array of strings or
+/// `null`, and `relations` an array of writable relation refs or `null`.
+pub fn normalize_field_value(
+    field: &str,
+    value: &Value,
+    tags: &TagNormalizer,
+    asset_id: &str,
+) -> Result<Option<Value>, ApiError> {
+    if !METADATA_FIELD_ORDER.contains(&field) {
+        return Err(invalid(
+            format!("unknown field `{field}`"),
+            field,
+            "unknown_field",
+        ));
+    }
+    if value.is_null() {
+        return Ok(None);
+    }
+    if SCALAR_FIELDS.contains(&field) {
+        let Some(text) = value.as_str() else {
+            return Err(invalid(
+                format!("{field} must be a string or null"),
+                field,
+                "invalid_type",
+            ));
+        };
+        check_scalar_length(field, text)?;
+        return Ok(Some(Value::String(text.to_string())));
+    }
+    if LIST_FIELDS.contains(&field) {
+        let Some(items) = value.as_array() else {
+            return Err(invalid(
+                format!("{field} must be an array of strings or null"),
+                field,
+                "invalid_type",
+            ));
+        };
+        if items.len() > MAX_LIST_ENTRIES {
+            return Err(invalid(
+                format!("{field} may contain at most 64 entries"),
+                field,
+                "too_long",
+            ));
+        }
+        let mut result = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(text) = item.as_str() else {
+                return Err(invalid(
+                    format!("{field} must be an array of strings or null"),
+                    field,
+                    "invalid_type",
+                ));
+            };
+            if char_len(text) > 1024 {
+                return Err(invalid(
+                    format!("{field} entries must not exceed 1024 characters"),
+                    field,
+                    "too_long",
+                ));
+            }
+            result.push(text.to_string());
+        }
+        if result.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(Value::Array(
+            result.into_iter().map(Value::String).collect(),
+        )));
+    }
+    if field == "tags" {
+        let Some(items) = value.as_array() else {
+            return Err(invalid(
+                "tags must be an array of strings or null",
+                "tags",
+                "invalid_type",
+            ));
+        };
+        if items.len() > MAX_LIST_ENTRIES {
+            return Err(invalid(
+                "tags list may contain at most 64 entries",
+                "tags",
+                "too_long",
+            ));
+        }
+        let mut result: Vec<String> = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(text) = item.as_str() else {
+                return Err(invalid(
+                    "tags must be an array of strings or null",
+                    "tags",
+                    "invalid_type",
+                ));
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(invalid(
+                    "tags must not be empty after trimming",
+                    "tags",
+                    "invalid_value",
+                ));
+            }
+            if char_len(trimmed) > 64 {
+                return Err(invalid("tag exceeds 64 characters", "tags", "too_long"));
+            }
+            let normalized = tags.normalize(trimmed);
+            if !result.iter().any(|existing| existing == &normalized) {
+                result.push(normalized);
+            }
+        }
+        if result.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(Value::Array(
+            result.into_iter().map(Value::String).collect(),
+        )));
+    }
+    // Relations.
+    let Some(items) = value.as_array() else {
+        return Err(invalid(
+            "relations must be an array of relations or null",
+            "relations",
+            "invalid_type",
+        ));
+    };
+    if items.len() > MAX_LIST_ENTRIES {
+        return Err(invalid(
+            "relations list may contain at most 64 entries",
+            "relations",
+            "too_long",
+        ));
+    }
+    let mut relations: Vec<RelationRef> = Vec::with_capacity(items.len());
+    for item in items {
+        let relation: RelationRef = serde_json::from_value(item.clone()).map_err(|error| {
+            invalid(
+                format!("relations entries must be objects with kind and asset_id: {error}"),
+                "relations",
+                "invalid_type",
+            )
+        })?;
+        if !writable_relation_kind(relation.kind) {
+            return Err(invalid(
+                format!(
+                    "relation kind `{}` cannot be written through merge_metadata",
+                    relation.kind.as_str()
+                ),
+                "relations",
+                "invalid_relation_kind",
+            ));
+        }
+        if relation.asset_id.trim().is_empty() {
+            return Err(invalid(
+                "relation asset_id must not be empty",
+                "relations",
+                "invalid_value",
+            ));
+        }
+        if relation.asset_id == asset_id {
+            return Err(invalid(
+                "an asset cannot be related to itself",
+                "relations",
+                "self_relation",
+            ));
+        }
+        relations.push(relation);
+    }
+    sort_relations(&mut relations);
+    if relations.is_empty() {
+        return Ok(None);
+    }
+    let encoded = serde_json::to_value(&relations)
+        .map_err(|error| ApiError::new(ErrorCode::Internal, error.to_string()))?;
+    Ok(Some(encoded))
+}
+
 /// Builds the change list for revision 1 on import: every present field is
 /// recorded with `before = null`.
 pub fn initial_history_changes(fields: &MetadataFields) -> Vec<MetadataChange> {

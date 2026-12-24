@@ -4072,7 +4072,7 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
-             DELETE FROM schema_migrations WHERE version IN (16, 17, 18, 19, 20, 21, 22);",
+             DELETE FROM schema_migrations WHERE version IN (16, 17, 18, 19, 20, 21, 22, 23);",
         )
         .expect("downgrade catalog to v15");
         db.execute(
@@ -4131,7 +4131,7 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        22
+        23
     );
     let backups: Vec<PathBuf> = std::fs::read_dir(ws.library.join("backups"))
         .expect("backups")
@@ -4145,7 +4145,7 @@ fn schema_v15_rows_migrate_to_v16_with_external_and_pinned_defaults() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("migration-v15-to-v22-")
+            .starts_with("migration-v15-to-v23-")
     );
     let db = open_db(&ws.library);
     let provider: (String, String, i64, String) = db

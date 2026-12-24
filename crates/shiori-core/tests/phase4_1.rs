@@ -752,7 +752,7 @@ fn schema_v15_new_library_and_v14_migration() {
     let mut ws = Workspace::start();
     let (asset_id, version_id) = ws.import_sample(SampleCode::D);
     let info = ws.admin.server_info().expect("server info");
-    assert_eq!(info.library_schema_version, 22);
+    assert_eq!(info.library_schema_version, 23);
     {
         let db = open_db(&ws.library);
         for table in ["candidate_sets", "candidate_items", "job_history"] {
@@ -816,7 +816,7 @@ fn schema_v15_new_library_and_v14_migration() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
-             DELETE FROM schema_migrations WHERE version IN (15, 16, 17, 18, 19, 20, 21, 22);",
+             DELETE FROM schema_migrations WHERE version IN (15, 16, 17, 18, 19, 20, 21, 22, 23);",
         )
         .expect("downgrade to v14");
     }
@@ -830,7 +830,7 @@ fn schema_v15_new_library_and_v14_migration() {
     let (proc, mut admin) = CoreProc::start_env(&library, &runtime, &log, &[]);
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        22
+        23
     );
     let backups: Vec<String> = fs::read_dir(library.join("backups"))
         .expect("backups")
@@ -840,7 +840,7 @@ fn schema_v15_new_library_and_v14_migration() {
         .collect();
     assert_eq!(backups.len(), 1);
     assert!(
-        backups[0].starts_with("migration-v14-to-v22-"),
+        backups[0].starts_with("migration-v14-to-v23-"),
         "{backups:?}"
     );
     let asset = admin

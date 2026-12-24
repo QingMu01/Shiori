@@ -13727,6 +13727,7 @@ mod tests {
             None,
             &summary,
             &field_source,
+            None,
         )
         .expect("insert synthetic asset");
     }

@@ -626,7 +626,7 @@ fn hub_library_probe_cross_search_dedup_paging_and_routing() {
     let probed = hub_json(&hub_dir, &["library", "probe"]);
     for item in probed["libraries"].as_array().unwrap() {
         assert_eq!(item["online"], json!(true), "{item}");
-        assert_eq!(item["schema_version"], json!(22), "{item}");
+        assert_eq!(item["schema_version"], json!(23), "{item}");
         assert_eq!(item["matches_registration"], json!(true), "{item}");
     }
 

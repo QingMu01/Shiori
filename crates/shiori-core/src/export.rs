@@ -2645,6 +2645,17 @@ struct WorkerAuditOwner {
     adapter: Option<String>,
 }
 
+impl WorkerAuditOwner {
+    fn event_actor(&self) -> Value {
+        json!({
+            "principal_kind": self.principal_kind,
+            "principal_id": self.principal_id,
+            "session_id": self.session_id,
+            "adapter": self.adapter,
+        })
+    }
+}
+
 fn load_worker_owner(
     conn: &Connection,
     delivery: &DeliveryRow,
@@ -2875,6 +2886,7 @@ fn finalize_export_cancelled(
             "job_id": job.job_id,
             "target_path": delivery.target_path,
             "reason": "job_cancelled",
+            "actor": owner.event_actor(),
         }),
     )
     .map_err(|error| db::internal_error("event insert", error))?;
@@ -3012,6 +3024,7 @@ fn finalize_export_failure(
             "job_id": job.job_id,
             "target_path": delivery.target_path,
             "reason": reason,
+            "actor": owner.event_actor(),
         }),
     )
     .map_err(|error| db::internal_error("event insert", error))?;
@@ -3151,6 +3164,7 @@ fn finalize_export_delivered(
             "item_count": delivery.item_count.max(0) as u64,
             "output_count": total_outputs,
             "total_bytes": total_bytes,
+            "actor": owner.event_actor(),
         }),
     )
     .map_err(|error| db::internal_error("event insert", error))?;

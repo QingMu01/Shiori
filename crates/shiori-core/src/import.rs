@@ -2524,6 +2524,12 @@ fn commit_item(
         .collect();
     let field_source = draft.owner.field_source(&now_text);
     let created_by = draft.owner.actor_ref();
+    let event_actor = json!({
+        "principal_kind": draft.owner.principal_kind.clone(),
+        "principal_id": draft.owner.principal_id.clone(),
+        "session_id": draft.owner.owner_session_id.clone(),
+        "adapter": draft.owner.adapter.clone(),
+    });
     let result = (|| -> Result<Value, ApiError> {
         let mut conn = state.db.lock();
         let tx = db::map_db("transaction begin", conn.transaction())?;
@@ -2567,6 +2573,7 @@ fn commit_item(
             record.default_sequence.as_deref(),
             &record.frame_structure_summary,
             &field_source,
+            Some(&event_actor),
         )?;
         if let Some(parsed) = record.content.as_ref().or(deferred_parsed.as_ref()) {
             crate::content::insert_parsed_content_tx(

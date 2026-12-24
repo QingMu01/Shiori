@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.34 |
+| 版本 | v0.35 |
 | 日期 | 2026-12-24 |
 | 状态 | 设计基准 |
 | 项目 | Shiori |
-| 范围 | 产品定位、进程架构、数据模型、帧与序列、能力分级、MCP 接口、AI 检索与素材交付、连续选材与任务控制、模型切换与索引代次、权利事实与独立读取访问控制、格式适配与内容定位、时间媒体与采样交付、时间媒体检索与转写试听、模型与骨骼动画、多库协调与跨库移动、远程部署与多租户归属/主机接管、独立只读检索服务 |
+| 范围 | 产品定位、进程架构、数据模型、帧与序列、能力分级、MCP 接口、AI 检索与素材交付、连续选材与任务控制、模型切换与索引代次、权利事实与独立读取访问控制、格式适配与内容定位、时间媒体与采样交付、时间媒体检索与转写试听、模型与骨骼动画、多库协调与跨库移动、远程部署与多租户归属/主机接管、独立只读检索服务、实时协作与冲突处理 |
 
 > 本文定义 Shiori 的产品与系统设计；接口字段、错误码和 MCP 参数由契约文档细化。技术选型、交付范围和验收见[实现与交付计划](./IMPLEMENTATION.md)。
 
@@ -85,7 +85,7 @@ AI 所需的普通能力都能通过 MCP 在对应权限档位内完成；人类
 - 编辑能力限定为预览、切分、转码和导出，不含完整的图像、3D 或动画编辑器。
 - MCP 不提供 shell、SQL、任意文件路径或管理员能力。
 - 图集和引擎格式适配器按实际素材逐个接入；第一版不覆盖所有游戏引擎的私有格式。
-- 阶段 6.1 实现单机多库、协调器、跨库检索与跨库移动；阶段 6.2A 实现远程部署的环回 TCP 受保护入口、多租户归属/配额/范围与主机接管/单租户恢复；阶段 6.2B 实现可选独立只读检索服务：Core 物化只读派生快照，独立进程 `shiori-search` 在 Core 给定的可见候选范围与当前版本内计算词法候选，Core 复核并整合检索（§16.7）；多人实时协作（6.3）与阶段 7 在后续版本。
+- 阶段 6.1 实现单机多库、协调器、跨库检索与跨库移动；阶段 6.2A 实现远程部署的环回 TCP 受保护入口、多租户归属/配额/范围与主机接管/单租户恢复；阶段 6.2B 实现可选独立只读检索服务：Core 物化只读派生快照，独立进程 `shiori-search` 在 Core 给定的可见候选范围与当前版本内计算词法候选，Core 复核并整合检索（§16.7）；多人实时协作（6.3）由 §17 定义（事件长轮询、操作人与修订差异、元数据与播放语义三方合并及冲突决定记录、断线重连与范围变化）；阶段 7 在后续版本。
 - 访问控制独立于普通元数据；系统不承担数字版权管理（DRM）。
 - 权威内容只通过 Core 修改；外部修改作为导入内容生成新版本。
 
@@ -1066,7 +1066,7 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 - **写权释放与接管顺序**：`hub library failover --alias A --library <新库目录> --runtime-dir <新运行时> [地址/令牌来源/超时]` 先解析当前租户内注册项。写权必须可验证：本地库目录可见时实际打开 `core.lock` 做非阻塞独占加锁/解锁证明其已释放；目录缺失、锁文件缺失、无法取得锁、旧端点超时/不可达/探测失败或无法可靠确认离线时返回稳定 `write_ownership_unverified` 并拒绝接管且不修改注册（不提供绕过开关）。旧库在线时先校验注册身份与租户，再通过 admin 通道请求 `admin.shutdown`，等待端点明确拒绝连接（`connection_refused`，本地端点缺失等价；不接受超时/不可达）且本地锁可独占取得；旧端点已关闭但锁仍被其他进程持有超时返回 `old_core_still_online`；无法取得管理凭据时保留 `admin_token_unavailable` 并与写权未验证一样拒绝。
 - **替换实例验证**：接管前验证新 Core 在线、`admin.server.info.library_id` 与别名原库标识相同（不同拒绝 `library_mismatch`）、租户归属与注册租户一致（`tenant_id` 缺省按 `default` 比对，不同拒绝 `tenant_mismatch`）、schema 版本在支持范围内（高于当前支持拒绝 `schema_unsupported`）、库/运行时路径匹配，并以 data 通道打开会话确认数据入口实例（`library_id`/`started_at`/`pid`）、会话范围与主体一致。校验通过后原子更新库注册的目录、运行时、传输地址、令牌来源、名称与权重（保留别名、租户、库标识与注册时间），写 Hub 审计 `library.failover`（含旧/新注册、别名、库标识、租户、旧库在线/关机状态与 RFC3339 时间）。任何失败均不改注册。`shiori core restart`/`core upgrade` 保留原监听地址；原监听为非环回时，即使调用进程未设置开关也向后继 Core 显式传递 `SHIORI_ALLOW_REMOTE_BIND=1`，维持既有接管/运维边界。
 - **单租户恢复场景**：租户 A 的库在运行中创建备份并恢复到新库路径，新路径启动独立 Core（保留库标识、租户、审计与事件历史）；租户 B 在 A 备份、恢复与接管期间持续查询、读取与写入不受影响。对 A 执行 failover 后 Hub 将 A 路由到恢复实例，A 的搜索/读取/写入与审计连续、新事件序号在恢复历史之后递增且不碰撞；B 的数据、结果、写入与审计保持隔离。B 侧露出 `library_offline`/错误不阻塞其自身操作；跨租户仍不可见。
-- **失败场景**：旧库仍在运行且已确认释放写权失败时拒绝；新库离线、库标识不同、租户不同、schema 不兼容或数据通道不可达时拒绝；新库错误/旧库拒绝关机时保留原注册不变（旧库可能已停止，需重启旧实例或修正新实例后重试）。设备重启或 Core 离线时 Hub 探测报告离线与覆盖说明，其他租户及其他在线库继续可用。独立只读检索服务见 §16.7；实时协作（6.3）与阶段 7 尚未实现；真实 TLS 终止代理、跨主机网络与 Windows 实机部署留待后续验证。
+- **失败场景**：旧库仍在运行且已确认释放写权失败时拒绝；新库离线、库标识不同、租户不同、schema 不兼容或数据通道不可达时拒绝；新库错误/旧库拒绝关机时保留原注册不变（旧库可能已停止，需重启旧实例或修正新实例后重试）。设备重启或 Core 离线时 Hub 探测报告离线与覆盖说明，其他租户及其他在线库继续可用。独立只读检索服务见 §16.7；实时协作见 §17；阶段 7 尚未实现；真实 TLS 终止代理、跨主机网络与 Windows 实机部署留待后续验证。
 
 ### 16.7 独立只读检索服务
 
@@ -1077,10 +1077,47 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 
 ---
 
+## 17. 实时协作与冲突处理
+
+阶段 6.3 在权威 Core 内补足多客户端协作所需的事件长轮询、操作人与修订差异可见性、元数据与播放语义三方合并以及决定记录；Core 仍是唯一权威，适配器只按游标记取增量并在缺口、权限变化或库恢复后重读视图。库 schema v23 新增 `conflict_decisions` 决定记录表与 `settings.event_stream_epoch` 事件流代次。
+
+### 17.1 事件长轮询与游标
+
+- **`events.watch`**：data/admin 通道只读方法，参数 `{after_seq?, limit?, timeout_ms?}`；`after_seq` 与 `events.read` 一致为独占游标且默认 0，`limit` 1–500 默认 100，`timeout_ms` 0–30000 默认 5000；`0` 表示立即返回。结果复用事件页字段（`events`、`next_seq`、`latest_seq`、`oldest_available_seq`、`has_more`、`gap`）并增加 `stream_epoch` 与 `timed_out`。`events.read` 结果同样携带 `stream_epoch` 作为兼容扩展字段。
+- **立即返回与等待**：若 `after_seq` 之后存在调用方可见事件，立即返回 `timed_out = false` 的页；否则在单请求单响应内等待，直到出现可见事件、达到超时、发生服务关闭、会话撤销/过期或访问代次变化，再返回空页 `timed_out = true`。等待期间不持有数据库锁或全局写锁，也不发送服务端主动推送帧；事件插入通过进程内通知唤醒等待者，并以短间隔复核关闭与访问代次，避免丢失唤醒或长期占锁。
+- **游标推进与缺口**：扫描越过隐藏事件时 `next_seq` 推进到已扫描末尾，客户端重连不会重复扫描隐藏行；`has_more` 仅在满页后仍发现下一可见事件时置位，不产生幽灵页；事件日志裁剪后 `gap = true` 并从 `oldest_available_seq` 开始返回，调用方必须重读相关视图。`after_seq` 重复连接不重复返回事件；隐藏、撤销或换版后的过滤在返回前生效，与 `events.read` 共用同一可见性规则。
+- **操作人与差异**：协作关键事件（元数据更新/回退/复核/合并、资产创建/版本创建/删除/恢复/移动、审批请求/决定/执行/撤销、导出交付/失败、集合变更等）在 `data.actor` 中携带 `principal_kind`、`principal_id`、`session_id`、`adapter`，不包含令牌或秘密；元数据事件保留 `changed_fields`、`metadata_revision`、`previous_revision` 与合并决定，供客户端展示差异。`access.*` 事件对 data 会话不可见，隐藏资产/集合/交付/任务与不可读字段继续被裁剪，决定列表同样按字段可读性过滤。
+- **重连与范围变化**：客户端按 `after_seq` 重连、按 `seq` 去重；缺口或 `stream_epoch` 变化（见 §17.4）时重读视图。权限调整使访问代次变化时等待中的调用及时返回，重新加载范围后再次读取；会话撤销/过期在等待中被发现时返回稳定未鉴权错误；Core 关闭使等待中的调用在排空窗口内安全返回。
+
+### 17.2 元数据三方合并
+
+- **`assets.merge_metadata`**：data/admin，需 `metadata_write`（admin 绕过），支持幂等键与 `dry_run`。参数 `{asset_id, base_revision, expected_revision, patch, choices?, dry_run?}`：`expected_revision` 必须等于当前 `metadata_revision`，否则 `stale_revision` 并附调用方可读的当前元数据；`base_revision` 为调用方先前读取的基线修订，必须为 1–当前修订，可从元数据历史重建；`patch` 沿用 `update_metadata` 的字段、类型、长度、标签归一化与关系语义。
+- **合并判定**：Core 从历史重建 base 描述字段，将 `patch` 应用到 base 得到 local，与当前权威 current 逐描述字段（固定字段顺序，不含 `collections`）比较：local 未改保留 current；local 改而 current 未改取 local；双方都改且相等视为一致；双方都改且不同为冲突。调用方为冲突字段选择 `local`、`current` 或 `manual`（必须提供按字段类型校验的人工值，包括标签归一化、关系种类/自引用检查与可清空）；缺失决定则收集未解决冲突并返回 `status = "needs_resolution"` 与完整 `conflicts[{field, base, local, current}]`，不写权威、不记审计/事件/决定。
+- **结果与写入**：全部解决后若结果与 current 相同返回 `no_changes`/`would_no_changes`；否则经既有元数据提交路径生成新修订（字段策略、人工值保护、关系目标、来源/复核、历史修订、审计、outbox、分析失效与事件 `asset.metadata_merged` 同事务生效），递增索引代次。`dry_run` 返回 `would_merge` 或 `would_no_changes`，不改写、不记录幂等与决定。响应 `MetadataMergeResult` 返回状态、未解决冲突、`applied_fields`、`decisions[{field, decision, chosen_value?}]`、修订与按 ACL 过滤的元数据视图；未解决冲突不泄露隐藏字段值，隐藏资产返回 `not_found`，不可读写字段返回 `field_out_of_scope`。幂等重放按当前访问裁剪或对隐藏资产返回 `not_found`。
+- **决定记录**：实际合并在同一事务写入 `conflict_decisions`（`kind = "metadata"`，`base_ref = base_revision`、`expected_ref = expected_revision`、`result_ref = 新修订`，`choices_json` 记录每字段 `base`/`local`/`current`/`final`/`decision`，`actor_json` 记录操作人，`detail_json` 记录资产/修订/变更字段/决定）；审计记录合并上下文，事件携带决定与操作人。
+- **来源与权限**：AI/human/admin 主体按认证身份记录来源与 actor；字段策略与人工值保护独立生效；合并选择的值都经字段策略校验，admin 通道绕过字段策略但仍受生命周期与 ACL 资源可见性约束。
+
+### 17.3 播放语义合并
+
+- **`assets.merge_frame_structure`**：data/admin，需 `full_content_write`（admin 绕过），支持幂等键与 `dry_run`。参数 `{asset_id, base_version_id, expected_version_id, frame_structure, choices?, dry_run?}`。`base_version_id` 必须是该资产历史版本之一（否则 `invalid_request`）；`expected_version_id` 必须等于当前版本，否则 `stale_version` 并返回当前版本号、结构摘要与基线引用，便于重读。回收站资产不可编辑，隐藏资产返回 `not_found`。
+- **规范化与版本**：`frame_structure` 通过 `set_frame_structure` 同等的帧结构规范化与校验（网格/explicit/files/空帧/序列/计时/边界/文件引用），按当前版本 FileRef 归一化并计算与当前版本的结构差异。`dry_run` 返回 `would_merge`/`would_no_changes`、归一化摘要与差异，不创建版本、不写决定。正式合并经既有结构更新逻辑创建不可变新版本（`origin = structure_update`、版本号递增、复用当前 FileRef/Blob、旧版本与历史引用保留、默认序列/预览/索引/搜索失效与重建语义不变），当前版本更新，写入审计、`asset.version_created` 与 `asset.frame_structure_merged` 事件并递增索引代次。
+- **决定记录与结果**：提交在同一事务写入 `conflict_decisions`（`kind = "frame_structure"`，`base_ref = base_version_id`、`expected_ref = expected_version_id`、`result_ref = 新 version_id`，`choices_json` 包含合并规格摘要、差异与决定列表，`actor_json` 记录操作人，`detail_json` 记录前后版本）。`choices` 为可选决定记录（默认 `manual`），原样归一化后回显。响应 `FrameStructureMergeResult` 包含状态、`version_id?`、`version_number?`、`summary?`、`diff?` 与 `decisions`；无变化返回 `no_changes`/`would_no_changes` 不建版本。幂等重放返回原结果，当前访问隐藏资产时返回 `not_found`。
+- **并发与历史**：两人基于同一版本提交结构变更时，先提交者创建新版本，后提交者得到 `stale_version`；后提交者读到新版本后以 `base_version_id = 旧版`、`expected_version_id = 当前版` 提交合并后的结构，创建下一版本并记录决定。撤销一个会话不影响其他会话继续编辑；旧版本、预览、检索与导出仍按版本语义读取，检索只返回当前版本。
+
+### 17.4 决定查询、备份恢复与事件流代次
+
+- **决定记录查询**：`admin.conflict_decisions.list`（仅 admin，只读）按 `asset_id?`、`kind?`、`limit?`（1–200，默认 50）、`cursor?`（上页最后一个 `decision_id`）按时间倒序返回 `ConflictDecisionView`（含 `decision_id`、`asset_id`、`kind`、`base_ref`、`expected_ref`、`result_ref?`、`choices`、`actor`、`created_at`、`detail`），供审计与 UI 展示；非法游标返回 `invalid_request`。
+- **schema v23 与迁移**：新增 `conflict_decisions` 表（上述列与索引 `(asset_id, kind, created_at, decision_id)`、`(created_at, decision_id)`）及 `settings.event_stream_epoch`（默认 `0`）；旧库向前迁移保留全部权威与事件数据，不重建既有表。
+- **备份校验与恢复**：schema ≥ v23 的备份校验与恢复额外要求 `conflict_decisions` 表与全部列存在，并校验行内必填字段、`kind` 枚举、合法 RFC3339 时间、`choices_json`/`actor_json`/`detail_json` 合法结构；恢复保留决定记录、事件与审计，同时将 `event_stream_epoch` 递增（从快照代次加一）并写入 `library.restored` 事件。客户端发现 `stream_epoch` 变化即视为事件流重置，即使事件序号延续也重读相关视图；会话撤销与重新签发、幂等清理和派生重建语义保持不变。
+- **范围边界**：本阶段不提供 MCP 新工具、CLI 子命令或桌面协作界面；适配器按 Core API 的 `events.watch`、`assets.merge_metadata`、`assets.merge_frame_structure` 与 `admin.conflict_decisions.list` 对接，工具面保持 21 个（13/15/21）。
+
+---
+
 ## 变更记录
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.35 | 2026-12-24 | 阶段 6.3 实时协作与冲突处理：新增 §17（`events.watch` 长轮询与游标/缺口/重复/`stream_epoch`、事件操作人与修订差异及可见性过滤；`assets.merge_metadata` 三方合并、冲突选择/人工值校验/字段策略与人工值保护、未解决不写与 `dry_run`、幂等与决定记录；`assets.merge_frame_structure` 基线/当前版本校验与 `stale_version`、规范化与结构更新新版本、不可变历史与检索/预览/导出一致、决定记录；`admin.conflict_decisions.list`；schema v23 `conflict_decisions` 与 `event_stream_epoch`、备份校验与恢复递增代次；断线重连与范围变化）；更新 §1.4、§16.6、摘要与契约 v0.44。 |
 | v0.34 | 2026-12-24 | 阶段 6.2B 审查修复：§16.7 快照 schema v2 拆分 `ocr_content`、按候选可读字段掩码评分、查询准备单元因子/字面文件名排序对齐进程内词法评估；服务端总 deadline/写超时/稳定 `timeout`/连接槽位回收与解析归一化缓存（加载前后指纹闭环、锁外加载交换）；Core 快照指纹/SHA/代次缓存、写前文档/字节上限、离线跳过重建、响应 `matched_terms`/计数严格校验、截断/复核不一致/非环回开关复核降级及竞争/ACL/大结果测试；跨平台 `--shutdown-on-stdin-eof` 优雅关闭；`shiori-search` 纳入发布归档、Arch 包与冒烟；同步契约 v0.43；库 schema 保持 v22 无迁移。 |
 | v0.33 | 2026-12-24 | 阶段 6.2A 审查修复：§16.4 明确 TCP data 禁止匿名 `session.open`、连接上限/空闲与写超时/排空关闭语义与 Hub 通过 admin 签发委托会话；§16.5 增加 `admin.tenant.ensure` 原子绑定、跨租户全局重复拒绝与状态锁复核、每次操作复核租户/实例、`library add` 数据通道身份校验、令牌文件绝对路径与字段统一、transfer 配额锁内复检及缺失大小重算；§16.6 增加 failover 写权释放证明（`write_ownership_unverified`，拒绝超时/不可达/目录缺失/锁未释放，仅接受明确 `connection_refused` 与锁释放证据）及 `core restart/upgrade` 保留非环回监听开关；库 schema 保持 v22 无迁移。 |
 | v0.32 | 2026-12-24 | 阶段 6.2B 独立只读检索服务：新增 §16.7（Core 物化 `<library>/derived/search_service/snapshot.json` schema v1 派生文本快照、私有目录/原子写、隐藏/换版/删除由候选范围与 Core 复核约束；独立进程 `shiori-search` 只读快照、仅字面量环回地址、仅精确 `(asset_id, version_id)` 候选范围评分、确定排序与稳定错误、大小/并发/超时限制；Core `admin.search_service.get/set/sync` 默认关闭、回环校验/显式非环回开关、幂等/审计/`search_service.changed`；`assets.search` 自动快照同步与 stale 重试一次、响应库标识/代次/范围/版本/ACL 复核、不可用/超时/坏协议降级进程内词法路径与稳定 notes/`retrieval.search_service`；备份恢复/索引重建/损坏按需重建）；更新摘要、§1.4、§3.1 与契约 v0.41；库 schema 保持 v22 无迁移。 |

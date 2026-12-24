@@ -308,7 +308,8 @@ fn import_root_maintenance_and_events_dtos() {
         "latest_seq": 12,
         "oldest_available_seq": 1,
         "has_more": false,
-        "gap": false
+        "gap": false,
+        "stream_epoch": 0
     }));
     assert_eq!(events.events[0].seq, 12);
 }
@@ -3136,4 +3137,107 @@ fn content_format_profile_units_preview_dtos_roundtrip() {
     let preview_decoded: ContentPreviewResult = serde_json::from_value(preview_json).unwrap();
     assert_eq!(preview_decoded.kind, ContentPreviewKind::Table);
     let _ = profile;
+}
+
+#[test]
+fn phase6_3_collaboration_dtos() {
+    let _: EventsWatchParams = roundtrip(json!({
+        "after_seq": 5,
+        "limit": 100,
+        "timeout_ms": 5000
+    }));
+    let watch: EventsWatchResult = roundtrip(json!({
+        "events": [],
+        "next_seq": 5,
+        "latest_seq": 5,
+        "oldest_available_seq": 1,
+        "has_more": false,
+        "gap": false,
+        "stream_epoch": 1,
+        "timed_out": true
+    }));
+    assert!(watch.timed_out);
+    let _: MetadataMergeParams = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "base_revision": 1,
+        "expected_revision": 2,
+        "patch": { "title": "merged" },
+        "choices": [{ "field": "title", "decision": "manual", "value": "manual title" }],
+        "dry_run": false
+    }));
+    let merged: MetadataMergeResult = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "base_revision": 1,
+        "expected_revision": 2,
+        "dry_run": false,
+        "status": "merged",
+        "conflicts": [],
+        "applied_fields": ["title"],
+        "decisions": [{ "field": "title", "decision": "local", "chosen_value": "merged" }],
+        "revision": 3,
+        "metadata": {
+            "revision": 3,
+            "fields": { "title": "merged" },
+            "history": []
+        }
+    }));
+    assert_eq!(merged.status, MetadataMergeStatus::Merged);
+    let _: FrameStructureMergeParams = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "base_version_id": "018f4c2a-0000-7000-8000-000000000011",
+        "expected_version_id": "018f4c2a-0000-7000-8000-000000000012",
+        "frame_structure": { "mode": "single" },
+        "choices": [{ "field": "fps", "decision": "manual", "value": 30 }],
+        "dry_run": true
+    }));
+    let frame_merge: FrameStructureMergeResult = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "base_version_id": "018f4c2a-0000-7000-8000-000000000011",
+        "expected_version_id": "018f4c2a-0000-7000-8000-000000000012",
+        "dry_run": false,
+        "status": "merged",
+        "version_id": "018f4c2a-0000-7000-8000-000000000013",
+        "version_number": 3,
+        "summary": {
+            "mode": "single",
+            "slot_count": 1,
+            "empty_slot_count": 0
+        },
+        "diff": {
+            "changed": true,
+            "mode_changed": false,
+            "grid_changed": false,
+            "frame_keys_added": [],
+            "frame_keys_removed": [],
+            "frames_changed": [],
+            "frames_reordered": false,
+            "sequences_added": [],
+            "sequences_removed": [],
+            "sequences_changed": []
+        },
+        "decisions": []
+    }));
+    assert_eq!(frame_merge.status, FrameStructureMergeStatus::Merged);
+    let _: ConflictDecisionListParams = roundtrip(json!({
+        "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+        "kind": "metadata",
+        "limit": 50,
+        "cursor": "decision-1"
+    }));
+    let listed: ConflictDecisionListResult = roundtrip(json!({
+        "decisions": [{
+            "decision_id": "decision-1",
+            "asset_id": "018f4c2a-0000-7000-8000-000000000001",
+            "kind": "frame_structure",
+            "base_ref": "version-1",
+            "expected_ref": "version-2",
+            "result_ref": "version-3",
+            "choices": [{ "field": "fps", "decision": "manual", "value": 30 }],
+            "actor": { "principal_kind": "human", "principal_id": "local-admin", "session_id": null, "adapter": "admin" },
+            "created_at": "2026-12-24T12:00:00Z",
+            "detail": {}
+        }],
+        "has_more": false
+    }));
+    assert_eq!(listed.decisions.len(), 1);
 }

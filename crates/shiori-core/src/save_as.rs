@@ -2801,6 +2801,18 @@ fn insert_save_as_commit(
     )
     .map_err(|error| db::internal_error("outbox insert", error))?;
     crate::analysis::on_version_created_tx(tx, &new_asset_id, &new_version_id, &now_text)?;
+    let event_actor = json!({
+        "principal_kind": match plan.actor.field_source_kind {
+            FieldSourceKind::Ai => "ai",
+            FieldSourceKind::Human => "human",
+            FieldSourceKind::Admin => "human",
+            FieldSourceKind::Import => "human",
+            FieldSourceKind::System => "system",
+        },
+        "principal_id": plan.actor.created_by.principal_id,
+        "session_id": plan.actor.session_id,
+        "adapter": plan.actor.adapter,
+    });
     store::insert_event(
         tx,
         "asset.created",
@@ -2811,6 +2823,7 @@ fn insert_save_as_commit(
             "asset_class": assets::asset_class_as_str(built.asset_class),
             "source_asset_id": plan.source_asset_id,
             "source_version_id": plan.source_version_id,
+            "actor": event_actor,
         }),
     )
     .map_err(|error| db::internal_error("event insert", error))?;

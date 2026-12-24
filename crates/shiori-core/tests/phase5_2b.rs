@@ -1006,7 +1006,7 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
              DELETE FROM analysis_units WHERE unit_id = 50;
              DROP TABLE IF EXISTS media_index_state;
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
-             DELETE FROM schema_migrations WHERE version IN (20, 21, 22);",
+             DELETE FROM schema_migrations WHERE version IN (20, 21, 22, 23);",
         )
         .unwrap();
     }
@@ -1017,7 +1017,7 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
 
     ws.restart();
     let info = ws.admin.admin_server_info().expect("info after migration");
-    assert_eq!(info.server.library_schema_version, 22);
+    assert_eq!(info.server.library_schema_version, 23);
     let policies = ws.admin.analysis_policy_list().expect("policies");
     let ocr = policies
         .policies
@@ -1042,7 +1042,7 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
     assert!(
         backups
             .iter()
-            .any(|name| name.starts_with("migration-v19-to-v22-")),
+            .any(|name| name.starts_with("migration-v19-to-v23-")),
         "{backups:?}"
     );
     {
@@ -1107,7 +1107,7 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
             Some("backup-v20"),
         )
         .expect("create backup");
-    assert_eq!(backup.library_schema_version, 22);
+    assert_eq!(backup.library_schema_version, 23);
     let verified = ws
         .admin
         .admin_backup_verify(&BackupVerifyParams {
@@ -1115,7 +1115,7 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
         })
         .expect("verify");
     assert!(verified.valid, "{verified:?}");
-    assert_eq!(verified.library_schema_version, Some(22));
+    assert_eq!(verified.library_schema_version, Some(23));
 
     let missing_table = ws._tmp.path().join("bad-v20-table");
     copy_dir_recursive(Path::new(&backup.path), &missing_table);
@@ -1215,7 +1215,7 @@ fn schema_v19_to_v20_preserves_analysis_and_adds_transcription() {
             Some("restore-v20"),
         )
         .expect("restore");
-    assert_eq!(restore.library_schema_version, 22);
+    assert_eq!(restore.library_schema_version, 23);
     assert!(restore.derived_cleared);
     {
         let db = Connection::open(restore_target.join("catalog.db")).unwrap();

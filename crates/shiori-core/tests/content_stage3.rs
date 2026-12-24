@@ -4417,7 +4417,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
              ALTER TABLE search_documents DROP COLUMN content_json;
              DELETE FROM settings WHERE key = 'search_documents_reconcile';
              DELETE FROM analysis_policies WHERE task_kind = 'transcription';
-             DELETE FROM schema_migrations WHERE version IN (12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22);",
+             DELETE FROM schema_migrations WHERE version IN (12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23);",
         )
         .expect("downgrade schema to v11");
     }
@@ -4434,7 +4434,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
     );
     assert_eq!(
         admin.server_info().expect("info").library_schema_version,
-        22
+        23
     );
     let backups: Vec<PathBuf> = fs::read_dir(workspace.library.join("backups"))
         .expect("backups")
@@ -4449,7 +4449,7 @@ fn schema_v11_migrates_to_v12_with_backup_and_backfill() {
         .to_string_lossy()
         .to_string();
     assert!(
-        backup_name.starts_with("migration-v11-to-v22-"),
+        backup_name.starts_with("migration-v11-to-v23-"),
         "{backup_name}"
     );
     {

@@ -102,6 +102,7 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "session.open"
         | "session.capabilities"
         | "events.read"
+        | "events.watch"
         | "assets.get"
         | "assets.search"
         | "assets.find_similar"
@@ -136,6 +137,7 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         "assets.update_metadata"
         | "assets.revert_metadata"
         | "assets.review_metadata"
+        | "assets.merge_metadata"
         | "collections.update" => MethodSpec::regular(CapabilityTier::MetadataWrite, true),
         "assets.import.plan"
         | "assets.import.commit"
@@ -144,6 +146,7 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "assets.restore"
         | "assets.restore_version"
         | "assets.set_frame_structure"
+        | "assets.merge_frame_structure"
         | "assets.move"
         | "assets.save_as" => MethodSpec::regular(CapabilityTier::FullContentWrite, true),
         "assets.frame_structure.detect" => {
@@ -181,7 +184,8 @@ pub fn method_spec(method: &str) -> Option<MethodSpec> {
         | "admin.transfer.status"
         | "admin.tenant.get"
         | "admin.tenant.stats"
-        | "admin.search_service.get" => MethodSpec::admin(false),
+        | "admin.search_service.get"
+        | "admin.conflict_decisions.list" => MethodSpec::admin(false),
         "approval.request" => MethodSpec::regular(CapabilityTier::ReadOnly, true),
         "admin.approval.policy.get" | "admin.approval.list" | "admin.approval.get" => {
             MethodSpec::admin(false)
@@ -248,6 +252,7 @@ pub const ALL_METHOD_NAMES: &[&str] = &[
     "session.open",
     "session.capabilities",
     "events.read",
+    "events.watch",
     "assets.get",
     "assets.search",
     "assets.find_similar",
@@ -269,6 +274,7 @@ pub const ALL_METHOD_NAMES: &[&str] = &[
     "assets.update_metadata",
     "assets.revert_metadata",
     "assets.review_metadata",
+    "assets.merge_metadata",
     "collections.list",
     "collections.update",
     "candidates.create",
@@ -285,6 +291,7 @@ pub const ALL_METHOD_NAMES: &[&str] = &[
     "assets.restore",
     "assets.restore_version",
     "assets.set_frame_structure",
+    "assets.merge_frame_structure",
     "assets.move",
     "assets.frame_structure.detect",
     "assets.export",
@@ -379,6 +386,7 @@ pub const ALL_METHOD_NAMES: &[&str] = &[
     "admin.search_service.get",
     "admin.search_service.set",
     "admin.search_service.sync",
+    "admin.conflict_decisions.list",
 ];
 
 pub fn capability_error(

@@ -508,6 +508,20 @@ impl ApiClient {
         self.call("events.read", params)
     }
 
+    pub fn events_watch(
+        &mut self,
+        params: &EventsWatchParams,
+    ) -> Result<EventsWatchResult, ClientError> {
+        self.call("events.watch", params)
+    }
+
+    pub fn admin_conflict_decisions_list(
+        &mut self,
+        params: &ConflictDecisionListParams,
+    ) -> Result<ConflictDecisionListResult, ClientError> {
+        self.call("admin.conflict_decisions.list", params)
+    }
+
     pub fn assets_import_plan(
         &mut self,
         params: &ImportPlanParams,
@@ -550,6 +564,14 @@ impl ApiClient {
         idempotency_key: Option<&str>,
     ) -> Result<ReviewMetadataResult, ClientError> {
         self.call_with_key("assets.review_metadata", params, idempotency_key)
+    }
+
+    pub fn assets_merge_metadata(
+        &mut self,
+        params: &MetadataMergeParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<MetadataMergeResult, ClientError> {
+        self.call_with_key("assets.merge_metadata", params, idempotency_key)
     }
 
     pub fn collections_list(
@@ -597,6 +619,14 @@ impl ApiClient {
         idempotency_key: Option<&str>,
     ) -> Result<SetFrameStructureResult, ClientError> {
         self.call_with_key("assets.set_frame_structure", params, idempotency_key)
+    }
+
+    pub fn assets_merge_frame_structure(
+        &mut self,
+        params: &FrameStructureMergeParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<FrameStructureMergeResult, ClientError> {
+        self.call_with_key("assets.merge_frame_structure", params, idempotency_key)
     }
 
     pub fn assets_frame_structure_detect(

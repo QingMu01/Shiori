@@ -132,7 +132,9 @@ fn schema_v21_to_v22_migration_and_backup_receipt_validation() {
         let db = Connection::open(ws.library.join("catalog.db")).unwrap();
         db.execute_batch(
             "DROP TABLE transfer_receipts;
-             DELETE FROM schema_migrations WHERE version = 22;",
+             DROP TABLE conflict_decisions;
+             DELETE FROM settings WHERE key = 'event_stream_epoch';
+             DELETE FROM schema_migrations WHERE version IN (22, 23);",
         )
         .expect("downgrade schema");
     }
@@ -143,7 +145,7 @@ fn schema_v21_to_v22_migration_and_backup_receipt_validation() {
 
     ws.restart();
     let info = ws.admin.admin_server_info().expect("info after migration");
-    assert_eq!(info.server.library_schema_version, 22);
+    assert_eq!(info.server.library_schema_version, 23);
     let backups: Vec<String> = fs::read_dir(ws.library.join("backups"))
         .unwrap()
         .flatten()
@@ -153,7 +155,7 @@ fn schema_v21_to_v22_migration_and_backup_receipt_validation() {
     assert!(
         backups
             .iter()
-            .any(|name| name.starts_with("migration-v21-to-v22-")),
+            .any(|name| name.starts_with("migration-v21-to-v23-")),
         "{backups:?}"
     );
     {
@@ -183,7 +185,7 @@ fn schema_v21_to_v22_migration_and_backup_receipt_validation() {
             Some("backup-v22"),
         )
         .expect("create backup");
-    assert_eq!(backup.library_schema_version, 22);
+    assert_eq!(backup.library_schema_version, 23);
     let verified = ws
         .admin
         .admin_backup_verify(&BackupVerifyParams {
@@ -351,7 +353,7 @@ fn schema_v21_to_v22_migration_and_backup_receipt_validation() {
             Some("restore-v22"),
         )
         .expect("restore v22");
-    assert_eq!(restored.library_schema_version, 22);
+    assert_eq!(restored.library_schema_version, 23);
     let restored_db = Connection::open(restored_target.join("catalog.db")).unwrap();
     let count: i64 = restored_db
         .query_row("SELECT COUNT(*) FROM transfer_receipts", [], |row| {
@@ -1145,7 +1147,7 @@ fn transfer_export_import_finalize_preserves_asset_and_restores_source() {
             None,
         )
         .expect("restore source");
-    assert_eq!(restore.library_schema_version, 22);
+    assert_eq!(restore.library_schema_version, 23);
     let restored_db = Connection::open(restore_dir.join("catalog.db")).unwrap();
     let receipts: i64 = restored_db
         .query_row(

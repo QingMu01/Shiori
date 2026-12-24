@@ -25,6 +25,7 @@ pub mod backup;
 pub mod blob;
 pub mod candidates;
 pub mod canonical_json;
+pub mod collab;
 pub mod collections;
 pub mod content;
 pub mod controlled_terms;

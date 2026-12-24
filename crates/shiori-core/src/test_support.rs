@@ -134,6 +134,7 @@ pub fn seed_imported_asset(
                 normalized.default_sequence.as_deref(),
                 &normalized.summary,
                 &field_source,
+                None,
             )?;
             let resource = format!("asset:{asset_id}");
             let record = store::AuditRecord {

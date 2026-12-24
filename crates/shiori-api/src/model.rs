@@ -675,7 +675,7 @@ pub struct AdminServerInfo {
 
 /// Maximum library schema version understood by this build. Hub failover uses
 /// it to reject a new Core serving a newer schema (contract §8.66).
-pub const LATEST_LIBRARY_SCHEMA_VERSION: u32 = 22;
+pub const LATEST_LIBRARY_SCHEMA_VERSION: u32 = 23;
 
 /// Exact rational number used by timed media sampling and track timing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -1,12 +1,55 @@
 //! Shared transaction helpers for audit, events, outbox, idempotency and
 //! settings. All writes run inside the caller's short SQLite transaction.
 
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::Duration;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
 use shiori_api::{ApiError, ErrorCode};
 
 use crate::auth::sha256_hex;
 use crate::db;
+
+/// Process-wide wake signal for event long-polling. `events.watch` never holds
+/// the database lock while waiting; it compares this generation with the one
+/// observed before reading so inserts are never missed.
+static EVENT_SIGNAL: LazyLock<(Mutex<u64>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(0), Condvar::new()));
+
+pub fn event_signal_generation() -> u64 {
+    let guard = EVENT_SIGNAL
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard
+}
+
+fn notify_event_inserted() {
+    let mut guard = EVENT_SIGNAL
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = guard.saturating_add(1);
+    EVENT_SIGNAL.1.notify_all();
+}
+
+/// Waits until the event generation moves away from `observed` or the timeout
+/// elapses; returns `true` when an insert woke the waiter.
+pub fn wait_for_event_change(observed: u64, timeout: Duration) -> bool {
+    let guard = EVENT_SIGNAL
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *guard != observed {
+        return true;
+    }
+    let (guard, _) = EVENT_SIGNAL
+        .1
+        .wait_timeout(guard, timeout)
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard != observed
+}
 
 pub struct AuditRecord<'a> {
     pub at: &'a str,
@@ -65,6 +108,7 @@ pub fn insert_event(
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![seq.to_string()],
     )?;
+    notify_event_inserted();
     Ok(seq)
 }
 
@@ -245,6 +289,18 @@ pub fn access_generation(conn: &Connection) -> Result<u64, ApiError> {
     Ok(get_setting(conn, "access_generation")?
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0))
+}
+
+pub fn event_stream_epoch(conn: &Connection) -> Result<u64, ApiError> {
+    Ok(get_setting(conn, "event_stream_epoch")?
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0))
+}
+
+pub fn bump_event_stream_epoch(conn: &Connection) -> Result<u64, ApiError> {
+    let next = event_stream_epoch(conn)?.saturating_add(1);
+    set_setting(conn, "event_stream_epoch", &next.to_string())?;
+    Ok(next)
 }
 
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), ApiError> {

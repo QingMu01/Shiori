@@ -80,6 +80,19 @@ const SCHEMA_V18_COLUMNS: &[(&str, &str)] = &[
 const SCHEMA_V19_TABLES: [&str; 3] = ["timed_tracks", "media_frames", "media_checkpoints"];
 const SCHEMA_V20_TABLES: [&str; 1] = ["media_index_state"];
 const SCHEMA_V22_TABLES: [&str; 1] = ["transfer_receipts"];
+const SCHEMA_V23_TABLES: [&str; 1] = ["conflict_decisions"];
+const SCHEMA_V23_COLUMNS: &[(&str, &str)] = &[
+    ("conflict_decisions", "decision_id"),
+    ("conflict_decisions", "asset_id"),
+    ("conflict_decisions", "kind"),
+    ("conflict_decisions", "base_ref"),
+    ("conflict_decisions", "expected_ref"),
+    ("conflict_decisions", "result_ref"),
+    ("conflict_decisions", "choices_json"),
+    ("conflict_decisions", "actor_json"),
+    ("conflict_decisions", "created_at"),
+    ("conflict_decisions", "detail_json"),
+];
 const SCHEMA_V22_COLUMNS: &[(&str, &str)] = &[
     ("transfer_receipts", "transfer_id"),
     ("transfer_receipts", "direction"),
@@ -2506,6 +2519,49 @@ fn inspect_catalog(
         }
     }
 
+    if db_schema.is_some_and(|version| version >= 23) {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_tables: Vec<&'static str> = SCHEMA_V23_TABLES
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        let missing_columns: Vec<String> = SCHEMA_V23_COLUMNS
+            .iter()
+            .filter(|(table, column)| !column_exists(table, column))
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        if !missing_tables.is_empty() || !missing_columns.is_empty() {
+            let mut missing_parts: Vec<String> = Vec::new();
+            missing_parts.extend(missing_tables.iter().map(|name| (*name).to_string()));
+            missing_parts.extend(missing_columns);
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(format!(
+                    "catalog is missing required schema v23 tables/columns: {}",
+                    missing_parts.join(", ")
+                )),
+            );
+        } else if let Err(problems) = validate_conflict_decision_rows(conn) {
+            push_issue(
+                issues,
+                "catalog_integrity_failed",
+                Some(format!(
+                    "catalog has invalid conflict_decisions rows: {}",
+                    problems.join("; ")
+                )),
+            );
+        }
+    }
+
     if db_schema.is_some_and(|version| version >= 19) {
         let column_exists = |table: &str, column: &str| -> bool {
             conn.query_row(
@@ -3622,6 +3678,14 @@ fn apply_restore_postprocessing(
     }
 
     store::set_setting(&tx, "search_documents_reconcile", "true")?;
+    let stream_epoch = store::get_setting(&tx, "event_stream_epoch")?
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    store::set_setting(
+        &tx,
+        "event_stream_epoch",
+        &stream_epoch.saturating_add(1).to_string(),
+    )?;
     store::bump_index_generation(&tx)?;
 
     let detail = restore_audit_detail(
@@ -3781,6 +3845,99 @@ fn validate_transfer_receipt_rows(conn: &Connection) -> Result<(), Vec<String>> 
             || chrono::DateTime::parse_from_rfc3339(&updated_at).is_err()
         {
             problems.push(format!("{label}: invalid RFC3339 timestamps"));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
+    }
+}
+
+/// Validates conflict decision rows independently of SQLite CHECK constraints
+/// so backup verification and restore cannot accept forged or malformed state.
+fn validate_conflict_decision_rows(conn: &Connection) -> Result<(), Vec<String>> {
+    let mut statement = conn
+        .prepare(
+            "SELECT decision_id, asset_id, kind, base_ref, expected_ref, result_ref,
+                    choices_json, actor_json, created_at, detail_json
+             FROM conflict_decisions ORDER BY decision_id",
+        )
+        .map_err(|error| vec![format!("query failed: {error}")])?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(|error| vec![format!("query failed: {error}")])?;
+    let mut problems = Vec::new();
+    for (
+        decision_id,
+        asset_id,
+        kind,
+        base_ref,
+        expected_ref,
+        result_ref,
+        choices_json,
+        actor_json,
+        created_at,
+        detail_json,
+    ) in rows
+    {
+        let label = if decision_id.is_empty() {
+            "conflict_decision".to_string()
+        } else {
+            decision_id.clone()
+        };
+        if decision_id.is_empty()
+            || decision_id.len() > 128
+            || decision_id.chars().any(char::is_control)
+        {
+            problems.push(format!("{label}: invalid decision_id"));
+        }
+        if asset_id.is_empty() || base_ref.is_empty() || expected_ref.is_empty() {
+            problems.push(format!("{label}: empty asset_id, base_ref or expected_ref"));
+        }
+        if !matches!(kind.as_str(), "metadata" | "frame_structure") {
+            problems.push(format!("{label}: invalid kind"));
+        }
+        if result_ref.as_deref().is_some_and(str::is_empty) {
+            problems.push(format!("{label}: empty result_ref"));
+        }
+        let choices_valid = match serde_json::from_str::<Value>(&choices_json) {
+            Ok(Value::Array(items)) => items.iter().all(Value::is_object),
+            Ok(Value::Object(object)) => object
+                .get("choices")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.iter().all(Value::is_object)),
+            _ => false,
+        };
+        if !choices_valid {
+            problems.push(format!("{label}: invalid choices_json"));
+        }
+        match serde_json::from_str::<Value>(&actor_json) {
+            Ok(Value::Object(_)) => {}
+            _ => problems.push(format!("{label}: invalid actor_json")),
+        }
+        match serde_json::from_str::<Value>(&detail_json) {
+            Ok(Value::Object(_)) => {}
+            _ => problems.push(format!("{label}: invalid detail_json")),
+        }
+        if created_at.is_empty() {
+            problems.push(format!("{label}: empty created_at"));
+        } else if chrono::DateTime::parse_from_rfc3339(&created_at).is_err() {
+            problems.push(format!("{label}: invalid RFC3339 created_at"));
         }
     }
     if problems.is_empty() {
@@ -4107,6 +4264,48 @@ fn validate_restored_catalog(
                 code: "catalog_integrity_failed",
                 detail: format!(
                     "staged catalog has invalid transfer_receipts rows: {}",
+                    problems.join("; ")
+                ),
+            });
+        }
+    }
+
+    if schema >= 23 {
+        let column_exists = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false)
+        };
+        let missing_tables: Vec<&'static str> = SCHEMA_V23_TABLES
+            .into_iter()
+            .filter(|name| !table_exists(name))
+            .collect();
+        let missing_columns: Vec<String> = SCHEMA_V23_COLUMNS
+            .iter()
+            .filter(|(table, column)| !column_exists(table, column))
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect();
+        if !missing_tables.is_empty() || !missing_columns.is_empty() {
+            let mut missing_parts: Vec<String> = Vec::new();
+            missing_parts.extend(missing_tables.iter().map(|name| (*name).to_string()));
+            missing_parts.extend(missing_columns);
+            return Err(ValidationFailure {
+                code: "catalog_integrity_failed",
+                detail: format!(
+                    "staged catalog is missing required schema v23 tables/columns: {}",
+                    missing_parts.join(", ")
+                ),
+            });
+        }
+        if let Err(problems) = validate_conflict_decision_rows(conn) {
+            return Err(ValidationFailure {
+                code: "catalog_integrity_failed",
+                detail: format!(
+                    "staged catalog has invalid conflict_decisions rows: {}",
                     problems.join("; ")
                 ),
             });

@@ -33,6 +33,7 @@ use crate::time::{now_epoch, now_rfc3339};
 pub(crate) const EVENT_METADATA_UPDATED: &str = "asset.metadata_updated";
 pub(crate) const EVENT_METADATA_REVERTED: &str = "asset.metadata_reverted";
 pub(crate) const EVENT_METADATA_REVIEWED: &str = "asset.metadata_reviewed";
+pub(crate) const EVENT_METADATA_MERGED: &str = "asset.metadata_merged";
 
 fn encode<T: Serialize>(value: &T, context: &str) -> Result<String, ApiError> {
     serde_json::to_string(value).map_err(|error| db::internal_error(context, error))
@@ -69,6 +70,9 @@ pub(crate) struct MetadataCommitRequest<'a> {
     pub audit: Option<store::AuditRecord<'a>>,
     pub event_type: &'a str,
     pub event_extra: Option<Map<String, Value>>,
+    /// Collaboration actor summary (principal/session/adapter) embedded in the
+    /// event payload; audit already carries the same identity columns.
+    pub actor: Option<Value>,
     pub now_text: &'a str,
     /// Human, AI or administrator patches rewrite the whole tags field, so
     /// existing promotion ownership becomes explicit and survives version
@@ -218,6 +222,9 @@ pub(crate) fn commit_metadata_change(
         Value::from(asset.metadata_revision),
     );
     event.insert("changed_fields".to_string(), json!(diff.changed_fields));
+    if let Some(actor) = &request.actor {
+        event.insert("actor".to_string(), actor.clone());
+    }
     if let Some(extra) = &request.event_extra {
         for (key, value) in extra {
             event.insert(key.clone(), value.clone());
@@ -468,6 +475,7 @@ where
             success_count,
             failure_count,
             &now_text,
+            Some(&auth.event_actor()),
         )?;
     }
 
@@ -978,7 +986,7 @@ fn revert_succeeded(
 
 /// Rebuilds the values `target` fields had at `to_revision` by replaying the
 /// history up to that revision; anything never written stays missing.
-fn reconstruct_fields_at(
+pub(crate) fn reconstruct_fields_at(
     conn: &Connection,
     asset_id: &str,
     to_revision: u64,
@@ -1137,6 +1145,7 @@ fn process_revert_item(
                 "to_revision".to_string(),
                 Value::from(item.to_revision),
             )])),
+            actor: Some(auth.event_actor()),
             now_text,
             explicit_tag_rewrite: true,
         },
@@ -1451,7 +1460,12 @@ fn process_review_item(
             conn,
             EVENT_METADATA_REVIEWED,
             now_text,
-            &json!({ "asset_id": asset.asset_id, "fields": to_review }),
+            &json!({
+                "asset_id": asset.asset_id,
+                "fields": to_review,
+                "metadata_revision": revision,
+                "actor": auth.event_actor(),
+            }),
         )
         .map_err(|error| db::internal_error("event insert", error))?;
         *any_changed = true;
@@ -1608,6 +1622,7 @@ pub(crate) fn invalidate_on_version_change_tx(
             audit: Some(audit),
             event_type: EVENT_METADATA_REVERTED,
             event_extra: Some(event_extra),
+            actor: None,
             now_text,
             explicit_tag_rewrite: false,
         },

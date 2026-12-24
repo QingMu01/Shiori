@@ -1324,7 +1324,7 @@ fn restrict_to_missing(
 
 /// Checks that every relation added by the patch points at an asset that
 /// exists and is not purged. A trashed target is allowed.
-fn check_relation_targets(
+pub(crate) fn check_relation_targets(
     conn: &Connection,
     patch: &ParsedPatch,
 ) -> Result<Option<ApiError>, ApiError> {
@@ -1515,6 +1515,7 @@ pub(crate) fn process_update_metadata_item(
             audit: Some(audit),
             event_type: metadata_commands::EVENT_METADATA_UPDATED,
             event_extra: None,
+            actor: Some(auth.event_actor()),
             now_text,
             explicit_tag_rewrite: true,
         },
@@ -2242,6 +2243,7 @@ fn replace_content_inner(
             "version_id": version_id,
             "version_number": version_number,
             "origin": "replace_content",
+            "actor": auth.event_actor(),
         }),
     )
     .map_err(|error| db::internal_error("event insert", error))?;
@@ -2622,6 +2624,7 @@ fn lifecycle_batch_inner(
                     success_count,
                     failure_count,
                     &now_text,
+                    Some(&auth.event_actor()),
                 )?;
             }
             if let Some(key) = idempotency_key {
@@ -2898,6 +2901,7 @@ fn process_lifecycle_item(
                     "asset_id": item.asset_id,
                     "trashed_at": now_text,
                     "purge_after": purge_after,
+                    "actor": auth.event_actor(),
                 }),
             )
             .map_err(|error| db::internal_error("event insert", error))?;
@@ -3031,7 +3035,7 @@ fn process_lifecycle_item(
                 conn,
                 "asset.restored",
                 now_text,
-                &json!({ "asset_id": item.asset_id }),
+                &json!({ "asset_id": item.asset_id, "actor": auth.event_actor() }),
             )
             .map_err(|error| db::internal_error("event insert", error))?;
             *any_changed = true;
@@ -3237,7 +3241,7 @@ fn content_read_inner(
 // Frame structure diff and assets.set_frame_structure
 // ---------------------------------------------------------------------------
 
-fn compute_frame_structure_diff(
+pub(crate) fn compute_frame_structure_diff(
     old_map: &FrameMapView,
     old_sequences: &[SequenceView],
     new_map: &FrameMapView,
@@ -3383,7 +3387,7 @@ fn compute_frame_structure_diff(
     }
 }
 
-fn version_file_infos(
+pub(crate) fn version_file_infos(
     state: &CoreState,
     version: &VersionRow,
 ) -> Result<Vec<frames::SourceFileInfo>, ApiError> {
@@ -3719,6 +3723,7 @@ fn set_frame_structure_inner(
             "version_id": version_id,
             "version_number": version_number,
             "origin": "structure_update",
+            "actor": auth.event_actor(),
         }),
     )
     .map_err(|error| db::internal_error("event insert", error))?;
@@ -4033,6 +4038,7 @@ fn move_assets_inner(
                 "asset_id": item.asset_id,
                 "previous_placement": { "path": previous_placement.path },
                 "placement": { "path": target.path },
+                "actor": auth.event_actor(),
             }),
         )
         .map_err(|error| db::internal_error("event insert", error))?;
@@ -4441,6 +4447,7 @@ fn restore_version_inner(
             "version_number": version_number,
             "origin": "restore",
             "restored_from_version_id": target.version_id,
+            "actor": auth.event_actor(),
         }),
     )
     .map_err(|error| db::internal_error("event insert", error))?;
@@ -4605,6 +4612,7 @@ pub fn insert_initial_asset(
     default_sequence: Option<&str>,
     summary: &FrameStructureSummary,
     field_source: &FieldSource,
+    actor: Option<&Value>,
 ) -> Result<(), ApiError> {
     crate::placement::validate_placement_path(placement_path, "placement.path")?;
     if let Some(owner) = crate::placement::find_active_placement_owner(conn, placement_path, None)?
@@ -4710,13 +4718,12 @@ pub fn insert_initial_asset(
         now_text,
     )
     .map_err(|error| db::internal_error("outbox insert", error))?;
-    store::insert_event(
-        conn,
-        "asset.created",
-        now_text,
-        &json!({ "asset_id": asset_id, "version_id": version_id }),
-    )
-    .map_err(|error| db::internal_error("event insert", error))?;
+    let mut event = json!({ "asset_id": asset_id, "version_id": version_id });
+    if let Some(actor) = actor {
+        event["actor"] = actor.clone();
+    }
+    store::insert_event(conn, "asset.created", now_text, &event)
+        .map_err(|error| db::internal_error("event insert", error))?;
     store::bump_index_generation(conn)?;
     Ok(())
 }

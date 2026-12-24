@@ -853,6 +853,7 @@ pub(crate) fn create_or_reuse_tx(
             "approval_id": approval_id,
             "action": action,
             "expires_at": expires_at,
+            "actor": auth.event_actor(),
         }),
     )
     .map_err(|error| db::internal_error("event insert", error))?;
@@ -1061,6 +1062,7 @@ pub(crate) fn consume_approval_tx(
     row: &ApprovalRow,
     executed_at: &str,
     execution_result: &Value,
+    actor: Option<&Value>,
 ) -> Result<(), ApiError> {
     let result_json = serde_json::to_string(execution_result)
         .map_err(|error| db::internal_error("approval result encode", error))?;
@@ -1080,17 +1082,16 @@ pub(crate) fn consume_approval_tx(
             "approval is not approved",
         ));
     }
-    store::insert_event(
-        conn,
-        "approval.executed",
-        executed_at,
-        &json!({
-            "approval_id": row.approval_id,
-            "action": row.action,
-            "executed_at": executed_at,
-        }),
-    )
-    .map_err(|error| db::internal_error("event insert", error))?;
+    let mut event = json!({
+        "approval_id": row.approval_id,
+        "action": row.action,
+        "executed_at": executed_at,
+    });
+    if let Some(actor) = actor {
+        event["actor"] = actor.clone();
+    }
+    store::insert_event(conn, "approval.executed", executed_at, &event)
+        .map_err(|error| db::internal_error("event insert", error))?;
     Ok(())
 }
 
@@ -1112,6 +1113,7 @@ fn result_execution_summary(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn consume_bound_retry_tx(
     conn: &Connection,
     row: &ApprovalRow,
@@ -1120,9 +1122,10 @@ pub(crate) fn consume_bound_retry_tx(
     success_count: u32,
     failure_count: u32,
     now_text: &str,
+    actor: Option<&Value>,
 ) -> Result<(), ApiError> {
     let summary = result_execution_summary(value, status, success_count, failure_count);
-    consume_approval_tx(conn, row, now_text, &summary)
+    consume_approval_tx(conn, row, now_text, &summary, actor)
 }
 
 // ---------------------------------------------------------------------------
@@ -2835,6 +2838,7 @@ fn decide_inner(
             "decision": decision.as_str(),
             "status": next_status.as_str(),
             "decided_at": now_text,
+            "actor": auth.event_actor(),
         }),
     )
     .map_err(|error| db::internal_error("event insert", error))?;
@@ -2942,6 +2946,7 @@ fn revoke_inner(
                     "approval_id": approval_id,
                     "action": row.action,
                     "revoked_at": now_text,
+                    "actor": auth.event_actor(),
                 }),
             )
             .map_err(|error| db::internal_error("event insert", error))?;
@@ -3482,7 +3487,14 @@ fn execute_inner(
             return Err(error);
         }
     };
-    consume_approval_tx(&tx, &row, &now_text, &execution.result)?;
+    let executed_actor = auth.event_actor();
+    consume_approval_tx(
+        &tx,
+        &row,
+        &now_text,
+        &execution.result,
+        Some(&executed_actor),
+    )?;
     let result = ApprovalExecuteResult {
         approval_id: approval_id.clone(),
         action: row.action.clone(),

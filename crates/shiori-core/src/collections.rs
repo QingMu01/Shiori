@@ -608,6 +608,7 @@ fn update_asset_collections(
     asset: &AssetRow,
     new_collections: Vec<String>,
     source: &FieldSource,
+    actor: Option<Value>,
     now_text: &str,
 ) -> Result<u64, ApiError> {
     let mut new_fields = asset.metadata.clone();
@@ -624,6 +625,7 @@ fn update_asset_collections(
             audit: None,
             event_type: metadata_commands::EVENT_METADATA_UPDATED,
             event_extra: None,
+            actor,
             now_text,
             explicit_tag_rewrite: false,
         },
@@ -666,7 +668,7 @@ fn process_create(
             conn,
             "collection.created",
             now_text,
-            &json!({ "collection_id": collection_id, "name": name }),
+            &json!({ "collection_id": collection_id, "name": name, "actor": auth.event_actor() }),
         )
         .map_err(|error| db::internal_error("event insert", error))?;
         let resource = format!("collection:{collection_id}");
@@ -820,6 +822,7 @@ fn process_rename(
                 "collection_id": collection_id,
                 "name": final_name,
                 "changed_fields": changed,
+                "actor": auth.event_actor(),
             }),
         )
         .map_err(|error| db::internal_error("event insert", error))?;
@@ -931,7 +934,14 @@ fn process_delete(
             .filter(|id| id.as_str() != collection_id)
             .cloned()
             .collect();
-        update_asset_collections(conn, asset, new_collections, &source, now_text)?;
+        update_asset_collections(
+            conn,
+            asset,
+            new_collections,
+            &source,
+            Some(auth.event_actor()),
+            now_text,
+        )?;
         if !dry_run {
             *any_changed = true;
         }
@@ -948,7 +958,7 @@ fn process_delete(
             conn,
             "collection.deleted",
             now_text,
-            &json!({ "collection_id": collection_id, "name": current.name }),
+            &json!({ "collection_id": collection_id, "name": current.name, "actor": auth.event_actor() }),
         )
         .map_err(|error| db::internal_error("event insert", error))?;
         let resource = format!("collection:{collection_id}");
@@ -1109,7 +1119,14 @@ fn process_members(
             )?;
             let mut new_collections = asset.metadata.collections.clone();
             new_collections.push(collection_id.to_string());
-            update_asset_collections(conn, &asset, new_collections, &source, now_text)?;
+            update_asset_collections(
+                conn,
+                &asset,
+                new_collections,
+                &source,
+                Some(auth.event_actor()),
+                now_text,
+            )?;
             added.push(asset_id.clone());
             if !dry_run {
                 *any_changed = true;
@@ -1133,7 +1150,14 @@ fn process_members(
                 .filter(|id| id.as_str() != collection_id)
                 .cloned()
                 .collect();
-            update_asset_collections(conn, &asset, new_collections, &source, now_text)?;
+            update_asset_collections(
+                conn,
+                &asset,
+                new_collections,
+                &source,
+                Some(auth.event_actor()),
+                now_text,
+            )?;
             removed.push(asset_id.clone());
             if !dry_run {
                 *any_changed = true;
