@@ -4185,4 +4185,47 @@ fn historical_migration_failure_rolls_back_and_newer_schema_exits_code_4() {
         serde_json::from_slice(&fs::read(future.join("library.json")).unwrap()).unwrap();
     assert_eq!(unchanged["schema_version"], json!(24));
     assert!(!future.join("backups").exists());
+
+    // The database can also be ahead of this build while library.json still
+    // reports the previous schema; the DB check must reject it with code 4.
+    let future_db = base.join("future-db-library");
+    fs::create_dir_all(&future_db).unwrap();
+    let mut future_db_meta: Value =
+        serde_json::from_slice(&fs::read(library.join("library.json")).unwrap()).unwrap();
+    future_db_meta["schema_version"] = json!(23);
+    fs::write(
+        future_db.join("library.json"),
+        serde_json::to_vec_pretty(&future_db_meta).unwrap(),
+    )
+    .unwrap();
+    fs::copy(library.join("catalog.db"), future_db.join("catalog.db")).unwrap();
+    {
+        let db = Connection::open(future_db.join("catalog.db")).expect("future db");
+        db.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (24, '2026-12-24T00:00:00Z')",
+            [],
+        )
+        .expect("insert future migration");
+    }
+    let future_db_runtime = base.join("future-db-runtime");
+    let output = Command::new(core_bin())
+        .args([
+            "--library",
+            future_db.to_str().unwrap(),
+            "--runtime-dir",
+            future_db_runtime.to_str().unwrap(),
+        ])
+        .envs(base_envs())
+        .output()
+        .expect("run future-db core");
+    assert_eq!(output.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("newer than supported"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let future_db_unchanged: Value =
+        serde_json::from_slice(&fs::read(future_db.join("library.json")).unwrap()).unwrap();
+    assert_eq!(future_db_unchanged["schema_version"], json!(23));
+    assert!(!future_db.join("backups").exists());
 }

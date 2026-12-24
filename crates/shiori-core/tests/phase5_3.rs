@@ -1665,15 +1665,14 @@ fn model_dependencies_missing_soft_partial_paths_and_versions() {
     assert_eq!(details["reason"], json!("missing_dependency"));
     assert_eq!(details["dependency_kind"], json!("moc3"));
 
-    // Invalid moc3 header (magic/hash) rejected.
+    // Invalid moc3 header (magic/version) rejected.
     ws.write(
         "bad/moc/model.model3.json",
         live2d_fixture_json().as_bytes(),
     );
-    ws.write(
-        "bad/moc/model.moc3",
-        b"XXXX00000000000000000000000000000000000000000000",
-    );
+    let mut bad_magic = vec![0u8; 72];
+    bad_magic[0..4].copy_from_slice(b"XXXX");
+    ws.write("bad/moc/model.moc3", &bad_magic);
     ws.write("bad/moc/textures/tex0.png", &texture_png(8, 8));
     ws.write("bad/moc/textures/tex1.png", &texture_png(8, 8));
     let plan = plan_single(
@@ -1694,16 +1693,12 @@ fn model_dependencies_missing_soft_partial_paths_and_versions() {
         "bad/moc2/model.model3.json",
         live2d_fixture_json().as_bytes(),
     );
-    ws.write("bad/moc2/model.moc3", &moc3_bytes(4, b"bad body"));
+    ws.write(
+        "bad/moc2/model.moc3",
+        &moc3_bytes(5, b"unsupported version"),
+    );
     ws.write("bad/moc2/textures/tex0.png", &texture_png(8, 8));
     ws.write("bad/moc2/textures/tex1.png", &texture_png(8, 8));
-    {
-        let path = ws.root.join("bad/moc2/model.moc3");
-        let mut bytes = fs::read(&path).unwrap();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xFF;
-        fs::write(path, bytes).unwrap();
-    }
     let plan = plan_single(
         &mut ws,
         item_with_files(
@@ -2377,6 +2372,88 @@ fn model_binary_package_reports_and_opaque_unknown() {
             }
         }
     }
+
+    // A binary model package with a PNG texture can still use the always
+    // available texture thumbnail fallback, consistently across capability,
+    // content.preview and previews.model.
+    ws.write("bin/textured.moc3", &moc3_bytes(4, b"textured binary body"));
+    ws.write("bin/textured.png", &texture_png(16, 16));
+    let textured = import_items(
+        &mut ws,
+        vec![item_with_files(
+            "bin/textured.moc3",
+            vec![("texture", "bin/textured.png", "textured.png")],
+        )],
+    );
+    let (textured_id, _) = textured[0].clone();
+    let textured_inspect = ws
+        .admin
+        .content_inspect(&ContentInspectParams {
+            asset_id: textured_id.clone(),
+            version_id: None,
+            include_units: None,
+            units_limit: None,
+            units_cursor: None,
+        })
+        .expect("textured binary inspect");
+    assert_eq!(
+        textured_inspect.profile.statistics["texture_count"],
+        json!(1)
+    );
+    assert_eq!(
+        textured_inspect.profile.statistics["texture_files"][0]["present"],
+        json!(true)
+    );
+    assert_eq!(
+        textured_inspect.profile.statistics["texture_files"][0]["width"],
+        json!(16)
+    );
+    assert_eq!(
+        textured_inspect.capability.preview_state,
+        ContentPreviewState::Partial
+    );
+    let textured_model = textured_inspect.model.expect("textured model summary");
+    assert_eq!(textured_model.render_state.state, "unsupported");
+    assert_eq!(
+        textured_model.render_state.reason.as_deref(),
+        Some("unsupported_format")
+    );
+    assert_eq!(
+        textured_model.render_state.fallback.as_deref(),
+        Some("shiori-texture-thumb")
+    );
+    let textured_preview = ws
+        .admin
+        .content_preview(&ContentPreviewParams {
+            asset_id: textured_id.clone(),
+            version_id: None,
+            ..Default::default()
+        })
+        .expect("textured binary content preview");
+    assert_eq!(textured_preview.preview_state, ContentPreviewState::Partial);
+    let textured_preview_model = textured_preview.model.expect("textured preview model");
+    assert_eq!(textured_preview_model.previews.len(), 1);
+    assert_eq!(
+        textured_preview_model.previews[0].fallback.as_deref(),
+        Some("texture_thumb")
+    );
+    let textured_manifest = ws
+        .admin
+        .previews_model(&PreviewsModelParams {
+            asset_id: textured_id,
+            version_id: None,
+            selector: None,
+            inline: Some(false),
+        })
+        .expect("textured previews.model");
+    assert_eq!(
+        textured_manifest
+            .preview
+            .model
+            .as_ref()
+            .and_then(|meta| meta.fallback.as_deref()),
+        Some("texture_thumb")
+    );
 }
 
 #[test]

@@ -22,7 +22,6 @@ use super::{
     FormatDescriptor, MAX_CONTENT_PACKAGE_FILES, PackageFile, ParsedContent, ParsedUnit, warning,
     warning_with,
 };
-use crate::auth::sha256_hex;
 
 // Central model budgets, checked before large allocations or long loops.
 pub(crate) const MAX_MODEL_TEXT_BYTES: u64 = 8 * 1024 * 1024;
@@ -470,7 +469,7 @@ pub(crate) fn parse_model_document(
         "spine_skeleton" => spine::parse(descriptor, primary, files),
         "live2d_model3" => live2d::parse(descriptor, primary, files),
         "spine_skel" | "moc3" | "fbx" | "blend" => {
-            let content = parse_binary_model_report(descriptor, primary);
+            let content = parse_binary_model_report(descriptor, primary, files);
             Ok(ModelDocument {
                 content,
                 scene: ModelScene::Unsupported,
@@ -486,6 +485,7 @@ pub(crate) fn parse_model_document(
 fn parse_binary_model_report(
     descriptor: &FormatDescriptor,
     primary: &PackageFile,
+    files: &[PackageFile],
 ) -> ParsedContent {
     let mut parsed = ParsedContent::new(
         AssetClass::Model,
@@ -583,6 +583,32 @@ fn parse_binary_model_report(
         _ => {}
     }
     let family = family_for_subtype(descriptor.subtype);
+    let mut texture_files = Vec::new();
+    for file in files {
+        if file.relative_path == primary.relative_path
+            || (file.mime != "image/png" && !file.bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+        {
+            continue;
+        }
+        let dims = file
+            .pixels
+            .as_ref()
+            .map(|pixels| (pixels.width, pixels.height))
+            .or_else(|| png_dimensions(&file.bytes));
+        let (width, height) = dims.unwrap_or((0, 0));
+        texture_files.push(json!({
+            "role": crate::assets::role_as_str(file.role),
+            "ordinal": file.ordinal,
+            "relative_path": file.relative_path,
+            "present": dims.is_some(),
+            "width": width,
+            "height": height,
+        }));
+    }
+    let texture_count = texture_files
+        .iter()
+        .filter(|entry| entry["present"] == json!(true))
+        .count();
     parsed.statistics = json!({
         "family": family,
         "format": descriptor.format_id,
@@ -594,7 +620,8 @@ fn parse_binary_model_report(
         "skin_names": [],
         "expression_names": [],
         "motion_group_names": [],
-        "texture_files": [],
+        "texture_count": texture_count,
+        "texture_files": texture_files,
     });
     parsed.warnings.push(warning(
         "unsupported_binary_model_format",
@@ -635,10 +662,6 @@ pub(crate) fn strings_from_statistics(value: &Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
-    sha256_hex(bytes)
 }
 
 pub(crate) fn decode_texture_png<'a>(

@@ -399,31 +399,13 @@ pub fn rehash_backup_manifest(backup_dir: &Path, mutate: impl FnOnce(&mut Value)
     fs::write(&manifest_path, canonical).expect("write manifest");
 }
 
-fn hex_to_bytes(text: &str) -> Vec<u8> {
-    let chars: Vec<char> = text.chars().collect();
-    let (pairs, _) = chars.as_chunks::<2>();
-    let mut out = Vec::with_capacity(pairs.len());
-    for pair in pairs {
-        let hi = pair[0].to_digit(16).expect("hex") as u8;
-        let lo = pair[1].to_digit(16).expect("hex") as u8;
-        out.push((hi << 4) | lo);
-    }
-    out
-}
-
-/// Synthetic fake moc3 header: magic/version/flags/reserved/declared size/body
-/// SHA-256 + body.
+/// Synthetic moc3 file using the real Cubism layout: `MOC3` magic, version
+/// byte, a zeroed header up to 64 bytes and opaque payload.
 pub fn moc3_bytes(version: u8, body: &[u8]) -> Vec<u8> {
-    let declared = 44 + body.len();
-    let digest = shiori_core::auth::sha256_hex(body);
-    let mut out = Vec::with_capacity(declared);
-    out.extend_from_slice(b"MOC3");
-    out.push(version);
-    out.push(0);
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(declared as u32).to_le_bytes());
-    out.extend_from_slice(&hex_to_bytes(&digest));
-    out.extend_from_slice(body);
+    let mut out = vec![0u8; 64 + body.len()];
+    out[0..4].copy_from_slice(b"MOC3");
+    out[4] = version;
+    out[64..].copy_from_slice(body);
     out
 }
 

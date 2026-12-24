@@ -2068,17 +2068,6 @@ fn failover_requires_verified_write_ownership_release() {
         .expect("restore old");
     let restored_runtime = tmp.path().join("verify-restored-runtime");
     let mut restored = start_existing_core(&restored_dir, &restored_runtime);
-
-    old.stop();
-    // The endpoint is gone but another process still holds core.lock: failover
-    // must refuse after the timeout and leave the registration unchanged.
-    let lock_path = old.library.join("core.lock");
-    let lock_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .expect("open core.lock");
-    lock_file.lock().expect("hold core.lock");
     let failover_args = [
         "library",
         "failover",
@@ -2091,6 +2080,33 @@ fn failover_requires_verified_write_ownership_release() {
         "--timeout-seconds",
         "1",
     ];
+
+    // Even while the old Core can be explicitly shut down, an invisible
+    // library directory cannot prove local lock release and must be rejected.
+    let online_hidden = tmp.path().join("verify-old-online-hidden");
+    fs::rename(&old.library, &online_hidden).expect("hide online library dir");
+    let online_hidden_failure = hub_failure_env(&hub_dir, "default", &failover_args, &old_envs);
+    assert!(
+        online_hidden_failure.contains("write_ownership_unverified"),
+        "{online_hidden_failure}"
+    );
+    fs::rename(&online_hidden, &old.library).expect("restore online library dir");
+    let listed_after_hidden = hub_json_env(&hub_dir, "default", &["library", "list"], &old_envs);
+    assert_eq!(
+        listed_after_hidden["libraries"][0]["runtime_dir"],
+        json!(old.runtime.to_string_lossy())
+    );
+
+    old.stop();
+    // The endpoint is gone but another process still holds core.lock: failover
+    // must refuse after the timeout and leave the registration unchanged.
+    let lock_path = old.library.join("core.lock");
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open core.lock");
+    lock_file.lock().expect("hold core.lock");
     let held_failure = hub_failure_env(&hub_dir, "default", &failover_args, &old_envs);
     assert!(
         held_failure.contains("old_core_still_online"),

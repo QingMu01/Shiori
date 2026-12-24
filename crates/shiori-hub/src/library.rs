@@ -985,12 +985,13 @@ fn wait_endpoint_and_lock_released(
         let outcome = match probe_admin(old) {
             Ok(_) => "online".to_string(),
             Err(error) if endpoint_definitely_down(&error) => {
-                if directory_visible {
-                    return wait_lock_released(old, deadline);
+                if !directory_visible {
+                    return Err(write_ownership_unverified(
+                        old,
+                        "library directory is not visible; cannot verify core.lock release",
+                    ));
                 }
-                // Remote/invisible library directory: explicit shutdown plus a
-                // refused endpoint is the strongest available evidence.
-                return Ok(());
+                return wait_lock_released(old, deadline);
             }
             Err(error) => connect_outcome(&error)
                 .unwrap_or(error.code.as_str())
@@ -1013,6 +1014,12 @@ fn shutdown_old_core(old: &LibraryRecord, timeout: Duration) -> Result<(bool, bo
     match probe_admin(old) {
         Ok((mut client, info)) => {
             verify_admin_info(old, &info)?;
+            if !directory_visible {
+                return Err(write_ownership_unverified(
+                    old,
+                    "library directory is not visible; cannot prove core.lock release before shutdown",
+                ));
+            }
             client.admin_shutdown().map_err(|error| {
                 HubError::new("conflict", format!("failed to shut down old Core: {error}"))
                     .with_detail("reason", "old_core_shutdown_failed")

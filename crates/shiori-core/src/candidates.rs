@@ -543,16 +543,16 @@ pub(crate) fn resolve_item(
             None,
             None,
         ),
-        Some(asset) if asset.lifecycle == LifecycleState::Purged => (
-            CandidateItemState::Missing,
-            Some("asset_missing".to_string()),
-            None,
-            asset.current_version_id.clone(),
-            Some(asset.metadata_revision),
-        ),
         Some(asset) if !scope.can_read_asset(&asset.asset_id, &asset.placement_path) => (
             CandidateItemState::Unauthorized,
             Some("asset_unauthorized".to_string()),
+            None,
+            None,
+            None,
+        ),
+        Some(asset) if asset.lifecycle == LifecycleState::Purged => (
+            CandidateItemState::Missing,
+            Some("asset_missing".to_string()),
             None,
             None,
             None,
@@ -1450,14 +1450,14 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
         let resolved = resolve_item(&conn, &item, false, &scope)?;
         let asset = resolved.asset.clone();
         match (&asset, resolved.view.state) {
+            (_, CandidateItemState::Unauthorized) => {
+                return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
+            }
             (None, _) => {
                 return Err(not_found_reason("asset_missing"));
             }
             (Some(asset), _) if asset.lifecycle == LifecycleState::Purged => {
                 return Err(not_found_reason("asset_purged"));
-            }
-            (_, CandidateItemState::Unauthorized) => {
-                return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
             }
             (_, CandidateItemState::Missing) => {
                 return Err(not_found_reason("version_missing"));

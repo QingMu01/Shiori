@@ -584,19 +584,39 @@ fn atlas_formats_parse_geometry_sequences_and_missing_dependencies() {
         ),
         item_with_files("atlas/aseprite.json", vec![]),
         item("atlas/missing-doc.txt"),
+        item_with_files(
+            "atlas/spine.atlas",
+            vec![("texture", "atlas/page1.png", "page1.png")],
+        ),
     ];
     ws.write("atlas/missing-doc.txt", b"plain document fallback");
     let plan = ws.plan(items);
     assert_eq!(plan.success_count, 5, "plan: {plan:?}");
-    assert_eq!(plan.failure_count, 1);
-    let failed = plan.items.iter().find(|item| !item.ok).unwrap();
-    assert_eq!(failed.index, 4);
+    assert_eq!(plan.failure_count, 2);
+    let failed = plan.items.iter().find(|item| item.index == 4).unwrap();
+    assert!(!failed.ok);
     assert_eq!(
         failed.error.as_ref().unwrap().code,
         ErrorCode::InvalidRequest
     );
     assert_eq!(
         failed
+            .error
+            .as_ref()
+            .unwrap()
+            .details
+            .get("reason")
+            .and_then(Value::as_str),
+        Some("missing_dependency")
+    );
+    let missing_page = plan.items.iter().find(|item| item.index == 6).unwrap();
+    assert!(!missing_page.ok);
+    assert_eq!(
+        missing_page.error.as_ref().unwrap().code,
+        ErrorCode::InvalidRequest
+    );
+    assert_eq!(
+        missing_page
             .error
             .as_ref()
             .unwrap()
@@ -3478,5 +3498,49 @@ fn atlas_rotation_degrees_and_libgdx_index_sequences() {
             .iter()
             .any(|limitation| limitation.contains("0 and 90"))
     );
+    ws.stop();
+}
+
+#[test]
+fn ragged_csv_preview_only_materializes_the_visible_rows() {
+    let mut ws = Workspace::start();
+    let mut csv = String::new();
+    csv.push('a');
+    for _ in 1..MAX_TABLE_COLUMNS {
+        csv.push(',');
+    }
+    csv.push('\n');
+    for _ in 0..40_000 {
+        csv.push_str(",\n");
+    }
+    ws.write("limits/ragged.csv", csv.as_bytes());
+    let plan = ws.plan(vec![item("limits/ragged.csv")]);
+    assert_eq!(plan.success_count, 1, "plan: {plan:?}");
+    let job = ws.commit_plan(&plan);
+    assert_eq!(job.status, JobStatus::Succeeded, "job: {job:?}");
+    let JobResult::ImportCommit(commit) = job.result.expect("result") else {
+        panic!("expected import commit");
+    };
+    let asset_id = commit.items[0].asset_id.clone().unwrap();
+    let preview = ws
+        .admin
+        .content_preview(&ContentPreviewParams {
+            asset_id,
+            version_id: None,
+            unit_id: None,
+            page: None,
+            time_ms: None,
+            max_chars: Some(64),
+            limit: Some(2),
+            kind: None,
+            selector: None,
+        })
+        .expect("ragged preview");
+    assert_eq!(preview.kind, ContentPreviewKind::Table);
+    assert!(preview.truncated);
+    let sheet = preview.sheets.first().expect("table sheet");
+    assert_eq!(sheet.rows.len(), 2);
+    assert_eq!(sheet.columns as usize, MAX_TABLE_COLUMNS);
+    assert_eq!(sheet.rows[0][0], "a");
     ws.stop();
 }

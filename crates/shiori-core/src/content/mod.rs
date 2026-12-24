@@ -638,7 +638,7 @@ const ALL_FORMATS: &[FormatDescriptor] = &[
         required_tools: &["ffmpeg", "ffprobe"],
         limitations: &[
             "tracks are probed with ffprobe and frame sampling uses previews.timed",
-            "audio audition and transcription belong to phase 5.2B",
+            "audio audition uses content.audition; transcription runs as an analysis task",
         ],
     },
     FormatDescriptor {
@@ -662,7 +662,7 @@ const ALL_FORMATS: &[FormatDescriptor] = &[
         required_tools: &["ffmpeg", "ffprobe"],
         limitations: &[
             "tracks are probed with ffprobe and frame sampling uses previews.timed",
-            "audio audition and transcription belong to phase 5.2B",
+            "audio audition uses content.audition; transcription runs as an analysis task",
         ],
     },
     FormatDescriptor {
@@ -686,7 +686,7 @@ const ALL_FORMATS: &[FormatDescriptor] = &[
         required_tools: &["ffmpeg", "ffprobe"],
         limitations: &[
             "tracks are probed with ffprobe and frame sampling uses previews.timed",
-            "audio audition and transcription belong to phase 5.2B",
+            "audio audition uses content.audition; transcription runs as an analysis task",
         ],
     },
     FormatDescriptor {
@@ -710,7 +710,7 @@ const ALL_FORMATS: &[FormatDescriptor] = &[
         required_tools: &["ffmpeg", "ffprobe"],
         limitations: &[
             "tracks are probed with ffprobe and frame sampling uses previews.timed",
-            "audio audition and transcription belong to phase 5.2B",
+            "audio audition uses content.audition; transcription runs as an analysis task",
         ],
     },
     FormatDescriptor {
@@ -734,7 +734,7 @@ const ALL_FORMATS: &[FormatDescriptor] = &[
         required_tools: &["ffmpeg", "ffprobe"],
         limitations: &[
             "tracks are probed with ffprobe and frame sampling uses previews.timed",
-            "audio audition and transcription belong to phase 5.2B",
+            "audio audition uses content.audition; transcription runs as an analysis task",
         ],
     },
     FormatDescriptor {
@@ -758,7 +758,7 @@ const ALL_FORMATS: &[FormatDescriptor] = &[
         required_tools: &["ffmpeg", "ffprobe"],
         limitations: &[
             "tracks are probed with ffprobe and frame sampling uses previews.timed",
-            "audio audition and transcription belong to phase 5.2B",
+            "audio audition uses content.audition; transcription runs as an analysis task",
         ],
     },
     FormatDescriptor {
@@ -782,7 +782,7 @@ const ALL_FORMATS: &[FormatDescriptor] = &[
         required_tools: &["ffmpeg", "ffprobe"],
         limitations: &[
             "tracks are probed with ffprobe and frame sampling uses previews.timed",
-            "audio audition and transcription belong to phase 5.2B",
+            "audio audition uses content.audition; transcription runs as an analysis task",
         ],
     },
     FormatDescriptor {
@@ -806,7 +806,7 @@ const ALL_FORMATS: &[FormatDescriptor] = &[
         required_tools: &["ffmpeg", "ffprobe"],
         limitations: &[
             "tracks are probed with ffprobe and frame sampling uses previews.timed",
-            "audio audition and transcription belong to phase 5.2B",
+            "audio audition uses content.audition; transcription runs as an analysis task",
         ],
     },
     FormatDescriptor {
@@ -830,7 +830,7 @@ const ALL_FORMATS: &[FormatDescriptor] = &[
         required_tools: &["ffmpeg", "ffprobe"],
         limitations: &[
             "tracks are probed with ffprobe and frame sampling uses previews.timed",
-            "audio audition and transcription belong to phase 5.2B",
+            "audio audition uses content.audition; transcription runs as an analysis task",
         ],
     },
     FormatDescriptor {
@@ -854,7 +854,7 @@ const ALL_FORMATS: &[FormatDescriptor] = &[
         required_tools: &["ffmpeg", "ffprobe"],
         limitations: &[
             "tracks are probed with ffprobe and frame sampling uses previews.timed",
-            "audio audition and transcription belong to phase 5.2B",
+            "audio audition uses content.audition; transcription runs as an analysis task",
         ],
     },
     FormatDescriptor {
@@ -878,7 +878,7 @@ const ALL_FORMATS: &[FormatDescriptor] = &[
         required_tools: &["ffmpeg", "ffprobe"],
         limitations: &[
             "tracks are probed with ffprobe and frame sampling uses previews.timed",
-            "audio audition and transcription belong to phase 5.2B",
+            "audio audition uses content.audition; transcription runs as an analysis task",
         ],
     },
     FormatDescriptor {
@@ -2975,6 +2975,9 @@ fn effective_model_preview_state(
     original: ContentPreviewState,
 ) -> ContentPreviewState {
     if summary.render_state.reason.as_deref() == Some("unsupported_format") {
+        if summary.render_state.fallback.is_some() && original != ContentPreviewState::Failed {
+            return ContentPreviewState::Partial;
+        }
         return ContentPreviewState::Unsupported;
     }
     if summary.render_state.state == "failed" {
@@ -3746,12 +3749,19 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
                 .get("row_count")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize;
-            let column_count = profile
+            let column_count = (profile
                 .statistics
                 .get("column_count")
                 .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let mut grid: Vec<Vec<String>> = vec![vec![String::new(); column_count]; row_count];
+                .unwrap_or(0) as usize)
+                .min(MAX_TABLE_COLUMNS);
+            let max_rows = limit as usize;
+            let rows_truncated = row_count > max_rows;
+            // Only materialize the visible slice; ragged inputs can declare many
+            // empty rows without spending the cell budget, so a full grid is
+            // attacker-controlled memory.
+            let visible_rows = row_count.min(max_rows);
+            let mut cells: BTreeMap<(usize, usize), String> = BTreeMap::new();
             for unit in &selected {
                 let row = unit.locator.get("row").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let column = unit
@@ -3759,34 +3769,33 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
                     .get("column")
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as usize;
-                if row < grid.len() && column < grid[row].len() {
-                    grid[row][column] = unit.text.clone().unwrap_or_default();
+                if row < visible_rows && column < column_count {
+                    cells.insert((row, column), unit.text.clone().unwrap_or_default());
                 }
             }
-            let max_rows = limit as usize;
-            let rows_truncated = grid.len() > max_rows;
-            let mut rows = Vec::with_capacity(grid.len().min(max_rows));
+            let mut rows = Vec::with_capacity(visible_rows);
             let mut chars_used = 0usize;
             let mut char_truncated = false;
-            for row in grid.into_iter().take(max_rows) {
-                let mut out_row = Vec::with_capacity(row.len());
-                for cell in row {
-                    if cell.is_empty() {
-                        out_row.push(cell);
+            for row in 0..visible_rows {
+                let mut out_row = vec![String::new(); column_count];
+                for (column, cell) in out_row.iter_mut().enumerate() {
+                    let Some(cell_text) = cells.remove(&(row, column)) else {
+                        continue;
+                    };
+                    if cell_text.is_empty() {
                         continue;
                     }
-                    let cell_chars = cell.chars().count();
+                    let cell_chars = cell_text.chars().count();
                     let remaining = (max_chars as usize).saturating_sub(chars_used);
                     if cell_chars <= remaining {
                         chars_used += cell_chars;
-                        out_row.push(cell);
+                        *cell = cell_text;
                     } else if remaining > 0 {
-                        let (snippet, _) = truncate_chars(&cell, remaining);
+                        let (snippet, _) = truncate_chars(&cell_text, remaining);
                         chars_used += snippet.chars().count();
-                        out_row.push(snippet);
+                        *cell = snippet;
                         char_truncated = true;
                     } else {
-                        out_row.push(String::new());
                         char_truncated = true;
                     }
                 }

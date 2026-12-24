@@ -3680,6 +3680,46 @@ fn rebuild_index_clears_media_derived_and_gc_covers_media_cache() {
             .unwrap();
         assert_eq!(row, 1);
     }
+    // Corrupted cache files that still carry a RIFF prefix must be rejected
+    // against the derived hash and rebuilt from the source.
+    let original_wav = fs::read(&audition_path).unwrap();
+    let mut corrupted = original_wav.clone();
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 0xFF;
+    fs::write(&audition_path, &corrupted).unwrap();
+    let repaired_from_corruption = ws
+        .admin
+        .content_audition(&ContentAuditionParams {
+            asset_id: asset_id.clone(),
+            version_id: Some(version_id.clone()),
+            track_id: None,
+            start_ms: 0,
+            end_ms: Some(1000),
+            duration_ms: None,
+            sample_rate_hz: None,
+            channels: None,
+            inline: Some(false),
+        })
+        .expect("audition corrupted cache repaired");
+    assert_eq!(repaired_from_corruption.sha256, cached_hit.sha256);
+    assert_eq!(fs::read(&audition_path).unwrap(), original_wav);
+    fs::write(&audition_path, &original_wav[..45]).unwrap();
+    let repaired_from_truncation = ws
+        .admin
+        .content_audition(&ContentAuditionParams {
+            asset_id: asset_id.clone(),
+            version_id: Some(version_id.clone()),
+            track_id: None,
+            start_ms: 0,
+            end_ms: Some(1000),
+            duration_ms: None,
+            sample_rate_hz: None,
+            channels: None,
+            inline: Some(false),
+        })
+        .expect("audition truncated cache repaired");
+    assert_eq!(repaired_from_truncation.sha256, cached_hit.sha256);
+    assert_eq!(fs::read(&audition_path).unwrap(), original_wav);
 
     // GC removes orphaned media cache files without touching referenced or source files.
     let orphan_dir = ws.library.join("derived/media_frames/orphan/v9");

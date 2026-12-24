@@ -4899,3 +4899,232 @@ fn access_derivation_hides_unreadable_delivery_reference() {
     assert_eq!(derivation.source_delivery_item_index, None);
     assert!(!serialized_visible.contains(&export.delivery_id));
 }
+
+#[test]
+fn access_scope_is_independent_of_tags_and_collections_and_hides_purged_candidates() {
+    let mut ws = Workspace::start();
+    let (a, _) = ws.import_named(SampleCode::A, None, "Alpha", &["alpha"], None);
+    let (b, _) = ws.import_named(SampleCode::B, None, "Beta", &["beta"], None);
+    let (_c, _) = ws.import_named(SampleCode::C, None, "Gamma", &["gamma"], None);
+    let created = ws
+        .admin
+        .collections_update(
+            &CollectionsUpdateParams {
+                dry_run: None,
+                atomic: None,
+                operations: vec![CollectionOperation::Create {
+                    name: "scope".to_string(),
+                    description: None,
+                }],
+            },
+            None,
+        )
+        .expect("create collection");
+    let collection_id = created.operations[0].collection_id.clone().unwrap();
+    ws.admin
+        .collections_update(
+            &CollectionsUpdateParams {
+                dry_run: None,
+                atomic: None,
+                operations: vec![CollectionOperation::AddMembers {
+                    collection_id: collection_id.clone(),
+                    asset_ids: vec![a.clone(), b.clone()],
+                }],
+            },
+            None,
+        )
+        .expect("add collection members");
+
+    let (_sid, mut alice) = ws.issue_session("scope-agent", CapabilityTier::ReadOnly);
+    let set = alice
+        .candidates_create(
+            &CandidatesCreateParams {
+                name: Some("scope-set".to_string()),
+                capacity: None,
+                ttl_seconds: None,
+                items: Some(vec![
+                    CandidateRefInput {
+                        asset_id: a.clone(),
+                        version_id: None,
+                        sequence_name: None,
+                        frame_key: None,
+                    },
+                    CandidateRefInput {
+                        asset_id: b.clone(),
+                        version_id: None,
+                        sequence_name: None,
+                        frame_key: None,
+                    },
+                ]),
+            },
+            None,
+        )
+        .expect("create candidate set before rules");
+    allow_assets(&mut ws.admin, "scope-agent", &[&a]);
+    let before = alice
+        .assets_search(&SearchParams::default())
+        .expect("search before metadata changes");
+    assert_eq!(
+        before
+            .items
+            .iter()
+            .map(|item| item.asset_id.clone())
+            .collect::<Vec<_>>(),
+        vec![a.clone()]
+    );
+
+    // Tags and collection membership are ordinary metadata and must not widen
+    // or narrow the independent access scope.
+    ws.admin
+        .assets_update_metadata(
+            &UpdateMetadataParams {
+                dry_run: None,
+                atomic: None,
+                approval_id: None,
+                items: vec![UpdateMetadataItem {
+                    asset_id: a.clone(),
+                    expected_metadata_revision: 1,
+                    expected_version: None,
+                    mode: None,
+                    patch: MetadataPatch {
+                        tags_add: Some(vec!["shared".to_string()]),
+                        tags_remove: Some(vec!["alpha".to_string()]),
+                        ..MetadataPatch::default()
+                    },
+                }],
+            },
+            None,
+        )
+        .expect("update visible tags");
+    ws.admin
+        .assets_update_metadata(
+            &UpdateMetadataParams {
+                dry_run: None,
+                atomic: None,
+                approval_id: None,
+                items: vec![UpdateMetadataItem {
+                    asset_id: b.clone(),
+                    expected_metadata_revision: 1,
+                    expected_version: None,
+                    mode: None,
+                    patch: MetadataPatch {
+                        tags_add: Some(vec!["shared".to_string()]),
+                        ..MetadataPatch::default()
+                    },
+                }],
+            },
+            None,
+        )
+        .expect("update hidden tags");
+    ws.admin
+        .collections_update(
+            &CollectionsUpdateParams {
+                dry_run: None,
+                atomic: None,
+                operations: vec![
+                    CollectionOperation::RemoveMembers {
+                        collection_id: collection_id.clone(),
+                        asset_ids: vec![a.clone()],
+                    },
+                    CollectionOperation::AddMembers {
+                        collection_id: collection_id.clone(),
+                        asset_ids: vec![b.clone(), a.clone()],
+                    },
+                ],
+            },
+            None,
+        )
+        .expect("move collection members");
+    let after = alice
+        .assets_search(&SearchParams::default())
+        .expect("search after metadata changes");
+    assert_eq!(
+        after
+            .items
+            .iter()
+            .map(|item| item.asset_id.clone())
+            .collect::<Vec<_>>(),
+        vec![a.clone()]
+    );
+    assert_eq!(after.items[0].title.as_deref(), Some("Alpha"));
+    let hidden_get = alice
+        .assets_get(&AssetsGetParams {
+            items: vec![AssetGetRequest {
+                asset_id: b.clone(),
+                version_id: None,
+            }],
+            include_suggestions: None,
+        })
+        .expect("assets get hidden");
+    assert_eq!(hidden_get.failure_count, 1);
+    assert_eq!(
+        hidden_get.items[0]
+            .error
+            .as_ref()
+            .expect("hidden error")
+            .code,
+        ErrorCode::NotFound
+    );
+
+    // Hidden + purged must stay unauthorized without leaking version/revision,
+    // and preview must not disclose the purge state.
+    {
+        let db = open_db(&ws.library);
+        db.execute(
+            "UPDATE assets SET lifecycle = 'purged', purge_after_epoch = 0 WHERE asset_id = ?1",
+            [&b],
+        )
+        .expect("mark hidden asset purged");
+    }
+    let resolved = alice
+        .candidates_get(&CandidatesGetParams {
+            candidate_set_id: set.candidate_set_id.clone(),
+            include_assets: Some(true),
+        })
+        .expect("candidate get hidden purged");
+    let item = &resolved.items[1];
+    assert_eq!(item.state, CandidateItemState::Unauthorized);
+    assert_eq!(item.state_reason.as_deref(), Some("asset_unauthorized"));
+    assert!(item.current_version_id.is_none());
+    assert!(item.current_metadata_revision.is_none());
+    assert!(item.hint.is_none());
+    assert!(item.asset.is_none());
+    let preview_error = expect_api_error(alice.candidates_preview(&CandidatesPreviewParams {
+        candidate_set_id: set.candidate_set_id.clone(),
+        index: 1,
+        kind: PreviewKind::Frame,
+        sequence: None,
+        frame_key: Some("f00".to_string()),
+        background: None,
+        columns: None,
+    }));
+    assert_eq!(preview_error.code, ErrorCode::NotFound);
+    assert_ne!(
+        preview_error.details.get("reason").and_then(Value::as_str),
+        Some("asset_purged")
+    );
+    let similar_error = expect_api_error(alice.assets_find_similar(&FindSimilarParams {
+        reference: FindSimilarReference {
+            asset_id: None,
+            version_id: None,
+            sequence_name: None,
+            frame_key: None,
+            candidate_set_id: Some(set.candidate_set_id.clone()),
+            index: Some(1),
+            track_id: None,
+            time_ms: None,
+        },
+        granularity: None,
+        limit: None,
+        filters: None,
+        preview: None,
+        exclude_same_asset: None,
+        include_identical_sources: None,
+        cursor: None,
+    }));
+    assert_eq!(similar_error.code, ErrorCode::NotFound);
+    assert_ne!(
+        similar_error.details.get("reason").and_then(Value::as_str),
+        Some("asset_purged")
+    );
+}

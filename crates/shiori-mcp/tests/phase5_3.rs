@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use base64::Engine as _;
-use common::{Fixture, McpClient, commit_manifest, issue_session, sha256_hex};
+use common::{Fixture, McpClient, commit_manifest, issue_session};
 use serde_json::{Value, json};
 use shiori_api::{
     AccessCollectionScope, AccessEffect, AccessFieldScope, AccessResourceScope,
@@ -296,19 +296,10 @@ fn live2d_fixture_json() -> String {
 }
 
 fn moc3_bytes(version: u8, body: &[u8]) -> Vec<u8> {
-    let declared = 44 + body.len();
-    let digest = sha256_hex(body);
-    let digest_bytes: Vec<u8> = (0..32)
-        .map(|index| u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).unwrap())
-        .collect();
-    let mut out = Vec::with_capacity(declared);
-    out.extend_from_slice(b"MOC3");
-    out.push(version);
-    out.push(0);
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(declared as u32).to_le_bytes());
-    out.extend_from_slice(&digest_bytes);
-    out.extend_from_slice(body);
+    let mut out = vec![0u8; 64 + body.len()];
+    out[0..4].copy_from_slice(b"MOC3");
+    out[4] = version;
+    out[64..].copy_from_slice(body);
     out
 }
 

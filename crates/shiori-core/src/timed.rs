@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shiori_api::{
@@ -1548,7 +1548,7 @@ pub fn parse_timed_media(
     parsed.tools = tools.tool_views();
     parsed.limitations = vec![
         "timed sampling previews use previews.timed".to_string(),
-        "audio audition and transcription belong to phase 5.2B".to_string(),
+        "audio audition uses content.audition; transcription runs as an analysis task".to_string(),
     ];
     parsed.statistics = json!({
         "primary_mime": primary.mime,
@@ -3046,6 +3046,91 @@ pub fn audio_input_start_ms(track: &TimedTrackView, start_ms: u64) -> i64 {
     value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
+/// Validates the cached PCM WAV structure without trusting its RIFF prefix.
+/// Streaming FFmpeg output uses sentinel sizes (`0xFFFFFFFF`) for RIFF/data.
+fn validate_audition_wav(bytes: &[u8], sample_rate_hz: u32, channels: u8) -> bool {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return false;
+    }
+    let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if riff_size != u32::MAX && riff_size as usize != bytes.len() - 8 {
+        return false;
+    }
+    let block_align = u16::from(channels) * 2;
+    let expected_byte_rate = sample_rate_hz.saturating_mul(u32::from(block_align));
+    let mut position = 12usize;
+    let mut saw_fmt = false;
+    let mut saw_data = false;
+    while position + 8 <= bytes.len() {
+        let id = &bytes[position..position + 4];
+        let size = u32::from_le_bytes([
+            bytes[position + 4],
+            bytes[position + 5],
+            bytes[position + 6],
+            bytes[position + 7],
+        ]);
+        let body = position + 8;
+        if id == b"fmt " {
+            if size < 16 || body + size as usize > bytes.len() {
+                return false;
+            }
+            let format = u16::from_le_bytes([bytes[body], bytes[body + 1]]);
+            let found_channels = u16::from_le_bytes([bytes[body + 2], bytes[body + 3]]);
+            let found_rate = u32::from_le_bytes([
+                bytes[body + 4],
+                bytes[body + 5],
+                bytes[body + 6],
+                bytes[body + 7],
+            ]);
+            let found_byte_rate = u32::from_le_bytes([
+                bytes[body + 8],
+                bytes[body + 9],
+                bytes[body + 10],
+                bytes[body + 11],
+            ]);
+            let found_align = u16::from_le_bytes([bytes[body + 12], bytes[body + 13]]);
+            let bits = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
+            if format != 1
+                || found_channels != u16::from(channels)
+                || found_rate != sample_rate_hz
+                || found_byte_rate != expected_byte_rate
+                || found_align != block_align
+                || bits != 16
+            {
+                return false;
+            }
+            saw_fmt = true;
+            position = body + size as usize + (size as usize & 1);
+        } else if id == b"data" {
+            let available = bytes.len() - body;
+            let data_len = if size == u32::MAX {
+                available
+            } else {
+                let declared = size as usize;
+                if body + declared != bytes.len() {
+                    return false;
+                }
+                declared
+            };
+            if data_len == 0 || data_len % block_align as usize != 0 {
+                return false;
+            }
+            saw_data = true;
+            break;
+        } else {
+            if size == u32::MAX {
+                return false;
+            }
+            let next = body + size as usize + (size as usize & 1);
+            if next > bytes.len() {
+                return false;
+            }
+            position = next;
+        }
+    }
+    saw_fmt && saw_data
+}
+
 /// Extracts a bounded mono/stereo PCM WAV clip from an audio track.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_audio_wav(
@@ -3423,11 +3508,30 @@ pub(crate) fn audition(
         let cache_key = sha256_hex(store::canonical_json(&cache_key_value).as_bytes());
         let relative_path = format!("audition/{cache_key}.wav");
         let cache_path = state.library.root().join("derived").join(&relative_path);
-        let (bytes, sha256, cached) = if let Ok(bytes) = fs::read(&cache_path)
-            && bytes.len() >= 44
-            && &bytes[0..4] == b"RIFF"
-        {
+        let expected_sha = {
+            let conn = state.db.lock();
+            let row = conn.query_row(
+                "SELECT content_sha256 FROM derived_outputs
+                 WHERE cache_key = ?1 AND output_kind = 'audition'",
+                params![cache_key],
+                |row| row.get::<_, String>(0),
+            );
+            db::map_db("audition derived lookup", row.optional())?
+        };
+        let valid_cached = fs::read(&cache_path).ok().and_then(|bytes| {
+            if !validate_audition_wav(&bytes, sample_rate_hz, channels) {
+                return None;
+            }
             let sha = sha256_hex(&bytes);
+            if let Some(expected) = &expected_sha
+                && !expected.is_empty()
+                && expected != &sha
+            {
+                return None;
+            }
+            Some((bytes, sha))
+        });
+        let (bytes, sha256, cached) = if let Some((bytes, sha)) = valid_cached {
             (bytes, sha, true)
         } else {
             let temp_dir = timed_temp_dir(state);

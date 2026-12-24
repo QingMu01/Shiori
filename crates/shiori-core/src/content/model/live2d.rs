@@ -32,48 +32,26 @@ pub(crate) struct Live2dScene {
 #[derive(Debug, Clone)]
 struct Moc3Header {
     version: u8,
-    declared_size: u32,
-    body_sha256: String,
 }
 
-/// Fixed synthetic moc3 header used by this build:
-/// `magic[4]="MOC3" | version:u8 | flags:u8 | reserved:u16 | declared_size:u32 LE
-/// | body_sha256[32] | body...`.
+/// Cubism moc3 files start with `MOC3`, a version byte and a zeroed 64-byte
+/// header before the proprietary payload. Only that public header is checked;
+/// the payload is never decoded.
 fn validate_moc3_header(bytes: &[u8]) -> Result<Moc3Header, ApiError> {
-    if bytes.len() < 44 || !bytes.starts_with(b"MOC3") {
+    if bytes.len() < 64 || !bytes.starts_with(b"MOC3") {
         return Err(parse_error(
             "invalid_moc3",
-            "moc3 file is missing the `MOC3` magic or header",
+            "moc3 file is missing the `MOC3` magic or 64-byte header",
         ));
     }
     let version = bytes[4];
-    if !(3..=4).contains(&version) {
+    if !(1..=4).contains(&version) {
         return Err(parse_error(
             "invalid_moc3",
-            format!("moc3 version {version} is not supported (3 or 4 required)"),
+            format!("moc3 version {version} is not supported (1 to 4 required)"),
         ));
     }
-    let declared_size = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    if declared_size as usize != bytes.len() {
-        return Err(parse_error(
-            "invalid_moc3",
-            "moc3 declared size does not match the file size",
-        ));
-    }
-    let expected_body = &bytes[12..44];
-    let actual_body = super::sha256_bytes(&bytes[44..]);
-    let actual_bytes = hex::decode(actual_body.as_bytes()).unwrap_or_default();
-    if expected_body != actual_bytes.as_slice() {
-        return Err(parse_error(
-            "invalid_moc3",
-            "moc3 body hash does not match the header",
-        ));
-    }
-    Ok(Moc3Header {
-        version,
-        declared_size,
-        body_sha256: actual_body,
-    })
+    Ok(Moc3Header { version })
 }
 
 fn model_version(root: &Value) -> Option<u32> {
@@ -531,9 +509,8 @@ pub(crate) fn parse(
         "model_name": model_name,
         "moc_file": moc_normalized,
         "moc_version": moc_header.version,
-        "moc_declared_size": moc_header.declared_size,
         "moc_sha256": moc_file.sha256,
-        "moc_body_sha256": moc_header.body_sha256,
+        "moc_header_bytes": 64,
         "texture_count": render_textures.len(),
         "expression_count": expression_names.len(),
         "motion_group_count": motion_group_names.len(),
@@ -548,7 +525,7 @@ pub(crate) fn parse(
         "texture_files": texture_files,
     });
     parsed.limitations = vec![
-        "moc3 payload is validated by header magic/version/declared size/body hash and is not decoded".to_string(),
+        "moc3 payload is validated by the public MOC3 magic/version header and is not decoded".to_string(),
         "Live2D preview renders a texture sheet with motion/expression metadata; moc3 pose deformation is not applied".to_string(),
     ];
     let scene = Live2dScene {
