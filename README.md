@@ -4,7 +4,7 @@
 
 Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版本与权限集中在单一 Core 进程，AI 通过 MCP 检索和操作资产，人类通过桌面 UI 创建/打开素材库、导入素材、连接 AI、授权智能体并处理审批待办。
 
-> **当前状态（2026-12-24）**：完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已实现并完成本地 Linux 自动验收（库 schema v23；MCP 21 个工具、档位可见 13/15/21；Core API v0.45、MCP v0.36、设计书 v0.35、实现与交付计划 v0.34、验收记录 v0.26）。本地验收覆盖阶段 7 历史库升级（MVP schema v4 与 v1 schema v14 样本库）与联合工作流；未验证项（Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件重建）不得视为已验证。详见[验收手册的阶段 7 联合验收记录](docs/handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)与[设计覆盖表](docs/handbook/04-acceptance.md#设计覆盖表)。
+> **当前状态（2026-12-24，应用版本 0.3.0）**：完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已实现并完成本地 Linux 自动验收与 0.3.0 复验（库 schema v23；MCP 21 个工具、档位可见 13/15/21；Core API v0.46、MCP v0.37、设计书 v0.36、实现与交付计划 v0.35、验收记录 v0.27）。0.3.0 复验修复候选隐藏/已清除顺序、ragged 表格预览内存界限、试听缓存完整性、真实 MOC3 公共头与二进制贴图降级、failover 目录不可见写权证明等并补回归；Linux debug 工件打包校验与首搜冒烟通过。本地验收覆盖阶段 7 历史库升级（MVP schema v4 与 v1 schema v14 样本库）与联合工作流；未验证项（Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件重建）不得视为已验证。详见[验收手册 0.3.0 复验记录](docs/handbook/04-acceptance.md#030-完整版复验记录2026-12-24)、[阶段 7 联合验收记录](docs/handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)与[设计覆盖表](docs/handbook/04-acceptance.md#设计覆盖表)。
 
 ## 完整版概览
 
@@ -50,7 +50,7 @@ Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版
 - `shiori-mcp`：独立 MCP 适配器（stdio 与鉴权回环 HTTP，21 个工具、档位 13/15/21）。
 - `shiori-desktop`：Tauri 2 桌面应用。
 
-从源码构建需要 Rust、Node.js、pnpm 与 Tauri 平台依赖（见“开发”）。发布工件（Linux `tar.gz`、Windows `zip`、Arch `.pkg.tar.zst`）由 `scripts/package-release.mjs`/`scripts/package-arch.mjs` 生成，包含 `shiori-core`、`shiori-search`、`shiori`、`shiori-mcp`、`shiori-desktop`、`INSTALL.md`、`RELEASE.json` 与 `SHA256SUMS`；安装、升级、备份恢复与 MCP 配置详见 [包装与安装说明](packaging/release/INSTALL.md)。完整版本地验收已通过，但完整版 release profile 工件尚未重建；[v1 发布记录](docs/release/v1.md) 保留当时发布事实。
+从源码构建需要 Rust、Node.js、pnpm 与 Tauri 平台依赖（见“开发”）。发布工件（Linux `tar.gz`、Windows `zip`、Arch `.pkg.tar.zst`）由 `scripts/package-release.mjs`/`scripts/package-arch.mjs` 生成，包含 `shiori-core`、`shiori-search`、`shiori`、`shiori-mcp`、`shiori-desktop`、`INSTALL.md`、`RELEASE.json` 与 `SHA256SUMS`；安装、升级、备份恢复与 MCP 配置详见 [包装与安装说明](packaging/release/INSTALL.md)。完整版本地验收与 0.3.0 复验已通过，0.3.0 Linux debug 工件已完成打包校验与首搜冒烟，但完整版 release profile 工件尚未重建；[v1 发布记录](docs/release/v1.md) 保留当时发布事实。
 
 ### 最小快速开始
 

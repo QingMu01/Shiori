@@ -2993,7 +2993,7 @@ dependencies = [
 
 [[package]]
 name = "shiori-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3002,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "shiori-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "libc",
@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "shiori-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3038,7 +3038,7 @@ dependencies = [
 
 [[package]]
 name = "shiori-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "libc",
@@ -3054,7 +3054,7 @@ dependencies = [
 
 [[package]]
 name = "shiori-hub"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "hex",
@@ -3069,7 +3069,7 @@ dependencies = [
 
 [[package]]
 name = "shiori-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "libc",

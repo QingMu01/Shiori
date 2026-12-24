@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.36 |
+| 版本 | v0.37 |
 | 日期 | 2026-12-24 |
 | 状态 | 接口真源（阶段 1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 `export_assets`、阶段 3.3 回环 HTTP、阶段 4.1 连续选材与任务控制、阶段 4.2 模型切换、阶段 4.3 权利事实/独立读取访问控制、阶段 5.1 格式适配与内容定位、阶段 5.2A 时间媒体与采样交付及阶段 5.2B 时间媒体检索/字幕/转写/试听 Core/API 与适配验收、阶段 5.3 模型与骨骼动画 Core/API 与适配验收及阶段 6.1 多库协调/跨库移动 Core/API 与协调器、CLI 及阶段 6.2A 远程 TCP/多租户归属/主机接管 Core/API 与协调器、CLI 及阶段 6.2B 独立只读检索服务 Core/API（MCP 工具面不变，远程访问经本地运行时或 TLS/SSH 隧道）及阶段 6.3 实时协作 Core/API（`events.watch`/合并/决定记录；MCP 工具面不变）与阶段 7 历史库升级/联合验收文档签收均已完成；底层 Core API 库 schema v23，阶段 7 未改变工具面）；工具表覆盖 13 个只读工具（含导出、相似检索、候选集管理、任务取消、能力查询、权利读取与内容格式/单元/受控预览/试听/模型检查）、2 个元数据写工具与 6 个内容工具，共 21 个；工具面与档位 13/15/21 保持不变，阶段 5.3 扩展 `get_previews`（模型预览与选择器）、`inspect_content`（模型摘要/`kind=model`/选择器/渲染器）、`search_assets`（模型过滤与模型内容定位摘要）与 `list_facets`（显式模型 facet） |
-| 设计依据 | [设计书 v0.35](../DESIGN.md) · [Core API 契约](./core-api.md) v0.45 · [实现与交付计划 v0.34](../IMPLEMENTATION.md) |
+| 设计依据 | [设计书 v0.36](../DESIGN.md) · [Core API 契约](./core-api.md) v0.46 · [实现与交付计划 v0.35](../IMPLEMENTATION.md) |
 | 实现位置 | `crates/shiori-mcp`（MCP 适配器，独立进程；21 个工具） |
 
 本文定义 MCP 适配器与 AI 客户端之间的协议、启动配置、本机 stdio 与鉴权回环 HTTP 传输、`initialize`/`tools/list`/`tools/call`/`resources/list`/`resources/read` 行为、21 个工具 schema、资源 URI 与错误映射。底层请求/响应字段以 [Core API 契约](./core-api.md) 和 `crates/shiori-api` 为准。
@@ -1041,7 +1041,7 @@
 - `content`：一个文本块与逐卡内容块，规则与 `search_assets` 相同：
   1. 首个文本块：`Find similar: reference: asset_id=<...> version_id=<...> frames=[...]`（附 `frame_key`/`sequence`/`track_id`/`time_ms`/`start_ms`/`end_ms`/`candidate_set_id`/`candidate_index`/`candidate_state`/`state_reason`/`hint` 若存在）、`cards: <n> (has_more=..., truncated=..., truncation_reasons=..., index_generation=...)`、`retrieval: modes=[...] coverage=... notes=...`，以及可选 `next_cursor:` 与 `suggestions:` 行；
   2. 每张卡片一个文本块（含 `similar_reference: reference_asset_id=... reference_version_id=... similarity=...` 行），时间媒体卡片追加 `timed_match:`/`timed_matches[i]:` 行（轨道、时间范围、帧键、源 PTS/时间基、相似度），若卡片带 `inline_preview` 则紧随一个 image 块，若带 `preview_ref` 则紧随一个 `resource_link` 块。
-- 只读且不发起外部模型调用：未配置/未启用视觉提供方返回 `conflict`（`visual_provider_unavailable`）；提供方存在但参考帧没有当前视觉向量返回 `conflict`（`visual_index_missing`，含 `asset_id`/`version_id`/`hint`）；候选集访问/过期/项不存在按 `not_found`（`candidate_set_not_found`/`candidate_set_expired`/`candidate_item_not_found`），候选 `missing`/`frame_missing`/`sequence_missing` 返回对应 `not_found`，`unauthorized` 返回 `out_of_scope`（`candidate_unauthorized`）；游标被篡改或与请求不匹配返回 `invalid_request`（`field = "cursor"`，`reason = "invalid_cursor"`）。适配器不改写 Core 错误。
+- 只读且不发起外部模型调用：未配置/未启用视觉提供方返回 `conflict`（`visual_provider_unavailable`）；提供方存在但参考帧没有当前视觉向量返回 `conflict`（`visual_index_missing`，含 `asset_id`/`version_id`/`hint`）；候选集访问/过期/项不存在按 `not_found`（`candidate_set_not_found`/`candidate_set_expired`/`candidate_item_not_found`），候选 `missing`/`frame_missing`/`sequence_missing` 返回对应 `not_found`，`unauthorized` 返回 `not_found`（不泄露存在性）；游标被篡改或与请求不匹配返回 `invalid_request`（`field = "cursor"`，`reason = "invalid_cursor"`）。适配器不改写 Core 错误。
 
 ### 3.17 `manage_candidates`
 
@@ -1363,6 +1363,7 @@
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.37 | 2026-12-24 | 完整版阶段 4.1–7 独立复验修复（设计书 v0.36、Core API v0.46、实现与交付计划 v0.35）：修正 `find_similar` 候选 `unauthorized` 错误语义说明为 `not_found`（与 Core 实现及 §8.57 不泄露存在性一致）；工具面保持 21 个与档位 13/15/21，工具 schema 不变。 |
 | v0.36 | 2026-12-24 | 阶段 7 文档签收与版本引用对齐（设计书 v0.35、Core API v0.45、实现与交付计划 v0.34）；底层库 schema 保持 v23；工具面保持 21 个与档位 13/15/21，工具 schema、错误语义与本契约正文不变；阶段 6.1 多库、6.2 远程/租户/只读检索服务、6.3 协作合并与阶段 7 联合验收均不新增 MCP 工具（相关入口位于 Core API、CLI、Hub 与桌面）。 |
 | v0.35 | 2026-12-24 | 同步阶段 6.3 Core API 文档引用与状态（设计书 v0.35、Core API v0.44、实现与交付计划 v0.33）；底层库 schema v23；MCP 工具面保持 21 个与档位 13/15/21，本契约工具 schema 不变。 |
 | v0.34 | 2026-12-24 | 同步阶段 6.2B 审查修复文档引用（设计书 v0.34、Core API v0.43、实现与交付计划 v0.32）；工具面保持 21 与档位 13/15/21，本契约工具 schema 不变。 |

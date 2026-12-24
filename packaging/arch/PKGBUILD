@@ -9,7 +9,7 @@
 # shiori-desktop、Core、CLI、MCP、独立只读检索服务与桌面资源安装到标准路径。
 
 pkgname=shiori-asset-library
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Shiori 面向 AI 的本地资产库"
 arch=('x86_64')

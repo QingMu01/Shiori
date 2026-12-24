@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.35 |
+| 版本 | v0.36 |
 | 日期 | 2026-12-24 |
 | 状态 | 设计基准 |
 | 项目 | Shiori |
@@ -994,7 +994,7 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 - **glTF 2.0 JSON/GLB**：校验 GLB magic/version/JSON-BIN 块边界与长度；解析 scenes/nodes/meshes/primitives/accessors（组件类型、VEC/矩阵、byteStride、bufferView/buffer 长度与越界、稀疏 accessor 警告）、materials（baseColorFactor/Texture）、textures/images（内嵌 data URI、bufferView 或包内相对文件 PNG）、skins、animations 与 extensionsUsed/Required；支持节点 TRS/矩阵变换并保留确定性实例顺序。Draco/meshopt 等未支持扩展产生 `unsupported_extension` 警告，带压缩扩展的 primitive 被跳过（`unsupported_primitive_extension`），仍可解析其余部分或降级为贴图缩略。统计 vertices/triangles/materials/textures/bounds；accessor 越界为错误，索引越界三角形跳过并警告，顶点/三角形超过预算时截断并警告（`model_geometry_truncated`）。
 - **OBJ/MTL**：解析 `o`/`g` 对象、`v`/`vt`/`vn`、`f`（`v`/`v/vt`/`v//vn`/`v/vt/vn`，负索引与多边形扇形三角化）、`mtllib`、`usemtl`、`newmtl`、`Kd`/`d`/`Tr` 与 `map_Kd` 贴图引用；缺 MTL/贴图为软警告，非法面索引跳过并警告，顶点/三角形预算截断并警告；生成对象/网格/材质/贴图单元、统计与包围盒。
 - **Spine 3.8/4.x 骨架 + atlas**：复用 `spine_atlas` 的区域解析 helper（不改变图集帧包行为），解析 skeleton 版本/hash、bones（父级存在、自引用与任意长度祖先循环校验，循环返回逐项 `invalid_spine_skeleton`）、slots、skins（4.x 数组或 3.8 map，`default`/自定义皮肤）、attachments（region/mesh/linkedmesh/path/point/boundingbox/clipping）、animations/timelines 与约束/物理段。atlas 描述与页面贴图为硬依赖；按页面实际像素尺寸校验 region 矩形，越界 region 产生 `atlas_region_out_of_bounds` 警告且不映射到附件渲染；重复区域名按 `#<n>` 消歧并警告；attachment 引用缺失区域为软警告（`missing_atlas_region`），重复区域名引用取首个并告警；IK/transform/path/physics 约束与 mesh/linkedmesh/deform 标记降级并只生成图集拼图，不模拟完整运行时。
-- **Live2D Cubism 3/4 `model3.json`**：解析 Version（仅 3/4，旧 model.json 或未知版本显式拒绝）、Name、`FileReferences` 的 Moc/Textures/Expressions/Motions/Physics/Pose/DisplayInfo。moc3 仅校验头部 magic `MOC3`、版本（3/4）、声明大小与实际大小一致以及 32 字节 body SHA-256 与 body 一致，从不解码负载；moc3 与贴图为硬依赖，表情/动作/可选文档缺失为软警告并保留单元/依赖项。生成贴图/动作/表情单元，统计 moc 版本/摘要、纹理数、表情数、动作组/动作数；同名动作/表情/贴图以 `#<n>` 消歧并警告。
+- **Live2D Cubism 3/4 `model3.json`**：解析 Version（仅 3/4，旧 model.json 或未知版本显式拒绝）、Name、`FileReferences` 的 Moc/Textures/Expressions/Motions/Physics/Pose/DisplayInfo。moc3 仅校验公共头部 magic `MOC3`、版本字节（1–4）与最小 64 字节头部，从不解码负载；moc3 与贴图为硬依赖，表情/动作/可选文档缺失为软警告并保留单元/依赖项。生成贴图/动作/表情单元，统计 moc 版本/摘要、纹理数、表情数、动作组/动作数；同名动作/表情/贴图以 `#<n>` 消歧并警告。
 - **内容单元**：glTF/OBJ 生成 `model_node`/`model_mesh`/`model_material`/`model_texture`/`model_skin`/`model_animation`（OBJ 额外节点/网格对应对象）；Spine 生成 `spine_bone`/`spine_slot`/`spine_skin`/`spine_attachment`/`spine_animation`；Live2D 生成 `live2d_texture`/`live2d_motion`/`live2d_expression`。定位符为稳定 JSON 路径/索引与角色/序号（如 `/nodes/{i}`、`/skins/{i}/slots/{j}/attachments/{k}`、`/animations/{i}`、`/FileReferences/Textures/{i}`），单元文本包含类型与可检索名称/路径/动作/皮肤/表情/材质/来源文件（`model_texture` 文本同时包含规范化 `relative_path` 与 OBJ 原始引用路径），metadata 保存结构细节（关节数、通道数、区域与贴图映射、present 等）。缺失外部贴图保留声明的规范化相对路径（角色 `texture`，不伪装为 `primary`）。同名项追加 `#<n>` 并产生 `duplicate_name` 警告。
 - **集中预算**：模型文本/JSON 8 MiB（含 GLB JSON chunk、OBJ MTL 与 Spine atlas 描述文本）、二进制 buffer/moc3 64 MiB、单包聚合解码贴图像素 16,777,216（64 MiB RGBA，解码前按 PNG 头尺寸/已解码尺寸增量检查）与聚合纹理源字节 64 MiB（`model_texture_bytes`，覆盖导入预检与懒重建）、聚合索引值 1,500,000（跨 primitive 累计，超出按几何截断）、包文件数 128、顶点 200,000、三角形 500,000、节点/骨骼/槽 10,000、mesh/材质/动画/皮肤/动作/表情/贴图/单位各自上限、单元文本 512 字符等常量在解析前或分配前检查；结构/文本/纹理预算超限返回逐项 `invalid_request`（`reason = "content_limit_exceeded"`、`limit` 与 `limit_value`，纹理聚合 limit 为 `model_texture_pixels`），几何与索引超限按上节截断并警告（`model_geometry_truncated`）。
 
@@ -1016,7 +1016,7 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 - `assets.import.plan/commit` 与 `assets.replace_content` 按文件包保存全部 FileRef 与授权/相对路径；导入草稿不保存模型解析结果（与时间媒体相同延迟到提交重探，提交时仍核对单次读取的哈希/大小一致）。换版仅替换贴图或仅改动作/描述时生成新不可变版本：清理旧版本 profile/units，重新解析写入新单元与统计；旧版本预览缓存与历史读取仍按旧版本 FileRef 与旧贴图重建，默认封面不因仅改动作而改变像素哈希，显式动作选择器因 manifest/selector 变化生成新缓存键与新 `preview_id`。
 - 源包导出（`assets.export` `source_files`）沿用 `shiori-export-package` v1，按包内 `relative_path` 输出全部文件并保留角色/序号/MIME/哈希与 `source_format`；导出的模型包重新导入后解析统计、单元种类与确定性预览 PNG 哈希一致。
 - 备份校验 v21 检查 `asset_classes` 中 `model` 行为 `supported`；恢复清空内容派生/预览派生/搜索文档后按权威文件包懒重建 profile/units；搜索索引协调器在重建搜索文档前（数据库锁外）修复缺失 profile/units，`assets.search`/`facets.list` 在加载快照前同样锁外修复缺失内容，因此恢复后直接检索与模型 facet/过滤无需先 `content.inspect`；`previews.model` 与检索恢复；`admin.maintenance.rebuild_index` 清理搜索文档、派生输出与预览缓存后重新修复内容索引与重建搜索文档；GC 仅清理无引用缓存与 Blob，不删除源模型包。历史版本读取、导出复验与预览绑定版本不变。
-- **限制**：不内嵌 Draco/meshopt 解码与专用 3D/Spine/Live2D 运行时；预览为受控确定性近似（3D 仅 base color/PNG 贴图，Spine 不模拟完整骨骼/约束/网格变形，Live2D 不应用 moc3 姿态）；`moc3` 头部采用本实现约定的合成头校验（魔法/版本/声明大小/body SHA-256），独立二进制包只报告头部信息；不承诺模型视觉向量检索。
+- **限制**：不内嵌 Draco/meshopt 解码与专用 3D/Spine/Live2D 运行时；预览为受控确定性近似（3D 仅 base color/PNG 贴图，Spine 不模拟完整骨骼/约束/网格变形，Live2D 不应用 moc3 姿态）；`moc3` 仅校验公共 magic/版本头部（不解码负载），独立二进制包只报告头部信息；不承诺模型视觉向量检索。
 
 ---
 
@@ -1117,6 +1117,7 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.36 | 2026-12-24 | 完整版阶段 4.1–7 独立复验修复与 0.3.0：Live2D moc3 改为校验真实 Cubism 公共 magic/版本（1–4）与 64 字节头部（不再要求自定义合成声明大小/body 摘要），独立二进制模型包统计包内贴图以与 `texture_thumb` 降级一致；同步契约 v0.46 对候选隐藏项错误语义、failover 不可见目录写权证明与检索服务复核范围的澄清。 |
 | v0.35 | 2026-12-24 | 阶段 6.3 实时协作与冲突处理：新增 §17（`events.watch` 长轮询与游标/缺口/重复/`stream_epoch`、事件操作人与修订差异及可见性过滤；`assets.merge_metadata` 三方合并、冲突选择/人工值校验/字段策略与人工值保护、未解决不写与 `dry_run`、幂等与决定记录；`assets.merge_frame_structure` 基线/当前版本校验与 `stale_version`、规范化与结构更新新版本、不可变历史与检索/预览/导出一致、决定记录；`admin.conflict_decisions.list`；schema v23 `conflict_decisions` 与 `event_stream_epoch`、备份校验与恢复递增代次；断线重连与范围变化）；更新 §1.4、§16.6、摘要与契约 v0.44。 |
 | v0.34 | 2026-12-24 | 阶段 6.2B 审查修复：§16.7 快照 schema v2 拆分 `ocr_content`、按候选可读字段掩码评分、查询准备单元因子/字面文件名排序对齐进程内词法评估；服务端总 deadline/写超时/稳定 `timeout`/连接槽位回收与解析归一化缓存（加载前后指纹闭环、锁外加载交换）；Core 快照指纹/SHA/代次缓存、写前文档/字节上限、离线跳过重建、响应 `matched_terms`/计数严格校验、截断/复核不一致/非环回开关复核降级及竞争/ACL/大结果测试；跨平台 `--shutdown-on-stdin-eof` 优雅关闭；`shiori-search` 纳入发布归档、Arch 包与冒烟；同步契约 v0.43；库 schema 保持 v22 无迁移。 |
 | v0.33 | 2026-12-24 | 阶段 6.2A 审查修复：§16.4 明确 TCP data 禁止匿名 `session.open`、连接上限/空闲与写超时/排空关闭语义与 Hub 通过 admin 签发委托会话；§16.5 增加 `admin.tenant.ensure` 原子绑定、跨租户全局重复拒绝与状态锁复核、每次操作复核租户/实例、`library add` 数据通道身份校验、令牌文件绝对路径与字段统一、transfer 配额锁内复检及缺失大小重算；§16.6 增加 failover 写权释放证明（`write_ownership_unverified`，拒绝超时/不可达/目录缺失/锁未释放，仅接受明确 `connection_refused` 与锁释放证据）及 `core restart/upgrade` 保留非环回监听开关；库 schema 保持 v22 无迁移。 |
