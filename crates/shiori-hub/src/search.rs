@@ -828,15 +828,17 @@ impl Hub {
         notes.dedup();
 
         let has_more = end < total;
-        let next_cursor = has_more.then(|| {
-            encode_cursor(&CursorPayload {
+        let next_cursor = if has_more {
+            Some(encode_cursor(&CursorPayload {
                 fingerprint: fingerprint.clone(),
                 limit,
                 offset: end,
                 library_ids: library_ids.clone(),
                 generations: current_generations.clone(),
-            })
-        });
+            }))
+        } else {
+            None
+        };
         let truncated = partial || capped;
         Ok(HubSearchResult {
             query: params.query.clone(),

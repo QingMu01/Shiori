@@ -4649,7 +4649,7 @@ pub(crate) fn facts_for(candidate: &Candidate, matched_sequence: Option<&str>) -
         match sequence {
             Some(sequence) => {
                 let total = if let Some(fps) = sequence.fps {
-                    (fps > 0.0).then(|| sequence.frames.len() as f64 * 1000.0 / fps)
+                    (fps > 0.0).then_some(sequence.frames.len() as f64 * 1000.0 / fps)
                 } else {
                     sequence
                         .frame_durations_ms
@@ -5008,8 +5008,8 @@ pub(crate) fn run_compare_query(
     must_exclude: &[String],
 ) -> Result<CompareQueryOutput, ApiError> {
     let overrides = SnapshotOverrides {
-        text: (task_kind == TaskKind::TextEmbedding).then(|| space.clone()),
-        visual: (task_kind == TaskKind::VisualEmbedding).then(|| space.clone()),
+        text: (task_kind == TaskKind::TextEmbedding).then_some(space.clone()),
+        visual: (task_kind == TaskKind::VisualEmbedding).then_some(space.clone()),
     };
     let parsed = ParsedSearch {
         query: query.map(str::to_string),
@@ -5465,7 +5465,7 @@ pub(crate) fn sequence_by_name<'a>(
 
 pub(crate) fn sequence_time_ms(sequence: &SequenceView, position: usize) -> Option<f64> {
     if let Some(fps) = sequence.fps {
-        return (fps > 0.0).then(|| position as f64 * 1000.0 / fps);
+        return (fps > 0.0).then_some(position as f64 * 1000.0 / fps);
     }
     let durations = sequence.frame_durations_ms.as_ref()?;
     if position == 0 {

@@ -508,7 +508,7 @@ fn normalize_reason(raw: &Option<String>) -> Result<Option<String>, ApiError> {
             "too_long",
         ));
     }
-    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+    Ok((!trimmed.is_empty()).then_some(trimmed.to_string()))
 }
 
 fn build_source(auth: &AuthContext, now_text: &str) -> RightsSource {

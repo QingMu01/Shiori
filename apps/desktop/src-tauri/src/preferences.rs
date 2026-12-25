@@ -261,7 +261,7 @@ impl PreferencesStore {
                     path: library.to_string(),
                     name,
                     runtime_dir: (!runtime.is_empty())
-                        .then(|| runtime.to_string())
+                        .then_some(runtime.to_string())
                         .or(existing_runtime),
                     last_opened_at: opened_at,
                 },
@@ -378,7 +378,7 @@ fn find_string(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<St
 
 fn trimmed(value: impl AsRef<str>) -> Option<String> {
     let value = value.as_ref().trim();
-    (!value.is_empty()).then(|| value.to_string())
+    (!value.is_empty()).then_some(value.to_string())
 }
 
 fn trimmed_option(value: Option<String>) -> Option<String> {

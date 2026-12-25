@@ -210,7 +210,7 @@ impl ApiClient {
             std::process::id(),
             self.next_id.fetch_add(1, Ordering::Relaxed)
         );
-        let token = (!self.token.is_empty()).then(|| self.token.clone());
+        let token = (!self.token.is_empty()).then_some(self.token.clone());
         let mut request = ApiRequest::new(id.clone(), method, params, token);
         if let Some(key) = idempotency_key {
             request = request.with_idempotency_key(key);

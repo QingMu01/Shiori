@@ -127,7 +127,7 @@ pub(crate) fn render_state_from_profile(
             state: "unsupported".to_string(),
             renderer: primary,
             reason: Some("unsupported_format".to_string()),
-            fallback: has_textures.then(|| RENDERER_TEXTURE_ID.to_string()),
+            fallback: has_textures.then_some(RENDERER_TEXTURE_ID.to_string()),
         };
     }
     if renderer_disabled() {
@@ -141,7 +141,7 @@ pub(crate) fn render_state_from_profile(
             .to_string(),
             renderer: primary,
             reason: Some("renderer_disabled".to_string()),
-            fallback: has_textures.then(|| RENDERER_TEXTURE_ID.to_string()),
+            fallback: has_textures.then_some(RENDERER_TEXTURE_ID.to_string()),
         };
     }
     if !has_geometry {
@@ -155,7 +155,7 @@ pub(crate) fn render_state_from_profile(
             .to_string(),
             renderer: primary,
             reason: Some("no_renderable_geometry".to_string()),
-            fallback: has_textures.then(|| RENDERER_TEXTURE_ID.to_string()),
+            fallback: has_textures.then_some(RENDERER_TEXTURE_ID.to_string()),
         };
     }
     ModelRenderState {

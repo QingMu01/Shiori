@@ -326,14 +326,18 @@ pub(crate) fn human_value_protection(
             protected.push(name);
         }
     }
-    Ok((!protected.is_empty()).then(|| {
-        ApiError::new(
-            ErrorCode::Conflict,
-            "field value written by a human cannot be overwritten by an AI session",
-        )
-        .with_detail("reason", "human_value_protected")
-        .with_detail("fields", protected)
-    }))
+    if protected.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(
+            ApiError::new(
+                ErrorCode::Conflict,
+                "field value written by a human cannot be overwritten by an AI session",
+            )
+            .with_detail("reason", "human_value_protected")
+            .with_detail("fields", protected),
+        ))
+    }
 }
 
 /// Outcome of one processed batch item.

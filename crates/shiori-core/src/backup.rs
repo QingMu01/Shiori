@@ -647,7 +647,7 @@ fn parse_uuid_suffix(name: &str, prefix: &str, suffix: &str) -> Option<String> {
     let rest = name.strip_prefix(prefix)?;
     let id = rest.strip_suffix(suffix)?;
     let parsed = uuid::Uuid::parse_str(id).ok()?;
-    (parsed.to_string() == id).then(|| id.to_string())
+    (parsed.to_string() == id).then_some(id.to_string())
 }
 
 fn parse_staging_id(name: &str, prefix: &str) -> Option<String> {

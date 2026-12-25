@@ -331,7 +331,7 @@ fn parse_description(value: &Value) -> Result<Option<String>, ApiError> {
             "too_long",
         ));
     }
-    Ok((!text.is_empty()).then(|| text.to_string()))
+    Ok((!text.is_empty()).then_some(text.to_string()))
 }
 
 fn parse_optional_expected_revision(

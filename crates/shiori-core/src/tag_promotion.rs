@@ -977,7 +977,11 @@ pub(crate) fn invalidate_on_version_change_tx(
             reviewed_at: None,
             reviewer_id: None,
             policy: Some(POLICY_TAG_PROMOTION_INVALIDATE.to_string()),
-            promotion_batch: (batches.len() == 1).then(|| batches[0].clone()),
+            promotion_batch: if batches.len() == 1 {
+                Some(batches[0].clone())
+            } else {
+                None
+            },
         };
         let resource = format!("asset:{}", asset.asset_id);
         let mut detail = json!({

@@ -5517,21 +5517,25 @@ fn cmd_preview_model(
         || args.width.is_some()
         || args.height.is_some()
         || args.columns.is_some();
-    let selector = has_selector.then(|| ModelPreviewSelector {
-        views: if args.views.is_empty() {
-            None
-        } else {
-            Some(args.views.clone())
-        },
-        skin: args.skin.clone(),
-        animation: args.animation.clone(),
-        expression: args.expression.clone(),
-        sample_ms: args.sample_ms,
-        background,
-        width: args.width,
-        height: args.height,
-        columns: args.columns,
-    });
+    let selector = if has_selector {
+        Some(ModelPreviewSelector {
+            views: if args.views.is_empty() {
+                None
+            } else {
+                Some(args.views.clone())
+            },
+            skin: args.skin.clone(),
+            animation: args.animation.clone(),
+            expression: args.expression.clone(),
+            sample_ms: args.sample_ms,
+            background,
+            width: args.width,
+            height: args.height,
+            columns: args.columns,
+        })
+    } else {
+        None
+    };
     let mut client = admin_client(runtime_dir)?;
     let params = PreviewsModelParams {
         asset_id: args.asset_id,

@@ -612,7 +612,7 @@ fn cached_snapshot_digest(path: &Path, library_id: &str, generation: u64) -> Opt
         (entry.library_id == library_id
             && entry.index_generation == generation
             && entry.fingerprint == fingerprint)
-            .then(|| entry.sha256.clone())
+            .then_some(entry.sha256.clone())
     })
 }
 

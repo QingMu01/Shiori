@@ -49,7 +49,7 @@ where
 fn trimmed_non_empty(value: Option<String>) -> Option<String> {
     value.and_then(|value| {
         let trimmed = value.trim();
-        (!trimmed.is_empty() && !trimmed.contains('\0')).then(|| trimmed.to_string())
+        (!trimmed.is_empty() && !trimmed.contains('\0')).then_some(trimmed.to_string())
     })
 }
 

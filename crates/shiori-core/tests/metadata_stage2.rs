@@ -1319,8 +1319,8 @@ fn collections_membership_revisions_filters_and_keyset_paging() {
         };
         let metadata = MetadataFields {
             title: Some(format!("资产 {index}")),
-            description: (index == 0 || index == 4).then(|| format!("描述 {index}")),
-            series: (index < 3).then(|| "系列甲".to_string()),
+            description: (index == 0 || index == 4).then_some(format!("描述 {index}")),
+            series: (index < 3).then_some("系列甲".to_string()),
             tags: if index == 4 {
                 vec!["gray".to_string()]
             } else {
