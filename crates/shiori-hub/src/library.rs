@@ -13,8 +13,8 @@ use shiori_api::{ClientError, LATEST_LIBRARY_SCHEMA_VERSION, ServerInfo, TenantE
 use crate::Hub;
 use crate::error::HubError;
 use crate::session::{
-    canonical_or_self, connect_admin_record, open_data_session, paths_match, probe_admin,
-    validate_transport_address, verify_admin_info,
+    connect_admin_record, open_data_session, paths_match, probe_admin, validate_transport_address,
+    verify_admin_info,
 };
 use crate::state::{
     HubState, LibraryRecord, LibraryRef, TenantQuota, now_rfc3339, push_audit_for_tenant,
@@ -187,7 +187,6 @@ fn absolute_dir(raw: &str, field: &str, require_existing: bool) -> Result<PathBu
             .with_detail("field", field)
             .with_detail("reason", "not_directory"));
         }
-        return Ok(canonical_or_self(&absolute));
     }
     Ok(absolute)
 }
@@ -975,22 +974,12 @@ fn wait_lock_released(old: &LibraryRecord, deadline: Instant) -> Result<(), HubE
     }
 }
 
-fn wait_endpoint_and_lock_released(
-    old: &LibraryRecord,
-    timeout: Duration,
-    directory_visible: bool,
-) -> Result<(), HubError> {
+fn wait_endpoint_and_lock_released(old: &LibraryRecord, timeout: Duration) -> Result<(), HubError> {
     let deadline = Instant::now() + timeout;
     loop {
         let outcome = match probe_admin(old) {
             Ok(_) => "online".to_string(),
             Err(error) if endpoint_definitely_down(&error) => {
-                if !directory_visible {
-                    return Err(write_ownership_unverified(
-                        old,
-                        "library directory is not visible; cannot verify core.lock release",
-                    ));
-                }
                 return wait_lock_released(old, deadline);
             }
             Err(error) => connect_outcome(&error)
@@ -1010,33 +999,26 @@ fn wait_endpoint_and_lock_released(
 }
 
 fn shutdown_old_core(old: &LibraryRecord, timeout: Duration) -> Result<(bool, bool), HubError> {
-    let directory_visible = Path::new(&old.library_dir).is_dir();
+    if !Path::new(&old.library_dir).is_dir() {
+        return Err(write_ownership_unverified(
+            old,
+            "library directory is not visible; cannot verify core.lock release",
+        ));
+    }
     match probe_admin(old) {
         Ok((mut client, info)) => {
             verify_admin_info(old, &info)?;
-            if !directory_visible {
-                return Err(write_ownership_unverified(
-                    old,
-                    "library directory is not visible; cannot prove core.lock release before shutdown",
-                ));
-            }
             client.admin_shutdown().map_err(|error| {
                 HubError::new("conflict", format!("failed to shut down old Core: {error}"))
                     .with_detail("reason", "old_core_shutdown_failed")
                     .with_detail("library_alias", old.alias.clone())
                     .with_detail("library_id", old.library_id.clone())
             })?;
-            wait_endpoint_and_lock_released(old, timeout, directory_visible)?;
+            wait_endpoint_and_lock_released(old, timeout)?;
             Ok((true, true))
         }
         Err(error) if error.code == "admin_token_unavailable" => Err(error),
         Err(error) if endpoint_definitely_down(&error) => {
-            if !directory_visible {
-                return Err(write_ownership_unverified(
-                    old,
-                    "library directory is not visible and no explicit shutdown evidence is available",
-                ));
-            }
             let deadline = Instant::now() + timeout;
             wait_lock_released(old, deadline)?;
             Ok((false, false))

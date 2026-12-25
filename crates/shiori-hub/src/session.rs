@@ -22,10 +22,6 @@ use crate::state::LibraryRecord;
 
 pub const ALLOW_REMOTE_HUB_CONNECT_ENV: &str = "SHIORI_ALLOW_REMOTE_HUB_CONNECT";
 
-pub fn canonical_or_self(path: &Path) -> std::path::PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
 fn normalized_path(path: &Path) -> std::path::PathBuf {
     match std::fs::canonicalize(path) {
         Ok(canonical) => canonical,

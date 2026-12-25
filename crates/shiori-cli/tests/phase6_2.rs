@@ -2081,17 +2081,38 @@ fn failover_requires_verified_write_ownership_release() {
         "1",
     ];
 
+    let state_path = hub_dir.join("hub.json");
+    let original_state: Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("read state")).expect("state json");
+
     // Even while the old Core can be explicitly shut down, an invisible
     // library directory cannot prove local lock release and must be rejected.
     let online_hidden = tmp.path().join("verify-old-online-hidden");
-    fs::rename(&old.library, &online_hidden).expect("hide online library dir");
+    let mut hidden_state = original_state.clone();
+    hidden_state["libraries"][0]["library_dir"] = json!(online_hidden.to_string_lossy());
+    fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&hidden_state).unwrap(),
+    )
+    .unwrap();
     let online_hidden_failure = hub_failure_env(&hub_dir, "default", &failover_args, &old_envs);
     assert!(
         online_hidden_failure.contains("write_ownership_unverified"),
         "{online_hidden_failure}"
     );
-    fs::rename(&online_hidden, &old.library).expect("restore online library dir");
+    old.admin()
+        .server_info()
+        .expect("old Core remains online after rejected failover");
+    fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&original_state).unwrap(),
+    )
+    .unwrap();
     let listed_after_hidden = hub_json_env(&hub_dir, "default", &["library", "list"], &old_envs);
+    assert_eq!(
+        listed_after_hidden["libraries"][0]["library_dir"],
+        json!(old.library.to_string_lossy())
+    );
     assert_eq!(
         listed_after_hidden["libraries"][0]["runtime_dir"],
         json!(old.runtime.to_string_lossy())
@@ -2117,9 +2138,6 @@ fn failover_requires_verified_write_ownership_release() {
 
     // An unreachable/timing-out old endpoint with no explicit shutdown evidence
     // must be rejected as unverified rather than treated as offline.
-    let state_path = hub_dir.join("hub.json");
-    let original_state: Value =
-        serde_json::from_slice(&fs::read(&state_path).expect("read state")).expect("state json");
     let original_admin = original_state["libraries"][0]["admin_address"].clone();
     let mut edited = original_state.clone();
     edited["libraries"][0]["admin_address"] = json!("192.0.2.1:1");
@@ -2134,7 +2152,7 @@ fn failover_requires_verified_write_ownership_release() {
         unreachable_failure.contains("write_ownership_unverified"),
         "{unreachable_failure}"
     );
-    let mut restored_state = original_state;
+    let mut restored_state = original_state.clone();
     restored_state["libraries"][0]["admin_address"] = original_admin;
     fs::write(
         &state_path,
@@ -2145,13 +2163,23 @@ fn failover_requires_verified_write_ownership_release() {
     // A missing library directory cannot provide lock proof and has no
     // shutdown evidence, so it is rejected as unverified.
     let hidden_library = tmp.path().join("verify-old-hidden");
-    fs::rename(&old.library, &hidden_library).expect("hide library dir");
+    let mut missing_state = original_state.clone();
+    missing_state["libraries"][0]["library_dir"] = json!(hidden_library.to_string_lossy());
+    fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&missing_state).unwrap(),
+    )
+    .unwrap();
     let missing_dir_failure = hub_failure_env(&hub_dir, "default", &failover_args, &old_envs);
     assert!(
         missing_dir_failure.contains("write_ownership_unverified"),
         "{missing_dir_failure}"
     );
-    fs::rename(&hidden_library, &old.library).expect("restore library dir");
+    fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&original_state).unwrap(),
+    )
+    .unwrap();
     let listed = hub_json_env(&hub_dir, "default", &["library", "list"], &old_envs);
     assert_eq!(
         listed["libraries"][0]["runtime_dir"],
