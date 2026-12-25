@@ -98,8 +98,13 @@ fn stop_core(runtime: &Path) {
 }
 
 fn which(name: &str) -> bool {
+    let file_name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
     std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
+        .map(|path| std::env::split_paths(&path).any(|dir| dir.join(&file_name).is_file()))
         .unwrap_or(false)
 }
 

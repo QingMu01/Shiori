@@ -181,11 +181,14 @@ impl Workspace {
     }
 
     pub fn add_root(&mut self) -> String {
+        let root_path = fs::canonicalize(&self.root)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| self.root.to_string_lossy().into_owned());
         let existing = self.admin.admin_import_root_list().expect("list roots");
         if let Some(root) = existing
             .roots
             .iter()
-            .find(|root| root.path == self.root.to_string_lossy())
+            .find(|root| root.path == root_path || root.path == self.root.to_string_lossy())
         {
             return root.root_id.clone();
         }

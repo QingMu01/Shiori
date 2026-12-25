@@ -266,11 +266,14 @@ impl Workspace {
     }
 
     pub fn add_root(&mut self) -> String {
+        let root_path = fs::canonicalize(&self.root)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| self.root.to_string_lossy().into_owned());
         let existing = self.admin.admin_import_root_list().expect("list roots");
         if let Some(root) = existing
             .roots
             .iter()
-            .find(|root| root.path == self.root.to_string_lossy())
+            .find(|root| root.path == root_path || root.path == self.root.to_string_lossy())
         {
             return root.root_id.clone();
         }
@@ -955,8 +958,13 @@ fn embedding_response(input: &Value, dimensions: usize) -> Value {
 // ---------------------------------------------------------------------------
 
 pub fn which(name: &str) -> bool {
+    let file_name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
     std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
+        .map(|path| std::env::split_paths(&path).any(|dir| dir.join(&file_name).is_file()))
         .unwrap_or(false)
 }
 
