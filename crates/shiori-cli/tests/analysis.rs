@@ -84,6 +84,7 @@ impl Stub {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let calls = Arc::clone(&thread_calls);
                         let fail = Arc::clone(&thread_fail);
                         let partial_semantic = Arc::clone(&thread_partial);

@@ -217,6 +217,7 @@ impl ConstantVisualStub {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         std::thread::spawn(move || {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             let mut raw = Vec::new();

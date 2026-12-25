@@ -347,6 +347,7 @@ impl StubServer {
             while !server_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         std::thread::spawn(move || handle_stub(stream));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {

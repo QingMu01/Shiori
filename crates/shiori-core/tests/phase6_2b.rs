@@ -672,6 +672,7 @@ impl FakeService {
             while !server_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let behavior = Arc::clone(&server_behavior);
                         let requests = Arc::clone(&server_requests);
                         std::thread::spawn(move || handle_fake(stream, behavior, requests));

@@ -313,6 +313,7 @@ pub fn serve(options: HttpOptions) -> i32 {
         }
         match listener.accept() {
             Ok((stream, _peer)) => {
+                let _ = stream.set_nonblocking(false);
                 handles.retain(|handle| !handle.is_finished());
                 let shared = Arc::clone(&state);
                 if let Ok(handle) = thread::Builder::new()

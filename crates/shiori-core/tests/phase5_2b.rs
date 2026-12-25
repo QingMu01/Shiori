@@ -650,6 +650,7 @@ impl ProviderStub {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let calls = Arc::clone(&thread_calls);
                         let mode = Arc::clone(&thread_mode);
                         std::thread::spawn(move || handle_provider_request(stream, &calls, &mode));

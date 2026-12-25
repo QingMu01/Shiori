@@ -266,6 +266,7 @@ impl Stub {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let state = Arc::clone(&thread_state);
                         std::thread::spawn(move || handle_stub_connection(stream, &state));
                     }

@@ -1252,6 +1252,7 @@ pub fn serve_listener(
         }
         match listener.accept() {
             Ok((stream, _peer)) => {
+                let _ = stream.set_nonblocking(false);
                 let current = active.fetch_add(1, Ordering::SeqCst);
                 if current >= MAX_CONCURRENT_CONNECTIONS {
                     active.fetch_sub(1, Ordering::SeqCst);

@@ -140,6 +140,7 @@ impl StubServer {
             while !server_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let config = Arc::clone(&server_config);
                         let calls = Arc::clone(&server_calls);
                         std::thread::spawn(move || {
