@@ -35,7 +35,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Keep in sync with rust-toolchain.toml so local and CI use the same Clippy.
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: rustfmt, clippy
 
@@ -101,7 +102,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Keep in sync with rust-toolchain.toml so release builds match tested Rust.
+      - uses: dtolnay/rust-toolchain@1.101.0
 
       - uses: Swatinem/rust-cache@v2
 
