@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.27 |
-| 日期 | 2026-12-24 |
-| 依据 | [设计书 v0.36](../DESIGN.md) · [实现与交付计划 v0.35](../IMPLEMENTATION.md) |
+| 版本 | v0.30 |
+| 日期 | 2026-12-25 |
+| 依据 | [设计书 v0.39](../DESIGN.md) · [实现与交付计划 v0.36](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -263,7 +263,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 
 | 场景 | 结果 |
 |---|---|
-| 导入与回读 | 31 张静态图和 5 份帧序列入库成功，覆盖四种帧模式。1 张 6144 × 6144 纹理超过 16,777,216 像素上限，逐项返回 `pixel_limit_exceeded`。核对 109 个草稿预览帧的像素摘要，通过只读 MCP 回读的 38 个文件引用均与源文件逐字节一致。37 份原图的测试前后 SHA-256 一致 |
+| 导入与回读 | 31 张静态图和 5 份帧序列入库成功，覆盖四种帧模式。1 张 6144 × 6144 纹理超过 16,777,216 像素上限，逐项返回 `pixel_limit_exceeded`（原记录保留当时行为；2026-12-25 Core API v0.48 起总像素上限提高至 67,108,864，该纹理现可导入，见[导入大图与预览预算修复记录](#导入大图与预览预算修复2026-12-25)）。核对 109 个草稿预览帧的像素摘要，通过只读 MCP 回读的 38 个文件引用均与源文件逐字节一致。37 份原图的测试前后 SHA-256 一致 |
 | 过滤与预览 | 18 张有透明像素，9 张带 Alpha 且全不透明，9 张无 Alpha。独立遍历结果与检索一致。8 条序列的 63 个播放位置逐一对照联络表与帧条，帧键、编号、时间和像素摘要相符，含倒序、重复帧和空帧 |
 | 视觉补算 | 按类型预演再提交，39 个非空序列帧和 31 张静态图全部完成。重启后预演可复用 70 个单元，新增调用 0 次 |
 | 两步选材 | 手册中的中文探索查询首位命中烟雾图集。追加 7 帧、12 FPS、单次播放后，仅保留符合条件的版本。资产卡和帧卡的起始、峰值、消散分别命中 `f00`、`f01`、`f06`。第 2 帧有 41,721 个可见像素，为该序列最大值。另一图集的 7 帧 24 FPS 和 8 帧 12 FPS 被正确排除 |
@@ -1142,6 +1142,85 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 
 沿用阶段 7 未验证项：Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 发布工件重建均未执行；阶段 7 联合流程中的远程 UI 确认、AI 多库移动/交付为 API/管理通道替代验证（MCP 不暴露多库工具）；`shiori-search` 复核针对返回项的自洽性与可见候选/版本/字段一致性，不重算完整本地匹配集；Live2D 仅校验公共 moc3 头，不解码姿态；真实 Cubism moc3 包仅按头部格式验收，未在 Cubism 运行时加载。
 
+## 导入大图与预览预算修复（2026-12-25）
+
+2026-12-25 修复桌面导入大图被 `pixel_limit_exceeded` 频繁拒绝以及规则网格手动微调需要逐项填写全部参数的问题。应用版本保持 0.3.0；契约/文档版本更新为 Core API v0.49、MCP v0.40、设计书 v0.38、实现与交付计划 v0.35、验收记录 v0.28；库 schema 保持 v23；MCP 工具面 21 个（13/15/21）不变；无新 MCP 工具或 schema 迁移。
+
+### 原因与修改
+
+| 问题 | 修改 |
+|---|---|
+| 源 PNG 总像素上限 16,777,216，6144×6144（37,748,736 像素）等大图在检测/预演/提交前失败；错误仅显示“源图像素超过解码上限”且不提供实际尺寸 | `MAX_SOURCE_PIXELS` 提高至 64×1024×1024（67,108,864 = 8192²，单边 8192 与文件 64 MiB 不变）；源图超限错误 details 增加 `source_width`/`source_height`；RGBA 解码复用解码缓冲区避免第二份整图拷贝；单帧预览画布上限同步为最大边 8,256、总像素 67,633,152；桌面 `describeError` 区分源图超限与预览画布超限并显示实际尺寸/上限与下一步 |
+| 预览画布超预算与源图解码上限共用 `pixel_limit_exceeded`，且草稿 `filmstrip`/`slot_overlay` 超预算会使整个条目预演失败 | `assets.import.plan` 草稿预览超画布预算时：`slot_overlay`/`contact_sheet` 尝试 1–16 列中可容纳列数，仍不可容纳或 `filmstrip` 超限则跳过该预览并追加 `draft_preview_skipped` 警告（details 含 `kind`、`max_dimension`、`max_pixels`），条目仍成功并可导入；`detect` 候选过滤改为只要某槽位叠加布局可容纳即保留候选；语义分析分段 payload 继续使用保守的 8192/16,777,216 预算，不受源图预算调整影响 |
+| 手动微调规则网格需同时填写列数、行数、原点、单元格宽高、间隙，修改行列后不自动重算或原点变化后仍沿用旧单元尺寸 | 桌面 `FrameStructureEditor` 默认只展示列数、行数、顺序，按源图尺寸与原点/间隙自动计算单元格宽高并显示每格尺寸与右/底余量；原点/间隙/行列变化在自动模式下即时重算，修改单元格自动切换手动模式，“按源图重算单元格”可恢复；高级原点/单元格/间隙折叠展示（无源图尺寸时展开）；修改行列时同步默认序列槽位键；源图尺寸来自检测结果（超限错误也可恢复）。（v0.29 起规则网格进一步固定整图均分、不暴露偏移/间隙，见下节） |
+| 手动微调时每次输入都触发完整 `assets.import.plan`，大图反复解码/渲染导致预演很慢 | 手动编辑页签暂停自动预演，参数编辑和自动计算即时生效，点击“刷新当前条目”才生成草稿预览（离开手动页签恢复自动预演）；Core 预览渲染增加整图/不透明行快速拷贝、按行填充背景，解码像素用 `Arc` 共享避免整图克隆，并按内容哈希维护 256 MiB LRU 解码缓存以复用重复预演的 RGBA；开发 profile 对 `png`/`flate2`/`miniz_oxide`/`fdeflate`/`zlib-rs`/`crc32fast`/`sha2` 启用 `opt-level = 2`。（v0.29 起改为 350ms 防抖自动刷新，见下节） |
+| 预演按整个上传批次一次规划所有条目，修改单个条目或选择条目都要重新预演整批，多文件时尤其慢 | `assets.import.plan` 增加 `preview_options.render_previews`（默认 `true`，`false` 时完成校验与草稿创建但跳过草稿预览渲染）；桌面改为逐条目预演：每个条目独立调用单条目计划并缓存结果（按上传身份+路径+清单指纹+预览参数区分），只为当前选中/变更条目生成预览，非当前条目按需以 `render_previews=false` 校验，切换/编辑某条目不再重算其他条目；正式提交仍按上传批次生成一个 `render_previews=false` 的批次草稿并提交批次任务，保持上传会话一次性消费与批量任务语义 |
+
+### 自动与本地验证结果
+
+| 项目 | 命令或任务 | 实际结果 |
+|---|---|---|
+| 格式与静态检查 | `cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过（退出码 0，无警告） |
+| 全量 workspace 测试 | `cargo test --workspace --locked` | 通过：617 项，0 失败（`shiori-api` 31；`shiori-core` 402；`shiori-hub` 11；`shiori-cli` 59；`shiori-desktop` 50；`shiori-mcp` 64）；0 ignored |
+| 新增回归测试 | `cargo test -p shiori-core --locked --lib media::tests`；`cargo test -p shiori-core --test import_preview --locked draft_preview_over_budget_is_skipped_without_failing_import_plan`；`cargo test -p shiori-core --test import_preview --locked import_plan_can_skip_draft_preview_rendering` | 通过：源像素上限接受超过旧上限的 4096×4097 且维度超限错误带 `source_width`/`source_height`；内容哈希解码缓存复用同一 `Arc` 像素缓冲；2048×2048 的 16×16 网格计划成功，仅保留 `slot_overlay` 并记录 `draft_preview_skipped`（filmstrip）；`render_previews=false` 计划 `draft_previews` 为空且草稿可正常提交导入成功 |
+| 前端测试与构建 | `pnpm --dir apps/desktop test`；`pnpm --dir apps/desktop build` | 162 项通过，0 失败；`vue-tsc --noEmit` 与 Vite 构建通过（含 `autoGridCell` 与源/预览超限错误文案断言） |
+| 真实大图本地验证 | 临时库 + 新构建 Core/CLI，上传 `.scratch/测试用纹理/Tx_Fire_Ring_01.png`（6144×6144）与 `Tx_Fire_directional_01.png`（3000×2048）后执行 `shiori asset detect`、`shiori import plan` | 检测成功返回 6 个候选（含 `detected-1 3x3` 与 `single`）；6144² 单图 `single` 计划成功，草稿 `frame` 预览 6160×6176；45 帧 3×15 网格计划成功，`slot_overlay` 6176×6503，filmstrip 单边超过 32,768 被跳过并记录 `draft_preview_skipped`；3000×2048 2×2 网格计划成功。本地 debug CLI 实测 6144² 单图计划约 3.5s（首次）/3.2s（缓存后，优化前 10–14s），3000×2048 2×2 网格约 1.0s |
+| 版本/契约/工具面/schema 对齐 | `node scripts/check-versions.mjs --json` | `ok: true`，38 项检查通过；应用版本 0.3.0；Core API v0.49、MCP v0.40、设计书 v0.38、实现计划 v0.35、本记录 v0.28；库 schema v23；MCP 工具 21 个（13/15/21） |
+
+### 未验证项
+
+沿用 0.3.0 复验未验证项；本轮未重新执行 Tauri 桌面二进制构建、release profile 工件打包与原生 GUI 手工走查，Windows/Arch/CI 与真实外部模型均未执行。
+
+## 自动检测与自动预演优化（2026-12-25）
+
+2026-12-25 修复自动检测准确率低、规则网格候选附加不必要偏移/间隙以及手动微调需手动点击刷新预演的问题。应用版本保持 0.3.0；契约/文档版本更新为 Core API v0.50、MCP v0.41、设计书 v0.39、实现与交付计划 v0.36、验收记录 v0.29；库 schema 保持 v23；MCP 工具面 21 个（13/15/21）不变；无新 MCP 工具或 schema 迁移。
+
+### 原因与修改
+
+| 问题 | 修改 |
+|---|---|
+| 自动识别准确率低：旧 Alpha 投影/自相关候选在人工录入的 150 个特效素材参考集（66 个规则网格、84 个单图）上仅 6/66 命中原行列，且候选常带内容包围盒原点与间隙/周期偏移，无法直接按整图行列切帧；不透明黑底网格完全不参与检测 | `crates/shiori-core/src/detect.rs` 重写规则网格检测：Alpha 像素占比 ≥5% 时以 Alpha、否则以四角中位背景色差值作为前景，计算全图列/行前景投影、最大边 384px 缩略前景图与全分辨率前景位图；枚举列/行切分数（`1..=min(64, 边长/16)`），内部边界需在前景投影低谷或低谷加边界跳变时视为有效缝隙，候选单元格需活跃比例 ≥0.70 且 12×12 缩略前景 Pearson 一致性 ≥0.25（单轴无缝隙时仅接受另一轴有效缝隙且一致性 ≥0.50、显著高于不切分回退的候选）；仅输出整图均分规则网格（`origin [0,0]`、`gap [0,0]`、`cell [floor(W/columns), floor(H/rows)]`，余量为右侧/底部边距），不生成偏移/间隙候选，支持不透明黑底网格；以全分辨率前景位图判定 `empty_keys`（保留仅微弱非透明像素的保持帧）；保留原有预览画布预算过滤。本地参考集离线对照：网格 top-1 命中 65/66（仅一例全出血不透明网格将 4×4 判为 2×4），单图误报警告 2/84（其中一例视觉上为 2×2 烟雾贴图）；旧算法同一批数据为 6/66 网格命中。参考集与脚本仅位于 `.scratch/`，不随仓库提交。 |
+| 规则网格手动微调仍显示并可保留原点/单元格/间隙，切换识别候选后旧偏移残留导致不必要偏移 | 桌面 `FrameStructureEditor.vue` 规则网格仅保留列数、行数、顺序与空槽键；按源图尺寸整图均分自动推导单元格并显示右侧/底部余量，提交时固定 `origin=[0,0]`、`gap=[0,0]`，同步默认序列槽位键；无源图尺寸时退化为手动填写单元格宽高；`autoGridCell` 改为仅按整图行列向下取整并忽略旧偏移字段，新增/更新 `frameStructure.test.ts`。 |
+| 手动微调页签暂停自动预演，每次都要手动点击刷新 | 移除 `autoPlanPaused` 与手动页签暂停逻辑；列行或帧参数变化后经 350ms 防抖自动调用当前条目的 `assets.import.plan` 并刷新左侧草稿（保留“立即刷新预演”按钮与更新中/已修改状态提示）；沿用逐条目标记/缓存与 Core 预览快速路径、解码缓存的性能优化。 |
+
+### 自动与本地验证结果
+
+| 项目 | 命令或任务 | 实际结果 |
+|---|---|---|
+| 格式与静态检查 | `cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过（退出码 0，无警告） |
+| 全量 workspace 测试 | `cargo test --workspace --locked` | 通过：619 项，0 失败（`shiori-api` 31；`shiori-core` 404；`shiori-hub` 11；`shiori-cli` 59；`shiori-desktop` 50；`shiori-mcp` 64）；0 ignored |
+| 新增/更新检测回归测试 | `cargo test -p shiori-core --test content_stage3 detect --locked`；`cargo test -p shiori-cli --test content detect --locked` | 通过：新增不透明黑底 3×2 网格检测（`luminance projection 3x2`、`origin [0,0]`、`cell [60,60]`、`gap [0,0]`、6 槽位）与 64 位前景位图跨字边界微弱像素判定单元测试（`foreground_bitmap_finds_faint_pixels_across_word_boundaries`）；合成图、不等边距/不可整除/方向行/保持帧/预乘、Sample A 与 CLI 检测断言更新为整图均分且不含偏移；全分辨率位图空槽判定保留微弱非透明帧 |
+| 本地人工标注参考集对照 | `.scratch/ref-bench/bench_new.py` 通过真实 Core `asset detect` 对 150 张本地特效素材（66 个手工网格、84 个手工单图）比较 top-1 候选 | 旧算法基线：网格精确命中 6/66；新算法：网格 top-1 精确命中 65/66 且全部 `origin [0,0]`、`gap [0,0]`、`cell` 为整图向下取整；单图误报网格 2/84（`Tx_Burst_radial_04` → 2×1、`Tx_Smoke_08` → 2×2；后者视觉上为 2×2 烟雾贴图，标签属参考集噪声）；唯一网格未命中为全出血不透明网格 `Tx_electricity_07`（4×4 被 2×4 取代，4 个方向边界无前景缝隙） |
+| 前端测试与构建 | `pnpm --dir apps/desktop test`；`pnpm --dir apps/desktop build` | 162 项通过，0 失败；`vue-tsc --noEmit` 与 Vite 构建通过（含 `autoGridCell` 整图均分/忽略旧偏移断言） |
+| 版本/契约/工具面/schema 对齐 | `node scripts/check-versions.mjs --json` | `ok: true`，38 项检查通过；应用版本 0.3.0；Core API v0.50、MCP v0.41、设计书 v0.39、实现计划 v0.36、本记录 v0.29；库 schema v23；MCP 工具 21 个（13/15/21） |
+
+### 未验证项
+
+沿用 0.3.0 复验未验证项；本轮未执行原生 GUI 手工走查（自动刷新交互通过前端单测、类型检查与构建验证），也未重新构建发布版桌面二进制或 release profile 工件；Windows/Arch/CI、真实外部模型与真实 TLS/跨主机部署均未执行。自动检测对全出血无缝隙网格仍可能漏分（如参考集中的 4×4 不透明网格），按契约回退为其它候选或 `single`，人工可在“手动微调”中修正行列。
+
+## 素材库缩略图与详情弹窗改版（2026-12-25）
+
+2026-12-25 调整素材库素材卡片与详情呈现。应用版本保持 0.3.0；契约、库 schema、MCP 工具面不变。
+
+### 原因与修改
+
+| 问题 | 修改 |
+|---|---|
+| 搜索卡片以 `previews.read` 返回的联络表/帧条 PNG 作为缩略图，单帧静态图在 4 列联络表中仅占 1 列，预览图右侧/底部大量透明区域叠加 `.checker` 底色，卡片大部分是空白棋盘格 | `stores/previews.ts` 保留 `previews.read` 返回的 `PreviewManifest`；新增 `core/thumbnail.ts` 的 `previewContentCrop`，按各帧 `preview_rect` 与 16px 标签区计算有效内容包围盒（排除尾部空列与外边距），`Thumbnail.vue` 使用 SVG `viewBox` 裁剪显示并改为中性底色；卡片网格密度调整为 `sm:2 / lg:3 / 2xl:4` 列；预览缺失或无法裁剪时回退原图并保持占位提示 |
+| 详情面板在宽屏占用右侧一列、窄屏落到页面最下方，需要滚动查看 | `LibraryAssetsTab.vue` 将素材详情改为居中 modal 弹窗（`min(78rem, 100vw-2rem)` 宽、最高 92vh，内部滚动），点击卡片打开并聚焦关闭按钮，支持关闭按钮/遮罩关闭；关联资产跳转仍在弹窗内切换；移除右侧/底部详情布局与滚动定位 |
+| 详情主体以操作面板和字段表格为主，多帧网格资产不能播放，预览与播放参数必须切换预览类型/序列才能查看 | 重写 `AssetDetailPanel.vue` 为“展示 + 数据优先、操作次之”的布局：左侧新增 `AssetMediaStage.vue`，用 `PlaybackStage` 大尺寸舞台显示当前帧；多帧资产提供播放/暂停、上一帧/下一帧、进度拖动、序列切换、底色切换与可点击帧缩略图（来自 `slot_overlay` 清单，点击跳转序列位置或按帧键查看），按 `version.sequences` 的 fps/逐帧时长与 loop 动画播放；右侧展示标题/摘要/描述/标签与“资产数据”（尺寸、帧结构、网格参数、播放、透明、源文件、位置、版本、修订、时间）、播放序列列表、可折叠帧明细与更多技术信息；`元数据与编辑`、`机器建议`、`修订历史`、`操作与交付`（移动/回收站/恢复版本/导出/另存）移至下方标签页；`PlaybackStage` 新增 `bare`/`maxWidth`/`maxHeight` 并支持 `frame` 单帧清单回退；新增纯逻辑 `core/assetFacts.ts` 与 `core/thumbnail.ts`，并补充 `playbackStage` 单帧用例 |
+
+### 自动与本地验证结果
+
+| 项目 | 命令或任务 | 实际结果 |
+|---|---|---|
+| 前端测试与构建 | `pnpm --dir apps/desktop test`；`pnpm --dir apps/desktop build` | 171 项通过，0 失败（`core/thumbnail.test.ts` 4 项、`core/assetFacts.test.ts` 5 项、`core/playbackStage.test.ts` 新增单帧清单用例）；`vue-tsc --noEmit` 与 Vite 构建通过 |
+| 裁剪渲染与详情交互本地验证 | `.scratch/ui-check/` 合成联络表 PNG + Firefox 无头截图；临时 Core（复制 `.scratch/desktop-e2e-run/library` 升级到 v23）+ Vite dev bridge 在 1120×720 下实测 | 裁剪后单帧卡片仅显示含编号的单元格并居中；网格资产详情弹窗显示大舞台、播放/上一帧/下一帧/进度条、8 槽帧缩略图与资产数据/播放序列，点击播放后帧号与进度推进（1/7→2/7→7/7 结束），点击帧缩略图跳转到对应帧，静态图资产显示单帧预览与完整数据并隐藏播放控件 |
+
+### 未验证项
+
+沿用 0.3.0 复验未验证项；本轮未执行 Tauri 原生 GUI 手工走查（裁剪渲染与详情交互以浏览器无头/本机预览验证），未改变 Core/契约/MCP/schema。
+
 ## 发布检查
 
 在仓库根目录运行现有构建命令。Linux 与 Windows 分别执行，记录 runner、工具链版本、实际执行的测试数和失败项。
@@ -1182,6 +1261,9 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.30 | 2026-12-25 | 素材库缩略图与详情弹窗改版：`previews.read` 清单用于裁剪联络表/帧条缩略图有效区域（排除尾部空列与外围空白、中性底色、网格 `sm:2/lg:3/2xl:4` 列）；素材详情由右侧/底部面板改为居中 modal，并重写为展示与资产数据优先布局：左侧 `AssetMediaStage` 大舞台支持多帧序列播放/暂停/逐帧/进度/序列与底色切换及帧缩略图跳转，右侧展示标题摘要标签、资产数据（尺寸/帧结构/网格/播放/透明/源文件/位置/版本/修订/时间）、播放序列与帧明细，`元数据与编辑`/`机器建议`/`修订历史`/`操作与交付` 改为次级标签页；`PlaybackStage` 支持 `bare`/大尺寸上限与 `frame` 单帧清单；新增 `core/thumbnail.test.ts` 4 项、`core/assetFacts.test.ts` 5 项并扩展 `playbackStage` 用例；前端 171 项与构建通过，Firefox 无头截图与临时 Core + Vite dev bridge 实测裁剪、网格播放与帧跳转、静态图详情；应用版本/Core/契约/MCP/schema 不变。 |
+| v0.29 | 2026-12-25 | 自动检测与自动预演优化：`assets.frame_structure.detect` 改为 Alpha/不透明背景亮度前景投影与单元格一致性规则网格检测（整图行列均分、`origin/gap` 为 0、单元格向下取整，不生成偏移/间隙候选；支持不透明黑底，全分辨率位图判定空槽）；桌面规则网格编辑仅需列/行/顺序并自动计算单元格与余量，手动页签移除暂停改为 350ms 防抖自动刷新草稿预览；新增 Core 不透明网格检测测试并更新既有检测断言；workspace 619 项、前端 162 项与构建、`fmt`/`clippy`、`check-versions` 38 项通过；本地 150 张人工录入特效素材参考集对照旧算法 6/66 网格命中提升为 65/66，单图误报 2/84（参考集仅存 `.scratch/` 不提交）；文档同步 Core API v0.50、MCP v0.41、设计书 v0.39、实现与交付计划 v0.36。 |
+| v0.28 | 2026-12-25 | 导入大图、手动网格、逐条目预演与性能修复：源 PNG 像素预算提高至 67,108,864，单帧预览画布 8,256/67,633,152，错误 details 带源图尺寸；`assets.import.plan` 草稿预览超预算自动选列或跳过并记 `draft_preview_skipped`；规则网格手动微调简化为列/行/顺序 + 自动计算单元格/余量，高级参数折叠，自动模式随原点/间隙/行列即时重算并同步序列槽位键；手动页签暂停自动预演、显式刷新；`preview_options.render_previews` 支持跳过草稿预览渲染，桌面改为逐条目独立计划/缓存，非当前条目按需无预览校验，提交前按批次生成无预览草稿并提交批次任务；Core 预览整行/整图快速路径、`Arc` 像素共享、内容哈希 LRU 解码缓存与开发依赖优化；Core `media` 单元与 `import_preview` 集成测试、前端 162 项与构建、workspace 617 项、`fmt`/`clippy`、真实 6144×6144 与 3000×2048 纹理检测/预演及耗时验证通过；文档同步 Core API v0.49、MCP v0.40、设计书 v0.38、验收记录 v0.28。 |
 | v0.27 | 2026-12-24 | 0.3.0 完整版复验：4 个独立审查子代理核对阶段 4.1–7 并修复缺陷（4.3 候选隐藏/已清除优先级与契约一致、标签/集合成员变化不改变访问范围回归；5.1 ragged CSV 预览内存界限与 Spine 多页缺页样本；5.2 试听缓存结构/摘要校验与损坏重建、清理 5.2B 限制文案；5.3 真实 MOC3 公共头校验与二进制模型贴图 fallback 一致；6.2 failover 目录不可见严格拒绝并补在线旧库不可见目录回归；7 数据库 `schema_migrations` 超前退出码 4 测试）；应用版本升级至 0.3.0，同步 Core API v0.46、MCP v0.37、设计书 v0.36、实现计划 v0.35、验收记录 v0.27；全量 workspace 610 项（`phase4_3` 19、`phase5_1` 12、`phase7` 5）、前端 157 项与构建、桌面 Rust 48 项、Tauri debug 构建、`check-versions` 38 项、debug 工件 `shiori-0.3.0-linux-x64.tar.gz` 打包校验与 stdio/HTTP 首搜冒烟通过；修正发布检查表为 release profile 工件未重建、记录阶段 7 联合流程 API 级替代口径与各未验证项。 |
 | v0.26 | 2026-12-24 | 阶段 7 联合验收与完整版签收：新增[阶段 7 联合验收记录](#阶段-7-联合验收记录2026-12-24)（`crates/shiori-core/tests/phase7.rs` 5 项：MVP schema v4 与 v1 schema v14 样本库升级到 v23、迁移前备份/单事务/失败回滚/重试/未来 schema 退出码 4、旧任务与旧资产复跑、新表/权利种子/访问控制/候选集/相似检索/内容/帧合并/转移/备份；`joint_workflow_fresh_environment` 与 `joint_workflow_upgraded_v14_environment` 对 handbook 7 三步的逐项映射：双库+真实 Hub+两租户、rights/ACL、AI 检索/`find_similar`/候选集/时间媒体/转写/试听、人类确认/改帧结构/冲突合并、模型/Spine/glTF 选定、Hub 跨库移动中断恢复、frames/timed_frames/source_files 导出与清单哈希、并行租户隔离、模型切换/回滚、Core kill/restart 任务恢复、`events.watch` 断线重连/epoch/审计、备份恢复到新路径/历史帧与媒体重定位/旧会话撤销、Hub failover；当前计数 workspace 608（`shiori-api` 31、`shiori-core` 395 含 `phase7` 5、`shiori-hub` 11、`shiori-cli` 59、`shiori-desktop` 48、`shiori-mcp` 64）、前端 157、桌面 Rust 48、版本检查 38；FFmpeg n9.1 实跑与空 PATH 跳过路径手动验证）；重建“设计覆盖表”覆盖 §1–§17（新增 §9–§16 逐节行、引用测试名/契约章节/阶段记录/实测结果），新增“未验证外部条件”表单独列明状态；更新 MCP 能力矩阵说明为最终 21 工具/档位 13/15/21 及 5.2/5.3/6.x/7 对既有工具扩展与合并入口位置；更新文头为 v0.26（依据设计书 v0.35、实现计划 v0.34）与发布检查；同步阶段 6.x 记录的后续/未验证表述。 |
 | v0.25 | 2026-12-24 | 阶段 6.3 实测验收记录（2026-12-24）：实时协作与冲突处理适配与验收。覆盖 `events.watch` 长轮询/立即返回/超时/唤醒/隐藏事件推进/`stream_epoch`/`gap`/actor 与元数据差异、`assets.merge_metadata` 三方合并（local/current/manual、人工值校验、字段策略与人工值保护、`dry_run`、幂等、决定/审计/事件、ACL 过滤）、`assets.merge_frame_structure` 历史基线/`stale_version`/规范化差异/不可变新版本/幂等/决定记录、`admin.conflict_decisions.list` 分页过滤、schema v23 迁移/备份校验/恢复递增事件流代次；CLI 新增 `events watch`、`asset merge-metadata`（`needs_resolution` 退出码 0）、`asset merge-frame-structure`、`conflict-decisions list`；桌面白名单/薄包装同步 4 个方法，`stores/events.ts` 改为 `events.watch` 长轮询并按 seq 去重/epoch 重置，`MetadataEditor.vue` 新增元数据冲突合并面板（帧结构合并仅 CLI/API，如实标注无 UI）；Core `phase6_3` 5 项、CLI `phase6_3` 5 项、前端 157 项与构建、桌面 Rust 48 项、workspace 599 项、版本检查 38 项、`fmt`/`clippy` 通过；MCP 保持 21/13/15/21 并回归通过；文档同步设计书 v0.35、实现计划 v0.33、Core API v0.44、MCP v0.35；未验证项（真实多进程桌面 UI 手工走查、Windows/Arch/CI、真实外部模型、release profile 工件、阶段 7）如实标注。 |
