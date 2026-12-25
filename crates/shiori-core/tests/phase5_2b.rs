@@ -2297,6 +2297,9 @@ fn media_index_cancel_resume_and_tool_missing_degrade() {
 
 #[test]
 fn transcription_failures_local_locality_coverage_and_usage() {
+    if !require_ffmpeg_or_skip("transcription locality test") {
+        return;
+    }
     let stub = ProviderStub::start();
     let mut ws = Workspace::start_env(&[("SHIORI_TEST_HTTP_TIMEOUT_MS", "250")]);
     ws.admin

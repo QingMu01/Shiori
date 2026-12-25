@@ -2268,20 +2268,37 @@ impl From<std::io::Error> for CliError {
 }
 
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
-        Ok(cli) => cli,
-        Err(error) => {
-            let _ = error.print();
-            return ExitCode::from(if error.use_stderr() { 2 } else { 0 });
+    // Clap's command tree and large command handlers exceed the 1 MiB Windows
+    // main-thread stack in debug builds; run CLI work on a dedicated stack.
+    let entry = || -> ExitCode {
+        let cli = match Cli::try_parse() {
+            Ok(cli) => cli,
+            Err(error) => {
+                let _ = error.print();
+                return ExitCode::from(if error.use_stderr() { 2 } else { 0 });
+            }
+        };
+        let runtime_dir = resolve_runtime_dir(&cli.runtime_dir);
+        let hub_dir = resolve_hub_dir(&cli.hub_dir);
+        match run(cli, runtime_dir, hub_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("shiori: {}", error.message);
+                ExitCode::from(error.exit_code)
+            }
         }
     };
-    let runtime_dir = resolve_runtime_dir(&cli.runtime_dir);
-    let hub_dir = resolve_hub_dir(&cli.hub_dir);
-    match run(cli, runtime_dir, hub_dir) {
-        Ok(()) => ExitCode::SUCCESS,
+    match std::thread::Builder::new()
+        .name("shiori-cli".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(entry)
+    {
+        Ok(handle) => handle
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
         Err(error) => {
-            eprintln!("shiori: {}", error.message);
-            ExitCode::from(error.exit_code)
+            eprintln!("shiori: failed to start CLI thread: {error}");
+            ExitCode::from(1)
         }
     }
 }
@@ -11135,17 +11152,11 @@ fn cmd_job_cancel(
     Ok(())
 }
 
-fn json_enum_text(value: Value) -> String {
-    value
-        .as_str()
-        .map(str::to_string)
+fn json_enum_text<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
         .unwrap_or_else(|| "unknown".to_string())
-}
-
-macro_rules! enum_text {
-    ($value:expr) => {
-        json_enum_text(serde_json::to_value($value).unwrap_or(Value::Null))
-    };
 }
 
 fn parse_rights_fields(values: &[String]) -> Result<Option<Vec<RightsField>>, CliError> {
@@ -11182,9 +11193,9 @@ fn rights_value_text(value: &shiori_api::RightsFieldValue) -> String {
 }
 
 fn rights_source_text(source: &RightsSource) -> String {
-    let mut parts = vec![format!("kind={}", enum_text!(&source.kind))];
+    let mut parts = vec![format!("kind={}", json_enum_text(&source.kind))];
     if let Some(kind) = &source.principal_kind {
-        parts.push(format!("principal_kind={}", enum_text!(kind)));
+        parts.push(format!("principal_kind={}", json_enum_text(kind)));
     }
     if let Some(id) = &source.principal_id {
         parts.push(format!("principal_id={id}"));
@@ -11415,7 +11426,7 @@ fn print_rights_backfill_human(result: &AdminRightsBackfillResult) {
         result.batch_id,
         result.dry_run,
         result.atomic,
-        enum_text!(&result.status),
+        json_enum_text(&result.status),
         result.success_count,
         result.failure_count
     );
@@ -11425,7 +11436,7 @@ fn print_rights_backfill_human(result: &AdminRightsBackfillResult) {
             item.asset_id,
             item.ok,
             item.applied,
-            enum_text!(&item.status),
+            json_enum_text(&item.status),
             item.revision
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "-".to_string()),
@@ -11442,21 +11453,21 @@ fn print_access_rule_human(rule: &AccessRuleView) {
     println!("Rule: {}", rule.rule_id);
     println!(
         "  principal: {}:{}",
-        enum_text!(&rule.principal_kind),
+        json_enum_text(&rule.principal_kind),
         rule.principal_id
     );
     println!(
         "  effect: {}  resource_scope: {}  placement_prefix: {}  asset_ids: [{}]",
-        enum_text!(&rule.effect),
-        enum_text!(&rule.resource_scope),
+        json_enum_text(&rule.effect),
+        json_enum_text(&rule.resource_scope),
         rule.placement_prefix.as_deref().unwrap_or("-"),
         rule.asset_ids.join(",")
     );
     println!(
         "  field_scope: {}  fields: [{}]  collection_scope: {}  collection_ids: [{}]",
-        enum_text!(&rule.field_scope),
+        json_enum_text(&rule.field_scope),
         rule.fields.join(","),
-        enum_text!(&rule.collection_scope),
+        json_enum_text(&rule.collection_scope),
         rule.collection_ids.join(",")
     );
     println!(
@@ -11464,7 +11475,7 @@ fn print_access_rule_human(rule: &AccessRuleView) {
         rule.revision,
         rule.created_at,
         rule.updated_at,
-        enum_text!(&rule.updated_by.kind),
+        json_enum_text(&rule.updated_by.kind),
         rule.updated_by.principal_id.as_deref().unwrap_or("-")
     );
 }
