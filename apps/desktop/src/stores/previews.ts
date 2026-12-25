@@ -5,12 +5,17 @@
  */
 
 import { api } from "../core/api.ts";
-import type { InlinePreview, PreviewRef } from "../core/types.ts";
+import type { InlinePreview, PreviewManifest, PreviewRef } from "../core/types.ts";
 
 const MAX_ENTRIES = 300;
 
-const cache = new Map<string, string>();
-const pending = new Map<string, Promise<string>>();
+export interface PreviewImage {
+  url: string;
+  manifest: PreviewManifest;
+}
+
+const cache = new Map<string, PreviewImage>();
+const pending = new Map<string, Promise<PreviewImage>>();
 
 function dataUrl(mime: string, base64: string): string {
   return `data:${mime};base64,${base64}`;
@@ -46,13 +51,13 @@ function release(): void {
   waiters.shift()?.();
 }
 
-/** Resolve an inline preview from a search card without a round trip. */
-export function inlineDataUrl(inline: InlinePreview): string {
-  return dataUrl(inline.mime, inline.data_base64);
+/** Resolve an inline preview without a round trip. */
+export function inlinePreviewImage(inline: InlinePreview): PreviewImage {
+  return { url: dataUrl(inline.mime, inline.data_base64), manifest: inline.preview };
 }
 
 /** Load a committed preview by reference; concurrent requests share one call. */
-export function loadPreviewImage(ref: Pick<PreviewRef, "preview_id">): Promise<string> {
+export function loadPreview(ref: Pick<PreviewRef, "preview_id">): Promise<PreviewImage> {
   const cached = cache.get(ref.preview_id);
   if (cached) return Promise.resolve(cached);
   const running = pending.get(ref.preview_id);
@@ -61,10 +66,13 @@ export function loadPreviewImage(ref: Pick<PreviewRef, "preview_id">): Promise<s
     await acquire();
     try {
       const result = await api.previewsRead(ref.preview_id);
-      const url = dataUrl(result.mime, result.data_base64);
-      cache.set(ref.preview_id, url);
+      const entry: PreviewImage = {
+        url: dataUrl(result.mime, result.data_base64),
+        manifest: result.preview,
+      };
+      cache.set(ref.preview_id, entry);
       evict();
-      return url;
+      return entry;
     } finally {
       pending.delete(ref.preview_id);
       release();
@@ -72,4 +80,9 @@ export function loadPreviewImage(ref: Pick<PreviewRef, "preview_id">): Promise<s
   })();
   pending.set(ref.preview_id, task);
   return task;
+}
+
+/** Resolve only the image data URL when the manifest is not needed. */
+export function loadPreviewImage(ref: Pick<PreviewRef, "preview_id">): Promise<string> {
+  return loadPreview(ref).then((entry) => entry.url);
 }

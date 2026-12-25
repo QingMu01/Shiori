@@ -2,8 +2,9 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 
 import { isCapabilityMissing, normalizeError } from "../core/transport.ts";
-import type { ApiError, InlinePreview, PreviewRef } from "../core/types.ts";
-import { inlineDataUrl, loadPreviewImage } from "../stores/previews.ts";
+import { previewContentCrop } from "../core/thumbnail.ts";
+import type { ApiError, InlinePreview, PreviewManifest, PreviewRef } from "../core/types.ts";
+import { inlinePreviewImage, loadPreview } from "../stores/previews.ts";
 
 const props = defineProps<{
   previewRef?: PreviewRef;
@@ -12,8 +13,15 @@ const props = defineProps<{
 }>();
 
 const src = ref<string | null>(null);
+const manifest = ref<PreviewManifest | null>(null);
 const error = ref<ApiError | null>(null);
 let generation = 0;
+
+const crop = computed(() => (manifest.value ? previewContentCrop(manifest.value) : null));
+const viewBox = computed(() => {
+  const region = crop.value;
+  return region ? `${region.x} ${region.y} ${region.width} ${region.height}` : "";
+});
 
 const placeholder = computed(() => {
   if (!error.value) return "";
@@ -30,14 +38,20 @@ watch(
     const current = ++generation;
     error.value = null;
     if (props.inline && inlineId) {
-      src.value = inlineDataUrl(props.inline);
+      const inline = inlinePreviewImage(props.inline);
+      src.value = inline.url;
+      manifest.value = inline.manifest;
       return;
     }
     src.value = null;
+    manifest.value = null;
     if (!previewId) return;
     try {
-      const url = await loadPreviewImage({ preview_id: previewId });
-      if (current === generation) src.value = url;
+      const loaded = await loadPreview({ preview_id: previewId });
+      if (current === generation) {
+        src.value = loaded.url;
+        manifest.value = loaded.manifest;
+      }
     } catch (caught) {
       if (current === generation) error.value = normalizeError(caught);
     }
@@ -51,8 +65,29 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="checker flex h-24 w-full items-center justify-center overflow-hidden rounded border border-base-300">
-    <img v-if="src" :src="src" :alt="alt ?? ''" class="max-h-full max-w-full object-contain" />
+  <div
+    class="flex h-32 w-full items-center justify-center overflow-hidden rounded border border-base-300 bg-base-200/40"
+  >
+    <template v-if="src">
+      <svg
+        v-if="manifest && crop"
+        class="h-full w-full"
+        :viewBox="viewBox"
+        preserveAspectRatio="xMidYMid meet"
+        role="img"
+        :aria-label="alt ?? ''"
+      >
+        <image
+          :href="src"
+          x="0"
+          y="0"
+          :width="manifest.width"
+          :height="manifest.height"
+          preserveAspectRatio="none"
+        />
+      </svg>
+      <img v-else :src="src" :alt="alt ?? ''" class="max-h-full max-w-full object-contain" />
+    </template>
     <div v-else-if="error" class="p-1 text-center text-[10px] text-base-content/60" :title="error.message">
       {{ placeholder }}
     </div>

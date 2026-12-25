@@ -76,6 +76,11 @@ export function stageSceneForPosition(
     const frame = overlay.frames.find((item) => item.frame_key === frameKey);
     if (frame) return { preview: overlay, frame };
   }
+  const single = previews.find((preview) => preview.kind === "frame" && preview.frames.length > 0);
+  if (single) {
+    const frame = single.frames.find((item) => item.frame_key === frameKey) ?? single.frames[0];
+    if (frame) return { preview: single, frame };
+  }
   return null;
 }
 

@@ -120,6 +120,10 @@ test("stageSceneForPosition follows playback order and falls back to slot overla
   assert.equal(fallback?.preview.kind, "slot_overlay");
   assert.equal(fallback?.frame.frame_key, "f04");
 
+  const single = stageSceneForPosition([manifest("frame", [frame(0, "f00", 8)])], null, "f00");
+  assert.equal(single?.preview.kind, "frame");
+  assert.equal(single?.frame.frame_key, "f00");
+
   assert.equal(stageSceneForPosition(previews, 99, "missing"), null);
 });
 
