@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Frozen retrieval evaluation set for synthetic neutral and named assets (see docs/reports/v1-retrieval-eval.md). Includes frozen source-file and pixel digests to prevent generator/fixture drift.",
+  "description": "Frozen retrieval evaluation set for synthetic neutral and named assets. Includes frozen source-file and pixel digests to prevent generator/fixture drift.",
   "assets": [
     {
       "key": "n_gray_up_bottom",

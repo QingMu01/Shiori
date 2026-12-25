@@ -2,7 +2,7 @@
 
 Shiori 是面向 AI 的本地资产库：Core 持有唯一权威，AI 通过 MCP 操作资产库，人类通过 UI 观察、授权和例外处理。实现使用 Rust 与 Tauri 2，目标平台为 Linux 和 Windows。
 
-当前已实现完整版全部工程阶段 0.1–3.3（MVP 与 v1 单机版，含 0.1.1 会话自助与 0.2.0 桌面五视图迭代）以及阶段 4.1–4.3、5.1–5.3、6.1–6.3 与阶段 7 联合验收（2026-12-24 本地 Linux 自动验收完成，阶段 4.1–7 独立复验后应用版本升级至 0.3.0）：连续选材与任务控制（会话候选集、`find_similar`、能力查询、任务取消/历史）、模型切换与索引代次、权利事实与独立读取访问控制、格式适配与内容定位、时间媒体采样/检索/字幕/转写/试听、模型与骨骼动画、多库协调与跨库移动、远程 TCP/多租户与主机接管、独立只读检索服务 `shiori-search`、实时协作与冲突合并、历史库升级（MVP schema v4 与 v1 schema v14 样本库）与联合工作流均已实现。库 schema 为 v23（阶段 7 未变更 schema）；`shiori-mcp` 暴露 21 个工具（13 个只读、2 个元数据写、6 个内容写，按档位可见 13/15/21），支持 stdio 与鉴权回环 HTTP，阶段 6.x/7 不新增工具；可执行文件/组件为 `shiori-core`、归属 Core crate 的独立只读检索服务 `shiori-search`、`shiori`（链接 `shiori-hub` 协调器库，不单独发布二进制）、`shiori-mcp` 与 Tauri 2 + Vue 3 桌面应用 `shiori-desktop`。`shiori` CLI 提供 Core 生命周期/重启/升级与监听、会话、导入根、导入、上传、预览（含 timed/model）、检索、能力、候选集、相似检索、分析（含提供方部署/局部性/切换/索引代次/转录）、权利、访问规则、内容（formats/inspect/units/read-unit/preview/audition）、`media index submit`、`search-service get/set/sync`、多库协调（`hub library/search/asset/preview/content/transfer/tenant`、`library failover`）、实时协作（`events watch`、`asset merge-metadata`、`asset merge-frame-structure`、`conflict-decisions list`）、资产内容/生命周期、保留策略、元数据、集合、字段策略、标签晋升、受控词表、审计、任务查询/诊断/取消、导出/交付、另存、审批、备份与索引维护命令。桌面端保持 `WelcomeView` 与“素材库/导入/智能体/待处理/设置”五视图，设置内“系统与诊断”含 `StatusView` 的 Core 启停/重启与只读搜索服务状态；另提供只读“多库”标签、`admin.transfer.*` 白名单、`events.watch` 长轮询、元数据冲突合并面板与 Hub 只读状态（无库注册/跨库移动/租户/帧结构合并 UI）。当前应用版本为 0.3.0（预发布），Contract/文档版本为 Core API v0.50、MCP v0.41、设计书 v0.39、实现与交付计划 v0.36、验收记录 v0.30；阶段 7 本地联合验收记录、[0.3.0 完整版复验记录](docs/handbook/04-acceptance.md#030-完整版复验记录2026-12-24)与[设计覆盖表](docs/handbook/04-acceptance.md#设计覆盖表)见验收手册。尚未验证项以验收记录与 [docs/release/v1.md](docs/release/v1.md) 为准：Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查，且完整版 release profile 发布工件尚未重建（v1 记录保持历史事实）；未执行前不标记为已验证。与文末“当前实现状态”一致。开始工作前先阅读：
+当前已实现完整版全部工程阶段 0.1–3.3（MVP 与 v1 单机版，含 0.1.1 会话自助与 0.2.0 桌面五视图迭代）以及阶段 4.1–4.3、5.1–5.3、6.1–6.3 与阶段 7 联合验收（2026-12-24 本地 Linux 自动验收完成，阶段 4.1–7 独立复验后应用版本升级至 0.3.0）：连续选材与任务控制（会话候选集、`find_similar`、能力查询、任务取消/历史）、模型切换与索引代次、权利事实与独立读取访问控制、格式适配与内容定位、时间媒体采样/检索/字幕/转写/试听、模型与骨骼动画、多库协调与跨库移动、远程 TCP/多租户与主机接管、独立只读检索服务 `shiori-search`、实时协作与冲突合并、历史库升级（MVP schema v4 与 v1 schema v14 样本库）与联合工作流均已实现。库 schema 为 v23（阶段 7 未变更 schema）；`shiori-mcp` 暴露 21 个工具（13 个只读、2 个元数据写、6 个内容写，按档位可见 13/15/21），支持 stdio 与鉴权回环 HTTP，阶段 6.x/7 不新增工具；可执行文件/组件为 `shiori-core`、归属 Core crate 的独立只读检索服务 `shiori-search`、`shiori`（链接 `shiori-hub` 协调器库，不单独发布二进制）、`shiori-mcp` 与 Tauri 2 + Vue 3 桌面应用 `shiori-desktop`。`shiori` CLI 提供 Core 生命周期/重启/升级与监听、会话、导入根、导入、上传、预览（含 timed/model）、检索、能力、候选集、相似检索、分析（含提供方部署/局部性/切换/索引代次/转录）、权利、访问规则、内容（formats/inspect/units/read-unit/preview/audition）、`media index submit`、`search-service get/set/sync`、多库协调（`hub library/search/asset/preview/content/transfer/tenant`、`library failover`）、实时协作（`events watch`、`asset merge-metadata`、`asset merge-frame-structure`、`conflict-decisions list`）、资产内容/生命周期、保留策略、元数据、集合、字段策略、标签晋升、受控词表、审计、任务查询/诊断/取消、导出/交付、另存、审批、备份与索引维护命令。桌面端保持 `WelcomeView` 与“素材库/导入/智能体/待处理/设置”五视图，设置内“系统与诊断”含 `StatusView` 的 Core 启停/重启与只读搜索服务状态；另提供只读“多库”标签、`admin.transfer.*` 白名单、`events.watch` 长轮询、元数据冲突合并面板与 Hub 只读状态（无库注册/跨库移动/租户/帧结构合并 UI）。当前应用版本为 0.3.0（预发布），Contract/文档版本为 Core API v0.50、MCP v0.41、设计书 v0.39、实现与交付计划 v0.36、验收记录 v0.30；阶段 7 本地联合验收记录、[0.3.0 完整版复验记录](docs/handbook/04-acceptance.md#030-完整版复验记录2026-12-24)与[设计覆盖表](docs/handbook/04-acceptance.md#设计覆盖表)见验收手册。尚未验证项以验收记录为准：Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查，且完整版 release profile 发布工件尚未重建；未执行前不标记为已验证。与文末“当前实现状态”一致。开始工作前先阅读：
 
 - [docs/DESIGN.md](docs/DESIGN.md)：系统设计基准。
 - [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)：技术基线、完整版交付范围、实施顺序与验收条件。
@@ -40,10 +40,6 @@ docs/
     02-v1.md
     03-full.md
     04-acceptance.md
-  release/
-    v1.md
-  reports/
-    v1-retrieval-eval.md
 ```
 
 结构边界：
@@ -147,7 +143,7 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 
   `PKGBUILD` 的 `pkgver` 以 `apps/desktop/package.json` 为准，版本变化后由该脚本同步。
 
-- 发布与版本校验使用 Node 24 脚本（不依赖外部 tar/zip 包）：`node scripts/check-versions.mjs --json` 对齐应用版本、契约/手册文头、库 schema、MCP 工具面与 Tauri 依赖 major/minor；`scripts/package-release.mjs` 打包/校验/解包 Linux `tar.gz` 与 Windows `zip` 工件（`--verify` 接受归档文件或包含唯一归档的目录）；`scripts/release-smoke.mjs` 在干净目录执行首个搜索任务冒烟（含 stdio 与回环 HTTP MCP）。本地实测记录与待填项在 `docs/release/v1.md`，安装说明在 `packaging/release/INSTALL.md`；未执行的平台或模型不得标记为已验证。
+- 发布与版本校验使用 Node 24 脚本（不依赖外部 tar/zip 包）：`node scripts/check-versions.mjs --json` 对齐应用版本、契约/手册文头、库 schema、MCP 工具面与 Tauri 依赖 major/minor；`scripts/package-release.mjs` 打包/校验/解包 Linux `tar.gz` 与 Windows `zip` 工件（`--verify` 接受归档文件或包含唯一归档的目录）；`scripts/release-smoke.mjs` 在干净目录执行首个搜索任务冒烟（含 stdio 与回环 HTTP MCP）。本地验证记录见 `docs/handbook/04-acceptance.md`，安装说明在 `packaging/release/INSTALL.md`；未执行的平台或模型不得标记为已验证。
 
 - **测试规模（2026-12-25 0.3.0 预发布优化后本地实测，计数以实际运行为准）**：`cargo test --workspace --locked` 619 项（`shiori-api` 31、`shiori-core` 404（含 `phase4_3` 19、`phase5_1` 12、`phase7` 5）、`shiori-hub` 11、`shiori-cli` 59、`shiori-desktop` 50、`shiori-mcp` 64）；`pnpm --dir apps/desktop test` 171 项、`pnpm --dir apps/desktop build` 通过；`cargo test -p shiori-desktop --locked` 50 项；`node scripts/check-versions.mjs --json` 38 项检查。新增测试应更新对应验收记录，未执行平台/模型不得标记为已验证。
 - Core 写命令必须实现幂等和必要的版本前置检查；批量操作支持 `dry_run` 和逐项结果；长任务返回 job id。
@@ -170,7 +166,7 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 
 ## 当前实现状态
 
-完整版现状（2026-12-25，应用版本 0.3.0 预发布）：阶段 0.1–3.3 与阶段 4.1–4.3、5.1–5.3、6.1–6.3、阶段 7 均已实现并经本地 Linux 自动验收与 0.3.0 独立复验（库 schema v23；MCP 21 工具与档位 13/15/21；二进制 `shiori-core`/`shiori-search`/`shiori`/`shiori-mcp` 与桌面 `shiori-desktop`；CLI 全量命令含 `hub`/`search-service`/`content`/`preview timed|model`/`media index`/`events watch`/`asset merge-*`/`conflict-decisions`；桌面五视图及只读多库、`events.watch` 长轮询、元数据冲突合并面板与只读搜索服务状态）。2026-12-25 预发布补充导入帧结构检测/草稿预演优化（规则网格整图均分、大图解码/预览预算、逐条目预演与分批上传、窗口拖放）及素材库缩略图裁剪与详情弹窗播放改版（详见 [docs/release/v0.3.0-pre.md](docs/release/v0.3.0-pre.md)）。当前本地验证计数：workspace 619 项、前端 171 项与构建、桌面 Rust 50 项、版本检查 38 项；阶段 7 本地联合验收记录、0.3.0 复验记录与设计覆盖表见 [docs/handbook/04-acceptance.md](docs/handbook/04-acceptance.md#030-完整版复验记录2026-12-24)；未验证项（Windows 原生、Arch 实机、CI 实跑、真实外部模型、真实专用模型运行时、真实跨主机/TLS、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件未重建）在验收记录与 `docs/release/v1.md` 中如实保留。下列按阶段历史说明保留。
+完整版现状（2026-12-25，应用版本 0.3.0 预发布）：阶段 0.1–3.3 与阶段 4.1–4.3、5.1–5.3、6.1–6.3、阶段 7 均已实现并经本地 Linux 自动验收与 0.3.0 独立复验（库 schema v23；MCP 21 工具与档位 13/15/21；二进制 `shiori-core`/`shiori-search`/`shiori`/`shiori-mcp` 与桌面 `shiori-desktop`；CLI 全量命令含 `hub`/`search-service`/`content`/`preview timed|model`/`media index`/`events watch`/`asset merge-*`/`conflict-decisions`；桌面五视图及只读多库、`events.watch` 长轮询、元数据冲突合并面板与只读搜索服务状态）。2026-12-25 预发布补充导入帧结构检测/草稿预演优化（规则网格整图均分、大图解码/预览预算、逐条目预演与分批上传、窗口拖放）及素材库缩略图裁剪与详情弹窗播放改版。当前本地验证计数：workspace 619 项、前端 171 项与构建、桌面 Rust 50 项、版本检查 38 项；阶段 7 本地联合验收记录、0.3.0 复验记录与设计覆盖表见 [docs/handbook/04-acceptance.md](docs/handbook/04-acceptance.md#030-完整版复验记录2026-12-24)；未验证项（Windows 原生、Arch 实机、CI 实跑、真实外部模型、真实专用模型运行时、真实跨主机/TLS、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件未重建）在验收记录中如实保留。下列按阶段历史说明保留。
 
 阶段 0.1–1.2 已交付（MVP 试用版）：
 
@@ -182,7 +178,7 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 
 - 帧模式：`single`/`grid`/`explicit`/`files`、多文件 `files[]`（重复角色 `ordinal`）、`rotated`/`trim`/`source_size`/`pivot`/`empty`、逐帧时长与多命名序列。
 - 模型分析与维护：`semantic_analysis`、`text_embedding`、`visual_embedding`、`ocr` 画面文字任务的 provider 协议、策略（自动/手动/定时窗口）、库级日预算与全局并发预留/计量/出域日志/审计、覆盖率（含 `ocr_partial_sequences` 与 `semantic_partial_sequences`）、长序列语义分段与部分覆盖；`admin.maintenance.pause_index`/`resume_index` 将索引/outbox 消费暂停与分析派发解耦。
-- 混合检索与评估：派生向量存储、读时 `query_embedding`（授权/预算/并发/计量/审计与失败降级）、确定性查询理解与别名/软意图、词法（含可定位 OCR 文本）/文本向量/视觉向量、帧级结果、视觉近似副本合并、确定性融合与可选多模态重排、低置信度/无结果建议，以及五轮评估与新鲜度验收报告 [docs/reports/v1-retrieval-eval.md](docs/reports/v1-retrieval-eval.md)。
+- 混合检索与评估：派生向量存储、读时 `query_embedding`（授权/预算/并发/计量/审计与失败降级）、确定性查询理解与别名/软意图、词法（含可定位 OCR 文本）/文本向量/视觉向量、帧级结果、视觉近似副本合并、确定性融合与可选多模态重排、低置信度/无结果建议，以及五轮评估与新鲜度验收（见 `crates/shiori-core/tests/hybrid_search.rs` 评估测试与验收记录）。
 
 阶段 2 已实现（元数据与监督，库 schema v11）：
 
@@ -208,8 +204,8 @@ README 和 AGENTS 只描述实际存在的目录与命令；规划中的内容�
 阶段 3.3 已实现（单机发布）：
 
 - MCP 回环 HTTP：`shiori-mcp http --runtime-dir DIR --listen IP:PORT [--allow-origin ORIGIN]... [--ready-file FILE]`；仅字面量回环 IP、显式 token 仅环境变量（无显式 token 时自动打开只读会话，自动模式将 bearer token 写入私有 ready-file）、Host/Origin/Authorization/`Content-Type`/`Accept`/4 MiB 校验、JSON-RPC 单对象或 batch≤32、SSE 通知、无 GET/DELETE 端，与 stdio 共享同一工具面与 Server 状态（阶段 3.3 为 15 个工具、0.2.0 起档位 7/9/15（历史）；阶段 4.1 扩展为 19 个工具、档位 11/13/19，阶段 4.3 扩展为 20 个工具、档位 12/14/20，阶段 5.1 起为 21 个工具、档位 13/15/21，当前完整版保持 21/13/15/21，见下）。
-- 发布脚本与文档：`scripts/check-versions.mjs` 校验版本/契约/schema/工具面/Tauri 对齐；`scripts/package-release.mjs` 构建 `tar.gz`/`zip` 工件（`RELEASE.json`、`SHA256SUMS`、`INSTALL.md`、桌面资源）并 `--verify`/`--extract-dir`；`scripts/release-smoke.mjs` 执行干净安装首搜冒烟（stdio 与 HTTP MCP）；CI 配置 Linux/Windows 原生 `release`/`release-smoke` 矩阵与 Arch 容器打包/安装冒烟，并上传工件；`packaging/release/INSTALL.md` 与 `docs/release/v1.md` 记录安装、升级、恢复与本地发布验证记录；2026-12-20 本地 Linux 实测结果与未验证项见 `docs/handbook/04-acceptance.md` 与 `docs/release/v1.md`。
-- 当前限制（历史阶段 3.3 记录）：Windows 原生运行、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制与真实外部模型等未验证项以 `docs/release/v1.md` 为准（未执行前不标记为已验证）；专用 3D/Spine/Live2D 运行时加载、真实 TLS 终止代理与跨主机远程部署未验证，帧结构/播放语义合并没有桌面 UI（仅 CLI/API）。阶段 6.x 与阶段 7 的本地验收状态见文末“当前实现状态”与 `docs/handbook/04-acceptance.md`。
+- 发布脚本与文档：`scripts/check-versions.mjs` 校验版本/契约/schema/工具面/Tauri 对齐；`scripts/package-release.mjs` 构建 `tar.gz`/`zip` 工件（`RELEASE.json`、`SHA256SUMS`、`INSTALL.md`、桌面资源）并 `--verify`/`--extract-dir`；`scripts/release-smoke.mjs` 执行干净安装首搜冒烟（stdio 与 HTTP MCP）；CI 配置 Linux/Windows 原生 `release`/`release-smoke` 矩阵与 Arch 容器打包/安装冒烟，并上传工件；`packaging/release/INSTALL.md` 记录安装、升级与恢复，本地验证结果与未验证项见 `docs/handbook/04-acceptance.md`。
+- 当前限制（历史阶段 3.3 记录）：Windows 原生运行、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制与真实外部模型等未验证项以验收记录 `docs/handbook/04-acceptance.md` 为准（未执行前不标记为已验证）；专用 3D/Spine/Live2D 运行时加载、真实 TLS 终止代理与跨主机远程部署未验证，帧结构/播放语义合并没有桌面 UI（仅 CLI/API）。阶段 6.x 与阶段 7 的本地验收状态见文末“当前实现状态”与 `docs/handbook/04-acceptance.md`。
 
 0.1.1 迭代已实现（应用版本 0.1.1，库 schema 仍为 v14）：
 

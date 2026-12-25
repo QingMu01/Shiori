@@ -4,7 +4,7 @@
 
 Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版本与权限集中在单一 Core 进程，AI 通过 MCP 检索和操作资产，人类通过桌面 UI 创建/打开素材库、导入素材、连接 AI、授权智能体并处理审批待办。
 
-> **当前状态（2026-12-25，应用版本 0.3.0 预发布）**：完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已实现并完成本地 Linux 自动验收与 0.3.0 复验（库 schema v23；MCP 21 个工具、档位可见 13/15/21；Core API v0.50、MCP v0.41、设计书 v0.39、实现与交付计划 v0.36、验收记录 v0.30）。0.3.0 预发布在完整版基础上加入导入帧结构检测与草稿预演优化（规则网格整图均分、大图解码/预览预算、逐条目预演与分批上传、窗口任意位置拖放）以及桌面素材库缩略图裁剪与详情弹窗播放改版；本地验证 workspace 619 项、前端 171 项、桌面 Rust 50 项、版本检查 38 项通过。未验证项（Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件重建）不得视为已验证。详见[0.3.0 预发布说明](docs/release/v0.3.0-pre.md)、[验收手册 0.3.0 复验记录](docs/handbook/04-acceptance.md#030-完整版复验记录2026-12-24)、[阶段 7 联合验收记录](docs/handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)与[设计覆盖表](docs/handbook/04-acceptance.md#设计覆盖表)。
+> **当前状态（2026-12-25，应用版本 0.3.0 预发布）**：完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已实现并完成本地 Linux 自动验收与 0.3.0 复验（库 schema v23；MCP 21 个工具、档位可见 13/15/21；Core API v0.50、MCP v0.41、设计书 v0.39、实现与交付计划 v0.36、验收记录 v0.30）。0.3.0 预发布在完整版基础上加入导入帧结构检测与草稿预演优化（规则网格整图均分、大图解码/预览预算、逐条目预演与分批上传、窗口任意位置拖放）以及桌面素材库缩略图裁剪与详情弹窗播放改版；本地验证 workspace 619 项、前端 171 项、桌面 Rust 50 项、版本检查 38 项通过。未验证项（Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件重建）不得视为已验证。详见[验收手册 0.3.0 复验记录](docs/handbook/04-acceptance.md#030-完整版复验记录2026-12-24)、[阶段 7 联合验收记录](docs/handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)与[设计覆盖表](docs/handbook/04-acceptance.md#设计覆盖表)。
 
 ## 完整版概览
 
@@ -50,7 +50,7 @@ Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版
 - `shiori-mcp`：独立 MCP 适配器（stdio 与鉴权回环 HTTP，21 个工具、档位 13/15/21）。
 - `shiori-desktop`：Tauri 2 桌面应用。
 
-从源码构建需要 Rust、Node.js、pnpm 与 Tauri 平台依赖（见“开发”）。发布工件（Linux `tar.gz`、Windows `zip`、Arch `.pkg.tar.zst`）由 `scripts/package-release.mjs`/`scripts/package-arch.mjs` 生成，包含 `shiori-core`、`shiori-search`、`shiori`、`shiori-mcp`、`shiori-desktop`、`INSTALL.md`、`RELEASE.json` 与 `SHA256SUMS`；安装、升级、备份恢复与 MCP 配置详见 [包装与安装说明](packaging/release/INSTALL.md)。完整版本地验收与 0.3.0 复验已通过，0.3.0 Linux debug 工件已完成打包校验与首搜冒烟，但完整版 release profile 工件尚未重建；本轮 0.3.0 预发布变化与验证结果见[0.3.0 预发布说明](docs/release/v0.3.0-pre.md)，[v1 发布记录](docs/release/v1.md) 保留当时发布事实。
+从源码构建需要 Rust、Node.js、pnpm 与 Tauri 平台依赖（见“开发”）。发布工件（Linux `tar.gz`、Windows `zip`、Arch `.pkg.tar.zst`）由 `scripts/package-release.mjs`/`scripts/package-arch.mjs` 生成，包含 `shiori-core`、`shiori-search`、`shiori`、`shiori-mcp`、`shiori-desktop`、`INSTALL.md`、`RELEASE.json` 与 `SHA256SUMS`；安装、升级、备份恢复与 MCP 配置详见 [包装与安装说明](packaging/release/INSTALL.md)。完整版本地验收与 0.3.0 复验已通过，0.3.0 Linux debug 工件已完成打包校验与首搜冒烟，但完整版 release profile 工件尚未重建；本轮 0.3.0 预发布变化与验证结果见[验收手册](docs/handbook/04-acceptance.md)。
 
 ### 最小快速开始
 
@@ -109,7 +109,7 @@ crates/
 apps/desktop/    Tauri 2 + Vue 3 桌面界面与桌面壳
 packaging/       Arch Linux 打包配方与发布安装说明
 scripts/         版本校验、发布打包与干净安装冒烟脚本
-docs/            设计书、实现计划、接口契约、验收手册、发布记录与评估报告
+docs/            设计书、实现计划、接口契约与验收手册
 ```
 
 
@@ -142,10 +142,8 @@ shiori --runtime-dir "$RUNTIME" search-service set --enabled false --json
 | [MCP 契约](docs/contracts/mcp.md) | MCP 适配器 stdio/HTTP 行为、工具 schema、可见性、资源 URI 与错误映射 |
 | [实现与交付计划](docs/IMPLEMENTATION.md) | 技术基线、交付阶段、验收条件与后续能力 |
 | [安装与使用说明](packaging/release/INSTALL.md) | 发布工件校验、安装/升级/备份恢复、MCP 配置与已知限制 |
-| [发布记录](docs/release/v1.md) | v1/0.1.x/0.2.0 发布记录与检查清单（历史；完整版状态与未验证项见验收手册） |
 | [验收手册](docs/handbook/04-acceptance.md) | 各交付点的验收范围、结果、阶段 4.1–7 记录、阶段 7 联合验收与设计覆盖表 |
 | [完整版手册](docs/handbook/03-full.md) | 阶段 4.1–7 连续选材、模型切换、权利/访问、格式、音视频、模型动画、多库、远程租户与实时协作的验收步骤 |
-| [混合检索评估报告](docs/reports/v1-retrieval-eval.md) | 词法基线与混合检索的指标、阈值断言与复现方式 |
 | [AGENTS.md](AGENTS.md) | 仓库开发约定、实现与测试命令、注释与 Git 约定 |
 
 ## 多库协调（CLI 与桌面）

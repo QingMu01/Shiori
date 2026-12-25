@@ -1267,7 +1267,7 @@ admin 通道可用管理员主体执行上表中的普通方法（无需档位�
 
 ### 8.24 检索评估样例与报告
 
-阶段 1.3 的固定评估集位于 `crates/shiori-core/tests/fixtures/eval_queries.json`（14 条冻结查询：13 条排序查询与 1 条无解查询），包含中性命名样本集（含颜色/方向/出现时机/位置不同的干扰项及命名子集）、与 `corpus_specs` 交叉核对的资产元数据/帧结构期望、冻结查询、可接受/必须排除的资产或 `asset_id#frame_key` 目标及无解标记。报告记录词法基线与混合检索在相同样本、索引代次与模型配置下的 Recall@5、MRR、nDCG@5、无结果正确率、硬约束违反数、权限/已删除/过期版本泄露数与调用量；阈值断言与可复现命令见 `docs/reports/v1-retrieval-eval.md`。评估只使用合成样本与本地确定性 stub provider，不提交临时产物或真实素材。
+阶段 1.3 的固定评估集位于 `crates/shiori-core/tests/fixtures/eval_queries.json`（14 条冻结查询：13 条排序查询与 1 条无解查询），包含中性命名样本集（含颜色/方向/出现时机/位置不同的干扰项及命名子集）、与 `corpus_specs` 交叉核对的资产元数据/帧结构期望、冻结查询、可接受/必须排除的资产或 `asset_id#frame_key` 目标及无解标记。报告记录词法基线与混合检索在相同样本、索引代次与模型配置下的 Recall@5、MRR、nDCG@5、无结果正确率、硬约束违反数、权限/已删除/过期版本泄露数与调用量；阈值断言与可复现命令由 `crates/shiori-core/tests/hybrid_search.rs` 的评估测试提供。评估只使用合成样本与本地确定性 stub provider，不提交临时产物或真实素材。
 
 ### 8.25 `assets.revert_metadata`
 

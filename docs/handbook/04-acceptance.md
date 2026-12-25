@@ -61,7 +61,7 @@
 | 分批补写 | 按缺少描述查询“特效”集合，每批 50 份。分别用原游标续查、首批后重连并重查两种方式跑完同一份初始清单 | 两次均补齐相同的 102 份素材，每批分别为 50、50、2 份。人工描述及其来源保留，最终描述覆盖率为 103/103 |
 | 费用归属 | 用 `metadata_write` 客户端在默认配置下补写一份描述。再单独启用并授权自动文本向量，补写第二份 | 两次写入均可按词法查到。第一份的 Core 模型调用为零，第二份只触发相应文本的向量计算。库级费用记录只含 Core 发起的调用 |
 | 并发更改 | 预演后让人类补写其中一项，另一项只换内容版本，再提交原批次 | 两项分别返回 `stale_revision`、`stale_version`，保留人工值。换版项重新看预览，成功项可查来源和撤销记录 |
-| 索引滞后 | 暂停索引消费（`admin.maintenance.pause_index`/`resume_index`，或 CLI `shiori maintenance pause-index\|resume-index`），连续两次修改描述，先完成新版文本向量，再交付旧结果 | 待补清单以权威字段为准。当前检索使用匹配新输入的结果，视觉向量新增调用数为零。阶段 1.3 证据：`crates/shiori-core/tests/analysis.rs` 的 `pause_index_keeps_analysis_running_and_defers_index_rebuild`、`crates/shiori-cli/tests/analysis.rs` 的维护命令验证，以及[阶段 1.3 实测验收记录](#阶段-13-实测验收记录)与[评估报告](../reports/v1-retrieval-eval.md)的新鲜度验收 |
+| 索引滞后 | 暂停索引消费（`admin.maintenance.pause_index`/`resume_index`，或 CLI `shiori maintenance pause-index\|resume-index`），连续两次修改描述，先完成新版文本向量，再交付旧结果 | 待补清单以权威字段为准。当前检索使用匹配新输入的结果，视觉向量新增调用数为零。阶段 1.3 证据：`crates/shiori-core/tests/analysis.rs` 的 `pause_index_keeps_analysis_running_and_defers_index_rebuild`、`crates/shiori-cli/tests/analysis.rs` 的维护命令验证，以及[阶段 1.3 实测验收记录](#阶段-13-实测验收记录)的新鲜度验收 |
 | 覆盖率 | 对照初始集合中已有人工描述、仅有模型建议和部分帧已处理的素材，逐项核对 UI 与 CLI | 正式描述初始为 1/103，模型建议分开统计。部分完成的序列在全部适用帧完成后计入该项完整覆盖数 |
 | 检索覆盖 | 在视觉索引为空、部分建立和全部建好时，用相同的画面偏好查询同一集合 | 结果标明各次实际使用的检索方式和覆盖情况。三次均能按缺失字段找到同一批待补素材 |
 
@@ -122,7 +122,7 @@
 
 ## 设计覆盖表
 
-阶段列标出对应实施位置。每个阶段执行与当期能力有关的用例，后续版本沿用已有证据并复测。发布时复制此表，在每行追加实测版本、用例或报告链接、结果和待修正项。2026-12-20 的本地最终验收补齐了阶段 2/3.1 缺陷修复（6 项）与阶段 3.2/3.3 的 Linux 自动测试、端到端脚本、桌面构建和发布脚本证据（见下文各记录与[发布记录](../release/v1.md)）；阶段 1.3、2、3.1 的历史记录保留。Windows 原生构建与运行、Arch 容器 makepkg/pacman 安装冒烟、GitHub Actions 实跑、真实外部模型、原生 GUI 点击与发布版桌面二进制仍未验证，设计覆盖表未逐行签收的条目仍是计划中的验收任务。
+阶段列标出对应实施位置。每个阶段执行与当期能力有关的用例，后续版本沿用已有证据并复测。发布时复制此表，在每行追加实测版本、用例或报告链接、结果和待修正项。2026-12-20 的本地最终验收补齐了阶段 2/3.1 缺陷修复（6 项）与阶段 3.2/3.3 的 Linux 自动测试、端到端脚本、桌面构建和发布脚本证据（见下文各记录）；阶段 1.3、2、3.1 的历史记录保留。Windows 原生构建与运行、Arch 容器 makepkg/pacman 安装冒烟、GitHub Actions 实跑、真实外部模型、原生 GUI 点击与发布版桌面二进制仍未验证，设计覆盖表未逐行签收的条目仍是计划中的验收任务。
 
 | 设计书章节 | 阶段 | 验收证据 |
 |---|---|---|
@@ -139,7 +139,7 @@
 | §4.1 主要实体 | 0.3、2、3.1、4.x、5.x、6.x、7 | 实体关系、约束、迁移与历史记录集成测试；阶段 4.1 `schema_v15_new_library_and_v14_migration`；4.3 `schema_v16_to_v17_migration_seeds_rights_and_new_assets_are_seeded`；5.1/5.2/5.3/6.1/6.2/6.3 各自 schema 迁移测试；阶段 7 `historical_mvp_v4_library_upgrades_to_v23_with_backup_and_new_capabilities` 与 `historical_v1_v14_library_upgrades_and_reruns_old_tasks` 验证新表（候选集、权利、内容、时间媒体、模型、转移回执、冲突决定、租户设置） |
 | §4.2 Asset、Version 与 Blob | 1.1、3.1、4.1、5.2、5.3、6.1、6.3、7 | 同字节不同播放结构、换版、历史恢复、去重；阶段 3.1 `content_stage3.rs::version_change_invalidates_stale_ai_fields_and_keeps_human_values`；阶段 6.3 `frame_structure_merge_versions_diff_audit_and_acl` 创建不可变结构合并版本；阶段 6.1 `phase6_1::transfer_export_import_finalize_preserves_asset_and_restores_source`；阶段 7 历史资产 A 的 v1→v2→v3（import/structure_update）与 Blob 哈希不变、跨库移动保留版本/Blob、恢复后历史版本可读 |
 | §4.3 元数据模型 | 2、3.1、4.3、6.3、7 | 字段来源、策略、自动晋升、人工纠错与回滚；阶段 3.1 `metadata_stage2.rs::tag_promotion_multi_batch_ownership_rollback_and_invalidation`；阶段 4.3 `rights_backfill_revert_and_query_filters_and_facets`、`access_hides_machine_suggestions_and_ocr_evidence`；阶段 6.3 元数据三方合并 `metadata_merge_conflicts_choices_history_policy_and_acl`、`metadata_merge_acl_full_decisions_events_and_relaxed_replay`（人工值保护、字段策略、决定记录）；阶段 7 人工确认写回候选、ACL 收紧后重连读取与恢复保留 |
-| §4.4 派生数据与失效 | 1.3、3.1、4.2、5.1–5.3、6.2、6.3、7 | 旧任务晚到、换版与模型切换后的检索/展示；阶段 1.3 记录与[评估报告](../reports/v1-retrieval-eval.md)；阶段 4.2 `phase4_2::switch_preview_submit_activate_rollback_and_spaces`、`scheduled_window_mid_switch_partial_coverage_costs_and_resume`；阶段 5.1 `schema_v18_migration_backup_restore_and_content_rebuild`、5.2 `timed_restore_clears_derived_and_rebuilds_track_and_preview`、5.3 `restored_search_repairs_content_without_inspect`；阶段 6.2B `search_service_auto_sync_corrupt_snapshot_rebuild_and_concurrency`；阶段 6.3 schema v23 恢复递增 `event_stream_epoch`；阶段 7 模型切换保留旧空间向量/新空间向量、回滚后 `visual_index_missing` 再重建 |
+| §4.4 派生数据与失效 | 1.3、3.1、4.2、5.1–5.3、6.2、6.3、7 | 旧任务晚到、换版与模型切换后的检索/展示；阶段 1.3 记录；阶段 4.2 `phase4_2::switch_preview_submit_activate_rollback_and_spaces`、`scheduled_window_mid_switch_partial_coverage_costs_and_resume`；阶段 5.1 `schema_v18_migration_backup_restore_and_content_rebuild`、5.2 `timed_restore_clears_derived_and_rebuilds_track_and_preview`、5.3 `restored_search_repairs_content_without_inspect`；阶段 6.2B `search_service_auto_sync_corrupt_snapshot_rebuild_and_concurrency`；阶段 6.3 schema v23 恢复递增 `event_stream_epoch`；阶段 7 模型切换保留旧空间向量/新空间向量、回滚后 `visual_index_missing` 再重建 |
 | §4.5 生命周期与删除 | 3.1、6.1、7 | 第 7 天边界、恢复、保留策略与共享 Blob 清理；阶段 3.1 `content_stage3.rs::retention_clock_expiry_shared_blob_worker_and_admin_controls`；阶段 6.1 源回收站恢复 `phase6_1::transfer_conflicts_placement_source_changed_and_stale_operations`；阶段 7 断线期间 trash/restore、跨库移动源进入回收站后恢复语义、恢复后保留 trashed 状态与 Blob |
 | §4.6 库格式 | 0.2、3.2、4.1–6.3、7 | 迁移前备份、异地恢复、相对引用与重建；阶段 3.2 `ops.rs` 的 `backup_*`、故障恢复与 `schema_v13_to_v14_migration_failure_rolls_back_and_retry_succeeds`；阶段 4.1–6.3 各自迁移/备份测试（v15→v16→v17→v18→v19→v20→v21→v22→v23）；阶段 7 `historical_mvp_v4_library_upgrades_to_v23_with_backup_and_new_capabilities`、`historical_v1_v14_library_upgrades_and_reruns_old_tasks`（备份 `migration-v4-to-v23-*`/`migration-v14-to-v23-*`、旧库只读）与 `historical_migration_failure_rolls_back_and_newer_schema_exits_code_4`（失败回滚、重试生成第二备份、未来 schema 24 退出码 4 且不写备份）；核心契约 [Core API §1.3/§8.42](../contracts/core-api.md) |
 | §5.1 帧模型 | 1.1、1.3、5.2、5.3、6.3、7 | 四种帧模式、命名序列、逐帧时长；阶段 1.1/1.3 记录；阶段 5.2 `phase5_2a::timed_sampling_plan_targets_mapping_and_geometry`（共享有理采样映射）；阶段 5.3 `FrameMap.mode=none`（`phase5_3::gltf_glb_obj_import_preview_units_and_cache`）；阶段 6.3 `frame_structure_merge_versions_diff_audit_and_acl`；阶段 7 历史资产 8 帧含空帧、v1/v2/v3 结构保留与恢复后历史帧预览 |
@@ -163,13 +163,13 @@
 | §7.4 错误语义 | 0.1、3.2、3.3、4.1、4.3、5.1–5.3、6.1–6.3 | 各错误族、可重试性与权限范围内反馈；阶段 3.2/3.3 `http_transport.rs`、`export_tools.rs`、`approval_tools.rs`、`crates/shiori-cli/tests/approval.rs`/`delivery.rs`/`ops.rs`、`mcp_http_matrix.py`；阶段 4.1 `invalid_reference`/`stale_version`/`stale_revision`；阶段 4.3 `out_of_scope`/`field_out_of_scope`/`not_found`；阶段 5.1–5.3 `tool_missing`/`no_video_track`/`unsupported_type`/`selector_not_supported`/`renderer_unavailable`；阶段 6.1–6.3 `source_changed`/`placement_conflict`/`tenant_mismatch`/`index_generation_changed`/`stale_version`/`needs_resolution`/`write_ownership_unverified`；阶段 7 错误码与不泄露隐藏内容 |
 | §7.5 内容与上传 | 1.2、3.1、5.1、5.2、5.3、6.3、7 | 资源期限、受控上传、原始内容与文本范围读取；阶段 3.1 上传/导入预览与一次性消耗；阶段 5.1 `content.read/units/read_unit/preview` 非图片文档；阶段 5.2 `content.audition` 受控 WAV 试听与 `previews.timed`；阶段 5.3 模型选择器与 `content.inspect` 摘要；阶段 7 受控上传不用于自动化（直接导入测试文件包）、受控试听与历史预览读取；资源期限/短期链接测试既有套件通过 |
 | §7.6 通过 MCP 分批补标 | 2、3.3、4.1、5.1–5.3、7 | 缺失字段分页、预览、预演、逐项写回、冲突与重连；阶段 3.3 `http_transport.rs::http_search_pagination_missing_fields_errors_and_stale_version`、`mcp_http_matrix.py`；阶段 4.1 候选写回与 `needs_resolution`；阶段 5.x 内容/时间/模型过滤；阶段 7 人类经候选写回确认与 AI 重读候选/当前版本，`needs_resolution` 语义见阶段 6.3 记录 |
-| §8.1 检索目标 | 1.2、1.3、5.2、5.3、6.1、7 | 有解选材任务成功率、错选率、调用数与可用性；阶段 1.3 五轮评估与 [评估报告](../reports/v1-retrieval-eval.md)；阶段 5.2 时间定位/转写/字幕/OCR 检索；阶段 5.3 模型过滤/facet/定位；阶段 6.1 Hub 跨库 RRF/去重/索引代次；阶段 7 联合流程按系列/格式/帧/模型/时间/转写定位并核对候选版本；真实外部模型评估未验证 |
+| §8.1 检索目标 | 1.2、1.3、5.2、5.3、6.1、7 | 有解选材任务成功率、错选率、调用数与可用性；阶段 1.3 五轮评估与新鲜度验收；阶段 5.2 时间定位/转写/字幕/OCR 检索；阶段 5.3 模型过滤/facet/定位；阶段 6.1 Hub 跨库 RRF/去重/索引代次；阶段 7 联合流程按系列/格式/帧/模型/时间/转写定位并核对候选版本；真实外部模型评估未验证 |
 | §8.2 检索信息 | 1.3、2、5.1–5.3、6.1、7 | 事实、语义、关系语境与媒体特征命中样本；阶段 1.3/2 记录；阶段 5.1 内容单元文本与定位；阶段 5.2 字幕/转写/OCR 单元与时间定位；阶段 5.3 模型名称/动作/皮肤/表情/材质/贴图与 `content_locations`；阶段 6.1 跨库来源库/重复来源/共享版本；阶段 7 系列/格式/模型/转写/字幕/相似检索实际命中 |
 | §8.3 入库流水线 | 1.1、1.3、5.1–5.3、7 | 源版本、模型、覆盖率、局部失败与重放；阶段 1.1/1.3 记录；阶段 5.1 内容解析/pipeline 与失败隔离；阶段 5.2 媒体索引检查点/取消/续跑（`phase5_2b::media_index_cancel_resume_and_tool_missing_degrade`、`media_index_restart_resumes_from_checkpoint`）；阶段 5.3 模型解析/渲染派生；阶段 7 恢复后媒体索引重建与历史能力重建 |
 | §8.4 查询与排序 | 1.3、4.1、5.2、5.3、6.1、6.2、7 | 前过滤、融合、重排、去重与低置信度；阶段 4.1 `find_similar`；阶段 5.2 时间匹配 `timed_match(s)`；阶段 5.3 模型过滤/facet；阶段 6.1 RRF `weight/(60+rank)`、内容指纹去重（`phase6_1::transfer_*` 与 CLI `hub_library_probe_cross_search_dedup_paging_and_routing`）、索引代次游标、离线覆盖；阶段 6.2B 独立检索服务在可见候选/字段掩码内计算词法候选并自动降级（`phase6_2b::search_service_matches_in_process_and_tracks_scope_and_versions`、`search_service_review_drops_out_of_scope_and_rejects_invalid_responses`、`search_service_large_result_truncation_falls_back_with_parity`）；阶段 7 新模型空间 `find_similar` 与 Hub 跨库检索 |
 | §8.5 渐进式体验 | 1.2、4.1、5.2、5.3、6.3、7 | 选材记录、预览编号、资源开销与候选复用；阶段 4.1 Core/CLI/MCP `phase4_1` 验证候选/相似/能力/取消；阶段 5.2 `previews.timed`/`audition`；阶段 5.3 模型预览/选择器；阶段 6.3 `events.watch` 增量；阶段 7 AI 候选集有序引用、人类确认、预览抓取版本与重读状态 |
 | §8.6 新鲜度与缓存 | 1.2、3.1、4.3、4.4、5.x、6.2、6.3、7 | 索引暂停/换版/删除/范围变更；阶段 3.1 `content_stage3.rs`、阶段 3.2 换版失效回归 `regressions.py`、阶段 3.3 发布冒烟；阶段 4.3 访问代次与游标失效（`access_rules_crud_generations_cursor_and_subject_isolation`）；阶段 5.1–5.3 预览/内容缓存失效；阶段 6.2B 快照指纹/代次缓存与离线跳过重建；阶段 6.3 事件 epoch；阶段 7 访问规则收紧后重连、换版后候选 `version_changed`、恢复后重建与 `find_similar` 缓存复用不新增模型调用 |
-| §8.7 评估 | 1.3、3.3、5.2、5.3、6.1、7 | 固定样本基线与对照报告；[评估报告](../reports/v1-retrieval-eval.md) 保留（阶段 1.3 合成样本）；阶段 3.3 本地发布冒烟首搜通过；阶段 5.2/5.3 格式/时间/模型独立样本；阶段 6.1 跨库合并说明；阶段 7 联合流程端到端核对；真实外部模型质量/延迟/计费未验证（单独列明） |
+| §8.7 评估 | 1.3、3.3、5.2、5.3、6.1、7 | 固定样本基线与对照报告（阶段 1.3 合成样本及 `hybrid_search.rs` 评估测试）；阶段 3.3 本地发布冒烟首搜通过；阶段 5.2/5.3 格式/时间/模型独立样本；阶段 6.1 跨库合并说明；阶段 7 联合流程端到端核对；真实外部模型质量/延迟/计费未验证（单独列明） |
 | §8.8 分析调度与覆盖率 | 1.3、2、4.2、5.2、6.2、7 | 触发方式、外发授权、预算并发、失败重试与当前版本覆盖率；阶段 1.3/2 记录；阶段 4.2 `phase4_2::scheduled_window_mid_switch_partial_coverage_costs_and_resume`、`provider_deployment_validation_and_locality_usage`；阶段 5.2 `transcription_failures_local_locality_coverage_and_usage`、`media_index` 检查点；阶段 6.1/6.2 Hub 调度与租户策略隔离；阶段 7 `visual_embedding`/`transcription`/语义批次、模型切换覆盖与本地/外部提供方计数 |
 | §9.1 会话候选集 | 4.1、7 | 所有权/限额/TTL/捕获/状态/预览写回：Core `phase4_1::candidate_sets_management_isolation_limits_and_expiry`、`candidate_set_resolution_preview_and_writeback`、`candidate_update_metadata_idempotency_and_prerequisite_order`、`candidate_update_metadata_respects_session_max_batch_size`；CLI `phase4_1::cli_capabilities_candidates_writeback_and_delete`；MCP `phase4_1::capabilities_candidate_lifecycle_candidate_refs_and_writeback`；阶段 7 `joint_workflow_*`（双会话不同顺序、捕获版本、人工写回、换版 `version_changed`、会话隔离与断线后状态）；设计 §9.1、[Core API §8.47–§8.48](../contracts/core-api.md) |
 | §9.2 参考帧相似检索（`find_similar`） | 4.1、5.2、6.1、7 | 参考资产/帧/候选项、过滤/同源/去重/粒度/预览/游标：Core `phase4_1::find_similar_visual_search_and_no_index_errors`、`find_similar_reference_shape_errors_are_uniform`；CLI `phase4_1::cli_find_similar_errors_success_and_preview`；MCP `phase4_1::find_similar_validation_visual_provider_success_pagination_and_previews`；阶段 5.2 时间参考/帧命中（`phase5_2b`）；阶段 6.1 跨库读取；阶段 7 `visual_index_missing`→批量视觉向量→admin/AI 结果权限差异→换模型空间/回滚重建；设计 §9.2、[Core API §8.49](../contracts/core-api.md) |
@@ -215,14 +215,14 @@
 
 | 未验证项 | 状态 | 说明与记录位置 |
 |---|---|---|
-| Windows 原生构建与运行 | 未验证 | 本地仅 Linux 7.3.9 x86_64；CI 矩阵配置存在但未实跑；见[阶段 7 记录](#阶段-7-联合验收记录2026-12-24)与[发布记录](../release/v1.md) |
+| Windows 原生构建与运行 | 未验证 | 本地仅 Linux 7.3.9 x86_64；CI 矩阵配置存在但未实跑；见[阶段 7 记录](#阶段-7-联合验收记录2026-12-24) |
 | Arch 实机 makepkg/pacman 安装 | 未验证 | 打包脚本与 PKGBUILD 存在；未在 Arch 实机/实装验证完整版 |
 | GitHub Actions 实跑 | 未验证 | `.github/workflows/ci.yml` 配置存在；本记录不代表 CI 结果 |
 | 真实外部模型质量/计费 | 未验证 | 阶段 4.2/5.2/6.3/7 使用本地确定性 HTTP provider stub；未调用真实外部模型供应商，未评估真实质量、延迟与计费 |
 | 真实专用 3D/Spine/Live2D 运行时加载 | 未验证 | 仅内置确定性渲染器与包内文件角色/路径/哈希复验；未在游戏引擎或专用运行时加载导出包；模型视觉向量/跨模态重排未单独实现 |
 | 真实跨主机/TLS 终止代理 | 未验证 | 仅环回 TCP 与显式非环回开关测试；Core 不内置 TLS，跨主机需外部受保护传输，未实测真实跨主机网络/TLS 代理 |
 | 发布版桌面二进制与原生 GUI 手工点击走查 | 未验证 | 前端 157 项与构建、桌面 Rust 48 项与桥接测试通过；未在真实图形桌面点击走查完整版五视图/多库/合并面板，未验证发布版桌面二进制 |
-| 完整版 release profile 发布工件重建 | 未执行 | 阶段 4.1–7 后未重建 `tar.gz`/`zip`/Arch 工件；`docs/release/v1.md` 保留 v1/0.1.x/0.2.0 当时发布事实 |
+| 完整版 release profile 发布工件重建 | 未执行 | 阶段 4.1–7 后未重建 `tar.gz`/`zip`/Arch 工件 |
 | 其他媒体/性能边界 | 未验证 | 真实内嵌字幕容器、旋转/SAR 容器样本、VFR 真实容器链路、不同模型空间跨库召回质量、大规模并发事件长轮询/快照/多库性能基准未单独验证；阶段 6.1/6.2/6.3 记录已有标注 |
 
 2026-12-20 本地验收范围与结果见[阶段 3.2 实测验收记录](#阶段-32-实测验收记录)与[阶段 3.3 实测验收记录](#阶段-33-实测验收记录)；2026-12-24 完整版本地自动验收范围与结果见[阶段 7 联合验收记录](#阶段-7-联合验收记录2026-12-24)。GitHub Actions、Windows 原生、Arch 容器/实机、真实外部模型、专用运行时、真实跨主机/TLS 与原生 GUI 点击仍未验证，相关单元格不以本地结果代替。
@@ -253,7 +253,7 @@
 | `cargo test --workspace --locked` | 186 项通过，失败与忽略均为 0。Core 154 项，其中 `analysis` 37 项、`hybrid_search` 17 项。API 13 项、CLI 5 项、MCP 14 项 |
 | `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo clippy --target x86_64-pc-windows-gnu -p shiori-api -p shiori-core -p shiori-cli -p shiori-mcp --all-targets --locked -- -D warnings` | 四个非桌面 crate 的 Windows GNU 目标静态检查通过 |
 | `SHIORI_EVAL_VERBOSE=1 cargo test -p shiori-core --test hybrid_search retrieval_evaluation_baseline_vs_hybrid --locked -- --nocapture` | 独立运行 4 次，五轮对照和新鲜度检查均通过。混合检索已知项 Top-5 为 5/5，探索式为 2/2，无解正确 1/1 |
-| MCP 选材 | 冻结集与独立菱形动画各调用 `search_assets` 两次，2/2 选中当前目标版本和峰值帧。见[逐次调用和复现条件](../reports/v1-retrieval-eval.md#通过-mcp-选材) |
+| MCP 选材 | 冻结集与独立菱形动画各调用 `search_assets` 两次，2/2 选中当前目标版本和峰值帧。阶段 1.3 评估测试覆盖逐次调用与复现条件 |
 
 CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，每次 1 分。先导入一条两帧序列，按 `--asset-class frame_sequence` 手动预演并提交语义分析，预计和实际各 1 次。启用文本向量自动策略后再导入一张静态图，新增 1 次调用。视觉向量处于 03:00–04:00 窗口时调用数为 0，切至 01:00–03:00 后补算 3 帧。`analysis usage` 的 5 条成功记录合计 5 分，预留余额为 0。`analysis coverage` 显示语义、文本、视觉覆盖分别为 1、1、2 份资产。
 
@@ -282,7 +282,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 | `cargo clippy -p shiori-cli -p shiori-api --all-targets --locked -- -D warnings` | 通过（exit 0） |
 | `cargo test --workspace --locked` | 181 passed，0 failed，0 ignored，耗时 48s |
 | `cargo test -p shiori-cli --locked` | 5 passed，0 failed；新增文本输出断言覆盖会话、导入计划与预览枚举/背景的 snake_case 稳定名称 |
-| `SHIORI_EVAL_VERBOSE=1 cargo test -p shiori-core --test hybrid_search retrieval_evaluation_baseline_vs_hybrid --locked -- --nocapture` | 1 passed，0 failed，测试耗时 5.61s；稳定指标与评估报告一致（见下） |
+| `SHIORI_EVAL_VERBOSE=1 cargo test -p shiori-core --test hybrid_search retrieval_evaluation_baseline_vs_hybrid --locked -- --nocapture` | 1 passed，0 failed，测试耗时 5.61s；稳定指标与阶段 1.3 评估记录一致（见下） |
 | `pnpm --dir apps/desktop build` | 通过（`vue-tsc --noEmit` 与 Vite 构建成功） |
 | `pnpm --dir apps/desktop tauri build --debug --no-bundle` | 通过，产出 `target/debug/shiori-desktop` |
 | `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo clippy -p shiori-core -p shiori-cli -p shiori-mcp -p shiori-api --all-targets --target x86_64-pc-windows-gnu --locked -- -D warnings` | 通过（exit 0）：四个非桌面 crate 的 Windows GNU 目标静态 Clippy 通过 |
@@ -299,7 +299,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 | 1.3b 分析调度、预算、覆盖率与恢复 | [`crates/shiori-core/tests/analysis.rs`](../../crates/shiori-core/tests/analysis.rs)（37 项）、[`crates/shiori-cli/tests/analysis.rs`](../../crates/shiori-cli/tests/analysis.rs)（2 项）；Core API 契约 v0.17 §7.6、§8.20–§8.23 | 覆盖按类型和选中资产预演、三种调度策略、预算与全局并发预留结算、重启恢复、失败重试、provider 切换、任务终态、恶意 HTTP 降级（`malicious_provider_http_responses_degrade_search_without_panic`）与启动恢复先于接收请求（`startup_recovery_completes_before_accepting_requests`）；CLI 文本输出覆盖语义部分覆盖 |
 | 1.3b 索引消费暂停与分析派发解耦 | `admin.maintenance.pause_index`/`resume_index`、CLI `shiori maintenance pause-index`/`resume-index`；`crates/shiori-core/tests/analysis.rs::pause_index_keeps_analysis_running_and_defers_index_rebuild`、`auto_queued_units_follow_switched_scheduled_policy`、`scheduled_queued_units_follow_switched_auto_policy`；CLI 分析测试中的维护命令调用；Core API 契约 v0.17 §8.6/§7.6 | 仅暂停 outbox/索引/预览派生消费，分析派发与读时查询向量继续；`server.info.derived_paused` 仍只反映完整派生暂停，搜索结果卡 `processing.derived_paused` 反映合并暂停状态 |
 | 1.3c 查询理解、多序列视觉、低置信度与帧级结果 | [`crates/shiori-core/tests/search_1_3c_regression.rs`](../../crates/shiori-core/tests/search_1_3c_regression.rs)（7 项）、`hybrid_search.rs` 回归用例、[`crates/shiori-core/tests/search.rs`](../../crates/shiori-core/tests/search.rs) | 7 项 1.3c 回归覆盖 tag 语法遮蔽、尺寸短语与 ASCII 关键词最长匹配/词边界、源图与单元格尺寸短语任意顺序、`once` 短语遮蔽、低置信度建议保留硬约束、多序列视觉候选仅限匹配序列帧；另覆盖单字中文/软意图、游标先于付费查询向量校验、帧级视觉 Top-K 截断、维度不匹配说明、语义/别名漂移重建、预览模式编号一致、帧级结果排除确认空帧 |
-| 1.3c 五轮评估与新鲜度验收 | [混合检索报告](../reports/v1-retrieval-eval.md)、`hybrid_search.rs::retrieval_evaluation_baseline_vs_hybrid`、`hybrid_preview_modes_share_card_order_and_numbering` | 词法基线 Top-5 为 8/13，加入图文向量后为 13/13，Recall@5 为 1.000，MRR 为 1.000，nDCG@5 为 0.988。硬约束违反与泄露均为 0。五轮查询向量 91 次，含新鲜度共 99 次，另有多模态重排 11 次。暂停索引期间验证换版、回收站、会话变化、历史版本与预览，恢复后检查索引代次与 outbox |
+| 1.3c 五轮评估与新鲜度验收 | `hybrid_search.rs::retrieval_evaluation_baseline_vs_hybrid`、`hybrid_preview_modes_share_card_order_and_numbering` | 词法基线 Top-5 为 8/13，加入图文向量后为 13/13，Recall@5 为 1.000，MRR 为 1.000，nDCG@5 为 0.988。硬约束违反与泄露均为 0。五轮查询向量 91 次，含新鲜度共 99 次，另有多模态重排 11 次。暂停索引期间验证换版、回收站、会话变化、历史版本与预览，恢复后检查索引代次与 outbox |
 | 画面文字 OCR 任务与 schema v10 | `crates/shiori-core/tests/analysis.rs` 的 5 项 OCR 测试；[`crates/shiori-core/tests/storage.rs`](../../crates/shiori-core/tests/storage.rs) 的 3 项 v9→v10 迁移测试；Core API 契约 v0.17 §7.6/§8.20/§8.23 | OCR 任务协议/存储/覆盖率、响应校验与不可信文本、预算用量审计与出域日志、文本向量输入与视觉向量复用、词法索引范围/版本/回收站/会话均通过；迁移保留既有行、失败回滚并保留备份、迁移后重建搜索文档 |
 | 长序列语义分段与部分覆盖 | [`crates/shiori-core/tests/semantic_long.rs`](../../crates/shiori-core/tests/semantic_long.rs)（2 项）、`crates/shiori-cli/tests/analysis.rs::cli_semantic_partial_coverage_text_output`；Core API 契约 v0.17 §7.6/§8.14/§8.23 | 验证代表帧优先分段、跨预算/重启复用已完成分段、分段输入摘要与响应 `frames_seen` 校验、部分覆盖聚合建议、`semantic_partial_sequences`/`semantic_partial` 与 CLI 文本输出；schema 仍为 v10（复用既有分析列） |
 | 契约与文档同步 | Core API v0.17（schema v10）、MCP v0.12、设计书 v0.11、实现计划 v0.10、本记录 v0.6、检索报告 v0.2 | Core API §8.14、§8.20、§8.22–§8.24 记录检索与分析行为，MCP §3.1 的 `search_assets` 返回编号和命中证据 |
@@ -311,7 +311,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 | 1.3c 查询解析边界（约束短语与标签遮蔽、最长匹配、ASCII 词边界、单次播放短语、尺寸顺序） | `search_1_3c_regression.rs` 的 `tag_syntax_is_masked_before_constraint_parsing`、`dimension_phrases_use_longest_char_masked_keywords`、`combined_source_and_cell_dimensions_parse_in_any_order`、`ascii_constraint_keywords_require_word_boundaries_and_longest_match`、`once_play_phrase_is_masked_with_longest_match` |
 | 1.3c 低置信度建议与硬约束保持 | `search_1_3c_regression.rs::low_confidence_suggestions_are_evidence_based_and_keep_hard_constraints`、`hybrid_search.rs::hybrid_no_result_suggestions_and_explicit_override_echo`、`single_cjk_query_soft_intent_and_structured_guard` |
 | 1.3c 多序列视觉路径隔离与帧级边界 | `search_1_3c_regression.rs::visual_route_is_restricted_to_matched_sequence_frames`、`hybrid_search.rs::frame_level_visual_route_truncates_strictly_to_top_k`、`search.rs::frame_level_search_excludes_confirmed_empty_slots` |
-| 1.3a 基线摘要、夹具冻结与三处交叉校验 | `eval_queries.json` version 1 冻结摘要；`hybrid_search.rs::retrieval_evaluation_baseline_vs_hybrid`；评估报告“冻结样本与夹具校验”与“实测环境与适用范围” |
+| 1.3a 基线摘要、夹具冻结与三处交叉校验 | `eval_queries.json` version 1 冻结摘要；`hybrid_search.rs::retrieval_evaluation_baseline_vs_hybrid`（冻结样本、夹具交叉校验与实测环境见测试断言与阶段 1.3 记录） |
 | 1.3b 索引消费暂停解耦、时间窗策略切换、启动恢复与 HTTP 防护 | `analysis.rs::pause_index_keeps_analysis_running_and_defers_index_rebuild`、`auto_queued_units_follow_switched_scheduled_policy`、`scheduled_queued_units_follow_switched_auto_policy`、`startup_recovery_completes_before_accepting_requests`、`malicious_provider_http_responses_degrade_search_without_panic`；CLI 分析测试与 Core API v0.13 变更记录 |
 | OCR 协议、词法定位、覆盖率与迁移 | `analysis.rs::ocr_batch_protocol_storage_and_coverage`、`ocr_response_validation_retry_and_untrusted_text`、`ocr_budget_usage_audit_and_outbound_log`、`ocr_text_embedding_input_and_visual_vector_reuse`、`ocr_lexical_search_index_scope_versions_trash_and_sessions`；`storage.rs` 的 `schema_v9_ocr_policies_migrate_to_v10_preserving_rows_and_backup`、`failed_schema_v9_to_v10_migration_rolls_back_and_keeps_backup`、`schema_v9_to_v10_migration_marks_search_rebuild_before_worker_runs` |
 | 长序列语义分段与部分覆盖 | `semantic_long.rs::long_sequence_semantic_segments_budget_restart_and_search`、`semantic_frames_seen_validation_and_partial_coverage`；`shiori-cli/tests/analysis.rs::cli_semantic_partial_coverage_text_output`；Core API v0.15 变更记录 |
@@ -319,7 +319,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 | 完整主文件名查找 | `hybrid_search.rs::full_filename_lookup_preserves_spelling_filters_and_budget` 验证原始拼写、大小写、下划线与连字符、名称中的约束词、显式过滤、帧级结果、分页和调用量 |
 | 序列方向、预览编号、分段峰值与 OCR 证据 | `frame_modes.rs::same_frame_map_sequences_reverse_and_interleaved_are_independent` 验证倒序 `f06` 对应预览第 1 帧。`semantic_long.rs` 验证 256 帧序列中的 `f128`。`analysis.rs::ocr_lexical_search_index_scope_versions_trash_and_sessions` 核对帧级文字证据 |
 | 检索期间的撤销和删除、视觉去重、多模态重排 | `hybrid_search.rs` 中的 `search_rechecks_session_and_catalog_after_query_embedding`、`visual_duplicates_collapse_before_paging_and_preserve_playback_variants` 和 `multimodal_rerank_checks_shortlist_budget_and_output` |
-| 评估报告五轮指标与新鲜度 | `docs/reports/v1-retrieval-eval.md`；`hybrid_search.rs::retrieval_evaluation_baseline_vs_hybrid` 与 `hybrid_preview_modes_share_card_order_and_numbering` |
+| 五轮评估指标与新鲜度 | `hybrid_search.rs::retrieval_evaluation_baseline_vs_hybrid` 与 `hybrid_preview_modes_share_card_order_and_numbering` |
 | CLI 文本输出枚举稳定名称 | `crates/shiori-cli/src/main.rs` 的本地 snake_case 映射；`lifecycle.rs::cli_lifecycle_detach_status_sessions_and_restart`、`import_preview.rs::cli_import_plan_preview_commit_job_e2e`、`analysis.rs` 与 `search.rs` 文本输出断言。会话 tier/status、导入计划 `BatchStatus`/asset_class/预览 kind、预览清单 kind/background 及搜索/分析/任务枚举文本均输出稳定 snake_case（如 `read_only`、`active`、`frame_sequence`、`contact_sheet`、`slot_overlay`、`checkerboard`），不再使用 `Debug` 名称；JSON 输出与字段名不变 |
 
 ### 实测范围与待验证项
@@ -415,7 +415,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 
 ## 阶段 3.2 实测验收记录
 
-2026-12-20 在 `feat/v1-standalone` 分支（HEAD `a27acb4`，工作区仅验收文档更新）完成本地最终验收。使用真实临时库、独立 Core/CLI、stdio 与回环 HTTP MCP、桌面构建与本地回环确定性测试 provider；库格式 schema v14。环境：Linux 7.3.9-1-cachyos x86_64（CachyOS，12 逻辑 CPU，约 13 GiB 内存）；`rustc 1.99.1`、`cargo 1.99.1`、Node.js v24.22.3、pnpm 12.29.0。契约：[Core API v0.23](../contracts/core-api.md)、[MCP v0.17](../contracts/mcp.md)、[设计书 v0.15](../DESIGN.md)、[实现与交付计划 v0.17](../IMPLEMENTATION.md)；发布实测与归档见[发布记录](../release/v1.md)。
+2026-12-20 在 `feat/v1-standalone` 分支（HEAD `a27acb4`，工作区仅验收文档更新）完成本地最终验收。使用真实临时库、独立 Core/CLI、stdio 与回环 HTTP MCP、桌面构建与本地回环确定性测试 provider；库格式 schema v14。环境：Linux 7.3.9-1-cachyos x86_64（CachyOS，12 逻辑 CPU，约 13 GiB 内存）；`rustc 1.99.1`、`cargo 1.99.1`、Node.js v24.22.3、pnpm 12.29.0。契约：[Core API v0.23](../contracts/core-api.md)、[MCP v0.17](../contracts/mcp.md)、[设计书 v0.15](../DESIGN.md)、[实现与交付计划 v0.17](../IMPLEMENTATION.md)。
 
 | 命令或任务 | 实测结果 |
 |---|---|
@@ -460,7 +460,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 
 ## 阶段 3.3 实测验收记录
 
-2026-12-20 在 `feat/v1-standalone` 分支（HEAD `a27acb4`，工作区仅验收文档更新）完成本地发布脚本与 Linux 工件验收。环境：Linux 7.3.9-1-cachyos x86_64（CachyOS）；`rustc 1.99.1`、`cargo 1.99.1`、Node.js v24.22.3、pnpm 12.29.0。契约：[MCP v0.17](../contracts/mcp.md)、[Core API v0.23](../contracts/core-api.md)；脚本与文档：[`scripts/check-versions.mjs`](../../scripts/check-versions.mjs)、[`scripts/package-release.mjs`](../../scripts/package-release.mjs)、[`scripts/release-smoke.mjs`](../../scripts/release-smoke.mjs)、[`packaging/release/INSTALL.md`](../../packaging/release/INSTALL.md)、[`docs/release/v1.md`](../release/v1.md)；自动测试：[`crates/shiori-mcp/tests/http_transport.rs`](../../crates/shiori-mcp/tests/http_transport.rs)。
+2026-12-20 在 `feat/v1-standalone` 分支（HEAD `a27acb4`，工作区仅验收文档更新）完成本地发布脚本与 Linux 工件验收。环境：Linux 7.3.9-1-cachyos x86_64（CachyOS）；`rustc 1.99.1`、`cargo 1.99.1`、Node.js v24.22.3、pnpm 12.29.0。契约：[MCP v0.17](../contracts/mcp.md)、[Core API v0.23](../contracts/core-api.md)；脚本与文档：[`scripts/check-versions.mjs`](../../scripts/check-versions.mjs)、[`scripts/package-release.mjs`](../../scripts/package-release.mjs)、[`scripts/release-smoke.mjs`](../../scripts/release-smoke.mjs)、[`packaging/release/INSTALL.md`](../../packaging/release/INSTALL.md)；自动测试：[`crates/shiori-mcp/tests/http_transport.rs`](../../crates/shiori-mcp/tests/http_transport.rs)。
 
 | 命令或任务 | 实测结果 |
 |---|---|
@@ -480,13 +480,13 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 |---|---|---|
 | MCP 回环 HTTP 传输与校验 | `crates/shiori-mcp/src/http.rs`、`crates/shiori-mcp/src/main.rs`；`crates/shiori-mcp/tests/http_transport.rs`（9 项：`http_startup_config_ready_file_shutdown_and_ipv6`、`http_request_validation_host_origin_auth_media_and_limits`、`http_jsonrpc_batch_errors_and_core_rate_limit_stay_200`、`http_sse_notifications_batch_order_and_accept_negotiation`、`http_and_stdio_20_tool_matrix_permissions_idempotency_revocation`（阶段 4.3 前为 19 工具矩阵名）、`http_search_pagination_missing_fields_errors_and_stale_version`、`http_resources_content_preview_errors_and_revocation`、`http_resources_content_too_large_and_ranged_content_read`、`http_shared_server_state_restart_and_concurrent_requests`）；本地 `mcp_http_matrix.py` → `ALL_MCP_HTTP_OK` | MCP v0.17 §1.2–1.4、§8；实现计划 v0.17 §1 |
 | 15 工具双传输与权限/审批矩阵 | `http_transport.rs` 9 项；`crates/shiori-mcp/tests/export_tools.rs`、`approval_tools.rs`、`stdio.rs`、`tools.rs`、`content_tools.rs`（8 项）、`metadata_tools.rs`（5 项）；`crates/shiori-mcp/src/schema.rs`（6/8/15）；本地 `mcp_http_matrix.py`（三档 6/8/15、通知、HTTP batch/SSE/撤销、stdio 撤销） | MCP v0.17 §2.2–2.3、§3.1–3.15、§7–8；`scripts/check-versions.mjs` 工具面校验 |
-| 版本对齐、发布打包与干净安装冒烟 | `scripts/check-versions.mjs`（37 项通过）；`scripts/package-release.mjs`（Linux tar.gz/Windows zip 打包、`--verify`、`--extract-dir`、失败场景按预期拒绝）；`scripts/release-smoke.mjs`（Linux 解压目录首搜、`asset get`、stdio 6 工具、HTTP Host 403/initialize/tools/list/search_assets 通过）；`scripts/package-arch.mjs`；`.github/workflows/ci.yml`（静态一致，未执行） | 实现计划 v0.17 §1、§1.3；`packaging/release/INSTALL.md`；`docs/release/v1.md` |
-| 桌面构建与白名单 | `apps/desktop/src/core/methods.test.ts`（白名单与 Rust 桥接一致）、`approval.test.ts`、`delivery.test.ts`、`lifecycle.test.ts`、`transport.test.ts` 等 87 项前端测试；`apps/desktop/src-tauri/src/lib.rs` 8 项 Rust 测试；`pnpm --dir apps/desktop build` 与 `tauri build --debug --no-bundle` 通过 | 实现计划 v0.17 §1.3；`docs/release/v1.md` §3 |
+| 版本对齐、发布打包与干净安装冒烟 | `scripts/check-versions.mjs`（37 项通过）；`scripts/package-release.mjs`（Linux tar.gz/Windows zip 打包、`--verify`、`--extract-dir`、失败场景按预期拒绝）；`scripts/release-smoke.mjs`（Linux 解压目录首搜、`asset get`、stdio 6 工具、HTTP Host 403/initialize/tools/list/search_assets 通过）；`scripts/package-arch.mjs`；`.github/workflows/ci.yml`（静态一致，未执行） | 实现计划 v0.17 §1、§1.3；`packaging/release/INSTALL.md` |
+| 桌面构建与白名单 | `apps/desktop/src/core/methods.test.ts`（白名单与 Rust 桥接一致）、`approval.test.ts`、`delivery.test.ts`、`lifecycle.test.ts`、`transport.test.ts` 等 87 项前端测试；`apps/desktop/src-tauri/src/lib.rs` 8 项 Rust 测试；`pnpm --dir apps/desktop build` 与 `tauri build --debug --no-bundle` 通过 | 实现计划 v0.17 §1.3 |
 
 ### 实测范围与待验证项
 
 - **未执行项**：GitHub Actions 的 Linux/Windows 原生构建、`release`/`release-smoke` 工件打包与上传、CI 日志与运行链接未生成（本轮只在本地验证脚本并静态核对 workflow）；Windows 原生构建/运行与 `release-smoke --platform windows` 未执行；Arch 容器（`archlinux:base-devel`）的 `makepkg`/`pacman -U`/`/usr/bin` 冒烟未执行；发布版 `shiori-desktop`（`tauri build --no-bundle`）未构建，本地 Linux 归档使用 `target/debug/shiori-desktop`。
-- **本地已验证**：Linux 上的 37 项版本检查、4 个脚本语法、Linux 归档与校验清单、Windows zip 打包器/清单、解压目录完整 HTTP 首搜冒烟、失败场景拒绝，以及阶段 3.2 列出的 307 项 workspace + 87 项前端 + 8 项桌面 Rust 与 4 个端到端脚本；归档哈希与大小记录在 [`docs/release/v1.md`](../release/v1.md)。
+- **本地已验证**：Linux 上的 37 项版本检查、4 个脚本语法、Linux 归档与校验清单、Windows zip 打包器/清单、解压目录完整 HTTP 首搜冒烟、失败场景拒绝，以及阶段 3.2 列出的 307 项 workspace + 87 项前端 + 8 项桌面 Rust 与 4 个端到端脚本。
 - **不得外推**：本地 Linux 平台与实际执行的脚本结果不代表 Windows 原生、Arch 实机、CI runner、原生 GUI 点击或真实外部模型的验证结论。
 
 ## 0.1.1 会话自助与桌面布局复验（2026-12-21）
@@ -584,7 +584,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
   - 新增 `shiori analysis index compare --task-kind KIND (--provider-ids ID,ID | --from SELECTOR --to SELECTOR) --samples <JSON_OR_FILE> [--limit N] [--json]`：`SELECTOR` 支持 `provider:<id>`、`generation:<N>`、`head:active|previous` 或 JSON/文件形式的 `AnalysisCompareSelector`；样本文件为数组或 `{samples:[...]}`；文本输出两空间、样本哈希、两侧指标、差值与说明；错误保持非零退出与稳定原因。
 - **MCP**：本轮不改工具面与 schema（仍 19 个工具、档位 11/13/19）；`docs/contracts/mcp.md` v0.23 仅维持对 Core API v0.32 与设计书 v0.21/实现计划 v0.23 的引用一致，`check-versions` 通过。
 - **桌面端**：本轮未同步 `admin.analysis.*` 新方法到桌面桥接白名单或界面（按任务以 CLI/Core 验收为准，不做大 UI）；未来模型切换界面接入时再扩展 `apps/desktop/src/core/methods.ts`、`src-tauri/src/lib.rs` 与 `api.ts`。
-- **文档与验收**：新增 `crates/shiori-cli/tests/phase4_2.rs`；更新本记录、`docs/IMPLEMENTATION.md`（v0.23 同版本补充）、`AGENTS.md` 与 `README.md` 的阶段 4.2 状态；`scripts/check-versions.mjs`、`packaging/release/INSTALL.md`、`docs/release/v1.md` 的工具面/版本语义不变。
+- **文档与验收**：新增 `crates/shiori-cli/tests/phase4_2.rs`；更新本记录、`docs/IMPLEMENTATION.md`（v0.23 同版本补充）、`AGENTS.md` 与 `README.md` 的阶段 4.2 状态；`scripts/check-versions.mjs`、`packaging/release/INSTALL.md` 的工具面/版本语义不变。
 
 ### 关键测试证据
 
@@ -630,7 +630,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 
 - 本地复现命令：`cargo test -p shiori-core --test phase4_2 --locked`、`cargo test -p shiori-cli --test phase4_2 --locked`、`cargo test --workspace --locked`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`node scripts/check-versions.mjs --json`。CLI 典型流程：`shiori analysis provider set ... --deployment local --json` → `shiori analysis capabilities --json` → `shiori analysis switch preview/submit --targets <file>` → `shiori analysis switch activate --task-kind text_embedding --provider-id <id> --expected-generation N --json` → `shiori analysis index status --task-kind text_embedding --json` → `shiori analysis index compare --task-kind text_embedding --provider-ids a,b --samples <file> --json` → `shiori analysis switch rollback ...`.
 - 已验证：本地/外部/混合部署校验与局部性、策略与显式索引头解析、切换预演/固定目标批次/激活/回滚（含首次回退策略与两代交换）、两代覆盖/费用/外部与本地调用、取消（排队与执行中在途结果保留）、冻结样本比较及计费/不切头、CLI 幂等与稳定错误退出；测试均使用本地 HTTP 桩，不触达真实外部模型。
-- 未验证：真实外部模型供应商/本地模型运行时，Windows 原生运行与构建、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制与真实桌面 GUI 交互仍沿用既有未验证项（见[发布记录](../release/v1.md)）；本轮未改桌面端桥接与 UI，也未新增桌面手工走查或模型切换界面验收。
+- 未验证：真实外部模型供应商/本地模型运行时，Windows 原生运行与构建、Arch 实机安装、GitHub Actions 实跑、发布版桌面二进制与真实桌面 GUI 交互仍沿用既有未验证项；本轮未改桌面端桥接与 UI，也未新增桌面手工走查或模型切换界面验收。
 
 ## 阶段 4.3 实测验收记录（2026-12-23）
 
@@ -1099,7 +1099,7 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 | 格式族 D（SVG/HTML/PDF/压缩包与安全预算） | 阶段 5.1 `phase5_1::pdf_zip_opaque_formats_limits_and_tool_missing`、`zip_rejects_unsafe_entries_and_cleans_staged_archive`、`content_budgets_reject_incrementally`，CLI `phase5_1::cli_content_tool_missing_degrades_pdf_import_and_inspect`，见[阶段 5.1 记录](#阶段-51-实测验收记录2026-12-23) |
 | 时间媒体族（视频/音频容器） | 阶段 5.2 记录（合成火花视频、字幕/转写/OCR/相似检索、试听、媒体索引检查点与降级），见[阶段 5.2 记录](#阶段-52-实测验收记录2026-12-24)；阶段 7 合成 MKV 两段音频/对白定位与恢复后重定位 |
 | 模型/骨骼动画族（3D/Spine/Live2D） | 阶段 5.3 记录（glTF/GLB/OBJ、Spine 3.8/4.x、Live2D model3、内置渲染器与 `shiori-texture-thumb` 降级、导出复验），见[阶段 5.3 记录](#阶段-53-实测验收记录2026-12-24)；阶段 7 Spine/glTF 导入/检索/预览/跨库移动/源包导出 |
-| 检索评估与发布记录 | [v1 检索评估报告](../reports/v1-retrieval-eval.md)；[v1 发布记录](../release/v1.md)（历史发布事实）；[安装说明](../../packaging/release/INSTALL.md) |
+| 检索评估与安装 | 检索评估测试位于 `crates/shiori-core/tests/hybrid_search.rs`；[安装说明](../../packaging/release/INSTALL.md) |
 
 ### 未验证项
 
@@ -1239,7 +1239,7 @@ node scripts/package-release.mjs --verify <归档或含唯一归档的目录> --
 node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --output smoke-linux-x64.json
 ```
 
-2026-12-20 本地 Linux 验收已执行上述构建/测试/版本检查与 Linux 归档校验冒烟，结果见[阶段 3.2 实测验收记录](#阶段-32-实测验收记录)、[阶段 3.3 实测验收记录](#阶段-33-实测验收记录)与[发布记录](../release/v1.md)；Windows 原生与 Arch 容器待 CI/实机补全。
+2026-12-20 本地 Linux 验收已执行上述构建/测试/版本检查与 Linux 归档校验冒烟，结果见[阶段 3.2 实测验收记录](#阶段-32-实测验收记录)、[阶段 3.3 实测验收记录](#阶段-33-实测验收记录)；Windows 原生与 Arch 容器待 CI/实机补全。
 
 2026-12-24 完整版本地 Linux 自动验收已执行上述测试/版本检查与阶段 7 联合流程（阶段 7 签收时 `cargo test --workspace --locked` 608 项、前端 157 项与构建、桌面 Rust 48 项、`check-versions` 38 项、`fmt`/`clippy`、`phase7` 5 项），结果见[阶段 7 联合验收记录](#阶段-7-联合验收记录2026-12-24)与[0.3.0 完整版复验记录](#030-完整版复验记录2026-12-24)（0.3.0 复验 610 项、Tauri debug 构建、Linux debug 工件打包校验与首搜冒烟通过）；完整版 release profile 发布工件尚未重建，Windows/Arch/CI 实跑与发布工件核对待发布时补全。
 
@@ -1255,7 +1255,7 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 
 | 设计条目或任务 | 发布版本与平台 | 输入样本与配置 | 复现命令或操作 | 预期与实测 | 结果与证据位置 |
 |---|---|---|---|---|---|
-| §5.5 导出、另存与交付记录 | 0.1.0 / Linux 本地（CachyOS） | 合成样本 A 等（`.scratch/final-acceptance/e2e-run/`）；临时输出根与库目录 | `delivery_e2e.py`：受控导出 8 文件清单、另存 8 帧新资产、审批与过期、备份恢复新库 | 预期原子发布/清单一致、派生清空可重建、旧会话需重签；实测通过（Windows/Arch 未复验） | `.scratch/final-acceptance/delivery_e2e.out`、[发布记录](../release/v1.md) |
+| §5.5 导出、另存与交付记录 | 0.1.0 / Linux 本地（CachyOS） | 合成样本 A 等（`.scratch/final-acceptance/e2e-run/`）；临时输出根与库目录 | `delivery_e2e.py`：受控导出 8 文件清单、另存 8 帧新资产、审批与过期、备份恢复新库 | 预期原子发布/清单一致、派生清空可重建、旧会话需重签；实测通过（Windows/Arch 未复验） | `.scratch/final-acceptance/delivery_e2e.out` |
 
 ## 变更记录
 

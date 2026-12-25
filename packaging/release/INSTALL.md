@@ -1,8 +1,8 @@
 # Shiori 0.3.0 预发布版安装与使用说明
 
-本文对应 Shiori 0.3.0 预发布版（0.3.0 测试版；完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已完成本地开发与自动验收，并完成 0.3.0 独立复验；2026-12-25 预发布补充导入帧结构检测/草稿预演优化与桌面素材库缩略图/详情弹窗播放改版，发布说明见 `docs/release/v0.3.0-pre.md`；完整版 release profile 工件尚未重建，应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI（内置多库协调器 `shiori-hub` 库），`shiori-mcp` 是独立 MCP 适配器（21 个工具、档位 13/15/21），`shiori-search` 是可选独立只读检索服务，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI、MCP 与只读检索服务不依赖 UI 运行。
+本文对应 Shiori 0.3.0 预发布版（0.3.0 测试版；完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已完成本地开发与自动验收，并完成 0.3.0 独立复验；2026-12-25 预发布补充导入帧结构检测/草稿预演优化与桌面素材库缩略图/详情弹窗播放改版；完整版 release profile 工件尚未重建，应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI（内置多库协调器 `shiori-hub` 库），`shiori-mcp` 是独立 MCP 适配器（21 个工具、档位 13/15/21），`shiori-search` 是可选独立只读检索服务，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI、MCP 与只读检索服务不依赖 UI 运行。
 
-> 平台验证状态以仓库 `docs/release/v1.md` 的发布记录为准；本文说明安装与操作方式，不替代发布验收记录。完整版各阶段本地 Linux 自动验收记录、未验证项与阶段 7 联合验收见 `docs/handbook/04-acceptance.md`。
+> 平台验证状态以仓库 `docs/handbook/04-acceptance.md` 的验收记录为准；本文说明安装与操作方式，不替代发布验收记录。
 
 ## 1. 发布工件
 
@@ -459,7 +459,7 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 - 独立只读检索服务 `shiori-search` 为可选部署（默认关闭），只计算词法候选并始终经 Core 复核；不可用/超时/截断/复核不一致时自动降级进程内词法检索。
 - 模型提供方当前通过 HTTP 接口接入；真实外部模型未在发布冒烟中验证，需按实际配置评估。
 - 桌面端使用系统 WebView（Linux WebKitGTK / Windows WebView2）；原生窗口行为、文件对话框、拖拽与浅色/深色等系统主题依赖平台组件，需在真实图形桌面会话中验证；浏览器联调环境不能使用本地素材库创建/打开与原生对话框。
-- Linux 与 Windows 原生构建/冒烟、Arch 包安装验证以 `docs/release/v1.md` 的实际发布记录和 CI 运行结果为准（2026-12-24 已记录 0.3.0 完整版本地 Linux 自动测试、debug 工件校验与首搜冒烟，2026-12-22 的 0.2.0 记录保留历史；原生对话框/拖拽/Tauri 窗口点击、Windows 原生、Arch 实装、CI 实跑与真实外部模型待验证）；本地开发环境验证不代表未执行平台的最终结果。
+- Linux 与 Windows 原生构建/冒烟、Arch 包安装验证以 `docs/handbook/04-acceptance.md` 的验收记录和 CI 运行结果为准（2026-12-24 已记录 0.3.0 完整版本地 Linux 自动测试、debug 工件校验与首搜冒烟；原生对话框/拖拽/Tauri 窗口点击、Windows 原生、Arch 实装、CI 实跑与真实外部模型待验证）；本地开发环境验证不代表未执行平台的最终结果。
 
 ## 9. 故障排查
 
