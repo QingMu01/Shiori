@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { defineAsyncComponent, ref } from "vue";
+import { defineAsyncComponent, ref, watch } from "vue";
 
 import StepIndicator from "../components/StepIndicator.vue";
 import ChooseFilesStep from "../components/import/ChooseFilesStep.vue";
@@ -8,10 +8,30 @@ import MetadataStep from "../components/import/MetadataStep.vue";
 import ResultStep from "../components/import/ResultStep.vue";
 import { WIZARD_STEPS } from "../components/import/importWizard.ts";
 import { useImportWizard } from "../components/import/useImportWizard.ts";
+import { importDrop, takeImportDropPaths } from "../stores/importDrop.ts";
+import { navigation } from "../stores/navigation.ts";
+import { notify } from "../stores/notice.ts";
 
 const wizard = useImportWizard();
 const ImportViewLegacy = defineAsyncComponent(() => import("./ImportViewLegacy.vue"));
 const advancedOpen = ref(false);
+
+watch(
+  () => [navigation.active, importDrop.pendingPaths.length] as const,
+  ([active, count]) => {
+    if (active !== "import" || count === 0) return;
+    if (wizard.uploading || wizard.committing) {
+      takeImportDropPaths();
+      notify({
+        kind: "warning",
+        title: "当前正在上传或提交导入",
+        detail: "请等待当前操作完成后再拖入新文件。",
+      });
+      return;
+    }
+    if (wizard.step !== 0) wizard.resetWizard({ cancelUpload: true });
+  },
+);
 
 function onAdvancedToggle(event: Event): void {
   const target = event.currentTarget as HTMLDetailsElement | null;
@@ -24,7 +44,10 @@ function resetImport(): void {
 </script>
 
 <template>
-  <div class="mx-auto flex min-w-0 max-w-6xl flex-col gap-4">
+  <div
+    class="mx-auto flex min-w-0 max-w-6xl flex-col gap-4"
+    :class="wizard.step === 1 ? 'h-full min-h-0' : ''"
+  >
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div>
         <h2 class="text-lg font-semibold">导入素材</h2>
@@ -43,8 +66,8 @@ function resetImport(): void {
       </button>
     </div>
 
-    <div class="card bg-base-100 shadow-sm">
-      <div class="card-body py-3">
+    <div class="card shrink-0 bg-base-100 shadow-sm">
+      <div class="card-body py-2">
         <StepIndicator :steps="WIZARD_STEPS" :current="wizard.step" />
       </div>
     </div>
@@ -54,7 +77,11 @@ function resetImport(): void {
     <MetadataStep v-else-if="wizard.step === 2" :wizard="wizard" />
     <ResultStep v-else :wizard="wizard" />
 
-    <details class="rounded-box border border-base-300 bg-base-100 shadow-sm" @toggle="onAdvancedToggle">
+    <details
+      v-if="wizard.step === 0"
+      class="rounded-box border border-base-300 bg-base-100 shadow-sm"
+      @toggle="onAdvancedToggle"
+    >
       <summary class="cursor-pointer px-4 py-3 text-sm font-medium">
         高级：从已登记的导入目录导入
       </summary>

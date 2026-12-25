@@ -26,6 +26,12 @@ const props = defineProps<{
   frameKey?: string | null;
   frameLabel?: string | number | null;
   playing?: boolean;
+  compact?: boolean;
+  /** Optional large-stage limits for the asset detail viewer. */
+  maxWidth?: number;
+  maxHeight?: number;
+  /** Render only the stage surface without title/caption chrome. */
+  bare?: boolean;
 }>();
 
 const canvas = ref<HTMLCanvasElement | null>(null);
@@ -33,6 +39,13 @@ const loaded = shallowRef<LoadedPreview | null>(null);
 const loading = ref(false);
 const error = ref<ApiError | null>(null);
 let generation = 0;
+
+const stageMaxWidth = computed(() =>
+  props.maxWidth ?? (props.compact ? 240 : STAGE_MAX_WIDTH),
+);
+const stageMaxHeight = computed(() =>
+  props.maxHeight ?? (props.compact ? 160 : STAGE_MAX_HEIGHT),
+);
 
 const resolved = computed(() =>
   resolveStageFrame(props.previews, props.position, props.frameKey),
@@ -54,8 +67,8 @@ const canvasStyle = computed(() => {
   if (!currentScene || !currentCrop) return {};
   const scale = stageDisplayScale(
     currentScene.preview.frames,
-    STAGE_MAX_WIDTH,
-    STAGE_MAX_HEIGHT,
+    stageMaxWidth.value,
+    stageMaxHeight.value,
   );
   const display = stageDisplaySize(currentCrop.source, scale);
   return {
@@ -151,7 +164,22 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="flex flex-col gap-2 rounded border border-base-300 p-2">
+  <div v-if="bare" class="flex w-full items-center justify-center">
+    <canvas
+      ref="canvas"
+      v-show="hasFrame"
+      class="[image-rendering:pixelated]"
+      :style="canvasStyle"
+      aria-label="当前播放帧"
+    ></canvas>
+    <span v-if="loading" class="loading loading-spinner loading-sm"></span>
+    <div v-else-if="error" class="w-full">
+      <ErrorNotice :error="error" compact />
+    </div>
+    <div v-else-if="!scene" class="text-xs text-base-content/50">当前序列没有可显示的帧</div>
+    <div v-else-if="!crop" class="text-xs text-base-content/50">当前帧缺少有效的预览矩形</div>
+  </div>
+  <div v-else class="flex flex-col gap-2 rounded border border-base-300 p-2">
     <div class="flex flex-wrap items-center gap-2 text-xs">
       <span class="font-medium">逐帧播放舞台</span>
       <span v-if="scene" class="text-base-content/60">
@@ -165,7 +193,10 @@ onBeforeUnmount(() => {
         {{ label(PREVIEW_KIND_LABELS, scene.preview.kind) }} · {{ label(BACKGROUND_LABELS, scene.preview.background) }}
       </span>
     </div>
-    <div class="relative flex h-64 w-full items-center justify-center overflow-hidden rounded border border-base-300 bg-base-200 p-2">
+    <div
+      class="relative flex w-full items-center justify-center overflow-hidden rounded border border-base-300 bg-base-200 p-2"
+      :class="compact ? 'h-44' : 'h-64'"
+    >
       <canvas
         ref="canvas"
         v-show="hasFrame"
@@ -180,7 +211,7 @@ onBeforeUnmount(() => {
       <div v-else-if="!scene" class="text-xs text-base-content/50">当前序列没有可显示的帧</div>
       <div v-else-if="!crop" class="text-xs text-base-content/50">当前帧缺少有效的预览矩形</div>
     </div>
-    <div class="text-[11px] text-base-content/60">
+    <div v-if="!compact" class="text-[11px] text-base-content/60">
       舞台按当前帧的 preview_rect 从草稿预览图裁切；旋转、裁边与多文件合成已由预览图完成，空帧只显示底色；缩放仅用于展示并保持比例。
     </div>
   </div>

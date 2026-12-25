@@ -18,6 +18,10 @@ use crate::frames;
 use crate::import::SourceContext;
 use crate::media;
 use crate::params;
+use crate::processor::{
+    LayoutParams, PREVIEW_MULTI_MAX_DIMENSION, PREVIEW_MULTI_MAX_PIXELS,
+    PREVIEW_SINGLE_MAX_DIMENSION, PREVIEW_SINGLE_MAX_PIXELS,
+};
 use crate::state::CoreState;
 use crate::time::{now_epoch, now_rfc3339};
 use crate::upload;
@@ -109,9 +113,9 @@ fn detect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result
         );
     }
     let decoded = media::DecodedSource {
-        sha256: source_sha,
+        sha256: source_sha.clone(),
         size_bytes: source_size,
-        pixels: media::decode_png_bytes(&source_bytes)?,
+        pixels: media::decode_png_bytes_cached(&source_sha, &source_bytes)?,
     };
     source_context.check_upload_content(
         &parsed.source,
@@ -132,7 +136,7 @@ fn detect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result
     {
         candidates.push(atlas);
     }
-    let detected = detect_alpha_candidates(&decoded, &[primary_info]);
+    let detected = detect_regular_grid_candidates(&decoded, &[primary_info]);
     candidates.extend(detected);
     candidates.push(single_candidate(&primary_info));
 
@@ -755,691 +759,781 @@ fn parse_atlas_value(value: &Value) -> Option<(FrameStructureSpec, Vec<ImportWar
 }
 
 // ---------------------------------------------------------------------------
-// Alpha projection detection
+// Regular-grid detection
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-struct AxisCandidate {
-    pitch: u32,
-    cell: u32,
-    gap: u32,
-    score: f64,
-    periodic: bool,
-    regular_gap: bool,
+const DETECT_SMALL_MAX_DIM: usize = 384;
+const DETECT_CELL_SIZE: usize = 12;
+const DETECT_CELL_PIXELS: usize = DETECT_CELL_SIZE * DETECT_CELL_SIZE;
+const DETECT_MIN_CELL_PX: u32 = 16;
+const DETECT_MAX_DIVISIONS: u32 = 64;
+const DETECT_MAX_SLOTS: u64 = 4096;
+const DETECT_MAX_CANDIDATES: usize = 5;
+const DETECT_ACTIVE_MIN: f64 = 0.70;
+const DETECT_COHERENCE_MIN: f64 = 0.25;
+const DETECT_FALLBACK_COHERENCE_MIN: f64 = 0.50;
+const DETECT_FALLBACK_IMPROVEMENT: f64 = 0.15;
+const SEAM_ENERGY_LIMIT: f64 = 0.08;
+const SEAM_VALLEY_ENERGY_LIMIT: f64 = 0.32;
+const SEAM_JUMP_LIMIT: f64 = 8.0;
+
+fn preview_layout_fits(
+    frame_count: u64,
+    columns: u64,
+    cell_w: u64,
+    cell_h: u64,
+    layout: LayoutParams,
+) -> bool {
+    if frame_count == 0 || columns == 0 || cell_w == 0 || cell_h == 0 {
+        return false;
+    }
+    let (max_dimension, max_pixels) = if frame_count > 1 {
+        (PREVIEW_MULTI_MAX_DIMENSION as u64, PREVIEW_MULTI_MAX_PIXELS)
+    } else {
+        (
+            PREVIEW_SINGLE_MAX_DIMENSION as u64,
+            PREVIEW_SINGLE_MAX_PIXELS,
+        )
+    };
+    let rows = frame_count.div_ceil(columns);
+    let margin = layout.margin as u64;
+    let gap = layout.gap as u64;
+    let label = layout.label_height as u64;
+    let width = 2 * margin + columns * cell_w + (columns - 1) * gap;
+    let height = 2 * margin + rows * (label + cell_h) + (rows - 1) * gap;
+    width <= max_dimension && height <= max_dimension && width.saturating_mul(height) <= max_pixels
 }
 
-fn pearson_correlation(a: &[f64], b: &[f64]) -> Option<f64> {
-    if a.len() != b.len() || a.len() < 2 {
-        return None;
+/// A candidate is usable as long as a slot-overlay layout fits for some
+/// preview column count (1..=16 or the grid's own columns); filmstrip growth
+/// is handled at preview build.
+fn preview_layout_fits_any_columns(
+    frame_count: u64,
+    cell_w: u64,
+    cell_h: u64,
+    layout: LayoutParams,
+    own_columns: u64,
+) -> bool {
+    own_columns > 0
+        && own_columns <= 16
+        && preview_layout_fits(frame_count, own_columns, cell_w, cell_h, layout)
+        || (1..=16).any(|columns| preview_layout_fits(frame_count, columns, cell_w, cell_h, layout))
+        || (own_columns > 16
+            && preview_layout_fits(frame_count, own_columns, cell_w, cell_h, layout))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForegroundSource {
+    Alpha,
+    Luminance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Axis {
+    X,
+    Y,
+}
+
+struct ForegroundMap {
+    source: ForegroundSource,
+    col: Vec<f64>,
+    row: Vec<f64>,
+    small: Vec<f32>,
+    small_width: usize,
+    small_height: usize,
+    integral: Vec<f64>,
+    interior_x: f64,
+    interior_y: f64,
+    width: usize,
+    height: usize,
+    words_per_row: usize,
+    bitmap: Vec<u64>,
+}
+
+impl ForegroundMap {
+    fn from_decoded(decoded: &media::DecodedSource) -> Option<Self> {
+        let width = decoded.pixels.width as usize;
+        let height = decoded.pixels.height as usize;
+        let rgba = &decoded.pixels.rgba;
+        if width == 0 || height == 0 || rgba.len() < width.saturating_mul(height).saturating_mul(4)
+        {
+            return None;
+        }
+        let total_pixels = width as u64 * height as u64;
+        let source = if decoded.pixels.transparent_pixel_count * 20 >= total_pixels {
+            ForegroundSource::Alpha
+        } else {
+            ForegroundSource::Luminance
+        };
+        let background = if source == ForegroundSource::Luminance {
+            corner_background(rgba, width, height)
+        } else {
+            [0.0; 3]
+        };
+        let scale = (DETECT_SMALL_MAX_DIM as f64 / width.max(height) as f64).min(1.0);
+        let small_width = ((width as f64 * scale).round() as usize).max(1);
+        let small_height = ((height as f64 * scale).round() as usize).max(1);
+        let x_map: Vec<usize> = (0..width).map(|x| x * small_width / width).collect();
+        let y_map: Vec<usize> = (0..height).map(|y| y * small_height / height).collect();
+        let mut x_counts = vec![0u32; small_width];
+        for sx in &x_map {
+            x_counts[*sx] += 1;
+        }
+        let mut y_counts = vec![0u32; small_height];
+        for sy in &y_map {
+            y_counts[*sy] += 1;
+        }
+        let mut col = vec![0.0f64; width];
+        let mut row = vec![0.0f64; height];
+        let mut small_sum = vec![0.0f64; small_width * small_height];
+        let words_per_row = width.div_ceil(64).max(1);
+        let mut bitmap = vec![0u64; height * words_per_row];
+        let mut offset = 0usize;
+        for (y, sy) in y_map.iter().enumerate() {
+            let small_row = *sy * small_width;
+            let mut row_sum = 0.0;
+            for x in 0..width {
+                let pixel = &rgba[offset..offset + 4];
+                let fg = match source {
+                    ForegroundSource::Alpha => pixel[3] as f64 / 255.0,
+                    ForegroundSource::Luminance => {
+                        let red = (pixel[0] as f64 - background[0]).abs();
+                        let green = (pixel[1] as f64 - background[1]).abs();
+                        let blue = (pixel[2] as f64 - background[2]).abs();
+                        red.max(green).max(blue) / 255.0
+                    }
+                };
+                col[x] += fg;
+                row_sum += fg;
+                small_sum[small_row + x_map[x]] += fg;
+                if fg > 0.0 {
+                    bitmap[y * words_per_row + x / 64] |= 1u64 << (x % 64);
+                }
+                offset += 4;
+            }
+            row[y] = row_sum;
+        }
+        if col.iter().sum::<f64>() <= 0.0 {
+            return None;
+        }
+        let mut small = vec![0.0f32; small_width * small_height];
+        for sy in 0..small_height {
+            for sx in 0..small_width {
+                let count = (x_counts[sx] as u64 * y_counts[sy] as u64).max(1) as f64;
+                small[sy * small_width + sx] = (small_sum[sy * small_width + sx] / count) as f32;
+            }
+        }
+        let integral = build_integral(&small, small_width, small_height);
+        let interior_x = interior_difference(&small, small_width, small_height, Axis::X);
+        let interior_y = interior_difference(&small, small_width, small_height, Axis::Y);
+        Some(Self {
+            source,
+            col,
+            row,
+            small,
+            small_width,
+            small_height,
+            integral,
+            interior_x,
+            interior_y,
+            width,
+            height,
+            words_per_row,
+            bitmap,
+        })
     }
-    let n = a.len() as f64;
-    let mean_a = a.iter().sum::<f64>() / n;
-    let mean_b = b.iter().sum::<f64>() / n;
+
+    fn cell_has_fg(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> bool {
+        any_foreground_in_rect(
+            &self.bitmap,
+            self.words_per_row,
+            self.width,
+            self.height,
+            x0,
+            y0,
+            x1,
+            y1,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn any_foreground_in_rect(
+    bitmap: &[u64],
+    words_per_row: usize,
+    width: usize,
+    height: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) -> bool {
+    let x0 = x0.min(width);
+    let x1 = x1.min(width);
+    let y0 = y0.min(height);
+    let y1 = y1.min(height);
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let first_word = x0 / 64;
+    let last_word = (x1 - 1) / 64;
+    let first_mask = !0u64 << (x0 % 64);
+    let last_bits = (x1 - 1) % 64 + 1;
+    let last_mask = if last_bits == 64 {
+        !0u64
+    } else {
+        (1u64 << last_bits) - 1
+    };
+    for y in y0..y1 {
+        let row = &bitmap[y * words_per_row..(y + 1) * words_per_row];
+        if first_word == last_word {
+            if row[first_word] & first_mask & last_mask != 0 {
+                return true;
+            }
+        } else {
+            if row[first_word] & first_mask != 0 {
+                return true;
+            }
+            if row[last_word] & last_mask != 0 {
+                return true;
+            }
+            if row[first_word + 1..last_word].iter().any(|word| *word != 0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn corner_background(rgba: &[u8], width: usize, height: usize) -> [f64; 3] {
+    let patch = (width.min(height) / 64).max(1);
+    let origins = [
+        (0, 0),
+        (width - patch, 0),
+        (0, height - patch),
+        (width - patch, height - patch),
+    ];
+    let mut channels = [Vec::new(), Vec::new(), Vec::new()];
+    let sample_count = 4 * patch * patch;
+    for values in &mut channels {
+        values.reserve(sample_count);
+    }
+    for (x0, y0) in origins {
+        for y in y0..y0 + patch {
+            for x in x0..x0 + patch {
+                let index = (y * width + x) * 4;
+                channels[0].push(rgba[index]);
+                channels[1].push(rgba[index + 1]);
+                channels[2].push(rgba[index + 2]);
+            }
+        }
+    }
+    let mut background = [0.0; 3];
+    for (channel, values) in channels.iter_mut().enumerate() {
+        values.sort_unstable();
+        let middle = values.len() / 2;
+        background[channel] = if values.len().is_multiple_of(2) {
+            (values[middle - 1] as f64 + values[middle] as f64) / 2.0
+        } else {
+            values[middle] as f64
+        };
+    }
+    background
+}
+
+fn build_integral(small: &[f32], width: usize, height: usize) -> Vec<f64> {
+    let stride = width + 1;
+    let mut integral = vec![0.0f64; (height + 1) * stride];
+    for y in 0..height {
+        let mut row_sum = 0.0;
+        for x in 0..width {
+            row_sum += small[y * width + x] as f64;
+            integral[(y + 1) * stride + x + 1] = integral[y * stride + x + 1] + row_sum;
+        }
+    }
+    integral
+}
+
+fn interior_difference(small: &[f32], width: usize, height: usize, axis: Axis) -> f64 {
+    match axis {
+        Axis::X => {
+            if width <= 1 {
+                return 0.0;
+            }
+            let mut total = 0.0;
+            for y in 0..height {
+                let base = y * width;
+                for x in 1..width {
+                    total += (small[base + x] as f64 - small[base + x - 1] as f64).abs();
+                }
+            }
+            total / (width - 1) as f64 / height as f64
+        }
+        Axis::Y => {
+            if height <= 1 {
+                return 0.0;
+            }
+            let mut total = 0.0;
+            for y in 1..height {
+                for x in 0..width {
+                    total +=
+                        (small[y * width + x] as f64 - small[(y - 1) * width + x] as f64).abs();
+                }
+            }
+            total / (height - 1) as f64 / width as f64
+        }
+    }
+}
+
+fn boundary_jump(foreground: &ForegroundMap, axis: Axis, fraction: f64) -> f64 {
+    let width = foreground.small_width;
+    let height = foreground.small_height;
+    let small = &foreground.small;
+    match axis {
+        Axis::X => {
+            let boundary = (fraction * width as f64).round() as usize;
+            if boundary == 0 || boundary >= width {
+                return 0.0;
+            }
+            let left_start = boundary.saturating_sub(2);
+            let right_end = (boundary + 2).min(width);
+            let mut total = 0.0;
+            for y in 0..height {
+                let base = y * width;
+                let left = small[base + left_start..base + boundary]
+                    .iter()
+                    .map(|value| *value as f64)
+                    .sum::<f64>()
+                    / (boundary - left_start) as f64;
+                let right = small[base + boundary..base + right_end]
+                    .iter()
+                    .map(|value| *value as f64)
+                    .sum::<f64>()
+                    / (right_end - boundary) as f64;
+                total += (left - right).abs();
+            }
+            total / height as f64
+        }
+        Axis::Y => {
+            let boundary = (fraction * height as f64).round() as usize;
+            if boundary == 0 || boundary >= height {
+                return 0.0;
+            }
+            let top_start = boundary.saturating_sub(2);
+            let bottom_end = (boundary + 2).min(height);
+            let mut total = 0.0;
+            for x in 0..width {
+                let mut top = 0.0;
+                for y in top_start..boundary {
+                    top += small[y * width + x] as f64;
+                }
+                let mut bottom = 0.0;
+                for y in boundary..bottom_end {
+                    bottom += small[y * width + x] as f64;
+                }
+                let top = top / (boundary - top_start) as f64;
+                let bottom = bottom / (bottom_end - boundary) as f64;
+                total += (top - bottom).abs();
+            }
+            total / width as f64
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AxisCheck {
+    all_good: bool,
+    quality: f64,
+}
+
+fn axis_check(foreground: &ForegroundMap, axis: Axis, count: u32) -> AxisCheck {
+    if count <= 1 {
+        return AxisCheck {
+            all_good: true,
+            quality: 1.0,
+        };
+    }
+    let (length, projection, interior) = match axis {
+        Axis::X => (foreground.col.len(), &foreground.col, foreground.interior_x),
+        Axis::Y => (foreground.row.len(), &foreground.row, foreground.interior_y),
+    };
+    let count = count as usize;
+    let cell_length = length / count;
+    if cell_length == 0 {
+        return AxisCheck {
+            all_good: false,
+            quality: 0.0,
+        };
+    }
+    let mean = projection.iter().sum::<f64>() / length as f64;
+    if mean <= 0.0 {
+        return AxisCheck {
+            all_good: false,
+            quality: 0.0,
+        };
+    }
+    let mut prefix = Vec::with_capacity(length + 1);
+    prefix.push(0.0);
+    let mut sum = 0.0;
+    for value in projection {
+        sum += *value;
+        prefix.push(sum);
+    }
+    let mut good_count = 0usize;
+    for index in 1..count {
+        let boundary = index * cell_length;
+        let edge = projection[boundary - 1].min(projection[boundary]);
+        let start = boundary.saturating_sub(cell_length);
+        let end = (boundary + cell_length).min(length);
+        let left_end = boundary.saturating_sub(2).max(start);
+        let right_start = (boundary + 2).min(end);
+        let local_sum = (prefix[left_end] - prefix[start]) + (prefix[end] - prefix[right_start]);
+        let local_count = (left_end - start) + (end - right_start);
+        let local_mean = if local_count > 0 {
+            local_sum / local_count as f64
+        } else {
+            mean
+        };
+        let energy_ratio = if local_mean > 1e-9 {
+            edge / local_mean
+        } else {
+            edge / mean
+        };
+        let jump = boundary_jump(foreground, axis, index as f64 / count as f64);
+        let jump_ratio = jump / (interior + 1e-6);
+        if energy_ratio <= SEAM_ENERGY_LIMIT
+            || (energy_ratio <= SEAM_VALLEY_ENERGY_LIMIT && jump_ratio >= SEAM_JUMP_LIMIT)
+        {
+            good_count += 1;
+        }
+    }
+    let boundaries = count - 1;
+    AxisCheck {
+        all_good: good_count == boundaries,
+        quality: good_count as f64 / boundaries as f64,
+    }
+}
+
+fn combine_seam_quality(x: &AxisCheck, columns: u32, y: &AxisCheck, rows: u32) -> f64 {
+    let mut sum = 0.0;
+    let mut count = 0u32;
+    if columns > 1 {
+        sum += x.quality;
+        count += 1;
+    }
+    if rows > 1 {
+        sum += y.quality;
+        count += 1;
+    }
+    if count == 0 { 0.0 } else { sum / count as f64 }
+}
+
+struct CellMetrics {
+    active: f64,
+    adj_pear: f64,
+}
+
+fn boundary_stops(start: usize, end: usize, total: usize, cells: usize) -> Vec<usize> {
+    (0..=cells)
+        .map(|index| {
+            let value =
+                start as f64 + (end.saturating_sub(start)) as f64 * (index as f64 / cells as f64);
+            (value.round() as i64).clamp(0, total as i64) as usize
+        })
+        .collect()
+}
+
+fn resize_cell(
+    foreground: &ForegroundMap,
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+) -> [f64; DETECT_CELL_PIXELS] {
+    let width = foreground.small_width;
+    let stride = width + 1;
+    let xs = boundary_stops(x0, x1, width, DETECT_CELL_SIZE);
+    let ys = boundary_stops(y0, y1, foreground.small_height, DETECT_CELL_SIZE);
+    let mut values = [0.0f64; DETECT_CELL_PIXELS];
+    for grid_y in 0..DETECT_CELL_SIZE {
+        let top = ys[grid_y];
+        let bottom = ys[grid_y + 1];
+        let height = bottom.saturating_sub(top).max(1);
+        for grid_x in 0..DETECT_CELL_SIZE {
+            let left = xs[grid_x];
+            let right = xs[grid_x + 1];
+            let width = right.saturating_sub(left).max(1);
+            let sum = foreground.integral[bottom * stride + right]
+                - foreground.integral[top * stride + right]
+                - foreground.integral[bottom * stride + left]
+                + foreground.integral[top * stride + left];
+            values[grid_y * DETECT_CELL_SIZE + grid_x] = sum / (width * height) as f64;
+        }
+    }
+    values
+}
+
+fn cell_pearson(a: &[f64; DETECT_CELL_PIXELS], b: &[f64; DETECT_CELL_PIXELS]) -> Option<f64> {
+    let count = DETECT_CELL_PIXELS as f64;
+    let mean_a = a.iter().sum::<f64>() / count;
+    let mean_b = b.iter().sum::<f64>() / count;
     let mut covariance = 0.0;
     let mut variance_a = 0.0;
     let mut variance_b = 0.0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        let dx = x - mean_a;
-        let dy = y - mean_b;
-        covariance += dx * dy;
-        variance_a += dx * dx;
-        variance_b += dy * dy;
+    for index in 0..DETECT_CELL_PIXELS {
+        let delta_a = a[index] - mean_a;
+        let delta_b = b[index] - mean_b;
+        covariance += delta_a * delta_b;
+        variance_a += delta_a * delta_a;
+        variance_b += delta_b * delta_b;
     }
-    if variance_a <= 1e-9 || variance_b <= 1e-9 {
-        return None;
-    }
-    let correlation = covariance / (variance_a * variance_b).sqrt();
-    if correlation.is_finite() {
-        Some(correlation)
-    } else {
+    let denominator = (variance_a * variance_b).sqrt();
+    if denominator < 1e-6 {
         None
+    } else {
+        Some((covariance / denominator).clamp(-1.0, 1.0))
     }
 }
 
-fn trailing_gap(counts: &[u32], pitch: usize) -> u32 {
-    if pitch == 0 || counts.is_empty() {
-        return 0;
-    }
-    let mut occupied = vec![false; pitch];
-    for (position, count) in counts.iter().enumerate() {
-        if *count > 0 {
-            occupied[position % pitch] = true;
+fn evaluate_cells(foreground: &ForegroundMap, columns: u32, rows: u32) -> CellMetrics {
+    let columns = columns as usize;
+    let rows = rows as usize;
+    let xs = boundary_stops(0, foreground.small_width, foreground.small_width, columns);
+    let ys = boundary_stops(0, foreground.small_height, foreground.small_height, rows);
+    let mut active_count = 0usize;
+    let mut pair_sum = 0.0;
+    let mut pair_count = 0usize;
+    let mut previous: Option<([f64; DETECT_CELL_PIXELS], bool)> = None;
+    for row in 0..rows {
+        for column in 0..columns {
+            let cell = resize_cell(foreground, xs[column], xs[column + 1], ys[row], ys[row + 1]);
+            let norm = cell.iter().map(|value| value * value).sum::<f64>().sqrt();
+            let active = norm > 1e-3;
+            if active {
+                active_count += 1;
+            }
+            if let Some((previous_cell, previous_active)) = &previous
+                && *previous_active
+                && active
+                && let Some(value) = cell_pearson(previous_cell, &cell)
+            {
+                pair_sum += value;
+                pair_count += 1;
+            }
+            previous = Some((cell, active));
         }
     }
-    let mut gap = 0u32;
-    for offset in (0..pitch).rev() {
-        if occupied[offset] {
-            break;
-        }
-        gap += 1;
+    let total = (columns * rows) as f64;
+    CellMetrics {
+        active: active_count as f64 / total,
+        adj_pear: if pair_count > 0 {
+            pair_sum / pair_count as f64
+        } else {
+            0.0
+        },
     }
-    gap.min(pitch.saturating_sub(1) as u32)
 }
 
-fn gap_run_candidate(counts: &[u32]) -> Option<AxisCandidate> {
-    let n = counts.len();
-    if n < 4 {
+struct GridCandidate {
+    columns: u32,
+    rows: u32,
+    cell_w: u32,
+    cell_h: u32,
+    active: f64,
+    adj_pear: f64,
+    seam_quality: f64,
+    confidence: f64,
+}
+
+fn candidate_confidence(candidate: &GridCandidate) -> f64 {
+    let coherence = candidate.adj_pear.clamp(0.0, 1.0);
+    let count_norm =
+        ((candidate.columns as f64 * candidate.rows as f64).log2() / 4.0).clamp(0.0, 1.0);
+    let raw = 0.42 * coherence + 0.22 * candidate.seam_quality.clamp(0.0, 1.0) + 0.36 * count_norm;
+    raw.clamp(0.5, 0.94)
+}
+
+fn evaluate_grid_candidate(
+    foreground: &ForegroundMap,
+    width: u32,
+    height: u32,
+    columns: u32,
+    rows: u32,
+    seam_quality: f64,
+) -> Option<GridCandidate> {
+    if columns == 0 || rows == 0 || (columns == 1 && rows == 1) {
         return None;
     }
-    let mut zero_runs: Vec<(usize, usize)> = Vec::new();
-    let mut occupied_runs: Vec<(usize, usize)> = Vec::new();
-    let mut index = 0usize;
-    while index < n {
-        let is_zero = counts[index] == 0;
-        let start = index;
-        while index < n && (counts[index] == 0) == is_zero {
-            index += 1;
-        }
-        let len = index - start;
-        if is_zero {
-            if start > 0 && index < n {
-                zero_runs.push((start, len));
-            }
-        } else {
-            occupied_runs.push((start, len));
-        }
-    }
-    if zero_runs.is_empty() || occupied_runs.len() < 2 {
+    let cell_w = width / columns;
+    let cell_h = height / rows;
+    if cell_w < DETECT_MIN_CELL_PX || cell_h < DETECT_MIN_CELL_PX {
         return None;
     }
-    // Group zero runs by equal length; the most common length is the gap.
-    let mut best_gap = 0usize;
-    let mut best_count = 0usize;
-    for (_, len) in &zero_runs {
-        let count = zero_runs.iter().filter(|(_, other)| other == len).count();
-        if count > best_count || (count == best_count && *len > best_gap) {
-            best_count = count;
-            best_gap = *len;
-        }
-    }
-    if best_gap == 0 || best_gap >= n {
+    let slot_count = (columns as u64).checked_mul(rows as u64)?;
+    if slot_count > DETECT_MAX_SLOTS {
         return None;
     }
-    let matching: Vec<(usize, usize)> = zero_runs
-        .iter()
-        .copied()
-        .filter(|(_, len)| *len == best_gap)
-        .collect();
-    if matching.len() < 2
-        && !(zero_runs.len() == 1
-            && occupied_runs
-                .iter()
-                .all(|(_, len)| *len == occupied_runs[0].1))
-    {
+    let layout = LayoutParams::default();
+    if !preview_layout_fits_any_columns(
+        slot_count,
+        cell_w as u64,
+        cell_h as u64,
+        layout,
+        columns as u64,
+    ) {
         return None;
     }
-    let pitch = if matching.len() >= 2 {
-        let mut diffs = Vec::new();
-        for pair in matching.windows(2) {
-            let diff = pair[1].0.saturating_sub(pair[0].0);
-            if diff == 0 {
-                return None;
-            }
-            diffs.push(diff);
-        }
-        let first = diffs[0];
-        if diffs.iter().all(|diff| diff.abs_diff(first) <= 1) {
-            first
-        } else {
-            return None;
-        }
-    } else {
-        let first_gap_start = matching[0].0;
-        let leading_occupied = occupied_runs
-            .iter()
-            .find(|(start, _)| *start == 0)
-            .map(|(_, len)| *len)?;
-        if first_gap_start != leading_occupied {
-            return None;
-        }
-        leading_occupied + best_gap
-    };
-    if pitch < 2 || pitch >= n {
-        return None;
-    }
-    let cell = pitch.checked_sub(best_gap)?;
-    if cell == 0 {
-        return None;
-    }
-    let regularity = matching.len() as f64 / zero_runs.len() as f64;
-    let regular_gap = if matching.len() >= 2 {
-        true
-    } else {
-        // A single visible gap is only trusted as a regular cell boundary when
-        // the surrounding occupied runs agree exactly.
-        occupied_runs
-            .iter()
-            .all(|(_, len)| *len == occupied_runs[0].1)
-    };
-    Some(AxisCandidate {
-        pitch: pitch as u32,
-        cell: cell as u32,
-        gap: best_gap as u32,
-        score: (0.6 + 0.25 * regularity).min(0.9),
-        periodic: true,
-        regular_gap,
+    let metrics = evaluate_cells(foreground, columns, rows);
+    Some(GridCandidate {
+        columns,
+        rows,
+        cell_w,
+        cell_h,
+        active: metrics.active,
+        adj_pear: metrics.adj_pear,
+        seam_quality,
+        confidence: 0.0,
     })
 }
 
-fn axis_candidates(counts: &[u32]) -> Vec<AxisCandidate> {
-    let n = counts.len();
-    if n < 2 {
-        return Vec::new();
-    }
-    let values: Vec<f64> = counts.iter().map(|count| *count as f64).collect();
-    let correlations: Vec<Option<f64>> = (0..=n)
-        .map(|lag| {
-            if lag == 0 || n - lag < 2 {
-                return None;
-            }
-            let overlap = n - lag;
-            pearson_correlation(&values[..overlap], &values[lag..lag + overlap])
-        })
-        .collect();
-    let mut lags: Vec<(usize, f64)> = Vec::new();
-    for lag in 2..n {
-        let Some(correlation) = correlations[lag] else {
-            continue;
-        };
-        if correlation < 0.5 {
-            continue;
-        }
-        let previous = correlations
-            .get(lag - 1)
-            .copied()
-            .flatten()
-            .unwrap_or(f64::NEG_INFINITY);
-        let next = correlations
-            .get(lag + 1)
-            .copied()
-            .flatten()
-            .unwrap_or(f64::NEG_INFINITY);
-        if correlation >= previous && correlation >= next {
-            lags.push((lag, correlation));
-        }
-    }
-    lags.sort_by_key(|a| a.0);
-    let mut fundamentals: Vec<(usize, f64)> = Vec::new();
-    for (lag, score) in lags.into_iter() {
-        if fundamentals.iter().any(|(base, _)| lag % *base == 0) {
-            continue;
-        }
-        fundamentals.push((lag, score));
-    }
-    fundamentals.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    let mut candidates: Vec<AxisCandidate> = Vec::new();
-    for (lag, score) in fundamentals.into_iter().take(3) {
-        let gap = trailing_gap(counts, lag);
-        let cell = (lag as u32).saturating_sub(gap);
-        if cell == 0 {
-            continue;
-        }
-        candidates.push(AxisCandidate {
-            pitch: lag as u32,
-            cell,
-            gap,
-            score,
-            periodic: true,
-            regular_gap: false,
-        });
-    }
-    if let Some(gap_candidate) = gap_run_candidate(counts) {
-        if let Some(existing) = candidates.iter_mut().find(|candidate| {
-            candidate.pitch == gap_candidate.pitch && candidate.gap == gap_candidate.gap
-        }) {
-            existing.score = existing.score.max(gap_candidate.score);
-            existing.regular_gap = gap_candidate.regular_gap;
-        } else {
-            candidates.push(gap_candidate);
-        }
-    }
-    candidates.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.pitch.cmp(&b.pitch))
-    });
-    candidates.truncate(4);
-    candidates
-}
-
-fn axis_gap_phases(counts: &[u32], bbox_start: u32, pitch: u32) -> Vec<u32> {
-    let n = counts.len();
-    if n < 3 || pitch == 0 {
-        return Vec::new();
-    }
-    let mut midpoints = Vec::new();
-    let mut index = 0usize;
-    while index < n {
-        if counts[index] != 0 {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index < n && counts[index] == 0 {
-            index += 1;
-        }
-        if start > 0 && index < n {
-            midpoints.push((start + index) / 2);
-        }
-    }
-    let Some(first) = midpoints.first().copied() else {
-        return Vec::new();
-    };
-    let base = ((bbox_start as usize + first) % pitch as usize) as u32;
-    let mut phases = Vec::new();
-    for shift in [-1i32, 0, 1] {
-        let phase = (base as i32 + shift).rem_euclid(pitch as i32) as u32;
-        phases.push(phase);
-    }
-    phases.sort_unstable();
-    phases.dedup();
-    phases
-}
-
-fn axis_coverage(counts: &[u32], bbox_start: u32, option: &AxisOption, limit: u32) -> bool {
-    if option.origin < 0 || option.cell == 0 || option.pitch == 0 {
-        return false;
-    }
-    let origin = option.origin as u64;
-    let pitch = option.pitch as u64;
-    let cell = option.cell as u64;
-    let columns = option.columns as u64;
-    if columns == 0 || origin + (columns - 1) * pitch + cell > limit as u64 {
-        return false;
-    }
-    for (offset, count) in counts.iter().enumerate() {
-        if *count == 0 {
-            continue;
-        }
-        let coordinate = bbox_start as u64 + offset as u64;
-        if coordinate < origin {
-            return false;
-        }
-        let relative = coordinate - origin;
-        let slot = relative / pitch;
-        if slot >= columns {
-            return false;
-        }
-        if relative - slot * pitch >= cell {
-            return false;
-        }
-    }
-    true
-}
-
-#[derive(Debug, Clone)]
-struct AxisOption {
-    origin: i32,
-    pitch: u32,
-    cell: u32,
-    gap: u32,
-    columns: u32,
-    score: f64,
-    regular_gap: bool,
-    periodic: bool,
-}
-
-fn axis_options(
-    candidates: &[AxisCandidate],
-    counts: &[u32],
-    bbox_start: u32,
-    bbox_end: u32,
-    limit: u32,
-) -> Vec<AxisOption> {
-    if candidates.is_empty() {
-        let span = bbox_end - bbox_start;
-        return vec![AxisOption {
-            origin: bbox_start as i32,
-            pitch: span,
-            cell: span,
-            gap: 0,
-            columns: 1,
-            score: 0.0,
-            regular_gap: false,
-            periodic: false,
-        }];
-    }
-    let mut options = Vec::new();
-    for candidate in candidates {
-        let pitch = candidate.pitch;
-        let last_occupied = bbox_end.saturating_sub(1);
-        if pitch == 0 || last_occupied < bbox_start {
-            continue;
-        }
-        let columns = (last_occupied - bbox_start) / pitch + 1;
-        // Tight variant anchored at the content bounding box.
-        if candidate.cell > 0 && candidate.cell < pitch {
-            let option = AxisOption {
-                origin: bbox_start as i32,
-                pitch,
-                cell: candidate.cell,
-                gap: candidate.gap,
-                columns,
-                score: candidate.score,
-                regular_gap: candidate.regular_gap,
-                periodic: candidate.periodic,
-            };
-            if axis_coverage(counts, bbox_start, &option, limit) {
-                options.push(option);
-            }
-        }
-        if candidate.regular_gap && candidate.cell > 0 && candidate.cell < pitch {
-            continue;
-        }
-        // Full-pitch variant (cell = period, gap = 0) at bbox origin.
-        let bbox_option = AxisOption {
-            origin: bbox_start as i32,
-            pitch,
-            cell: pitch,
-            gap: 0,
-            columns: (last_occupied - bbox_start) / pitch + 1,
-            score: candidate.score,
-            regular_gap: false,
-            periodic: candidate.periodic,
-        };
-        if axis_coverage(counts, bbox_start, &bbox_option, limit) {
-            options.push(bbox_option);
-        }
-        // Full-pitch variants aligned to detected transparent-gap boundaries.
-        for phase in axis_gap_phases(counts, bbox_start, pitch) {
-            let delta = (bbox_start + pitch - phase) % pitch;
-            if delta > bbox_start {
-                continue;
-            }
-            let origin = bbox_start - delta;
-            let last = bbox_end.saturating_sub(1);
-            if last < origin {
-                continue;
-            }
-            let columns = (last - origin) / pitch + 1;
-            let phase_option = AxisOption {
-                origin: origin as i32,
-                pitch,
-                cell: pitch,
-                gap: 0,
-                columns,
-                score: candidate.score,
-                regular_gap: false,
-                periodic: candidate.periodic,
-            };
-            if axis_coverage(counts, bbox_start, &phase_option, limit) {
-                options.push(phase_option);
-            }
-        }
-    }
-    if options.is_empty() {
-        let span = bbox_end.saturating_sub(bbox_start);
-        if span > 0 {
-            return vec![AxisOption {
-                origin: bbox_start as i32,
-                pitch: span,
-                cell: span,
-                gap: 0,
-                columns: 1,
-                score: 0.0,
-                regular_gap: false,
-                periodic: false,
-            }];
-        }
-    }
-    options.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.origin.cmp(&b.origin))
-            .then_with(|| a.cell.cmp(&b.cell))
-    });
-    options.dedup_by(|a, b| {
-        a.origin == b.origin && a.pitch == b.pitch && a.cell == b.cell && a.gap == b.gap
-    });
-    options.truncate(20);
-    options
-}
-
-fn detect_alpha_candidates(
+fn detect_regular_grid_candidates(
     decoded: &media::DecodedSource,
     primary: &[frames::SourceFileInfo],
 ) -> Vec<(CandidateKind, DetectFrameStructureCandidate)> {
-    let width = decoded.pixels.width as usize;
-    let height = decoded.pixels.height as usize;
-    let rgba = &decoded.pixels.rgba;
-    if decoded.pixels.transparent_pixel_count == 0 || rgba.len() < width * height * 4 {
+    let Some(foreground) = ForegroundMap::from_decoded(decoded) else {
+        return Vec::new();
+    };
+    let width = decoded.pixels.width;
+    let height = decoded.pixels.height;
+    let max_columns = (width / DETECT_MIN_CELL_PX).min(DETECT_MAX_DIVISIONS) as usize;
+    let max_rows = (height / DETECT_MIN_CELL_PX).min(DETECT_MAX_DIVISIONS) as usize;
+    if max_columns == 0 || max_rows == 0 {
         return Vec::new();
     }
-    let mut col_counts = vec![0u32; width];
-    let mut row_counts = vec![0u32; height];
-    let mut occupied_pixels = 0u64;
-    for y in 0..height {
-        for x in 0..width {
-            let alpha = rgba[(y * width + x) * 4 + 3];
-            if alpha > 0 {
-                col_counts[x] += 1;
-                row_counts[y] += 1;
-                occupied_pixels += 1;
+    let mut x_checks = vec![
+        AxisCheck {
+            all_good: true,
+            quality: 1.0,
+        };
+        max_columns + 1
+    ];
+    let mut y_checks = vec![
+        AxisCheck {
+            all_good: true,
+            quality: 1.0,
+        };
+        max_rows + 1
+    ];
+    for (count, check) in x_checks.iter_mut().enumerate().skip(2) {
+        *check = axis_check(&foreground, Axis::X, count as u32);
+    }
+    for (count, check) in y_checks.iter_mut().enumerate().skip(2) {
+        *check = axis_check(&foreground, Axis::Y, count as u32);
+    }
+    let x_allowed: Vec<u32> = std::iter::once(1)
+        .chain(
+            (2..=max_columns)
+                .filter(|count| x_checks[*count].all_good)
+                .map(|count| count as u32),
+        )
+        .collect();
+    let y_allowed: Vec<u32> = std::iter::once(1)
+        .chain(
+            (2..=max_rows)
+                .filter(|count| y_checks[*count].all_good)
+                .map(|count| count as u32),
+        )
+        .collect();
+    let mut qualifying: Vec<GridCandidate> = Vec::new();
+    for &columns in &x_allowed {
+        for &rows in &y_allowed {
+            if columns == 1 && rows == 1 {
+                continue;
+            }
+            let seam_quality = combine_seam_quality(
+                &x_checks[columns as usize],
+                columns,
+                &y_checks[rows as usize],
+                rows,
+            );
+            if let Some(candidate) =
+                evaluate_grid_candidate(&foreground, width, height, columns, rows, seam_quality)
+                && candidate.active >= DETECT_ACTIVE_MIN
+                && candidate.adj_pear >= DETECT_COHERENCE_MIN
+            {
+                qualifying.push(candidate);
             }
         }
     }
-    if occupied_pixels == 0 {
-        return Vec::new();
+    if qualifying.is_empty() {
+        qualifying = detect_full_bleed_fallback(
+            &foreground,
+            width,
+            height,
+            &x_checks,
+            &y_checks,
+            &x_allowed,
+            &y_allowed,
+            max_columns,
+            max_rows,
+        );
     }
-    let Some(x0) = col_counts.iter().position(|count| *count > 0) else {
-        return Vec::new();
+    let mut seen = BTreeSet::new();
+    qualifying.retain(|candidate| seen.insert((candidate.columns, candidate.rows)));
+    for candidate in &mut qualifying {
+        candidate.confidence = candidate_confidence(candidate);
+    }
+    qualifying.sort_by(|left, right| {
+        right
+            .confidence
+            .partial_cmp(&left.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| right.columns.cmp(&left.columns))
+            .then_with(|| right.rows.cmp(&left.rows))
+    });
+    qualifying.truncate(DETECT_MAX_CANDIDATES);
+    let projection = match foreground.source {
+        ForegroundSource::Alpha => "alpha",
+        ForegroundSource::Luminance => "luminance",
     };
-    let Some(x1) = col_counts
-        .iter()
-        .rposition(|count| *count > 0)
-        .map(|index| index + 1)
-    else {
-        return Vec::new();
-    };
-    let Some(y0) = row_counts.iter().position(|count| *count > 0) else {
-        return Vec::new();
-    };
-    let Some(y1) = row_counts
-        .iter()
-        .rposition(|count| *count > 0)
-        .map(|index| index + 1)
-    else {
-        return Vec::new();
-    };
-    let x_counts = &col_counts[x0..x1];
-    let y_counts = &row_counts[y0..y1];
-    let mut x_candidates = axis_candidates(x_counts);
-    let mut y_candidates = axis_candidates(y_counts);
-    if x_candidates.is_empty() && y_candidates.is_empty() {
-        return Vec::new();
-    }
-    // Square cells are common; when only one axis shows a clean period, offer
-    // that pitch on the other axis as a candidate as well.
-    if !x_candidates.is_empty() && y_candidates.is_empty() {
-        let best = x_candidates[0];
-        y_candidates.push(AxisCandidate {
-            pitch: best.pitch,
-            cell: best.pitch,
-            gap: 0,
-            score: best.score * 0.9,
-            periodic: true,
-            regular_gap: false,
-        });
-    }
-    if !y_candidates.is_empty() && x_candidates.is_empty() {
-        let best = y_candidates[0];
-        x_candidates.push(AxisCandidate {
-            pitch: best.pitch,
-            cell: best.pitch,
-            gap: 0,
-            score: best.score * 0.9,
-            periodic: true,
-            regular_gap: false,
-        });
-    }
-    let x_best_copy = x_candidates.first().copied();
-    let y_best_copy = y_candidates.first().copied();
-    if let Some(x_best) = x_best_copy
-        && decoded.pixels.height.is_multiple_of(x_best.pitch)
-        && !y_candidates
-            .iter()
-            .any(|candidate| candidate.pitch == x_best.pitch)
-    {
-        y_candidates.push(AxisCandidate {
-            pitch: x_best.pitch,
-            cell: x_best.pitch,
-            gap: 0,
-            score: x_best.score * 0.7,
-            periodic: true,
-            regular_gap: false,
-        });
-    }
-    if let Some(y_best) = y_best_copy
-        && decoded.pixels.width.is_multiple_of(y_best.pitch)
-        && !x_candidates
-            .iter()
-            .any(|candidate| candidate.pitch == y_best.pitch)
-    {
-        x_candidates.push(AxisCandidate {
-            pitch: y_best.pitch,
-            cell: y_best.pitch,
-            gap: 0,
-            score: y_best.score * 0.7,
-            periodic: true,
-            regular_gap: false,
-        });
-    }
-    let x_options = axis_options(
-        &x_candidates,
-        x_counts,
-        x0 as u32,
-        x1 as u32,
-        decoded.pixels.width,
-    );
-    let y_options = axis_options(
-        &y_candidates,
-        y_counts,
-        y0 as u32,
-        y1 as u32,
-        decoded.pixels.height,
-    );
-    let any_regular_gap = x_options.iter().any(|option| option.regular_gap)
-        || y_options.iter().any(|option| option.regular_gap);
-    let mut grids: Vec<(f64, GridSpec, Vec<String>, Vec<String>)> = Vec::new();
-    for x_option in &x_options {
-        for y_option in &y_options {
-            if !x_option.periodic && !y_option.periodic {
-                continue;
-            }
-            let x0_coord = x_option.origin as u64;
-            let y0_coord = y_option.origin as u64;
-            let cell_w = x_option.cell as u64;
-            let cell_h = y_option.cell as u64;
-            let gap_x = x_option.gap as u64;
-            let gap_y = y_option.gap as u64;
-            let columns = x_option.columns;
-            let rows = y_option.columns;
-            if columns == 0 || rows == 0 {
-                continue;
-            }
-            if (columns as u64).saturating_mul(rows as u64) > 1_048_576 {
-                continue;
-            }
-            let last_x = x0_coord + (columns as u64 - 1) * (cell_w + gap_x) + cell_w;
-            let last_y = y0_coord + (rows as u64 - 1) * (cell_h + gap_y) + cell_h;
-            if last_x > decoded.pixels.width as u64 || last_y > decoded.pixels.height as u64 {
-                continue;
-            }
-            let grid = GridSpec {
-                columns,
-                rows,
-                origin: [x0_coord as i32, y0_coord as i32],
-                cell: [x_option.cell, y_option.cell],
-                gap: [x_option.gap, y_option.gap],
-                order: FrameOrder::RowMajor,
-            };
-            let key_width = frame_key_width((columns * rows) as usize);
-            let mut empty_keys = Vec::new();
-            let mut sequence_frames = Vec::new();
-            for index in 0..(columns * rows) {
-                let column = (index % columns) as u64;
-                let row = (index / columns) as u64;
-                let rect_x = x0_coord + column * (cell_w + gap_x);
-                let rect_y = y0_coord + row * (cell_h + gap_y);
-                let empty = cell_is_empty(
-                    rgba,
-                    width,
-                    rect_x as usize,
-                    rect_y as usize,
-                    cell_w as usize,
-                    cell_h as usize,
-                );
+    let mut candidates = Vec::new();
+    for candidate in qualifying {
+        let grid = GridSpec {
+            columns: candidate.columns,
+            rows: candidate.rows,
+            origin: [0, 0],
+            cell: [candidate.cell_w, candidate.cell_h],
+            gap: [0, 0],
+            order: FrameOrder::RowMajor,
+        };
+        let key_width = frame_key_width((candidate.columns * candidate.rows) as usize);
+        let mut empty_keys = Vec::new();
+        let mut sequence_frames = Vec::new();
+        let cell_w = candidate.cell_w as usize;
+        let cell_h = candidate.cell_h as usize;
+        for row in 0..candidate.rows as usize {
+            for column in 0..candidate.columns as usize {
+                let index = row * candidate.columns as usize + column;
                 let key = format!("f{index:0key_width$}");
-                if empty {
-                    empty_keys.push(key);
-                } else {
+                let nonempty = foreground.cell_has_fg(
+                    column * cell_w,
+                    row * cell_h,
+                    (column + 1) * cell_w,
+                    (row + 1) * cell_h,
+                );
+                if nonempty {
                     sequence_frames.push(key);
+                } else {
+                    empty_keys.push(key);
                 }
             }
-            if sequence_frames.is_empty() {
-                continue;
-            }
-            let combined_score = match (x_option.periodic, y_option.periodic) {
-                (true, true) => (x_option.score + y_option.score) / 2.0,
-                (true, false) => x_option.score * 0.85,
-                (false, true) => y_option.score * 0.85,
-                (false, false) => 0.0,
-            };
-            let mut quality = combined_score;
-            if cell_w == cell_h {
-                quality += 0.12;
-            }
-            if x_option.regular_gap {
-                quality += 0.03;
-            }
-            if y_option.regular_gap {
-                quality += 0.03;
-            }
-            let full_image_coverage = x0_coord == 0
-                && y0_coord == 0
-                && last_x == decoded.pixels.width as u64
-                && last_y == decoded.pixels.height as u64;
-            if full_image_coverage && !any_regular_gap {
-                quality += 0.12;
-            }
-            let confidence = (0.45 + 0.48 * quality.clamp(0.0, 1.0)).clamp(0.15, 0.94);
-            grids.push((confidence, grid, empty_keys, sequence_frames));
         }
-    }
-    // Deduplicate by grid geometry, keeping the highest confidence.
-    let mut deduped: Vec<(f64, GridSpec, Vec<String>, Vec<String>)> = Vec::new();
-    for candidate in grids {
-        let (confidence, grid, empty_keys, frames) = candidate;
-        let is_duplicate = deduped.iter().any(|(_, existing, _, _)| {
-            existing.columns == grid.columns
-                && existing.rows == grid.rows
-                && existing.origin == grid.origin
-                && existing.cell == grid.cell
-                && existing.gap == grid.gap
-        });
-        if !is_duplicate {
-            deduped.push((confidence, grid, empty_keys, frames));
+        if sequence_frames.is_empty() {
+            continue;
         }
-    }
-    deduped.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.columns.cmp(&b.1.columns))
-            .then_with(|| a.1.rows.cmp(&b.1.rows))
-            .then_with(|| a.1.origin.cmp(&b.1.origin))
-            .then_with(|| a.1.cell.cmp(&b.1.cell))
-    });
-    let mut candidates = Vec::new();
-    for (confidence, grid, empty_keys, sequence_frames) in deduped.into_iter().take(5) {
         let spec = FrameStructureSpec {
             mode: FrameStructureMode::Grid,
-            grid: Some(grid.clone()),
+            grid: Some(grid),
             empty_keys: if empty_keys.is_empty() {
                 None
             } else {
@@ -1463,8 +1557,11 @@ fn detect_alpha_candidates(
             DetectFrameStructureCandidate {
                 candidate_id: String::new(),
                 source_kind: FrameStructureCandidateSource::Detected,
-                label: format!("alpha projection {}x{}", grid.columns, grid.rows),
-                confidence,
+                label: format!(
+                    "{} projection {}x{}",
+                    projection, candidate.columns, candidate.rows
+                ),
+                confidence: candidate.confidence,
                 frame_structure: spec,
                 frame_structure_summary: normalized.summary,
                 warnings: vec![timing_assumed_warning()],
@@ -1474,20 +1571,134 @@ fn detect_alpha_candidates(
     candidates
 }
 
-fn cell_is_empty(
-    rgba: &[u8],
-    width: usize,
-    x: usize,
-    y: usize,
-    cell_w: usize,
-    cell_h: usize,
-) -> bool {
-    for row in y..y + cell_h {
-        for column in x..x + cell_w {
-            if rgba[(row * width + column) * 4 + 3] > 0 {
-                return false;
+#[allow(clippy::too_many_arguments)]
+fn detect_full_bleed_fallback(
+    foreground: &ForegroundMap,
+    width: u32,
+    height: u32,
+    x_checks: &[AxisCheck],
+    y_checks: &[AxisCheck],
+    x_allowed: &[u32],
+    y_allowed: &[u32],
+    max_columns: usize,
+    max_rows: usize,
+) -> Vec<GridCandidate> {
+    let mut fallback = Vec::new();
+    let y_splits: Vec<u32> = y_allowed
+        .iter()
+        .copied()
+        .filter(|count| *count > 1)
+        .collect();
+    for rows in y_splits {
+        let baseline = evaluate_cells(foreground, 1, rows).adj_pear;
+        for columns in 2..=max_columns as u32 {
+            let seam_quality = combine_seam_quality(
+                &x_checks[columns as usize],
+                columns,
+                &y_checks[rows as usize],
+                rows,
+            );
+            if let Some(candidate) =
+                evaluate_grid_candidate(foreground, width, height, columns, rows, seam_quality)
+                && candidate.active >= DETECT_ACTIVE_MIN
+                && candidate.adj_pear >= DETECT_FALLBACK_COHERENCE_MIN
+                && candidate.adj_pear >= baseline + DETECT_FALLBACK_IMPROVEMENT
+            {
+                fallback.push(candidate);
             }
         }
     }
-    true
+    let x_splits: Vec<u32> = x_allowed
+        .iter()
+        .copied()
+        .filter(|count| *count > 1)
+        .collect();
+    for columns in x_splits {
+        let baseline = evaluate_cells(foreground, columns, 1).adj_pear;
+        for rows in 2..=max_rows as u32 {
+            let seam_quality = combine_seam_quality(
+                &x_checks[columns as usize],
+                columns,
+                &y_checks[rows as usize],
+                rows,
+            );
+            if let Some(candidate) =
+                evaluate_grid_candidate(foreground, width, height, columns, rows, seam_quality)
+                && candidate.active >= DETECT_ACTIVE_MIN
+                && candidate.adj_pear >= DETECT_FALLBACK_COHERENCE_MIN
+                && candidate.adj_pear >= baseline + DETECT_FALLBACK_IMPROVEMENT
+            {
+                fallback.push(candidate);
+            }
+        }
+    }
+    fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_bitmap_finds_faint_pixels_across_word_boundaries() {
+        let width = 128usize;
+        let height = 8usize;
+        let words_per_row = width.div_ceil(64);
+        let mut bitmap = vec![0u64; height * words_per_row];
+        // Pixel (67, 3): word 1, bit 3; only rects containing it should match.
+        bitmap[3 * words_per_row + 1] |= 1u64 << 3;
+        assert!(!any_foreground_in_rect(
+            &bitmap,
+            words_per_row,
+            width,
+            height,
+            0,
+            0,
+            64,
+            8
+        ));
+        assert!(any_foreground_in_rect(
+            &bitmap,
+            words_per_row,
+            width,
+            height,
+            64,
+            3,
+            96,
+            4
+        ));
+        assert!(any_foreground_in_rect(
+            &bitmap,
+            words_per_row,
+            width,
+            height,
+            67,
+            3,
+            68,
+            4
+        ));
+        assert!(!any_foreground_in_rect(
+            &bitmap,
+            words_per_row,
+            width,
+            height,
+            68,
+            3,
+            128,
+            8
+        ));
+    }
+
+    #[test]
+    fn preview_layout_filter_rejects_candidates_that_cannot_render() {
+        let layout = LayoutParams::default();
+        assert!(!preview_layout_fits(485 * 287, 4, 4, 4, layout));
+        assert!(!preview_layout_fits(24_340, 24_340, 4, 4, layout));
+        assert!(preview_layout_fits(16, 4, 64, 64, layout));
+        assert!(preview_layout_fits(8, 8, 64, 64, layout));
+        assert!(preview_layout_fits(12, 12, 4, 4, layout));
+        // A 1024-frame 128px grid does not fit at 4 columns but does at 16.
+        assert!(!preview_layout_fits(1024, 4, 128, 128, layout));
+        assert!(preview_layout_fits_any_columns(1024, 128, 128, layout, 16));
+    }
 }

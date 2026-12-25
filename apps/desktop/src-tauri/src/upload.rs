@@ -1,8 +1,8 @@
 //! Controlled local-file upload orchestration for the desktop import wizard.
 //!
-//! Selected files and folders are expanded locally, validated against the
-//! Core upload limits, then streamed to an admin-owned upload session in 1 MiB
-//! base64 chunks. File bytes never appear in errors or logs.
+//! Selected files and folders are expanded locally, validated, split into
+//! Core-sized upload sessions when needed, then streamed in 1 MiB base64
+//! chunks. File bytes never appear in errors or logs.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -25,6 +25,9 @@ pub(crate) const UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
 const UPLOAD_TTL_SECONDS: u64 = 3600;
 const MAX_DIRECTORY_DEPTH: usize = 32;
 const MAX_UPLOAD_BASENAME_CHARS: usize = 120;
+// Bounds one desktop selection while each upload session keeps the Core limit.
+const MAX_PREPARED_FILES: usize = 1000;
+const MAX_PREPARED_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreparedUploadFile {
@@ -42,10 +45,15 @@ pub(crate) struct ImportUploadFile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct ImportUploadResult {
+pub(crate) struct ImportUploadBatch {
     pub upload_id: String,
     pub expires_at: String,
     pub files: Vec<ImportUploadFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ImportUploadResult {
+    pub batches: Vec<ImportUploadBatch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -65,9 +73,9 @@ fn too_many_files_error() -> shiori_api::ApiError {
     invalid_request(
         "upload_limit_exceeded",
         "paths",
-        format!("一次最多导入 {MAX_UPLOAD_FILES_PER_SESSION} 个文件。"),
+        format!("一次最多导入 {MAX_PREPARED_FILES} 个文件，请分多次导入。"),
     )
-    .with_detail("max_files", MAX_UPLOAD_FILES_PER_SESSION as u64)
+    .with_detail("max_files", MAX_PREPARED_FILES as u64)
 }
 
 fn collect_png_files_in_dir(
@@ -301,7 +309,7 @@ fn validate_upload_paths(
             resolved.push((raw, canonical));
         }
     }
-    if resolved.len() > MAX_UPLOAD_FILES_PER_SESSION {
+    if resolved.len() > MAX_PREPARED_FILES {
         return Err(too_many_files_error());
     }
     // Canonical paths share one prefix and separator style on every platform;
@@ -350,13 +358,13 @@ fn validate_upload_paths(
         total_bytes = total_bytes.checked_add(size_bytes).ok_or_else(|| {
             invalid_request("upload_limit_exceeded", "paths", "导入文件总大小超出限制。")
         })?;
-        if total_bytes > MAX_UPLOAD_SESSION_BYTES {
+        if total_bytes > MAX_PREPARED_TOTAL_BYTES {
             return Err(invalid_request(
                 "upload_limit_exceeded",
                 "paths",
-                "导入文件总大小不能超过 256 MiB。",
+                "单次导入文件总大小不能超过 2 GiB，请分多次导入。",
             )
-            .with_detail("max_bytes", MAX_UPLOAD_SESSION_BYTES));
+            .with_detail("max_bytes", MAX_PREPARED_TOTAL_BYTES));
         }
         File::open(&canonical).map_err(|error| {
             invalid_request(
@@ -374,6 +382,31 @@ fn validate_upload_paths(
         });
     }
     Ok(prepared)
+}
+
+/// Greedily packs prepared files into sessions that stay below the Core
+/// per-session count and total-size limits while keeping source order.
+pub(crate) fn partition_upload_batches(
+    files: Vec<PreparedUploadFile>,
+) -> Vec<Vec<PreparedUploadFile>> {
+    let mut batches: Vec<Vec<PreparedUploadFile>> = Vec::new();
+    let mut current: Vec<PreparedUploadFile> = Vec::new();
+    let mut current_bytes = 0u64;
+    for file in files {
+        let would_overflow_count = current.len() >= MAX_UPLOAD_FILES_PER_SESSION;
+        let would_overflow_bytes =
+            current_bytes.saturating_add(file.size_bytes) > MAX_UPLOAD_SESSION_BYTES;
+        if !current.is_empty() && (would_overflow_count || would_overflow_bytes) {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(file.size_bytes);
+        current.push(file);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
 }
 
 pub(crate) fn parse_upload_placement(
@@ -549,7 +582,8 @@ where
     C: Fn() -> bool,
 {
     let files = validate_upload_paths(paths)?;
-    let total_bytes: u64 = files.iter().map(|file| file.size_bytes).sum();
+    let batches = partition_upload_batches(files);
+    let total_bytes: u64 = batches.iter().flatten().map(|file| file.size_bytes).sum();
     progress(ImportUploadProgress {
         stage: "creating",
         done_bytes: 0,
@@ -561,65 +595,78 @@ where
         target_placement: Some(placement),
         ttl_seconds: Some(UPLOAD_TTL_SECONDS),
     };
-    let created = client
-        .admin_upload_session_create(&create_params, None)
-        .map_err(transport_error)?;
-    let upload_id = created.upload_id;
-    let expires_at = created.expires_at;
+    let mut created_uploads: Vec<String> = Vec::new();
+    let mut result_batches: Vec<ImportUploadBatch> = Vec::new();
     let upload_result = (|| -> Result<(), shiori_api::ApiError> {
-        progress(ImportUploadProgress {
-            stage: "uploading",
-            done_bytes: 0,
-            total_bytes,
-        });
         let mut done_bytes = 0u64;
-        for file in &files {
+        for batch_files in &batches {
             if should_cancel() {
                 return Err(cancelled_error());
             }
-            upload_file_chunks(
-                &mut client,
-                &upload_id,
-                file,
-                &mut done_bytes,
+            let created = client
+                .admin_upload_session_create(&create_params, None)
+                .map_err(transport_error)?;
+            let upload_id = created.upload_id;
+            let expires_at = created.expires_at;
+            created_uploads.push(upload_id.clone());
+            progress(ImportUploadProgress {
+                stage: "uploading",
+                done_bytes,
                 total_bytes,
-                &mut progress,
-                &should_cancel,
-            )?;
+            });
+            for file in batch_files {
+                if should_cancel() {
+                    return Err(cancelled_error());
+                }
+                upload_file_chunks(
+                    &mut client,
+                    &upload_id,
+                    file,
+                    &mut done_bytes,
+                    total_bytes,
+                    &mut progress,
+                    &should_cancel,
+                )?;
+            }
+            if should_cancel() {
+                return Err(cancelled_error());
+            }
+            progress(ImportUploadProgress {
+                stage: "sealing",
+                done_bytes,
+                total_bytes,
+            });
+            client
+                .admin_upload_session_seal(
+                    &UploadSealParams {
+                        upload_id: upload_id.clone(),
+                    },
+                    None,
+                )
+                .map_err(transport_error)?;
+            result_batches.push(ImportUploadBatch {
+                upload_id,
+                expires_at,
+                files: batch_files
+                    .iter()
+                    .map(|file| ImportUploadFile {
+                        path: file.upload_path.clone(),
+                        name: file.name.clone(),
+                        size_bytes: file.size_bytes,
+                    })
+                    .collect(),
+            });
         }
-        if should_cancel() {
-            return Err(cancelled_error());
-        }
-        progress(ImportUploadProgress {
-            stage: "sealing",
-            done_bytes: total_bytes,
-            total_bytes,
-        });
-        client
-            .admin_upload_session_seal(
-                &UploadSealParams {
-                    upload_id: upload_id.clone(),
-                },
-                None,
-            )
-            .map_err(transport_error)?;
         Ok(())
     })();
     if let Err(error) = upload_result {
-        cancel_best_effort(runtime_dir, &upload_id);
+        for upload_id in &created_uploads {
+            cancel_best_effort(runtime_dir, upload_id);
+        }
         return Err(error);
     }
     Ok(ImportUploadResult {
-        upload_id,
-        expires_at,
-        files: files
-            .iter()
-            .map(|file| ImportUploadFile {
-                path: file.upload_path.clone(),
-                name: file.name.clone(),
-                size_bytes: file.size_bytes,
-            })
-            .collect(),
+        batches: result_batches,
     })
 }
 
@@ -789,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    fn total_size_and_file_count_limits_are_enforced() {
+    fn uploads_are_partitioned_into_session_sized_batches() {
         let dir = TempDir::new("upload-limits");
         let mut many = Vec::new();
         for index in 0..=MAX_UPLOAD_FILES_PER_SESSION {
@@ -797,8 +844,12 @@ mod tests {
             fs::write(&path, b"x").unwrap();
             many.push(path.to_string_lossy().into_owned());
         }
-        let error = validate_upload_paths(&many).unwrap_err();
-        assert_eq!(detail(&error, "reason"), Some("upload_limit_exceeded"));
+        let prepared = validate_upload_paths(&many).unwrap();
+        assert_eq!(prepared.len(), MAX_UPLOAD_FILES_PER_SESSION + 1);
+        let batches = partition_upload_batches(prepared);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), MAX_UPLOAD_FILES_PER_SESSION);
+        assert_eq!(batches[1].len(), 1);
 
         let total_dir = TempDir::new("upload-total");
         let mut large = Vec::new();
@@ -809,8 +860,46 @@ mod tests {
             file.set_len(per_file).unwrap();
             large.push(path.to_string_lossy().into_owned());
         }
+        let prepared = validate_upload_paths(&large).unwrap();
+        let batches = partition_upload_batches(prepared);
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), vec![4, 1]);
+        for batch in batches {
+            let batch_bytes: u64 = batch.iter().map(|file| file.size_bytes).sum();
+            assert!(batch_bytes <= MAX_UPLOAD_SESSION_BYTES);
+        }
+    }
+
+    #[test]
+    fn desktop_prepare_caps_files_and_total_size() {
+        let dir = TempDir::new("upload-cap-files");
+        let mut many = Vec::new();
+        for index in 0..=MAX_PREPARED_FILES {
+            let path = dir.path().join(format!("{index:04}.png"));
+            fs::write(&path, b"x").unwrap();
+            many.push(path.to_string_lossy().into_owned());
+        }
+        let error = validate_upload_paths(&many).unwrap_err();
+        assert_eq!(detail(&error, "reason"), Some("upload_limit_exceeded"));
+        assert_eq!(
+            error.details.get("max_files").and_then(Value::as_u64),
+            Some(MAX_PREPARED_FILES as u64)
+        );
+
+        let total_dir = TempDir::new("upload-cap-total");
+        let mut large = Vec::new();
+        let file_count = (MAX_PREPARED_TOTAL_BYTES / MAX_UPLOAD_FILE_BYTES) + 1;
+        for index in 0..file_count {
+            let path = total_dir.path().join(format!("cap-{index}.png"));
+            let file = File::create(&path).unwrap();
+            file.set_len(MAX_UPLOAD_FILE_BYTES).unwrap();
+            large.push(path.to_string_lossy().into_owned());
+        }
         let error = validate_upload_paths(&large).unwrap_err();
         assert_eq!(detail(&error, "reason"), Some("upload_limit_exceeded"));
+        assert_eq!(
+            error.details.get("max_bytes").and_then(Value::as_u64),
+            Some(MAX_PREPARED_TOTAL_BYTES)
+        );
     }
 
     #[cfg(unix)]

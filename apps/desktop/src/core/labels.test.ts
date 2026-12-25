@@ -190,6 +190,9 @@ test("bridge and library reasons explain the problem and next step", () => {
     ["unsupported_format", /仅支持 PNG 图片/, /PNG|png/],
     ["upload_file_too_large", /上传文件超过大小上限/, /压缩|拆分/],
     ["upload_limit_exceeded", /上传会话超过文件数量或总大小上限/, /减少|分批/],
+    ["pixel_limit_exceeded", /源图像素超过解码上限/, /移除|缩小|压缩/],
+    ["dimension_limit_exceeded", /源图边长超过解码上限/, /移除|缩小|压缩/],
+    ["file_too_large", /源文件超过大小上限/, /移除|缩小|压缩/],
     ["invalid_json", /文件不是合法的 JSON/, /修正|备份/],
     ["invalid_config", /配置文件格式不正确/, /JSON|mcpServers/],
   ];
@@ -198,6 +201,30 @@ test("bridge and library reasons explain the problem and next step", () => {
     assert.match(described.title, title, reason);
     assert.match(described.nextStep ?? "", nextStep, reason);
   }
+
+  const sourcePixelLimit = describeError(
+    makeError("invalid_request", "request failed", {
+      reason: "pixel_limit_exceeded",
+      field: "source",
+      max_pixels: 67108864,
+      source_width: 6144,
+      source_height: 6144,
+    }),
+  );
+  assert.match(sourcePixelLimit.title, /6144×6144/);
+  assert.match(sourcePixelLimit.title, /67108864/);
+
+  const previewLimit = describeError(
+    makeError("invalid_request", "preview too large", {
+      reason: "pixel_limit_exceeded",
+      max_dimension: 32768,
+      max_pixels: 67108864,
+      width: 40000,
+      height: 1056,
+    }),
+  );
+  assert.match(previewLimit.title, /预览画布 40000×1056/);
+  assert.match(previewLimit.nextStep ?? "", /帧数|列数/);
 
   const missingParent = describeError(
     makeError("invalid_request", "parent missing", { reason: "parent_missing", field: "config_path" }),

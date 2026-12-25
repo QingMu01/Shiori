@@ -76,11 +76,12 @@ function structureText(item: ImportWizardItem, index: number): string {
       <div class="card-body gap-2 py-3">
         <h2 class="text-base font-semibold">补充信息（可选）</h2>
         <p class="text-xs text-base-content/60">
-          标题默认使用文件名；可以只修改部分条目，或直接点击“确认并导入”。导入位置使用上传会话的默认位置。
+          标题默认使用文件名；可以只修改部分条目，或直接点击“确认并导入”。导入位置使用各上传会话的默认位置。
         </p>
         <div class="text-xs text-base-content/60">
           <template v-if="wizard.uploadExpiresAt">
             上传会话有效期至 {{ formatTime(wizard.uploadExpiresAt) }}，请在过期前完成导入。
+            <template v-if="wizard.batchCount > 1">（共 {{ wizard.batchCount }} 批自动上传）</template>
           </template>
           <template v-else>
             草稿有效期约 1 小时；如果提示上传会话或草稿已过期，请重新选择文件导入。

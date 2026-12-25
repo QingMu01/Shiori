@@ -25,7 +25,13 @@ import {
   switchLibrary,
 } from "./stores/connection.ts";
 import { events, latestEventSeq, startEvents, stopEvents } from "./stores/events.ts";
-import { VIEWS, navigation, openInbox, type ViewId } from "./stores/navigation.ts";
+import {
+  clearImportDrop,
+  importDrop,
+  queueImportDropPaths,
+  setImportDragging,
+} from "./stores/importDrop.ts";
+import { VIEWS, navigation, openImport, openInbox, type ViewId } from "./stores/navigation.ts";
 import { preferences } from "./stores/preferences.ts";
 
 const VIEW_COMPONENTS: Record<ViewId, Component> = {
@@ -52,9 +58,55 @@ const showBootLoader = computed(
 const sidebarViews = VIEWS;
 const contentRef = ref<HTMLElement | null>(null);
 let activeLibraryId = "";
+let unlistenDragDrop: (() => void) | null = null;
+let dragDropGeneration = 0;
+
+function canAcceptDroppedFiles(): boolean {
+  return connection.server !== null && connection.status === "connected";
+}
+
+async function registerDragDrop(): Promise<void> {
+  if (!isDesktopAvailable()) return;
+  const generation = ++dragDropGeneration;
+  try {
+    const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+    const off = await getCurrentWebview().onDragDropEvent((event) => {
+      if (generation !== dragDropGeneration) return;
+      const payload = event.payload;
+      if (payload.type === "enter" || payload.type === "over") {
+        setImportDragging(canAcceptDroppedFiles());
+        return;
+      }
+      if (payload.type === "drop") {
+        setImportDragging(false);
+        if (!canAcceptDroppedFiles()) return;
+        if (queueImportDropPaths(payload.paths) > 0) openImport();
+        return;
+      }
+      setImportDragging(false);
+    });
+    if (generation !== dragDropGeneration) {
+      off();
+      return;
+    }
+    unlistenDragDrop = off;
+  } catch {
+    // Native drag-drop is optional; the picker buttons remain available.
+  }
+}
+
+function unregisterDragDrop(): void {
+  dragDropGeneration += 1;
+  if (unlistenDragDrop) {
+    unlistenDragDrop();
+    unlistenDragDrop = null;
+  }
+  setImportDragging(false);
+}
 
 onMounted(() => {
   void boot();
+  void registerDragDrop();
 });
 
 watch(
@@ -70,10 +122,12 @@ watch(
   () => connection.status,
   async (value) => {
     if (value !== "connected") {
+      setImportDragging(false);
       stopEvents();
       stopAttention();
       if (!connection.server) {
         activeLibraryId = "";
+        clearImportDrop();
         resetAttention();
         resetCollections();
       }
@@ -108,6 +162,7 @@ watch(
 );
 
 onBeforeUnmount(() => {
+  unregisterDragDrop();
   stopEvents();
   stopAttention();
 });
@@ -357,6 +412,17 @@ async function stopForNewLibrary(): Promise<void> {
         @cancel="confirmNewLibrary = false"
       />
     </template>
+    <div
+      v-if="importDrop.dragging && connection.server"
+      class="pointer-events-none fixed inset-0 z-40 grid place-items-center bg-primary/10 backdrop-blur-[1px]"
+    >
+      <div class="rounded-box border-2 border-dashed border-primary bg-base-100/95 px-6 py-4 text-center shadow-xl">
+        <div class="text-base font-semibold">松开即可导入</div>
+        <div class="mt-1 text-xs text-base-content/70">
+          支持 PNG 图片或文件夹；松开后会打开导入页。
+        </div>
+      </div>
+    </div>
     <ToastStack />
   </div>
 </template>

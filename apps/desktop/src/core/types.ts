@@ -890,6 +890,7 @@ export interface ImportManifest {
 export interface ImportPreviewOptions {
   background?: PreviewBackground;
   columns?: number;
+  render_previews?: boolean;
 }
 
 export interface ImportPlanParams {
@@ -2007,12 +2008,14 @@ export interface ImportUploadFile {
   name?: string;
 }
 
-export interface ImportUploadResult {
+export interface ImportUploadBatch {
   upload_id: string;
-  files: ImportUploadFile[];
-  target_placement?: Placement;
-  total_bytes?: number;
   expires_at?: string;
+  files: ImportUploadFile[];
+}
+
+export interface ImportUploadResult {
+  batches: ImportUploadBatch[];
 }
 
 export interface McpConfigInstallResult {

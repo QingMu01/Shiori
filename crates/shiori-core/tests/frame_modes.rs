@@ -2250,7 +2250,7 @@ fn rotated_false_normalizes_to_omitted() {
     };
     let files = [PreviewFilePixels {
         info: file_info.clone(),
-        pixels,
+        pixels: pixels.into(),
     }];
     let processor = shiori_core::processor::selected_processor(PreviewKind::Frame).expect("proc");
     let make_selected = |rotated: Option<bool>| SelectedFrame {

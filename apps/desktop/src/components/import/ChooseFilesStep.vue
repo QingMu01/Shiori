@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from "vue";
+import { computed, onActivated, onMounted, ref, watch } from "vue";
 
 import ErrorNotice from "../ErrorNotice.vue";
 import { isDesktopAvailable, pickDirectory, pickFiles } from "../../core/desktop.ts";
 import { formatBytes } from "../../core/format.ts";
 import {
+  IMPORT_LIMIT_HINT,
   importSelectionIssues,
   isSupportedImagePath,
   summarizeImportSelection,
@@ -12,6 +13,7 @@ import {
 } from "../../core/importSources.ts";
 import { normalizeError } from "../../core/transport.ts";
 import type { ApiError } from "../../core/types.ts";
+import { importDrop, takeImportDropPaths } from "../../stores/importDrop.ts";
 import { uploadStageLabel } from "./importWizard.ts";
 import type { ImportWizard } from "./useImportWizard.ts";
 
@@ -26,11 +28,8 @@ const desktopAvailable = isDesktopAvailable();
 const entries = ref<SelectedEntry[]>([]);
 const duplicateMessage = ref("");
 const pickerError = ref<ApiError | null>(null);
-const dropActive = ref(false);
+const dropActive = computed(() => importDrop.dragging);
 const picking = ref(false);
-const viewActive = ref(true);
-let unlistenDragDrop: (() => void) | null = null;
-let listenerGeneration = 0;
 
 function addPaths(rawPaths: readonly string[], mode: "file" | "folder" | "auto"): void {
   if (wizard.uploading) return;
@@ -147,59 +146,25 @@ const uploadProgressText = computed(() => {
   return parts.join(" · ");
 });
 
-async function registerDragDrop(): Promise<void> {
-  if (!desktopAvailable) return;
-  const generation = ++listenerGeneration;
-  try {
-    const { getCurrentWebview } = await import("@tauri-apps/api/webview");
-    const off = await getCurrentWebview().onDragDropEvent((event) => {
-      if (generation !== listenerGeneration) return;
-      const payload = event.payload;
-      if (payload.type === "enter" || payload.type === "over") {
-        if (viewActive.value && !wizard.uploading) dropActive.value = true;
-        return;
-      }
-      if (payload.type === "drop") {
-        dropActive.value = false;
-        if (!viewActive.value || wizard.uploading) return;
-        if (payload.paths.length > 0) addPaths(payload.paths, "auto");
-        return;
-      }
-      dropActive.value = false;
-    });
-    if (generation !== listenerGeneration) {
-      off();
-      return;
-    }
-    unlistenDragDrop = off;
-  } catch {
-    // Native drag-drop is optional; the picker buttons remain available.
-  }
+function applyQueuedDrops(): void {
+  if (wizard.uploading) return;
+  const paths = takeImportDropPaths();
+  if (paths.length > 0) addPaths(paths, "auto");
 }
 
-function unregisterDragDrop(): void {
-  listenerGeneration += 1;
-  if (unlistenDragDrop) {
-    unlistenDragDrop();
-    unlistenDragDrop = null;
-  }
-}
+watch(
+  () => importDrop.pendingPaths.length,
+  (count) => {
+    if (count > 0) applyQueuedDrops();
+  },
+);
 
 onMounted(() => {
-  void registerDragDrop();
-});
-
-onBeforeUnmount(() => {
-  unregisterDragDrop();
+  applyQueuedDrops();
 });
 
 onActivated(() => {
-  viewActive.value = true;
-});
-
-onDeactivated(() => {
-  viewActive.value = false;
-  dropActive.value = false;
+  applyQueuedDrops();
 });
 </script>
 
@@ -222,11 +187,12 @@ onDeactivated(() => {
           ]"
         >
           <div class="text-sm font-medium">
-            {{ dropActive ? "松开即可添加文件和文件夹" : "拖拽 PNG 文件或文件夹到这里，或使用下方按钮" }}
+            {{ dropActive ? "松开即可添加文件和文件夹" : "拖拽 PNG 文件或文件夹到窗口任意位置，或使用下方按钮" }}
           </div>
           <div class="text-xs text-base-content/60">
             仅支持 PNG 图片；选择文件夹时会自动展开其中的 PNG。
           </div>
+          <div class="text-xs text-base-content/50">{{ IMPORT_LIMIT_HINT }}</div>
           <div class="mt-2 flex flex-wrap items-center justify-center gap-2">
             <button
               type="button"

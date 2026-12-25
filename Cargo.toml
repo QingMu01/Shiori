@@ -19,3 +19,21 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+# Preview rendering and large-PNG import spend most of dev-build time in
+# compression/hash crates; optimize these dependencies while keeping app code
+# debuggable.
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.fdeflate]
+opt-level = 2
+[profile.dev.package.zlib-rs]
+opt-level = 2
+[profile.dev.package.crc32fast]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2

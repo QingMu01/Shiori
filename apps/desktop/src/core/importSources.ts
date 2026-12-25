@@ -4,10 +4,48 @@ import type {
   FrameStructureSpec,
   ImportManifestItem,
   ImportMetadata,
+  ImportUploadBatch,
   ImportUploadFile,
 } from "./types.ts";
 
 export const SUPPORTED_IMAGE_EXTENSIONS = [".png"] as const;
+
+/** Mirrors the desktop batch and controlled-upload limits shown in the wizard. */
+export const MAX_UPLOAD_BATCH_FILES = 100;
+export const MAX_UPLOAD_BATCH_BYTES = 256 * 1024 * 1024;
+export const MAX_IMPORT_FILES = 1000;
+export const MAX_IMPORT_FILE_BYTES = 64 * 1024 * 1024;
+export const MAX_IMPORT_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
+export const IMPORT_LIMIT_HINT =
+  "超过 100 个文件或 256 MiB 会自动分批上传；单次最多 1000 个文件、总计 2 GiB，单个文件不超过 64 MiB。";
+
+export interface PreparedImportItem {
+  file: ImportUploadFile;
+  batchIndex: number;
+}
+
+/** Flattens upload batches in order while remembering each file's batch. */
+export function flattenUploadBatches(
+  batches: readonly ImportUploadBatch[],
+): PreparedImportItem[] {
+  const items: PreparedImportItem[] = [];
+  batches.forEach((batch, batchIndex) => {
+    for (const file of batch.files) items.push({ file, batchIndex });
+  });
+  return items;
+}
+
+/** Index of the first flattened item belonging to `batchIndex`. */
+export function batchItemOffset(
+  batches: readonly ImportUploadBatch[],
+  batchIndex: number,
+): number {
+  let offset = 0;
+  for (let index = 0; index < batchIndex && index < batches.length; index += 1) {
+    offset += batches[index].files.length;
+  }
+  return offset;
+}
 
 function baseName(path: string): string {
   const trimmed = path.trim();

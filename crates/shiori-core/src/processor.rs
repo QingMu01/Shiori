@@ -17,8 +17,10 @@ use crate::media::{MAX_SOURCE_DIMENSION, MAX_SOURCE_PIXELS};
 /// Multi-frame preview canvases (filmstrip/contact sheet for frame sequences
 /// and timed previews) use a bounded budget that covers a 12-frame 1080p
 /// sheet while keeping single-frame previews on the stricter source limits.
-pub const PREVIEW_SINGLE_MAX_DIMENSION: u32 = MAX_SOURCE_DIMENSION;
-pub const PREVIEW_SINGLE_MAX_PIXELS: u64 = MAX_SOURCE_PIXELS;
+pub const PREVIEW_SINGLE_MAX_DIMENSION: u32 = MAX_SOURCE_DIMENSION + 64;
+/// A source at the pixel cap still needs the fixed preview margin and label
+/// overhead, so the single-frame layout budget includes 512 KiB above the source cap.
+pub const PREVIEW_SINGLE_MAX_PIXELS: u64 = MAX_SOURCE_PIXELS + 512 * 1024;
 pub const PREVIEW_MULTI_MAX_DIMENSION: u32 = 32_768;
 pub const PREVIEW_MULTI_MAX_PIXELS: u64 = 64 * 1024 * 1024;
 
@@ -244,25 +246,53 @@ pub fn compute_layout_with_limits(
     })
 }
 
-fn background_pixel(
-    background: PreviewBackground,
+#[allow(clippy::too_many_arguments)]
+fn fill_cell_background(
+    image: &mut [u8],
+    width: u32,
+    height: u32,
     cell_x: u32,
     cell_y: u32,
-    x: u32,
-    y: u32,
-) -> [u8; 4] {
-    match background {
-        PreviewBackground::Checkerboard => {
-            let lx = x.saturating_sub(cell_x) / 8;
-            let ly = y.saturating_sub(cell_y) / 8;
-            if (lx + ly).is_multiple_of(2) {
-                [0xCC, 0xCC, 0xCC, 255]
-            } else {
-                [0xFF, 0xFF, 0xFF, 255]
+    cell_width: u32,
+    cell_height: u32,
+    background: PreviewBackground,
+) {
+    let x_end = cell_x.saturating_add(cell_width).min(width);
+    let y_end = cell_y.saturating_add(cell_height).min(height);
+    if cell_x >= x_end || cell_y >= y_end {
+        return;
+    }
+    let pixels_per_row = (x_end - cell_x) as usize;
+    let row_bytes = pixels_per_row * 4;
+    let stride = width as usize * 4;
+    for y in cell_y..y_end {
+        let start = y as usize * stride + cell_x as usize * 4;
+        let row = &mut image[start..start + row_bytes];
+        match background {
+            PreviewBackground::Light => {
+                for pixel in row.as_chunks_mut::<4>().0 {
+                    *pixel = [0xF5, 0xF5, 0xF5, 255];
+                }
+            }
+            PreviewBackground::Dark => {
+                for pixel in row.as_chunks_mut::<4>().0 {
+                    *pixel = [0x20, 0x20, 0x20, 255];
+                }
+            }
+            PreviewBackground::Checkerboard => {
+                let ly = (y - cell_y) / 8;
+                for (block_index, block) in row.chunks_mut(32).enumerate() {
+                    let pixel = if (block_index as u32 + ly).is_multiple_of(2) {
+                        [0xCC, 0xCC, 0xCC, 255]
+                    } else {
+                        [0xFF, 0xFF, 0xFF, 255]
+                    };
+                    for chunk in block.as_chunks_mut::<4>().0 {
+                        *chunk = pixel;
+                    }
+                }
             }
         }
-        PreviewBackground::Light => [0xF5, 0xF5, 0xF5, 255],
-        PreviewBackground::Dark => [0x20, 0x20, 0x20, 255],
     }
 }
 
@@ -393,6 +423,33 @@ pub fn compose_frame_pixels(
         ));
     }
     let mut canvas = vec![0u8; (display_width as usize) * (display_height as usize) * 4];
+    if !rotated
+        && trim.is_none()
+        && display_width == source_rect.width
+        && display_height == source_rect.height
+    {
+        // Fast path: no rotation/trim and the canvas matches the source rect.
+        let row_bytes = source_rect.width as usize * 4;
+        if source_rect.x == 0
+            && source_rect.y == 0
+            && source_rect.width == source_width
+            && source_rect.height == source_height
+        {
+            let canvas_len = canvas.len();
+            canvas.copy_from_slice(&source_rgba[..canvas_len]);
+        } else {
+            let source_stride = source_width as usize * 4;
+            let base_y = source_rect.y as usize;
+            let base_x = source_rect.x as usize * 4;
+            for row in 0..source_rect.height as usize {
+                let src_start = (base_y + row) * source_stride + base_x;
+                let dst_start = row * row_bytes;
+                canvas[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&source_rgba[src_start..src_start + row_bytes]);
+            }
+        }
+        return Ok(canvas);
+    }
     for y in 0..source_rect.height {
         for x in 0..source_rect.width {
             let sx = source_rect.x + x;
@@ -548,14 +605,16 @@ impl LayoutRenderCanvas {
             let cell_x = params.margin + col * (cell_width + params.gap);
             let cell_y = params.margin + row * (params.label_height + cell_height + params.gap);
             let full_height = params.label_height + cell_height;
-            for y in 0..full_height {
-                for x in 0..cell_width {
-                    let px = cell_x + x;
-                    let py = cell_y + y;
-                    let pixel = background_pixel(background, cell_x, cell_y, px, py);
-                    put_pixel(&mut image, width, height, px, py, pixel);
-                }
-            }
+            fill_cell_background(
+                &mut image,
+                width,
+                height,
+                cell_x,
+                cell_y,
+                cell_width,
+                full_height,
+                background,
+            );
             draw_label(
                 &mut image,
                 width,
@@ -609,28 +668,48 @@ impl LayoutRenderCanvas {
             dst.width,
             dst.height,
         )?;
-        for y in 0..dst.height {
-            for x in 0..dst.width {
-                let canvas_index = ((y as usize) * (dst.width as usize) + x as usize) * 4;
-                let pixel = &canvas[canvas_index..canvas_index + 4];
-                let a = pixel[3] as u32;
+        let x_end = dst.x.saturating_add(dst.width).min(width);
+        let y_end = dst.y.saturating_add(dst.height).min(height);
+        if dst.x >= x_end || dst.y >= y_end {
+            return Ok(());
+        }
+        let copy_pixels = (x_end - dst.x) as usize;
+        let copy_bytes = copy_pixels * 4;
+        for y in dst.y..y_end {
+            let canvas_row = (y - dst.y) as usize * dst.width as usize * 4;
+            let src_row = &canvas[canvas_row..canvas_row + copy_bytes];
+            let dst_row_start = y as usize * width as usize * 4 + dst.x as usize * 4;
+            let dst_row = &mut self.image[dst_row_start..dst_row_start + copy_bytes];
+            if src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+            {
+                dst_row.copy_from_slice(src_row);
+                continue;
+            }
+            for (dst_pixel, src_pixel) in dst_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0)
+            {
+                let a = src_pixel[3] as u32;
                 if a == 0 {
                     continue;
                 }
-                let dx = dst.x + x;
-                let dy = dst.y + y;
-                if dx >= width || dy >= height {
+                if a == 255 {
+                    *dst_pixel = *src_pixel;
                     continue;
                 }
-                let dst_index = ((dy as usize) * (width as usize) + dx as usize) * 4;
                 let inv = 255 - a;
                 for channel in 0..3 {
-                    let src_c = pixel[channel] as u32;
-                    let dst_c = self.image[dst_index + channel] as u32;
-                    let blended = (src_c * a + dst_c * inv + 127) / 255;
-                    self.image[dst_index + channel] = blended.min(255) as u8;
+                    let src_c = src_pixel[channel] as u32;
+                    let dst_c = dst_pixel[channel] as u32;
+                    dst_pixel[channel] = ((src_c * a + dst_c * inv + 127) / 255).min(255) as u8;
                 }
-                self.image[dst_index + 3] = 255;
+                dst_pixel[3] = 255;
             }
         }
         Ok(())

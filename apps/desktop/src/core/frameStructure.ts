@@ -201,6 +201,39 @@ export function formFromSpec(spec: FrameStructureSpec): FrameStructureForm {
   };
 }
 
+export interface GridCellSuggestion {
+  width: number;
+  height: number;
+}
+
+/**
+ * Fills a regular grid's cell size by evenly dividing the whole source image.
+ * Regular grids never carry an origin or gap; flooring leaves the remainder as
+ * the reported right/bottom margin instead of inventing extra pixels.
+ */
+export function autoGridCell(
+  grid: GridForm,
+  source: { width: number; height: number },
+): GridCellSuggestion | null {
+  if (
+    !Number.isSafeInteger(source.width) ||
+    !Number.isSafeInteger(source.height) ||
+    source.width <= 0 ||
+    source.height <= 0
+  ) {
+    return null;
+  }
+  const columns = parseIntText(grid.columns);
+  const rows = parseIntText(grid.rows);
+  if (columns === undefined || rows === undefined || columns <= 0 || rows <= 0) {
+    return null;
+  }
+  const width = Math.floor(source.width / columns);
+  const height = Math.floor(source.height / rows);
+  if (width <= 0 || height <= 0) return null;
+  return { width, height };
+}
+
 export function splitKeyList(text: string): string[] {
   return text
     .split(/[\r\n,，]+/)

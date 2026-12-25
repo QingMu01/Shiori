@@ -255,6 +255,7 @@ export const WARNING_LABELS: LabelMap = {
   grid_margin_unused: "网格未覆盖全部边距",
   empty_slot_not_in_sequence: "空槽未被序列引用",
   sequence_includes_empty_frame: "序列包含空帧",
+  draft_preview_skipped: "草稿预览已跳过",
 };
 
 export function warningLabel(code: string | undefined): string {
@@ -521,6 +522,9 @@ export const REASON_LABELS: LabelMap = {
   upload_offset_mismatch: "上传分块偏移不匹配",
   upload_file_too_large: "上传文件超过大小上限",
   upload_limit_exceeded: "上传会话超过文件数量或总大小上限",
+  pixel_limit_exceeded: "源图像素超过解码上限",
+  dimension_limit_exceeded: "源图边长超过解码上限",
+  file_too_large: "源文件超过大小上限",
   upload_empty: "上传会话没有文件",
   upload_cancelled: "上传已取消",
   upload_file_changed: "源文件在上传过程中发生了变化",
@@ -689,6 +693,58 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
         return {
           title: "上传会话超过文件数量或总大小上限。",
           nextStep: "请减少单次上传的文件数量或总大小，分批导入。",
+        };
+      }
+      if (reason === "pixel_limit_exceeded") {
+        const sourceWidth = detailString(error, "source_width");
+        const sourceHeight = detailString(error, "source_height");
+        const maxPixels = detailString(error, "max_pixels");
+        const previewWidth = detailString(error, "width");
+        const previewHeight = detailString(error, "height");
+        if (field === "source" && sourceWidth && sourceHeight && maxPixels) {
+          return {
+            title: `源图 ${sourceWidth}×${sourceHeight} 超过 ${maxPixels} 像素解码上限，当前条目无法预演或导入。`,
+            nextStep: "请缩小源图或压缩后重新选择；单边不得超过 8192 像素，总像素不得超过 67,108,864。",
+          };
+        }
+        if (field !== "source" && previewWidth && previewHeight) {
+          return {
+            title: `预览画布 ${previewWidth}×${previewHeight} 超过上限。`,
+            nextStep: "请减少帧数、调整网格列数或缩小单帧尺寸后重试；源文件本身不受影响。",
+          };
+        }
+        return {
+          title: `${reasonLabel(reason)}，当前条目无法预演或导入。`,
+          nextStep: "请在列表中移除该条目后继续导入其余素材，或缩小源图/压缩文件后重新选择。",
+        };
+      }
+      if (reason === "dimension_limit_exceeded") {
+        const sourceWidth = detailString(error, "source_width");
+        const sourceHeight = detailString(error, "source_height");
+        const maxDimension = detailString(error, "max_dimension");
+        const previewWidth = detailString(error, "width");
+        const previewHeight = detailString(error, "height");
+        if (field === "source" && sourceWidth && sourceHeight) {
+          return {
+            title: `源图 ${sourceWidth}×${sourceHeight} 超过单边 ${maxDimension ?? "8192"} 像素解码上限，当前条目无法预演或导入。`,
+            nextStep: "请缩小源图或压缩后重新选择。",
+          };
+        }
+        if (field !== "source" && previewWidth && previewHeight) {
+          return {
+            title: `预览画布 ${previewWidth}×${previewHeight} 超过单边上限。`,
+            nextStep: "请减少帧数、调整网格列数或缩小单帧尺寸后重试；源文件本身不受影响。",
+          };
+        }
+        return {
+          title: `${reasonLabel(reason)}，当前条目无法预演或导入。`,
+          nextStep: "请在列表中移除该条目后继续导入其余素材，或缩小源图/压缩文件后重新选择。",
+        };
+      }
+      if (reason === "file_too_large") {
+        return {
+          title: `${reasonLabel(reason)}，当前条目无法预演或导入。`,
+          nextStep: "请在列表中移除该条目后继续导入其余素材，或缩小源图/压缩文件后重新选择。",
         };
       }
       if (reason === "invalid_json") {

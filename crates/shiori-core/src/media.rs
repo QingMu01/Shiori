@@ -4,9 +4,11 @@
 //! expanded to straight-alpha RGBA8 for counting transparent pixels; source
 //! pixels are never resampled.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use png::{ColorType, Transformations};
 use shiori_api::{ApiError, ErrorCode, TechnicalFacts};
@@ -17,8 +19,8 @@ use crate::auth::sha256_hex;
 pub const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 /// Single image dimension limit from contract §2.1.
 pub const MAX_SOURCE_DIMENSION: u32 = 8192;
-/// Total decoded pixel limit from contract §2.1.
-pub const MAX_SOURCE_PIXELS: u64 = 16_777_216;
+/// Total decoded pixel limit from contract §2.1 (8192 × 8192 RGBA8).
+pub const MAX_SOURCE_PIXELS: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
@@ -74,7 +76,7 @@ impl DecodedPixels {
 pub struct DecodedSource {
     pub sha256: String,
     pub size_bytes: u64,
-    pub pixels: DecodedPixels,
+    pub pixels: Arc<DecodedPixels>,
 }
 
 impl DecodedSource {
@@ -83,6 +85,55 @@ impl DecodedSource {
             .image()
             .technical_facts(self.sha256.clone(), self.size_bytes)
     }
+}
+
+const DECODE_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+struct CachedDecode {
+    sha256: String,
+    pixels: Arc<DecodedPixels>,
+    bytes: usize,
+}
+
+fn decode_cache() -> &'static Mutex<VecDeque<CachedDecode>> {
+    static CACHE: OnceLock<Mutex<VecDeque<CachedDecode>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Decodes a PNG by content hash with a bounded LRU so repeated import plans
+/// during manual frame tuning reuse the RGBA buffer instead of re-inflating.
+pub fn decode_png_bytes_cached(sha256: &str, bytes: &[u8]) -> Result<Arc<DecodedPixels>, ApiError> {
+    if !sha256.is_empty() {
+        let mut cache = decode_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(position) = cache.iter().position(|entry| entry.sha256 == sha256) {
+            let entry = cache.remove(position).expect("cache position exists");
+            let pixels = entry.pixels.clone();
+            cache.push_back(entry);
+            return Ok(pixels);
+        }
+    }
+    let decoded = Arc::new(decode_png_bytes(bytes)?);
+    let entry_bytes = decoded.rgba.len();
+    if !sha256.is_empty() && entry_bytes > 0 && entry_bytes <= DECODE_CACHE_MAX_BYTES {
+        let mut cache = decode_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut total: usize = cache.iter().map(|entry| entry.bytes).sum();
+        while total + entry_bytes > DECODE_CACHE_MAX_BYTES {
+            let Some(evicted) = cache.pop_front() else {
+                break;
+            };
+            total = total.saturating_sub(evicted.bytes);
+        }
+        cache.push_back(CachedDecode {
+            sha256: sha256.to_string(),
+            pixels: decoded.clone(),
+            bytes: entry_bytes,
+        });
+    }
+    Ok(decoded)
 }
 
 /// Reads a source file once (bounded by the 64 MiB limit), hashes its bytes
@@ -109,7 +160,7 @@ pub fn read_and_decode_source(path: &Path) -> Result<DecodedSource, ApiError> {
     }
     let size_bytes = bytes.len() as u64;
     let sha256 = hex::encode(hasher.finalize());
-    let pixels = decode_png_bytes(&bytes)?;
+    let pixels = decode_png_bytes_cached(&sha256, &bytes)?;
     Ok(DecodedSource {
         sha256,
         size_bytes,
@@ -197,17 +248,21 @@ fn decode_png_reader<R: Read + Seek>(
         )
         .with_detail("reason", "dimension_limit_exceeded")
         .with_detail("field", "source")
-        .with_detail("max_dimension", MAX_SOURCE_DIMENSION));
+        .with_detail("max_dimension", MAX_SOURCE_DIMENSION)
+        .with_detail("source_width", width)
+        .with_detail("source_height", height));
     }
     let total_pixels = width as u64 * height as u64;
     if total_pixels > MAX_SOURCE_PIXELS {
         return Err(ApiError::new(
             ErrorCode::InvalidRequest,
-            "source image exceeds maximum pixel count of 16777216",
+            format!("source image exceeds maximum pixel count of {MAX_SOURCE_PIXELS}"),
         )
         .with_detail("reason", "pixel_limit_exceeded")
         .with_detail("field", "source")
-        .with_detail("max_pixels", MAX_SOURCE_PIXELS));
+        .with_detail("max_pixels", MAX_SOURCE_PIXELS)
+        .with_detail("source_width", width)
+        .with_detail("source_height", height));
     }
     let has_alpha_channel =
         has_trns || matches!(color_type, ColorType::GrayscaleAlpha | ColorType::Rgba);
@@ -227,8 +282,18 @@ fn decode_png_reader<R: Read + Seek>(
         .with_detail("reason", "invalid_png")
         .with_detail("field", "source"));
     }
-    let raw = &buffer[..frame.buffer_size()];
-    let rgba = to_rgba8(raw, frame.color_type, width, height)?;
+    let raw_len = frame.buffer_size();
+    let rgba = if frame.color_type == ColorType::Rgba {
+        // RGBA sources are already in the target layout; avoid a second full-size copy.
+        let expected = (width as usize) * (height as usize) * 4;
+        if raw_len < expected {
+            return invalid_decoded();
+        }
+        buffer.truncate(expected);
+        buffer
+    } else {
+        to_rgba8(&buffer[..raw_len], frame.color_type, width, height)?
+    };
     let mut transparent_pixel_count = 0u64;
     for pixel in rgba.as_chunks::<4>().0 {
         if pixel[3] < 255 {
@@ -369,17 +434,21 @@ fn inspect_png_reader<R: Read + Seek>(
         )
         .with_detail("reason", "dimension_limit_exceeded")
         .with_detail("field", "source")
-        .with_detail("max_dimension", MAX_SOURCE_DIMENSION));
+        .with_detail("max_dimension", MAX_SOURCE_DIMENSION)
+        .with_detail("source_width", width)
+        .with_detail("source_height", height));
     }
     let total_pixels = width as u64 * height as u64;
     if total_pixels > MAX_SOURCE_PIXELS {
         return Err(ApiError::new(
             ErrorCode::InvalidRequest,
-            "source image exceeds maximum pixel count of 16777216",
+            format!("source image exceeds maximum pixel count of {MAX_SOURCE_PIXELS}"),
         )
         .with_detail("reason", "pixel_limit_exceeded")
         .with_detail("field", "source")
-        .with_detail("max_pixels", MAX_SOURCE_PIXELS));
+        .with_detail("max_pixels", MAX_SOURCE_PIXELS)
+        .with_detail("source_width", width)
+        .with_detail("source_height", height));
     }
     let has_alpha_channel =
         has_trns || matches!(color_type, ColorType::GrayscaleAlpha | ColorType::Rgba);
@@ -546,4 +615,51 @@ pub fn read_source_bytes(path: &Path) -> Result<(Vec<u8>, String, u64), ApiError
     let size_bytes = bytes.len() as u64;
     let sha256 = hex::encode(hasher.finalize());
     Ok((bytes, sha256, size_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+
+    #[test]
+    fn source_pixel_limit_accepts_above_old_cap_and_reports_dimensions() {
+        let width = 4096u32;
+        let height = 4097u32;
+        let rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        let png_bytes =
+            crate::processor::encode_rgba_png(width, height, &rgba).expect("encode large png");
+        let decoded = decode_png_bytes(&png_bytes).expect("decode above old pixel cap");
+        assert_eq!(decoded.width, width);
+        assert_eq!(decoded.height, height);
+        assert_eq!(decoded.total_pixel_count, 16_781_312);
+
+        let wide = vec![0u8; 8193 * 4];
+        let wide_png = crate::processor::encode_rgba_png(8193, 1, &wide).expect("encode wide png");
+        let error = decode_png_bytes(&wide_png).expect_err("dimension limit");
+        assert_eq!(
+            error.details.get("reason").and_then(Value::as_str),
+            Some("dimension_limit_exceeded")
+        );
+        assert_eq!(
+            error.details.get("source_width").and_then(Value::as_u64),
+            Some(8193)
+        );
+        assert_eq!(
+            error.details.get("source_height").and_then(Value::as_u64),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn decode_cache_reuses_the_rgba_buffer_by_content_hash() {
+        let rgba = vec![0x7Fu8; 8 * 8 * 4];
+        let png_bytes = crate::processor::encode_rgba_png(8, 8, &rgba).expect("encode png");
+        let first = decode_png_bytes_cached("cache-test-sha", &png_bytes).expect("first decode");
+        let second = decode_png_bytes_cached("cache-test-sha", &png_bytes).expect("cached decode");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.width, 8);
+        assert_eq!(first.height, 8);
+    }
 }

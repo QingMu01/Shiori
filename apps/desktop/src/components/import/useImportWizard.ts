@@ -10,7 +10,9 @@ import {
   subscribeImportUploadProgress,
   type ImportUploadProgress,
 } from "../../core/desktop.ts";
+import { shortId } from "../../core/format.ts";
 import { defaultFrameStructureForm, formFromSpec } from "../../core/frameStructure.ts";
+import { batchItemOffset, flattenUploadBatches } from "../../core/importSources.ts";
 import { buildPreviewOptions } from "../../core/import.ts";
 import { makeError, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
 import type {
@@ -18,8 +20,8 @@ import type {
   DetectFrameStructureCandidate,
   ImportDraftItem,
   ImportPlanItemResult,
-  ImportPlanParams,
   ImportPlanResult,
+  ImportUploadBatch,
   ImportUploadResult,
   JobView,
   PreviewBackground,
@@ -36,13 +38,42 @@ import {
   type ImportWizardItem,
 } from "./importWizard.ts";
 
+const PLAN_CONCURRENCY = 2;
+
+interface BatchPlanState {
+  batchIndex: number;
+  uploadId: string;
+  fingerprint: string;
+  result: ImportPlanResult;
+}
+
+interface ItemPlanEntry {
+  key: string;
+  uploadId: string;
+  fingerprint: string;
+  previewKey: string;
+  withPreviews: boolean;
+  draftId: string;
+  expiresAt: string;
+  item: ImportPlanItemResult | null;
+  loading: boolean;
+  error: ApiError | null;
+}
+
+export interface ImportJobState {
+  batchIndex: number;
+  jobId: string;
+  job: JobView | null;
+  error: ApiError | null;
+  loading: boolean;
+}
+
 export function useImportWizard() {
   const step = ref(0);
   const items = ref<ImportWizardItem[]>([]);
+  const batches = ref<ImportUploadBatch[]>([]);
   const selectedIndex = ref(0);
 
-  const uploadId = ref<string | null>(null);
-  const uploadExpiresAt = ref<string | null>(null);
   const uploading = ref(false);
   const uploadProgress = ref<ImportUploadProgress | null>(null);
   const uploadError = ref<ApiError | null>(null);
@@ -52,27 +83,184 @@ export function useImportWizard() {
   const background = ref<PreviewBackground>("checkerboard");
   const columnsText = ref(DEFAULT_PREVIEW_COLUMNS);
 
-  const planResult = ref<ImportPlanResult | null>(null);
-  const planLoading = ref(false);
-  const planError = ref<ApiError | null>(null);
-  const planStale = ref(false);
+  const batchPlans = ref<BatchPlanState[]>([]);
+  const itemPlans = ref<Record<string, ItemPlanEntry>>({});
+  const ensureLoading = ref(false);
+  const ensurePlanError = ref<ApiError | null>(null);
 
   const committing = ref(false);
   const commitError = ref<ApiError | null>(null);
 
-  const jobId = ref<string | null>(null);
-  const job = ref<JobView | null>(null);
-  const jobError = ref<ApiError | null>(null);
-  const jobLoading = ref(false);
+  const jobs = ref<ImportJobState[]>([]);
+  const commitKeys = new Map<number, string>();
 
   let uploadGeneration = 0;
   let uploadRequestGeneration = 0;
   let detectionToken = 0;
-  let planGeneration = 0;
   let jobGeneration = 0;
   let viewActive = true;
   let autoPlanTimer: ReturnType<typeof setTimeout> | null = null;
   let jobTimer: ReturnType<typeof setTimeout> | null = null;
+  const planRequests = new Map<string, Promise<ImportPlanItemResult | null>>();
+  const planTokens = new Map<string, number>();
+
+  const uploadExpiresAt = computed<string | null>(() => {
+    const times = batches.value
+      .map((batch) => batch.expires_at)
+      .filter((value): value is string => typeof value === "string" && value.length > 0)
+      .sort();
+    return times[0] ?? null;
+  });
+  const batchCount = computed(() => batches.value.length);
+
+  function uploadIdForItem(item: ImportWizardItem): string | null {
+    return batches.value[item.batchIndex]?.upload_id ?? null;
+  }
+
+  function planKeyFor(item: ImportWizardItem): string {
+    return `${uploadIdForItem(item) ?? ""}\u0000${item.uploadFile.path}`;
+  }
+
+  function blankItemPlanEntry(key: string, uploadId: string): ItemPlanEntry {
+    return {
+      key,
+      uploadId,
+      fingerprint: "",
+      previewKey: "",
+      withPreviews: false,
+      draftId: "",
+      expiresAt: "",
+      item: null,
+      loading: false,
+      error: null,
+    };
+  }
+
+  function setItemPlanEntry(
+    key: string,
+    uploadId: string,
+    patch: Partial<ItemPlanEntry>,
+  ): void {
+    const current = itemPlans.value[key] ?? blankItemPlanEntry(key, uploadId);
+    itemPlans.value = {
+      ...itemPlans.value,
+      [key]: { ...current, ...patch, key, uploadId },
+    };
+  }
+
+  function deleteItemPlanEntry(key: string): void {
+    if (!(key in itemPlans.value)) return;
+    const next = { ...itemPlans.value };
+    delete next[key];
+    itemPlans.value = next;
+  }
+
+  function itemForBatchLocal(batchIndex: number, localIndex: number): ImportWizardItem | null {
+    const offset = batchItemOffset(batches.value, batchIndex);
+    return items.value[offset + localIndex] ?? null;
+  }
+
+  const builtItems = computed(() =>
+    items.value.map((item) => buildWizardManifestItem(item)),
+  );
+  const itemFingerprints = computed(() =>
+    builtItems.value.map((entry) => JSON.stringify(entry.manifestItem)),
+  );
+  const itemIssues = computed(() => builtItems.value.map((entry) => entry.issues));
+  const hasLocalIssues = computed(() => itemIssues.value.some((list) => list.length > 0));
+
+  const selectedItem = computed<ImportWizardItem | null>(
+    () => items.value[selectedIndex.value] ?? null,
+  );
+  const selectedItemIssues = computed(() => itemIssues.value[selectedIndex.value] ?? []);
+  const selectedItemFingerprint = computed(
+    () => itemFingerprints.value[selectedIndex.value] ?? "",
+  );
+  const selectedEntry = computed<ItemPlanEntry | null>(() => {
+    const item = selectedItem.value;
+    if (!item) return null;
+    return itemPlans.value[planKeyFor(item)] ?? null;
+  });
+
+  const detectingCount = computed(() => items.value.filter((item) => item.detecting).length);
+  const allDetected = computed(
+    () => items.value.length > 0 && items.value.every((item) => !item.detecting),
+  );
+  const manifestFingerprint = computed(() =>
+    JSON.stringify(builtItems.value.map((entry) => entry.manifestItem)),
+  );
+  const previewOptions = computed(() => buildPreviewOptions(background.value, columnsText.value));
+  const previewOptionsKey = computed(() => JSON.stringify(previewOptions.value));
+
+  function planItemFor(index: number): ImportPlanItemResult | null {
+    const item = items.value[index];
+    if (!item) return null;
+    const entry = itemPlans.value[planKeyFor(item)];
+    if (!entry?.item) return null;
+    return { ...entry.item, index };
+  }
+
+  const selectedPlanItem = computed<ImportPlanItemResult | null>(() =>
+    planItemFor(selectedIndex.value),
+  );
+  const selectedDraft = computed<ImportDraftItem | null>(() => {
+    const entry = selectedPlanItem.value;
+    return entry?.ok ? entry.draft ?? null : null;
+  });
+
+  const planLoading = computed(
+    () =>
+      ensureLoading.value ||
+      items.value.some((item) => itemPlans.value[planKeyFor(item)]?.loading === true),
+  );
+  const planError = computed<ApiError | null>(
+    () => selectedEntry.value?.error ?? ensurePlanError.value,
+  );
+  const planStale = computed(() => {
+    const entry = selectedEntry.value;
+    if (!entry?.item) return false;
+    const fingerprint = selectedItemFingerprint.value;
+    if (entry.fingerprint !== fingerprint) return true;
+    if (!entry.withPreviews) return true;
+    return entry.previewKey !== previewOptionsKey.value;
+  });
+
+  const planResult = computed<ImportPlanResult | null>(() => {
+    if (items.value.length === 0 || batches.value.length === 0) return null;
+    const plannedItems: ImportPlanItemResult[] = [];
+    let expiresAt = "";
+    let draftId = "";
+    for (let index = 0; index < items.value.length; index += 1) {
+      const item = items.value[index];
+      const entry = itemPlans.value[planKeyFor(item)];
+      if (!entry || !entry.item || entry.loading || entry.error !== null) return null;
+      if (entry.fingerprint !== (itemFingerprints.value[index] ?? "")) return null;
+      plannedItems.push({ ...entry.item, index });
+      if (entry.expiresAt && (!expiresAt || entry.expiresAt < expiresAt)) {
+        expiresAt = entry.expiresAt;
+      }
+      if (!draftId) draftId = entry.draftId;
+    }
+    const successCount = plannedItems.filter((entry) => entry.ok).length;
+    const failureCount = plannedItems.length - successCount;
+    return {
+      draft_id: draftId,
+      expires_at: expiresAt,
+      items: plannedItems,
+      success_count: successCount,
+      failure_count: failureCount,
+      status: failureCount === 0 ? "succeeded" : successCount > 0 ? "partial" : "failed",
+    };
+  });
+
+  const planDraftLabel = computed(() => {
+    const entry = selectedEntry.value;
+    if (entry?.draftId) return shortId(entry.draftId);
+    const count = items.value.filter(
+      (item) => (itemPlans.value[planKeyFor(item)]?.draftId ?? "") !== "",
+    ).length;
+    return count > 0 ? `${count} 个条目草稿` : "";
+  });
 
   function planSucceeded(result: ImportPlanResult): boolean {
     return (
@@ -83,38 +271,6 @@ export function useImportWizard() {
     );
   }
 
-  function planItemFor(index: number): ImportPlanItemResult | null {
-    const result = planResult.value;
-    if (!result) return null;
-    return result.items.find((entry) => entry.index === index) ?? result.items[index] ?? null;
-  }
-
-  const selectedItem = computed<ImportWizardItem | null>(
-    () => items.value[selectedIndex.value] ?? null,
-  );
-  const selectedPlanItem = computed<ImportPlanItemResult | null>(() =>
-    planItemFor(selectedIndex.value),
-  );
-  const selectedDraft = computed<ImportDraftItem | null>(() => {
-    const entry = selectedPlanItem.value;
-    return entry?.ok ? entry.draft ?? null : null;
-  });
-
-  const builtItems = computed(() =>
-    items.value.map((item) => buildWizardManifestItem(item)),
-  );
-  const itemIssues = computed(() => builtItems.value.map((entry) => entry.issues));
-  const hasLocalIssues = computed(() => itemIssues.value.some((list) => list.length > 0));
-  const selectedItemIssues = computed(() => itemIssues.value[selectedIndex.value] ?? []);
-
-  const detectingCount = computed(() => items.value.filter((item) => item.detecting).length);
-  const allDetected = computed(
-    () => items.value.length > 0 && items.value.every((item) => !item.detecting),
-  );
-  const manifestFingerprint = computed(() =>
-    JSON.stringify(builtItems.value.map((entry) => entry.manifestItem)),
-  );
-  const previewOptions = computed(() => buildPreviewOptions(background.value, columnsText.value));
   const planReady = computed(() => {
     const result = planResult.value;
     return result !== null && planSucceeded(result);
@@ -127,6 +283,8 @@ export function useImportWizard() {
       !hasLocalIssues.value &&
       detectingCount.value === 0 &&
       !planLoading.value &&
+      !ensureLoading.value &&
+      !committing.value &&
       planError.value === null &&
       !(planResult.value !== null && !planReady.value),
   );
@@ -137,18 +295,20 @@ export function useImportWizard() {
   const commitNeedsRestart = computed(
     () => commitError.value !== null && requiresFreshUpload(commitError.value),
   );
+  const jobLoading = computed(() => jobs.value.some((state) => state.loading));
 
   // --- detection -------------------------------------------------------------
 
-  async function detectItem(
-    target: ImportWizardItem,
-    generation: number,
-    id: string,
-  ): Promise<void> {
+  async function detectItem(target: ImportWizardItem, generation: number): Promise<void> {
     const token = ++detectionToken;
     target.detectGeneration = token;
     target.detecting = true;
     target.detectError = null;
+    const id = uploadIdForItem(target);
+    if (!id) {
+      target.detecting = false;
+      return;
+    }
     try {
       const outcome = await api.detectFrameStructure({
         upload_id: id,
@@ -156,12 +316,14 @@ export function useImportWizard() {
       });
       if (
         uploadGeneration !== generation ||
-        uploadId.value !== id ||
+        uploadIdForItem(target) !== id ||
         target.detectGeneration !== token
       ) {
         return;
       }
       target.candidates = outcome.candidates;
+      target.sourceWidth = outcome.source_width;
+      target.sourceHeight = outcome.source_height;
       const first = outcome.candidates[0];
       if (first) {
         target.selectedCandidateId = first.candidate_id;
@@ -173,7 +335,7 @@ export function useImportWizard() {
     } catch (caught) {
       if (
         uploadGeneration !== generation ||
-        uploadId.value !== id ||
+        uploadIdForItem(target) !== id ||
         target.detectGeneration !== token
       ) {
         return;
@@ -181,28 +343,42 @@ export function useImportWizard() {
       target.candidates = [];
       target.selectedCandidateId = "";
       target.frameForm = defaultFrameStructureForm();
-      target.detectError = normalizeError(caught);
+      const error = normalizeError(caught);
+      const sourceWidth = Number(error.details.source_width);
+      const sourceHeight = Number(error.details.source_height);
+      target.sourceWidth =
+        Number.isSafeInteger(sourceWidth) && sourceWidth > 0 ? sourceWidth : null;
+      target.sourceHeight =
+        Number.isSafeInteger(sourceHeight) && sourceHeight > 0 ? sourceHeight : null;
+      target.detectError = error;
     } finally {
       if (
         uploadGeneration === generation &&
-        uploadId.value === id &&
+        uploadIdForItem(target) === id &&
         target.detectGeneration === token
       ) {
         target.detecting = false;
+        const selected = selectedItem.value;
+        if (
+          step.value === 1 &&
+          selected &&
+          planKeyFor(selected) === planKeyFor(target)
+        ) {
+          scheduleSelectedPlan(120);
+        }
       }
     }
   }
 
-  async function runInitialDetection(generation: number, id: string): Promise<void> {
+  async function runInitialDetection(generation: number): Promise<void> {
     const snapshot = items.value.slice();
-    const tasks = snapshot.map((item) => () => detectItem(item, generation, id));
+    const tasks = snapshot.map((item) => () => detectItem(item, generation));
     await runWithConcurrency(tasks, DETECT_CONCURRENCY);
   }
 
   function retryDetect(item: ImportWizardItem): void {
-    const id = uploadId.value;
-    if (!id || uploading.value) return;
-    void detectItem(item, uploadGeneration, id);
+    if (uploading.value || !uploadIdForItem(item)) return;
+    void detectItem(item, uploadGeneration);
   }
 
   function applyCandidate(item: ImportWizardItem, candidate: DetectFrameStructureCandidate): void {
@@ -222,27 +398,30 @@ export function useImportWizard() {
 
   // --- upload ----------------------------------------------------------------
 
+  function cancelUploadBestEffort(id: string): void {
+    void importUploadCancel(id).catch(() => undefined);
+  }
+
   function acceptUploadResult(result: ImportUploadResult): void {
     uploadGeneration += 1;
     const generation = uploadGeneration;
     clearAutoPlanTimer();
-    clearPlanState();
     stopJobTimer();
     jobGeneration += 1;
-    uploadId.value = result.upload_id;
-    uploadExpiresAt.value = result.expires_at ?? null;
+    clearPlanState();
+    batches.value = result.batches;
+    items.value = flattenUploadBatches(result.batches).map(({ file, batchIndex }) =>
+      createWizardItem(file, batchIndex),
+    );
+    jobs.value = [];
+    commitKeys.clear();
+    selectedIndex.value = 0;
     uploadCommitted.value = false;
     commitAttempted.value = false;
     committing.value = false;
     commitError.value = null;
-    jobId.value = null;
-    job.value = null;
-    jobError.value = null;
-    jobLoading.value = false;
-    items.value = result.files.map((file) => createWizardItem(file));
-    selectedIndex.value = 0;
     step.value = 1;
-    void runInitialDetection(generation, result.upload_id);
+    void runInitialDetection(generation);
   }
 
   async function uploadSelection(paths: readonly string[]): Promise<void> {
@@ -258,12 +437,12 @@ export function useImportWizard() {
       });
       const result = await importUploadPrepare({ paths: [...paths] });
       if (generation !== uploadRequestGeneration) {
-        // Reset happened while preparing; discard the created session politely.
-        void importUploadCancel(result.upload_id).catch(() => undefined);
+        // Reset happened while preparing; discard the created sessions politely.
+        for (const batch of result.batches) cancelUploadBestEffort(batch.upload_id);
         return;
       }
-      if (result.files.length === 0) {
-        void importUploadCancel(result.upload_id).catch(() => undefined);
+      if (result.batches.every((batch) => batch.files.length === 0)) {
+        for (const batch of result.batches) cancelUploadBestEffort(batch.upload_id);
         uploadError.value = makeError("invalid_request", "没有找到可导入的 PNG 文件。", {
           field: "paths",
           reason: "missing_field",
@@ -291,67 +470,151 @@ export function useImportWizard() {
   }
 
   function clearPlanState(): void {
-    planGeneration += 1;
-    planLoading.value = false;
-    planResult.value = null;
-    planError.value = null;
-    planStale.value = false;
+    itemPlans.value = {};
+    batchPlans.value = [];
+    ensurePlanError.value = null;
+    ensureLoading.value = false;
+  }
+
+  function planOne(
+    index: number,
+    options: { previews: boolean; force?: boolean },
+  ): Promise<ImportPlanItemResult | null> {
+    const item = items.value[index];
+    if (!item || item.detecting) return Promise.resolve(null);
+    if ((itemIssues.value[index]?.length ?? 0) > 0) return Promise.resolve(null);
+    const uploadId = uploadIdForItem(item);
+    const built = builtItems.value[index];
+    if (!uploadId || !built) return Promise.resolve(null);
+    const key = planKeyFor(item);
+    const fingerprint = itemFingerprints.value[index] ?? "";
+    const previewKey = previewOptionsKey.value;
+    const existing = itemPlans.value[key];
+    if (
+      !options.force &&
+      existing &&
+      existing.fingerprint === fingerprint &&
+      !existing.loading &&
+      existing.error === null &&
+      existing.item !== null &&
+      (!options.previews ||
+        (existing.withPreviews && existing.previewKey === previewKey))
+    ) {
+      return Promise.resolve(existing.item);
+    }
+    const requestKey = `${key}\u0000${fingerprint}\u0000${options.previews ? previewKey : "no-preview"}`;
+    const inflight = planRequests.get(requestKey);
+    if (inflight) return inflight;
+    const generation = uploadGeneration;
+    const token = (planTokens.get(key) ?? 0) + 1;
+    planTokens.set(key, token);
+    ensurePlanError.value = null;
+    setItemPlanEntry(key, uploadId, { loading: true, error: null });
+    const request = (async (): Promise<ImportPlanItemResult | null> => {
+      try {
+        const requestPreviewOptions = options.previews
+          ? previewOptions.value
+          : { ...previewOptions.value, render_previews: false };
+        const outcome = await api.assetsImportPlan(
+          {
+            upload_id: uploadId,
+            manifest: { items: [built.manifestItem] },
+            preview_options: requestPreviewOptions,
+          },
+          newIdempotencyKey("assets.import.plan"),
+        );
+        if (uploadGeneration !== generation) return null;
+        const stillPresent = items.value.some((candidate) => planKeyFor(candidate) === key);
+        if (!stillPresent) return null;
+        const result = outcome.items[0] ?? null;
+        if (planTokens.get(key) === token) {
+          setItemPlanEntry(key, uploadId, {
+            fingerprint,
+            previewKey: options.previews ? previewKey : "",
+            withPreviews: options.previews,
+            draftId: outcome.draft_id,
+            expiresAt: outcome.expires_at,
+            item: result,
+            loading: false,
+            error: null,
+          });
+        }
+        return result;
+      } catch (caught) {
+        if (uploadGeneration === generation && planTokens.get(key) === token) {
+          const stillPresent = items.value.some((candidate) => planKeyFor(candidate) === key);
+          if (stillPresent) {
+            setItemPlanEntry(key, uploadId, {
+              loading: false,
+              error: normalizeError(caught),
+            });
+          }
+        }
+        return null;
+      } finally {
+        planRequests.delete(requestKey);
+      }
+    })();
+    planRequests.set(requestKey, request);
+    return request;
   }
 
   async function runPlan(): Promise<ImportPlanResult | null> {
-    const id = uploadId.value;
-    if (!id || items.value.length === 0 || hasLocalIssues.value) return null;
     clearAutoPlanTimer();
-    const current = ++planGeneration;
-    planLoading.value = true;
-    planError.value = null;
-    const params: ImportPlanParams = {
-      upload_id: id,
-      manifest: { items: builtItems.value.map((entry) => entry.manifestItem) },
-      preview_options: previewOptions.value,
-    };
-    try {
-      const outcome = await api.assetsImportPlan(
-        params,
-        newIdempotencyKey("assets.import.plan"),
-      );
-      if (current !== planGeneration || uploadId.value !== id) return null;
-      planResult.value = outcome;
-      planStale.value = false;
-      planError.value = null;
-      return outcome;
-    } catch (caught) {
-      if (current !== planGeneration || uploadId.value !== id) return null;
-      planResult.value = null;
-      planStale.value = false;
-      planError.value = normalizeError(caught);
-      return null;
-    } finally {
-      if (current === planGeneration) planLoading.value = false;
-    }
+    ensurePlanError.value = null;
+    const index = selectedIndex.value;
+    const item = items.value[index];
+    if (!item || item.detecting || batches.value.length === 0) return null;
+    await planOne(index, { previews: true });
+    return planResult.value;
   }
 
-  function scheduleAutoPlan(delayMs = 350): void {
+  function scheduleSelectedPlan(delayMs = 350): void {
     clearAutoPlanTimer();
     if (step.value !== 1) return;
     autoPlanTimer = setTimeout(() => {
       autoPlanTimer = null;
       if (step.value !== 1) return;
-      if (items.value.length === 0 || !allDetected.value || hasLocalIssues.value) return;
-      if (planLoading.value) return;
-      void runPlan();
+      const item = selectedItem.value;
+      if (!item || item.detecting) return;
+      if ((selectedItemIssues.value.length ?? 0) > 0) return;
+      void planOne(selectedIndex.value, { previews: true });
     }, delayMs);
+  }
+
+  async function ensureAllPlans(): Promise<ImportPlanResult | null> {
+    if (batches.value.length === 0 || items.value.length === 0) return null;
+    const generation = uploadGeneration;
+    ensureLoading.value = true;
+    ensurePlanError.value = null;
+    try {
+      const tasks = items.value.map((item, index) => () => {
+        if (uploadGeneration !== generation) return Promise.resolve(null);
+        if (item.detecting) return Promise.resolve(null);
+        if ((itemIssues.value[index]?.length ?? 0) > 0) return Promise.resolve(null);
+        return planOne(index, { previews: index === selectedIndex.value });
+      });
+      await runWithConcurrency(tasks, PLAN_CONCURRENCY);
+      if (uploadGeneration !== generation) return null;
+      const firstError = items.value
+        .map((item) => itemPlans.value[planKeyFor(item)]?.error)
+        .find((error): error is ApiError => error !== null && error !== undefined);
+      if (firstError) ensurePlanError.value = firstError;
+      return planResult.value;
+    } finally {
+      ensureLoading.value = false;
+    }
   }
 
   async function goToMetadata(): Promise<void> {
     if (!canGoToMetadata.value) return;
-    let result = planResult.value;
-    if (!result || planStale.value || !planSucceeded(result)) {
-      result = await runPlan();
-    }
+    const generation = uploadGeneration;
+    await ensureAllPlans();
+    if (uploadGeneration !== generation) return;
+    const result = planResult.value;
     if (!result || !planSucceeded(result)) return;
-    if (hasLocalIssues.value || detectingCount.value > 0 || planLoading.value) return;
-    if (step.value !== 1 || uploadId.value === null) return;
+    if (hasLocalIssues.value || detectingCount.value > 0 || ensureLoading.value) return;
+    if (step.value !== 1 || batches.value.length === 0) return;
     step.value = 2;
   }
 
@@ -360,59 +623,172 @@ export function useImportWizard() {
     step.value = 1;
   }
 
+  // --- item removal ----------------------------------------------------------
+
+  function removeItemAt(index: number): boolean {
+    const item = items.value[index];
+    if (!item) return false;
+    const batch = batches.value[item.batchIndex];
+    if (!batch) return false;
+    const localIndex = index - batchItemOffset(batches.value, item.batchIndex);
+    if (localIndex < 0 || localIndex >= batch.files.length) return false;
+    if (batch.files.length <= 1) {
+      cancelUploadBestEffort(batch.upload_id);
+      batches.value.splice(item.batchIndex, 1);
+      for (const other of items.value) {
+        if (other.batchIndex > item.batchIndex) other.batchIndex -= 1;
+      }
+    } else {
+      batch.files.splice(localIndex, 1);
+    }
+    const planKey = planKeyFor(item);
+    items.value.splice(index, 1);
+    deleteItemPlanEntry(planKey);
+    return true;
+  }
+
+  function afterItemRemoval(): void {
+    if (items.value.length === 0) {
+      resetWizard({ cancelUpload: false });
+      return;
+    }
+    if (selectedIndex.value >= items.value.length) {
+      selectedIndex.value = Math.max(0, items.value.length - 1);
+    }
+    if (step.value === 1) scheduleSelectedPlan(80);
+  }
+
+  function removeItem(index: number): void {
+    if (committing.value || uploading.value || jobs.value.length > 0) return;
+    if (!removeItemAt(index)) return;
+    afterItemRemoval();
+  }
+
+  function removeFailedItems(): void {
+    if (committing.value || uploading.value || jobs.value.length > 0) return;
+    const result = planResult.value;
+    if (!result || result.failure_count === 0) return;
+    const failed = result.items
+      .filter((entry) => !entry.ok)
+      .map((entry) => entry.index)
+      .sort((left, right) => right - left);
+    let removed = 0;
+    for (const index of failed) {
+      if (removeItemAt(index)) removed += 1;
+    }
+    if (removed > 0) afterItemRemoval();
+  }
+
   // --- commit and job polling ------------------------------------------------
 
-  async function confirmImport(): Promise<void> {
-    if (committing.value || uploading.value) return;
-    const id = uploadId.value;
-    if (!id || items.value.length === 0 || hasLocalIssues.value) return;
-    committing.value = true;
-    commitError.value = null;
-    clearAutoPlanTimer();
-    const generation = ++planGeneration;
-    planLoading.value = true;
-    planError.value = null;
-    try {
+  async function prepareCommitBatchPlans(
+    uploadToken: number,
+  ): Promise<BatchPlanState[] | null> {
+    const committed = new Set(jobs.value.map((state) => state.batchIndex));
+    const next: BatchPlanState[] = [];
+    for (let batchIndex = 0; batchIndex < batches.value.length; batchIndex += 1) {
+      if (uploadGeneration !== uploadToken) return null;
+      if (committed.has(batchIndex)) {
+        const retained = batchPlans.value.find((plan) => plan.batchIndex === batchIndex);
+        if (retained) next.push(retained);
+        continue;
+      }
+      const batch = batches.value[batchIndex];
+      const offset = batchItemOffset(batches.value, batchIndex);
+      const slice = builtItems.value.slice(offset, offset + batch.files.length);
+      if (slice.length === 0) continue;
+      const fingerprint = JSON.stringify(slice.map((entry) => entry.manifestItem));
+      const existing = batchPlans.value.find(
+        (plan) =>
+          plan.batchIndex === batchIndex &&
+          plan.uploadId === batch.upload_id &&
+          plan.fingerprint === fingerprint,
+      );
+      if (existing) {
+        next.push(existing);
+        continue;
+      }
       const outcome = await api.assetsImportPlan(
         {
-          upload_id: id,
-          manifest: { items: builtItems.value.map((entry) => entry.manifestItem) },
-          preview_options: previewOptions.value,
+          upload_id: batch.upload_id,
+          manifest: { items: slice.map((entry) => entry.manifestItem) },
+          preview_options: { ...previewOptions.value, render_previews: false },
         },
         newIdempotencyKey("assets.import.plan"),
       );
-      if (generation !== planGeneration || uploadId.value !== id) return;
-      planLoading.value = false;
-      planResult.value = outcome;
-      planStale.value = false;
-      if (!planSucceeded(outcome)) {
-        const firstError = outcome.items.find((entry) => !entry.ok && entry.error)?.error;
+      if (uploadGeneration !== uploadToken) return null;
+      next.push({
+        batchIndex,
+        uploadId: batch.upload_id,
+        fingerprint,
+        result: outcome,
+      });
+    }
+    next.sort((left, right) => left.batchIndex - right.batchIndex);
+    batchPlans.value = next;
+    return next;
+  }
+
+  async function confirmImport(): Promise<void> {
+    if (committing.value || uploading.value) return;
+    if (items.value.length === 0 || hasLocalIssues.value || batches.value.length === 0) return;
+    committing.value = true;
+    commitError.value = null;
+    clearAutoPlanTimer();
+    const uploadToken = uploadGeneration;
+    try {
+      const plans = await prepareCommitBatchPlans(uploadToken);
+      if (!plans || uploadGeneration !== uploadToken) return;
+      if (plans.length === 0) {
+        commitError.value = makeError("invalid_request", "预演未通过，请检查素材信息后重试。", {
+          reason: "invalid_value",
+        });
+        return;
+      }
+      for (const plan of plans) {
+        const failure = plan.result.items.find((entry) => !entry.ok);
+        if (!failure) continue;
         commitError.value =
-          firstError ??
+          failure.error ??
           makeError("invalid_request", "预演未通过，请检查素材信息后重试。", {
             reason: "invalid_value",
           });
         return;
       }
-      commitAttempted.value = true;
-      const commit = await api.assetsImportCommit(
-        { draft_id: outcome.draft_id },
-        newIdempotencyKey("assets.import.commit"),
-      );
-      if (generation !== planGeneration || uploadId.value !== id) return;
+      const existing = new Map(jobs.value.map((state) => [state.batchIndex, state]));
+      for (const plan of plans) {
+        if (existing.has(plan.batchIndex)) continue;
+        if (uploadGeneration !== uploadToken) return;
+        commitAttempted.value = true;
+        let key = commitKeys.get(plan.batchIndex);
+        if (!key) {
+          key = newIdempotencyKey("assets.import.commit");
+          commitKeys.set(plan.batchIndex, key);
+        }
+        const commit = await api.assetsImportCommit({ draft_id: plan.result.draft_id }, key);
+        if (uploadGeneration !== uploadToken) return;
+        const state: ImportJobState = {
+          batchIndex: plan.batchIndex,
+          jobId: commit.job_id,
+          job: null,
+          error: null,
+          loading: false,
+        };
+        existing.set(plan.batchIndex, state);
+        jobs.value = [...jobs.value, state].sort(
+          (left, right) => left.batchIndex - right.batchIndex,
+        );
+      }
+      if (uploadGeneration !== uploadToken) return;
       uploadCommitted.value = true;
-      jobId.value = commit.job_id;
-      job.value = null;
-      jobError.value = null;
-      jobLoading.value = false;
       step.value = 3;
-      void startJob(commit.job_id);
+      startJobs();
     } catch (caught) {
-      if (generation !== planGeneration || uploadId.value !== id) return;
+      if (uploadGeneration !== uploadToken) return;
       commitError.value = normalizeError(caught);
+      if (jobs.value.length > 0) startJobs();
     } finally {
-      if (generation === planGeneration) planLoading.value = false;
-      if (uploadId.value === id) committing.value = false;
+      if (uploadGeneration === uploadToken) committing.value = false;
     }
   }
 
@@ -423,81 +799,78 @@ export function useImportWizard() {
     }
   }
 
-  async function loadJob(id: string, generation: number): Promise<void> {
-    jobLoading.value = true;
+  async function loadJobState(state: ImportJobState, generation: number): Promise<void> {
+    if (generation !== jobGeneration) return;
+    state.loading = true;
     try {
-      const result = await api.jobsGet(id);
-      if (jobId.value === id && generation === jobGeneration) {
-        job.value = result;
-        jobError.value = null;
+      const result = await api.jobsGet(state.jobId);
+      if (generation === jobGeneration) {
+        state.job = result;
+        state.error = null;
       }
     } catch (caught) {
-      if (jobId.value === id && generation === jobGeneration) {
-        jobError.value = normalizeError(caught);
-      }
+      if (generation === jobGeneration) state.error = normalizeError(caught);
     } finally {
-      if (jobId.value === id && generation === jobGeneration) {
-        jobLoading.value = false;
-      }
+      if (generation === jobGeneration) state.loading = false;
     }
   }
 
-  async function pollJob(id: string, generation: number): Promise<void> {
+  async function pollJobs(generation: number): Promise<void> {
     stopJobTimer();
-    if (jobId.value !== id || generation !== jobGeneration) return;
-    await loadJob(id, generation);
-    if (jobId.value !== id || generation !== jobGeneration) return;
-    if (job.value && isTerminalJobStatus(job.value.status)) return;
-    if (jobError.value || !viewActive) return;
+    if (generation !== jobGeneration) return;
+    await Promise.all(jobs.value.map((state) => loadJobState(state, generation)));
+    if (generation !== jobGeneration) return;
+    const pending = jobs.value.some(
+      (state) =>
+        !state.error &&
+        (state.job === null || !isTerminalJobStatus(state.job.status)),
+    );
+    if (!pending || !viewActive) return;
     jobTimer = setTimeout(() => {
-      void pollJob(id, generation);
+      void pollJobs(generation);
     }, JOB_POLL_MS);
   }
 
-  async function startJob(id: string): Promise<void> {
+  function startJobs(): void {
+    stopJobTimer();
+    if (jobs.value.length === 0) return;
     const generation = ++jobGeneration;
-    jobId.value = id;
-    job.value = null;
-    jobError.value = null;
-    jobLoading.value = false;
-    await pollJob(id, generation);
+    void pollJobs(generation);
   }
 
   function refreshCurrentJob(): void {
-    const id = jobId.value;
-    if (!id) return;
+    if (jobs.value.length === 0) return;
     const generation = ++jobGeneration;
-    void pollJob(id, generation);
+    void pollJobs(generation);
   }
 
   // --- reset / lifecycle -----------------------------------------------------
 
-  function cancelUploadBestEffort(id: string): void {
-    void importUploadCancel(id).catch(() => undefined);
-  }
-
   function resetWizard(options: { cancelUpload?: boolean } = {}): void {
-    const id = uploadId.value;
+    const uploadIds = batches.value.map((batch) => batch.upload_id);
     const shouldCancel =
       options.cancelUpload !== false &&
-      id !== null &&
+      uploadIds.length > 0 &&
       !uploadCommitted.value &&
       !commitAttempted.value &&
       !committing.value;
     const uploadingNow = uploading.value;
     uploadGeneration += 1;
     uploadRequestGeneration += 1;
-    planGeneration += 1;
     jobGeneration += 1;
     clearAutoPlanTimer();
     stopJobTimer();
     if (uploadingNow) void importUploadAbort().catch(() => undefined);
-    if (shouldCancel && id) cancelUploadBestEffort(id);
+    if (shouldCancel) {
+      for (const id of uploadIds) cancelUploadBestEffort(id);
+    }
     step.value = 0;
+    batches.value = [];
     items.value = [];
+    clearPlanState();
+    jobs.value = [];
+    commitKeys.clear();
     selectedIndex.value = 0;
-    uploadId.value = null;
-    uploadExpiresAt.value = null;
     uploading.value = false;
     uploadProgress.value = null;
     uploadError.value = null;
@@ -505,16 +878,8 @@ export function useImportWizard() {
     commitAttempted.value = false;
     background.value = "checkerboard";
     columnsText.value = DEFAULT_PREVIEW_COLUMNS;
-    planResult.value = null;
-    planError.value = null;
-    planStale.value = false;
-    planLoading.value = false;
     committing.value = false;
     commitError.value = null;
-    jobId.value = null;
-    job.value = null;
-    jobError.value = null;
-    jobLoading.value = false;
   }
 
   function continueImport(): void {
@@ -532,48 +897,51 @@ export function useImportWizard() {
         item.selectedCandidateId = "";
       }
     }
-    if (planLoading.value) {
-      planGeneration += 1;
-      planLoading.value = false;
-    }
-    if (planResult.value) planStale.value = true;
-    if (step.value === 1) scheduleAutoPlan();
+    if (step.value === 1) scheduleSelectedPlan();
   });
 
   watch([background, columnsText], () => {
     if (committing.value) return;
-    if (planLoading.value) {
-      planGeneration += 1;
-      planLoading.value = false;
-    }
-    if (planResult.value) planStale.value = true;
-    if (step.value === 1) scheduleAutoPlan(120);
+    if (step.value === 1) scheduleSelectedPlan(120);
   });
 
   watch(
-    () => [step.value, allDetected.value, hasLocalIssues.value, items.value.length] as const,
+    () =>
+      [
+        step.value,
+        selectedIndex.value,
+        selectedItem.value?.detecting ?? false,
+        selectedItemFingerprint.value,
+        hasLocalIssues.value,
+      ] as const,
     () => {
       if (step.value !== 1) return;
-      if (items.value.length === 0 || !allDetected.value || hasLocalIssues.value) return;
-      if (!planResult.value || planStale.value || planError.value) scheduleAutoPlan(150);
+      const item = selectedItem.value;
+      if (!item || item.detecting || hasLocalIssues.value) return;
+      scheduleSelectedPlan(150);
     },
   );
 
   onActivated(() => {
     viewActive = true;
-    if (jobId.value && (job.value === null || !isTerminalJobStatus(job.value.status))) {
-      const generation = ++jobGeneration;
-      void pollJob(jobId.value, generation);
-    }
+    const pending = jobs.value.some(
+      (state) =>
+        !state.error &&
+        (state.job === null || !isTerminalJobStatus(state.job.status)),
+    );
+    if (pending) startJobs();
   });
 
   onDeactivated(() => {
     viewActive = false;
     stopJobTimer();
-    jobLoading.value = false;
+    for (const state of jobs.value) state.loading = false;
+    const uploadIds = batches.value.map((batch) => batch.upload_id);
+    const hasUnsubmittedBatch = jobs.value.length < batches.value.length;
     if (
       uploading.value ||
-      (uploadId.value !== null &&
+      (uploadIds.length > 0 &&
+        hasUnsubmittedBatch &&
         !uploadCommitted.value &&
         !commitAttempted.value &&
         !committing.value)
@@ -588,23 +956,28 @@ export function useImportWizard() {
     clearAutoPlanTimer();
     uploadGeneration += 1;
     uploadRequestGeneration += 1;
-    planGeneration += 1;
     jobGeneration += 1;
-    const id = uploadId.value;
-    if (id && !uploadCommitted.value && !commitAttempted.value && !committing.value) {
-      cancelUploadBestEffort(id);
+    const uploadIds = batches.value.map((batch) => batch.upload_id);
+    if (
+      uploadIds.length > 0 &&
+      !uploadCommitted.value &&
+      !commitAttempted.value &&
+      !committing.value
+    ) {
+      for (const id of uploadIds) cancelUploadBestEffort(id);
     }
-    uploadId.value = null;
+    batches.value = [];
   });
 
   return reactive({
     step,
     items,
+    batches,
+    batchCount,
     selectedIndex,
     selectedItem,
     selectedPlanItem,
     selectedDraft,
-    uploadId,
     uploadExpiresAt,
     uploading,
     uploadProgress,
@@ -613,6 +986,7 @@ export function useImportWizard() {
     background,
     columnsText,
     planResult,
+    planDraftLabel,
     planLoading,
     planError,
     planStale,
@@ -627,11 +1001,10 @@ export function useImportWizard() {
     committing,
     commitError,
     commitNeedsRestart,
-    jobId,
-    job,
-    jobError,
+    jobs,
     jobLoading,
     planItemFor,
+    itemForBatchLocal,
     uploadSelection,
     selectItem,
     retryDetect,
@@ -640,6 +1013,8 @@ export function useImportWizard() {
     runPlan,
     goToMetadata,
     backToPreview,
+    removeItem,
+    removeFailedItems,
     confirmImport,
     refreshCurrentJob,
     resetWizard,

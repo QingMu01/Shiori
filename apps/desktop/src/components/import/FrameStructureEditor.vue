@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 
 import JsonDetails from "../JsonDetails.vue";
 import {
+  autoGridCell,
   buildFrameStructure,
   emptyFrameForm,
   emptySequenceForm,
@@ -10,6 +11,7 @@ import {
   frameFormFromSpec,
   gridSlotKeys,
   parseFramesJson,
+  splitKeyList,
   type FrameStructureForm,
   type SequenceForm,
 } from "../../core/frameStructure.ts";
@@ -17,10 +19,103 @@ import { FRAME_MODE_LABELS, GRID_ORDER_LABELS, label } from "../../core/labels.t
 import { notify } from "../../stores/notice.ts";
 import { FRAME_MODES, FRAME_SOURCE_ROLES } from "./importWizard.ts";
 
-const { form } = defineProps<{ form: FrameStructureForm }>();
+const { form, sourceSize } = defineProps<{
+  form: FrameStructureForm;
+  sourceSize?: { width: number; height: number } | null;
+}>();
 
 const built = computed(() => buildFrameStructure(form));
 const formIssues = computed(() => built.value.issues);
+
+let lastGridSlotFrames: string[] = [];
+
+const gridAutoSummary = computed(() => {
+  if (form.mode !== "grid" || !sourceSize) return null;
+  const cell = autoGridCell(form.grid, sourceSize);
+  const columns = gridCount(form.grid.columns);
+  const rows = gridCount(form.grid.rows);
+  if (!cell || columns <= 0 || rows <= 0) return null;
+  const usedWidth = columns * cell.width;
+  const usedHeight = rows * cell.height;
+  return {
+    cellWidth: cell.width,
+    cellHeight: cell.height,
+    rightMargin: Math.max(0, sourceSize.width - usedWidth),
+    bottomMargin: Math.max(0, sourceSize.height - usedHeight),
+  };
+});
+
+function currentGridSlotFrames(): string[] {
+  const columns = gridCount(form.grid.columns);
+  const rows = gridCount(form.grid.rows);
+  if (columns <= 0 || rows <= 0 || columns * rows > 4096) return [];
+  const empty = new Set(splitKeyList(form.emptyKeys));
+  return gridSlotKeys(columns, rows).filter((key) => !empty.has(key));
+}
+
+function sameFrames(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((key, index) => key === right[index]);
+}
+
+function syncSequencesWithGrid(): void {
+  const next = currentGridSlotFrames();
+  if (next.length === 0) return;
+  const previous = lastGridSlotFrames;
+  for (const sequence of form.sequences) {
+    const frames = splitKeyList(sequence.frames);
+    if (frames.length === 0 || (previous.length > 0 && sameFrames(frames, previous))) {
+      sequence.frames = next.join(", ");
+    }
+  }
+  if (form.mode === "grid" && form.sequences.length === 0) {
+    form.sequences.push({ ...emptySequenceForm(), frames: next.join(", ") });
+  }
+  lastGridSlotFrames = next;
+}
+
+function applyRegularGridLayout(): boolean {
+  if (form.mode !== "grid") return false;
+  // Regular grids divide the whole source image; offsets/gaps are never used.
+  form.grid.originX = "0";
+  form.grid.originY = "0";
+  form.grid.gapX = "0";
+  form.grid.gapY = "0";
+  if (!sourceSize) return false;
+  const cell = autoGridCell(form.grid, sourceSize);
+  if (!cell) return false;
+  form.grid.cellW = String(cell.width);
+  form.grid.cellH = String(cell.height);
+  return true;
+}
+
+watch(
+  () => [
+    form.mode,
+    form.grid.columns,
+    form.grid.rows,
+    sourceSize?.width ?? 0,
+    sourceSize?.height ?? 0,
+  ],
+  () => {
+    if (form.mode !== "grid") return;
+    applyRegularGridLayout();
+    syncSequencesWithGrid();
+  },
+);
+
+watch(
+  () => form.emptyKeys,
+  () => {
+    if (form.mode === "grid") lastGridSlotFrames = currentGridSlotFrames();
+  },
+);
+
+onMounted(() => {
+  if (form.mode !== "grid") return;
+  lastGridSlotFrames = currentGridSlotFrames();
+  applyRegularGridLayout();
+  syncSequencesWithGrid();
+});
 
 const framesJsonOpen = ref(false);
 const framesJsonText = ref("");
@@ -129,47 +224,62 @@ function fillSequenceFrames(sequence: SequenceForm): void {
 
     <template v-else>
       <div v-if="form.mode === 'grid'" class="flex flex-col gap-2">
-        <div class="grid gap-2 text-xs sm:grid-cols-4">
+        <div class="rounded bg-base-200/60 px-2 py-1.5 text-[11px] text-base-content/70">
+          <template v-if="sourceSize">
+            源图 {{ sourceSize.width }}×{{ sourceSize.height }}，填写列数和行数即可；单元格按整图均分自动计算，不使用偏移或间隙。
+          </template>
+          <template v-else>
+            未获取到源图尺寸，请手动填写单元格宽高（原点与间隙固定为 0）。
+          </template>
+        </div>
+
+        <div class="grid gap-2 text-xs sm:grid-cols-3">
           <label class="form-control">
-            <span class="mb-1 text-base-content/60">列数 columns</span>
-            <input v-model="form.grid.columns" class="input input-xs" inputmode="numeric" />
+            <span class="mb-1 whitespace-nowrap text-base-content/60">列数 columns</span>
+            <input
+              v-model="form.grid.columns"
+              class="input input-xs"
+              inputmode="numeric"
+              placeholder="例如 4"
+            />
           </label>
           <label class="form-control">
-            <span class="mb-1 text-base-content/60">行数 rows</span>
-            <input v-model="form.grid.rows" class="input input-xs" inputmode="numeric" />
+            <span class="mb-1 whitespace-nowrap text-base-content/60">行数 rows</span>
+            <input
+              v-model="form.grid.rows"
+              class="input input-xs"
+              inputmode="numeric"
+              placeholder="例如 2"
+            />
           </label>
           <label class="form-control">
-            <span class="mb-1 text-base-content/60">单元格宽 cell.w</span>
-            <input v-model="form.grid.cellW" class="input input-xs" inputmode="numeric" />
-          </label>
-          <label class="form-control">
-            <span class="mb-1 text-base-content/60">单元格高 cell.h</span>
-            <input v-model="form.grid.cellH" class="input input-xs" inputmode="numeric" />
-          </label>
-          <label class="form-control">
-            <span class="mb-1 text-base-content/60">原点 x</span>
-            <input v-model="form.grid.originX" class="input input-xs" inputmode="numeric" />
-          </label>
-          <label class="form-control">
-            <span class="mb-1 text-base-content/60">原点 y</span>
-            <input v-model="form.grid.originY" class="input input-xs" inputmode="numeric" />
-          </label>
-          <label class="form-control">
-            <span class="mb-1 text-base-content/60">间隙 x</span>
-            <input v-model="form.grid.gapX" class="input input-xs" inputmode="numeric" />
-          </label>
-          <label class="form-control">
-            <span class="mb-1 text-base-content/60">间隙 y</span>
-            <input v-model="form.grid.gapY" class="input input-xs" inputmode="numeric" />
-          </label>
-          <label class="form-control">
-            <span class="mb-1 text-base-content/60">顺序</span>
+            <span class="mb-1 whitespace-nowrap text-base-content/60">顺序 order</span>
             <select v-model="form.grid.order" class="select select-xs">
               <option value="row_major">{{ label(GRID_ORDER_LABELS, "row_major") }}</option>
               <option value="column_major">{{ label(GRID_ORDER_LABELS, "column_major") }}</option>
             </select>
           </label>
         </div>
+
+        <div
+          v-if="gridAutoSummary"
+          class="rounded border border-base-300 px-2 py-1 text-[11px] text-base-content/70"
+        >
+          每格 {{ gridAutoSummary.cellWidth }}×{{ gridAutoSummary.cellHeight }}，右侧余量
+          {{ gridAutoSummary.rightMargin }}px，底部余量 {{ gridAutoSummary.bottomMargin }}px
+        </div>
+
+        <div v-if="!sourceSize" class="grid gap-2 text-xs sm:grid-cols-2">
+          <label class="form-control">
+            <span class="mb-1 whitespace-nowrap text-base-content/60">单元格宽 cell.w</span>
+            <input v-model="form.grid.cellW" class="input input-xs" inputmode="numeric" />
+          </label>
+          <label class="form-control">
+            <span class="mb-1 whitespace-nowrap text-base-content/60">单元格高 cell.h</span>
+            <input v-model="form.grid.cellH" class="input input-xs" inputmode="numeric" />
+          </label>
+        </div>
+
         <label class="form-control text-xs">
           <span class="mb-1 text-base-content/60">已确认空槽帧键 empty_keys（逗号或换行分隔）</span>
           <textarea v-model="form.emptyKeys" rows="2" class="textarea textarea-xs font-mono"></textarea>

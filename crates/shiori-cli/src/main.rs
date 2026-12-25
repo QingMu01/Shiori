@@ -3894,6 +3894,7 @@ fn cmd_import_plan(
         Some(ImportPreviewOptions {
             background: preview_background,
             columns: args.preview_columns,
+            render_previews: None,
         })
     } else {
         None

@@ -62,7 +62,7 @@ pub struct PreviewFileInfo {
 #[derive(Debug, Clone)]
 pub struct PreviewFilePixels {
     pub info: PreviewFileInfo,
-    pub pixels: DecodedPixels,
+    pub pixels: Arc<DecodedPixels>,
 }
 
 #[derive(Debug, Clone)]
@@ -444,7 +444,7 @@ fn build_cache_key(input: &PreviewInput<'_>, layout: &processor::LayoutParams) -
     )
 }
 
-fn layout_request_for(
+pub(crate) fn layout_request_for(
     kind: PreviewKind,
     background: PreviewBackground,
     columns: u32,
@@ -1099,7 +1099,10 @@ pub fn load_version_preview_files(
     let mut files = Vec::with_capacity(infos.len());
     for info in infos {
         let pixels = load_blob_pixels(library_root, &info.blob_sha256, info.width, info.height)?;
-        files.push(PreviewFilePixels { info, pixels });
+        files.push(PreviewFilePixels {
+            info,
+            pixels: Arc::new(pixels),
+        });
     }
     Ok(files)
 }

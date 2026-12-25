@@ -12,6 +12,7 @@ const props = defineProps<{
   preview: PreviewManifest;
   activeKey?: string | null;
   activePosition?: number | null;
+  compact?: boolean;
 }>();
 
 const src = ref<string | null>(null);
@@ -82,19 +83,34 @@ function geometryText(frame: PreviewFrame): string {
       <span class="badge badge-ghost badge-xs">{{ label(BACKGROUND_LABELS, preview.background) }}</span>
       <span class="text-base-content/60">{{ preview.width }}×{{ preview.height }} · {{ preview.frames.length }} 格</span>
       <span v-if="preview.sequence" class="text-base-content/60">序列 {{ preview.sequence }}</span>
-      <span class="font-mono text-[10px] text-base-content/40" :title="preview.preview_id">{{ preview.preview_id.slice(0, 12) }}…</span>
+      <span
+        v-if="!compact"
+        class="font-mono text-[10px] text-base-content/40"
+        :title="preview.preview_id"
+      >
+        {{ preview.preview_id.slice(0, 12) }}…
+      </span>
     </div>
 
-    <div class="flex min-h-32 items-center justify-center rounded border border-base-300 bg-base-200 p-1">
+    <div
+      class="flex items-center justify-center rounded border border-base-300 bg-base-200 p-1"
+      :class="compact ? 'min-h-24' : 'min-h-32'"
+    >
       <div v-if="loading" class="loading loading-spinner loading-sm"></div>
-      <img v-else-if="src" :src="src" alt="草稿预览" class="max-h-[28rem] max-w-full object-contain" />
+      <img
+        v-else-if="src"
+        :src="src"
+        alt="草稿预览"
+        class="max-w-full object-contain"
+        :class="compact ? 'max-h-56' : 'max-h-[28rem]'"
+      />
       <div v-else-if="error" class="w-full">
         <ErrorNotice :error="error" compact />
       </div>
       <div v-else class="text-xs text-base-content/50">暂无预览图</div>
     </div>
 
-    <div class="max-h-64 overflow-auto">
+    <div v-if="!compact" class="max-h-64 overflow-auto">
       <table class="table table-xs table-pin-header">
         <thead>
           <tr>

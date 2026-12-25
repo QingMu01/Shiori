@@ -65,6 +65,10 @@ const MAX_OCR_TEXT_CHARS: usize = 1024;
 const MAX_OCR_TOTAL_CHARS: usize = 65536;
 const MAX_SEMANTIC_SEGMENT_FRAMES: usize = 64;
 const MAX_SEMANTIC_REPRESENTATIVE_FRAMES: usize = 16;
+/// Provider contact-sheet payloads keep the conservative v1 preview budget
+/// rather than the larger source-frame decode budget.
+const SEMANTIC_PREVIEW_MAX_DIMENSION: u32 = 8192;
+const SEMANTIC_PREVIEW_MAX_PIXELS: u64 = 16_777_216;
 const MAX_AGGREGATED_LIST_ITEMS: usize = 128;
 const MAX_AGGREGATED_STAGES: usize = 64;
 const MAX_AGGREGATED_SUMMARY_CHARS: usize = 16_384;
@@ -2025,9 +2029,14 @@ fn preview_layout_for(
             })
             .collect(),
     };
-    processor::compute_layout(params, &request)
-        .ok()
-        .map(|layout| (layout.width, layout.height))
+    processor::compute_layout_with_limits(
+        params,
+        &request,
+        SEMANTIC_PREVIEW_MAX_DIMENSION,
+        SEMANTIC_PREVIEW_MAX_PIXELS,
+    )
+    .ok()
+    .map(|layout| (layout.width, layout.height))
 }
 
 fn contact_sheet_columns(params: processor::LayoutParams, frames: &[SelectedFrame]) -> Option<u32> {
@@ -13778,14 +13787,15 @@ mod tests {
         let ready_version_id = "version-ready";
         let blocked_count = {
             let conn = state.db.lock();
-            // Large source frames force one frame per semantic segment, so a
-            // few hundred frames are enough to exceed the scan page size.
+            // Near-limit source frames (8000×8000) exceed the semantic preview
+            // budget even as a single cell, forcing one frame per segment so
+            // the scan spans multiple pages.
             insert_synthetic_version(
                 &conn,
                 blocked_version_asset,
                 blocked_version_id,
                 203,
-                4000,
+                8000,
                 &now_text,
             );
             insert_synthetic_version(&conn, ready_asset, ready_version_id, 1, 16, &now_text);

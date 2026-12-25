@@ -3418,6 +3418,31 @@ fn timed_preview_multi_frame_budget_and_single_frame_limits() {
         single_oversized.details["reason"],
         json!("pixel_limit_exceeded")
     );
+    let full_source_frame = compute_layout_for_preview(
+        LayoutParams::default(),
+        &LayoutRequest {
+            kind: PreviewKind::Frame,
+            background: PreviewBackground::Checkerboard,
+            columns: 1,
+            frames: vec![FrameLayoutInput {
+                frame_key: "f00".to_string(),
+                empty: false,
+                source_rect: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 8192,
+                    height: 8192,
+                },
+                display_size: Size {
+                    width: 8192,
+                    height: 8192,
+                },
+            }],
+        },
+    )
+    .expect("source at the pixel cap still fits layout margin and label");
+    assert_eq!(full_source_frame.width, 8208);
+    assert_eq!(full_source_frame.height, 8224);
 }
 
 #[test]

@@ -2072,15 +2072,17 @@ mod tests {
             || false,
         )
         .expect("upload prepare");
-        assert!(!result.upload_id.is_empty());
-        assert!(!result.expires_at.is_empty());
-        assert_eq!(result.files.len(), 2);
-        assert_eq!(result.files[0].path, "0001-second.PNG");
-        assert_eq!(result.files[0].name, "second.PNG");
-        assert_eq!(result.files[0].size_bytes, 6);
-        assert_eq!(result.files[1].path, "0002-sprite.png");
-        assert_eq!(result.files[1].name, "sprite.png");
-        assert_eq!(result.files[1].size_bytes, contents.len() as u64);
+        assert_eq!(result.batches.len(), 1);
+        let batch = &result.batches[0];
+        assert!(!batch.upload_id.is_empty());
+        assert!(!batch.expires_at.is_empty());
+        assert_eq!(batch.files.len(), 2);
+        assert_eq!(batch.files[0].path, "0001-second.PNG");
+        assert_eq!(batch.files[0].name, "second.PNG");
+        assert_eq!(batch.files[0].size_bytes, 6);
+        assert_eq!(batch.files[1].path, "0002-sprite.png");
+        assert_eq!(batch.files[1].name, "sprite.png");
+        assert_eq!(batch.files[1].size_bytes, contents.len() as u64);
         assert!(stages.contains(&"creating"));
         assert!(stages.contains(&"uploading"));
         assert!(stages.contains(&"sealing"));
@@ -2092,14 +2094,14 @@ mod tests {
         let session = listed
             .sessions
             .iter()
-            .find(|session| session.upload_id == result.upload_id)
+            .find(|session| session.upload_id == batch.upload_id)
             .expect("sealed session listed");
         assert_eq!(session.status, shiori_api::UploadSessionStatus::Sealed);
         assert_eq!(session.session_id, None);
         assert_eq!(session.target_placement.path, "/heroes");
 
-        upload::upload_cancel_blocking(&runtime, &result.upload_id).expect("cancel upload");
-        upload::upload_cancel_blocking(&runtime, &result.upload_id).expect("cancel idempotent");
+        upload::upload_cancel_blocking(&runtime, &batch.upload_id).expect("cancel upload");
+        upload::upload_cancel_blocking(&runtime, &batch.upload_id).expect("cancel idempotent");
         upload::upload_cancel_blocking(&runtime, "missing-upload").expect("not_found ignored");
         let listed = client
             .admin_upload_session_list(&shiori_api::ListUploadSessionsParams::default())
@@ -2107,9 +2109,76 @@ mod tests {
         let session = listed
             .sessions
             .iter()
-            .find(|session| session.upload_id == result.upload_id)
+            .find(|session| session.upload_id == batch.upload_id)
             .expect("cancelled session listed");
         assert_eq!(session.status, shiori_api::UploadSessionStatus::Cancelled);
+    }
+
+    #[test]
+    fn upload_prepare_splits_many_files_into_batches_with_real_core_binary_when_available() {
+        let Some(binary) = workspace_core_binary() else {
+            eprintln!("skipping batched upload roundtrip: target/debug/shiori-core is not built");
+            return;
+        };
+        let base = TempDir::new("upload-batches");
+        let library = base.path().join("library");
+        let runtime = base.path().join("runtime");
+        let state = RwLock::new(None);
+
+        struct StopGuard<'a>(&'a RwLock<Option<PathBuf>>);
+        impl Drop for StopGuard<'_> {
+            fn drop(&mut self) {
+                if read_copy(self.0).is_some() {
+                    let _ = stop_core_blocking(self.0);
+                }
+            }
+        }
+
+        let _started =
+            launch_core_with_binary(&library, &runtime, &state, &binary).expect("start Core");
+        let _guard = StopGuard(&state);
+
+        let folder = base.path().join("sprites");
+        fs::create_dir_all(&folder).unwrap();
+        let mut paths = Vec::new();
+        for index in 0..=shiori_api::MAX_UPLOAD_FILES_PER_SESSION {
+            let path = folder.join(format!("{index:03}.png"));
+            fs::write(&path, b"x").unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let result = upload::upload_prepare_blocking(
+            &runtime,
+            &paths,
+            upload::parse_upload_placement(None).unwrap(),
+            |_| {},
+            || false,
+        )
+        .expect("batched upload prepare");
+        assert_eq!(result.batches.len(), 2);
+        assert_eq!(
+            result.batches[0].files.len(),
+            shiori_api::MAX_UPLOAD_FILES_PER_SESSION
+        );
+        assert_eq!(result.batches[1].files.len(), 1);
+        assert_ne!(result.batches[0].upload_id, result.batches[1].upload_id);
+        assert!(result.batches[0].files[0].path.starts_with("0001-"));
+        assert!(result.batches[0].files[99].path.starts_with("0100-"));
+        assert!(result.batches[1].files[0].path.starts_with("0101-"));
+
+        let mut client = ApiClient::connect_admin(&runtime).expect("connect admin");
+        let listed = client
+            .admin_upload_session_list(&shiori_api::ListUploadSessionsParams::default())
+            .expect("list uploads");
+        for batch in &result.batches {
+            let session = listed
+                .sessions
+                .iter()
+                .find(|session| session.upload_id == batch.upload_id)
+                .expect("batched session listed");
+            assert_eq!(session.status, shiori_api::UploadSessionStatus::Sealed);
+            assert_eq!(session.files.len(), batch.files.len());
+            upload::upload_cancel_blocking(&runtime, &batch.upload_id).expect("cancel batch");
+        }
     }
 
     #[test]

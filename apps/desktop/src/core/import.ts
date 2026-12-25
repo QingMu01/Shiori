@@ -93,9 +93,11 @@ function parseIntegerText(text: string): number | undefined {
 export function buildPreviewOptions(
   background: PreviewBackground,
   columnsText: string,
+  renderPreviews = true,
 ): ImportPreviewOptions {
   const options: ImportPreviewOptions = { background };
   const columns = parseIntegerText(columnsText);
   if (columns !== undefined) options.columns = columns;
+  if (!renderPreviews) options.render_previews = false;
   return options;
 }

@@ -55,4 +55,9 @@ test("preview options include parsed columns and omit blank columns", () => {
   assert.deepEqual(buildPreviewOptions("light", ""), { background: "light" });
   assert.deepEqual(buildPreviewOptions("checkerboard", "abc"), { background: "checkerboard" });
   assert.deepEqual(buildPreviewOptions("checkerboard", "0"), { background: "checkerboard", columns: 0 });
+  assert.deepEqual(buildPreviewOptions("light", "4", false), {
+    background: "light",
+    columns: 4,
+    render_previews: false,
+  });
 });

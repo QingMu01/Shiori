@@ -12,7 +12,7 @@ import {
   type PlaybackStep,
 } from "../../core/frameStructure.ts";
 import { playbackProgress } from "../../core/playbackStage.ts";
-import { ASSET_CLASS_LABELS, label } from "../../core/labels.ts";
+import { ASSET_CLASS_LABELS, PREVIEW_KIND_LABELS, label } from "../../core/labels.ts";
 import type { ImportDraftItem } from "../../core/types.ts";
 import { summarizeFrameStructure } from "./importWizard.ts";
 
@@ -45,6 +45,7 @@ const totalDurationMs = computed(() =>
 const loopPlayback = computed(() => defaultSequence.value?.loop === true);
 const elapsedMs = ref(0);
 const playing = ref(false);
+const activePreviewIndex = ref(0);
 let raf: number | null = null;
 let lastTimestamp = 0;
 
@@ -54,6 +55,9 @@ const activeKey = computed(() => activeStep.value?.frame_key ?? null);
 const activePosition = computed(() => activeStep.value?.position ?? null);
 const filmstripPreview = computed(
   () => draft.draft_previews.find((preview) => preview.kind === "filmstrip") ?? null,
+);
+const selectedPreview = computed(
+  () => draft.draft_previews[activePreviewIndex.value] ?? draft.draft_previews[0] ?? null,
 );
 const activeLabel = computed(() => {
   const step = activeStep.value;
@@ -119,8 +123,12 @@ function seekTo(step: PlaybackStep): void {
 }
 
 watch(
-  [() => draft.draft_previews[0]?.preview_id ?? "", () => defaultSequence.value?.name ?? ""],
+  [
+    () => draft.draft_previews.map((preview) => preview.preview_id).join(","),
+    () => defaultSequence.value?.name ?? "",
+  ],
   () => {
+    activePreviewIndex.value = 0;
     resetPlayback();
   },
 );
@@ -135,107 +143,109 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="flex flex-col gap-3">
-    <div class="grid gap-x-6 gap-y-1 text-xs sm:grid-cols-2">
-      <div class="contents">
-        <span class="text-base-content/60">资产类型 / 位置</span>
-        <span>{{ label(ASSET_CLASS_LABELS, draft.asset_class) }} · {{ draft.placement?.path ?? "/" }}</span>
-      </div>
-      <div class="contents">
-        <span class="text-base-content/60">源图</span>
-        <span>
-          {{ draft.technical_facts.source_width }}×{{ draft.technical_facts.source_height }} ·
-          {{ draft.technical_facts.mime }} · {{ formatBytes(draft.size_bytes) }}
-        </span>
-      </div>
-      <div class="contents">
-        <span class="text-base-content/60">透明像素</span>
-        <span>{{ draft.technical_facts.transparent_pixel_count }} / {{ draft.technical_facts.total_pixel_count }}</span>
-      </div>
-      <div class="contents">
-        <span class="text-base-content/60">文件引用</span>
-        <span>
-          {{
-            draft.file_refs
-              .map((ref) => `${ref.role}${ref.ordinal ? `#${ref.ordinal}` : ""}:${ref.name}`)
-              .join("、")
-          }}
-        </span>
-      </div>
-      <div class="contents">
-        <span class="text-base-content/60">帧结构摘要</span>
-        <span>{{ summarizeFrameStructure(draft.frame_structure_summary) }}</span>
-      </div>
+  <div class="flex flex-col gap-2">
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-base-content/60">
+      <span>{{ label(ASSET_CLASS_LABELS, draft.asset_class) }} · {{ draft.placement?.path ?? "/" }}</span>
+      <span>
+        {{ draft.technical_facts.source_width }}×{{ draft.technical_facts.source_height }} ·
+        {{ draft.technical_facts.mime }} · {{ formatBytes(draft.size_bytes) }}
+      </span>
+      <span class="min-w-0 truncate">{{ summarizeFrameStructure(draft.frame_structure_summary) }}</span>
     </div>
 
-    <details class="text-xs">
-      <summary class="cursor-pointer text-base-content/60">校验信息</summary>
-      <div class="mt-1 font-mono break-all">{{ draft.source_sha256 }}</div>
-    </details>
-
-    <div
-      v-if="timeline.length > 0"
-      class="grid gap-3 lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)]"
-    >
+    <div v-if="timeline.length > 0" class="flex flex-col gap-2">
       <PlaybackStage
         :previews="draft.draft_previews"
         :position="activePosition"
         :frame-key="activeKey"
         :frame-label="activeLabel"
         :playing="playing"
+        compact
       />
-      <div class="flex flex-col gap-2">
-        <div class="flex flex-wrap items-center gap-2 text-sm">
-          <span class="font-medium">播放预览</span>
-          <button type="button" class="btn btn-xs" @click="togglePlayback">
-            {{ playing ? "暂停" : "播放" }}
-          </button>
-          <button type="button" class="btn btn-ghost btn-xs" @click="resetPlayback">重置</button>
-          <Badge :text="loopPlayback ? '循环' : '单次'" :tone="loopPlayback ? 'info' : 'ghost'" />
-          <span class="text-xs tabular-nums">
-            {{ formatDuration(elapsedDisplay) }} / {{ formatDuration(totalDurationMs) }}
-          </span>
-          <span v-if="activeStep" class="text-xs">
-            当前第 {{ activeLabel }} 帧 · <span class="font-mono">{{ activeStep.frame_key }}</span>
-          </span>
-        </div>
-        <progress
-          class="progress progress-primary h-1.5 w-full"
-          :value="playbackProgressValue"
-          max="100"
-        ></progress>
-        <div class="flex flex-wrap gap-1">
-          <button
-            v-for="step in timeline"
-            :key="step.position"
-            type="button"
-            class="btn btn-xs"
-            :class="activeStep?.position === step.position ? 'btn-primary' : 'btn-ghost'"
-            :title="`${formatDuration(step.start_ms)} · ${step.frame_key}`"
-            @click="seekTo(step)"
-          >
-            {{ filmstripPreview?.frames[step.position]?.label ?? step.position + 1 }} · {{ step.frame_key }}
-          </button>
-        </div>
-        <div class="text-xs text-base-content/60">
-          槽位图、帧条与表格会同步高亮当前帧；舞台固定位置显示当前播放帧，点击帧按钮可定位。
-        </div>
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        <span class="font-medium">播放预览</span>
+        <button type="button" class="btn btn-xs h-6 min-h-0 px-2" @click="togglePlayback">
+          {{ playing ? "暂停" : "播放" }}
+        </button>
+        <button type="button" class="btn btn-ghost btn-xs h-6 min-h-0 px-2" @click="resetPlayback">
+          重置
+        </button>
+        <Badge :text="loopPlayback ? '循环' : '单次'" :tone="loopPlayback ? 'info' : 'ghost'" />
+        <span class="text-xs tabular-nums">
+          {{ formatDuration(elapsedDisplay) }} / {{ formatDuration(totalDurationMs) }}
+        </span>
+        <span v-if="activeStep" class="text-xs">
+          第 {{ activeLabel }} 帧 · <span class="font-mono">{{ activeStep.frame_key }}</span>
+        </span>
+      </div>
+      <progress
+        class="progress progress-primary h-1.5 w-full"
+        :value="playbackProgressValue"
+        max="100"
+      ></progress>
+      <div class="flex max-h-16 flex-wrap gap-1 overflow-auto">
+        <button
+          v-for="step in timeline"
+          :key="step.position"
+          type="button"
+          class="btn btn-xs h-6 min-h-0 px-1.5 text-[11px]"
+          :class="activeStep?.position === step.position ? 'btn-primary' : 'btn-ghost'"
+          :title="`${formatDuration(step.start_ms)} · ${step.frame_key}`"
+          @click="seekTo(step)"
+        >
+          {{ filmstripPreview?.frames[step.position]?.label ?? step.position + 1 }} · {{ step.frame_key }}
+        </button>
       </div>
     </div>
 
-    <div
-      v-if="draft.draft_previews.length > 0"
-      class="grid gap-3"
-      :class="draft.draft_previews.length > 1 ? 'xl:grid-cols-2' : ''"
-    >
+    <div v-if="draft.draft_previews.length > 0" class="flex flex-col gap-1.5">
+      <div v-if="draft.draft_previews.length > 1" class="flex flex-wrap gap-1">
+        <button
+          v-for="(preview, index) in draft.draft_previews"
+          :key="preview.preview_id"
+          type="button"
+          class="btn btn-xs h-6 min-h-0 px-2 text-[11px]"
+          :class="activePreviewIndex === index ? 'btn-primary' : 'btn-ghost'"
+          @click="activePreviewIndex = index"
+        >
+          {{ label(PREVIEW_KIND_LABELS, preview.kind) }} · {{ preview.frames.length }}
+        </button>
+      </div>
       <DraftPreviewPanel
-        v-for="preview in draft.draft_previews"
-        :key="preview.preview_id"
-        :preview="preview"
+        v-if="selectedPreview"
+        :preview="selectedPreview"
         :active-key="activeKey"
         :active-position="activePosition"
+        compact
       />
     </div>
     <div v-else class="text-xs text-base-content/60">没有生成草稿预览。</div>
+
+    <details class="text-xs">
+      <summary class="cursor-pointer text-base-content/60">素材信息与校验</summary>
+      <div class="mt-2 grid gap-x-6 gap-y-1 sm:grid-cols-2">
+        <div class="contents">
+          <span class="text-base-content/60">透明像素</span>
+          <span>
+            {{ draft.technical_facts.transparent_pixel_count }} /
+            {{ draft.technical_facts.total_pixel_count }}
+          </span>
+        </div>
+        <div class="contents">
+          <span class="text-base-content/60">文件引用</span>
+          <span>
+            {{
+              draft.file_refs
+                .map((ref) => `${ref.role}${ref.ordinal ? `#${ref.ordinal}` : ""}:${ref.name}`)
+                .join("、")
+            }}
+          </span>
+        </div>
+        <div class="contents sm:col-span-2">
+          <span class="text-base-content/60">SHA-256</span>
+          <span class="font-mono break-all">{{ draft.source_sha256 }}</span>
+        </div>
+      </div>
+    </details>
   </div>
 </template>

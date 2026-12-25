@@ -713,6 +713,10 @@ pub struct ImportPreviewOptions {
     pub background: Option<PreviewBackground>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub columns: Option<u32>,
+    /// When `false`, validate items and create the draft without rendering
+    /// draft preview PNGs. Defaults to `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_previews: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

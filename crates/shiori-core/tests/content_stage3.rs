@@ -914,6 +914,7 @@ fn upload_import_plan_commit_preview_options_and_placement() {
                 Some(ImportPreviewOptions {
                     background: Some(PreviewBackground::Dark),
                     columns: Some(3),
+                    render_previews: None,
                 }),
             ),
             Some("upload-plan-1"),
@@ -980,6 +981,7 @@ fn upload_import_plan_commit_preview_options_and_placement() {
                 Some(ImportPreviewOptions {
                     background: Some(PreviewBackground::Light),
                     columns: Some(2),
+                    render_previews: None,
                 }),
             ),
             None,
@@ -1016,6 +1018,7 @@ fn upload_import_plan_commit_preview_options_and_placement() {
             Some(ImportPreviewOptions {
                 background: None,
                 columns: Some(17),
+                render_previews: None,
             }),
         ),
         None,
@@ -2060,14 +2063,83 @@ fn detect_atlas_description_and_synthetic_grids() {
     let spec = detect_candidate_grid(detected);
     assert_eq!(spec.columns, 2);
     assert_eq!(spec.rows, 2);
-    assert_eq!(spec.origin, [4, 4]);
-    assert_eq!(spec.cell[0], spec.cell[1]);
+    assert_eq!(spec.origin, [0, 0]);
+    assert_eq!(spec.cell, [36, 36]);
+    assert_eq!(spec.gap, [0, 0]);
     assert!(
         detected
             .warnings
             .iter()
             .any(|warning| warning.code == "timing_assumed")
     );
+    proc.stop();
+}
+
+#[test]
+fn detect_opaque_luminance_grid_without_offsets() {
+    let workspace = make_workspace();
+    // Opaque black-background sheet: regular 3x2 full-image grid, sprites
+    // centered with transparent-like black margins and slightly varied shapes.
+    let mut pixels = empty_rgba(180, 120);
+    for y in 0..120u32 {
+        for x in 0..180u32 {
+            let index = ((y * 180 + x) * 4) as usize;
+            pixels[index..index + 4].copy_from_slice(&[0, 0, 0, 255]);
+        }
+    }
+    for row in 0..2u32 {
+        for column in 0..3u32 {
+            let x = column * 60 + 12;
+            let y = row * 60 + 12;
+            fill_rect(
+                &mut pixels,
+                180,
+                x,
+                y,
+                36,
+                36,
+                [220, 80 + row as u8 * 30, 40 + column as u8 * 20, 255],
+            );
+            // Small cutout varies per frame while keeping the sheet periodic.
+            fill_rect(
+                &mut pixels,
+                180,
+                x + 8 + column * 4,
+                y + 8 + row * 5,
+                6,
+                6,
+                [0, 0, 0, 255],
+            );
+        }
+    }
+    write_png(
+        &workspace.samples_root,
+        "syn/opaque-grid.png",
+        180,
+        120,
+        &pixels,
+    );
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let root_id = add_root(&mut admin, &workspace.samples_root);
+    let result = admin
+        .assets_frame_structure_detect(&DetectFrameStructureParams {
+            root_id: Some(root_id),
+            upload_id: None,
+            source: "syn/opaque-grid.png".to_string(),
+        })
+        .expect("detect opaque grid");
+    let first = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.source_kind == FrameStructureCandidateSource::Detected)
+        .expect("detected opaque grid");
+    assert_eq!(first.label, "luminance projection 3x2");
+    let grid = detect_candidate_grid(first);
+    assert_eq!((grid.columns, grid.rows), (3, 2));
+    assert_eq!(grid.origin, [0, 0]);
+    assert_eq!(grid.cell, [60, 60]);
+    assert_eq!(grid.gap, [0, 0]);
+    assert_eq!(first.frame_structure_summary.slot_count, 6);
     proc.stop();
 }
 
@@ -4114,10 +4186,12 @@ fn detect_uneven_margins_non_divisible_rows_hold_and_premultiplied() {
         .find(|candidate| candidate.source_kind == FrameStructureCandidateSource::Detected)
         .expect("detected uneven");
     let grid = detect_candidate_grid(first);
-    assert_eq!((grid.columns, grid.rows), (2, 2));
-    assert_eq!(grid.origin, [7, 5]);
-    assert_eq!(grid.cell, [20, 20]);
-    assert_eq!(grid.gap, [4, 4]);
+    // Offset/gap layouts are no longer emitted as regular grids; only
+    // full-image divisions (origin 0, gap 0) are candidates.
+    assert_eq!((grid.columns, grid.rows), (1, 2));
+    assert_eq!(grid.origin, [0, 0]);
+    assert_eq!(grid.cell, [80, 28]);
+    assert_eq!(grid.gap, [0, 0]);
 
     let nondiv_result = admin
         .assets_frame_structure_detect(&DetectFrameStructureParams {
@@ -4133,8 +4207,9 @@ fn detect_uneven_margins_non_divisible_rows_hold_and_premultiplied() {
         .expect("detected nondiv");
     let grid = detect_candidate_grid(first);
     assert_eq!((grid.columns, grid.rows), (3, 1));
-    assert_eq!(grid.origin[0], 6);
-    assert_eq!(grid.origin[1], 0);
+    assert_eq!(grid.origin, [0, 0]);
+    assert_eq!(grid.cell, [66, 64]);
+    assert_eq!(grid.gap, [0, 0]);
     assert_eq!(
         first.frame_structure.sequences.as_ref().unwrap()[0]
             .frames
@@ -4201,9 +4276,9 @@ fn detect_uneven_margins_non_divisible_rows_hold_and_premultiplied() {
         .expect("detected premul");
     let grid = detect_candidate_grid(first);
     assert_eq!((grid.columns, grid.rows), (2, 2));
-    assert_eq!(grid.origin, [4, 4]);
-    assert_eq!(grid.cell, [24, 24]);
-    assert_eq!(grid.gap, [4, 4]);
+    assert_eq!(grid.origin, [0, 0]);
+    assert_eq!(grid.cell, [30, 30]);
+    assert_eq!(grid.gap, [0, 0]);
     proc.stop();
 }
 

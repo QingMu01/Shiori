@@ -42,6 +42,8 @@ export const DETECT_CONCURRENCY = 4;
 
 export interface ImportWizardItem {
   uploadFile: ImportUploadFile;
+  /** Index into the wizard's upload batch list. */
+  batchIndex: number;
   title: string;
   tagsText: string;
   summary: string;
@@ -50,6 +52,8 @@ export interface ImportWizardItem {
   series: string;
   notes: string;
   frameForm: FrameStructureForm;
+  sourceWidth: number | null;
+  sourceHeight: number | null;
   candidates: DetectFrameStructureCandidate[];
   selectedCandidateId: string;
   detecting: boolean;
@@ -58,9 +62,10 @@ export interface ImportWizardItem {
   detectGeneration: number;
 }
 
-export function createWizardItem(file: ImportUploadFile): ImportWizardItem {
+export function createWizardItem(file: ImportUploadFile, batchIndex: number): ImportWizardItem {
   return {
     uploadFile: file,
+    batchIndex,
     title: defaultAssetTitle(file.name ?? file.path),
     tagsText: "",
     summary: "",
@@ -69,6 +74,8 @@ export function createWizardItem(file: ImportUploadFile): ImportWizardItem {
     series: "",
     notes: "",
     frameForm: defaultFrameStructureForm(),
+    sourceWidth: null,
+    sourceHeight: null,
     candidates: [],
     selectedCandidateId: "",
     detecting: true,

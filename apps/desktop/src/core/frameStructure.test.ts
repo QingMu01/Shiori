@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  autoGridCell,
   buildFrameStructure,
   defaultFrameStructureForm,
   emptyFrameForm,
@@ -50,6 +51,33 @@ test("a detected grid candidate round-trips through the form", () => {
   const built = buildFrameStructure(form);
   assert.deepEqual(built.issues, []);
   assert.deepEqual(built.spec, spec);
+});
+
+test("autoGridCell divides the whole source image for regular grids", () => {
+  const grid = defaultFrameStructureForm().grid;
+  grid.columns = "4";
+  grid.rows = "2";
+  assert.deepEqual(autoGridCell(grid, { width: 256, height: 128 }), {
+    width: 64,
+    height: 64,
+  });
+  // Non-divisible sources leave the remainder as margin instead of rounding up.
+  grid.columns = "3";
+  grid.rows = "2";
+  // Stale offset fields are ignored; regular grids only use the full image.
+  grid.originX = "7";
+  grid.originY = "5";
+  grid.gapX = "4";
+  grid.gapY = "4";
+  assert.deepEqual(autoGridCell(grid, { width: 20, height: 13 }), {
+    width: 6,
+    height: 6,
+  });
+  grid.columns = "0";
+  assert.equal(autoGridCell(grid, { width: 20, height: 13 }), null);
+  grid.columns = "10";
+  grid.rows = "1";
+  assert.equal(autoGridCell(grid, { width: 5, height: 5 }), null);
 });
 
 test("buildFrameStructure assembles grid, empty keys and durations sequences", () => {
