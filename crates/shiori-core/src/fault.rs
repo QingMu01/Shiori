@@ -253,6 +253,35 @@ pub fn export_stage_delay() -> Duration {
     env_ms("SHIORI_TEST_EXPORT_STAGE_DELAY_MS")
 }
 
+/// Optional job/attempt-scoped gate before staging verification. The job
+/// writes `<dir>/<job_id>/ready-<attempt>` and waits for
+/// `<dir>/<job_id>/release-<attempt>` so tests can tamper with derived
+/// candidates without wall-clock races.
+pub fn export_stage_gate(job_id: &str, attempt: u32) {
+    #[cfg(debug_assertions)]
+    {
+        if !test_faults_allowed() {
+            return;
+        }
+        let Ok(dir) = std::env::var("SHIORI_TEST_EXPORT_STAGE_GATE_DIR") else {
+            return;
+        };
+        let job_dir = std::path::PathBuf::from(dir).join(job_id);
+        let _ = std::fs::create_dir_all(&job_dir);
+        let ready = job_dir.join(format!("ready-{attempt}"));
+        let release = job_dir.join(format!("release-{attempt}"));
+        let _ = std::fs::write(&ready, b"ready");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !release.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = (job_id, attempt);
+    }
+}
+
 /// Artificial delay during backup/restore staging after snapshot protection
 /// is installed (or files copied), only honoured in debug fault-enabled test
 /// runs. Lets tests exercise concurrent GC/purge protection windows.

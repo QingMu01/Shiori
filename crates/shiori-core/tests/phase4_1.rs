@@ -2551,9 +2551,12 @@ fn find_similar_visual_search_and_no_index_errors() {
 
 #[test]
 fn jobs_cancel_queued_terminal_visibility_and_running_export() {
+    let gate_tmp = tempfile::tempdir().expect("gate tempdir");
+    let gate_dir = gate_tmp.path().join("export-gate");
+    let gate_env = gate_dir.to_string_lossy().into_owned();
     let mut ws = Workspace::start_env(&[
-        ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "1600"),
         ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+        ("SHIORI_TEST_EXPORT_STAGE_GATE_DIR", gate_env.as_str()),
     ]);
     pause_analysis_scheduler_ticks(&ws.library);
     let (asset_id, _) = ws.import_sample(SampleCode::D);
@@ -2738,6 +2741,9 @@ fn jobs_cancel_queued_terminal_visibility_and_running_export() {
     }));
     assert_eq!(missing.code, ErrorCode::NotFound);
 
+    let blocker_gate = gate_dir.join(&blocker.job_id);
+    fs::create_dir_all(&blocker_gate).expect("create export gate dir");
+    fs::write(blocker_gate.join("release-1"), b"release").expect("release export gate");
     // Wait for the blocker export to finish; terminal jobs return published outputs.
     let blocker_done = ws.wait_job(&blocker.job_id);
     assert_eq!(
@@ -2810,6 +2816,9 @@ fn jobs_cancel_queued_terminal_visibility_and_running_export() {
     assert_eq!(request.cancel_outcome, JobCancelOutcome::CancelRequested);
     assert_eq!(request.status, JobStatus::Running);
     assert!(!request.cancelled);
+    let running_gate = gate_dir.join(&running.job_id);
+    fs::create_dir_all(&running_gate).expect("create export gate dir");
+    fs::write(running_gate.join("release-1"), b"release").expect("release export gate");
     let cancelled_running = ws.wait_job(&running.job_id);
     assert_eq!(
         cancelled_running.status,
@@ -3692,7 +3701,10 @@ fn jobs_cancel_running_import_preserves_partial_outputs() {
 
 #[test]
 fn jobs_cancel_queued_save_as_import_and_analysis_cleanup() {
-    let mut ws = Workspace::start_env(&[("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "1800")]);
+    let gate_tmp = tempfile::tempdir().expect("gate tempdir");
+    let gate_dir = gate_tmp.path().join("export-gate");
+    let gate_env = gate_dir.to_string_lossy().into_owned();
+    let mut ws = Workspace::start_env(&[("SHIORI_TEST_EXPORT_STAGE_GATE_DIR", gate_env.as_str())]);
     pause_analysis_scheduler_ticks(&ws.library);
     let (asset_id, version_id) = ws.import_sample(SampleCode::D);
     let target_dir = ws.tmp_path("cancel-queue-blocker");
@@ -3996,6 +4008,9 @@ fn jobs_cancel_queued_save_as_import_and_analysis_cleanup() {
             .contains("failed=1")
     );
 
+    let blocker_gate = gate_dir.join(&blocker.job_id);
+    fs::create_dir_all(&blocker_gate).expect("create export gate dir");
+    fs::write(blocker_gate.join("release-1"), b"release").expect("release export gate");
     let blocker_done = ws.wait_job(&blocker.job_id);
     assert_eq!(blocker_done.status, JobStatus::Succeeded);
 }

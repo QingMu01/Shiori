@@ -121,6 +121,24 @@ fn open_db(library: &Path) -> Connection {
     conn
 }
 
+fn wait_export_stage_ready(gate_dir: &Path, job_id: &str, attempt: u32) {
+    let ready = gate_dir.join(job_id).join(format!("ready-{attempt}"));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "export attempt {attempt} did not reach the stage gate"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn release_export_stage_gate(gate_dir: &Path, job_id: &str, attempt: u32) {
+    let job_dir = gate_dir.join(job_id);
+    fs::create_dir_all(&job_dir).expect("create export gate dir");
+    fs::write(job_dir.join(format!("release-{attempt}")), b"release").expect("release export gate");
+}
+
 fn copy_dir_recursive(source: &Path, destination: &Path) {
     fs::create_dir_all(destination).expect("create dest");
     for entry in fs::read_dir(source).expect("read source") {
@@ -2464,7 +2482,10 @@ fn access_field_and_collection_filtering_and_write_boundaries() {
 
 #[test]
 fn access_previews_events_jobs_deliveries_and_export_publish_recheck() {
-    let mut ws = Workspace::start_env(&[("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "700")]);
+    let gate_tmp = tempfile::tempdir().expect("gate tempdir");
+    let gate_dir = gate_tmp.path().join("export-gate");
+    let gate_env = gate_dir.to_string_lossy().into_owned();
+    let mut ws = Workspace::start_env(&[("SHIORI_TEST_EXPORT_STAGE_GATE_DIR", gate_env.as_str())]);
     let (a, _) = ws.import_named(SampleCode::A, None, "Alpha", &["shared"], None);
     let (b, _) = ws.import_named(SampleCode::B, None, "Beta", &["shared"], None);
     let created = ws
@@ -2582,6 +2603,8 @@ fn access_previews_events_jobs_deliveries_and_export_publish_recheck() {
             None,
         )
         .expect("export mixed");
+    wait_export_stage_ready(&gate_dir, &mixed.job_id, 1);
+    release_export_stage_gate(&gate_dir, &mixed.job_id, 1);
     let mixed_job = ws.wait_job(&mixed.job_id);
     assert_eq!(mixed_job.status, JobStatus::Succeeded, "{mixed_job:?}");
     let only_b = ws
@@ -2599,6 +2622,8 @@ fn access_previews_events_jobs_deliveries_and_export_publish_recheck() {
             None,
         )
         .expect("export b");
+    wait_export_stage_ready(&gate_dir, &only_b.job_id, 1);
+    release_export_stage_gate(&gate_dir, &only_b.job_id, 1);
     let only_b_job = ws.wait_job(&only_b.job_id);
     assert_eq!(only_b_job.status, JobStatus::Succeeded, "{only_b_job:?}");
 
@@ -2736,7 +2761,7 @@ fn access_previews_events_jobs_deliveries_and_export_publish_recheck() {
             None,
         )
         .expect("alice export");
-    std::thread::sleep(Duration::from_millis(120));
+    wait_export_stage_ready(&gate_dir, &submitted.job_id, 1);
     set_rule(
         &mut ws.admin,
         rule_params(
@@ -2753,6 +2778,7 @@ fn access_previews_events_jobs_deliveries_and_export_publish_recheck() {
         ),
         None,
     );
+    release_export_stage_gate(&gate_dir, &submitted.job_id, 1);
     let job = ws.wait_job(&submitted.job_id);
     assert_eq!(job.status, JobStatus::Failed, "{job:?}");
     let error = job.error.expect("job error");

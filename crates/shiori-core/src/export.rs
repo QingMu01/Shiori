@@ -3815,6 +3815,7 @@ fn run_export_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, Ap
     if !stage_delay.is_zero() {
         std::thread::sleep(stage_delay);
     }
+    fault::export_stage_gate(&job.job_id, job.attempts);
     let Some(target_parent) = target.parent() else {
         return Err(db::internal_error("export target", "target has no parent"));
     };

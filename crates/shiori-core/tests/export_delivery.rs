@@ -2,8 +2,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -220,7 +218,7 @@ fn issue_session(admin: &mut ApiClient, subject: &str, tier: CapabilityTier) -> 
 }
 
 fn wait_job(admin: &mut ApiClient, job_id: &str) -> JobView {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let job = admin
             .jobs_get(&GetJobParams {
@@ -233,6 +231,38 @@ fn wait_job(admin: &mut ApiClient, job_id: &str) -> JobView {
         assert!(Instant::now() < deadline, "job timeout: {job:?}");
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+fn wait_export_stage_ready(gate_dir: &Path, job_id: &str, attempt: u32) {
+    let ready = gate_dir.join(job_id).join(format!("ready-{attempt}"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        ready.is_file(),
+        "export attempt {attempt} did not reach the stage gate"
+    );
+}
+
+fn release_export_stage_gate(gate_dir: &Path, job_id: &str, attempt: u32) {
+    let job_dir = gate_dir.join(job_id);
+    fs::create_dir_all(&job_dir).expect("create export stage gate dir");
+    fs::write(job_dir.join(format!("release-{attempt}")), b"release")
+        .expect("release export stage gate");
+}
+
+fn start_export_gated_core(workspace: &Workspace, gate_dir: &Path) -> (CoreProc, ApiClient) {
+    let gate_env = gate_dir.to_string_lossy().into_owned();
+    CoreProc::start_env(
+        &workspace.library,
+        &workspace.runtime,
+        &workspace.log,
+        &[
+            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+            ("SHIORI_TEST_EXPORT_STAGE_GATE_DIR", gate_env.as_str()),
+        ],
+    )
 }
 
 fn import_samples(
@@ -1798,15 +1828,8 @@ fn export_crash_before_rename_rebuilds_and_rechecks_permissions_target_and_versi
 
     // 5. A target that appears before publish fails target_exists untouched.
     let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start_env(
-        &workspace.library,
-        &workspace.runtime,
-        &workspace.log,
-        &[
-            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
-            ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "500"),
-        ],
-    );
+    let gate_dir = workspace._tmp.path().join("export-gate");
+    let (proc, mut admin) = start_export_gated_core(&workspace, &gate_dir);
     let (asset_id, out_dir) = prepare_sample_a(&workspace, &mut admin, "appeared");
     let submit = admin
         .assets_export(
@@ -1815,8 +1838,10 @@ fn export_crash_before_rename_rebuilds_and_rechecks_permissions_target_and_versi
         )
         .expect("submit");
     let appeared = out_dir.join("appeared-target");
+    wait_export_stage_ready(&gate_dir, &submit.job_id, 1);
     fs::create_dir_all(&appeared).unwrap();
     fs::write(appeared.join("marker.txt"), b"keep").unwrap();
+    release_export_stage_gate(&gate_dir, &submit.job_id, 1);
     let job = wait_job(&mut admin, &submit.job_id);
     assert_eq!(job.status, JobStatus::Failed, "{job:?}");
     let error = job.error.expect("job error");
@@ -2063,15 +2088,8 @@ fn export_stage_verification_failures_record_item_errors_and_publish_nothing() {
     // 1. Candidate bytes replaced after per-item verification: item 0 fails
     // with a structured verification error while item 1 keeps its result.
     let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start_env(
-        &workspace.library,
-        &workspace.runtime,
-        &workspace.log,
-        &[
-            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
-            ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "400"),
-        ],
-    );
+    let gate_dir = workspace._tmp.path().join("export-gate");
+    let (proc, mut admin) = start_export_gated_core(&workspace, &gate_dir);
     let (asset_a, asset_c, out_dir) = prepare_pair_export(&workspace, &mut admin, "tamper-stage");
     let submit = admin
         .assets_export(&pair_export_params(&asset_a, &asset_c, &out_dir), None)
@@ -2080,27 +2098,19 @@ fn export_stage_verification_failures_record_item_errors_and_publish_nothing() {
         .library
         .join("derived/jobs/export")
         .join(&submit.job_id);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_thread = Arc::clone(&stop);
     let derived_thread = derived.clone();
+    let gate_thread = gate_dir.clone();
+    let job_thread = submit.job_id.clone();
     let tamper = std::thread::spawn(move || {
-        let marker = derived_thread.join("outputs/items/0001/frames/f01.png");
+        wait_export_stage_ready(&gate_thread, &job_thread, 1);
         let target = derived_thread.join("outputs/items/0000/frames/f00.png");
         let replacement = derived_thread.join("outputs/items/0000/frames/f01.png");
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
-            if marker.is_file() && target.is_file() {
-                let bytes = fs::read(&replacement).expect("replacement frame");
-                fs::write(&target, &bytes).expect("replace candidate");
-                return 1usize;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        0usize
+        let bytes = fs::read(&replacement).expect("replacement frame");
+        fs::write(&target, &bytes).expect("replace candidate");
+        release_export_stage_gate(&gate_thread, &job_thread, 1);
     });
     let job = wait_job(&mut admin, &submit.job_id);
-    stop.store(true, Ordering::SeqCst);
-    assert_eq!(tamper.join().unwrap(), 1, "candidate must be replaced");
+    tamper.join().expect("tamper thread");
     assert_eq!(job.attempts, 1);
     let delivery = admin
         .deliveries_get(&DeliveriesGetParams {
@@ -2143,15 +2153,8 @@ fn export_stage_verification_failures_record_item_errors_and_publish_nothing() {
     // 2. Continuous candidate loss exhausts the 3 attempts; the final failure
     // must mark the affected item failed with a locatable verification error.
     let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start_env(
-        &workspace.library,
-        &workspace.runtime,
-        &workspace.log,
-        &[
-            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
-            ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "400"),
-        ],
-    );
+    let gate_dir = workspace._tmp.path().join("export-gate");
+    let (proc, mut admin) = start_export_gated_core(&workspace, &gate_dir);
     let (asset_a, asset_c, out_dir) = prepare_pair_export(&workspace, &mut admin, "missing-stage");
     let submit = admin
         .assets_export(&pair_export_params(&asset_a, &asset_c, &out_dir), None)
@@ -2160,28 +2163,22 @@ fn export_stage_verification_failures_record_item_errors_and_publish_nothing() {
         .library
         .join("derived/jobs/export")
         .join(&submit.job_id);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_thread = Arc::clone(&stop);
     let derived_thread = derived.clone();
+    let gate_thread = gate_dir.clone();
+    let job_thread = submit.job_id.clone();
     let remover = std::thread::spawn(move || {
-        let marker = derived_thread.join("outputs/items/0001/frames/f01.png");
         let target = derived_thread.join("outputs/items/0000/frames/f00.png");
-        let deadline = Instant::now() + Duration::from_secs(15);
         let mut removed = 0usize;
-        while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
-            if marker.is_file() && target.is_file() {
-                match fs::remove_file(&target) {
-                    Ok(()) => removed += 1,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => panic!("remove candidate: {error}"),
-                }
-            }
-            std::thread::sleep(Duration::from_millis(2));
+        for attempt in 1..=3 {
+            wait_export_stage_ready(&gate_thread, &job_thread, attempt);
+            fs::remove_file(&target)
+                .unwrap_or_else(|error| panic!("remove candidate attempt {attempt}: {error}"));
+            removed += 1;
+            release_export_stage_gate(&gate_thread, &job_thread, attempt);
         }
         removed
     });
     let job = wait_job(&mut admin, &submit.job_id);
-    stop.store(true, Ordering::SeqCst);
     assert_eq!(remover.join().unwrap(), 3, "each attempt removes frame 0");
     assert_eq!(job.attempts, 3);
     let delivery = admin
@@ -2203,15 +2200,8 @@ fn export_stage_verification_failures_record_item_errors_and_publish_nothing() {
     // 3. A transient candidate loss still recovers on retry and publishes all
     // verified outputs.
     let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start_env(
-        &workspace.library,
-        &workspace.runtime,
-        &workspace.log,
-        &[
-            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
-            ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "400"),
-        ],
-    );
+    let gate_dir = workspace._tmp.path().join("export-gate");
+    let (proc, mut admin) = start_export_gated_core(&workspace, &gate_dir);
     let (asset_a, asset_c, out_dir) =
         prepare_pair_export(&workspace, &mut admin, "transient-stage");
     let submit = admin
@@ -2221,27 +2211,19 @@ fn export_stage_verification_failures_record_item_errors_and_publish_nothing() {
         .library
         .join("derived/jobs/export")
         .join(&submit.job_id);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_thread = Arc::clone(&stop);
     let derived_thread = derived.clone();
+    let gate_thread = gate_dir.clone();
+    let job_thread = submit.job_id.clone();
     let once = std::thread::spawn(move || {
-        let marker = derived_thread.join("outputs/items/0001/frames/f01.png");
         let target = derived_thread.join("outputs/items/0000/frames/f00.png");
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
-            if marker.is_file() && target.is_file() {
-                match fs::remove_file(&target) {
-                    Ok(()) => return 1usize,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => panic!("remove candidate: {error}"),
-                }
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        0usize
+        wait_export_stage_ready(&gate_thread, &job_thread, 1);
+        fs::remove_file(&target).expect("remove candidate attempt 1");
+        release_export_stage_gate(&gate_thread, &job_thread, 1);
+        wait_export_stage_ready(&gate_thread, &job_thread, 2);
+        release_export_stage_gate(&gate_thread, &job_thread, 2);
+        1usize
     });
     let job = wait_job(&mut admin, &submit.job_id);
-    stop.store(true, Ordering::SeqCst);
     assert_eq!(once.join().unwrap(), 1, "first attempt loses frame 0");
     assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
     assert_eq!(job.attempts, 2);
@@ -2336,15 +2318,8 @@ fn prepare_quad_export(
 fn export_stage_verification_reports_every_invalid_item() {
     for (scenario, field) in [("different", "sha256"), ("missing", "exists")] {
         let workspace = make_workspace();
-        let (proc, mut admin) = CoreProc::start_env(
-            &workspace.library,
-            &workspace.runtime,
-            &workspace.log,
-            &[
-                ("SHIORI_ALLOW_TEST_FAULTS", "1"),
-                ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "400"),
-            ],
-        );
+        let gate_dir = workspace._tmp.path().join("export-gate");
+        let (proc, mut admin) = start_export_gated_core(&workspace, &gate_dir);
         let (asset_ids, out_dir) =
             prepare_quad_export(&workspace, &mut admin, &format!("batch-{scenario}"));
         let params = ExportParams {
@@ -2364,52 +2339,34 @@ fn export_stage_verification_reports_every_invalid_item() {
             .library
             .join("derived/jobs/export")
             .join(&submit.job_id);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop);
         let derived_thread = derived.clone();
+        let gate_thread = gate_dir.clone();
+        let job_thread = submit.job_id.clone();
         let scenario_owned = scenario.to_string();
         let tamper = std::thread::spawn(move || {
-            let marker = derived_thread.join("outputs/items/0003/frames/f01.png");
             let targets = [
                 derived_thread.join("outputs/items/0003/frames/f00.png"),
                 derived_thread.join("outputs/items/0000/frames/f00.png"),
             ];
-            let deadline = Instant::now() + Duration::from_secs(15);
-            let mut attempts = 0usize;
-            while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
-                if marker.is_file() && targets.iter().all(|path| path.is_file()) {
-                    for target in &targets {
-                        if scenario_owned == "missing" {
-                            match fs::remove_file(target) {
-                                Ok(()) => {}
-                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                                Err(error) => panic!("remove candidate: {error}"),
-                            }
-                        } else {
-                            let replacement = target.parent().unwrap().join("f01.png");
-                            let bytes = fs::read(&replacement).expect("replacement frame");
-                            fs::write(target, &bytes).expect("replace candidate");
-                        }
-                    }
-                    attempts += 1;
-                    if scenario_owned == "different" {
-                        return attempts;
-                    }
-                    // Wait for the next attempt to recreate the perturbed files.
-                    while !stop_thread.load(Ordering::SeqCst)
-                        && Instant::now() < deadline
-                        && marker.is_file()
-                        && targets.iter().all(|path| path.is_file())
-                    {
-                        std::thread::sleep(Duration::from_millis(2));
+            let attempts = if scenario_owned == "missing" { 3 } else { 1 };
+            for attempt in 1..=attempts {
+                wait_export_stage_ready(&gate_thread, &job_thread, attempt);
+                for target in &targets {
+                    if scenario_owned == "missing" {
+                        fs::remove_file(target).unwrap_or_else(|error| {
+                            panic!("remove candidate attempt {attempt}: {error}")
+                        });
+                    } else {
+                        let replacement = target.parent().unwrap().join("f01.png");
+                        let bytes = fs::read(&replacement).expect("replacement frame");
+                        fs::write(target, &bytes).expect("replace candidate");
                     }
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                release_export_stage_gate(&gate_thread, &job_thread, attempt);
             }
             attempts
         });
         let job = wait_job(&mut admin, &submit.job_id);
-        stop.store(true, Ordering::SeqCst);
         let injections = tamper.join().unwrap();
         assert_eq!(injections, if scenario == "missing" { 3 } else { 1 });
         assert_eq!(job.status, JobStatus::Failed, "{scenario}: {job:?}");
@@ -2579,6 +2536,8 @@ fn export_processor_timeout_budget_persists_across_retries() {
     for (timeout_ms, expect_success) in [(1_000u64, true), (250u64, false)] {
         let timeout_text = timeout_ms.to_string();
         let workspace = make_workspace();
+        let gate_dir = workspace._tmp.path().join("export-gate");
+        let gate_env = gate_dir.to_string_lossy().into_owned();
         let (proc, mut admin) = CoreProc::start_env(
             &workspace.library,
             &workspace.runtime,
@@ -2590,7 +2549,7 @@ fn export_processor_timeout_budget_persists_across_retries() {
                     "SHIORI_TEST_EXPORT_PROCESSOR_TIMEOUT_MS",
                     timeout_text.as_str(),
                 ),
-                ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "200"),
+                ("SHIORI_TEST_EXPORT_STAGE_GATE_DIR", gate_env.as_str()),
             ],
         );
         let (asset_a, asset_c, out_dir) = prepare_pair_export(
@@ -2607,27 +2566,21 @@ fn export_processor_timeout_budget_persists_across_retries() {
             .library
             .join("derived/jobs/export")
             .join(&submit.job_id);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop);
         let derived_thread = derived.clone();
+        let gate_thread = gate_dir.clone();
+        let job_thread = submit.job_id.clone();
         let remover = std::thread::spawn(move || {
-            let ready = derived_thread.join("outputs/items/0001/source/file-0000.png");
             let target = derived_thread.join("outputs/items/0000/source/file-0000.png");
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
-                if ready.is_file() && target.is_file() {
-                    match fs::remove_file(&target) {
-                        Ok(()) => return 1usize,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => panic!("remove candidate: {error}"),
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(2));
+            wait_export_stage_ready(&gate_thread, &job_thread, 1);
+            fs::remove_file(&target).expect("first attempt loses file 0");
+            release_export_stage_gate(&gate_thread, &job_thread, 1);
+            if expect_success {
+                wait_export_stage_ready(&gate_thread, &job_thread, 2);
+                release_export_stage_gate(&gate_thread, &job_thread, 2);
             }
-            0usize
+            1usize
         });
         let job = wait_job(&mut admin, &submit.job_id);
-        stop.store(true, Ordering::SeqCst);
         assert_eq!(remover.join().unwrap(), 1, "first attempt loses file 0");
         assert_eq!(job.attempts, 2, "timeout={timeout_ms}");
         let delivery = admin

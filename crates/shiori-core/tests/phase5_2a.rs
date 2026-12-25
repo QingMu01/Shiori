@@ -2508,8 +2508,11 @@ fn timed_export_and_save_as_cancel_cleanup() {
     if !require_ffmpeg_or_skip("timed cancel test") {
         return;
     }
+    let gate_tmp = tempfile::tempdir().expect("gate tempdir");
+    let gate_dir = gate_tmp.path().join("export-gate");
+    let gate_env = gate_dir.to_string_lossy().into_owned();
     let mut ws = Workspace::start_env(&[
-        ("SHIORI_TEST_EXPORT_STAGE_DELAY_MS", "800"),
+        ("SHIORI_TEST_EXPORT_STAGE_GATE_DIR", gate_env.as_str()),
         ("SHIORI_TEST_BLOB_STAGING_DELAY_MS", "200"),
     ]);
     fs::create_dir_all(ws.root.join("media")).unwrap();
@@ -2547,6 +2550,9 @@ fn timed_export_and_save_as_cancel_cleanup() {
             reason: Some("cancel timed export".to_string()),
         })
         .expect("cancel export job");
+    let export_gate = gate_dir.join(&submit.job_id);
+    fs::create_dir_all(&export_gate).expect("create export gate dir");
+    fs::write(export_gate.join("release-1"), b"release").expect("release export gate");
     let job = ws.wait_job(&submit.job_id);
     assert_eq!(job.status, JobStatus::Cancelled, "{job:?}");
     let delivery = ws
