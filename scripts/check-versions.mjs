@@ -302,7 +302,7 @@ export function collectVersionState(rootDir = REPO_ROOT) {
   }
 
   // ---- 库 schema 版本 ----
-  const dbText = readText(root, "crates/shiori-core/src/db.rs", errors);
+  const dbText = readText(root, "crates/shiori-core/src/storage/db.rs", errors);
   const schemaVersion = dbText
     ? Number(/pub\s+const\s+CURRENT_SCHEMA_VERSION\s*:\s*u32\s*=\s*(\d+)\s*;/.exec(dbText)?.[1] ?? NaN)
     : NaN;
@@ -312,8 +312,8 @@ export function collectVersionState(rootDir = REPO_ROOT) {
     "library_schema_db",
     hasSchema,
     hasSchema
-      ? `crates/shiori-core/src/db.rs CURRENT_SCHEMA_VERSION = ${schemaVersion}`
-      : "无法解析 crates/shiori-core/src/db.rs CURRENT_SCHEMA_VERSION",
+      ? `crates/shiori-core/src/storage/db.rs CURRENT_SCHEMA_VERSION = ${schemaVersion}`
+      : "无法解析 crates/shiori-core/src/storage/db.rs CURRENT_SCHEMA_VERSION",
     { actual: hasSchema ? schemaVersion : null },
   );
   if (coreApiText) {
@@ -339,7 +339,7 @@ export function collectVersionState(rootDir = REPO_ROOT) {
   }
 
   // ---- MCP 工具面与档位 ----
-  const schemaText = readText(root, "crates/shiori-mcp/src/schema.rs", errors);
+  const schemaText = readText(root, "crates/shiori-mcp/src/schema/defs.rs", errors);
   if (schemaText) {
     const defsStart = schemaText.indexOf("pub fn tool_defs()");
     const defsEnd = defsStart >= 0 ? schemaText.indexOf("\npub fn ", defsStart + 10) : -1;
@@ -378,8 +378,8 @@ export function collectVersionState(rootDir = REPO_ROOT) {
       "mcp_tool_count_source",
       tools.length === EXPECTED_TOOL_COUNT && duplicates.length === 0,
       tools.length === EXPECTED_TOOL_COUNT && duplicates.length === 0
-        ? `schema.rs 定义 ${tools.length} 个工具（最小档位分布 ${info.mcp_tools.min_tier_counts.read_only}/${info.mcp_tools.min_tier_counts.metadata_write}/${info.mcp_tools.min_tier_counts.full_content_write}）`
-        : `schema.rs 解析到 ${tools.length} 个工具，期望 ${EXPECTED_TOOL_COUNT}${duplicates.length ? `，重复: ${duplicates.join(",")}` : ""}`,
+        ? `schema/defs.rs 定义 ${tools.length} 个工具（最小档位分布 ${info.mcp_tools.min_tier_counts.read_only}/${info.mcp_tools.min_tier_counts.metadata_write}/${info.mcp_tools.min_tier_counts.full_content_write}）`
+        : `schema/defs.rs 解析到 ${tools.length} 个工具，期望 ${EXPECTED_TOOL_COUNT}${duplicates.length ? `，重复: ${duplicates.join(",")}` : ""}`,
       { expected: EXPECTED_TOOL_COUNT, actual: tools.length },
     );
     for (const [tier, expected] of Object.entries(EXPECTED_TIER_COUNTS)) {
@@ -387,7 +387,7 @@ export function collectVersionState(rootDir = REPO_ROOT) {
       check(
         `mcp_tier_count_source:${tier}`,
         actual === expected,
-        `schema.rs ${tier} 可见工具数 = ${actual}${actual === expected ? "" : `，期望 ${expected}`}`,
+        `schema/defs.rs ${tier} 可见工具数 = ${actual}${actual === expected ? "" : `，期望 ${expected}`}`,
         { expected, actual },
       );
     }
@@ -410,8 +410,8 @@ export function collectVersionState(rootDir = REPO_ROOT) {
       "mcp_tool_defs_contract",
       sameNames,
       sameNames
-        ? `mcp.md §3 工具 schema 小节与 schema.rs 一致（${contractNames.length} 个）`
-        : `mcp.md §3 工具小节（${contractNames.length} 个）与 schema.rs（${info.mcp_tools.names.length} 个）不一致`,
+        ? `mcp.md §3 工具 schema 小节与 schema/defs.rs 一致（${contractNames.length} 个）`
+        : `mcp.md §3 工具小节（${contractNames.length} 个）与 schema/defs.rs（${info.mcp_tools.names.length} 个）不一致`,
       { expected: sourceNames, actual: sortedContract },
     );
     const section22 = /^### 2\.2[\s\S]*?^### 2\.3/m.exec(mcpText)?.[0] ?? "";
