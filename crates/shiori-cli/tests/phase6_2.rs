@@ -2742,7 +2742,13 @@ fn search_service_cli_config_sync_audit_and_restore_rebuild() {
         sync["generated_at"].as_str().expect("generated_at")
     ));
     let snapshot_path = PathBuf::from(sync["snapshot_path"].as_str().expect("snapshot path"));
-    assert!(snapshot_path.ends_with("derived/search_service/snapshot.json"));
+    assert!(
+        snapshot_path.ends_with(
+            Path::new("derived")
+                .join("search_service")
+                .join("snapshot.json")
+        )
+    );
     let snapshot_bytes = fs::read(&snapshot_path).expect("snapshot bytes");
     let snapshot: Value = serde_json::from_slice(&snapshot_bytes).expect("snapshot json");
     assert_eq!(snapshot["schema_version"], json!(2));
@@ -2825,7 +2831,9 @@ fn search_service_cli_config_sync_audit_and_restore_rebuild() {
     assert_eq!(restore["derived_cleared"], json!(true));
     assert!(
         !restored_library
-            .join("derived/search_service/snapshot.json")
+            .join("derived")
+            .join("search_service")
+            .join("snapshot.json")
             .exists()
     );
     let restored_runtime = tmp.path().join("search-restored-runtime");

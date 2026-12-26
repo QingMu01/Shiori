@@ -280,7 +280,10 @@ impl Workspace {
     }
 
     fn snapshot_path(&self) -> PathBuf {
-        self.library.join("derived/search_service/snapshot.json")
+        self.library
+            .join("derived")
+            .join("search_service")
+            .join("snapshot.json")
     }
 
     fn root_id(&mut self) -> String {
@@ -1188,7 +1191,9 @@ fn search_service_admin_config_sync_idempotency_audit_and_backup_restore() {
     assert!(restore.derived_cleared);
     assert!(
         !restored
-            .join("derived/search_service/snapshot.json")
+            .join("derived")
+            .join("search_service")
+            .join("snapshot.json")
             .exists()
     );
 
