@@ -13,7 +13,7 @@ import type {
   MetadataFields,
   MetadataPatch,
   WritableRelationKind,
-} from "./types.ts";
+} from "./types/index.ts";
 
 export const SCALAR_FIELDS = ["title", "summary", "description", "category", "series", "notes"] as const;
 export type ScalarField = (typeof SCALAR_FIELDS)[number];

@@ -9,7 +9,7 @@ import { formatTime } from "../core/format.ts";
 import { FIELD_LABELS, SOURCE_KIND_LABELS, UPDATE_STATUS_LABELS, label } from "../core/labels.ts";
 import { FIELD_ORDER, valueText } from "../core/metadata.ts";
 import { newIdempotencyKey, normalizeError } from "../core/transport.ts";
-import type { ApiError, AssetView, JsonValue, MetadataChange, UpdateMetadataItemResult } from "../core/types.ts";
+import type { ApiError, AssetView, JsonValue, MetadataChange, UpdateMetadataItemResult } from "../core/types/index.ts";
 import { notify } from "../stores/notice.ts";
 
 const props = defineProps<{ asset: AssetView }>();

@@ -28,7 +28,7 @@ import type {
   AnalysisUsageResult,
   ApiError,
   TaskKind,
-} from "../core/types.ts";
+} from "../core/types/index.ts";
 import { collections, loadCollections } from "../stores/collections.ts";
 import { events } from "../stores/events.ts";
 import { goTo, navigation, openAsset, openJob } from "../stores/navigation.ts";

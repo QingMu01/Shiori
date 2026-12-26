@@ -5,7 +5,7 @@
  */
 
 import { api } from "../core/api.ts";
-import type { InlinePreview, PreviewManifest, PreviewRef } from "../core/types.ts";
+import type { InlinePreview, PreviewManifest, PreviewRef } from "../core/types/index.ts";
 
 const MAX_ENTRIES = 300;
 

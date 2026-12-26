@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { api } from "../core/api.ts";
-import type { EventsWatchResult } from "../core/types.ts";
+import type { EventsWatchResult } from "../core/types/index.ts";
 import { events, startEvents, stopEvents } from "./events.ts";
 
 function page(

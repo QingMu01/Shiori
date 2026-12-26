@@ -5,7 +5,7 @@ import Badge from "./Badge.vue";
 import ErrorNotice from "./ErrorNotice.vue";
 import { api } from "../core/api.ts";
 import { makeError, normalizeError } from "../core/transport.ts";
-import type { ApiError, AssetView, CollectionOperationResult } from "../core/types.ts";
+import type { ApiError, AssetView, CollectionOperationResult } from "../core/types/index.ts";
 import { collections } from "../stores/collections.ts";
 import { notify } from "../stores/notice.ts";
 

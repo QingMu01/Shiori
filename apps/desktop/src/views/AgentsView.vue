@@ -35,7 +35,7 @@ import type {
   PrincipalRef,
   SessionInfo,
   SessionStatus,
-} from "../core/types.ts";
+} from "../core/types/index.ts";
 import { events } from "../stores/events.ts";
 import { AGENTS_TABS, navigation, openAgents } from "../stores/navigation.ts";
 import { notify, notifyError } from "../stores/notice.ts";

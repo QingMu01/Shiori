@@ -13,7 +13,7 @@ import type {
   PreviewFrame,
   PreviewKind,
   PreviewManifest,
-} from "../core/types.ts";
+} from "../core/types/index.ts";
 import { loadPreviewImage } from "../stores/previews.ts";
 
 const props = defineProps<{ asset: AssetView }>();

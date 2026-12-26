@@ -4,7 +4,7 @@ import { computed } from "vue";
 import { formatTime } from "../core/format.ts";
 import { APPROVAL_ACTION_LABELS, describeError, label } from "../core/labels.ts";
 import { errorReason, isCapabilityMissing } from "../core/transport.ts";
-import type { ApiError } from "../core/types.ts";
+import type { ApiError } from "../core/types/index.ts";
 
 import JsonDetails from "./JsonDetails.vue";
 

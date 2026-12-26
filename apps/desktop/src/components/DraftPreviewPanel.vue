@@ -5,7 +5,7 @@ import ErrorNotice from "./ErrorNotice.vue";
 import { formatDuration } from "../core/format.ts";
 import { BACKGROUND_LABELS, PREVIEW_KIND_LABELS, label } from "../core/labels.ts";
 import { normalizeError } from "../core/transport.ts";
-import type { ApiError, PreviewFrame, PreviewManifest } from "../core/types.ts";
+import type { ApiError, PreviewFrame, PreviewManifest } from "../core/types/index.ts";
 import { loadPreviewImage } from "../stores/previews.ts";
 
 const props = defineProps<{

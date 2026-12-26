@@ -18,7 +18,7 @@ import type {
   SaveAsParams,
   SaveAsSelection,
   SaveAsTiming,
-} from "./types.ts";
+} from "./types/index.ts";
 
 /** Splits comma/newline separated IDs while preserving request order. */
 export function parseIdList(text: string): string[] {

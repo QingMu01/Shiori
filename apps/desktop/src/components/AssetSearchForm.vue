@@ -3,7 +3,7 @@ import { reactive } from "vue";
 
 import { FIELD_LABELS } from "../core/labels.ts";
 import { splitTags } from "../core/metadata.ts";
-import type { CollectionView, SearchFilters } from "../core/types.ts";
+import type { CollectionView, SearchFilters } from "../core/types/index.ts";
 
 defineProps<{ collections: CollectionView[] }>();
 

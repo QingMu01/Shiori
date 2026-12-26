@@ -5,7 +5,7 @@ import ErrorNotice from "../ErrorNotice.vue";
 import { formatBytes, formatTime } from "../../core/format.ts";
 import { FRAME_MODE_LABELS, label } from "../../core/labels.ts";
 import { splitTags } from "../../core/metadata.ts";
-import type { ApiError } from "../../core/types.ts";
+import type { ApiError } from "../../core/types/index.ts";
 import { notify } from "../../stores/notice.ts";
 import {
   summarizeFrameStructure,

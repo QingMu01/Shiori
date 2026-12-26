@@ -4,7 +4,7 @@
  * values into editable text and assemble the `choices` array.
  */
 
-import type { JsonValue, MergeDecision, MetadataMergeChoice, MetadataMergeConflict } from "./types.ts";
+import type { JsonValue, MergeDecision, MetadataMergeChoice, MetadataMergeConflict } from "./types/index.ts";
 
 export interface ConflictDecisionDraft {
   decision: MergeDecision;

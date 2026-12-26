@@ -13,7 +13,7 @@ import type {
   DeliveryStatus,
   DeliverySummary,
   DeliveryView,
-} from "../core/types.ts";
+} from "../core/types/index.ts";
 import { events } from "../stores/events.ts";
 import { openJob } from "../stores/navigation.ts";
 

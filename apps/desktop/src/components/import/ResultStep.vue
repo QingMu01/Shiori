@@ -5,7 +5,7 @@ import Badge from "../Badge.vue";
 import ErrorNotice from "../ErrorNotice.vue";
 import { shortId } from "../../core/format.ts";
 import { JOB_STATUS_LABELS, label } from "../../core/labels.ts";
-import type { ApiError, ImportCommitJobResult, JobStatus } from "../../core/types.ts";
+import type { ApiError, ImportCommitJobResult, JobStatus } from "../../core/types/index.ts";
 import { openAsset, openJob } from "../../stores/navigation.ts";
 import { isTerminalJobStatus, uploadDisplayName } from "./importWizard.ts";
 import type { ImportJobState, ImportWizard } from "./useImportWizard.ts";

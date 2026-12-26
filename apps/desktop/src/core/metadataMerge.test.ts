@@ -8,7 +8,7 @@ import {
   manualValueText,
   parseManualValue,
 } from "./metadataMerge.ts";
-import type { MetadataMergeConflict } from "./types.ts";
+import type { MetadataMergeConflict } from "./types/index.ts";
 
 const conflicts: MetadataMergeConflict[] = [
   { field: "title", base: "base", local: "mine", current: "theirs" },

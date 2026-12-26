@@ -41,7 +41,7 @@ import type {
   McpConfigPreviewResult,
   McpHttpEndpoint,
   McpTransport,
-} from "../../core/types.ts";
+} from "../../core/types/index.ts";
 import { connection, libraryPath } from "../../stores/connection.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
 import { preferences, upsertAgentProfile } from "../../stores/preferences.ts";

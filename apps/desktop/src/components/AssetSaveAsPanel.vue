@@ -12,7 +12,7 @@ import {
 } from "../core/delivery.ts";
 import { shortId } from "../core/format.ts";
 import { makeError, newIdempotencyKey, normalizeError } from "../core/transport.ts";
-import type { ApiError, AssetView, SaveAsSubmitResult } from "../core/types.ts";
+import type { ApiError, AssetView, SaveAsSubmitResult } from "../core/types/index.ts";
 import { openJob } from "../stores/navigation.ts";
 import { notify, notifyError } from "../stores/notice.ts";
 

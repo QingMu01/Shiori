@@ -10,7 +10,7 @@ import {
   canRevokeApproval,
   isExecutableApprovalAction,
 } from "./approval.ts";
-import type { ApprovalPolicy } from "./types.ts";
+import type { ApprovalPolicy } from "./types/index.ts";
 
 const policy: ApprovalPolicy = {
   bulk_delete_threshold: 10,

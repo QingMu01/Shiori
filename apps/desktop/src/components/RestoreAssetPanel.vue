@@ -6,7 +6,7 @@ import ErrorNotice from "./ErrorNotice.vue";
 import { api } from "../core/api.ts";
 import { LIFECYCLE_LABELS, UPDATE_STATUS_LABELS, label } from "../core/labels.ts";
 import { makeError, newIdempotencyKey, normalizeError } from "../core/transport.ts";
-import type { ApiError, LifecycleBatchResult } from "../core/types.ts";
+import type { ApiError, LifecycleBatchResult } from "../core/types/index.ts";
 import { openAsset } from "../stores/navigation.ts";
 import { notify, notifyError } from "../stores/notice.ts";
 

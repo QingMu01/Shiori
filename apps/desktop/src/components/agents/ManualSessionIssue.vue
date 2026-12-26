@@ -7,7 +7,7 @@ import { api } from "../../core/api.ts";
 import { PRINCIPAL_KIND_LABELS, TIER_LABELS, label } from "../../core/labels.ts";
 import { shortId } from "../../core/format.ts";
 import { normalizeError } from "../../core/transport.ts";
-import type { ApiError, IssueSessionResult } from "../../core/types.ts";
+import type { ApiError, IssueSessionResult } from "../../core/types/index.ts";
 import { notify } from "../../stores/notice.ts";
 
 const emit = defineEmits<{ issued: [] }>();

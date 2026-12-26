@@ -16,7 +16,7 @@ import {
   type HubStatusResult,
 } from "../../core/hub.ts";
 import { makeError, normalizeError } from "../../core/transport.ts";
-import type { ApiError } from "../../core/types.ts";
+import type { ApiError } from "../../core/types/index.ts";
 
 const status = ref<HubStatusResult | null>(null);
 const statusLoading = ref(false);

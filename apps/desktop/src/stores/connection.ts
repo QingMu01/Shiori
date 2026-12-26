@@ -20,7 +20,7 @@ import {
   type CoreStartResult,
   type CoreStopResult,
 } from "../core/transport.ts";
-import type { AdminServerInfo, ApiError } from "../core/types.ts";
+import type { AdminServerInfo, ApiError } from "../core/types/index.ts";
 import { loadPreferences, preferences, recordRecentLibrary } from "./preferences.ts";
 
 export type ConnectionStatus = "idle" | "connecting" | "connected" | "degraded";

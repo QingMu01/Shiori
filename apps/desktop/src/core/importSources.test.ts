@@ -18,7 +18,7 @@ import {
   normalizeImportMetadata,
   summarizeImportSelection,
 } from "./importSources.ts";
-import type { ImportUploadFile } from "./types.ts";
+import type { ImportUploadFile } from "./types/index.ts";
 
 const uploadFile: ImportUploadFile = {
   path: "hero_walk.png",

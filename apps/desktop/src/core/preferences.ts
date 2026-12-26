@@ -10,7 +10,7 @@ import type {
   Preferences,
   PreferencesPatch,
   RecentLibrary,
-} from "./types.ts";
+} from "./types/index.ts";
 
 export const MAX_RECENT_LIBRARIES = 8;
 export const PREFERENCES_STORAGE_KEY = "shiori.desktop.preferences.v1";

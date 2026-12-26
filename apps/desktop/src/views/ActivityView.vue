@@ -19,7 +19,7 @@ import {
   label,
   reasonLabel,
 } from "../core/labels.ts";
-import type { AuditEventView, Event } from "../core/types.ts";
+import type { AuditEventView, Event } from "../core/types/index.ts";
 import { events } from "../stores/events.ts";
 
 // --- live event stream -------------------------------------------------------

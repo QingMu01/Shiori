@@ -13,7 +13,7 @@ import InboxView from "./views/InboxView.vue";
 import SettingsView from "./views/SettingsView.vue";
 import { isDesktopAvailable, pickDirectory } from "./core/desktop.ts";
 import { makeError, normalizeError } from "./core/transport.ts";
-import type { ApiError } from "./core/types.ts";
+import type { ApiError } from "./core/types/index.ts";
 import { attention, refreshAttention, resetAttention, startAttention, stopAttention } from "./stores/attention.ts";
 import { loadCollections, resetCollections } from "./stores/collections.ts";
 import {

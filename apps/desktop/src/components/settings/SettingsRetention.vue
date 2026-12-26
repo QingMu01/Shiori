@@ -13,7 +13,7 @@ import {
   label,
 } from "../../core/labels.ts";
 import { makeError, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
-import type { ApiError, PurgeBatchResult, RetentionPolicy } from "../../core/types.ts";
+import type { ApiError, PurgeBatchResult, RetentionPolicy } from "../../core/types/index.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
 
 const policy = ref<RetentionPolicy | null>(null);

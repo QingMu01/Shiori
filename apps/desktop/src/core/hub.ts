@@ -9,7 +9,7 @@
 
 import { isDesktopAvailable } from "./desktop.ts";
 import { desktopInvoke, desktopUnavailableError } from "./transport.ts";
-import type { SearchCard, SearchFacts } from "./types.ts";
+import type { SearchCard, SearchFacts } from "./types/index.ts";
 
 export interface HubLibrary {
   alias: string;

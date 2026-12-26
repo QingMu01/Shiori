@@ -12,7 +12,7 @@ import type {
   ImportMetadata,
   ImportPreviewOptions,
   PreviewBackground,
-} from "./types.ts";
+} from "./types/index.ts";
 
 export interface ImportFileForm {
   role: FileRole | string;

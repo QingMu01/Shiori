@@ -3,7 +3,7 @@
 import { computed, ref, type ComputedRef, type Ref } from "vue";
 
 import { api } from "../core/api.ts";
-import type { ApiError, Params, SearchResult } from "../core/types.ts";
+import type { ApiError, Params, SearchResult } from "../core/types/index.ts";
 import { useLoader } from "./useLoader.ts";
 
 export interface AssetSearch {

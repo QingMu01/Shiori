@@ -10,7 +10,7 @@ import { structuredParams, useAssetSearch } from "../composables/useAssetSearch.
 import { api } from "../core/api.ts";
 import { formatTime } from "../core/format.ts";
 import { newIdempotencyKey, normalizeError } from "../core/transport.ts";
-import type { ApiError, CollectionOperationResult, CollectionView } from "../core/types.ts";
+import type { ApiError, CollectionOperationResult, CollectionView } from "../core/types/index.ts";
 import { collections, loadCollections } from "../stores/collections.ts";
 import { events } from "../stores/events.ts";
 import { openAsset } from "../stores/navigation.ts";

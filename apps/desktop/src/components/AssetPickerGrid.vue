@@ -4,7 +4,7 @@ import { computed } from "vue";
 import Badge from "./Badge.vue";
 import Thumbnail from "./Thumbnail.vue";
 import { ASSET_CLASS_LABELS, FRAME_MODE_LABELS, label } from "../core/labels.ts";
-import type { SearchCard } from "../core/types.ts";
+import type { SearchCard } from "../core/types/index.ts";
 
 const props = defineProps<{
   cards: SearchCard[];

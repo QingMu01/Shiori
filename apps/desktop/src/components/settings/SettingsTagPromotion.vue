@@ -7,7 +7,7 @@ import { api } from "../../core/api.ts";
 import { formatTime, shortId } from "../../core/format.ts";
 import { UPDATE_STATUS_LABELS, label } from "../../core/labels.ts";
 import { newIdempotencyKey, normalizeError } from "../../core/transport.ts";
-import type { ApiError, TagPromotion, TagPromotionPolicy } from "../../core/types.ts";
+import type { ApiError, TagPromotion, TagPromotionPolicy } from "../../core/types/index.ts";
 import { openAsset } from "../../stores/navigation.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
 

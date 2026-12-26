@@ -56,7 +56,7 @@ import type {
   JobStatus,
   JobView,
   PreviewBackground,
-} from "../core/types.ts";
+} from "../core/types/index.ts";
 import { goTo, openAsset, openJob } from "../stores/navigation.ts";
 import { notify, notifyError } from "../stores/notice.ts";
 

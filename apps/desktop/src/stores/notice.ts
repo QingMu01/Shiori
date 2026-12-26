@@ -4,7 +4,7 @@ import { reactive } from "vue";
 
 import { describeError } from "../core/labels.ts";
 import { normalizeError } from "../core/transport.ts";
-import type { ApiError } from "../core/types.ts";
+import type { ApiError } from "../core/types/index.ts";
 
 export type NoticeKind = "info" | "success" | "warning" | "error";
 

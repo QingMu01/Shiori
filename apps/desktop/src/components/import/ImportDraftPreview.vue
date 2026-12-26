@@ -13,7 +13,7 @@ import {
 } from "../../core/frameStructure.ts";
 import { playbackProgress } from "../../core/playbackStage.ts";
 import { ASSET_CLASS_LABELS, PREVIEW_KIND_LABELS, label } from "../../core/labels.ts";
-import type { ImportDraftItem } from "../../core/types.ts";
+import type { ImportDraftItem } from "../../core/types/index.ts";
 import { summarizeFrameStructure } from "./importWizard.ts";
 
 const { draft } = defineProps<{ draft: ImportDraftItem }>();

@@ -9,7 +9,7 @@ import {
   groupTier,
   sessionsForProfile,
 } from "./agents.ts";
-import type { AgentProfile, SessionInfo } from "./types.ts";
+import type { AgentProfile, SessionInfo } from "./types/index.ts";
 
 function session(overrides: Partial<SessionInfo> & { id?: string } = {}): SessionInfo {
   const id = overrides.session_id ?? overrides.id ?? "s1";

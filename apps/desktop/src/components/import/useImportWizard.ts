@@ -25,7 +25,7 @@ import type {
   ImportUploadResult,
   JobView,
   PreviewBackground,
-} from "../../core/types.ts";
+} from "../../core/types/index.ts";
 import {
   buildWizardManifestItem,
   createWizardItem,

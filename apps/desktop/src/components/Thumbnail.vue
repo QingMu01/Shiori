@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 
 import { isCapabilityMissing, normalizeError } from "../core/transport.ts";
 import { previewContentCrop } from "../core/thumbnail.ts";
-import type { ApiError, InlinePreview, PreviewManifest, PreviewRef } from "../core/types.ts";
+import type { ApiError, InlinePreview, PreviewManifest, PreviewRef } from "../core/types/index.ts";
 import { inlinePreviewImage, loadPreview } from "../stores/previews.ts";
 
 const props = defineProps<{

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { previewContentCrop } from "./thumbnail.ts";
-import type { PreviewFrame, PreviewManifest } from "./types.ts";
+import type { PreviewFrame, PreviewManifest } from "./types/index.ts";
 
 function frame(index: number, x: number, y: number, width = 64, height = 64): PreviewFrame {
   return {

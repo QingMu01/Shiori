@@ -4,7 +4,7 @@ import { reactive, watch } from "vue";
 
 import { api } from "../core/api.ts";
 import { normalizeError } from "../core/transport.ts";
-import type { ApiError, CollectionView } from "../core/types.ts";
+import type { ApiError, CollectionView } from "../core/types/index.ts";
 import { events } from "./events.ts";
 
 interface CollectionsState {

@@ -9,7 +9,7 @@ import {
   stageDisplaySize,
 } from "../core/playbackStage.ts";
 import { normalizeError } from "../core/transport.ts";
-import type { ApiError, PreviewManifest } from "../core/types.ts";
+import type { ApiError, PreviewManifest } from "../core/types/index.ts";
 import { loadPreviewImage } from "../stores/previews.ts";
 
 interface LoadedPreview {

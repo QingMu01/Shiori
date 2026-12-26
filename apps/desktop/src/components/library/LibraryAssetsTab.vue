@@ -21,7 +21,7 @@ import type {
   MoveAssetItemResult,
   Params,
   SearchCard,
-} from "../../core/types.ts";
+} from "../../core/types/index.ts";
 import { collections, loadCollections } from "../../stores/collections.ts";
 import { events } from "../../stores/events.ts";
 import { navigation, openAgents, openImport, openInbox } from "../../stores/navigation.ts";

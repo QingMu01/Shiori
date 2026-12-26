@@ -1,4 +1,4 @@
-import type { SearchServiceStatus } from "./types.ts";
+import type { SearchServiceStatus } from "./types/index.ts";
 
 export function searchServiceStateLabel(status: SearchServiceStatus): string {
   return status.enabled ? "已启用" : "已关闭";

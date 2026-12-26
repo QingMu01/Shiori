@@ -10,7 +10,7 @@ import { api } from "../core/api.ts";
 import { formatTime, shortId } from "../core/format.ts";
 import { LIFECYCLE_LABELS, UPDATE_STATUS_LABELS, label, warningLabel } from "../core/labels.ts";
 import { makeError, newIdempotencyKey, normalizeError } from "../core/transport.ts";
-import type { ApiError, AssetView, CoreWarning, MoveAssetItem } from "../core/types.ts";
+import type { ApiError, AssetView, CoreWarning, MoveAssetItem } from "../core/types/index.ts";
 import { notify, notifyError } from "../stores/notice.ts";
 
 const props = defineProps<{ asset: AssetView }>();

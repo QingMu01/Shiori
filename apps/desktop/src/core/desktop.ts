@@ -28,7 +28,7 @@ import type {
   McpHttpEndpoint,
   Placement,
   Preferences,
-} from "./types.ts";
+} from "./types/index.ts";
 
 export function isDesktopAvailable(): boolean {
   return desktopTransportAvailable();

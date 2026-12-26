@@ -24,7 +24,7 @@ import type {
   ImportMetadata,
   ImportUploadFile,
   PreviewBackground,
-} from "../../core/types.ts";
+} from "../../core/types/index.ts";
 
 export const WIZARD_STEPS: readonly { label: string; hint: string }[] = [
   { label: "选择文件", hint: "拖入或选择 PNG" },

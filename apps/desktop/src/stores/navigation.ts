@@ -2,7 +2,7 @@
 
 import { reactive } from "vue";
 
-import type { AnalysisBatchParams } from "../core/types.ts";
+import type { AnalysisBatchParams } from "../core/types/index.ts";
 
 export type ViewId = "library" | "import" | "agents" | "inbox" | "settings";
 export type LibraryTab = "assets" | "trash" | "collections" | "hub";

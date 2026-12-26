@@ -12,7 +12,7 @@ import {
   type ImportSelectionSummary,
 } from "../../core/importSources.ts";
 import { normalizeError } from "../../core/transport.ts";
-import type { ApiError } from "../../core/types.ts";
+import type { ApiError } from "../../core/types/index.ts";
 import { importDrop, takeImportDropPaths } from "../../stores/importDrop.ts";
 import { uploadStageLabel } from "./importWizard.ts";
 import type { ImportWizard } from "./useImportWizard.ts";

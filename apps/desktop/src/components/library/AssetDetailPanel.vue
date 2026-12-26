@@ -33,7 +33,7 @@ import type {
   AssetView,
   FieldPolicy,
   MachineSuggestions,
-} from "../../core/types.ts";
+} from "../../core/types/index.ts";
 import { events } from "../../stores/events.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
 

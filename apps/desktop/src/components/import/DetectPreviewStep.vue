@@ -11,7 +11,7 @@ import {
   label,
   warningLabel,
 } from "../../core/labels.ts";
-import type { ApiError, CoreWarning } from "../../core/types.ts";
+import type { ApiError, CoreWarning } from "../../core/types/index.ts";
 import FrameStructureEditor from "./FrameStructureEditor.vue";
 import ImportDraftPreview from "./ImportDraftPreview.vue";
 import {

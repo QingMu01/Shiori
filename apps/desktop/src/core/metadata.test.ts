@@ -9,7 +9,7 @@ import {
   valueText,
   type MetadataDraft,
 } from "./metadata.ts";
-import type { MetadataFields } from "./types.ts";
+import type { MetadataFields } from "./types/index.ts";
 
 function emptyDraft(): MetadataDraft {
   return {

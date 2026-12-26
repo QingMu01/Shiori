@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { presentApproval } from "./approvalPresentation.ts";
-import type { ApprovalView, JsonObject, SessionInfo } from "./types.ts";
+import type { ApprovalView, JsonObject, SessionInfo } from "./types/index.ts";
 
 function approval(action: string, params: JsonObject, overrides: Partial<ApprovalView> = {}): ApprovalView {
   return {

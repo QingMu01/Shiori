@@ -17,7 +17,7 @@ import {
   APPROVAL_STATUS_LABELS,
   label,
 } from "../../core/labels.ts";
-import type { ApiError, ApprovalView } from "../../core/types.ts";
+import type { ApiError, ApprovalView } from "../../core/types/index.ts";
 
 const props = defineProps<{
   approval: ApprovalView;

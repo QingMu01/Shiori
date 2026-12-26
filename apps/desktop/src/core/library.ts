@@ -1,6 +1,6 @@
 /** Pure helpers for library paths, default search and trash presentation. */
 
-import type { LifecycleBatchParams, Placement, SearchParams } from "./types.ts";
+import type { LifecycleBatchParams, Placement, SearchParams } from "./types/index.ts";
 
 export function libraryNameFromPath(path: string | null | undefined): string {
   const raw = (path ?? "").trim();

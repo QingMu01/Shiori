@@ -7,7 +7,7 @@ import {
   gridSummaryText,
   sequenceTimingText,
 } from "./assetFacts.ts";
-import type { AssetView, FrameView, SequenceView, VersionView } from "./types.ts";
+import type { AssetView, FrameView, SequenceView, VersionView } from "./types/index.ts";
 
 function frame(overrides: Partial<FrameView> = {}): FrameView {
   return {

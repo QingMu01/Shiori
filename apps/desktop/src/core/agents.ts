@@ -12,7 +12,7 @@ import type {
   PrincipalKind,
   PrincipalRef,
   SessionInfo,
-} from "./types.ts";
+} from "./types/index.ts";
 
 export type AgentGroupStatus = "waiting" | "connected" | "inactive" | "unnamed";
 

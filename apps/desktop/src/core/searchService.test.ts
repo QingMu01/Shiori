@@ -6,7 +6,7 @@ import {
   searchServiceSnapshotSummary,
   searchServiceStateLabel,
 } from "./searchService.ts";
-import type { SearchServiceStatus } from "./types.ts";
+import type { SearchServiceStatus } from "./types/index.ts";
 
 function status(overrides: Partial<SearchServiceStatus> = {}): SearchServiceStatus {
   return {

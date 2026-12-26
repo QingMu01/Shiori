@@ -19,7 +19,7 @@ import {
   label,
 } from "../core/labels.ts";
 import { makeError, newIdempotencyKey, normalizeError } from "../core/transport.ts";
-import type { ApiError, AssetView, ExportScope, ExportSubmitResult } from "../core/types.ts";
+import type { ApiError, AssetView, ExportScope, ExportSubmitResult } from "../core/types/index.ts";
 import { openJob } from "../stores/navigation.ts";
 import { notify, notifyError } from "../stores/notice.ts";
 

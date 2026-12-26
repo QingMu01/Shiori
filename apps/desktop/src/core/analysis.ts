@@ -3,7 +3,7 @@
  * accounting; these helpers only derive UI affordances from reported counts.
  */
 
-import type { AnalysisTaskCoverage } from "./types.ts";
+import type { AnalysisTaskCoverage } from "./types/index.ts";
 
 type RetryableCoverage = Pick<
   AnalysisTaskCoverage,

@@ -4,7 +4,7 @@
  * without a Core.
  */
 
-import type { Event, EventsReadResult } from "./types.ts";
+import type { Event, EventsReadResult } from "./types/index.ts";
 
 export interface CursorState {
   /** Every event with `seq <= afterSeq` has already been handed to the views. */

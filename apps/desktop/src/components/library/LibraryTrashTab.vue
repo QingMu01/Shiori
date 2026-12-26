@@ -10,7 +10,7 @@ import { formatTime, shortId } from "../../core/format.ts";
 import { ASSET_CLASS_LABELS, label } from "../../core/labels.ts";
 import { buildTrashRestoreParams, formatPlacement, formatTrashCountdown } from "../../core/library.ts";
 import { errorReason, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
-import type { ApiError, LifecycleItemResult, TrashListItem } from "../../core/types.ts";
+import type { ApiError, LifecycleItemResult, TrashListItem } from "../../core/types/index.ts";
 import { events } from "../../stores/events.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
 

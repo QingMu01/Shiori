@@ -12,7 +12,7 @@ import {
   setHintIn,
   upsertAgentProfileIn,
 } from "./preferences.ts";
-import type { AgentProfile, Preferences, RecentLibrary } from "./types.ts";
+import type { AgentProfile, Preferences, RecentLibrary } from "./types/index.ts";
 
 function recent(path: string, time: string, extra: Partial<RecentLibrary> = {}): RecentLibrary {
   return { path, name: path.split("/").pop() ?? "素材库", last_opened_at: time, ...extra };

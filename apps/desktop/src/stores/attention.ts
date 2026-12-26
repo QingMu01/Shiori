@@ -8,7 +8,7 @@ import { reactive } from "vue";
 
 import { api } from "../core/api.ts";
 import { normalizeError } from "../core/transport.ts";
-import type { ApiError } from "../core/types.ts";
+import type { ApiError } from "../core/types/index.ts";
 import { connection } from "./connection.ts";
 
 export const ATTENTION_INTERVAL_MS = 30_000;

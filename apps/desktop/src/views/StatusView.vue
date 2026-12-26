@@ -28,7 +28,7 @@ import type {
   JobDiagnoseResult,
   RebuildIndexResult,
   SearchServiceStatus,
-} from "../core/types.ts";
+} from "../core/types/index.ts";
 import { connection, restartCore, stopCore } from "../stores/connection.ts";
 import { POLL_INTERVAL_MS, events } from "../stores/events.ts";
 import { openJob } from "../stores/navigation.ts";

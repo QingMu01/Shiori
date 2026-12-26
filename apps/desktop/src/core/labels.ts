@@ -1,6 +1,6 @@
 /** Chinese labels for Core's stable snake_case names; unknown values pass through. */
 
-import type { ApiError } from "./types.ts";
+import type { ApiError } from "./types/index.ts";
 import { formatTime } from "./format.ts";
 import { errorReason, isCapabilityMissing } from "./transport.ts";
 

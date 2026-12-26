@@ -11,7 +11,7 @@ import {
 } from "../../core/approval.ts";
 import { formatTime } from "../../core/format.ts";
 import { makeError, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
-import type { ApiError, ApprovalPolicy } from "../../core/types.ts";
+import type { ApiError, ApprovalPolicy } from "../../core/types/index.ts";
 import { notify } from "../../stores/notice.ts";
 
 const policy = ref<ApprovalPolicy | null>(null);

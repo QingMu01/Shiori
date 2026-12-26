@@ -16,7 +16,7 @@ import type {
   Rect,
   SequenceSpec,
   Size,
-} from "./types.ts";
+} from "./types/index.ts";
 
 export interface GridForm {
   columns: string;

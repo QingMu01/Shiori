@@ -16,7 +16,7 @@ import {
   splitKeyList,
   timelineDurationMs,
 } from "./frameStructure.ts";
-import type { FrameStructureSpec } from "./types.ts";
+import type { FrameStructureSpec } from "./types/index.ts";
 
 test("the default form builds a single-mode frame structure", () => {
   const built = buildFrameStructure(defaultFrameStructureForm());

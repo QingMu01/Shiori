@@ -12,7 +12,7 @@ import {
   TIER_LABELS,
   label,
 } from "./labels.ts";
-import type { ApprovalView, JsonObject, SessionInfo } from "./types.ts";
+import type { ApprovalView, JsonObject, SessionInfo } from "./types/index.ts";
 
 export interface ApprovalPresentationContext {
   sessions?: readonly SessionInfo[];

@@ -20,7 +20,7 @@ import {
   type SupplementalImpact,
 } from "../core/eventCursor.ts";
 import { normalizeError } from "../core/transport.ts";
-import type { ApiError, Event } from "../core/types.ts";
+import type { ApiError, Event } from "../core/types/index.ts";
 
 export const POLL_INTERVAL_MS = 2000;
 export const WATCH_TIMEOUT_MS = 5000;

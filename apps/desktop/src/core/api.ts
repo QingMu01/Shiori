@@ -112,7 +112,7 @@ import type {
   TrashListResult,
   UpdateMetadataParams,
   UpdateMetadataResult,
-} from "./types.ts";
+} from "./types/index.ts";
 
 function call<T>(method: CoreMethod, params: Params = {}, idempotencyKey?: string): Promise<T> {
   return coreRequest<T>({ method, params, idempotencyKey });

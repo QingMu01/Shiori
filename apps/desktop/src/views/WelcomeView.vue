@@ -10,7 +10,7 @@ import {
 } from "../core/desktop.ts";
 import { formatTime } from "../core/format.ts";
 import { normalizeError } from "../core/transport.ts";
-import type { ApiError, DesktopInfo, RecentLibrary } from "../core/types.ts";
+import type { ApiError, DesktopInfo, RecentLibrary } from "../core/types/index.ts";
 import {
   RUNTIME_DIR_RULES,
   boot,

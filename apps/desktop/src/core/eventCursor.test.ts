@@ -10,7 +10,7 @@ import {
   initialCursor,
   mergeImpact,
 } from "./eventCursor.ts";
-import type { Event, EventsReadResult } from "./types.ts";
+import type { Event, EventsReadResult } from "./types/index.ts";
 
 function event(seq: number, event_type: string): Event {
   return { seq, event_type, at: "2026-12-19T00:00:00Z", data: {} };

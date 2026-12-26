@@ -4,7 +4,7 @@
  * UI can offer and translate form text into request parameters.
  */
 
-import type { ApprovalPolicy, ApprovalPolicySetParams } from "./types.ts";
+import type { ApprovalPolicy, ApprovalPolicySetParams } from "./types/index.ts";
 
 export const EXECUTABLE_APPROVAL_ACTIONS = [
   "session.set_tier",

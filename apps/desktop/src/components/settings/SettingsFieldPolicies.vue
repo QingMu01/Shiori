@@ -7,7 +7,7 @@ import { api } from "../../core/api.ts";
 import { formatTime } from "../../core/format.ts";
 import { FIELD_LABELS, FIELD_POLICY_MODE_LABELS, SOURCE_KIND_LABELS, label } from "../../core/labels.ts";
 import { newIdempotencyKey, normalizeError } from "../../core/transport.ts";
-import type { ApiError, FieldPolicy } from "../../core/types.ts";
+import type { ApiError, FieldPolicy } from "../../core/types/index.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
 
 interface Draft {

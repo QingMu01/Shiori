@@ -6,7 +6,7 @@ import type {
   ImportMetadata,
   ImportUploadBatch,
   ImportUploadFile,
-} from "./types.ts";
+} from "./types/index.ts";
 
 export const SUPPORTED_IMAGE_EXTENSIONS = [".png"] as const;
 

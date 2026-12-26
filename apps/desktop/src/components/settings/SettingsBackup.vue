@@ -16,7 +16,7 @@ import type {
   BackupRestoreParams,
   BackupVerifyResult,
   RestoreResult,
-} from "../../core/types.ts";
+} from "../../core/types/index.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
 
 // --- create -----------------------------------------------------------------

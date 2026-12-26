@@ -7,7 +7,7 @@
  * preview in Core.
  */
 
-import type { PreviewManifest, Rect } from "./types.ts";
+import type { PreviewManifest, Rect } from "./types/index.ts";
 
 /** Label band above each frame cell (contract §9.3 preview layout). */
 const PREVIEW_LABEL_HEIGHT = 16;

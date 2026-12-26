@@ -16,7 +16,7 @@ import {
   WAIT_REASON_LABELS,
   label,
 } from "../core/labels.ts";
-import type { AnalysisBatchJobResult, JobKind, JobStatus, JobSummary, JobView } from "../core/types.ts";
+import type { AnalysisBatchJobResult, JobKind, JobStatus, JobSummary, JobView } from "../core/types/index.ts";
 import { events } from "../stores/events.ts";
 import { navigation, openAsset, presetBatch } from "../stores/navigation.ts";
 

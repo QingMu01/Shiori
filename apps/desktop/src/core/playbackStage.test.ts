@@ -10,7 +10,7 @@ import {
   stageDisplaySize,
   stageSceneForPosition,
 } from "./playbackStage.ts";
-import type { PreviewFrame, PreviewKind, PreviewManifest } from "./types.ts";
+import type { PreviewFrame, PreviewKind, PreviewManifest } from "./types/index.ts";
 
 function frame(index: number, key: string, x: number, empty = false): PreviewFrame {
   return {

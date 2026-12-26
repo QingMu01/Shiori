@@ -16,7 +16,7 @@ import type {
   MachineSuggestions,
   SemanticSuggestion,
   UpdateMetadataItemResult,
-} from "../core/types.ts";
+} from "../core/types/index.ts";
 import { notify } from "../stores/notice.ts";
 
 const props = defineProps<{ asset: AssetView; suggestions: MachineSuggestions | null }>();

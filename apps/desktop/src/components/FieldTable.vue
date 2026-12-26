@@ -11,7 +11,7 @@ import {
   label,
 } from "../core/labels.ts";
 import { FIELD_ORDER, currentFieldText, valueText } from "../core/metadata.ts";
-import type { AssetView, FieldPolicy, FieldSource, MetadataFields } from "../core/types.ts";
+import type { AssetView, FieldPolicy, FieldSource, MetadataFields } from "../core/types/index.ts";
 import { collectionName } from "../stores/collections.ts";
 
 const props = defineProps<{

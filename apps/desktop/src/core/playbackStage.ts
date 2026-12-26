@@ -8,7 +8,7 @@
  * the frame's aspect ratio.
  */
 
-import type { PreviewFrame, PreviewManifest, Rect, Size } from "./types.ts";
+import type { PreviewFrame, PreviewManifest, Rect, Size } from "./types/index.ts";
 
 export interface StageScene {
   preview: PreviewManifest;

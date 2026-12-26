@@ -6,7 +6,7 @@ import ErrorNotice from "../../components/ErrorNotice.vue";
 import { api } from "../../core/api.ts";
 import { splitLines } from "../../core/format.ts";
 import { newIdempotencyKey, normalizeError } from "../../core/transport.ts";
-import type { ApiError, ControlledTerm } from "../../core/types.ts";
+import type { ApiError, ControlledTerm } from "../../core/types/index.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
 
 const terms = ref<ControlledTerm[]>([]);

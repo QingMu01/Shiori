@@ -12,7 +12,7 @@
  */
 
 import { isCoreMethod, type CoreMethod } from "./methods.ts";
-import type { AdminServerInfo, ApiError, JsonObject, Params } from "./types.ts";
+import type { AdminServerInfo, ApiError, JsonObject, Params } from "./types/index.ts";
 
 export type TransportKind = "tauri" | "dev-bridge" | "none";
 

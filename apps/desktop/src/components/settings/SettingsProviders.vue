@@ -9,7 +9,7 @@ import { api } from "../../core/api.ts";
 import { formatCents, formatTime } from "../../core/format.ts";
 import { TASK_KIND_LABELS, label } from "../../core/labels.ts";
 import { newIdempotencyKey, normalizeError } from "../../core/transport.ts";
-import type { ApiError, ProviderInfo, ProviderCapability } from "../../core/types.ts";
+import type { ApiError, ProviderInfo, ProviderCapability } from "../../core/types/index.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
 
 const CAPABILITIES: readonly ProviderCapability[] = [

@@ -27,7 +27,7 @@ import type {
   ApprovalSummary,
   ApprovalView,
   SessionInfo,
-} from "../core/types.ts";
+} from "../core/types/index.ts";
 import { attention } from "../stores/attention.ts";
 import { events } from "../stores/events.ts";
 import { INBOX_TABS, navigation } from "../stores/navigation.ts";

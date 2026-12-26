@@ -8,7 +8,7 @@ import PathField from "../../components/PathField.vue";
 import { api } from "../../core/api.ts";
 import { formatTime } from "../../core/format.ts";
 import { newIdempotencyKey, normalizeError } from "../../core/transport.ts";
-import type { ApiError, ImportRootInfo } from "../../core/types.ts";
+import type { ApiError, ImportRootInfo } from "../../core/types/index.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
 
 const roots = ref<ImportRootInfo[]>([]);

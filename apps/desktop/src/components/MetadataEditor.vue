@@ -32,7 +32,7 @@ import type {
   MetadataPatch,
   UpdateMetadataItemResult,
   WritableRelationKind,
-} from "../core/types.ts";
+} from "../core/types/index.ts";
 import { api } from "../core/api.ts";
 import { notify } from "../stores/notice.ts";
 

@@ -22,7 +22,7 @@ import {
   upsertAgentProfileIn,
 } from "../core/preferences.ts";
 import { normalizeError } from "../core/transport.ts";
-import type { AgentProfile, ApiError, Preferences, PreferencesPatch } from "../core/types.ts";
+import type { AgentProfile, ApiError, Preferences, PreferencesPatch } from "../core/types/index.ts";
 
 export const preferences = reactive<Preferences>(emptyPreferences());
 

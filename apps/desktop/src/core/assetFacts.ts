@@ -2,7 +2,7 @@
 
 import { formatBytes, formatDuration, formatNumber, formatPercent, formatTime, shortId } from "./format.ts";
 import { FRAME_MODE_LABELS, GRID_ORDER_LABELS, label } from "./labels.ts";
-import type { AssetView, FrameView, SequenceView, VersionView } from "./types.ts";
+import type { AssetView, FrameView, SequenceView, VersionView } from "./types/index.ts";
 
 export interface AssetFactRow {
   label: string;
