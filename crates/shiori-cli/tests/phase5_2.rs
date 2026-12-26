@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use shiori_testkit::assert::parse_json_output as parse_json;
+use shiori_testkit::cli::{CliRunner, for_shiori_bin};
+use shiori_testkit::tools::require_ffmpeg_or_skip;
 
 const WIDTH: u32 = 16;
 const HEIGHT: u32 = 16;
@@ -18,26 +21,12 @@ const FRAMES: usize = 96;
 const FPS: u32 = 24;
 const AUDIO_MS: u64 = 4_000;
 
-fn shiori_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori"))
-}
-
-fn core_bin() -> PathBuf {
-    let shiori = shiori_bin();
-    let parent = shiori.parent().expect("shiori binary parent");
-    let candidate = parent.join(if cfg!(windows) {
-        "shiori-core.exe"
-    } else {
-        "shiori-core"
-    });
-    if candidate.is_file() {
-        candidate
-    } else {
-        panic!(
-            "shiori-core binary not found at {}; run cargo test --workspace",
-            candidate.display()
-        );
+fn cli_runner(envs: &[(&str, &str)]) -> CliRunner {
+    let mut runner = for_shiori_bin(shiori_testkit::shiori_cli_bin!());
+    for (key, value) in envs {
+        runner = runner.env(*key, *value);
     }
+    runner
 }
 
 fn run_shiori(runtime: &Path, args: &[&str]) -> Output {
@@ -45,32 +34,10 @@ fn run_shiori(runtime: &Path, args: &[&str]) -> Output {
 }
 
 fn run_shiori_env(runtime: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(shiori_bin());
-    command
-        .arg("--runtime-dir")
-        .arg(runtime)
-        .args(args)
-        .env("SHIORI_CORE_BIN", core_bin());
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    command.output().expect("run shiori")
-}
-
-fn parse_json(output: &Output) -> Value {
-    assert!(
-        output.status.success(),
-        "command failed: status={} stdout={} stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "invalid JSON output ({error}): {}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
+    let runtime = runtime.to_string_lossy();
+    let mut full: Vec<&str> = vec!["--runtime-dir", runtime.as_ref()];
+    full.extend_from_slice(args);
+    cli_runner(envs).run(&full)
 }
 
 fn run_json(runtime: &Path, args: &[&str]) -> Value {
@@ -95,32 +62,6 @@ fn run_text(runtime: &Path, args: &[&str]) -> String {
 
 fn stop_core(runtime: &Path) {
     let _ = run_shiori(runtime, &["core", "stop", "--json"]);
-}
-
-fn which(name: &str) -> bool {
-    let file_name = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
-    };
-    std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|dir| dir.join(&file_name).is_file()))
-        .unwrap_or(false)
-}
-
-fn ffmpeg_tools_available() -> bool {
-    which("ffmpeg") && which("ffprobe")
-}
-
-fn require_ffmpeg_or_skip(context: &str) -> bool {
-    if ffmpeg_tools_available() {
-        return true;
-    }
-    if std::env::var("SHIORI_REQUIRE_FFMPEG_TESTS").ok().as_deref() == Some("1") {
-        panic!("SHIORI_REQUIRE_FFMPEG_TESTS=1 but ffmpeg/ffprobe are unavailable: {context}");
-    }
-    eprintln!("SHIORI_TEST_SKIP reason=ffmpeg_tools_unavailable context={context}");
-    false
 }
 
 fn write_file(root: &Path, relative: &str, bytes: &[u8]) {
@@ -813,41 +754,18 @@ fn cli_timed_tool_missing_media_index_and_analysis_errors() {
     stop_core(&runtime);
 }
 
-#[test]
-fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
-    if !require_ffmpeg_or_skip("phase5_2 CLI timed media test") {
-        return;
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let library = tmp.path().join("library");
-    let runtime = tmp.path().join("runtime");
-    let samples = tmp.path().join("samples");
-    fs::create_dir_all(&samples).expect("samples");
-    let manifest_path = write_clip_manifest(&samples, true);
-    let started = run_json(
-        &runtime,
-        &[
-            "core",
-            "start",
-            "--library",
-            library.to_str().unwrap(),
-            "--json",
-        ],
-    );
-    assert_eq!(started["started"], json!(true));
-    let (asset_id, version_id) = import_clip(&runtime, &samples, &manifest_path);
-
+fn assert_timed_media_index_and_content(runtime: &Path, asset_id: &str, version_id: &str) {
     // Media index job finishes all stages and is observable through inspect/units.
     let job = run_json(
-        &runtime,
+        runtime,
         &[
             "media",
             "index",
             "submit",
             "--asset-id",
-            &asset_id,
+            asset_id,
             "--version-id",
-            &version_id,
+            version_id,
             "--wait",
             "--json",
         ],
@@ -865,21 +783,21 @@ fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
         "{result}"
     );
     let job_text = run_text(
-        &runtime,
+        runtime,
         &["job", "get", "--job-id", job["job_id"].as_str().unwrap()],
     );
     assert!(job_text.contains("Result: media_index"), "{job_text}");
     assert!(job_text.contains("stage["), "{job_text}");
 
     let inspect = run_json(
-        &runtime,
+        runtime,
         &[
             "content",
             "inspect",
             "--asset-id",
-            &asset_id,
+            asset_id,
             "--version-id",
-            &version_id,
+            version_id,
             "--include-units",
             "--json",
         ],
@@ -887,18 +805,18 @@ fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
     assert_eq!(inspect["tracks"].as_array().unwrap().len(), 2);
     assert_eq!(inspect["timed_index"]["status"], json!("done"));
     assert_eq!(inspect["units_summary"]["kinds"]["subtitle_cue"], json!(2));
-    let inspect_text = run_text(&runtime, &["content", "inspect", "--asset-id", &asset_id]);
+    let inspect_text = run_text(runtime, &["content", "inspect", "--asset-id", asset_id]);
     assert!(inspect_text.contains("track_id=v0"), "{inspect_text}");
     assert!(inspect_text.contains("track_id=a0"), "{inspect_text}");
     assert!(inspect_text.contains("Timed index:"), "{inspect_text}");
 
     let cue_units = run_json(
-        &runtime,
+        runtime,
         &[
             "content",
             "units",
             "--asset-id",
-            &asset_id,
+            asset_id,
             "--kind",
             "subtitle_cue",
             "--json",
@@ -910,12 +828,12 @@ fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
     assert!(cues.iter().any(|unit| unit["start_ms"] == json!(500)));
     assert!(cues.iter().any(|unit| unit["start_ms"] == json!(2500)));
     let units_text = run_text(
-        &runtime,
+        runtime,
         &[
             "content",
             "units",
             "--asset-id",
-            &asset_id,
+            asset_id,
             "--kind",
             "subtitle_cue",
         ],
@@ -924,12 +842,12 @@ fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
     assert!(units_text.contains("start_ms=500"), "{units_text}");
 
     let content_preview = run_json(
-        &runtime,
+        runtime,
         &[
             "content",
             "preview",
             "--asset-id",
-            &asset_id,
+            asset_id,
             "--time-ms",
             "700",
             "--json",
@@ -947,12 +865,12 @@ fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
                 .is_some_and(|text| text.contains("lantern")))
     );
     let content_preview_text = run_text(
-        &runtime,
+        runtime,
         &[
             "content",
             "preview",
             "--asset-id",
-            &asset_id,
+            asset_id,
             "--time-ms",
             "700",
         ],
@@ -965,18 +883,25 @@ fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
         content_preview_text.contains("lantern in the mist"),
         "{content_preview_text}"
     );
+}
 
+fn assert_timed_previews_and_audition(
+    runtime: &Path,
+    tmp: &Path,
+    asset_id: &str,
+    version_id: &str,
+) {
     // Timed preview: [3200, 3700) ms at 24 Hz -> 12 targets.
-    let png_path = tmp.path().join("timed-filmstrip.png");
+    let png_path = tmp.join("timed-filmstrip.png");
     let timed_preview = run_json(
-        &runtime,
+        runtime,
         &[
             "preview",
             "timed",
             "--asset-id",
-            &asset_id,
+            asset_id,
             "--version-id",
-            &version_id,
+            version_id,
             "--start-ms",
             "3200",
             "--end-ms",
@@ -1016,12 +941,12 @@ fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
     assert!(png.len() > 100);
 
     let contact = run_json(
-        &runtime,
+        runtime,
         &[
             "preview",
             "timed",
             "--asset-id",
-            &asset_id,
+            asset_id,
             "--start-ms",
             "3200",
             "--end-ms",
@@ -1041,12 +966,12 @@ fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
     assert_eq!(contact["preview"]["timed"]["columns"], json!(4));
     assert_eq!(contact["preview"]["frames"].as_array().unwrap().len(), 12);
     let timed_preview_text = run_text(
-        &runtime,
+        runtime,
         &[
             "preview",
             "timed",
             "--asset-id",
-            &asset_id,
+            asset_id,
             "--start-ms",
             "3200",
             "--end-ms",
@@ -1071,16 +996,16 @@ fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
     );
 
     // Audition clip to a WAV file, then metadata-only text output without base64.
-    let wav_path = tmp.path().join("audition.wav");
+    let wav_path = tmp.join("audition.wav");
     let audition = run_json(
-        &runtime,
+        runtime,
         &[
             "content",
             "audition",
             "--asset-id",
-            &asset_id,
+            asset_id,
             "--version-id",
-            &version_id,
+            version_id,
             "--start-ms",
             "0",
             "--end-ms",
@@ -1100,12 +1025,12 @@ fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
     assert_eq!(audition["byte_length"], json!(wav.len() as u64));
     assert!(audition["data_base64"].is_string());
     let audition_text = run_text(
-        &runtime,
+        runtime,
         &[
             "content",
             "audition",
             "--asset-id",
-            &asset_id,
+            asset_id,
             "--start-ms",
             "0",
             "--end-ms",
@@ -1119,6 +1044,180 @@ fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
     );
     assert!(!audition_text.contains("UklGR"), "{audition_text}");
     assert!(audition_text.len() < 2048, "unexpectedly large text output");
+}
+
+fn assert_timed_transcription(runtime: &Path, asset_id: &str, version_id: &str) {
+    // Transcription provider stub, policy, batch, units, search and coverage.
+    let stub = TranscriptionStub::start();
+    run_json(
+        runtime,
+        &[
+            "analysis",
+            "provider",
+            "set",
+            "--provider-id",
+            "stub",
+            "--kind",
+            "http_json",
+            "--endpoint",
+            &stub.endpoint,
+            "--model",
+            "stub-model",
+            "--version",
+            "1",
+            "--capabilities",
+            "transcription",
+            "--cost-cents-per-call",
+            "0",
+            "--json",
+        ],
+    );
+    run_json(
+        runtime,
+        &[
+            "analysis",
+            "policy",
+            "set",
+            "--task-kind",
+            "transcription",
+            "--enabled",
+            "--trigger",
+            "manual",
+            "--provider-id",
+            "stub",
+            "--outbound-authorized",
+            "--json",
+        ],
+    );
+    let preview = run_json(
+        runtime,
+        &[
+            "analysis",
+            "preview",
+            "--task-kind",
+            "transcription",
+            "--asset-id",
+            asset_id,
+            "--json",
+        ],
+    );
+    assert_eq!(preview["task_kind"], json!("transcription"));
+    assert_eq!(preview["eligible_assets"], json!(1));
+    assert_eq!(preview["pending_units"], json!(1));
+    assert_eq!(preview["estimated_calls"], json!(1));
+    let transcription_job = run_json(
+        runtime,
+        &[
+            "analysis",
+            "submit",
+            "--task-kind",
+            "transcription",
+            "--asset-id",
+            asset_id,
+            "--wait",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        transcription_job["status"],
+        json!("succeeded"),
+        "{transcription_job}"
+    );
+    assert_eq!(
+        transcription_job["result"]["analysis_batch"]["task_kind"],
+        json!("transcription")
+    );
+    assert_eq!(
+        transcription_job["result"]["analysis_batch"]["counts"]["succeeded"],
+        json!(1)
+    );
+    assert_eq!(stub.call_count(), 1);
+    let transcript_units = run_json(
+        runtime,
+        &[
+            "content",
+            "units",
+            "--asset-id",
+            asset_id,
+            "--kind",
+            "transcript_segment",
+            "--json",
+        ],
+    );
+    let transcript_items = transcript_units["items"].as_array().unwrap();
+    assert!(!transcript_items.is_empty(), "{transcript_units}");
+    assert!(
+        transcript_items
+            .iter()
+            .all(|unit| unit["track_id"] == json!("a0") && unit["text_preview"].is_string()),
+        "{transcript_units}"
+    );
+    let transcript_search = run_json(runtime, &["search", "orchid", "--json"]);
+    let card = transcript_search["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|card| card["version_id"] == json!(version_id))
+        .expect("transcript card");
+    assert_eq!(card["timed_match"]["hit_basis"], json!("transcript"));
+    assert_eq!(card["timed_match"]["track_id"], json!("a0"));
+    let transcript_text = run_text(runtime, &["search", "orchid"]);
+    assert!(
+        transcript_text.contains("hit_basis=transcript"),
+        "{transcript_text}"
+    );
+    let coverage = run_json(
+        runtime,
+        &["analysis", "coverage", "--asset-id", asset_id, "--json"],
+    );
+    let transcription_coverage = coverage["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["task_kind"] == json!("transcription"))
+        .expect("transcription coverage");
+    assert!(
+        transcription_coverage["covered_assets"].as_u64().unwrap() >= 1,
+        "{coverage}"
+    );
+    let usage = run_json(runtime, &["analysis", "usage", "--json"]);
+    assert!(
+        usage["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["task_kind"] == json!("transcription")),
+        "{usage}"
+    );
+}
+
+#[test]
+fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
+    if !require_ffmpeg_or_skip("phase5_2 CLI timed media test") {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let library = tmp.path().join("library");
+    let runtime = tmp.path().join("runtime");
+    let samples = tmp.path().join("samples");
+    fs::create_dir_all(&samples).expect("samples");
+    let manifest_path = write_clip_manifest(&samples, true);
+    let started = run_json(
+        &runtime,
+        &[
+            "core",
+            "start",
+            "--library",
+            library.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(started["started"], json!(true));
+    let (asset_id, version_id) = import_clip(&runtime, &samples, &manifest_path);
+
+    assert_timed_media_index_and_content(&runtime, &asset_id, &version_id);
+
+    assert_timed_previews_and_audition(&runtime, tmp.path(), &asset_id, &version_id);
 
     // Timed export: 12 PNG frames with manifest and delivery record.
     let export_target = tempfile::tempdir().expect("export target");
@@ -1324,148 +1423,7 @@ fn cli_timed_media_end_to_end_preview_export_save_as_audition_transcription() {
     assert!(search_text.contains("timed_match:"), "{search_text}");
     assert!(search_text.contains("track_id=sub0"), "{search_text}");
 
-    // Transcription provider stub, policy, batch, units, search and coverage.
-    let stub = TranscriptionStub::start();
-    run_json(
-        &runtime,
-        &[
-            "analysis",
-            "provider",
-            "set",
-            "--provider-id",
-            "stub",
-            "--kind",
-            "http_json",
-            "--endpoint",
-            &stub.endpoint,
-            "--model",
-            "stub-model",
-            "--version",
-            "1",
-            "--capabilities",
-            "transcription",
-            "--cost-cents-per-call",
-            "0",
-            "--json",
-        ],
-    );
-    run_json(
-        &runtime,
-        &[
-            "analysis",
-            "policy",
-            "set",
-            "--task-kind",
-            "transcription",
-            "--enabled",
-            "--trigger",
-            "manual",
-            "--provider-id",
-            "stub",
-            "--outbound-authorized",
-            "--json",
-        ],
-    );
-    let preview = run_json(
-        &runtime,
-        &[
-            "analysis",
-            "preview",
-            "--task-kind",
-            "transcription",
-            "--asset-id",
-            &asset_id,
-            "--json",
-        ],
-    );
-    assert_eq!(preview["task_kind"], json!("transcription"));
-    assert_eq!(preview["eligible_assets"], json!(1));
-    assert_eq!(preview["pending_units"], json!(1));
-    assert_eq!(preview["estimated_calls"], json!(1));
-    let transcription_job = run_json(
-        &runtime,
-        &[
-            "analysis",
-            "submit",
-            "--task-kind",
-            "transcription",
-            "--asset-id",
-            &asset_id,
-            "--wait",
-            "--json",
-        ],
-    );
-    assert_eq!(
-        transcription_job["status"],
-        json!("succeeded"),
-        "{transcription_job}"
-    );
-    assert_eq!(
-        transcription_job["result"]["analysis_batch"]["task_kind"],
-        json!("transcription")
-    );
-    assert_eq!(
-        transcription_job["result"]["analysis_batch"]["counts"]["succeeded"],
-        json!(1)
-    );
-    assert_eq!(stub.call_count(), 1);
-    let transcript_units = run_json(
-        &runtime,
-        &[
-            "content",
-            "units",
-            "--asset-id",
-            &asset_id,
-            "--kind",
-            "transcript_segment",
-            "--json",
-        ],
-    );
-    let transcript_items = transcript_units["items"].as_array().unwrap();
-    assert!(!transcript_items.is_empty(), "{transcript_units}");
-    assert!(
-        transcript_items
-            .iter()
-            .all(|unit| unit["track_id"] == json!("a0") && unit["text_preview"].is_string()),
-        "{transcript_units}"
-    );
-    let transcript_search = run_json(&runtime, &["search", "orchid", "--json"]);
-    let card = transcript_search["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|card| card["version_id"] == json!(version_id))
-        .expect("transcript card");
-    assert_eq!(card["timed_match"]["hit_basis"], json!("transcript"));
-    assert_eq!(card["timed_match"]["track_id"], json!("a0"));
-    let transcript_text = run_text(&runtime, &["search", "orchid"]);
-    assert!(
-        transcript_text.contains("hit_basis=transcript"),
-        "{transcript_text}"
-    );
-    let coverage = run_json(
-        &runtime,
-        &["analysis", "coverage", "--asset-id", &asset_id, "--json"],
-    );
-    let transcription_coverage = coverage["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|task| task["task_kind"] == json!("transcription"))
-        .expect("transcription coverage");
-    assert!(
-        transcription_coverage["covered_assets"].as_u64().unwrap() >= 1,
-        "{coverage}"
-    );
-    let usage = run_json(&runtime, &["analysis", "usage", "--json"]);
-    assert!(
-        usage["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["task_kind"] == json!("transcription")),
-        "{usage}"
-    );
+    assert_timed_transcription(&runtime, &asset_id, &version_id);
 
     stop_core(&runtime);
 }

@@ -1,0 +1,5 @@
+{
+  "generated_by": "node scripts/check-test-layout.mjs --update-baseline",
+  "files": {},
+  "functions": {}
+}

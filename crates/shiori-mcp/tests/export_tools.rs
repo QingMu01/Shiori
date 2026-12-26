@@ -2,9 +2,8 @@ mod common;
 
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
 
-use common::{Fixture, McpClient, issue_session, wait_job};
+use common::{Fixture, McpClient, issue_session, wait_job, wait_mcp_job};
 use serde_json::{Value, json};
 use shiori_api::*;
 
@@ -42,21 +41,6 @@ fn assert_tool_error(response: &Value, code: ErrorCode) -> Value {
     assert!(error["retryable"].is_boolean());
     assert!(error["details"].is_object());
     error
-}
-
-fn wait_mcp_job(client: &mut McpClient, job_id: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let response = client.tools_call("get_job", json!({ "job_id": job_id }));
-        let result = tool_ok(&response);
-        let job = result["structuredContent"].clone();
-        let status = job["status"].as_str().unwrap_or("");
-        if matches!(status, "succeeded" | "partial" | "failed" | "cancelled") {
-            return response["result"].clone();
-        }
-        assert!(Instant::now() < deadline, "job did not finish: {job}");
-        std::thread::sleep(Duration::from_millis(30));
-    }
 }
 
 #[test]

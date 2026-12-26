@@ -2,11 +2,9 @@
 //! `assets.find_similar` results.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -16,93 +14,24 @@ use serde_json::json;
 use shiori_api::{
     AddImportRootParams, AnalysisBatchParams, AnalysisPolicy, AnalysisProviderDeployment,
     AnalysisProviderKind, AnalysisTrigger, ApiClient, AssetClass, CapabilityTier,
-    FindSimilarParams, FindSimilarReference, FindSimilarResult, GetJobParams, ImportCommitParams,
+    FindSimilarParams, FindSimilarReference, FindSimilarResult, ImportCommitParams,
     ImportPlanParams, IssueSessionParams, JobResult, JobStatus, JobView, PreviewBackground,
     PreviewKind, PrincipalKind, PrincipalRef, SearchFilters, SearchParams, SearchPreviewRequest,
     SearchResult, SetAnalysisProviderParams, SetAnalysisSettingsParams, Size, TaskKind,
 };
 use shiori_core::samples::{self, SampleCode};
+use shiori_testkit::process::CoreServer;
+use shiori_testkit::wait::wait_job_terminal as wait_job;
 use tempfile::TempDir;
 
-fn core_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori-core"))
-}
-
-struct CoreProc {
-    child: Child,
-    runtime: PathBuf,
-    finished: bool,
-}
-
-impl CoreProc {
-    fn start(library: &Path, runtime: &Path, log: &Path) -> (Self, ApiClient) {
-        let file = File::create(log).expect("create core log");
-        let err_file = file.try_clone().expect("clone log file");
-        let mut command = Command::new(core_bin());
-        command
-            .arg("--library")
-            .arg(library)
-            .arg("--runtime-dir")
-            .arg(runtime)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(err_file));
-        let mut proc = Self {
-            child: command.spawn().expect("spawn shiori-core"),
-            runtime: runtime.to_path_buf(),
-            finished: false,
-        };
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            if let Some(status) = proc.child.try_wait().expect("try_wait") {
-                proc.finished = true;
-                panic!(
-                    "core exited early ({status}); log: {}",
-                    fs::read_to_string(log).unwrap_or_default()
-                );
-            }
-            if let Ok(mut client) = ApiClient::connect_admin(&proc.runtime)
-                && client.admin_server_info().is_ok()
-            {
-                return (proc, client);
-            }
-            assert!(
-                Instant::now() < deadline,
-                "core did not become ready; log: {}",
-                fs::read_to_string(log).unwrap_or_default()
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn stop(mut self) {
-        if let Ok(mut client) = ApiClient::connect_admin(&self.runtime) {
-            let _ = client.admin_shutdown();
-        }
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            if self.child.try_wait().expect("try_wait").is_some() {
-                self.finished = true;
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                self.finished = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for CoreProc {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
+fn start_core(library: &Path, runtime: &Path, log: &Path) -> (CoreServer, ApiClient) {
+    CoreServer::start(
+        &shiori_testkit::shiori_core_bin!(),
+        library,
+        runtime,
+        log,
+        &[],
+    )
 }
 
 struct Workspace {
@@ -133,22 +62,6 @@ fn make_workspace() -> Workspace {
 struct ImportedAsset {
     asset_id: String,
     version_id: String,
-}
-
-fn wait_job(admin: &mut ApiClient, job_id: &str) -> JobView {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let job = admin
-            .jobs_get(&GetJobParams {
-                job_id: job_id.to_string(),
-            })
-            .expect("jobs.get");
-        if job.status.is_terminal() {
-            return job;
-        }
-        assert!(Instant::now() < deadline, "job did not finish: {job:?}");
-        std::thread::sleep(Duration::from_millis(30));
-    }
 }
 
 fn import_samples(
@@ -448,7 +361,7 @@ fn analyze_visual(admin: &mut ApiClient, asset_ids: &[String]) -> JobView {
 #[test]
 fn inline_preview_counts_on_normal_search_and_omitted_when_not_requested() {
     let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let (mut proc, mut admin) = start_core(&workspace.library, &workspace.runtime, &workspace.log);
     let assets = import_samples(&mut admin, &workspace);
     wait_index_ready(&workspace);
     let token = issue_session(&mut admin, "counts-ro", CapabilityTier::ReadOnly);
@@ -504,7 +417,7 @@ fn inline_preview_counts_on_normal_search_and_omitted_when_not_requested() {
 #[test]
 fn inline_preview_counts_when_derived_paused() {
     let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let (mut proc, mut admin) = start_core(&workspace.library, &workspace.runtime, &workspace.log);
     let _assets = import_samples(&mut admin, &workspace);
     wait_index_ready(&workspace);
     let token = issue_session(&mut admin, "counts-paused-ro", CapabilityTier::ReadOnly);
@@ -561,7 +474,7 @@ fn inline_preview_counts_when_derived_paused() {
 #[test]
 fn find_similar_inline_preview_counts() {
     let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let (mut proc, mut admin) = start_core(&workspace.library, &workspace.runtime, &workspace.log);
     let assets = import_samples(&mut admin, &workspace);
     wait_index_ready(&workspace);
     let token = issue_session(&mut admin, "similar-counts-ro", CapabilityTier::ReadOnly);

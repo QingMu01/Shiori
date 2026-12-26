@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     Fixture, McpClient, VisualStub, analyze_visual, configure_visual_provider, insert_job_row,
-    issue_session, wait_job,
+    issue_session, tool_names, wait_job,
 };
 use serde_json::{Value, json};
 use shiori_api::{
@@ -51,17 +51,6 @@ fn assert_error(response: &Value, code: ErrorCode) -> Value {
     error
 }
 
-fn tool_names(client: &mut McpClient) -> Vec<String> {
-    let listed = client.request("tools/list", json!({}));
-    assert!(listed["error"].is_null(), "tools/list failed: {listed}");
-    listed["result"]["tools"]
-        .as_array()
-        .expect("tools")
-        .iter()
-        .map(|tool| tool["name"].as_str().expect("tool name").to_string())
-        .collect()
-}
-
 #[test]
 fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
     let mut fixture = Fixture::setup();
@@ -76,7 +65,33 @@ fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
 
     let mut client = McpClient::start(&fixture.runtime, &ro.token);
     client.initialize_and_notify();
-    let names = tool_names(&mut client);
+    assert_candidate_tool_surface_and_capabilities(
+        &fixture,
+        &mut client,
+        &ro.token,
+        &mw.token,
+        &fw.token,
+    );
+    let set_id = create_candidate_set(&mut client, &fixture);
+    assert_candidate_get_and_assets_views(&mut client, &fixture, &set_id);
+    assert_candidate_previews_and_updates(&mut client, &fixture, &set_id);
+    assert_candidate_schema_validation(&mut client, &set_id);
+    assert_candidate_session_isolation(&fixture, &ro2.token, &set_id);
+    assert_candidate_writeback(&fixture, &mw.token);
+    assert_candidate_delete(&mut client, &set_id);
+
+    drop(client);
+    fixture.stop();
+}
+
+fn assert_candidate_tool_surface_and_capabilities(
+    fixture: &Fixture,
+    client: &mut McpClient,
+    ro_token: &str,
+    mw_token: &str,
+    fw_token: &str,
+) {
+    let names = tool_names(client);
     assert_eq!(names.len(), 13, "read_only tool surface: {names:?}");
     for new_tool in [
         "find_similar",
@@ -150,15 +165,15 @@ fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
     assert_eq!(caps["candidate_sets"]["min_ttl_seconds"], json!(60));
     assert_eq!(caps["visible_tools"].as_array().unwrap().len(), 13);
     assert!(
-        !capabilities.to_string().contains(&ro.token),
+        !capabilities.to_string().contains(ro_token),
         "capabilities must not leak the session token"
     );
     assert!(caps.get("token").is_none());
     assert!(caps["session"].get("token").is_none());
 
     // Higher tiers see the same additional tools through tools/list and visible_tools.
-    for (session, expected) in [(&mw, 15usize), (&fw, 21usize)] {
-        let mut tier_client = McpClient::start(&fixture.runtime, &session.token);
+    for (token, expected) in [(mw_token, 15usize), (fw_token, 21usize)] {
+        let mut tier_client = McpClient::start(&fixture.runtime, token);
         tier_client.initialize_and_notify();
         assert_eq!(tool_names(&mut tier_client).len(), expected);
         let caps = tier_client.tools_call("get_capabilities", json!({}));
@@ -171,7 +186,9 @@ fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
             expected
         );
     }
+}
 
+fn create_candidate_set(client: &mut McpClient, fixture: &Fixture) -> String {
     // Create a candidate set (idempotent replay returns the same set).
     let create_args = json!({
         "action": "create",
@@ -213,7 +230,10 @@ fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
         json!(set_id)
     );
     assert_eq!(replay["structuredContent"]["revision"], json!(1));
+    set_id
+}
 
+fn assert_candidate_get_and_assets_views(client: &mut McpClient, fixture: &Fixture, set_id: &str) {
     // get with include_assets attaches captured-version asset views.
     let got = tool_ok(&client.tools_call(
         "manage_candidates",
@@ -283,7 +303,9 @@ fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
     );
     let mixed_error = assert_error(&mixed_assets, ErrorCode::InvalidRequest);
     assert_eq!(mixed_error["details"]["field"], json!("items"));
+}
 
+fn assert_candidate_previews_and_updates(client: &mut McpClient, fixture: &Fixture, set_id: &str) {
     // get_previews candidate mode returns candidate metadata, manifest, image and link.
     let preview = client.tools_call(
         "get_previews",
@@ -385,7 +407,9 @@ fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
         listed_sets["structuredContent"]["sets"][0]["candidate_set_id"],
         json!(set_id)
     );
+}
 
+fn assert_candidate_schema_validation(client: &mut McpClient, set_id: &str) {
     // Schema validation is strict per action.
     let missing_id = client.tools_call("manage_candidates", json!({ "action": "get" }));
     let missing_id_error = assert_error(&missing_id, ErrorCode::InvalidRequest);
@@ -419,9 +443,11 @@ fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
         create_extra_error["details"]["field"],
         json!("candidate_set_id")
     );
+}
 
+fn assert_candidate_session_isolation(fixture: &Fixture, ro2_token: &str, set_id: &str) {
     // Cross-session isolation: another session sees not_found and an empty list.
-    let mut other = McpClient::start(&fixture.runtime, &ro2.token);
+    let mut other = McpClient::start(&fixture.runtime, ro2_token);
     other.initialize_and_notify();
     let foreign_get = other.tools_call(
         "manage_candidates",
@@ -454,9 +480,12 @@ fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
             .len(),
         0
     );
+    drop(other);
+}
 
+fn assert_candidate_writeback(fixture: &Fixture, mw_token: &str) {
     // Candidate-referenced metadata writeback on a metadata_write session.
-    let mut writer = McpClient::start(&fixture.runtime, &mw.token);
+    let mut writer = McpClient::start(&fixture.runtime, mw_token);
     writer.initialize_and_notify();
     let writer_set = tool_ok(&writer.tools_call(
         "manage_candidates",
@@ -562,7 +591,10 @@ fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
     let index_error = assert_error(&index_without_set, ErrorCode::InvalidRequest);
     assert_eq!(index_error["details"]["field"], json!("items[0].index"));
     assert_eq!(index_error["details"]["reason"], json!("unknown_field"));
+    drop(writer);
+}
 
+fn assert_candidate_delete(client: &mut McpClient, set_id: &str) {
     // Delete then read returns not_found.
     let deleted = tool_ok(&client.tools_call(
         "manage_candidates",
@@ -574,11 +606,6 @@ fn capabilities_candidate_lifecycle_candidate_refs_and_writeback() {
         json!({ "action": "get", "candidate_set_id": set_id }),
     );
     assert_error(&after_delete, ErrorCode::NotFound);
-
-    drop(client);
-    drop(other);
-    drop(writer);
-    fixture.stop();
 }
 
 #[test]

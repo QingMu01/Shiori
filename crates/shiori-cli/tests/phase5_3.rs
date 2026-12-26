@@ -3,30 +3,18 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use serde_json::{Value, json};
+use shiori_testkit::assert::parse_json_output as parse_json;
+use shiori_testkit::cli::{CliRunner, for_shiori_bin};
 
-fn shiori_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori"))
-}
-
-fn core_bin() -> PathBuf {
-    let shiori = shiori_bin();
-    let parent = shiori.parent().expect("shiori binary parent");
-    let candidate = parent.join(if cfg!(windows) {
-        "shiori-core.exe"
-    } else {
-        "shiori-core"
-    });
-    if candidate.is_file() {
-        candidate
-    } else {
-        panic!(
-            "shiori-core binary not found at {}; run cargo test --workspace",
-            candidate.display()
-        );
+fn cli_runner(envs: &[(&str, &str)]) -> CliRunner {
+    let mut runner = for_shiori_bin(shiori_testkit::shiori_cli_bin!());
+    for (key, value) in envs {
+        runner = runner.env(*key, *value);
     }
+    runner
 }
 
 fn run_shiori(runtime: &Path, args: &[&str]) -> Output {
@@ -34,32 +22,10 @@ fn run_shiori(runtime: &Path, args: &[&str]) -> Output {
 }
 
 fn run_shiori_env(runtime: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(shiori_bin());
-    command
-        .arg("--runtime-dir")
-        .arg(runtime)
-        .args(args)
-        .env("SHIORI_CORE_BIN", core_bin());
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    command.output().expect("run shiori")
-}
-
-fn parse_json(output: &Output) -> Value {
-    assert!(
-        output.status.success(),
-        "command failed: status={} stdout={} stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "invalid JSON output ({error}): {}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
+    let runtime = runtime.to_string_lossy();
+    let mut full: Vec<&str> = vec!["--runtime-dir", runtime.as_ref()];
+    full.extend_from_slice(args);
+    cli_runner(envs).run(&full)
 }
 
 fn run_json(runtime: &Path, args: &[&str]) -> Value {
@@ -503,6 +469,254 @@ fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
     (width, height)
 }
 
+fn assert_model_export_roundtrip(runtime: &Path, tmp: &Path, spine: &str, spine_version: &str) {
+    // Export the Spine source package, inspect the manifest, then re-import the
+    // exported source tree and verify hashes and deterministic model preview bytes.
+    let original_preview = tmp.join("original-spine.png");
+    let original = run_json(
+        runtime,
+        &[
+            "preview",
+            "model",
+            "--asset-id",
+            spine,
+            "--version-id",
+            spine_version,
+            "--skin",
+            "alt",
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--output",
+            original_preview.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let original_preview_id = original["preview"]["preview_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let original_bytes = fs::read(&original_preview).unwrap();
+
+    let export_target = tempfile::tempdir().expect("export target");
+    let export_items = json!([{ "asset_id": spine, "version_id": spine_version }]).to_string();
+    let export_job = run_json(
+        runtime,
+        &[
+            "export",
+            "create",
+            "--items",
+            &export_items,
+            "--target-dir",
+            export_target.path().to_str().unwrap(),
+            "--spec",
+            "{\"mode\":\"source_files\"}",
+            "--wait",
+            "--json",
+        ],
+    );
+    assert_eq!(export_job["status"], json!("succeeded"), "{export_job}");
+    let export_result = &export_job["result"]["export_assets"];
+    assert_eq!(export_result["success_count"], json!(1));
+    assert_eq!(export_result["items"][0]["output_count"], json!(4));
+    let delivery_id = export_result["delivery_id"].as_str().unwrap().to_string();
+    let target_path = PathBuf::from(export_result["target_path"].as_str().unwrap());
+    let delivery = run_json(
+        runtime,
+        &[
+            "export",
+            "get",
+            "--delivery-id",
+            &delivery_id,
+            "--include-manifest",
+            "--json",
+        ],
+    );
+    let manifest_json: Value =
+        serde_json::from_str(delivery["manifest_json"].as_str().unwrap()).expect("manifest");
+    assert_eq!(
+        manifest_json["items"][0]["processor"]["id"],
+        json!("shiori-export-package")
+    );
+    assert_eq!(
+        manifest_json["items"][0]["source_format"]["format_id"],
+        json!("spine_skeleton")
+    );
+    let exported_sources = manifest_json["items"][0]["source_files"]
+        .as_array()
+        .unwrap();
+    assert_eq!(exported_sources.len(), 4);
+    let original_asset = run_json(runtime, &["asset", "get", "--asset-id", spine, "--json"]);
+    let original_refs = original_asset["items"][0]["asset"]["version"]["file_refs"]
+        .as_array()
+        .unwrap();
+    for (index, file_ref) in exported_sources.iter().enumerate() {
+        assert_eq!(file_ref["blob_sha256"], original_refs[index]["blob_sha256"]);
+        assert_eq!(file_ref["role"], original_refs[index]["role"]);
+        assert_eq!(
+            file_ref["relative_path"],
+            original_refs[index]["relative_path"]
+        );
+    }
+    let exported_root = target_path.join("items/0000/source");
+    for file in [
+        "spine/hero.json",
+        "spine/hero.atlas",
+        "spine/page1.png",
+        "spine/page2.png",
+    ] {
+        assert!(
+            exported_root.join(file).is_file(),
+            "missing exported source {file}"
+        );
+    }
+    let exported_json = fs::read(exported_root.join("spine/hero.json")).unwrap();
+    assert_eq!(exported_json, SPINE_FIXTURE.as_bytes());
+
+    // Re-import the exported package from a new import root.
+    let root = run_json(
+        runtime,
+        &[
+            "import-root",
+            "add",
+            exported_root.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let root_id = root["root"]["root_id"].as_str().unwrap().to_string();
+    let reimport_manifest = tmp.join("reimport-manifest.json");
+    fs::write(
+        &reimport_manifest,
+        serde_json::to_vec(&json!({
+            "items": [{
+                "source": "spine/hero.json",
+                "files": [
+                    { "role": "atlas_metadata", "source": "spine/hero.atlas", "name": "hero.atlas" },
+                    { "role": "texture", "source": "spine/page1.png", "name": "page1.png" },
+                    { "role": "texture", "source": "spine/page2.png", "name": "page2.png" }
+                ],
+                "metadata": { "title": "Reimported Spine" }
+            }]
+        }))
+        .expect("reimport manifest json"),
+    )
+    .unwrap();
+    let plan = run_json(
+        runtime,
+        &[
+            "import",
+            "plan",
+            "--root-id",
+            &root_id,
+            "--manifest",
+            reimport_manifest.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(plan["success_count"], json!(1), "{plan}");
+    let draft_id = plan["draft_id"].as_str().unwrap().to_string();
+    let commit = run_json(
+        runtime,
+        &[
+            "import",
+            "commit",
+            "--draft-id",
+            &draft_id,
+            "--wait",
+            "--json",
+        ],
+    );
+    assert_eq!(commit["status"], json!("succeeded"), "{commit}");
+    let reimported = &commit["result"]["import_commit"]["items"][0];
+    let reimported_id = reimported["asset_id"].as_str().unwrap().to_string();
+    let reimported_version = reimported["version_id"].as_str().unwrap().to_string();
+    let reimported_asset = run_json(
+        runtime,
+        &["asset", "get", "--asset-id", &reimported_id, "--json"],
+    );
+    let reimported_refs = reimported_asset["items"][0]["asset"]["version"]["file_refs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(reimported_refs.len(), original_refs.len());
+    for (index, file_ref) in original_refs.iter().enumerate() {
+        assert_eq!(
+            reimported_refs[index]["blob_sha256"],
+            file_ref["blob_sha256"]
+        );
+        assert_eq!(reimported_refs[index]["role"], file_ref["role"]);
+    }
+    let spine_inspect = run_json(
+        runtime,
+        &["content", "inspect", "--asset-id", spine, "--json"],
+    );
+    let reimport_inspect = run_json(
+        runtime,
+        &[
+            "content",
+            "inspect",
+            "--asset-id",
+            &reimported_id,
+            "--version-id",
+            &reimported_version,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        reimport_inspect["profile"]["statistics"],
+        spine_inspect["profile"]["statistics"]
+    );
+    assert_eq!(
+        reimport_inspect["model"]["skins"],
+        json!(["default", "alt"])
+    );
+    let reimport_preview = tmp.join("reimport-spine.png");
+    let reimported_manifest = run_json(
+        runtime,
+        &[
+            "preview",
+            "model",
+            "--asset-id",
+            &reimported_id,
+            "--version-id",
+            &reimported_version,
+            "--skin",
+            "alt",
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--output",
+            reimport_preview.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(
+        reimported_manifest["preview"]["model"]["selector"],
+        original["preview"]["model"]["selector"]
+    );
+    assert_eq!(
+        reimported_manifest["preview"]["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|frame| frame["pixel_sha256"].clone())
+            .collect::<Vec<_>>(),
+        original["preview"]["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|frame| frame["pixel_sha256"].clone())
+            .collect::<Vec<_>>()
+    );
+    let reimport_bytes = fs::read(&reimport_preview).unwrap();
+    assert_eq!(reimport_bytes, original_bytes);
+    assert_ne!(
+        reimported_manifest["preview"]["preview_id"],
+        json!(original_preview_id)
+    );
+}
+
 #[test]
 fn cli_model_formats_inspect_units_preview_search_and_export_roundtrip() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -798,251 +1012,7 @@ fn cli_model_formats_inspect_units_preview_search_and_export_roundtrip() {
         "{filtered_text}"
     );
 
-    // Export the Spine source package, inspect the manifest, then re-import the
-    // exported source tree and verify hashes and deterministic model preview bytes.
-    let original_preview = tmp.path().join("original-spine.png");
-    let original = run_json(
-        &runtime,
-        &[
-            "preview",
-            "model",
-            "--asset-id",
-            &spine,
-            "--version-id",
-            &spine_version,
-            "--skin",
-            "alt",
-            "--width",
-            "64",
-            "--height",
-            "64",
-            "--output",
-            original_preview.to_str().unwrap(),
-            "--json",
-        ],
-    );
-    let original_preview_id = original["preview"]["preview_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let original_bytes = fs::read(&original_preview).unwrap();
-
-    let export_target = tempfile::tempdir().expect("export target");
-    let export_items = json!([{ "asset_id": spine, "version_id": spine_version }]).to_string();
-    let export_job = run_json(
-        &runtime,
-        &[
-            "export",
-            "create",
-            "--items",
-            &export_items,
-            "--target-dir",
-            export_target.path().to_str().unwrap(),
-            "--spec",
-            "{\"mode\":\"source_files\"}",
-            "--wait",
-            "--json",
-        ],
-    );
-    assert_eq!(export_job["status"], json!("succeeded"), "{export_job}");
-    let export_result = &export_job["result"]["export_assets"];
-    assert_eq!(export_result["success_count"], json!(1));
-    assert_eq!(export_result["items"][0]["output_count"], json!(4));
-    let delivery_id = export_result["delivery_id"].as_str().unwrap().to_string();
-    let target_path = PathBuf::from(export_result["target_path"].as_str().unwrap());
-    let delivery = run_json(
-        &runtime,
-        &[
-            "export",
-            "get",
-            "--delivery-id",
-            &delivery_id,
-            "--include-manifest",
-            "--json",
-        ],
-    );
-    let manifest_json: Value =
-        serde_json::from_str(delivery["manifest_json"].as_str().unwrap()).expect("manifest");
-    assert_eq!(
-        manifest_json["items"][0]["processor"]["id"],
-        json!("shiori-export-package")
-    );
-    assert_eq!(
-        manifest_json["items"][0]["source_format"]["format_id"],
-        json!("spine_skeleton")
-    );
-    let exported_sources = manifest_json["items"][0]["source_files"]
-        .as_array()
-        .unwrap();
-    assert_eq!(exported_sources.len(), 4);
-    let original_asset = run_json(&runtime, &["asset", "get", "--asset-id", &spine, "--json"]);
-    let original_refs = original_asset["items"][0]["asset"]["version"]["file_refs"]
-        .as_array()
-        .unwrap();
-    for (index, file_ref) in exported_sources.iter().enumerate() {
-        assert_eq!(file_ref["blob_sha256"], original_refs[index]["blob_sha256"]);
-        assert_eq!(file_ref["role"], original_refs[index]["role"]);
-        assert_eq!(
-            file_ref["relative_path"],
-            original_refs[index]["relative_path"]
-        );
-    }
-    let exported_root = target_path.join("items/0000/source");
-    for file in [
-        "spine/hero.json",
-        "spine/hero.atlas",
-        "spine/page1.png",
-        "spine/page2.png",
-    ] {
-        assert!(
-            exported_root.join(file).is_file(),
-            "missing exported source {file}"
-        );
-    }
-    let exported_json = fs::read(exported_root.join("spine/hero.json")).unwrap();
-    assert_eq!(exported_json, SPINE_FIXTURE.as_bytes());
-
-    // Re-import the exported package from a new import root.
-    let root = run_json(
-        &runtime,
-        &[
-            "import-root",
-            "add",
-            exported_root.to_str().unwrap(),
-            "--json",
-        ],
-    );
-    let root_id = root["root"]["root_id"].as_str().unwrap().to_string();
-    let reimport_manifest = tmp.path().join("reimport-manifest.json");
-    fs::write(
-        &reimport_manifest,
-        serde_json::to_vec(&json!({
-            "items": [{
-                "source": "spine/hero.json",
-                "files": [
-                    { "role": "atlas_metadata", "source": "spine/hero.atlas", "name": "hero.atlas" },
-                    { "role": "texture", "source": "spine/page1.png", "name": "page1.png" },
-                    { "role": "texture", "source": "spine/page2.png", "name": "page2.png" }
-                ],
-                "metadata": { "title": "Reimported Spine" }
-            }]
-        }))
-        .expect("reimport manifest json"),
-    )
-    .unwrap();
-    let plan = run_json(
-        &runtime,
-        &[
-            "import",
-            "plan",
-            "--root-id",
-            &root_id,
-            "--manifest",
-            reimport_manifest.to_str().unwrap(),
-            "--json",
-        ],
-    );
-    assert_eq!(plan["success_count"], json!(1), "{plan}");
-    let draft_id = plan["draft_id"].as_str().unwrap().to_string();
-    let commit = run_json(
-        &runtime,
-        &[
-            "import",
-            "commit",
-            "--draft-id",
-            &draft_id,
-            "--wait",
-            "--json",
-        ],
-    );
-    assert_eq!(commit["status"], json!("succeeded"), "{commit}");
-    let reimported = &commit["result"]["import_commit"]["items"][0];
-    let reimported_id = reimported["asset_id"].as_str().unwrap().to_string();
-    let reimported_version = reimported["version_id"].as_str().unwrap().to_string();
-    let reimported_asset = run_json(
-        &runtime,
-        &["asset", "get", "--asset-id", &reimported_id, "--json"],
-    );
-    let reimported_refs = reimported_asset["items"][0]["asset"]["version"]["file_refs"]
-        .as_array()
-        .unwrap();
-    assert_eq!(reimported_refs.len(), original_refs.len());
-    for (index, file_ref) in original_refs.iter().enumerate() {
-        assert_eq!(
-            reimported_refs[index]["blob_sha256"],
-            file_ref["blob_sha256"]
-        );
-        assert_eq!(reimported_refs[index]["role"], file_ref["role"]);
-    }
-    let spine_inspect = run_json(
-        &runtime,
-        &["content", "inspect", "--asset-id", &spine, "--json"],
-    );
-    let reimport_inspect = run_json(
-        &runtime,
-        &[
-            "content",
-            "inspect",
-            "--asset-id",
-            &reimported_id,
-            "--version-id",
-            &reimported_version,
-            "--json",
-        ],
-    );
-    assert_eq!(
-        reimport_inspect["profile"]["statistics"],
-        spine_inspect["profile"]["statistics"]
-    );
-    assert_eq!(
-        reimport_inspect["model"]["skins"],
-        json!(["default", "alt"])
-    );
-    let reimport_preview = tmp.path().join("reimport-spine.png");
-    let reimported_manifest = run_json(
-        &runtime,
-        &[
-            "preview",
-            "model",
-            "--asset-id",
-            &reimported_id,
-            "--version-id",
-            &reimported_version,
-            "--skin",
-            "alt",
-            "--width",
-            "64",
-            "--height",
-            "64",
-            "--output",
-            reimport_preview.to_str().unwrap(),
-            "--json",
-        ],
-    );
-    assert_eq!(
-        reimported_manifest["preview"]["model"]["selector"],
-        original["preview"]["model"]["selector"]
-    );
-    assert_eq!(
-        reimported_manifest["preview"]["frames"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|frame| frame["pixel_sha256"].clone())
-            .collect::<Vec<_>>(),
-        original["preview"]["frames"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|frame| frame["pixel_sha256"].clone())
-            .collect::<Vec<_>>()
-    );
-    let reimport_bytes = fs::read(&reimport_preview).unwrap();
-    assert_eq!(reimport_bytes, original_bytes);
-    assert_ne!(
-        reimported_manifest["preview"]["preview_id"],
-        json!(original_preview_id)
-    );
+    assert_model_export_roundtrip(&runtime, tmp.path(), &spine, &spine_version);
 
     stop_core(&runtime);
 }

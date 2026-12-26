@@ -1,9 +1,7 @@
 //! Shared helpers and synthetic model fixtures for phase 5.3 integration tests.
 
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -12,96 +10,23 @@ use tempfile::TempDir;
 
 pub const TEST_CLOCK: &str = "2026-12-24T12:00:00Z";
 
-pub fn core_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori-core"))
-}
+#[allow(unused_imports)]
+pub use shiori_testkit::assert::expect_api_error;
+pub use shiori_testkit::process::CoreServer;
 
-pub struct CoreProc {
-    child: Child,
-    pub runtime: PathBuf,
-    pub log: PathBuf,
-    finished: bool,
-}
-
-impl CoreProc {
-    pub fn start(
-        library: &Path,
-        runtime: &Path,
-        log: &Path,
-        envs: &[(&str, &str)],
-    ) -> (Self, ApiClient) {
-        let file = File::create(log).expect("create core log");
-        let err_file = file.try_clone().expect("clone log file");
-        let mut command = Command::new(core_bin());
-        command
-            .arg("--library")
-            .arg(library)
-            .arg("--runtime-dir")
-            .arg(runtime)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(err_file));
-        for (key, value) in envs {
-            command.env(key, value);
-        }
-        let mut proc = Self {
-            child: command.spawn().expect("spawn shiori-core"),
-            runtime: runtime.to_path_buf(),
-            log: log.to_path_buf(),
-            finished: false,
-        };
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            if let Some(status) = proc.child.try_wait().expect("try_wait") {
-                proc.finished = true;
-                panic!(
-                    "core exited early ({status}); log: {}",
-                    fs::read_to_string(&proc.log).unwrap_or_default()
-                );
-            }
-            if let Ok(mut client) = ApiClient::connect_admin(&proc.runtime)
-                && client.admin_server_info().is_ok()
-            {
-                return (proc, client);
-            }
-            if Instant::now() >= deadline {
-                panic!(
-                    "core did not become ready; log: {}",
-                    fs::read_to_string(&proc.log).unwrap_or_default()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    pub fn stop(mut self) {
-        if let Ok(mut client) = ApiClient::connect_admin(&self.runtime) {
-            let _ = client.admin_shutdown();
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if self.child.try_wait().expect("try_wait").is_some() {
-                self.finished = true;
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                self.finished = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for CoreProc {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
+pub fn start_core(
+    library: &Path,
+    runtime: &Path,
+    log: &Path,
+    envs: &[(&str, &str)],
+) -> (CoreServer, ApiClient) {
+    CoreServer::start(
+        &shiori_testkit::shiori_core_bin!(),
+        library,
+        runtime,
+        log,
+        envs,
+    )
 }
 
 pub struct Workspace {
@@ -111,7 +36,7 @@ pub struct Workspace {
     pub log: PathBuf,
     pub root: PathBuf,
     pub envs: Vec<(String, String)>,
-    pub proc: Option<CoreProc>,
+    pub proc: Option<CoreServer>,
     pub admin: ApiClient,
 }
 
@@ -141,7 +66,7 @@ impl Workspace {
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        let (proc, admin) = CoreProc::start(&library, &runtime, &log, &borrowed);
+        let (proc, admin) = start_core(&library, &runtime, &log, &borrowed);
         Self {
             _tmp: tmp,
             library,
@@ -155,7 +80,7 @@ impl Workspace {
     }
 
     pub fn stop(&mut self) {
-        if let Some(proc) = self.proc.take() {
+        if let Some(mut proc) = self.proc.take() {
             proc.stop();
         }
     }
@@ -167,7 +92,7 @@ impl Workspace {
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        let (proc, admin) = CoreProc::start(&self.library, &self.runtime, &self.log, &borrowed);
+        let (proc, admin) = start_core(&self.library, &self.runtime, &self.log, &borrowed);
         self.proc = Some(proc);
         self.admin = admin;
     }
@@ -221,22 +146,7 @@ impl Workspace {
     }
 
     pub fn wait_job(&mut self, job_id: &str) -> JobView {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let job = self
-                .admin
-                .jobs_get(&GetJobParams {
-                    job_id: job_id.to_string(),
-                })
-                .expect("job");
-            if job.status.is_terminal() {
-                return job;
-            }
-            if Instant::now() >= deadline {
-                panic!("job {job_id} did not finish: {:?}", job.status);
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        shiori_testkit::wait::wait_job_terminal(&mut self.admin, job_id)
     }
 
     pub fn commit_plan(&mut self, plan: &ImportPlanResult) -> JobView {
@@ -351,14 +261,6 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) {
         } else {
             fs::copy(entry.path(), dst_path).unwrap();
         }
-    }
-}
-
-pub fn expect_api_error<T: std::fmt::Debug>(result: Result<T, ClientError>) -> ApiError {
-    match result {
-        Ok(value) => panic!("expected API error, got {value:?}"),
-        Err(ClientError::Api(error)) => error,
-        Err(other) => panic!("expected API error, got {other:?}"),
     }
 }
 
@@ -726,4 +628,10 @@ pub fn live2d_fixture_json() -> String {
         }
     }))
     .unwrap()
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }

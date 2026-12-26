@@ -3011,6 +3011,7 @@ dependencies = [
  "serde_json",
  "shiori-api",
  "shiori-hub",
+ "shiori-testkit",
  "tempfile",
  "windows-sys 0.59.0",
 ]
@@ -3031,6 +3032,7 @@ dependencies = [
  "sha2",
  "shiori-api",
  "shiori-hub",
+ "shiori-testkit",
  "tempfile",
  "uuid",
  "windows-sys 0.59.0",
@@ -3079,8 +3081,18 @@ dependencies = [
  "serde_json",
  "sha2",
  "shiori-api",
+ "shiori-testkit",
  "tempfile",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "shiori-testkit"
+version = "0.3.1"
+dependencies = [
+ "serde_json",
+ "shiori-api",
+ "tempfile",
 ]
 
 [[package]]

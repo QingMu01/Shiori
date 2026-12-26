@@ -3,7 +3,7 @@ mod common;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
-use common::{Fixture, McpClient, issue_session, sibling_bin};
+use common::{Fixture, McpClient, clear_mcp_env, issue_session, sibling_bin};
 use serde_json::{Value, json};
 use shiori_api::{
     CapabilityTier, RevokeSessionParams, SessionListParams, SessionStatus, SetTierParams,
@@ -11,10 +11,7 @@ use shiori_api::{
 
 fn run_mcp_without_env(envs: &[(&str, &str)]) -> std::process::Output {
     let mut command = Command::new(sibling_bin("shiori-mcp"));
-    command
-        .env_remove("SHIORI_LIBRARY_DIR")
-        .env_remove("SHIORI_RUNTIME_DIR")
-        .env_remove("SHIORI_SESSION_TOKEN");
+    clear_mcp_env(&mut command);
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -34,13 +31,16 @@ fn missing_configuration_exits_nonzero_without_protocol_output() {
 
     // Without a token, a valid runtime dir starts in auto-session mode; EOF on
     // stdin exits cleanly without protocol output.
-    let output = run_mcp_without_env(&[("SHIORI_RUNTIME_DIR", "/tmp/shiori-nonexistent-runtime")]);
+    let missing_root = tempfile::tempdir().expect("tempdir");
+    let missing_runtime = missing_root.path().join("shiori-nonexistent-runtime");
+    let missing_runtime_text = missing_runtime.to_string_lossy().into_owned();
+    let output = run_mcp_without_env(&[("SHIORI_RUNTIME_DIR", missing_runtime_text.as_str())]);
     assert!(output.status.success());
     assert!(output.stdout.is_empty());
     assert!(output.stderr.is_empty());
 
     let output = run_mcp_without_env(&[
-        ("SHIORI_RUNTIME_DIR", "/tmp/shiori-nonexistent-runtime"),
+        ("SHIORI_RUNTIME_DIR", missing_runtime_text.as_str()),
         ("SHIORI_PRINCIPAL_KIND", "robot"),
     ]);
     assert_eq!(output.status.code(), Some(2));
@@ -331,10 +331,11 @@ fn runtime_dir_cli_argument_overrides_environment() {
     let mut fixture = Fixture::setup();
     let session = issue_session(&mut fixture.admin, "override", CapabilityTier::ReadOnly);
     let bad_runtime = fixture.runtime.parent().unwrap().join("bad-runtime");
-    let mut child = Command::new(sibling_bin("shiori-mcp"))
+    let mut command = Command::new(sibling_bin("shiori-mcp"));
+    clear_mcp_env(&mut command);
+    let mut child = command
         .arg("--runtime-dir")
         .arg(&fixture.runtime)
-        .env_remove("SHIORI_LIBRARY_DIR")
         .env("SHIORI_RUNTIME_DIR", &bad_runtime)
         .env("SHIORI_SESSION_TOKEN", &session.token)
         .stdin(Stdio::piped())

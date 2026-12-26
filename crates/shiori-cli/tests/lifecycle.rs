@@ -1,66 +1,30 @@
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::Path;
+use std::process::Output;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use shiori_api::{ApiClient, ClientError, ErrorCode, IssueSessionResult, SessionResult};
+use shiori_api::{ApiClient, ErrorCode, IssueSessionResult, SessionResult};
+use shiori_testkit::assert::parse_json_output as parse_json;
+use shiori_testkit::cli::{CliRunner, for_shiori_bin};
 
-fn shiori_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori"))
-}
-
-fn core_bin() -> PathBuf {
-    let shiori = shiori_bin();
-    let parent = shiori.parent().expect("shiori binary parent");
-    let candidate = parent.join(if cfg!(windows) {
-        "shiori-core.exe"
-    } else {
-        "shiori-core"
-    });
-    if candidate.is_file() {
-        candidate
-    } else {
-        panic!(
-            "shiori-core binary not found at {}; run cargo test --workspace",
-            candidate.display()
-        );
-    }
+use shiori_testkit::assert::expect_api_error;
+fn cli_runner() -> CliRunner {
+    for_shiori_bin(shiori_testkit::shiori_cli_bin!())
 }
 
 fn run_shiori(runtime: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(shiori_bin());
-    command
-        .arg("--runtime-dir")
-        .arg(runtime)
-        .args(args)
-        .env("SHIORI_CORE_BIN", core_bin());
-    command.output().expect("run shiori")
+    let runtime = runtime.to_string_lossy();
+    let mut full: Vec<&str> = vec!["--runtime-dir", runtime.as_ref()];
+    full.extend_from_slice(args);
+    cli_runner().run(&full)
 }
 
 fn run_shiori_env(runtime: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(shiori_bin());
-    command
-        .args(args)
-        .env("SHIORI_CORE_BIN", core_bin())
-        .env("SHIORI_RUNTIME_DIR", runtime);
-    command.output().expect("run shiori")
-}
-
-fn parse_json(output: &Output) -> Value {
-    assert!(
-        output.status.success(),
-        "command failed: status={} stdout={} stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "invalid JSON output ({error}): {}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
+    let runtime = runtime.to_string_lossy();
+    cli_runner()
+        .env("SHIORI_RUNTIME_DIR", runtime.as_ref())
+        .run(args)
 }
 
 fn wait_process_exit(pid: u32, timeout: Duration) -> bool {
@@ -119,14 +83,6 @@ fn process_alive(pid: u32) -> bool {
 fn process_alive(pid: u32) -> bool {
     let _ = pid;
     true
-}
-
-fn expect_api_error<T: std::fmt::Debug>(result: Result<T, ClientError>) -> shiori_api::ApiError {
-    match result {
-        Ok(value) => panic!("expected API error, got {value:?}"),
-        Err(ClientError::Api(error)) => error,
-        Err(other) => panic!("expected API error, got {other:?}"),
-    }
 }
 
 #[test]

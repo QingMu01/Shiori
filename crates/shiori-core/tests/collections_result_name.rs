@@ -1,100 +1,20 @@
-use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use shiori_api::*;
 use shiori_core::samples::{self, SampleCode};
+use shiori_testkit::process::CoreServer;
 use tempfile::TempDir;
 
-fn core_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori-core"))
-}
-
-struct CoreProc {
-    child: Child,
-    runtime: PathBuf,
-    log: PathBuf,
-    finished: bool,
-}
-
-impl CoreProc {
-    fn start(library: &Path, runtime: &Path, log: &Path) -> (Self, ApiClient) {
-        let file = File::create(log).expect("create core log");
-        let err_file = file.try_clone().expect("clone log file");
-        let mut command = Command::new(core_bin());
-        command
-            .arg("--library")
-            .arg(library)
-            .arg("--runtime-dir")
-            .arg(runtime)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(err_file));
-        let mut proc = Self {
-            child: command.spawn().expect("spawn shiori-core"),
-            runtime: runtime.to_path_buf(),
-            log: log.to_path_buf(),
-            finished: false,
-        };
-        let client = proc.wait_ready();
-        (proc, client)
-    }
-
-    fn wait_ready(&mut self) -> ApiClient {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                self.finished = true;
-                panic!(
-                    "core exited early ({status}); log: {}",
-                    fs::read_to_string(&self.log).unwrap_or_default()
-                );
-            }
-            if let Ok(mut client) = ApiClient::connect_admin(&self.runtime)
-                && client.admin_server_info().is_ok()
-            {
-                return client;
-            }
-            if Instant::now() >= deadline {
-                panic!(
-                    "core did not become ready in time; log: {}",
-                    fs::read_to_string(&self.log).unwrap_or_default()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn stop(mut self) {
-        if let Ok(mut client) = ApiClient::connect_admin(&self.runtime) {
-            let _ = client.admin_shutdown();
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if self.child.try_wait().expect("try_wait").is_some() {
-                self.finished = true;
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                self.finished = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for CoreProc {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
+use shiori_testkit::wait::wait_job_terminal as wait_job;
+fn start_core(library: &Path, runtime: &Path, log: &Path) -> (CoreServer, ApiClient) {
+    CoreServer::start(
+        &shiori_testkit::shiori_core_bin!(),
+        library,
+        runtime,
+        log,
+        &[],
+    )
 }
 
 struct Workspace {
@@ -118,22 +38,6 @@ fn make_workspace() -> Workspace {
         runtime,
         log,
         samples_root,
-    }
-}
-
-fn wait_job(admin: &mut ApiClient, job_id: &str) -> JobView {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let job = admin
-            .jobs_get(&GetJobParams {
-                job_id: job_id.to_string(),
-            })
-            .expect("jobs.get");
-        if job.status.is_terminal() {
-            return job;
-        }
-        assert!(Instant::now() < deadline, "job timeout: {job:?}");
-        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -256,7 +160,7 @@ fn result_json(operation: &CollectionOperationResult) -> Value {
 #[test]
 fn collection_operation_results_include_name_on_create_and_rename() {
     let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let (mut proc, mut admin) = start_core(&workspace.library, &workspace.runtime, &workspace.log);
     let root_id = add_root(&mut admin, &workspace.samples_root);
     let mut ai = issue_session(&mut admin, &workspace.runtime);
     let asset_id = import_static(&mut admin, &root_id, SampleCode::D.relative_path());

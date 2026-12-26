@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use shiori_api::{Channel, FrameStructureMode, FrameStructureSpec, MetadataFields};
@@ -121,14 +121,7 @@ impl RunningCore {
 }
 
 fn wait_until(label: &str, timeout: Duration, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if check() {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timeout waiting for {label}");
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    shiori_testkit::wait::wait_for(label, shiori_testkit::wait::scaled(timeout), &mut check)
 }
 
 fn count(state: &CoreState, sql: &str) -> i64 {

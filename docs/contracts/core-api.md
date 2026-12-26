@@ -6,7 +6,7 @@
 | 日期 | 2026-12-26 |
 | 状态 | 接口真源（阶段 0.1–1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 交付与运维、阶段 3.3 单机发布、阶段 4.1 连续选材、阶段 4.2 模型切换/索引代次、阶段 4.3 权利事实/独立读取访问控制、阶段 5.1 格式适配、阶段 5.2A 时间媒体与采样交付、阶段 5.2B 时间媒体检索/字幕/转写/试听、阶段 5.3 模型与骨骼动画、阶段 6.1 多库协调/跨库移动及阶段 6.2A 远程 TCP 传输/多租户归属与主机接管 Core/API 与协调器、CLI 及阶段 6.2B 独立只读检索服务 Core/API 与 `shiori-search` 及阶段 6.3 实时协作与冲突处理 Core/API（`events.watch`、`assets.merge_metadata`、`assets.merge_frame_structure`、`admin.conflict_decisions.list`、schema v23）及阶段 7 历史库升级/联合验收文档签收均已完成；2026-12-26 的 0.3.1 优化迭代补充预览缩略图 `max_size`、`frame_selector = representative`、`category` 过滤与显式 facet、集合结果 `name`、内联预览返回/省略计数与中文停用词分隔，并优化 worker 对账/快照读取但不改变库 schema；库 schema 当前 v23（v22→v23 迁移，阶段 7 与 0.3.1 未改变 schema）；MCP 工具面保持 21/13/15/21（阶段 6.3/7 与 0.3.1 不新增 MCP 工具）；桌面端同步管理通道白名单/薄包装（未新增协作或跨库移动 UI）；完整版本地开发与自动验收已完成，Windows 原生/Arch 实机/CI 实跑/真实外部模型/发布版桌面工件仍未验证） |
 | 协议版本 | `1` |
-| 设计依据 | [设计书 v0.40](../DESIGN.md) · [实现与交付计划 v0.37](../IMPLEMENTATION.md) |
+| 设计依据 | [设计书 v0.40](../DESIGN.md) · [实现与交付计划 v0.38](../IMPLEMENTATION.md) |
 | 对应类型 | `crates/shiori-api` |
 
 本文定义 Core daemon 的本地传输、通道鉴权、方法、错误、存储语义、合成样本和预览/指纹规则。接口字段、错误码和信封以本文为准；实现、测试与 `crates/shiori-api` 的 DTO 必须与本文同步。设计行为以设计书为准，交付范围以实现计划为准。

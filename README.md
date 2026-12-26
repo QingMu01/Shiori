@@ -4,7 +4,7 @@
 
 Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版本与权限集中在单一 Core 进程，AI 通过 MCP 检索和操作资产，人类通过桌面 UI 创建/打开素材库、导入素材、连接 AI、授权智能体并处理审批待办。
 
-> **当前状态（2026-12-26，应用版本 0.3.1）**：完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已实现并完成本地 Linux 自动验收与 0.3.0 复验（库 schema v23；MCP 21 个工具、档位可见 13/15/21；Core API v0.51、MCP v0.42、设计书 v0.40、实现与交付计划 v0.37、验收记录 v0.32）。0.3.0 预发布加入导入帧结构检测与草稿预演优化（规则网格整图均分、大图解码/预览预算、逐条目预演与分批上传、窗口任意位置拖放）以及桌面素材库缩略图裁剪与详情弹窗播放改版。0.3.1 优化迭代提升 MCP 传输对 `_meta` 的兼容、worker 对账、检索快照读取与预览读取性能，并补充中文停用词分隔、`category` 精确过滤/显式 facet、集合操作结果 `name`、内联预览返回/省略计数、`frame_selector = representative` 代表性帧选择、`max_size` 预览缩略图与桌面缩略图懒加载/facets 按事件代际缓存/200ms 去抖；`category` 词法索引（schema v24/快照 v3）延后为独立里程碑。本地验证 workspace 656 项、前端 179 项、桌面 Rust 50 项、版本检查 38 项通过。未验证项（Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件重建）不得视为已验证。详见[0.3.1 优化迭代验收记录](docs/handbook/04-acceptance.md#031-优化迭代验收记录2026-12-26)、[验收手册 0.3.0 复验记录](docs/handbook/04-acceptance.md#030-完整版复验记录2026-12-24)、[阶段 7 联合验收记录](docs/handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)与[设计覆盖表](docs/handbook/04-acceptance.md#设计覆盖表)。2026-12-26 做了一次不改功能的代码结构重构（大文件拆分、平铺模块按领域归组），见[结构重构复验记录](docs/handbook/04-acceptance.md#代码结构重构复验2026-12-26)。
+> **当前状态（2026-12-26，应用版本 0.3.1）**：完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已实现并完成本地 Linux 自动验收与 0.3.0 复验（库 schema v23；MCP 21 个工具、档位可见 13/15/21；Core API v0.51、MCP v0.42、设计书 v0.40、实现与交付计划 v0.38、验收记录 v0.33）。0.3.0 预发布加入导入帧结构检测与草稿预演优化（规则网格整图均分、大图解码/预览预算、逐条目预演与分批上传、窗口任意位置拖放）以及桌面素材库缩略图裁剪与详情弹窗播放改版。0.3.1 优化迭代提升 MCP 传输对 `_meta` 的兼容、worker 对账、检索快照读取与预览读取性能，并补充中文停用词分隔、`category` 精确过滤/显式 facet、集合操作结果 `name`、内联预览返回/省略计数、`frame_selector = representative` 代表性帧选择、`max_size` 预览缩略图与桌面缩略图懒加载/facets 按事件代际缓存/200ms 去抖；`category` 词法索引（schema v24/快照 v3）延后为独立里程碑。本地验证 workspace 663 项（含新增 `shiori-testkit` 7 项）、前端 179 项、桌面 Rust 50 项、版本检查 39 项通过；2026-12-26 完成测试稳定性与结构治理（`shiori-testkit`、CI 反馈改进、全量历史大文件/超长测试拆分与布局预算基线清零，见 [docs/testing.md](docs/testing.md)）。未验证项（Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件重建）不得视为已验证。详见[0.3.1 优化迭代验收记录](docs/handbook/04-acceptance.md#031-优化迭代验收记录2026-12-26)、[验收手册 0.3.0 复验记录](docs/handbook/04-acceptance.md#030-完整版复验记录2026-12-24)、[阶段 7 联合验收记录](docs/handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)与[设计覆盖表](docs/handbook/04-acceptance.md#设计覆盖表)。2026-12-26 做了一次不改功能的代码结构重构（大文件拆分、平铺模块按领域归组），见[结构重构复验记录](docs/handbook/04-acceptance.md#代码结构重构复验2026-12-26)。
 
 ## 完整版概览
 
@@ -106,10 +106,11 @@ crates/
   shiori-cli/    CLI 可执行文件 shiori
   shiori-hub/    多库协调器库（库注册/探测、跨库检索合并去重、跨库移动状态机）
   shiori-mcp/    MCP 适配器可执行文件 shiori-mcp
+  shiori-testkit/ 仅测试用共享进程/临时目录/等待/工具探测/断言支撑（dev-dependency）
 apps/desktop/    Tauri 2 + Vue 3 桌面界面与桌面壳
 packaging/       Arch Linux 打包配方与发布安装说明
-scripts/         版本校验、发布打包与干净安装冒烟脚本
-docs/            设计书、实现计划、接口契约与验收手册
+scripts/         版本校验、测试布局检查、发布打包与干净安装冒烟脚本
+docs/            设计书、实现计划、接口契约、测试约定与验收手册
 ```
 
 源码按职责分目录：`shiori-core/src/` 分为 `process/`、`storage/`、`library/`、`metadata/`、`access/`、`preview/`、`jobs/`、`collab/` 与按命令族划分的 `analysis/`、`assets/`、`import/`、`search/`、`timed/` 等目录；`shiori-api/src/methods/` 与 `shiori-mcp/src/tools/` 按 API / 工具族分文件；`shiori-cli/src/cli/` 每个命令族一个模块；桌面端 `core/types/` 按 API 家族拆分，`components/` 按 `ui/`、`library/`、`import/`、`settings/` 等用途分目录。各目录的 `mod.rs` 说明子文件职责。

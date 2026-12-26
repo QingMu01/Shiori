@@ -8,12 +8,13 @@ use std::path::Path;
 use std::process::Command;
 
 use base64::Engine as _;
-use common::{Fixture, McpClient, commit_manifest, issue_session, wait_job};
+use common::{Fixture, McpClient, commit_manifest, issue_session, tool_names, tool_text, wait_job};
 use serde_json::{Value, json};
 use shiori_api::{
     CapabilityTier, ErrorCode, FileRole, FileSpec, ImportManifest, ImportManifestItem, JobStatus,
     MediaIndexSubmitParams,
 };
+use shiori_testkit::tools::require_ffmpeg_or_skip;
 
 const WIDTH: u32 = 16;
 const HEIGHT: u32 = 16;
@@ -57,59 +58,6 @@ fn assert_error(response: &Value, code: ErrorCode) -> Value {
         "unexpected error: {error}"
     );
     error
-}
-
-fn tool_text(response: &Value) -> String {
-    let result = if response.get("result").is_some() {
-        &response["result"]
-    } else {
-        response
-    };
-    result["content"]
-        .as_array()
-        .expect("content blocks")
-        .iter()
-        .filter(|block| block["type"] == json!("text"))
-        .filter_map(|block| block["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn tool_names(client: &mut McpClient) -> Vec<String> {
-    let listed = client.request("tools/list", json!({}));
-    assert!(listed["error"].is_null(), "tools/list failed: {listed}");
-    listed["result"]["tools"]
-        .as_array()
-        .expect("tools")
-        .iter()
-        .map(|tool| tool["name"].as_str().expect("tool name").to_string())
-        .collect()
-}
-
-fn which(name: &str) -> bool {
-    let file_name = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
-    };
-    std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|dir| dir.join(&file_name).is_file()))
-        .unwrap_or(false)
-}
-
-fn ffmpeg_tools_available() -> bool {
-    which("ffmpeg") && which("ffprobe")
-}
-
-fn require_ffmpeg_or_skip(context: &str) -> bool {
-    if ffmpeg_tools_available() {
-        return true;
-    }
-    if std::env::var("SHIORI_REQUIRE_FFMPEG_TESTS").ok().as_deref() == Some("1") {
-        panic!("SHIORI_REQUIRE_FFMPEG_TESTS=1 but ffmpeg/ffprobe are unavailable: {context}");
-    }
-    eprintln!("SHIORI_TEST_SKIP reason=ffmpeg_tools_unavailable context={context}");
-    false
 }
 
 fn write_wav(path: &Path, sample_rate: u32, duration_ms: u64, bursts: &[(u64, u64, f64)]) {

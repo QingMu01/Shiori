@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{CoreProc, McpClient, clear_mcp_env, issue_session, sibling_bin};
+use common::{McpClient, clear_mcp_env, issue_session, sibling_bin, start_core};
 use serde_json::json;
 use shiori_api::{ApiClient, CapabilityTier};
 
@@ -13,7 +13,7 @@ fn init_library(tmp: &Path, name: &str) -> (PathBuf, String) {
     let library = tmp.join(name);
     let seed_runtime = tmp.join(format!("{name}-seed-runtime"));
     let log = tmp.join(format!("{name}-seed.log"));
-    let (proc, mut admin) = CoreProc::start(&library, &seed_runtime, &log);
+    let (mut proc, mut admin) = start_core(&library, &seed_runtime, &log, &[]);
     let library_id = admin
         .admin_server_info()
         .expect("seed admin server info")
@@ -28,7 +28,7 @@ fn init_library_with_token(tmp: &Path, name: &str) -> (PathBuf, String, String) 
     let library = tmp.join(name);
     let seed_runtime = tmp.join(format!("{name}-seed-runtime"));
     let log = tmp.join(format!("{name}-seed.log"));
-    let (proc, mut admin) = CoreProc::start(&library, &seed_runtime, &log);
+    let (mut proc, mut admin) = start_core(&library, &seed_runtime, &log, &[]);
     let library_id = admin
         .admin_server_info()
         .expect("seed admin server info")
@@ -226,10 +226,11 @@ fn stdio_library_rejects_running_core_for_another_library_without_cache_pollutio
     fs::create_dir_all(&runtime_root).expect("runtime root");
     let runtime = default_runtime_at(&runtime_root);
 
-    let (core_b, mut admin_b) = CoreProc::start(
+    let (mut core_b, mut admin_b) = start_core(
         &library_b,
         &runtime,
         &temp.path().join("library-b-core.log"),
+        &[],
     );
     assert_eq!(
         admin_b
@@ -295,10 +296,11 @@ fn stdio_library_rejects_resources_after_core_switched_to_another_library() {
 
     // Replace the running Core with one serving a different library at the same runtime.
     guard.stop();
-    let (_core_b, mut admin_b) = CoreProc::start(
+    let (_core_b, mut admin_b) = start_core(
         &library_b,
         &runtime,
         &temp.path().join("library-b-core.log"),
+        &[],
     );
     assert_eq!(
         admin_b
@@ -354,10 +356,11 @@ fn stdio_library_fixed_token_reports_unauthenticated_after_core_switch() {
     assert!(init.get("error").is_none(), "initialize failed: {init}");
 
     guard.stop();
-    let (_core_b, mut admin_b) = CoreProc::start(
+    let (_core_b, mut admin_b) = start_core(
         &library_b,
         &runtime,
         &temp.path().join("library-b-core.log"),
+        &[],
     );
     assert_eq!(
         admin_b
@@ -383,10 +386,11 @@ fn library_mode_custom_runtime_override_and_mismatch_hint() {
     let temp = tempfile::tempdir().expect("tempdir");
     let (library, library_id) = init_library(temp.path(), "library");
     let custom_runtime = temp.path().join("custom-runtime");
-    let (core_a, mut admin_a) = CoreProc::start(
+    let (mut core_a, mut admin_a) = start_core(
         &library,
         &custom_runtime,
         &temp.path().join("library-core.log"),
+        &[],
     );
     assert_eq!(
         admin_a
@@ -542,10 +546,11 @@ fn http_library_startup_failures_exit_without_ready_file() {
     assert!(stderr.contains("not a Shiori library"), "stderr: {stderr}");
     assert!(!stderr.contains(not_library.to_string_lossy().as_ref()));
 
-    let (core_b, mut admin_b) = CoreProc::start(
+    let (mut core_b, mut admin_b) = start_core(
         &library_b,
         &runtime,
         &temp.path().join("library-b-core.log"),
+        &[],
     );
     let ready_mismatch = temp.path().join("ready-mismatch.json");
     let mut command = Command::new(sibling_bin("shiori-mcp"));

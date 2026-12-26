@@ -2,108 +2,35 @@
 //! rights, derived features and batched preview processing state.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use serde_json::Value;
 use shiori_api::{
     AccessCollectionScope, AccessEffect, AccessFieldScope, AccessResourceScope,
     AccessRuleSetParams, AddImportRootParams, AdminRightsReviseParams, ApiClient, CapabilityTier,
-    ClientError, CollectionOperation, CollectionsUpdateParams, ErrorCode, FacetsListParams,
-    GetJobParams, ImportCommitParams, ImportManifest, ImportManifestItem, ImportPlanParams,
-    IssueSessionParams, JobResult, JobStatus, MetadataFields, Placement, PrincipalKind,
-    PrincipalRef, ProcessingState, RightsFieldUpdate, SearchFilters, SearchParams,
+    CollectionOperation, CollectionsUpdateParams, ErrorCode, FacetsListParams, ImportCommitParams,
+    ImportManifest, ImportManifestItem, ImportPlanParams, IssueSessionParams, JobResult, JobStatus,
+    MetadataFields, Placement, PrincipalKind, PrincipalRef, ProcessingState, RightsFieldUpdate,
+    SearchFilters, SearchParams,
 };
 use shiori_core::samples::{self, SampleCode};
+use shiori_testkit::wait::wait_job_terminal as wait_job;
 use tempfile::TempDir;
 
-fn core_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori-core"))
-}
+use shiori_testkit::assert::expect_api_error;
+use shiori_testkit::process::CoreServer;
 
-struct CoreProc {
-    child: Child,
-    runtime: PathBuf,
-    log: PathBuf,
-    finished: bool,
-}
-
-impl CoreProc {
-    fn start(library: &Path, runtime: &Path, log: &Path) -> (Self, ApiClient) {
-        let file = File::create(log).expect("create core log");
-        let err_file = file.try_clone().expect("clone log file");
-        let mut command = Command::new(core_bin());
-        command
-            .arg("--library")
-            .arg(library)
-            .arg("--runtime-dir")
-            .arg(runtime)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(err_file));
-        let mut proc = Self {
-            child: command.spawn().expect("spawn shiori-core"),
-            runtime: runtime.to_path_buf(),
-            log: log.to_path_buf(),
-            finished: false,
-        };
-        let client = proc.wait_ready();
-        (proc, client)
-    }
-
-    fn wait_ready(&mut self) -> ApiClient {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                self.finished = true;
-                panic!(
-                    "core exited early ({status}); log: {}",
-                    fs::read_to_string(&self.log).unwrap_or_default()
-                );
-            }
-            if let Ok(mut client) = ApiClient::connect_admin(&self.runtime)
-                && client.admin_server_info().is_ok()
-            {
-                return client;
-            }
-            if Instant::now() >= deadline {
-                panic!("core did not become ready in time");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn stop(mut self) {
-        if let Ok(mut client) = ApiClient::connect_admin(&self.runtime) {
-            let _ = client.admin_shutdown();
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if self.child.try_wait().expect("try_wait").is_some() {
-                self.finished = true;
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                self.finished = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for CoreProc {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
+fn start_core(library: &Path, runtime: &Path, log: &Path) -> (CoreServer, ApiClient) {
+    CoreServer::start(
+        &shiori_testkit::shiori_core_bin!(),
+        library,
+        runtime,
+        log,
+        &[],
+    )
 }
 
 struct Workspace {
@@ -147,31 +74,13 @@ fn count(db: &Connection, sql: &str) -> i64 {
 }
 
 fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
+    let deadline = shiori_testkit::wait::Deadline::new(shiori_testkit::wait::scaled(timeout));
     loop {
         if condition() {
             return;
         }
-        if Instant::now() >= deadline {
-            panic!("condition not met before timeout");
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
-fn wait_job(admin: &mut ApiClient, job_id: &str) -> shiori_api::JobView {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let job = admin
-            .jobs_get(&GetJobParams {
-                job_id: job_id.to_string(),
-            })
-            .expect("jobs.get");
-        if job.status.is_terminal() {
-            return job;
-        }
-        assert!(Instant::now() < deadline, "job did not finish: {job:?}");
-        std::thread::sleep(Duration::from_millis(30));
+        assert!(!deadline.expired(), "condition not met before timeout");
+        std::thread::sleep(shiori_testkit::wait::poll_interval());
     }
 }
 
@@ -220,14 +129,6 @@ fn issue_session(
             quota: None,
         })
         .expect("issue session")
-}
-
-fn expect_api_error<T: std::fmt::Debug>(result: Result<T, ClientError>) -> shiori_api::ApiError {
-    match result {
-        Ok(value) => panic!("expected API error, got {value:?}"),
-        Err(ClientError::Api(error)) => error,
-        Err(other) => panic!("expected API error, got {other:?}"),
-    }
 }
 
 fn import_manifest(admin: &mut ApiClient, root_id: &str, manifest: ImportManifest) -> Vec<String> {
@@ -291,11 +192,19 @@ fn field<'a>(facets: &'a shiori_api::FacetsListResult, name: &str) -> &'a shiori
         .unwrap_or_else(|| panic!("missing facet field {name}: {:?}", facets.fields))
 }
 
-#[test]
-fn snapshot_batching_preserves_search_facets_content_rights_and_preview_states() {
-    let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
-    let root_id = add_root(&mut admin, &workspace.samples_root);
+struct SnapshotSeed {
+    a: String,
+    b: String,
+    doc: String,
+    c1: String,
+    c2: String,
+}
+
+fn snapshot_seed_and_verify_batched_reads(
+    admin: &mut ApiClient,
+    workspace: &Workspace,
+) -> SnapshotSeed {
+    let root_id = add_root(admin, &workspace.samples_root);
     let manifest = ImportManifest {
         items: vec![
             sample_item(
@@ -359,7 +268,7 @@ fn snapshot_batching_preserves_search_facets_content_rights_and_preview_states()
             },
         ],
     };
-    let assets = import_manifest(&mut admin, &root_id, manifest);
+    let assets = import_manifest(admin, &root_id, manifest);
     assert_eq!(assets.len(), 5);
     let a = assets[0].clone();
     let b = assets[1].clone();
@@ -582,6 +491,15 @@ fn snapshot_batching_preserves_search_facets_content_rights_and_preview_states()
         value_map(field(&filtered_facets, "tags")).get("shared"),
         Some(&1)
     );
+    SnapshotSeed { a, b, doc, c1, c2 }
+}
+
+#[test]
+fn snapshot_batching_preserves_search_facets_content_rights_and_preview_states() {
+    let workspace = make_workspace();
+    let (mut proc, mut admin) = start_core(&workspace.library, &workspace.runtime, &workspace.log);
+    let SnapshotSeed { a, b, doc, c1, c2 } =
+        snapshot_seed_and_verify_batched_reads(&mut admin, &workspace);
 
     // Batched preview states while derived processing is paused: ready previews
     // stay Ready, missing ones become Pending, then return to Missing.

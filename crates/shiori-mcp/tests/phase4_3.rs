@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{Fixture, McpClient, clear_mcp_env, issue_session, sibling_bin};
+use common::{Fixture, McpClient, clear_mcp_env, issue_session, sibling_bin, tool_names};
 use serde_json::{Value, json};
 use shiori_api::{
     AccessCollectionScope, AccessEffect, AccessFieldScope, AccessResourceScope,
@@ -61,17 +61,6 @@ fn assert_error(response: &Value, code: ErrorCode) -> Value {
         "unexpected error: {error}"
     );
     error
-}
-
-fn tool_names(client: &mut McpClient) -> Vec<String> {
-    let listed = client.request("tools/list", json!({}));
-    assert!(listed["error"].is_null(), "tools/list failed: {listed}");
-    listed["result"]["tools"]
-        .as_array()
-        .expect("tools")
-        .iter()
-        .map(|tool| tool["name"].as_str().expect("tool name").to_string())
-        .collect()
 }
 
 fn rights_update(known: bool, value: Option<&str>) -> RightsFieldUpdate {

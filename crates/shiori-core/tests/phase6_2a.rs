@@ -1,140 +1,16 @@
 //! Phase 6.2A Core integration tests: tenant ownership and loopback TCP
 //! listeners (descriptors, authentication, limits, concurrency, shutdown).
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use shiori_api::*;
-
-fn core_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori-core"))
-}
-
-struct CoreProc {
-    child: Child,
-    runtime: PathBuf,
-    log: PathBuf,
-    finished: bool,
-}
-
-impl CoreProc {
-    fn spawn(
-        library: &Path,
-        runtime: &Path,
-        log: &Path,
-        extra_args: &[&str],
-        envs: &[(&str, &str)],
-    ) -> Self {
-        let file = File::create(log).expect("create core log");
-        let err_file = file.try_clone().expect("clone log file");
-        let mut command = Command::new(core_bin());
-        command
-            .arg("--library")
-            .arg(library)
-            .arg("--runtime-dir")
-            .arg(runtime);
-        for arg in extra_args {
-            command.arg(arg);
-        }
-        for (key, value) in envs {
-            command.env(key, value);
-        }
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(err_file))
-            .spawn()
-            .expect("spawn shiori-core");
-        Self {
-            child,
-            runtime: runtime.to_path_buf(),
-            log: log.to_path_buf(),
-            finished: false,
-        }
-    }
-
-    fn start(library: &Path, runtime: &Path, log: &Path, extra_args: &[&str]) -> (Self, ApiClient) {
-        let mut proc = Self::spawn(library, runtime, log, extra_args, &[]);
-        let client = proc.wait_ready();
-        (proc, client)
-    }
-
-    fn wait_ready(&mut self) -> ApiClient {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                self.finished = true;
-                panic!("core exited early ({status}); log: {}", read_log(&self.log));
-            }
-            if let Ok(mut client) = ApiClient::connect_admin(&self.runtime)
-                && client.admin_server_info().is_ok()
-            {
-                return client;
-            }
-            if Instant::now() >= deadline {
-                panic!(
-                    "core did not become ready in time; log: {}",
-                    read_log(&self.log)
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn wait_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                self.finished = true;
-                return Some(status);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn stop(&mut self) {
-        if self.finished {
-            return;
-        }
-        if let Ok(mut client) = ApiClient::connect_admin(&self.runtime) {
-            let _ = client.admin_shutdown();
-        }
-        if self.wait_exit(Duration::from_secs(5)).is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            self.finished = true;
-        }
-    }
-}
-
-impl Drop for CoreProc {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
-fn read_log(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_default()
-}
-
-fn expect_api_error<T: std::fmt::Debug>(result: Result<T, ClientError>) -> ApiError {
-    match result {
-        Ok(value) => panic!("expected API error, got {value:?}"),
-        Err(ClientError::Api(error)) => error,
-        Err(other) => panic!("expected API error, got {other:?}"),
-    }
-}
+use shiori_testkit::assert::expect_api_error;
+use shiori_testkit::process::{CoreServer, read_log};
 
 fn read_descriptor(runtime: &Path, name: &str) -> String {
     let contents = fs::read_to_string(runtime.join(name)).expect("read descriptor");
@@ -156,7 +32,13 @@ fn tenant_get_set_validation_idempotency_audit_and_backup_restore() {
     let library = tmp.path().join("library");
     let runtime = tmp.path().join("runtime");
     let log = tmp.path().join("core.log");
-    let (mut core, mut admin) = CoreProc::start(&library, &runtime, &log, &[]);
+    let (mut core, mut admin) = CoreServer::start(
+        &shiori_testkit::shiori_core_bin!(),
+        &library,
+        &runtime,
+        &log,
+        &[],
+    );
 
     // No TCP descriptor when listeners are not requested.
     assert!(!runtime.join("data.tcp").exists());
@@ -392,8 +274,13 @@ fn tenant_get_set_validation_idempotency_audit_and_backup_restore() {
     core.stop();
     let restored_runtime = tmp.path().join("restored-runtime");
     let restored_log = tmp.path().join("restored-core.log");
-    let (mut restored_core, mut restored_admin) =
-        CoreProc::start(&restored, &restored_runtime, &restored_log, &[]);
+    let (mut restored_core, mut restored_admin) = CoreServer::start(
+        &shiori_testkit::shiori_core_bin!(),
+        &restored,
+        &restored_runtime,
+        &restored_log,
+        &[],
+    );
     let restored_info = restored_admin
         .admin_server_info()
         .expect("restored server info");
@@ -431,7 +318,8 @@ fn tcp_listeners_authentication_limits_concurrency_and_shutdown() {
     let library = tmp.path().join("library");
     let runtime = tmp.path().join("runtime");
     let log = tmp.path().join("core.log");
-    let (mut core, mut uds_admin) = CoreProc::start(
+    let (mut core, mut uds_admin) = CoreServer::start_with_args(
+        &shiori_testkit::shiori_core_bin!(),
         &library,
         &runtime,
         &log,
@@ -441,6 +329,7 @@ fn tcp_listeners_authentication_limits_concurrency_and_shutdown() {
             "--admin-listen",
             "127.0.0.1:0",
         ],
+        &[],
     );
     let uds_info = uds_admin.admin_server_info().expect("uds info");
     let admin_addr = read_descriptor(&runtime, "admin.tcp");
@@ -590,7 +479,9 @@ fn tcp_listeners_authentication_limits_concurrency_and_shutdown() {
     // Admin TCP shutdown stops the process and cleans runtime descriptors.
     let shutdown = tcp_admin.admin_shutdown().expect("tcp shutdown");
     assert!(shutdown.shutting_down);
-    let status = core.wait_exit(Duration::from_secs(5)).expect("core exit");
+    let status = core
+        .wait_exit(shiori_testkit::wait::scaled(Duration::from_secs(5)))
+        .expect("core exit");
     assert!(status.success(), "{status}");
     drop(uds_admin);
     for channel in [Channel::Data, Channel::Admin] {
@@ -617,7 +508,13 @@ fn tenant_ensure_is_atomic_idempotent_and_rejects_rebind() {
     let library = tmp.path().join("library");
     let runtime = tmp.path().join("runtime");
     let log = tmp.path().join("core.log");
-    let (mut core, mut admin) = CoreProc::start(&library, &runtime, &log, &[]);
+    let (mut core, mut admin) = CoreServer::start(
+        &shiori_testkit::shiori_core_bin!(),
+        &library,
+        &runtime,
+        &log,
+        &[],
+    );
 
     let first = admin
         .admin_tenant_ensure(
@@ -699,8 +596,13 @@ fn tenant_ensure_is_atomic_idempotent_and_rejects_rebind() {
     let race_library = tmp.path().join("race-library");
     let race_runtime = tmp.path().join("race-runtime");
     let race_log = tmp.path().join("race.log");
-    let (mut race_core, _race_admin) =
-        CoreProc::start(&race_library, &race_runtime, &race_log, &[]);
+    let (mut race_core, _race_admin) = CoreServer::start(
+        &shiori_testkit::shiori_core_bin!(),
+        &race_library,
+        &race_runtime,
+        &race_log,
+        &[],
+    );
     let race_token = fs::read_to_string(race_runtime.join("admin.token"))
         .expect("race admin token")
         .trim()
@@ -771,7 +673,8 @@ fn tcp_connection_limit_idle_timeout_and_draining_shutdown() {
     let library = tmp.path().join("library");
     let runtime = tmp.path().join("runtime");
     let log = tmp.path().join("core.log");
-    let mut core = CoreProc::spawn(
+    let mut core = CoreServer::spawn_with_args(
+        &shiori_testkit::shiori_core_bin!(),
         &library,
         &runtime,
         &log,
@@ -828,10 +731,12 @@ fn tcp_connection_limit_idle_timeout_and_draining_shutdown() {
         ApiClient::connect_admin_tcp(&admin_addr, admin_token).expect("shutdown admin tcp");
     let shutdown = shutdown_admin.admin_shutdown().expect("shutdown");
     assert!(shutdown.shutting_down);
-    let status = core.wait_exit(Duration::from_secs(4)).expect("core exit");
+    let status = core
+        .wait_exit(shiori_testkit::wait::scaled(Duration::from_secs(4)))
+        .expect("core exit");
     assert!(status.success(), "{status}");
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < shiori_testkit::wait::scaled(Duration::from_secs(3)),
         "shutdown took too long: {:?}",
         started.elapsed()
     );
@@ -847,7 +752,8 @@ fn non_loopback_bind_requires_explicit_env_opt_in() {
     let library = tmp.path().join("library");
     let runtime = tmp.path().join("runtime");
     let log = tmp.path().join("core.log");
-    let mut proc = CoreProc::spawn(
+    let mut proc = CoreServer::spawn_with_args(
+        &shiori_testkit::shiori_core_bin!(),
         &library,
         &runtime,
         &log,
@@ -855,7 +761,7 @@ fn non_loopback_bind_requires_explicit_env_opt_in() {
         &[],
     );
     let status = proc
-        .wait_exit(Duration::from_secs(5))
+        .wait_exit(shiori_testkit::wait::scaled(Duration::from_secs(5)))
         .expect("refused exit");
     assert_eq!(status.code(), Some(5), "unexpected status {status}");
     let log_text = read_log(&log);
@@ -867,7 +773,8 @@ fn non_loopback_bind_requires_explicit_env_opt_in() {
 
     let runtime_allowed = tmp.path().join("runtime-allowed");
     let log_allowed = tmp.path().join("core-allowed.log");
-    let mut allowed = CoreProc::spawn(
+    let mut allowed = CoreServer::spawn_with_args(
+        &shiori_testkit::shiori_core_bin!(),
         &library,
         &runtime_allowed,
         &log_allowed,

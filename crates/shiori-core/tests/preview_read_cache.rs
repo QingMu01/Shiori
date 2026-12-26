@@ -1,127 +1,42 @@
 //! Preview cache read path: one SHA-256 per read, unchanged cache hits skip
 //! rewriting the derived index, and stale digests are still repaired.
 
-use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use rusqlite::{Connection, params};
 use shiori_api::{
-    AddImportRootParams, ApiClient, ClientError, ErrorCode, GetJobParams, ImportCommitParams,
-    ImportManifest, ImportPlanParams, JobResult, JobStatus, PreviewBackground, PreviewKind,
-    PreviewReadParams, PreviewsGetParams,
+    AddImportRootParams, ApiClient, ErrorCode, ImportCommitParams, ImportManifest,
+    ImportPlanParams, JobResult, JobStatus, PreviewBackground, PreviewKind, PreviewReadParams,
+    PreviewsGetParams,
 };
 use shiori_core::process::auth::sha256_hex;
 use shiori_core::samples::{self, SampleCode};
+use shiori_testkit::assert::expect_api_error;
+use shiori_testkit::process::CoreServer;
 use tempfile::TempDir;
 
-fn core_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori-core"))
-}
-
-struct CoreProc {
-    child: Child,
-    runtime: PathBuf,
-    log: PathBuf,
-    finished: bool,
-}
-
-impl CoreProc {
-    fn start_env(
-        library: &Path,
-        runtime: &Path,
-        log: &Path,
-        envs: &[(&str, &str)],
-    ) -> (Self, ApiClient) {
-        let file = File::create(log).expect("create core log");
-        let err_file = file.try_clone().expect("clone log file");
-        let mut command = Command::new(core_bin());
-        command
-            .arg("--library")
-            .arg(library)
-            .arg("--runtime-dir")
-            .arg(runtime)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(err_file));
-        for (key, value) in envs {
-            command.env(key, value);
-        }
-        let mut proc = Self {
-            child: command.spawn().expect("spawn shiori-core"),
-            runtime: runtime.to_path_buf(),
-            log: log.to_path_buf(),
-            finished: false,
-        };
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            if let Some(status) = proc.child.try_wait().expect("try_wait") {
-                proc.finished = true;
-                panic!(
-                    "core exited early ({status}); log: {}",
-                    fs::read_to_string(&proc.log).unwrap_or_default()
-                );
-            }
-            if let Ok(mut client) = ApiClient::connect_admin(&proc.runtime)
-                && client.admin_server_info().is_ok()
-            {
-                return (proc, client);
-            }
-            if Instant::now() >= deadline {
-                panic!(
-                    "core did not become ready; log: {}",
-                    fs::read_to_string(&proc.log).unwrap_or_default()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn stop(mut self) {
-        if let Ok(mut client) = ApiClient::connect_admin(&self.runtime) {
-            let _ = client.admin_shutdown();
-        }
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            if self.child.try_wait().expect("try_wait").is_some() {
-                self.finished = true;
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                self.finished = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for CoreProc {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
-fn expect_api_error<T: std::fmt::Debug>(result: Result<T, ClientError>) -> shiori_api::ApiError {
-    match result {
-        Ok(value) => panic!("expected API error, got {value:?}"),
-        Err(ClientError::Api(error)) => error,
-        Err(other) => panic!("expected API error, got {other:?}"),
-    }
+fn start_core_env(
+    library: &Path,
+    runtime: &Path,
+    log: &Path,
+    envs: &[(&str, &str)],
+) -> (CoreServer, ApiClient) {
+    CoreServer::start(
+        &shiori_testkit::shiori_core_bin!(),
+        library,
+        runtime,
+        log,
+        envs,
+    )
 }
 
 struct Workspace {
     _tmp: TempDir,
     library: PathBuf,
     samples_root: PathBuf,
-    proc: Option<CoreProc>,
+    proc: Option<CoreServer>,
     admin: ApiClient,
 }
 
@@ -133,7 +48,7 @@ impl Workspace {
         let log = tmp.path().join("core.log");
         let samples_root = tmp.path().join("samples");
         samples::write_sample_tree(&samples_root).expect("write samples");
-        let (proc, admin) = CoreProc::start_env(
+        let (proc, admin) = start_core_env(
             &library,
             &runtime,
             &log,
@@ -194,20 +109,7 @@ impl Workspace {
                 None,
             )
             .expect("commit import");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let job = loop {
-            let job = self
-                .admin
-                .jobs_get(&GetJobParams {
-                    job_id: commit.job_id.clone(),
-                })
-                .expect("jobs.get");
-            if job.status.is_terminal() {
-                break job;
-            }
-            assert!(Instant::now() < deadline, "job timeout: {job:?}");
-            std::thread::sleep(Duration::from_millis(25));
-        };
+        let job = shiori_testkit::wait::wait_job_terminal(&mut self.admin, &commit.job_id);
         assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
         match job.result.expect("job result") {
             JobResult::ImportCommit(result) => {
@@ -250,7 +152,7 @@ impl Workspace {
     }
 
     fn stop(&mut self) {
-        if let Some(proc) = self.proc.take() {
+        if let Some(mut proc) = self.proc.take() {
             proc.stop();
         }
     }
@@ -258,7 +160,7 @@ impl Workspace {
 
 impl Drop for Workspace {
     fn drop(&mut self) {
-        if let Some(proc) = self.proc.take() {
+        if let Some(mut proc) = self.proc.take() {
             proc.stop();
         }
     }

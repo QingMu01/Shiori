@@ -1,344 +1,106 @@
 #![allow(dead_code)]
 
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use shiori_api::{
     AddImportRootParams, AnalysisBatchParams, AnalysisPolicy, AnalysisProviderDeployment,
-    AnalysisProviderKind, AnalysisTrigger, ApiClient, CapabilityTier, FrameOrder,
-    FrameStructureMode, FrameStructureSpec, GetJobParams, GridSpec, ImportCommitItemResult,
-    ImportCommitParams, ImportManifest, ImportManifestItem, ImportPlanParams, IssueSessionParams,
-    IssueSessionResult, JobResult, JobStatus, JobView, MetadataFields, PrincipalKind, PrincipalRef,
-    SearchFilters, SearchParams, SequenceSpec, SetAnalysisProviderParams,
-    SetAnalysisSettingsParams, TaskKind,
+    AnalysisProviderKind, AnalysisTrigger, ApiClient, CapabilityTier, ImportCommitItemResult,
+    ImportCommitParams, ImportManifest, ImportPlanParams, IssueSessionParams, IssueSessionResult,
+    JobResult, JobStatus, JobView, PrincipalKind, PrincipalRef, SearchFilters, SearchParams,
+    SetAnalysisProviderParams, SetAnalysisSettingsParams, TaskKind,
 };
+pub use shiori_testkit::process::CoreServer;
 use tempfile::TempDir;
 
-pub fn bin_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori-mcp"))
-        .parent()
-        .expect("binary dir")
-        .to_path_buf()
-}
+#[path = "../support/fixtures.rs"]
+mod fixtures;
+#[path = "../support/visual_stub.rs"]
+mod visual_stub;
+
+#[allow(unused_imports)]
+pub use fixtures::*;
+#[allow(unused_imports)]
+pub use visual_stub::*;
 
 pub fn sibling_bin(name: &str) -> PathBuf {
-    let executable = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
-    };
-    let path = bin_dir().join(executable);
-    assert!(
-        path.is_file(),
-        "sibling binary {} not found; run cargo test --workspace",
-        path.display()
-    );
-    path
+    shiori_testkit::bins::sibling_bin(&shiori_testkit::shiori_mcp_bin!(), name)
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+pub fn spawn_core(library: &Path, runtime: &Path, log: &Path, envs: &[(&str, &str)]) -> CoreServer {
+    let core_bin = shiori_testkit::bins::sibling_core_bin(&shiori_testkit::shiori_mcp_bin!());
+    CoreServer::spawn(&core_bin, library, runtime, log, envs)
 }
 
-fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut output = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut output, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().expect("png header");
-        writer.write_image_data(rgba).expect("png data");
-    }
-    output
-}
-
-fn atlas_png() -> Vec<u8> {
-    let mut rgba = vec![0u8; (256 * 128 * 4) as usize];
-    for slot in 0..7u32 {
-        let column = slot % 4;
-        let row = slot / 4;
-        for y in 0..64u32 {
-            for x in 0..64u32 {
-                if (x + y + slot) % 5 == 0 {
-                    continue;
-                }
-                let px = (column * 64 + x) as usize;
-                let py = (row * 64 + y) as usize;
-                let index = (py * 256 + px) * 4;
-                let level = 160 + ((slot * 11 + x + y) % 90) as u8;
-                rgba[index] = level;
-                rgba[index + 1] = level;
-                rgba[index + 2] = level;
-                rgba[index + 3] = 255;
-            }
-        }
-    }
-    encode_png(256, 128, &rgba)
-}
-
-fn static_png() -> Vec<u8> {
-    let mut rgba = vec![0u8; (64 * 64 * 4) as usize];
-    for y in 0..64u32 {
-        for x in 0..64u32 {
-            let index = ((y * 64 + x) * 4) as usize;
-            let level = 100 + ((x * 3 + y * 5) % 140) as u8;
-            rgba[index] = level;
-            rgba[index + 1] = level;
-            rgba[index + 2] = level;
-            rgba[index + 3] = 255;
-        }
-    }
-    encode_png(64, 64, &rgba)
-}
-
-pub struct SampleSet {
-    pub root: PathBuf,
-    pub atlas_sha256: String,
-    pub atlas_len: usize,
-    pub d_sha256: String,
-    pub d_len: usize,
-    pub manifest: ImportManifest,
-    pub manifest_path: PathBuf,
-}
-
-fn sample_metadata(static_image: bool) -> MetadataFields {
-    MetadataFields {
-        title: Some("向上爆发".to_string()),
-        summary: Some(if static_image {
-            "向上爆发静态图".to_string()
-        } else {
-            "灰白能量从下向上展开的序列".to_string()
-        }),
-        description: Some("向上爆发系列，灰白能量从底部向上展开。".to_string()),
-        tags: vec![
-            "向上爆发".to_string(),
-            "灰白".to_string(),
-            "爆发".to_string(),
-        ],
-        ..MetadataFields::default()
-    }
-}
-
-fn grid_structure(frames: usize, loop_play: bool) -> FrameStructureSpec {
-    FrameStructureSpec {
-        mode: FrameStructureMode::Grid,
-        grid: Some(GridSpec {
-            columns: 4,
-            rows: 2,
-            origin: [0, 0],
-            cell: [64, 64],
-            gap: [0, 0],
-            order: FrameOrder::RowMajor,
-        }),
-        empty_keys: Some(vec!["f07".to_string()]),
-        frames: None,
-        sequences: Some(vec![SequenceSpec {
-            name: "default".to_string(),
-            frames: (0..frames).map(|index| format!("f{index:02}")).collect(),
-            fps: Some(12.0),
-            frame_durations_ms: None,
-            loop_play,
-            pivot: None,
-        }]),
-    }
-}
-
-pub fn write_samples(root: &Path) -> SampleSet {
-    let atlas = atlas_png();
-    let static_image = static_png();
-    let atlas_sha256 = sha256_hex(&atlas);
-    let d_sha256 = sha256_hex(&static_image);
-    for (code, bytes) in [
-        ("a", &atlas),
-        ("b", &atlas),
-        ("c", &atlas),
-        ("d", &static_image),
-    ] {
-        let dir = root.join(code);
-        fs::create_dir_all(&dir).expect("sample dir");
-        fs::write(dir.join("upward_burst.png"), bytes).expect("sample write");
-    }
-    let single = FrameStructureSpec {
-        mode: FrameStructureMode::Single,
-        grid: None,
-        empty_keys: None,
-        sequences: None,
-        frames: None,
-    };
-    let items = vec![
-        ImportManifestItem {
-            source: "a/upward_burst.png".to_string(),
-            metadata: Some(sample_metadata(false)),
-            frame_structure: Some(grid_structure(7, false)),
-            files: None,
-            placement: None,
-        },
-        ImportManifestItem {
-            source: "b/upward_burst.png".to_string(),
-            metadata: Some(sample_metadata(false)),
-            frame_structure: Some(grid_structure(8, false)),
-            files: None,
-            placement: None,
-        },
-        ImportManifestItem {
-            source: "c/upward_burst.png".to_string(),
-            metadata: Some(sample_metadata(false)),
-            frame_structure: Some(grid_structure(7, true)),
-            files: None,
-            placement: None,
-        },
-        ImportManifestItem {
-            source: "d/upward_burst.png".to_string(),
-            metadata: Some(sample_metadata(true)),
-            frame_structure: Some(single),
-            files: None,
-            placement: None,
-        },
-    ];
-    let manifest = ImportManifest { items };
-    let manifest_path = root.parent().unwrap().join("manifest.json");
-    fs::write(
-        &manifest_path,
-        serde_json::to_vec(&manifest).expect("manifest json"),
-    )
-    .expect("manifest write");
-    SampleSet {
-        root: root.to_path_buf(),
-        atlas_sha256,
-        atlas_len: atlas.len(),
-        d_sha256,
-        d_len: static_image.len(),
-        manifest,
-        manifest_path,
-    }
-}
-
-pub struct CoreProc {
-    pub child: Child,
-    pub runtime: PathBuf,
-    pub log: PathBuf,
-    finished: bool,
-}
-
-impl CoreProc {
-    pub fn spawn(library: &Path, runtime: &Path, log: &Path, envs: &[(&str, &str)]) -> Self {
-        if let Some(parent) = log.parent() {
-            fs::create_dir_all(parent).expect("log parent");
-        }
-        let file = File::create(log).expect("create core log");
-        let err_file = file.try_clone().expect("clone log file");
-        let mut command = Command::new(sibling_bin("shiori-core"));
-        command
-            .arg("--library")
-            .arg(library)
-            .arg("--runtime-dir")
-            .arg(runtime)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(err_file));
-        for (key, value) in envs {
-            command.env(key, value);
-        }
-        Self {
-            child: command.spawn().expect("spawn shiori-core"),
-            runtime: runtime.to_path_buf(),
-            log: log.to_path_buf(),
-            finished: false,
-        }
-    }
-
-    pub fn start(library: &Path, runtime: &Path, log: &Path) -> (Self, ApiClient) {
-        Self::start_with_env(library, runtime, log, &[])
-    }
-
-    pub fn start_with_env(
-        library: &Path,
-        runtime: &Path,
-        log: &Path,
-        envs: &[(&str, &str)],
-    ) -> (Self, ApiClient) {
-        let mut proc = Self::spawn(library, runtime, log, envs);
-        let admin = proc.wait_ready();
-        (proc, admin)
-    }
-
-    pub fn wait_ready(&mut self) -> ApiClient {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                self.finished = true;
-                panic!(
-                    "core exited early ({status}); log: {}",
-                    fs::read_to_string(&self.log).unwrap_or_default()
-                );
-            }
-            if let Ok(mut client) = ApiClient::connect_admin(&self.runtime)
-                && client.admin_server_info().is_ok()
-            {
-                return client;
-            }
-            if Instant::now() >= deadline {
-                panic!("core did not become ready in time");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    pub fn stop(mut self) {
-        if let Ok(mut client) = ApiClient::connect_admin(&self.runtime) {
-            let _ = client.admin_shutdown();
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if self.child.try_wait().expect("try_wait").is_some() {
-                self.finished = true;
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                self.finished = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for CoreProc {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
+pub fn start_core(
+    library: &Path,
+    runtime: &Path,
+    log: &Path,
+    envs: &[(&str, &str)],
+) -> (CoreServer, ApiClient) {
+    let core_bin = shiori_testkit::bins::sibling_core_bin(&shiori_testkit::shiori_mcp_bin!());
+    CoreServer::start(&core_bin, library, runtime, log, envs)
 }
 
 pub fn wait_job(client: &mut ApiClient, job_id: &str) -> shiori_api::JobView {
+    shiori_testkit::wait::wait_job_terminal(client, job_id)
+}
+
+pub fn decode_base64(text: &str) -> Vec<u8> {
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .expect("base64 decode")
+}
+
+pub fn tool_names(client: &mut McpClient) -> Vec<String> {
+    let listed = client.request("tools/list", json!({}));
+    assert!(listed["error"].is_null(), "tools/list failed: {listed}");
+    listed["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name").to_string())
+        .collect()
+}
+
+pub fn tool_text(response: &Value) -> String {
+    let result = if response.get("result").is_some() {
+        &response["result"]
+    } else {
+        response
+    };
+    result["content"]
+        .as_array()
+        .expect("content blocks")
+        .iter()
+        .filter(|block| block["type"] == json!("text"))
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Polls an MCP tool job through `get_job` and returns the final tool result.
+pub fn wait_mcp_job(client: &mut McpClient, job_id: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let job = client
-            .jobs_get(&GetJobParams {
-                job_id: job_id.to_string(),
-            })
-            .expect("jobs.get");
-        if job.status.is_terminal() {
-            return job;
+        let response = client.tools_call("get_job", json!({ "job_id": job_id }));
+        let result = &response["result"];
+        assert_eq!(
+            result["isError"],
+            json!(false),
+            "tool returned error: {result}"
+        );
+        let job = result["structuredContent"].clone();
+        let status = job["status"].as_str().unwrap_or("");
+        if matches!(status, "succeeded" | "partial" | "failed" | "cancelled") {
+            return result.clone();
         }
-        assert!(Instant::now() < deadline, "job did not finish: {job:?}");
+        assert!(Instant::now() < deadline, "job did not finish: {job}");
         std::thread::sleep(Duration::from_millis(30));
     }
 }
@@ -423,7 +185,7 @@ pub struct Fixture {
     pub runtime: PathBuf,
     pub log: PathBuf,
     pub samples: SampleSet,
-    pub proc: CoreProc,
+    pub proc: CoreServer,
     pub admin: ApiClient,
     pub a: AssetRef,
     pub b: AssetRef,
@@ -470,7 +232,7 @@ impl Fixture {
         let log = tmp.path().join("core.log");
         let samples_root = tmp.path().join("samples");
         let samples = write_samples(&samples_root);
-        let (proc, mut admin) = CoreProc::start_with_env(&library, &runtime, &log, envs);
+        let (proc, mut admin) = start_core(&library, &runtime, &log, envs);
         let root_id = add_root(&mut admin, &samples_root);
         let (import_job_id, items) =
             commit_manifest(&mut admin, &root_id, samples.manifest.clone());
@@ -501,7 +263,13 @@ impl Fixture {
         }
     }
 
-    pub fn stop(self) {
+    pub fn stop(mut self) {
+        self.proc.stop();
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
         self.proc.stop();
     }
 }
@@ -513,21 +281,7 @@ pub struct McpClient {
     next_id: u64,
 }
 
-pub fn clear_mcp_env(command: &mut Command) {
-    for key in [
-        "SHIORI_LIBRARY_DIR",
-        "SHIORI_RUNTIME_DIR",
-        "SHIORI_SESSION_TOKEN",
-        "SHIORI_CORE_BIN",
-        "SHIORI_PRINCIPAL_KIND",
-        "SHIORI_PRINCIPAL_ID",
-        "SHIORI_PRINCIPAL_DISPLAY_NAME",
-        "SHIORI_ADAPTER",
-        "SHIORI_CLIENT_NAME",
-    ] {
-        command.env_remove(key);
-    }
-}
+pub use shiori_testkit::env::clear_shiori_env as clear_mcp_env;
 
 impl McpClient {
     pub fn start(runtime: &Path, token: &str) -> Self {
@@ -785,219 +539,6 @@ pub fn insert_job_row(
     )
     .expect("insert job history");
     tx.commit().expect("commit job insert");
-}
-
-pub struct VisualStub {
-    pub endpoint: String,
-    pub calls: Arc<Mutex<Vec<Value>>>,
-    stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl VisualStub {
-    pub fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
-        let addr = listener.local_addr().expect("stub addr");
-        listener.set_nonblocking(true).expect("nonblocking");
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let server_calls = Arc::clone(&calls);
-        let server_stop = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
-            while !server_stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let calls = Arc::clone(&server_calls);
-                        std::thread::spawn(move || handle_visual_stub_connection(stream, &calls));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            endpoint: format!("http://{addr}"),
-            calls,
-            stop,
-            handle: Some(handle),
-        }
-    }
-
-    pub fn calls_with_task(&self, task: &str) -> usize {
-        self.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|call| call.get("task_kind").and_then(Value::as_str) == Some(task))
-            .count()
-    }
-}
-
-impl Drop for VisualStub {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn handle_visual_stub_connection(mut stream: TcpStream, calls: &Arc<Mutex<Vec<Value>>>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let mut header_end = None;
-    let mut content_length = 0usize;
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => {
-                raw.extend_from_slice(&chunk[..read]);
-                if header_end.is_none()
-                    && let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n")
-                {
-                    let end = pos + 4;
-                    header_end = Some(end);
-                    let text = String::from_utf8_lossy(&raw[..pos]);
-                    for line in text.lines().skip(1) {
-                        if let Some((name, value)) = line.split_once(':')
-                            && name.trim().eq_ignore_ascii_case("content-length")
-                        {
-                            content_length = value.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                if let Some(end) = header_end
-                    && raw.len() >= end + content_length
-                {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    let Some(end) = header_end else {
-        return;
-    };
-    let body = &raw[end..(end + content_length).min(raw.len())];
-    let Ok(request) = serde_json::from_slice::<Value>(body) else {
-        return;
-    };
-    calls.lock().unwrap().push(request.clone());
-    let task_kind = request
-        .get("task_kind")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let (status, response) = if task_kind == "visual_embedding" {
-        let image = request["input"]["image_base64"]
-            .as_str()
-            .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
-            .unwrap_or_default();
-        let embedding: Vec<Value> = visual_vector_from_png(&image)
-            .into_iter()
-            .map(|value| json!((value * 1000.0).round() / 1000.0))
-            .collect();
-        (200, json!({ "embedding": embedding }))
-    } else {
-        (400, json!({ "error": "unsupported task" }))
-    };
-    let body_bytes = serde_json::to_vec(&response).unwrap_or_default();
-    let head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        if (200..300).contains(&status) {
-            "OK"
-        } else {
-            "Error"
-        },
-        body_bytes.len()
-    );
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(&body_bytes);
-    let _ = stream.flush();
-}
-
-fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let mut reader = decoder.read_info().ok()?;
-    let mut buffer = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buffer).ok()?;
-    let raw = &buffer[..info.buffer_size()];
-    let pixels = (info.width as usize) * (info.height as usize);
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => raw[..pixels * 4].to_vec(),
-        png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity(pixels * 4);
-            for pixel in raw[..pixels * 3].as_chunks::<3>().0 {
-                out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-            }
-            out
-        }
-        _ => return None,
-    };
-    Some((info.width, info.height, rgba))
-}
-
-fn visual_vector_from_png(bytes: &[u8]) -> Vec<f32> {
-    let Some((width, height, rgba)) = decode_png_rgba(bytes) else {
-        return vec![0.0f32; 8];
-    };
-    let total = (width as usize * height as usize).max(1) as f64;
-    let mut visible = 0usize;
-    let mut gray_white = 0usize;
-    let mut warm = 0usize;
-    let mut cool = 0usize;
-    let mut dark = 0usize;
-    let mut y_sum = 0.0f64;
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let index = (y * width as usize + x) * 4;
-            let (r, g, b, a) = (
-                rgba[index],
-                rgba[index + 1],
-                rgba[index + 2],
-                rgba[index + 3],
-            );
-            if a == 0 {
-                continue;
-            }
-            visible += 1;
-            y_sum += (y as f64) / height as f64;
-            let max = r.max(g).max(b);
-            let min = r.min(g).min(b);
-            let sat = max.saturating_sub(min);
-            if sat < 32 {
-                if max >= 96 {
-                    gray_white += 1;
-                } else {
-                    dark += 1;
-                }
-            } else if r >= g && r >= b {
-                warm += 1;
-            } else {
-                cool += 1;
-            }
-        }
-    }
-    let visible_f = visible.max(1) as f64;
-    let centroid_y = if visible > 0 { y_sum / visible_f } else { 0.5 };
-    let coverage = visible as f64 / total;
-    vec![
-        (gray_white as f64 / visible_f) * 2.0,
-        (warm as f64 / visible_f) * 2.0,
-        (cool as f64 / visible_f) * 2.0,
-        (dark as f64 / visible_f) * 2.0,
-        1.5 * (1.0 - centroid_y),
-        1.5 * centroid_y,
-        coverage,
-        1.0 - coverage,
-    ]
-    .into_iter()
-    .map(|value| value as f32)
-    .collect()
 }
 
 pub fn configure_visual_provider(admin: &mut ApiClient, endpoint: &str) {

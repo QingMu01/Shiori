@@ -1,57 +1,33 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use serde_json::{Value, json};
 use shiori_api::*;
+use shiori_testkit::assert::parse_json_output as parse_json;
+use shiori_testkit::cli::{CliRunner, for_shiori_bin};
 
+use shiori_testkit::wait::wait_job_terminal as wait_job;
 const TINY_PNG_HEX: &str = "89504e470d0a1a0a0000000d4948445200000004000000040806000000a9f19e7e0000001249444154789c63389162f41f1933902e0000029725d16361c04b0000000049454e44ae426082";
 const TEST_CLOCK: &str = "2026-12-23T12:00:00Z";
 
-fn shiori_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori"))
+fn cli_runner(envs: &[(&str, &str)]) -> CliRunner {
+    let mut runner = for_shiori_bin(shiori_testkit::shiori_cli_bin!());
+    for (key, value) in envs {
+        runner = runner.env(*key, *value);
+    }
+    runner
 }
 
-fn core_bin() -> PathBuf {
-    let shiori = shiori_bin();
-    let parent = shiori.parent().expect("shiori binary parent");
-    let candidate = parent.join(if cfg!(windows) {
-        "shiori-core.exe"
-    } else {
-        "shiori-core"
-    });
-    assert!(
-        candidate.is_file(),
-        "shiori-core not found at {}",
-        candidate.display()
-    );
-    candidate
+fn run_shiori_with_env(runtime: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let runtime = runtime.to_string_lossy();
+    let mut full: Vec<&str> = vec!["--runtime-dir", runtime.as_ref()];
+    full.extend_from_slice(args);
+    cli_runner(envs).run(&full)
 }
 
 fn run_shiori(runtime: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(shiori_bin());
-    command
-        .arg("--runtime-dir")
-        .arg(runtime)
-        .args(args)
-        .env("SHIORI_CORE_BIN", core_bin());
-    command.output().expect("run shiori")
-}
-
-fn parse_json(output: &Output) -> Value {
-    assert!(
-        output.status.success(),
-        "command failed: status={} stdout={} stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "invalid JSON output ({error}): {}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
+    run_shiori_with_env(runtime, args, &[])
 }
 
 fn run_json(runtime: &Path, args: &[&str]) -> Value {
@@ -86,15 +62,14 @@ fn start_core(tmp: &Path) -> (PathBuf, PathBuf, CoreGuard) {
     let library = tmp.join("library");
     let runtime = tmp.join("runtime");
     let library_str = library.to_string_lossy().into_owned();
-    let mut command = Command::new(shiori_bin());
-    command
-        .arg("--runtime-dir")
-        .arg(&runtime)
-        .args(["core", "start", "--library", &library_str, "--json"])
-        .env("SHIORI_CORE_BIN", core_bin())
-        .env("SHIORI_ALLOW_TEST_FAULTS", "1")
-        .env("SHIORI_TEST_CLOCK_RFC3339", TEST_CLOCK);
-    let output = command.output().expect("run shiori");
+    let output = run_shiori_with_env(
+        &runtime,
+        &["core", "start", "--library", &library_str, "--json"],
+        &[
+            ("SHIORI_ALLOW_TEST_FAULTS", "1"),
+            ("SHIORI_TEST_CLOCK_RFC3339", TEST_CLOCK),
+        ],
+    );
     let started = parse_json(&output);
     assert_eq!(started["started"], json!(true));
     let guard = CoreGuard {
@@ -108,22 +83,6 @@ fn decode_hex(hex: &str) -> Vec<u8> {
         .step_by(2)
         .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("hex"))
         .collect()
-}
-
-fn wait_job(admin: &mut ApiClient, job_id: &str) -> JobView {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        let job = admin
-            .jobs_get(&GetJobParams {
-                job_id: job_id.to_string(),
-            })
-            .expect("jobs.get");
-        if job.status.is_terminal() {
-            return job;
-        }
-        assert!(std::time::Instant::now() < deadline, "job timeout: {job:?}");
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
 }
 
 fn seed_assets(runtime: &Path, tmp: &Path) -> (String, String) {
@@ -193,6 +152,42 @@ fn seed_assets(runtime: &Path, tmp: &Path) -> (String, String) {
         result.items[0].asset_id.clone().expect("asset one"),
         result.items[1].asset_id.clone().expect("asset two"),
     )
+}
+
+fn assert_rights_search_filters(runtime: &Path, a: &str, b: &str) {
+    // CLI search passes rights filters through to Core.
+    let search = run_json(
+        runtime,
+        &[
+            "search",
+            "--filters",
+            r#"{"rights_status":"valid","rights_review_status":"accepted"}"#,
+            "--json",
+        ],
+    );
+    let ids: Vec<&str> = search["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| card["asset_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![a]);
+    let free_search = run_json(
+        runtime,
+        &[
+            "search",
+            "--filters",
+            r#"{"rights_license_scope":"free"}"#,
+            "--json",
+        ],
+    );
+    let free_ids: Vec<&str> = free_search["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| card["asset_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(free_ids, vec![b]);
 }
 
 #[test]
@@ -571,39 +566,7 @@ fn rights_get_revise_backfill_revert_search_and_errors() {
     );
     assert!(stderr_text(&stale_revert).contains("stale_revision"));
 
-    // CLI search passes rights filters through to Core.
-    let search = run_json(
-        &runtime,
-        &[
-            "search",
-            "--filters",
-            r#"{"rights_status":"valid","rights_review_status":"accepted"}"#,
-            "--json",
-        ],
-    );
-    let ids: Vec<&str> = search["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|card| card["asset_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(ids, vec![a.as_str()]);
-    let free_search = run_json(
-        &runtime,
-        &[
-            "search",
-            "--filters",
-            r#"{"rights_license_scope":"free"}"#,
-            "--json",
-        ],
-    );
-    let free_ids: Vec<&str> = free_search["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|card| card["asset_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(free_ids, vec![b.as_str()]);
+    assert_rights_search_filters(&runtime, &a, &b);
 }
 
 #[test]

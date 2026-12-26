@@ -21,6 +21,7 @@ windows-sys = { version = "0.59.0", features = [
 ] }
 
 [dev-dependencies]
+shiori-testkit = { path = "../shiori-testkit" }
 base64 = "0.23.1"
 png = "0.17.16"
 sha2 = "0.10.9"

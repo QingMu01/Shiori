@@ -3,11 +3,11 @@
 
 mod common;
 
-use std::fs;
-use std::path::Path;
-
 use base64::Engine as _;
-use common::{Fixture, McpClient, commit_manifest, issue_session};
+use common::{
+    Fixture, McpClient, commit_manifest, encode_png, issue_session, tool_names, tool_text,
+    write_file,
+};
 use serde_json::{Value, json};
 use shiori_api::{
     AccessCollectionScope, AccessEffect, AccessFieldScope, AccessResourceScope,
@@ -51,46 +51,6 @@ fn assert_error(response: &Value, code: ErrorCode) -> Value {
         "unexpected error: {error}"
     );
     error
-}
-
-fn tool_text(response: &Value) -> String {
-    let result = if response.get("result").is_some() {
-        &response["result"]
-    } else {
-        response
-    };
-    result["content"]
-        .as_array()
-        .expect("content blocks")
-        .iter()
-        .filter(|block| block["type"] == json!("text"))
-        .filter_map(|block| block["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn tool_names(client: &mut McpClient) -> Vec<String> {
-    let listed = client.request("tools/list", json!({}));
-    assert!(listed["error"].is_null(), "tools/list failed: {listed}");
-    listed["result"]["tools"]
-        .as_array()
-        .expect("tools")
-        .iter()
-        .map(|tool| tool["name"].as_str().expect("tool name").to_string())
-        .collect()
-}
-
-fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    assert_eq!(rgba.len(), (width * height * 4) as usize);
-    let mut output = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut output, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().expect("png header");
-        writer.write_image_data(rgba).expect("png data");
-    }
-    output
 }
 
 fn texture_png(width: u32, height: u32) -> Vec<u8> {
@@ -303,14 +263,6 @@ fn moc3_bytes(version: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn write_file(root: &Path, relative: &str, bytes: &[u8]) {
-    let path = root.join(relative);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("parent dir");
-    }
-    fs::write(path, bytes).expect("write file");
-}
-
 fn model_item(source: &str, files: Vec<(FileRole, &str, &str)>) -> ImportManifestItem {
     ImportManifestItem {
         source: source.to_string(),
@@ -467,9 +419,7 @@ fn wait_search_hit(admin: &mut shiori_api::ApiClient, query: &str, asset_id: &st
 fn decode_png(image_block: &Value) -> Vec<u8> {
     assert_eq!(image_block["type"], json!("image"));
     assert_eq!(image_block["mimeType"], json!("image/png"));
-    base64::engine::general_purpose::STANDARD
-        .decode(image_block["data"].as_str().expect("base64 data"))
-        .expect("decode png")
+    common::decode_base64(image_block["data"].as_str().expect("base64 data"))
 }
 
 #[test]
@@ -667,6 +617,18 @@ fn phase5_3_model_inspect_preview_search_facets_and_acl() {
     let mut client = McpClient::start(&fixture.runtime, &ro.token);
     client.initialize_and_notify();
 
+    assert_model_formats_inspect_and_units(&mut client, &models);
+    assert_model_content_and_get_previews(&mut client, &models);
+    assert_model_preview_errors(&mut client, &fixture, &models);
+    assert_model_search_filters(&mut client, &models);
+    assert_model_facets(&mut client);
+    assert_model_acl(&mut fixture, &models);
+
+    let _ = client.close_and_wait();
+    fixture.stop();
+}
+
+fn assert_model_formats_inspect_and_units(client: &mut McpClient, models: &ImportedModels) {
     // Formats expose the model class, formats and renderer capabilities.
     let formats = tool_ok(&client.tools_call("inspect_content", json!({ "action": "formats" })));
     let formats_text = tool_text(&formats);
@@ -772,7 +734,9 @@ fn phase5_3_model_inspect_preview_search_facets_and_acl() {
     assert_eq!(node_items.len(), 2, "{node_items:?}");
     assert_eq!(node_items[0]["kind"], json!("model_node"));
     assert_eq!(node_items[0]["locator"]["path"], json!("/nodes/0"));
+}
 
+fn assert_model_content_and_get_previews(client: &mut McpClient, models: &ImportedModels) {
     // content.preview kind=model returns summary + preview references without inline images.
     let content_preview = tool_ok(&client.tools_call(
         "inspect_content",
@@ -911,7 +875,9 @@ fn phase5_3_model_inspect_preview_search_facets_and_acl() {
             .len(),
         1
     );
+}
 
+fn assert_model_preview_errors(client: &mut McpClient, fixture: &Fixture, models: &ImportedModels) {
     // Stable selector and asset class errors are propagated from Core.
     let unknown_skin = client.tools_call(
         "get_previews",
@@ -939,7 +905,9 @@ fn phase5_3_model_inspect_preview_search_facets_and_acl() {
         ),
         "{error}"
     );
+}
 
+fn assert_model_search_filters(client: &mut McpClient, models: &ImportedModels) {
     // Search returns model content locations and supports model filters.
     let by_walk = tool_ok(&client.tools_call("search_assets", json!({ "query": "walk" })));
     let walk_text = tool_text(&by_walk);
@@ -1034,7 +1002,9 @@ fn phase5_3_model_inspect_preview_search_facets_and_acl() {
             .expect("items")
             .is_empty()
     );
+}
 
+fn assert_model_facets(client: &mut McpClient) {
     // Explicit model facets; default facet list remains the 12 existing fields.
     let facets = tool_ok(&client.tools_call(
         "list_facets",
@@ -1091,7 +1061,9 @@ fn phase5_3_model_inspect_preview_search_facets_and_acl() {
             .iter()
             .all(|field| !field["name"].as_str().unwrap_or("").starts_with("model_"))
     );
+}
 
+fn assert_model_acl(fixture: &mut Fixture, models: &ImportedModels) {
     // An allow-list access rule hides model assets from an unrelated principal.
     let rule = fixture
         .admin
@@ -1171,10 +1143,6 @@ fn phase5_3_model_inspect_preview_search_facets_and_acl() {
     );
     let error = assert_error(&hidden_content_preview, ErrorCode::NotFound);
     assert_eq!(error["details"], json!({}));
-
-    let _ = reader_client.close_and_wait();
-    let _ = client.close_and_wait();
-    fixture.stop();
 }
 
 #[test]

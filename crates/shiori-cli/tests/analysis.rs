@@ -1,57 +1,25 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::Path;
+use std::process::Output;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use shiori_testkit::assert::parse_json_output as parse_json;
+use shiori_testkit::cli::{CliRunner, for_shiori_bin};
 
-fn shiori_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori"))
-}
-
-fn core_bin() -> PathBuf {
-    let shiori = shiori_bin();
-    let parent = shiori.parent().expect("shiori binary parent");
-    let candidate = parent.join(if cfg!(windows) {
-        "shiori-core.exe"
-    } else {
-        "shiori-core"
-    });
-    if candidate.is_file() {
-        candidate
-    } else {
-        panic!("shiori-core binary not found at {}", candidate.display());
-    }
+fn cli_runner() -> CliRunner {
+    for_shiori_bin(shiori_testkit::shiori_cli_bin!())
 }
 
 fn run_shiori(runtime: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(shiori_bin());
-    command
-        .arg("--runtime-dir")
-        .arg(runtime)
-        .args(args)
-        .env("SHIORI_CORE_BIN", core_bin());
-    command.output().expect("run shiori")
-}
-
-fn parse_json(output: &Output) -> Value {
-    assert!(
-        output.status.success(),
-        "command failed: status={} stdout={} stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "invalid JSON output ({error}): {}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
+    let runtime = runtime.to_string_lossy();
+    let mut full: Vec<&str> = vec!["--runtime-dir", runtime.as_ref()];
+    full.extend_from_slice(args);
+    cli_runner().run(&full)
 }
 
 fn run_json(runtime: &Path, args: &[&str]) -> Value {
@@ -282,17 +250,14 @@ fn make_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     png
 }
 
-#[test]
-fn cli_analysis_provider_settings_policy_preview_submit_coverage_usage() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let library = tmp.path().join("library");
-    let runtime = tmp.path().join("runtime");
-    let samples = tmp.path().join("samples");
+fn seed_analysis_assets(tmp: &Path, runtime: &Path) -> (String, String) {
+    let library = tmp.join("library");
+    let samples = tmp.join("samples");
     fs::create_dir_all(samples.join("a")).unwrap();
     let png = make_png(64, 64, &vec![150u8; 64 * 64 * 4]);
     fs::write(samples.join("a/upward_burst.png"), &png).unwrap();
     fs::write(samples.join("a/second.png"), &png).unwrap();
-    let manifest_path = tmp.path().join("manifest.json");
+    let manifest_path = tmp.join("manifest.json");
     fs::write(
         &manifest_path,
         serde_json::to_vec(&json!({
@@ -312,10 +277,8 @@ fn cli_analysis_provider_settings_policy_preview_submit_coverage_usage() {
         .unwrap(),
     )
     .unwrap();
-    let stub = Stub::start();
-
     let started = run_json(
-        &runtime,
+        runtime,
         &[
             "core",
             "start",
@@ -326,12 +289,12 @@ fn cli_analysis_provider_settings_policy_preview_submit_coverage_usage() {
     );
     assert_eq!(started["started"], true);
     let root = run_json(
-        &runtime,
+        runtime,
         &["import-root", "add", samples.to_str().unwrap(), "--json"],
     );
     let root_id = root["root"]["root_id"].as_str().unwrap().to_string();
     let plan = run_json(
-        &runtime,
+        runtime,
         &[
             "import",
             "plan",
@@ -344,7 +307,7 @@ fn cli_analysis_provider_settings_policy_preview_submit_coverage_usage() {
     );
     let draft_id = plan["draft_id"].as_str().unwrap().to_string();
     let commit = run_json(
-        &runtime,
+        runtime,
         &[
             "import",
             "commit",
@@ -362,6 +325,15 @@ fn cli_analysis_provider_settings_policy_preview_submit_coverage_usage() {
         .as_str()
         .unwrap()
         .to_string();
+    (asset_id, second_asset_id)
+}
+
+#[test]
+fn cli_analysis_provider_settings_policy_preview_submit_coverage_usage() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let runtime = tmp.path().join("runtime");
+    let stub = Stub::start();
+    let (asset_id, second_asset_id) = seed_analysis_assets(tmp.path(), &runtime);
 
     // Defaults.
     let providers = run_json(&runtime, &["analysis", "provider", "list", "--json"]);

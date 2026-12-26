@@ -1,21 +1,17 @@
 mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use common::{McpClient, sibling_bin, write_samples};
+use common::{McpClient, decode_base64, sibling_bin, write_samples};
 use serde_json::{Value, json};
 use shiori_api::ApiClient;
-
-fn shiori_bin() -> PathBuf {
-    sibling_bin("shiori")
-}
+use shiori_testkit::assert::parse_json_output;
 
 fn run_cli(runtime: &Path, args: &[&str]) -> Output {
-    let output = Command::new(shiori_bin())
+    let output = Command::new(sibling_bin("shiori"))
         .arg("--runtime-dir")
         .arg(runtime)
         .args(args)
@@ -33,15 +29,6 @@ fn run_cli(runtime: &Path, args: &[&str]) -> Output {
     output
 }
 
-fn parse_cli_json(output: &Output) -> Value {
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "invalid CLI JSON ({error}): {}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
-}
-
 fn wait_core_ready(runtime: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -55,30 +42,8 @@ fn wait_core_ready(runtime: &Path) {
     }
 }
 
-fn wait_index_ready(runtime: &Path, expected: u64) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Ok(mut admin) = ApiClient::connect_admin(runtime)
-            && let Ok(result) = admin.assets_search(&shiori_api::SearchParams::default())
-            && result.retrieval.coverage.total_active == expected
-            && result.retrieval.coverage.lexical_indexed == expected
-            && result.retrieval.coverage.derived_features_indexed == expected
-        {
-            return;
-        }
-        assert!(Instant::now() < deadline, "index did not become ready");
-        std::thread::sleep(Duration::from_millis(30));
-    }
-}
-
-fn decode_b64(value: &str) -> Vec<u8> {
-    base64::engine::general_purpose::STANDARD
-        .decode(value)
-        .expect("base64")
-}
-
 fn png_from_block(block: &Value) -> Vec<u8> {
-    decode_b64(block["data"].as_str().expect("image data"))
+    decode_base64(block["data"].as_str().expect("image data"))
 }
 
 fn result_item(response: &Value) -> Value {
@@ -104,13 +69,13 @@ fn trial_handoff_cli_import_two_mcp_clients_restart_and_validator() {
     let manifest_str = samples.manifest_path.to_string_lossy().into_owned();
 
     // Empty directory -> CLI start, CLI import A-D, CLI issue read-only sessions.
-    let started = parse_cli_json(&run_cli(
+    let started = parse_json_output(&run_cli(
         &runtime,
         &["core", "start", "--library", &library_str, "--json"],
     ));
     assert_eq!(started["started"], json!(true));
     wait_core_ready(&runtime);
-    let root_response = parse_cli_json(&run_cli(
+    let root_response = parse_json_output(&run_cli(
         &runtime,
         &["import-root", "add", &samples_str, "--json"],
     ));
@@ -118,7 +83,7 @@ fn trial_handoff_cli_import_two_mcp_clients_restart_and_validator() {
         .as_str()
         .unwrap()
         .to_string();
-    let plan = parse_cli_json(&run_cli(
+    let plan = parse_json_output(&run_cli(
         &runtime,
         &[
             "import",
@@ -132,7 +97,7 @@ fn trial_handoff_cli_import_two_mcp_clients_restart_and_validator() {
     ));
     assert_eq!(plan["success_count"], json!(4));
     let draft_id = plan["draft_id"].as_str().unwrap().to_string();
-    let job = parse_cli_json(&run_cli(
+    let job = parse_json_output(&run_cli(
         &runtime,
         &[
             "import",
@@ -154,7 +119,7 @@ fn trial_handoff_cli_import_two_mcp_clients_restart_and_validator() {
     let b_version = version_id(1);
     let job_id = job["job_id"].as_str().unwrap().to_string();
 
-    let session1 = parse_cli_json(&run_cli(
+    let session1 = parse_json_output(&run_cli(
         &runtime,
         &[
             "session",
@@ -171,7 +136,7 @@ fn trial_handoff_cli_import_two_mcp_clients_restart_and_validator() {
         ],
     ));
     let token1 = session1["token"].as_str().unwrap().to_string();
-    let session2 = parse_cli_json(&run_cli(
+    let session2 = parse_json_output(&run_cli(
         &runtime,
         &[
             "session",
@@ -188,7 +153,8 @@ fn trial_handoff_cli_import_two_mcp_clients_restart_and_validator() {
         ],
     ));
     let token2 = session2["token"].as_str().unwrap().to_string();
-    wait_index_ready(&runtime, 4);
+    let mut admin = ApiClient::connect_admin(&runtime).expect("connect admin");
+    common::wait_index_ready(&mut admin, 4);
 
     // Two independent stdio MCP clients (two sessions) see the same thirteen read-only tools.
     let mut client1 = McpClient::start(&runtime, &token1);
@@ -319,7 +285,7 @@ fn trial_handoff_cli_import_two_mcp_clients_restart_and_validator() {
     let content_uri = format!("shiori://content/{a_asset}/{a_version}/primary");
     let content_resource = client2.resources_read(&content_uri);
     assert!(content_resource["error"].is_null());
-    let content_blob = decode_b64(
+    let content_blob = decode_base64(
         content_resource["result"]["contents"][0]["blob"]
             .as_str()
             .unwrap(),
@@ -351,9 +317,9 @@ fn trial_handoff_cli_import_two_mcp_clients_restart_and_validator() {
     );
 
     // Restart Core (CLI stop/start) while keeping the session and library.
-    let stopped = parse_cli_json(&run_cli(&runtime, &["core", "stop", "--json"]));
+    let stopped = parse_json_output(&run_cli(&runtime, &["core", "stop", "--json"]));
     assert_eq!(stopped["stopped"], json!(true));
-    let restarted = parse_cli_json(&run_cli(
+    let restarted = parse_json_output(&run_cli(
         &runtime,
         &["core", "start", "--library", &library_str, "--json"],
     ));
@@ -451,7 +417,7 @@ fn trial_handoff_cli_import_two_mcp_clients_restart_and_validator() {
     );
 
     // Stop the CLI-managed Core at the end.
-    let stopped = parse_cli_json(&run_cli(&runtime, &["core", "stop", "--json"]));
+    let stopped = parse_json_output(&run_cli(&runtime, &["core", "stop", "--json"]));
     assert_eq!(stopped["stopped"], json!(true));
     let _ = runtime_str;
     drop(client1);

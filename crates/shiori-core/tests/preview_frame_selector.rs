@@ -1,115 +1,30 @@
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use serde_json::json;
 use shiori_api::{
     AddImportRootParams, ApiClient, CandidateItemState, CandidateRefInput, CandidatesCreateParams,
-    CandidatesPreviewParams, CapabilityTier, ClientError, ErrorCode, FrameSelector, FrameSpec,
-    FrameStructureMode, FrameStructureSpec, GetJobParams, ImportCommitParams, ImportManifest,
-    ImportManifestItem, ImportPlanParams, IssueSessionParams, JobResult, JobStatus, MetadataFields,
-    Placement, PreviewBackground, PreviewKind, PreviewsGetParams, PrincipalKind, PrincipalRef,
-    Rect, SequenceSpec,
+    CandidatesPreviewParams, CapabilityTier, ErrorCode, FrameSelector, FrameSpec,
+    FrameStructureMode, FrameStructureSpec, ImportCommitParams, ImportManifest, ImportManifestItem,
+    ImportPlanParams, IssueSessionParams, JobResult, JobStatus, MetadataFields, Placement,
+    PreviewBackground, PreviewKind, PreviewsGetParams, PrincipalKind, PrincipalRef, Rect,
+    SequenceSpec,
 };
+use shiori_testkit::assert::expect_api_error;
+use shiori_testkit::process::CoreServer;
+use shiori_testkit::wait::wait_job_terminal as wait_job;
 use tempfile::TempDir;
 
-fn core_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori-core"))
-}
-
-struct CoreProc {
-    child: Child,
-    runtime: PathBuf,
-    log: PathBuf,
-    finished: bool,
-}
-
-impl CoreProc {
-    fn start(library: &Path, runtime: &Path, log: &Path) -> (Self, ApiClient) {
-        let file = File::create(log).expect("create core log");
-        let err_file = file.try_clone().expect("clone log file");
-        let mut command = Command::new(core_bin());
-        command
-            .arg("--library")
-            .arg(library)
-            .arg("--runtime-dir")
-            .arg(runtime)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(err_file));
-        let mut proc = Self {
-            child: command.spawn().expect("spawn shiori-core"),
-            runtime: runtime.to_path_buf(),
-            log: log.to_path_buf(),
-            finished: false,
-        };
-        let client = proc.wait_ready();
-        (proc, client)
-    }
-
-    fn wait_ready(&mut self) -> ApiClient {
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                self.finished = true;
-                panic!(
-                    "core exited early ({status}); log: {}",
-                    fs::read_to_string(&self.log).unwrap_or_default()
-                );
-            }
-            if let Ok(mut client) = ApiClient::connect_admin(&self.runtime)
-                && client.admin_server_info().is_ok()
-            {
-                return client;
-            }
-            if Instant::now() >= deadline {
-                panic!(
-                    "core did not become ready; log: {}",
-                    fs::read_to_string(&self.log).unwrap_or_default()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn stop(mut self) {
-        if let Ok(mut client) = ApiClient::connect_admin(&self.runtime) {
-            let _ = client.admin_shutdown();
-        }
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            if self.child.try_wait().expect("try_wait").is_some() {
-                self.finished = true;
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                self.finished = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for CoreProc {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
-fn expect_api_error<T: std::fmt::Debug>(result: Result<T, ClientError>) -> shiori_api::ApiError {
-    match result {
-        Ok(value) => panic!("expected API error, got {value:?}"),
-        Err(ClientError::Api(error)) => error,
-        Err(other) => panic!("expected API error, got {other:?}"),
-    }
+fn start_core(library: &Path, runtime: &Path, log: &Path) -> (CoreServer, ApiClient) {
+    CoreServer::start(
+        &shiori_testkit::shiori_core_bin!(),
+        library,
+        runtime,
+        log,
+        &[],
+    )
 }
 
 fn open_db(library: &Path) -> Connection {
@@ -207,27 +122,11 @@ fn import_item(
     }
 }
 
-fn wait_job(admin: &mut ApiClient, job_id: &str) -> shiori_api::JobView {
-    let deadline = Instant::now() + Duration::from_secs(25);
-    loop {
-        let job = admin
-            .jobs_get(&GetJobParams {
-                job_id: job_id.to_string(),
-            })
-            .expect("jobs.get");
-        if job.status.is_terminal() {
-            return job;
-        }
-        assert!(Instant::now() < deadline, "job timeout: {job:?}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 struct Workspace {
     _tmp: TempDir,
     library: PathBuf,
     runtime: PathBuf,
-    proc: Option<CoreProc>,
+    proc: Option<CoreServer>,
     admin: ApiClient,
     samples_root: PathBuf,
 }
@@ -240,7 +139,7 @@ impl Workspace {
         let log = tmp.path().join("core.log");
         let samples_root = tmp.path().join("samples");
         fs::create_dir_all(&samples_root).expect("samples root");
-        let (proc, admin) = CoreProc::start(&library, &runtime, &log);
+        let (proc, admin) = start_core(&library, &runtime, &log);
         Self {
             _tmp: tmp,
             library,
@@ -327,7 +226,7 @@ impl Workspace {
     }
 
     fn stop(&mut self) {
-        if let Some(proc) = self.proc.take() {
+        if let Some(mut proc) = self.proc.take() {
             proc.stop();
         }
     }
@@ -622,4 +521,10 @@ fn frame_selector_representative_resolution_and_fallbacks() {
     assert_eq!(error.details["reason"], json!("frame_selector_not_allowed"));
 
     ws.stop();
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }

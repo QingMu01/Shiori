@@ -1,118 +1,25 @@
 //! Shared helpers for the phase 4.2 model-switching integration tests.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use shiori_api::*;
 use shiori_core::samples::{self, SampleCode};
+use shiori_testkit::process::CoreServer;
 use tempfile::TempDir;
 
-pub fn core_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori-core"))
-}
-
-pub struct CoreProc {
-    child: Child,
-    pub runtime: PathBuf,
-    pub log: PathBuf,
-    finished: bool,
-}
-
-impl CoreProc {
-    pub fn start_env(
-        library: &Path,
-        runtime: &Path,
-        log: &Path,
-        envs: &[(&str, &str)],
-    ) -> (Self, ApiClient) {
-        let file = File::create(log).expect("create core log");
-        let err_file = file.try_clone().expect("clone log file");
-        let mut command = Command::new(core_bin());
-        command
-            .arg("--library")
-            .arg(library)
-            .arg("--runtime-dir")
-            .arg(runtime)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(err_file));
-        for key_value in envs {
-            command.env(key_value.0, key_value.1);
-        }
-        let mut proc = Self {
-            child: command.spawn().expect("spawn shiori-core"),
-            runtime: runtime.to_path_buf(),
-            log: log.to_path_buf(),
-            finished: false,
-        };
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            if let Some(status) = proc.child.try_wait().expect("try_wait") {
-                proc.finished = true;
-                panic!(
-                    "core exited early ({status}); log: {}",
-                    fs::read_to_string(&proc.log).unwrap_or_default()
-                );
-            }
-            if let Ok(mut client) = ApiClient::connect_admin(&proc.runtime)
-                && client.admin_server_info().is_ok()
-            {
-                return (proc, client);
-            }
-            if Instant::now() >= deadline {
-                panic!(
-                    "core did not become ready in time; log: {}",
-                    fs::read_to_string(&proc.log).unwrap_or_default()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    pub fn kill(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        self.finished = true;
-    }
-
-    pub fn stop(mut self) {
-        if let Ok(mut client) = ApiClient::connect_admin(&self.runtime) {
-            let _ = client.admin_shutdown();
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if self.child.try_wait().expect("try_wait").is_some() {
-                self.finished = true;
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                self.finished = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for CoreProc {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
+#[allow(unused_imports)]
+pub use shiori_testkit::assert::expect_api_error;
+pub use shiori_testkit::wait::wait_job_terminal as wait_job;
+pub use shiori_testkit::wait::wait_until;
 
 #[derive(Clone, Debug)]
 pub struct StubConfig {
@@ -434,7 +341,7 @@ pub struct Workspace {
     pub runtime: PathBuf,
     pub log: PathBuf,
     pub samples_root: PathBuf,
-    pub proc: Option<CoreProc>,
+    pub proc: Option<CoreServer>,
     pub admin: ApiClient,
     root_id: Option<String>,
 }
@@ -454,7 +361,13 @@ impl Workspace {
         samples::write_sample_tree(&samples_root).expect("write sample tree");
         let mut envs = vec![("SHIORI_ALLOW_TEST_FAULTS", "1")];
         envs.extend_from_slice(extra_envs);
-        let (proc, admin) = CoreProc::start_env(&library, &runtime, &log, &envs);
+        let (proc, admin) = CoreServer::start(
+            &shiori_testkit::shiori_core_bin!(),
+            &library,
+            &runtime,
+            &log,
+            &envs,
+        );
         Self {
             _tmp: tmp,
             library,
@@ -470,7 +383,13 @@ impl Workspace {
     pub fn start_core(&mut self, envs: &[(&str, &str)]) {
         let mut all_envs = vec![("SHIORI_ALLOW_TEST_FAULTS", "1")];
         all_envs.extend_from_slice(envs);
-        let (proc, admin) = CoreProc::start_env(&self.library, &self.runtime, &self.log, &all_envs);
+        let (proc, admin) = CoreServer::start(
+            &shiori_testkit::shiori_core_bin!(),
+            &self.library,
+            &self.runtime,
+            &self.log,
+            &all_envs,
+        );
         self.proc = Some(proc);
         self.admin = admin;
     }
@@ -481,14 +400,14 @@ impl Workspace {
     }
 
     pub fn stop(&mut self) {
-        if let Some(proc) = self.proc.take() {
-            proc.stop();
+        if let Some(mut process) = self.proc.take() {
+            process.stop();
         }
     }
 
     pub fn kill(&mut self) {
-        if let Some(proc) = self.proc.take() {
-            proc.kill();
+        if let Some(mut process) = self.proc.take() {
+            process.kill();
         }
     }
 
@@ -574,41 +493,6 @@ pub struct ImportedAsset {
     pub asset_id: String,
     #[allow(dead_code)]
     pub version_id: String,
-}
-
-pub fn expect_api_error<T: std::fmt::Debug>(result: Result<T, ClientError>) -> ApiError {
-    match result {
-        Ok(value) => panic!("expected API error, got {value:?}"),
-        Err(ClientError::Api(error)) => error,
-        Err(other) => panic!("expected API error, got {other:?}"),
-    }
-}
-
-pub fn wait_job(admin: &mut ApiClient, job_id: &str) -> JobView {
-    let deadline = Instant::now() + Duration::from_secs(25);
-    loop {
-        let job = admin
-            .jobs_get(&GetJobParams {
-                job_id: job_id.to_string(),
-            })
-            .expect("jobs.get");
-        if job.status.is_terminal() {
-            return job;
-        }
-        assert!(Instant::now() < deadline, "job timeout: {job:?}");
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
-pub fn wait_until<T>(label: &str, timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(value) = check() {
-            return value;
-        }
-        assert!(Instant::now() < deadline, "condition not reached: {label}");
-        std::thread::sleep(Duration::from_millis(25));
-    }
 }
 
 pub fn open_db(library: &Path) -> Connection {

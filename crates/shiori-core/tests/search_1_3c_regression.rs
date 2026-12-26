@@ -1,108 +1,33 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use shiori_api::{
     AddImportRootParams, AnalysisBatchParams, AnalysisPolicy, AnalysisProviderDeployment,
     AnalysisProviderKind, AnalysisTrigger, ApiClient, FrameOrder, FrameSpec, FrameStructureMode,
-    FrameStructureSpec, GetJobParams, GridSpec, ImportCommitParams, ImportManifest,
-    ImportManifestItem, ImportPlanParams, JobResult, JobStatus, MetadataFields, Rect,
-    SearchFilters, SearchParams, SearchResult, SearchResultLevel, SequenceSpec,
-    SetAnalysisProviderParams, SetAnalysisSettingsParams, Size, TaskKind,
+    FrameStructureSpec, GridSpec, ImportCommitParams, ImportManifest, ImportManifestItem,
+    ImportPlanParams, JobResult, JobStatus, MetadataFields, Rect, SearchFilters, SearchParams,
+    SearchResult, SearchResultLevel, SequenceSpec, SetAnalysisProviderParams,
+    SetAnalysisSettingsParams, Size, TaskKind,
 };
+use shiori_testkit::process::CoreServer;
+use shiori_testkit::wait::wait_job_terminal as wait_job;
 use tempfile::TempDir;
 
-fn core_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori-core"))
-}
-
-struct CoreProc {
-    child: Child,
-    runtime: PathBuf,
-    log: PathBuf,
-    finished: bool,
-}
-
-impl CoreProc {
-    fn start(library: &Path, runtime: &Path, log: &Path) -> (Self, ApiClient) {
-        let file = File::create(log).expect("create core log");
-        let err_file = file.try_clone().expect("clone log file");
-        let mut command = Command::new(core_bin());
-        command
-            .arg("--library")
-            .arg(library)
-            .arg("--runtime-dir")
-            .arg(runtime)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(err_file));
-        let mut proc = Self {
-            child: command.spawn().expect("spawn shiori-core"),
-            runtime: runtime.to_path_buf(),
-            log: log.to_path_buf(),
-            finished: false,
-        };
-        let client = proc.wait_ready();
-        (proc, client)
-    }
-
-    fn wait_ready(&mut self) -> ApiClient {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                self.finished = true;
-                panic!(
-                    "core exited early ({status}); log: {}",
-                    fs::read_to_string(&self.log).unwrap_or_default()
-                );
-            }
-            if let Ok(mut client) = ApiClient::connect_admin(&self.runtime)
-                && client.admin_server_info().is_ok()
-            {
-                return client;
-            }
-            if Instant::now() >= deadline {
-                panic!("core did not become ready in time");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn stop(mut self) {
-        if let Ok(mut client) = ApiClient::connect_admin(&self.runtime) {
-            let _ = client.admin_shutdown();
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if self.child.try_wait().expect("try_wait").is_some() {
-                self.finished = true;
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                self.finished = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for CoreProc {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
+fn start_core(library: &Path, runtime: &Path, log: &Path) -> (CoreServer, ApiClient) {
+    CoreServer::start(
+        &shiori_testkit::shiori_core_bin!(),
+        library,
+        runtime,
+        log,
+        &[],
+    )
 }
 
 struct Workspace {
@@ -130,30 +55,11 @@ fn make_workspace() -> Workspace {
 }
 
 fn wait_until<T>(label: &str, mut predicate: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(value) = predicate() {
-            return value;
-        }
-        assert!(Instant::now() < deadline, "timeout waiting for {label}");
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
-fn wait_job(admin: &mut ApiClient, job_id: &str) -> shiori_api::JobView {
-    let deadline = Instant::now() + Duration::from_secs(25);
-    loop {
-        let job = admin
-            .jobs_get(&GetJobParams {
-                job_id: job_id.to_string(),
-            })
-            .expect("jobs.get");
-        if job.status.is_terminal() {
-            return job;
-        }
-        assert!(Instant::now() < deadline, "job timeout: {job:?}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    shiori_testkit::wait::wait_until(
+        label,
+        shiori_testkit::wait::scaled(Duration::from_secs(20)),
+        &mut predicate,
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -291,7 +197,7 @@ fn metadata(
 #[test]
 fn tag_syntax_is_masked_before_constraint_parsing() {
     let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let (mut proc, mut admin) = start_core(&workspace.library, &workspace.runtime, &workspace.log);
 
     let transparent = search(&mut admin, Some("tag:透明"), SearchFilters::default(), None);
     assert_eq!(
@@ -378,7 +284,7 @@ fn tag_syntax_is_masked_before_constraint_parsing() {
 #[test]
 fn dimension_phrases_use_longest_char_masked_keywords() {
     let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let (mut proc, mut admin) = start_core(&workspace.library, &workspace.runtime, &workspace.log);
 
     let cell = search(
         &mut admin,
@@ -542,7 +448,7 @@ fn combined_source_and_cell_dimensions_parse_in_any_order() {
         128,
         [200, 200, 200, 255],
     );
-    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let (mut proc, mut admin) = start_core(&workspace.library, &workspace.runtime, &workspace.log);
 
     let cases = [
         ("原图尺寸 128x128 单帧尺寸 64x64", 128, 128, 64, 64),
@@ -785,7 +691,7 @@ fn combined_source_and_cell_dimensions_parse_in_any_order() {
 #[test]
 fn ascii_constraint_keywords_require_word_boundaries_and_longest_match() {
     let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let (mut proc, mut admin) = start_core(&workspace.library, &workspace.runtime, &workspace.log);
 
     for (query, expected_term) in [
         ("profiles", "profiles"),
@@ -834,7 +740,7 @@ fn ascii_constraint_keywords_require_word_boundaries_and_longest_match() {
 #[test]
 fn once_play_phrase_is_masked_with_longest_match() {
     let workspace = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let (mut proc, mut admin) = start_core(&workspace.library, &workspace.runtime, &workspace.log);
 
     let result = search(
         &mut admin,
@@ -877,7 +783,7 @@ fn low_confidence_suggestions_are_evidence_based_and_keep_hard_constraints() {
         64,
         [200, 200, 200, 255],
     );
-    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let (mut proc, mut admin) = start_core(&workspace.library, &workspace.runtime, &workspace.log);
     let assets = import_items(
         &mut admin,
         &workspace.root,
@@ -1243,7 +1149,7 @@ fn visual_route_is_restricted_to_matched_sequence_frames() {
         64,
         [200, 200, 200, 255],
     );
-    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let (mut proc, mut admin) = start_core(&workspace.library, &workspace.runtime, &workspace.log);
     let assets = import_items(
         &mut admin,
         &workspace.root,

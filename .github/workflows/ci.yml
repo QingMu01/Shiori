@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   build:
     name: Build (${{ matrix.os }})
@@ -46,13 +50,32 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf ffmpeg poppler-utils unzip
+
+      - name: Install Windows external tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tools = 'ffmpeg', 'ffprobe', 'pdftotext', 'unzip'
+          $missing = $tools | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
+          if ($missing.Count -gt 0) {
+            choco install -y --no-progress ffmpeg poppler unzip
+            $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          }
+          foreach ($tool in $tools) {
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+              throw "required external tool missing: $tool"
+            }
+          }
 
       - name: Install frontend dependencies
         run: pnpm --dir apps/desktop install --frozen-lockfile
 
       - name: Check versions
         run: node scripts/check-versions.mjs
+
+      - name: Check test layout
+        run: node scripts/check-test-layout.mjs
 
       - name: Test frontend
         run: pnpm --dir apps/desktop test
@@ -67,7 +90,11 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test Rust
-        run: cargo test --workspace --locked
+        env:
+          RUST_BACKTRACE: "1"
+          SHIORI_REQUIRE_FFMPEG_TESTS: "1"
+          SHIORI_REQUIRE_EXTERNAL_TOOLS: "1"
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build desktop app
         run: pnpm --dir apps/desktop tauri build --debug --no-bundle
@@ -189,6 +216,7 @@ jobs:
 
   arch-package:
     name: Arch package
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 120
 

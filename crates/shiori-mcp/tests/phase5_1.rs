@@ -3,16 +3,16 @@
 
 mod common;
 
-use std::fs;
-use std::path::Path;
-
-use common::{Fixture, McpClient, commit_manifest, issue_session, wait_index_ready};
+use common::{
+    Fixture, McpClient, commit_manifest, issue_session, tool_names, wait_index_ready, write_file,
+};
 use serde_json::{Value, json};
 use shiori_api::{
     AccessCollectionScope, AccessEffect, AccessFieldScope, AccessResourceScope,
     AccessRuleSetParams, CapabilityTier, ErrorCode, FileRole, FileSpec, ImportManifest,
     ImportManifestItem, PrincipalKind,
 };
+use shiori_testkit::tools::{require_tool_or_skip, which_tool as which};
 
 fn tool_ok(response: &Value) -> Value {
     assert!(
@@ -50,17 +50,6 @@ fn assert_error(response: &Value, code: ErrorCode) -> Value {
         "unexpected error: {error}"
     );
     error
-}
-
-fn tool_names(client: &mut McpClient) -> Vec<String> {
-    let listed = client.request("tools/list", json!({}));
-    assert!(listed["error"].is_null(), "tools/list failed: {listed}");
-    listed["result"]["tools"]
-        .as_array()
-        .expect("tools")
-        .iter()
-        .map(|tool| tool["name"].as_str().expect("tool name").to_string())
-        .collect()
 }
 
 fn item(source: &str) -> ImportManifestItem {
@@ -190,25 +179,6 @@ fn build_pdf() -> Vec<u8> {
     out
 }
 
-fn which(name: &str) -> bool {
-    let file_name = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
-    };
-    std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|dir| dir.join(&file_name).is_file()))
-        .unwrap_or(false)
-}
-
-fn write_file(root: &Path, relative: &str, bytes: &[u8]) {
-    let path = root.join(relative);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("parent dir");
-    }
-    fs::write(path, bytes).expect("write sample");
-}
-
 struct ContentFixture {
     fixture: Fixture,
     markdown: (String, String),
@@ -321,7 +291,18 @@ fn inspect_content_actions_formats_units_preview_and_errors() {
     );
     let mut client = McpClient::start(&fixture.fixture.runtime, &session.token);
     client.initialize_and_notify();
+    assert_inspect_content_validation(&mut client, &fixture);
+    assert_inspect_formats(&mut client);
+    assert_inspect_units_and_read_unit(&mut client, &fixture);
+    assert_inspect_previews(&mut client, &fixture);
+    assert_pdf_zip_content_availability(&mut client, &fixture);
+    assert_content_read_search_and_facets(&mut client, &fixture);
 
+    client.close_and_wait();
+    fixture.fixture.stop();
+}
+
+fn assert_inspect_content_validation(client: &mut McpClient, fixture: &ContentFixture) {
     // action-specific validation happens before Core calls.
     let missing_action = client.tools_call("inspect_content", json!({}));
     let error = assert_error(&missing_action, ErrorCode::InvalidRequest);
@@ -358,7 +339,9 @@ fn inspect_content_actions_formats_units_preview_and_errors() {
     let error = assert_error(&over_limit, ErrorCode::InvalidRequest);
     assert_eq!(error["details"]["field"], json!("limit"));
     assert_eq!(error["details"]["reason"], json!("out_of_range"));
+}
 
+fn assert_inspect_formats(client: &mut McpClient) {
     // formats lists registry entries, supported versions, capabilities and tool availability.
     let formats = tool_ok(&client.tools_call("inspect_content", json!({ "action": "formats" })));
     let structured = &formats["structuredContent"];
@@ -426,7 +409,9 @@ fn inspect_content_actions_formats_units_preview_and_errors() {
     assert!(formats_text.contains("supported_versions=[rfc4180]"));
     assert!(formats_text.contains("pdftotext"));
     assert!(formats_text.contains("capabilities=parse:true,preview:true"));
+}
 
+fn assert_inspect_units_and_read_unit(client: &mut McpClient, fixture: &ContentFixture) {
     // inspect returns capability, profile, summary and paged units.
     let inspect = tool_ok(&client.tools_call(
         "inspect_content",
@@ -577,7 +562,9 @@ fn inspect_content_actions_formats_units_preview_and_errors() {
         }),
     );
     assert_error(&wrong_version, ErrorCode::NotFound);
+}
 
+fn assert_inspect_previews(client: &mut McpClient, fixture: &ContentFixture) {
     // preview: markdown text blocks, CSV sheets, SRT time filter, HTML/SVG sanitized.
     let md_preview = tool_ok(&client.tools_call(
         "inspect_content",
@@ -709,13 +696,15 @@ fn inspect_content_actions_formats_units_preview_and_errors() {
     assert_eq!(error["details"]["reason"], json!("unsupported_asset_class"));
     assert_eq!(error["details"]["preview_method"], json!("content.preview"));
     assert!(unsupported["result"].get("structuredContent").unwrap()["preview"].is_null());
+}
 
+fn assert_pdf_zip_content_availability(client: &mut McpClient, fixture: &ContentFixture) {
     // PDF/ZIP preview and parse_state follow external tool availability.
     let pdf_inspect = tool_ok(&client.tools_call(
         "inspect_content",
         json!({ "action": "inspect", "asset_id": fixture.pdf.0, "include_units": true }),
     ));
-    if which("pdftotext") {
+    if require_tool_or_skip("pdftotext", "phase5_1 MCP pdf content") {
         assert_eq!(
             pdf_inspect["structuredContent"]["profile"]["parse_state"],
             json!("parsed")
@@ -790,7 +779,7 @@ fn inspect_content_actions_formats_units_preview_and_errors() {
         zip_inspect["structuredContent"]["profile"]["format_id"],
         json!("zip")
     );
-    if which("unzip") {
+    if require_tool_or_skip("unzip", "phase5_1 MCP zip content") {
         assert_eq!(
             zip_inspect["structuredContent"]["profile"]["parse_state"],
             json!("parsed")
@@ -817,7 +806,9 @@ fn inspect_content_actions_formats_units_preview_and_errors() {
         zip_preview["structuredContent"]["entries"][0]["directory"],
         json!(false)
     );
+}
 
+fn assert_content_read_search_and_facets(client: &mut McpClient, fixture: &ContentFixture) {
     // read_content works for non-image documents (byte range and full text).
     let raw = tool_ok(&client.tools_call(
         "read_content",
@@ -920,9 +911,6 @@ fn inspect_content_actions_formats_units_preview_and_errors() {
             "format facet missing {expected}: {values:?}"
         );
     }
-
-    client.close_and_wait();
-    fixture.fixture.stop();
 }
 
 #[test]

@@ -1,59 +1,24 @@
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::Path;
+use std::process::Output;
 
 use serde_json::{Value, json};
 use shiori_api::{
     ApiClient, AssetGetRequest, AssetsGetParams, MetadataPatch, MetadataUpdateMode,
     UpdateMetadataItem, UpdateMetadataParams,
 };
+use shiori_testkit::assert::parse_json_output as parse_json;
+use shiori_testkit::cli::{CliRunner, for_shiori_bin};
 
-fn shiori_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori"))
-}
-
-fn core_bin() -> PathBuf {
-    let shiori = shiori_bin();
-    let parent = shiori.parent().expect("shiori binary parent");
-    let candidate = parent.join(if cfg!(windows) {
-        "shiori-core.exe"
-    } else {
-        "shiori-core"
-    });
-    if candidate.is_file() {
-        candidate
-    } else {
-        panic!(
-            "shiori-core binary not found at {}; run cargo test --workspace",
-            candidate.display()
-        );
-    }
+fn cli_runner() -> CliRunner {
+    for_shiori_bin(shiori_testkit::shiori_cli_bin!())
 }
 
 fn run_shiori(runtime: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(shiori_bin());
-    command
-        .arg("--runtime-dir")
-        .arg(runtime)
-        .args(args)
-        .env("SHIORI_CORE_BIN", core_bin());
-    command.output().expect("run shiori")
-}
-
-fn parse_json(output: &Output) -> Value {
-    assert!(
-        output.status.success(),
-        "command failed: status={} stdout={} stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "invalid JSON output ({error}): {}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
+    let runtime = runtime.to_string_lossy();
+    let mut full: Vec<&str> = vec!["--runtime-dir", runtime.as_ref()];
+    full.extend_from_slice(args);
+    cli_runner().run(&full)
 }
 
 fn run_json(runtime: &Path, args: &[&str]) -> Value {
@@ -141,6 +106,422 @@ fn asset_view(admin: &mut ApiClient, asset_id: &str) -> shiori_api::AssetView {
         .expect("asset")
 }
 
+fn assert_metadata_updates_and_review(runtime: &Path, tmp: &Path, a: &str, b: &str) {
+    // Metadata update (dry_run + fill_missing), idempotent actual update and revert.
+    let dry_run = run_json(
+        runtime,
+        &[
+            "metadata",
+            "update",
+            "--asset-id",
+            a,
+            "--expected-metadata-revision",
+            "1",
+            "--mode",
+            "fill_missing",
+            "--patch",
+            r#"{"series":"系列A","notes":"说明"}"#,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(dry_run["dry_run"], json!(true));
+    assert_eq!(dry_run["status"], json!("succeeded"));
+    assert_eq!(dry_run["items"][0]["status"], json!("would_update"));
+    assert_eq!(dry_run["items"][0]["applied"], json!(false));
+    assert_eq!(dry_run["items"][0]["metadata_revision"], json!(1));
+    assert_eq!(
+        dry_run["items"][0]["changed_fields"],
+        json!(["series", "notes"])
+    );
+
+    let dry_run_text = run_shiori(
+        runtime,
+        &[
+            "metadata",
+            "update",
+            "--asset-id",
+            a,
+            "--expected-metadata-revision",
+            "1",
+            "--mode",
+            "fill_missing",
+            "--patch",
+            r#"{"series":"系列A","notes":"说明"}"#,
+            "--dry-run",
+        ],
+    );
+    assert!(dry_run_text.status.success());
+    let text = String::from_utf8_lossy(&dry_run_text.stdout);
+    assert!(text.contains("Status: succeeded"));
+    assert!(text.contains("would_update"));
+
+    let update_args = [
+        "metadata",
+        "update",
+        "--asset-id",
+        a,
+        "--expected-metadata-revision",
+        "1",
+        "--mode",
+        "fill_missing",
+        "--patch",
+        r#"{"series":"系列A","notes":"说明"}"#,
+        "--idempotency-key",
+        "cli-meta-1",
+        "--json",
+    ];
+    let updated = run_json(runtime, &update_args);
+    assert_eq!(updated["items"][0]["status"], json!("updated"));
+    assert_eq!(updated["items"][0]["metadata_revision"], json!(2));
+    assert_eq!(
+        updated["items"][0]["changed_fields"],
+        json!(["series", "notes"])
+    );
+    let replayed = run_json(runtime, &update_args);
+    assert_eq!(replayed, updated);
+
+    let reverted = run_json(
+        runtime,
+        &[
+            "metadata",
+            "revert",
+            "--asset-id",
+            a,
+            "--expected-metadata-revision",
+            "2",
+            "--to-revision",
+            "1",
+            "--field",
+            "notes",
+            "--json",
+        ],
+    );
+    assert_eq!(reverted["items"][0]["status"], json!("updated"));
+    assert_eq!(reverted["items"][0]["metadata_revision"], json!(3));
+    assert_eq!(reverted["items"][0]["changed_fields"], json!(["notes"]));
+
+    // Batch items file form.
+    let items_file = tmp.join("metadata_items.json");
+    fs::write(
+        &items_file,
+        serde_json::to_vec(&json!([{
+            "asset_id": b,
+            "expected_metadata_revision": 1,
+            "patch": { "summary": "批量摘要" }
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    let batch_dry = run_json(
+        runtime,
+        &[
+            "metadata",
+            "update",
+            "--items",
+            items_file.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(batch_dry["items"][0]["status"], json!("would_update"));
+    assert_eq!(batch_dry["items"][0]["changed_fields"], json!(["summary"]));
+
+    // Extract metadata written by an AI data session, then accept it via CLI review.
+    let ai_session = run_json(
+        runtime,
+        &[
+            "session",
+            "issue",
+            "--subject",
+            "cli-ai",
+            "--adapter",
+            "mcp",
+            "--tier",
+            "metadata_write",
+            "--principal-kind",
+            "ai",
+            "--json",
+        ],
+    );
+    let token = ai_session["token"].as_str().unwrap().to_string();
+    let mut data = ApiClient::connect_data(runtime, &token).expect("data client");
+    data.assets_update_metadata(
+        &UpdateMetadataParams {
+            approval_id: None,
+            dry_run: None,
+            atomic: None,
+            items: vec![UpdateMetadataItem {
+                asset_id: b.to_string(),
+                expected_metadata_revision: 1,
+                expected_version: None,
+                mode: Some(MetadataUpdateMode::Merge),
+                patch: MetadataPatch {
+                    category: Some("分类".to_string()),
+                    ..MetadataPatch::default()
+                },
+            }],
+        },
+        None,
+    )
+    .expect("ai metadata update");
+    let reviewed = run_json(
+        runtime,
+        &[
+            "metadata",
+            "review",
+            "--asset-id",
+            b,
+            "--expected-metadata-revision",
+            "2",
+            "--field",
+            "category",
+            "--json",
+        ],
+    );
+    assert_eq!(reviewed["items"][0]["status"], json!("reviewed"));
+    assert_eq!(reviewed["items"][0]["applied"], json!(true));
+    assert_eq!(reviewed["items"][0]["fields"], json!(["category"]));
+    let reviewed_again = run_json(
+        runtime,
+        &[
+            "metadata",
+            "review",
+            "--asset-id",
+            b,
+            "--expected-metadata-revision",
+            "2",
+            "--field",
+            "category",
+            "--json",
+        ],
+    );
+    assert_eq!(reviewed_again["items"][0]["status"], json!("unchanged"));
+    let mut admin = ApiClient::connect_admin(runtime).expect("admin client");
+    let a_view = asset_view(&mut admin, a);
+    assert_eq!(a_view.metadata_revision, 3);
+    assert_eq!(a_view.metadata.fields.series.as_deref(), Some("系列A"));
+    assert!(a_view.metadata.fields.notes.is_none());
+    let b_view = asset_view(&mut admin, b);
+    assert_eq!(b_view.metadata_revision, 2);
+    assert_eq!(b_view.metadata.fields.category.as_deref(), Some("分类"));
+    assert_eq!(
+        b_view
+            .metadata
+            .field_sources
+            .get("category")
+            .and_then(|source| source.review_status),
+        Some(shiori_api::ReviewStatus::Accepted)
+    );
+}
+
+fn assert_collections_flow(runtime: &Path, a: &str, b: &str) {
+    // Collections: create, list, add, search filters, coverage/batch scope, rename/remove/delete.
+    let created = run_json(
+        runtime,
+        &[
+            "collection",
+            "create",
+            "--name",
+            "集合甲",
+            "--description",
+            "测试集合",
+            "--json",
+        ],
+    );
+    let collection_id = created["operations"][0]["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(created["operations"][0]["revision"], json!(1));
+    let listed = run_json(runtime, &["collection", "list", "--json"]);
+    assert_eq!(
+        listed["collections"][0]["collection_id"],
+        json!(collection_id)
+    );
+    assert_eq!(listed["collections"][0]["name"], json!("集合甲"));
+    let listed_text = run_shiori(runtime, &["collection", "list"]);
+    assert!(listed_text.status.success());
+    assert!(String::from_utf8_lossy(&listed_text.stdout).contains("集合甲"));
+
+    let added = run_json(
+        runtime,
+        &[
+            "collection",
+            "add",
+            "--collection-id",
+            &collection_id,
+            "--asset-id",
+            &format!("{a},{b}"),
+            "--json",
+        ],
+    );
+    assert_eq!(added["operations"][0]["added"], json!([a, b]));
+    assert_eq!(added["operations"][0]["revision"], json!(2));
+
+    let search_collection = run_json(
+        runtime,
+        &["search", "--collection", &collection_id, "--json"],
+    );
+    assert_eq!(search_collection["items"].as_array().unwrap().len(), 2);
+    let search_series = run_json(
+        runtime,
+        &[
+            "search",
+            "--collection",
+            &collection_id,
+            "--series",
+            "系列A",
+            "--json",
+        ],
+    );
+    let series_items = search_series["items"].as_array().unwrap();
+    assert_eq!(series_items.len(), 1);
+    assert_eq!(series_items[0]["asset_id"], json!(a));
+    assert_eq!(series_items[0]["series"], json!("系列A"));
+    let search_series_text = run_shiori(
+        runtime,
+        &[
+            "search",
+            "--collection",
+            &collection_id,
+            "--series",
+            "系列A",
+        ],
+    );
+    assert!(search_series_text.status.success());
+    assert!(String::from_utf8_lossy(&search_series_text.stdout).contains("series: 系列A"));
+    let search_category = run_json(
+        runtime,
+        &[
+            "search",
+            "--collection",
+            &collection_id,
+            "--category",
+            "分类",
+            "--json",
+        ],
+    );
+    let category_items = search_category["items"].as_array().unwrap();
+    assert_eq!(category_items.len(), 1);
+    assert_eq!(category_items[0]["asset_id"], json!(b));
+    assert_eq!(category_items[0]["title"], json!("CLI 资产 B"));
+    let search_category_text = run_shiori(
+        runtime,
+        &[
+            "search",
+            "--collection",
+            &collection_id,
+            "--category",
+            "分类",
+        ],
+    );
+    assert!(search_category_text.status.success());
+    assert!(
+        String::from_utf8_lossy(&search_category_text.stdout).contains("\"category\":\"分类\"")
+    );
+    let search_missing = run_json(
+        runtime,
+        &[
+            "search",
+            "--collection",
+            &collection_id,
+            "--missing-field",
+            "series",
+            "--json",
+        ],
+    );
+    let missing_items = search_missing["items"].as_array().unwrap();
+    assert_eq!(missing_items.len(), 1);
+    assert_eq!(missing_items[0]["asset_id"], json!(b));
+
+    let coverage = run_json(
+        runtime,
+        &[
+            "analysis",
+            "coverage",
+            "--collection",
+            &collection_id,
+            "--json",
+        ],
+    );
+    assert_eq!(coverage["collection_id"], json!(collection_id));
+    assert_eq!(coverage["total_active"], json!(2));
+    let preview = run_json(
+        runtime,
+        &[
+            "analysis",
+            "preview",
+            "--task-kind",
+            "semantic_analysis",
+            "--collection-id",
+            &collection_id,
+            "--json",
+        ],
+    );
+    assert_eq!(preview["eligible_assets"], json!(2));
+    assert_eq!(preview["restricted_units"], json!(2));
+    let submitted = run_json(
+        runtime,
+        &[
+            "analysis",
+            "submit",
+            "--task-kind",
+            "semantic_analysis",
+            "--collection-id",
+            &collection_id,
+            "--json",
+        ],
+    );
+    assert_eq!(submitted["status"], json!("queued"));
+    assert_eq!(submitted["unit_count"], json!(2));
+
+    let renamed = run_json(
+        runtime,
+        &[
+            "collection",
+            "rename",
+            "--collection-id",
+            &collection_id,
+            "--name",
+            "集合乙",
+            "--expected-revision",
+            "2",
+            "--json",
+        ],
+    );
+    assert_eq!(renamed["operations"][0]["revision"], json!(3));
+    let removed = run_json(
+        runtime,
+        &[
+            "collection",
+            "remove",
+            "--collection-id",
+            &collection_id,
+            "--asset-id",
+            a,
+            "--json",
+        ],
+    );
+    assert_eq!(removed["operations"][0]["removed"], json!([a]));
+    assert_eq!(removed["operations"][0]["revision"], json!(4));
+    let deleted = run_json(
+        runtime,
+        &[
+            "collection",
+            "delete",
+            "--collection-id",
+            &collection_id,
+            "--expected-revision",
+            "4",
+            "--json",
+        ],
+    );
+    assert_eq!(deleted["operations"][0]["status"], json!("applied"));
+    let listed = run_json(runtime, &["collection", "list", "--json"]);
+    assert!(listed["collections"].as_array().unwrap().is_empty());
+}
+
 #[test]
 fn cli_metadata_collections_policies_tags_terms_audit_jobs_search_and_coverage() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -216,417 +597,9 @@ fn cli_metadata_collections_policies_tags_terms_audit_jobs_search_and_coverage()
     let a = items[0]["asset_id"].as_str().unwrap().to_string();
     let b = items[1]["asset_id"].as_str().unwrap().to_string();
 
-    // Metadata update (dry_run + fill_missing), idempotent actual update and revert.
-    let dry_run = run_json(
-        &runtime,
-        &[
-            "metadata",
-            "update",
-            "--asset-id",
-            &a,
-            "--expected-metadata-revision",
-            "1",
-            "--mode",
-            "fill_missing",
-            "--patch",
-            r#"{"series":"系列A","notes":"说明"}"#,
-            "--dry-run",
-            "--json",
-        ],
-    );
-    assert_eq!(dry_run["dry_run"], json!(true));
-    assert_eq!(dry_run["status"], json!("succeeded"));
-    assert_eq!(dry_run["items"][0]["status"], json!("would_update"));
-    assert_eq!(dry_run["items"][0]["applied"], json!(false));
-    assert_eq!(dry_run["items"][0]["metadata_revision"], json!(1));
-    assert_eq!(
-        dry_run["items"][0]["changed_fields"],
-        json!(["series", "notes"])
-    );
+    assert_metadata_updates_and_review(&runtime, tmp.path(), &a, &b);
 
-    let dry_run_text = run_shiori(
-        &runtime,
-        &[
-            "metadata",
-            "update",
-            "--asset-id",
-            &a,
-            "--expected-metadata-revision",
-            "1",
-            "--mode",
-            "fill_missing",
-            "--patch",
-            r#"{"series":"系列A","notes":"说明"}"#,
-            "--dry-run",
-        ],
-    );
-    assert!(dry_run_text.status.success());
-    let text = String::from_utf8_lossy(&dry_run_text.stdout);
-    assert!(text.contains("Status: succeeded"));
-    assert!(text.contains("would_update"));
-
-    let update_args = [
-        "metadata",
-        "update",
-        "--asset-id",
-        a.as_str(),
-        "--expected-metadata-revision",
-        "1",
-        "--mode",
-        "fill_missing",
-        "--patch",
-        r#"{"series":"系列A","notes":"说明"}"#,
-        "--idempotency-key",
-        "cli-meta-1",
-        "--json",
-    ];
-    let updated = run_json(&runtime, &update_args);
-    assert_eq!(updated["items"][0]["status"], json!("updated"));
-    assert_eq!(updated["items"][0]["metadata_revision"], json!(2));
-    assert_eq!(
-        updated["items"][0]["changed_fields"],
-        json!(["series", "notes"])
-    );
-    let replayed = run_json(&runtime, &update_args);
-    assert_eq!(replayed, updated);
-
-    let reverted = run_json(
-        &runtime,
-        &[
-            "metadata",
-            "revert",
-            "--asset-id",
-            &a,
-            "--expected-metadata-revision",
-            "2",
-            "--to-revision",
-            "1",
-            "--field",
-            "notes",
-            "--json",
-        ],
-    );
-    assert_eq!(reverted["items"][0]["status"], json!("updated"));
-    assert_eq!(reverted["items"][0]["metadata_revision"], json!(3));
-    assert_eq!(reverted["items"][0]["changed_fields"], json!(["notes"]));
-
-    // Batch items file form.
-    let items_file = tmp.path().join("metadata_items.json");
-    fs::write(
-        &items_file,
-        serde_json::to_vec(&json!([{
-            "asset_id": b,
-            "expected_metadata_revision": 1,
-            "patch": { "summary": "批量摘要" }
-        }]))
-        .unwrap(),
-    )
-    .unwrap();
-    let batch_dry = run_json(
-        &runtime,
-        &[
-            "metadata",
-            "update",
-            "--items",
-            items_file.to_str().unwrap(),
-            "--dry-run",
-            "--json",
-        ],
-    );
-    assert_eq!(batch_dry["items"][0]["status"], json!("would_update"));
-    assert_eq!(batch_dry["items"][0]["changed_fields"], json!(["summary"]));
-
-    // Extract metadata written by an AI data session, then accept it via CLI review.
-    let ai_session = run_json(
-        &runtime,
-        &[
-            "session",
-            "issue",
-            "--subject",
-            "cli-ai",
-            "--adapter",
-            "mcp",
-            "--tier",
-            "metadata_write",
-            "--principal-kind",
-            "ai",
-            "--json",
-        ],
-    );
-    let token = ai_session["token"].as_str().unwrap().to_string();
-    let mut data = ApiClient::connect_data(&runtime, &token).expect("data client");
-    data.assets_update_metadata(
-        &UpdateMetadataParams {
-            approval_id: None,
-            dry_run: None,
-            atomic: None,
-            items: vec![UpdateMetadataItem {
-                asset_id: b.clone(),
-                expected_metadata_revision: 1,
-                expected_version: None,
-                mode: Some(MetadataUpdateMode::Merge),
-                patch: MetadataPatch {
-                    category: Some("分类".to_string()),
-                    ..MetadataPatch::default()
-                },
-            }],
-        },
-        None,
-    )
-    .expect("ai metadata update");
-    let reviewed = run_json(
-        &runtime,
-        &[
-            "metadata",
-            "review",
-            "--asset-id",
-            &b,
-            "--expected-metadata-revision",
-            "2",
-            "--field",
-            "category",
-            "--json",
-        ],
-    );
-    assert_eq!(reviewed["items"][0]["status"], json!("reviewed"));
-    assert_eq!(reviewed["items"][0]["applied"], json!(true));
-    assert_eq!(reviewed["items"][0]["fields"], json!(["category"]));
-    let reviewed_again = run_json(
-        &runtime,
-        &[
-            "metadata",
-            "review",
-            "--asset-id",
-            &b,
-            "--expected-metadata-revision",
-            "2",
-            "--field",
-            "category",
-            "--json",
-        ],
-    );
-    assert_eq!(reviewed_again["items"][0]["status"], json!("unchanged"));
-    let mut admin = ApiClient::connect_admin(&runtime).expect("admin client");
-    let a_view = asset_view(&mut admin, &a);
-    assert_eq!(a_view.metadata_revision, 3);
-    assert_eq!(a_view.metadata.fields.series.as_deref(), Some("系列A"));
-    assert!(a_view.metadata.fields.notes.is_none());
-    let b_view = asset_view(&mut admin, &b);
-    assert_eq!(b_view.metadata_revision, 2);
-    assert_eq!(b_view.metadata.fields.category.as_deref(), Some("分类"));
-    assert_eq!(
-        b_view
-            .metadata
-            .field_sources
-            .get("category")
-            .and_then(|source| source.review_status),
-        Some(shiori_api::ReviewStatus::Accepted)
-    );
-
-    // Collections: create, list, add, search filters, coverage/batch scope, rename/remove/delete.
-    let created = run_json(
-        &runtime,
-        &[
-            "collection",
-            "create",
-            "--name",
-            "集合甲",
-            "--description",
-            "测试集合",
-            "--json",
-        ],
-    );
-    let collection_id = created["operations"][0]["collection_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(created["operations"][0]["revision"], json!(1));
-    let listed = run_json(&runtime, &["collection", "list", "--json"]);
-    assert_eq!(
-        listed["collections"][0]["collection_id"],
-        json!(collection_id)
-    );
-    assert_eq!(listed["collections"][0]["name"], json!("集合甲"));
-    let listed_text = run_shiori(&runtime, &["collection", "list"]);
-    assert!(listed_text.status.success());
-    assert!(String::from_utf8_lossy(&listed_text.stdout).contains("集合甲"));
-
-    let added = run_json(
-        &runtime,
-        &[
-            "collection",
-            "add",
-            "--collection-id",
-            &collection_id,
-            "--asset-id",
-            &format!("{a},{b}"),
-            "--json",
-        ],
-    );
-    assert_eq!(added["operations"][0]["added"], json!([a, b]));
-    assert_eq!(added["operations"][0]["revision"], json!(2));
-
-    let search_collection = run_json(
-        &runtime,
-        &["search", "--collection", &collection_id, "--json"],
-    );
-    assert_eq!(search_collection["items"].as_array().unwrap().len(), 2);
-    let search_series = run_json(
-        &runtime,
-        &[
-            "search",
-            "--collection",
-            &collection_id,
-            "--series",
-            "系列A",
-            "--json",
-        ],
-    );
-    let series_items = search_series["items"].as_array().unwrap();
-    assert_eq!(series_items.len(), 1);
-    assert_eq!(series_items[0]["asset_id"], json!(a));
-    assert_eq!(series_items[0]["series"], json!("系列A"));
-    let search_series_text = run_shiori(
-        &runtime,
-        &[
-            "search",
-            "--collection",
-            &collection_id,
-            "--series",
-            "系列A",
-        ],
-    );
-    assert!(search_series_text.status.success());
-    assert!(String::from_utf8_lossy(&search_series_text.stdout).contains("series: 系列A"));
-    let search_category = run_json(
-        &runtime,
-        &[
-            "search",
-            "--collection",
-            &collection_id,
-            "--category",
-            "分类",
-            "--json",
-        ],
-    );
-    let category_items = search_category["items"].as_array().unwrap();
-    assert_eq!(category_items.len(), 1);
-    assert_eq!(category_items[0]["asset_id"], json!(b));
-    assert_eq!(category_items[0]["title"], json!("CLI 资产 B"));
-    let search_category_text = run_shiori(
-        &runtime,
-        &[
-            "search",
-            "--collection",
-            &collection_id,
-            "--category",
-            "分类",
-        ],
-    );
-    assert!(search_category_text.status.success());
-    assert!(
-        String::from_utf8_lossy(&search_category_text.stdout).contains("\"category\":\"分类\"")
-    );
-    let search_missing = run_json(
-        &runtime,
-        &[
-            "search",
-            "--collection",
-            &collection_id,
-            "--missing-field",
-            "series",
-            "--json",
-        ],
-    );
-    let missing_items = search_missing["items"].as_array().unwrap();
-    assert_eq!(missing_items.len(), 1);
-    assert_eq!(missing_items[0]["asset_id"], json!(b));
-
-    let coverage = run_json(
-        &runtime,
-        &[
-            "analysis",
-            "coverage",
-            "--collection",
-            &collection_id,
-            "--json",
-        ],
-    );
-    assert_eq!(coverage["collection_id"], json!(collection_id));
-    assert_eq!(coverage["total_active"], json!(2));
-    let preview = run_json(
-        &runtime,
-        &[
-            "analysis",
-            "preview",
-            "--task-kind",
-            "semantic_analysis",
-            "--collection-id",
-            &collection_id,
-            "--json",
-        ],
-    );
-    assert_eq!(preview["eligible_assets"], json!(2));
-    assert_eq!(preview["restricted_units"], json!(2));
-    let submitted = run_json(
-        &runtime,
-        &[
-            "analysis",
-            "submit",
-            "--task-kind",
-            "semantic_analysis",
-            "--collection-id",
-            &collection_id,
-            "--json",
-        ],
-    );
-    assert_eq!(submitted["status"], json!("queued"));
-    assert_eq!(submitted["unit_count"], json!(2));
-
-    let renamed = run_json(
-        &runtime,
-        &[
-            "collection",
-            "rename",
-            "--collection-id",
-            &collection_id,
-            "--name",
-            "集合乙",
-            "--expected-revision",
-            "2",
-            "--json",
-        ],
-    );
-    assert_eq!(renamed["operations"][0]["revision"], json!(3));
-    let removed = run_json(
-        &runtime,
-        &[
-            "collection",
-            "remove",
-            "--collection-id",
-            &collection_id,
-            "--asset-id",
-            &a,
-            "--json",
-        ],
-    );
-    assert_eq!(removed["operations"][0]["removed"], json!([a]));
-    assert_eq!(removed["operations"][0]["revision"], json!(4));
-    let deleted = run_json(
-        &runtime,
-        &[
-            "collection",
-            "delete",
-            "--collection-id",
-            &collection_id,
-            "--expected-revision",
-            "4",
-            "--json",
-        ],
-    );
-    assert_eq!(deleted["operations"][0]["status"], json!("applied"));
-    let listed = run_json(&runtime, &["collection", "list", "--json"]);
-    assert!(listed["collections"].as_array().unwrap().is_empty());
+    assert_collections_flow(&runtime, &a, &b);
 
     // Field policies.
     let policies = run_json(&runtime, &["field-policy", "list", "--json"]);

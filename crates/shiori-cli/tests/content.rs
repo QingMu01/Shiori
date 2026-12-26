@@ -1,55 +1,20 @@
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::Path;
+use std::process::Output;
 
 use serde_json::{Value, json};
+use shiori_testkit::assert::parse_json_output as parse_json;
+use shiori_testkit::cli::{CliRunner, for_shiori_bin};
 
-fn shiori_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori"))
-}
-
-fn core_bin() -> PathBuf {
-    let shiori = shiori_bin();
-    let parent = shiori.parent().expect("shiori binary parent");
-    let candidate = parent.join(if cfg!(windows) {
-        "shiori-core.exe"
-    } else {
-        "shiori-core"
-    });
-    if candidate.is_file() {
-        candidate
-    } else {
-        panic!(
-            "shiori-core binary not found at {}; run cargo test --workspace",
-            candidate.display()
-        );
-    }
+fn cli_runner() -> CliRunner {
+    for_shiori_bin(shiori_testkit::shiori_cli_bin!())
 }
 
 fn run_shiori(runtime: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(shiori_bin());
-    command
-        .arg("--runtime-dir")
-        .arg(runtime)
-        .args(args)
-        .env("SHIORI_CORE_BIN", core_bin());
-    command.output().expect("run shiori")
-}
-
-fn parse_json(output: &Output) -> Value {
-    assert!(
-        output.status.success(),
-        "command failed: status={} stdout={} stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "invalid JSON output ({error}): {}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
+    let runtime = runtime.to_string_lossy();
+    let mut full: Vec<&str> = vec!["--runtime-dir", runtime.as_ref()];
+    full.extend_from_slice(args);
+    cli_runner().run(&full)
 }
 
 fn run_json(runtime: &Path, args: &[&str]) -> Value {
@@ -521,6 +486,408 @@ fn cli_upload_session_import_plan_commit_and_cancel() {
     stop_core(&runtime);
 }
 
+fn assert_asset_detect(runtime: &Path, root_id: &str) {
+    // detect: JSON and human output expose candidate details.
+    let detect = run_json(
+        runtime,
+        &[
+            "asset",
+            "detect",
+            "--root-id",
+            root_id,
+            "--source",
+            "synthetic/grid.png",
+            "--json",
+        ],
+    );
+    assert_eq!(detect["source"], json!("synthetic/grid.png"));
+    assert_eq!(detect["source_width"], json!(72));
+    assert_eq!(detect["source_height"], json!(72));
+    let candidates = detect["candidates"].as_array().unwrap();
+    assert!(
+        candidates
+            .iter()
+            .any(|candidate| candidate["source_kind"] == json!("detected")
+                && candidate["frame_structure"]["mode"] == json!("grid"))
+    );
+    assert_eq!(candidates.last().unwrap()["source_kind"], json!("single"));
+    let detect_text = run_text(
+        runtime,
+        &[
+            "asset",
+            "detect",
+            "--root-id",
+            root_id,
+            "--source",
+            "synthetic/grid.png",
+        ],
+    );
+    assert!(
+        detect_text.contains("source_kind=detected"),
+        "detect text: {detect_text}"
+    );
+    assert!(
+        detect_text.contains("source_kind=single"),
+        "detect text: {detect_text}"
+    );
+    assert!(
+        detect_text.contains("frame_structure={"),
+        "detect text: {detect_text}"
+    );
+    assert!(
+        detect_text.contains("summary: mode="),
+        "detect text: {detect_text}"
+    );
+    assert!(
+        detect_text.contains("timing_assumed"),
+        "detect text: {detect_text}"
+    );
+}
+
+fn replace_asset_content(runtime: &Path, asset_id: &str, v1: &str, root_id: &str) -> String {
+    // replace_content: dry run reports a plan without writing; formal reuse
+    // creates a new version with the same frame structure.
+    let replace_dry_text = run_text(
+        runtime,
+        &[
+            "asset",
+            "replace-content",
+            "--asset-id",
+            asset_id,
+            "--expected-version",
+            v1,
+            "--root-id",
+            root_id,
+            "--source",
+            "replacement.png",
+            "--frame-structure",
+            r#"{"mode":"single"}"#,
+            "--dry-run",
+        ],
+    );
+    assert!(
+        replace_dry_text.contains("Applied: false"),
+        "replace dry text: {replace_dry_text}"
+    );
+    assert!(
+        replace_dry_text.contains("Plan: class=static_image"),
+        "replace dry text: {replace_dry_text}"
+    );
+    let replace = run_json(
+        runtime,
+        &[
+            "asset",
+            "replace-content",
+            "--asset-id",
+            asset_id,
+            "--expected-version",
+            v1,
+            "--root-id",
+            root_id,
+            "--source",
+            "replacement.png",
+            "--reuse-frame-structure",
+            "--idempotency-key",
+            "replace-1",
+            "--json",
+        ],
+    );
+    assert_eq!(replace["dry_run"], json!(false));
+    assert_eq!(replace["applied"], json!(true));
+    assert_eq!(replace["previous_version_id"], json!(v1));
+    let v2 = replace["current_version_id"].as_str().unwrap().to_string();
+    assert_ne!(v2, v1);
+    assert_eq!(replace["new_version_id"], json!(v2));
+    assert_eq!(replace["version"]["origin"], json!("replace_content"));
+    assert_eq!(replace["version"]["version_number"], json!(2));
+    assert_eq!(replace["version"]["frame_map"]["mode"], json!("grid"));
+    assert!(replace.get("plan").is_none());
+
+    v2
+}
+
+fn set_frame_structure_changes(runtime: &Path, tmp: &Path, asset_id: &str, v2: &str) -> String {
+    // set_frame_structure: dry run then formal FPS change, plus stale conflict.
+    let fps24_path = tmp.join("fps24.json");
+    fs::write(
+        &fps24_path,
+        serde_json::to_vec(&grid_frame_structure(24.0)).unwrap(),
+    )
+    .unwrap();
+    let set_dry = run_json(
+        runtime,
+        &[
+            "asset",
+            "set-frame-structure",
+            "--asset-id",
+            asset_id,
+            "--expected-version",
+            v2,
+            "--frame-structure",
+            fps24_path.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(set_dry["status"], json!("would_update"));
+    assert_eq!(set_dry["changed"], json!(true));
+    assert_eq!(set_dry["applied"], json!(false));
+    assert_eq!(set_dry["previous_version_id"], json!(v2));
+    assert_eq!(set_dry["current_version_id"], json!(v2));
+    assert_eq!(set_dry["plan"]["sequences"][0]["fps"], json!(24.0));
+    assert!(set_dry.get("version").is_none());
+    assert_eq!(set_dry["diff"]["changed"], json!(true));
+    assert_eq!(
+        set_dry["diff"]["sequences_changed"][0]["name"],
+        json!("default")
+    );
+    assert_eq!(
+        set_dry["diff"]["sequences_changed"][0]["fields"],
+        json!(["fps"])
+    );
+
+    let fps24_inline = serde_json::to_string(&grid_frame_structure(24.0)).unwrap();
+    let set_formal = run_json(
+        runtime,
+        &[
+            "asset",
+            "set-frame-structure",
+            "--asset-id",
+            asset_id,
+            "--expected-version",
+            v2,
+            "--frame-structure",
+            &fps24_inline,
+            "--idempotency-key",
+            "set-fps-24",
+            "--json",
+        ],
+    );
+    assert_eq!(set_formal["status"], json!("updated"));
+    assert_eq!(set_formal["applied"], json!(true));
+    assert_eq!(set_formal["changed"], json!(true));
+    assert_eq!(set_formal["previous_version_id"], json!(v2));
+    let v3 = set_formal["current_version_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(set_formal["new_version_id"], json!(v3));
+    assert_eq!(set_formal["version"]["origin"], json!("structure_update"));
+    assert_eq!(set_formal["version"]["version_number"], json!(3));
+    assert_eq!(set_formal["version"]["sequences"][0]["fps"], json!(24.0));
+    assert!(set_formal.get("plan").is_none());
+
+    let fps12_inline = serde_json::to_string(&grid_frame_structure(12.0)).unwrap();
+    let stale = run_shiori(
+        runtime,
+        &[
+            "asset",
+            "set-frame-structure",
+            "--asset-id",
+            asset_id,
+            "--expected-version",
+            v2,
+            "--frame-structure",
+            &fps12_inline,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(!stale.status.success());
+    let stale_stderr = String::from_utf8_lossy(&stale.stderr);
+    assert!(
+        stale_stderr.contains("stale_version"),
+        "stale stderr: {stale_stderr}"
+    );
+
+    v3
+}
+
+fn restore_asset_version(runtime: &Path, asset_id: &str, v3: &str, v1: &str) -> String {
+    // restore_version: dry run plan then formal restore of v1 as v4.
+    let restore_dry = run_json(
+        runtime,
+        &[
+            "asset",
+            "restore-version",
+            "--asset-id",
+            asset_id,
+            "--expected-version",
+            v3,
+            "--version-id",
+            v1,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(restore_dry["status"], json!("would_restore"));
+    assert_eq!(restore_dry["changed"], json!(true));
+    assert_eq!(restore_dry["applied"], json!(false));
+    assert_eq!(restore_dry["restored_from_version_id"], json!(v1));
+    assert_eq!(restore_dry["current_version_id"], json!(v3));
+    assert_eq!(restore_dry["plan"]["sequences"][0]["fps"], json!(12.0));
+    assert!(restore_dry.get("version").is_none());
+
+    let restore = run_json(
+        runtime,
+        &[
+            "asset",
+            "restore-version",
+            "--asset-id",
+            asset_id,
+            "--expected-version",
+            v3,
+            "--version-id",
+            v1,
+            "--idempotency-key",
+            "restore-v1",
+            "--json",
+        ],
+    );
+    assert_eq!(restore["status"], json!("restored"));
+    assert_eq!(restore["applied"], json!(true));
+    assert_eq!(restore["changed"], json!(true));
+    assert_eq!(restore["previous_version_id"], json!(v3));
+    let v4 = restore["current_version_id"].as_str().unwrap().to_string();
+    assert_ne!(v4, v1);
+    assert_ne!(v4, v3);
+    assert_eq!(restore["new_version_id"], json!(v4));
+    assert_eq!(restore["restored_from_version_id"], json!(v1));
+    assert_eq!(restore["version"]["origin"], json!("restore"));
+    assert_eq!(restore["version"]["version_number"], json!(4));
+    assert_eq!(restore["version"]["sequences"][0]["fps"], json!(12.0));
+    assert!(restore.get("plan").is_none());
+
+    v4
+}
+
+fn trash_and_restore_asset(runtime: &Path, asset_id: &str, asset_b: &str, v4: &str) {
+    // trash (including delete alias), then restore.
+    let alias = run_json(
+        runtime,
+        &[
+            "asset",
+            "delete",
+            "--asset-id",
+            asset_b,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(alias["items"][0]["status"], json!("would_trash"));
+    let trash_dry = run_json(
+        runtime,
+        &[
+            "asset",
+            "trash",
+            "--asset-id",
+            asset_id,
+            "--expected-version",
+            v4,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(trash_dry["dry_run"], json!(true));
+    assert_eq!(trash_dry["items"][0]["status"], json!("would_trash"));
+    assert_eq!(trash_dry["items"][0]["applied"], json!(false));
+    assert_eq!(trash_dry["items"][0]["changed"], json!(true));
+    assert_eq!(
+        trash_dry["items"][0]["lifecycle"]["status"],
+        json!("active")
+    );
+    assert!(trash_dry["items"][0]["purge_after"].as_str().is_some());
+    let trash_text = run_text(
+        runtime,
+        &[
+            "asset",
+            "trash",
+            "--asset-id",
+            asset_id,
+            "--expected-version",
+            v4,
+            "--idempotency-key",
+            "trash-1",
+        ],
+    );
+    assert!(
+        trash_text.contains("status=trashed"),
+        "trash text: {trash_text}"
+    );
+    assert!(
+        trash_text.contains("lifecycle=trashed"),
+        "trash text: {trash_text}"
+    );
+    assert!(
+        trash_text.contains("purge_after="),
+        "trash text: {trash_text}"
+    );
+    let trashed = run_json(runtime, &["asset", "get", "--asset-id", asset_id, "--json"]);
+    assert_eq!(
+        trashed["items"][0]["asset"]["lifecycle"]["status"],
+        json!("trashed")
+    );
+    assert!(
+        trashed["items"][0]["asset"]["lifecycle"]["purge_after"]
+            .as_str()
+            .is_some()
+    );
+
+    let restore_dry = run_json(
+        runtime,
+        &[
+            "asset",
+            "restore",
+            "--asset-id",
+            asset_id,
+            "--expected-version",
+            v4,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(restore_dry["items"][0]["status"], json!("would_restore"));
+    assert_eq!(restore_dry["items"][0]["applied"], json!(false));
+    assert_eq!(
+        restore_dry["items"][0]["lifecycle"]["status"],
+        json!("trashed")
+    );
+    let restore_text = run_text(
+        runtime,
+        &[
+            "asset",
+            "restore",
+            "--asset-id",
+            asset_id,
+            "--expected-version",
+            v4,
+            "--idempotency-key",
+            "restore-trash-1",
+        ],
+    );
+    assert!(
+        restore_text.contains("status=restored"),
+        "restore text: {restore_text}"
+    );
+    assert!(
+        restore_text.contains("lifecycle=active"),
+        "restore text: {restore_text}"
+    );
+    assert!(
+        restore_text.contains("placement=/characters/hero/moved"),
+        "restore text: {restore_text}"
+    );
+    let restored = run_json(runtime, &["asset", "get", "--asset-id", asset_id, "--json"]);
+    assert_eq!(
+        restored["items"][0]["asset"]["lifecycle"]["status"],
+        json!("active")
+    );
+    assert_eq!(
+        restored["items"][0]["asset"]["placement"]["path"],
+        json!("/characters/hero/moved")
+    );
+}
+
 #[test]
 fn cli_asset_detect_replace_frame_structure_restore_version_move_lifecycle_retention() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -645,266 +1012,11 @@ fn cli_asset_detect_replace_frame_structure_restore_version_move_lifecycle_reten
     let v1 = items[0]["version_id"].as_str().unwrap().to_string();
     let asset_b = items[1]["asset_id"].as_str().unwrap().to_string();
 
-    // detect: JSON and human output expose candidate details.
-    let detect = run_json(
-        &runtime,
-        &[
-            "asset",
-            "detect",
-            "--root-id",
-            &root_id,
-            "--source",
-            "synthetic/grid.png",
-            "--json",
-        ],
-    );
-    assert_eq!(detect["source"], json!("synthetic/grid.png"));
-    assert_eq!(detect["source_width"], json!(72));
-    assert_eq!(detect["source_height"], json!(72));
-    let candidates = detect["candidates"].as_array().unwrap();
-    assert!(
-        candidates
-            .iter()
-            .any(|candidate| candidate["source_kind"] == json!("detected")
-                && candidate["frame_structure"]["mode"] == json!("grid"))
-    );
-    assert_eq!(candidates.last().unwrap()["source_kind"], json!("single"));
-    let detect_text = run_text(
-        &runtime,
-        &[
-            "asset",
-            "detect",
-            "--root-id",
-            &root_id,
-            "--source",
-            "synthetic/grid.png",
-        ],
-    );
-    assert!(
-        detect_text.contains("source_kind=detected"),
-        "detect text: {detect_text}"
-    );
-    assert!(
-        detect_text.contains("source_kind=single"),
-        "detect text: {detect_text}"
-    );
-    assert!(
-        detect_text.contains("frame_structure={"),
-        "detect text: {detect_text}"
-    );
-    assert!(
-        detect_text.contains("summary: mode="),
-        "detect text: {detect_text}"
-    );
-    assert!(
-        detect_text.contains("timing_assumed"),
-        "detect text: {detect_text}"
-    );
+    assert_asset_detect(&runtime, &root_id);
 
-    // replace_content: dry run reports a plan without writing; formal reuse
-    // creates a new version with the same frame structure.
-    let replace_dry_text = run_text(
-        &runtime,
-        &[
-            "asset",
-            "replace-content",
-            "--asset-id",
-            &asset_id,
-            "--expected-version",
-            &v1,
-            "--root-id",
-            &root_id,
-            "--source",
-            "replacement.png",
-            "--frame-structure",
-            r#"{"mode":"single"}"#,
-            "--dry-run",
-        ],
-    );
-    assert!(
-        replace_dry_text.contains("Applied: false"),
-        "replace dry text: {replace_dry_text}"
-    );
-    assert!(
-        replace_dry_text.contains("Plan: class=static_image"),
-        "replace dry text: {replace_dry_text}"
-    );
-    let replace = run_json(
-        &runtime,
-        &[
-            "asset",
-            "replace-content",
-            "--asset-id",
-            &asset_id,
-            "--expected-version",
-            &v1,
-            "--root-id",
-            &root_id,
-            "--source",
-            "replacement.png",
-            "--reuse-frame-structure",
-            "--idempotency-key",
-            "replace-1",
-            "--json",
-        ],
-    );
-    assert_eq!(replace["dry_run"], json!(false));
-    assert_eq!(replace["applied"], json!(true));
-    assert_eq!(replace["previous_version_id"], json!(v1));
-    let v2 = replace["current_version_id"].as_str().unwrap().to_string();
-    assert_ne!(v2, v1);
-    assert_eq!(replace["new_version_id"], json!(v2));
-    assert_eq!(replace["version"]["origin"], json!("replace_content"));
-    assert_eq!(replace["version"]["version_number"], json!(2));
-    assert_eq!(replace["version"]["frame_map"]["mode"], json!("grid"));
-    assert!(replace.get("plan").is_none());
-
-    // set_frame_structure: dry run then formal FPS change, plus stale conflict.
-    let fps24_path = tmp.path().join("fps24.json");
-    fs::write(
-        &fps24_path,
-        serde_json::to_vec(&grid_frame_structure(24.0)).unwrap(),
-    )
-    .unwrap();
-    let set_dry = run_json(
-        &runtime,
-        &[
-            "asset",
-            "set-frame-structure",
-            "--asset-id",
-            &asset_id,
-            "--expected-version",
-            &v2,
-            "--frame-structure",
-            fps24_path.to_str().unwrap(),
-            "--dry-run",
-            "--json",
-        ],
-    );
-    assert_eq!(set_dry["status"], json!("would_update"));
-    assert_eq!(set_dry["changed"], json!(true));
-    assert_eq!(set_dry["applied"], json!(false));
-    assert_eq!(set_dry["previous_version_id"], json!(v2));
-    assert_eq!(set_dry["current_version_id"], json!(v2));
-    assert_eq!(set_dry["plan"]["sequences"][0]["fps"], json!(24.0));
-    assert!(set_dry.get("version").is_none());
-    assert_eq!(set_dry["diff"]["changed"], json!(true));
-    assert_eq!(
-        set_dry["diff"]["sequences_changed"][0]["name"],
-        json!("default")
-    );
-    assert_eq!(
-        set_dry["diff"]["sequences_changed"][0]["fields"],
-        json!(["fps"])
-    );
-
-    let fps24_inline = serde_json::to_string(&grid_frame_structure(24.0)).unwrap();
-    let set_formal = run_json(
-        &runtime,
-        &[
-            "asset",
-            "set-frame-structure",
-            "--asset-id",
-            &asset_id,
-            "--expected-version",
-            &v2,
-            "--frame-structure",
-            &fps24_inline,
-            "--idempotency-key",
-            "set-fps-24",
-            "--json",
-        ],
-    );
-    assert_eq!(set_formal["status"], json!("updated"));
-    assert_eq!(set_formal["applied"], json!(true));
-    assert_eq!(set_formal["changed"], json!(true));
-    assert_eq!(set_formal["previous_version_id"], json!(v2));
-    let v3 = set_formal["current_version_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(set_formal["new_version_id"], json!(v3));
-    assert_eq!(set_formal["version"]["origin"], json!("structure_update"));
-    assert_eq!(set_formal["version"]["version_number"], json!(3));
-    assert_eq!(set_formal["version"]["sequences"][0]["fps"], json!(24.0));
-    assert!(set_formal.get("plan").is_none());
-
-    let fps12_inline = serde_json::to_string(&grid_frame_structure(12.0)).unwrap();
-    let stale = run_shiori(
-        &runtime,
-        &[
-            "asset",
-            "set-frame-structure",
-            "--asset-id",
-            &asset_id,
-            "--expected-version",
-            &v2,
-            "--frame-structure",
-            &fps12_inline,
-            "--dry-run",
-            "--json",
-        ],
-    );
-    assert!(!stale.status.success());
-    let stale_stderr = String::from_utf8_lossy(&stale.stderr);
-    assert!(
-        stale_stderr.contains("stale_version"),
-        "stale stderr: {stale_stderr}"
-    );
-
-    // restore_version: dry run plan then formal restore of v1 as v4.
-    let restore_dry = run_json(
-        &runtime,
-        &[
-            "asset",
-            "restore-version",
-            "--asset-id",
-            &asset_id,
-            "--expected-version",
-            &v3,
-            "--version-id",
-            &v1,
-            "--dry-run",
-            "--json",
-        ],
-    );
-    assert_eq!(restore_dry["status"], json!("would_restore"));
-    assert_eq!(restore_dry["changed"], json!(true));
-    assert_eq!(restore_dry["applied"], json!(false));
-    assert_eq!(restore_dry["restored_from_version_id"], json!(v1));
-    assert_eq!(restore_dry["current_version_id"], json!(v3));
-    assert_eq!(restore_dry["plan"]["sequences"][0]["fps"], json!(12.0));
-    assert!(restore_dry.get("version").is_none());
-
-    let restore = run_json(
-        &runtime,
-        &[
-            "asset",
-            "restore-version",
-            "--asset-id",
-            &asset_id,
-            "--expected-version",
-            &v3,
-            "--version-id",
-            &v1,
-            "--idempotency-key",
-            "restore-v1",
-            "--json",
-        ],
-    );
-    assert_eq!(restore["status"], json!("restored"));
-    assert_eq!(restore["applied"], json!(true));
-    assert_eq!(restore["changed"], json!(true));
-    assert_eq!(restore["previous_version_id"], json!(v3));
-    let v4 = restore["current_version_id"].as_str().unwrap().to_string();
-    assert_ne!(v4, v1);
-    assert_ne!(v4, v3);
-    assert_eq!(restore["new_version_id"], json!(v4));
-    assert_eq!(restore["restored_from_version_id"], json!(v1));
-    assert_eq!(restore["version"]["origin"], json!("restore"));
-    assert_eq!(restore["version"]["version_number"], json!(4));
-    assert_eq!(restore["version"]["sequences"][0]["fps"], json!(12.0));
-    assert!(restore.get("plan").is_none());
+    let v2 = replace_asset_content(&runtime, &asset_id, &v1, &root_id);
+    let v3 = set_frame_structure_changes(&runtime, tmp.path(), &asset_id, &v2);
+    let v4 = restore_asset_version(&runtime, &asset_id, &v3, &v1);
 
     // move: dry run, formal move and placement conflict.
     let move_dry_text = run_text(
@@ -991,136 +1103,7 @@ fn cli_asset_detect_replace_frame_structure_restore_version_move_lifecycle_reten
         json!(asset_id)
     );
 
-    // trash (including delete alias), then restore.
-    let alias = run_json(
-        &runtime,
-        &[
-            "asset",
-            "delete",
-            "--asset-id",
-            &asset_b,
-            "--dry-run",
-            "--json",
-        ],
-    );
-    assert_eq!(alias["items"][0]["status"], json!("would_trash"));
-    let trash_dry = run_json(
-        &runtime,
-        &[
-            "asset",
-            "trash",
-            "--asset-id",
-            &asset_id,
-            "--expected-version",
-            &v4,
-            "--dry-run",
-            "--json",
-        ],
-    );
-    assert_eq!(trash_dry["dry_run"], json!(true));
-    assert_eq!(trash_dry["items"][0]["status"], json!("would_trash"));
-    assert_eq!(trash_dry["items"][0]["applied"], json!(false));
-    assert_eq!(trash_dry["items"][0]["changed"], json!(true));
-    assert_eq!(
-        trash_dry["items"][0]["lifecycle"]["status"],
-        json!("active")
-    );
-    assert!(trash_dry["items"][0]["purge_after"].as_str().is_some());
-    let trash_text = run_text(
-        &runtime,
-        &[
-            "asset",
-            "trash",
-            "--asset-id",
-            &asset_id,
-            "--expected-version",
-            &v4,
-            "--idempotency-key",
-            "trash-1",
-        ],
-    );
-    assert!(
-        trash_text.contains("status=trashed"),
-        "trash text: {trash_text}"
-    );
-    assert!(
-        trash_text.contains("lifecycle=trashed"),
-        "trash text: {trash_text}"
-    );
-    assert!(
-        trash_text.contains("purge_after="),
-        "trash text: {trash_text}"
-    );
-    let trashed = run_json(
-        &runtime,
-        &["asset", "get", "--asset-id", &asset_id, "--json"],
-    );
-    assert_eq!(
-        trashed["items"][0]["asset"]["lifecycle"]["status"],
-        json!("trashed")
-    );
-    assert!(
-        trashed["items"][0]["asset"]["lifecycle"]["purge_after"]
-            .as_str()
-            .is_some()
-    );
-
-    let restore_dry = run_json(
-        &runtime,
-        &[
-            "asset",
-            "restore",
-            "--asset-id",
-            &asset_id,
-            "--expected-version",
-            &v4,
-            "--dry-run",
-            "--json",
-        ],
-    );
-    assert_eq!(restore_dry["items"][0]["status"], json!("would_restore"));
-    assert_eq!(restore_dry["items"][0]["applied"], json!(false));
-    assert_eq!(
-        restore_dry["items"][0]["lifecycle"]["status"],
-        json!("trashed")
-    );
-    let restore_text = run_text(
-        &runtime,
-        &[
-            "asset",
-            "restore",
-            "--asset-id",
-            &asset_id,
-            "--expected-version",
-            &v4,
-            "--idempotency-key",
-            "restore-trash-1",
-        ],
-    );
-    assert!(
-        restore_text.contains("status=restored"),
-        "restore text: {restore_text}"
-    );
-    assert!(
-        restore_text.contains("lifecycle=active"),
-        "restore text: {restore_text}"
-    );
-    assert!(
-        restore_text.contains("placement=/characters/hero/moved"),
-        "restore text: {restore_text}"
-    );
-    let restored = run_json(
-        &runtime,
-        &["asset", "get", "--asset-id", &asset_id, "--json"],
-    );
-    assert_eq!(
-        restored["items"][0]["asset"]["lifecycle"]["status"],
-        json!("active")
-    );
-    assert_eq!(
-        restored["items"][0]["asset"]["placement"]["path"],
-        json!("/characters/hero/moved")
-    );
+    trash_and_restore_asset(&runtime, &asset_id, &asset_b, &v4);
 
     // retention get/set and purge dry run/formal.
     let policy = run_json(&runtime, &["retention", "get", "--json"]);

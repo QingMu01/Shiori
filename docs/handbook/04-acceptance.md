@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.32 |
+| 版本 | v0.33 |
 | 日期 | 2026-12-26 |
-| 依据 | [设计书 v0.40](../DESIGN.md) · [实现与交付计划 v0.37](../IMPLEMENTATION.md) |
+| 依据 | [设计书 v0.40](../DESIGN.md) · [实现与交付计划 v0.38](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
@@ -1332,6 +1332,44 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 
 沿用 0.3.0 口径：Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件重建均未验证；P2-2 `category` 词法索引未实现；P0-3b 读池/跨请求快照缓存未引入。未执行前不标记为已验证。
 
+## 测试重构与结构治理复验（2026-12-26）
+
+### 范围与基线
+
+- 仅重构测试与 CI，不修改产品契约、库 schema 或 MCP 工具面（schema v23，工具面 21/13/15/21，应用版本保持 0.3.1）。
+- 在 `0.3.1` 基线提交之上新建 `test/refactor-test-harness` 分支实施；新增内部 `crates/shiori-testkit` 作为 dev-dependency，不进入发布二进制或归档。
+- 反馈循环：CI 同分支并发取消；PR 只跑 Linux/Windows `build`，`release`/`release-smoke`/`arch-package` 仅在 `main`/tag 运行；Rust 测试使用 `--no-fail-fast`；Linux/Windows 显式安装 ffmpeg/ffprobe/pdftotext/unzip 并设置 `SHIORI_REQUIRE_FFMPEG_TESTS=1`、`SHIORI_REQUIRE_EXTERNAL_TOOLS=1`。
+- 公共支撑：`shiori-testkit` 提供 `CoreServer`（统一环境清理、启动就绪、停止/超时 kill 与日志尾部）、`TestWorkspace`（先停进程后删临时目录）、`wait_until`/`wait_job_terminal`/可缩放期限（`SHIORI_TEST_TIMEOUT_SCALE`）、`CliRunner`（清除 `SHIORI_*`、路径参数、输出与超时诊断）、统一工具探测/跳过/强制语义、`expect_api_error`、`parse_json_output`、`assert_path_eq`。
+
+### 迁移与修复要点
+
+| 项 | 行为要点 | 证据 |
+|---|---|---|
+| P0 生命周期 | 为 `phase4_1`/`phase4_3`/`phase5_1`/`phase5_2a`/`phase5_2b`/`phase5_3_support`/`preview_frame_selector` 的 Workspace 与 MCP `Fixture` 补 Drop 或接入 testkit，先停子进程再清理临时目录；`phase5_3_support`、`phase6_2a`/`phase6_2b` 与 MCP `common` 改用 testkit `CoreServer`/环境清理 | 迁移后 `phase6_2a` 5 项、`phase6_2b` 8 项、CLI `phase6_2` 12 项、MCP `http_transport` 12 项通过 |
+| 外部工具 | 删除 6 个文件内重复的 `which`/`require_ffmpeg_or_skip`，统一走 testkit；`pdftotext`/`unzip` 分支用 `require_tool_or_skip` 输出跳过或强制失败；`/tmp` 硬编码改为 `TempDir` 下不存在路径 | 严格外部工具模式下全量测试 0 个 `SHIORI_TEST_SKIP` |
+| 全量拆分 | 所有历史超大测试文件（28 个基线文件）拆为 `tests/<suite>/main.rs` + 主题模块 + `support.rs`，含 `analysis`/`hybrid_search`/`storage`/`content_stage3`/`phase4_1`/`phase4_2`/`phase4_3`/`phase5_1`/`phase5_2a`/`phase5_2b`/`phase5_3`/`phase6_1`/`phase6_3`/`phase7`/`ops`/`approvals`/`frame_modes`/`export_delivery`/`search`/`metadata_stage2`/`import_preview`、CLI `phase4_2`/`phase6_1`/`phase6_3`、MCP `content_tools`/`tools`、API `contract_examples`；`phase7_support` 与 `run_joint_workflow` 拆为 `workflow/` 阶段模块。保留 target 名与测试名主体；`phase6_2b/config.rs` 改用 `assert_path_eq`，墙钟断言可缩放 | 全量 `cargo test --workspace --locked --no-fail-fast` 通过；各 suite 目标测试通过 |
+| 大文件预算 | 新增 `scripts/check-test-layout.mjs`（测试文件 1200 目标/1500 硬限、单测试函数 300/400、support 800/1000）与 `scripts/test-layout-baseline.json`；全部旧超限文件与 55 个超长测试函数已拆分，基线当前为 0 文件/0 函数；总数与总行数不设限，以后新增超限须先拆模块 | `node scripts/check-test-layout.mjs`：306 个测试文件、544 个函数、0 errors、103 条软目标警告；baseline 0/0 |
+| Windows 反模式 | `search`/`import_preview` 运行中删除 `derived` 改为停止 Core 后删除并重启/重连；`/tmp` 改 `TempDir` 下不存在路径；公共 testkit 统一环境清理、路径等价断言与可缩放期限；本组全部 `core_bin`/`CoreProc`/`expect_api_error`/`parse_json`/`shiori_bin`/`which` 定义消除（仅少量带 runtime 参数的薄 wrapper 保留） | 严格外部工具全量测试 0 skip；`search`/`import_preview`/`phase6_2a`/`phase6_2b` 等目标测试通过 |
+| 规则文档 | 新增 `docs/testing.md`，更新 `AGENTS.md`、`README.md`、`docs/IMPLEMENTATION.md`（v0.38）、契约文头实现计划引用与验收记录 | 检查项由 38 增至 39（新增 workspace member） |
+
+### 自动验证结果
+
+| 命令 | 结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过 |
+| `cargo test --workspace --locked --no-fail-fast` | 663 项通过（`shiori-api` 31、`shiori-core` 430、`shiori-hub` 11、`shiori-cli` 61、`shiori-desktop` 50、`shiori-mcp` 73、`shiori-testkit` 7） |
+| `SHIORI_REQUIRE_FFMPEG_TESTS=1 SHIORI_REQUIRE_EXTERNAL_TOOLS=1 cargo test --workspace --locked --no-fail-fast` | 663 项通过，日志中 0 个 `SHIORI_TEST_SKIP` |
+| `node scripts/check-test-layout.mjs` | 通过（306 个测试文件、544 个测试函数、0 errors、103 warnings；基线 0 文件/0 函数） |
+| `node scripts/check-versions.mjs --json` | 39 项通过 |
+| 前端 `pnpm --dir apps/desktop test` / `build` | 179 项通过；构建通过（2026-12-26 复验） |
+| 试点 suite 复跑 | `phase6_2a`/`phase6_2b`、CLI `phase6_2`、MCP `http_transport` 各额外重复 2 轮通过 |
+
+### 未验证项
+
+- GitHub Actions 上的 Linux/Windows `Build` 矩阵、PR 范围/并发取消/外部工具安装与 Windows 强制工具运行未在本次本地验证中实际触发，需推送主题分支后在 Actions 观察；Windows 原生、Arch 实机、真实外部模型、真实专用模型运行时、真实跨主机/TLS、发布版桌面二进制与原生 GUI 手工走查仍沿用此前未验证口径。
+- 历史大文件与主要重复 helper 已全部迁移/拆分；后续新测试须按 `docs/testing.md` 放入模块，不允许新增超限基线项。
+
 ## 发布检查
 
 在仓库根目录运行现有构建命令。Linux 与 Windows 分别执行，记录 runner、工具链版本、实际执行的测试数和失败项。
@@ -1372,6 +1410,7 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.33 | 2026-12-26 | 测试稳定性与结构治理复验（不改产品契约/schema，应用版本 0.3.1）：CI 并发取消/PR 范围/`--no-fail-fast`/外部工具强制与布局检查；新增 `crates/shiori-testkit` 与 `docs/testing.md`；修复 P0 Workspace/Fixture 生命周期、统一外部工具探测并迁移试点；全量拆分 28 个历史超大测试文件与 55 个超长测试函数（`phase7` 联合工作流拆阶段模块），新增 `docs/testing.md` 与布局检查预算（基线清零）；workspace 663 项严格外部工具模式下全部通过且 0 跳过（新增 testkit 7 项），`fmt`/`clippy`/版本检查 39 项/布局检查通过；Windows Actions 实跑等待验证。 |
 | v0.32 | 2026-12-26 | 0.3.1 优化迭代验收（应用版本 0.3.1，库 schema 保持 v23，MCP 工具面保持 21/13/15/21，设计书 v0.40、Core API v0.51、MCP v0.42、实现计划 v0.37）：新增[0.3.1 优化迭代验收记录](#031-优化迭代验收记录2026-12-26)，覆盖 P0-1 MCP `_meta` 兼容、P0-2 worker 空闲轮询降频与集合 SQL 对账、P0-3a 快照批量读取/轻量 facets、P1-1 中文停用词分隔、P1-2a 桌面 facets/事件去抖/缩略图懒加载与预览读取、P1-2b `max_size` 缩略图与缓存、P1-3 工具描述与可操作补丁提示、P1-4 `category` 过滤/显式 facet、P1-5 集合结果 `name`（方案 B 不新增 MCP 工具）、P1-6 内联预览计数与 instructions/资源说明、P2-1 `frame_selector = representative`、P2-3 `resources/list` 静态空列表同步；记录 P2-2 `category` 词法索引（schema v24/快照 v3）延后与 P0-3b 读池/跨请求快照缓存暂不引入；性能 before/after（空闲 worker CPU 67.19%→0.4–1.2%、search 95.38ms→5.1–10.2ms、facets 95.75ms→4.6–5.1ms、8 张 previews.read 117.60ms→40.7–41.0ms，脚本 `.scratch/perf/bench.py`）与独立 P0-3a 测量口径；全量 workspace 656 项（`shiori-api` 31、`shiori-core` 430、`shiori-cli` 61、`shiori-desktop` 50、`shiori-hub` 11、`shiori-mcp` 73）、前端 179 项与构建、`fmt`/`clippy`、版本检查 38 项通过；未验证项沿用。 |
 | v0.31 | 2026-12-26 | 代码结构重构复验：不改功能，拆分 `shiori-api/src/methods.rs`、`shiori-cli/src/main.rs`、`shiori-mcp` 的 `tools.rs`/`schema.rs`、`shiori-core` 的 11 个命令族单文件与桌面端 `core/types.ts`、Tauri `lib.rs`，并把 `shiori-core/src` 与桌面 `components/`、`core/` 的平铺模块按领域归组；删除 4 个无引用的桌面前端文件；记录旧路径到现行位置的对照、测试与脚本的路径调整及验证计数（workspace 619 项、前端 169 项、桌面 Rust 50 项、版本检查 38 项）。 |
 | v0.30 | 2026-12-25 | 素材库缩略图与详情弹窗改版：`previews.read` 清单用于裁剪联络表/帧条缩略图有效区域（排除尾部空列与外围空白、中性底色、网格 `sm:2/lg:3/2xl:4` 列）；素材详情由右侧/底部面板改为居中 modal，并重写为展示与资产数据优先布局：左侧 `AssetMediaStage` 大舞台支持多帧序列播放/暂停/逐帧/进度/序列与底色切换及帧缩略图跳转，右侧展示标题摘要标签、资产数据（尺寸/帧结构/网格/播放/透明/源文件/位置/版本/修订/时间）、播放序列与帧明细，`元数据与编辑`/`机器建议`/`修订历史`/`操作与交付` 改为次级标签页；`PlaybackStage` 支持 `bare`/大尺寸上限与 `frame` 单帧清单；新增 `core/thumbnail.test.ts` 4 项、`core/assetFacts.test.ts` 5 项并扩展 `playbackStage` 用例；前端 171 项与构建通过，Firefox 无头截图与临时 Core + Vite dev bridge 实测裁剪、网格播放与帧跳转、静态图详情；应用版本/Core/契约/MCP/schema 不变。 |

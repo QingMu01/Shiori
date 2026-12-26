@@ -3,105 +3,26 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use shiori_api::*;
 use shiori_core::samples::{self, SampleCode};
 use shiori_core::test_support::{SeedAssetSpec, seed_imported_asset};
+use shiori_testkit::process::CoreServer;
 use tempfile::TempDir;
 
-fn core_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori-core"))
-}
-
-struct CoreProc {
-    child: Child,
-    runtime: PathBuf,
-    log: PathBuf,
-    finished: bool,
-}
-
-impl CoreProc {
-    fn start(library: &Path, runtime: &Path, log: &Path) -> (Self, ApiClient) {
-        let file = File::create(log).expect("create core log");
-        let err_file = file.try_clone().expect("clone log file");
-        let child = Command::new(core_bin())
-            .arg("--library")
-            .arg(library)
-            .arg("--runtime-dir")
-            .arg(runtime)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(err_file))
-            .spawn()
-            .expect("spawn shiori-core");
-        let mut proc = Self {
-            child,
-            runtime: runtime.to_path_buf(),
-            log: log.to_path_buf(),
-            finished: false,
-        };
-        let client = proc.wait_ready();
-        (proc, client)
-    }
-
-    fn wait_ready(&mut self) -> ApiClient {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                self.finished = true;
-                panic!(
-                    "core exited early ({status}); log: {}",
-                    fs::read_to_string(&self.log).unwrap_or_default()
-                );
-            }
-            if let Ok(mut client) = ApiClient::connect_admin(&self.runtime)
-                && client.admin_server_info().is_ok()
-            {
-                return client;
-            }
-            if Instant::now() >= deadline {
-                panic!(
-                    "core did not become ready in time; log: {}",
-                    fs::read_to_string(&self.log).unwrap_or_default()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn stop(mut self) {
-        if let Ok(mut client) = ApiClient::connect_admin(&self.runtime) {
-            let _ = client.admin_shutdown();
-        }
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            if self.child.try_wait().expect("try_wait").is_some() {
-                self.finished = true;
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                self.finished = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for CoreProc {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
+use shiori_testkit::wait::wait_job_terminal as wait_job;
+fn start_core(library: &Path, runtime: &Path, log: &Path) -> (CoreServer, ApiClient) {
+    CoreServer::start(
+        &shiori_testkit::shiori_core_bin!(),
+        library,
+        runtime,
+        log,
+        &[],
+    )
 }
 
 #[derive(Clone, Debug, Default)]
@@ -312,31 +233,12 @@ fn write_grid_png(path: &Path, width: u32, height: u32) {
     writer.write_image_data(&rgba).expect("png data");
 }
 
-fn wait_job(admin: &mut ApiClient, job_id: &str) -> JobView {
-    let deadline = Instant::now() + Duration::from_secs(25);
-    loop {
-        let job = admin
-            .jobs_get(&GetJobParams {
-                job_id: job_id.to_string(),
-            })
-            .expect("jobs.get");
-        if job.status.is_terminal() {
-            return job;
-        }
-        assert!(Instant::now() < deadline, "job timeout: {job:?}");
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
 fn wait_until<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(value) = f() {
-            return value;
-        }
-        assert!(Instant::now() < deadline, "timeout waiting for {label}");
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    shiori_testkit::wait::wait_until(
+        label,
+        shiori_testkit::wait::scaled(Duration::from_secs(20)),
+        &mut f,
+    )
 }
 
 fn configure_provider(
@@ -569,7 +471,7 @@ fn long_sequence_semantic_segments_budget_restart_and_search() {
     let version_id = seeded.version_id.clone();
 
     let server = StubServer::start();
-    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc, mut admin) = start_core(&library, &runtime, &log);
     configure_provider(
         &mut admin,
         &server.endpoint,
@@ -752,7 +654,7 @@ fn long_sequence_semantic_segments_budget_restart_and_search() {
 
     // Restart preserves completed segments and only the remaining segment runs.
     proc.stop();
-    let (proc2, mut admin2) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc2, mut admin2) = start_core(&library, &runtime, &log);
     let coverage_after_restart = wait_until("partial coverage after restart", || {
         let coverage = admin2
             .analysis_coverage(&AnalysisCoverageParams::default())
@@ -915,7 +817,7 @@ fn semantic_frames_seen_validation_and_partial_coverage() {
     let samples_root = tmp.path().join("samples");
     samples::write_sample_tree(&samples_root).expect("write samples");
     let server = StubServer::start();
-    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc, mut admin) = start_core(&library, &runtime, &log);
     let imported = import_manifest(
         &mut admin,
         &samples_root,

@@ -1,131 +1,30 @@
-use std::fs::{self, File};
+use std::fs;
 #[cfg(unix)]
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use shiori_api::{
-    ApiClient, CapabilityTier, ClientError, ErrorCode, EventsReadParams, IssueSessionParams,
-    IssueSessionResult, OpenSessionParams, PrincipalKind, PrincipalRef, RefreshSessionParams,
-    SessionListParams, SessionStatus, SetTierParams,
+    ApiClient, CapabilityTier, ErrorCode, EventsReadParams, IssueSessionParams, IssueSessionResult,
+    OpenSessionParams, PrincipalKind, PrincipalRef, RefreshSessionParams, SessionListParams,
+    SessionStatus, SetTierParams,
 };
 #[cfg(unix)]
 use shiori_api::{ApiRequest, ApiResponse};
 use tempfile::TempDir;
 
-fn core_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori-core"))
-}
+use shiori_testkit::assert::expect_api_error;
+use shiori_testkit::process::{CoreServer, read_log};
 
-struct CoreProc {
-    child: Child,
-    runtime: PathBuf,
-    log: PathBuf,
-    finished: bool,
-}
-
-impl CoreProc {
-    fn spawn(library: &Path, runtime: &Path, log: &Path) -> Self {
-        let file = File::create(log).expect("create core log");
-        let err_file = file.try_clone().expect("clone log file");
-        let child = Command::new(core_bin())
-            .arg("--library")
-            .arg(library)
-            .arg("--runtime-dir")
-            .arg(runtime)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(err_file))
-            .spawn()
-            .expect("spawn shiori-core");
-        Self {
-            child,
-            runtime: runtime.to_path_buf(),
-            log: log.to_path_buf(),
-            finished: false,
-        }
-    }
-
-    fn start(library: &Path, runtime: &Path, log: &Path) -> (Self, ApiClient) {
-        let mut proc = Self::spawn(library, runtime, log);
-        let client = proc.wait_ready();
-        (proc, client)
-    }
-
-    fn wait_ready(&mut self) -> ApiClient {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                self.finished = true;
-                panic!("core exited early ({status}); log: {}", read_log(&self.log));
-            }
-            if let Ok(mut client) = ApiClient::connect_admin(&self.runtime)
-                && client.admin_server_info().is_ok()
-            {
-                return client;
-            }
-            if Instant::now() >= deadline {
-                panic!(
-                    "core did not become ready in time; log: {}",
-                    read_log(&self.log)
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn wait_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                self.finished = true;
-                return Some(status);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn stop(mut self) {
-        if let Ok(mut client) = ApiClient::connect_admin(&self.runtime) {
-            let _ = client.admin_shutdown();
-        }
-        if self.wait_exit(Duration::from_secs(5)).is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            self.finished = true;
-        }
-    }
-}
-
-impl Drop for CoreProc {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
-fn read_log(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_default()
-}
-
-fn wait_child_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            return Some(status);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+fn start_core(library: &Path, runtime: &Path, log: &Path) -> (CoreServer, ApiClient) {
+    CoreServer::start(
+        &shiori_testkit::shiori_core_bin!(),
+        library,
+        runtime,
+        log,
+        &[],
+    )
 }
 
 fn issue_params(subject: &str, tier: CapabilityTier) -> IssueSessionParams {
@@ -150,14 +49,6 @@ fn issue_session(admin: &mut ApiClient, subject: &str, tier: CapabilityTier) -> 
         .expect("issue session")
 }
 
-fn expect_api_error<T: std::fmt::Debug>(result: Result<T, ClientError>) -> shiori_api::ApiError {
-    match result {
-        Ok(value) => panic!("expected API error, got {value:?}"),
-        Err(ClientError::Api(error)) => error,
-        Err(other) => panic!("expected API error, got {other:?}"),
-    }
-}
-
 fn make_workspace() -> (TempDir, PathBuf, PathBuf, PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let library = tmp.path().join("library");
@@ -169,24 +60,20 @@ fn make_workspace() -> (TempDir, PathBuf, PathBuf, PathBuf) {
 #[test]
 fn single_instance_lock_rejects_second_core() {
     let (_tmp, library, runtime, log) = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc, mut admin) = start_core(&library, &runtime, &log);
     let library_json_before = fs::read(library.join("library.json")).expect("library.json");
 
     let runtime2 = runtime.parent().unwrap().join("runtime-second");
     let log2 = log.parent().unwrap().join("core-second.log");
-    let log2_file = File::create(&log2).expect("create second log");
-    let log2_err = log2_file.try_clone().expect("clone second log");
-    let mut second = Command::new(core_bin())
-        .arg("--library")
-        .arg(&library)
-        .arg("--runtime-dir")
-        .arg(&runtime2)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log2_file))
-        .stderr(Stdio::from(log2_err))
-        .spawn()
-        .expect("spawn second core");
-    let status = wait_child_exit(&mut second, Duration::from_secs(5))
+    let mut second = CoreServer::spawn(
+        &shiori_testkit::shiori_core_bin!(),
+        &library,
+        &runtime2,
+        &log2,
+        &[],
+    );
+    let status = second
+        .wait_exit(Duration::from_secs(5))
         .expect("second core must exit promptly");
     assert!(!status.success(), "second core must fail to acquire lock");
     let second_log = read_log(&log2);
@@ -214,7 +101,7 @@ fn single_instance_lock_rejects_second_core() {
 #[test]
 fn dual_sessions_revoke_refresh_tier_and_restart() {
     let (_tmp, library, runtime, log) = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc, mut admin) = start_core(&library, &runtime, &log);
     let library_id = admin
         .admin_server_info()
         .expect("admin server info")
@@ -452,7 +339,7 @@ fn dual_sessions_revoke_refresh_tier_and_restart() {
     assert!(audit_before >= 2, "issue and revoke audits must exist");
 
     proc.stop();
-    let (proc2, mut admin2) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc2, mut admin2) = start_core(&library, &runtime, &log);
     let mut a_after = ApiClient::connect_data(&runtime, &a.token).expect("connect A after restart");
     let a_restart = expect_api_error(a_after.server_info());
     assert_eq!(a_restart.code, ErrorCode::Unauthenticated);
@@ -526,7 +413,7 @@ fn audit_count(library: &Path, session_id: Option<&str>) -> i64 {
 #[test]
 fn capability_matrix_and_unimplemented_methods() {
     let (_tmp, library, runtime, log) = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc, mut admin) = start_core(&library, &runtime, &log);
     let ro = issue_session(&mut admin, "ro", CapabilityTier::ReadOnly);
     let mw = issue_session(&mut admin, "mw", CapabilityTier::MetadataWrite);
     let fw = issue_session(&mut admin, "fw", CapabilityTier::FullContentWrite);
@@ -611,7 +498,7 @@ fn capability_matrix_and_unimplemented_methods() {
 #[test]
 fn channel_boundaries_and_admin_session_info() {
     let (_tmp, library, runtime, log) = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc, mut admin) = start_core(&library, &runtime, &log);
     let session = issue_session(
         &mut admin,
         "channel-agent",
@@ -710,7 +597,7 @@ fn channel_boundaries_and_admin_session_info() {
 #[test]
 fn events_cursor_and_gap_semantics() {
     let (_tmp, library, runtime, log) = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc, mut admin) = start_core(&library, &runtime, &log);
 
     let info = admin.server_info().expect("server info");
     assert!(info.pid.is_some());
@@ -806,7 +693,7 @@ fn events_cursor_and_gap_semantics() {
     assert_eq!(bad_limit.code, ErrorCode::InvalidRequest);
 
     proc.stop();
-    let (proc2, mut admin2) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc2, mut admin2) = start_core(&library, &runtime, &log);
     let after_restart = admin2
         .events_read(&EventsReadParams {
             after_seq: Some(2),
@@ -884,7 +771,7 @@ fn events_cursor_and_gap_semantics() {
 #[test]
 fn expired_session_is_rejected_and_refresh_revives() {
     let (_tmp, library, runtime, log) = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc, mut admin) = start_core(&library, &runtime, &log);
     let session = issue_session(&mut admin, "expiring", CapabilityTier::ReadOnly);
     {
         let conn = rusqlite::Connection::open(library.join("catalog.db")).expect("open catalog");
@@ -971,7 +858,7 @@ fn protocol_robustness() {
     use std::os::unix::net::UnixStream;
 
     let (_tmp, library, runtime, log) = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc, mut admin) = start_core(&library, &runtime, &log);
     let admin_token = fs::read_to_string(runtime.join("admin.token"))
         .unwrap()
         .trim()
@@ -1172,7 +1059,7 @@ fn runtime_and_token_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
     let (_tmp, library, runtime, log) = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc, mut admin) = start_core(&library, &runtime, &log);
 
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&library), 0o700);
@@ -1207,19 +1094,15 @@ fn runtime_and_token_permissions() {
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644)).unwrap();
     let log2 = tmp2.path().join("core.log");
-    let log2_file = File::create(&log2).unwrap();
-    let log2_err = log2_file.try_clone().unwrap();
-    let mut refused = Command::new(core_bin())
-        .arg("--library")
-        .arg(&library2)
-        .arg("--runtime-dir")
-        .arg(&runtime2)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log2_file))
-        .stderr(Stdio::from(log2_err))
-        .spawn()
-        .unwrap();
-    let status = wait_child_exit(&mut refused, Duration::from_secs(5))
+    let mut refused = CoreServer::spawn(
+        &shiori_testkit::shiori_core_bin!(),
+        &library2,
+        &runtime2,
+        &log2,
+        &[],
+    );
+    let status = refused
+        .wait_exit(Duration::from_secs(5))
         .expect("core with bad token perms must exit");
     assert!(!status.success());
     let refused_log = read_log(&log2);
@@ -1251,20 +1134,16 @@ fn incompatible_library_schema_is_rejected() {
     )
     .unwrap();
     let log = tmp.path().join("core.log");
-    let log_file = File::create(&log).unwrap();
-    let log_err = log_file.try_clone().unwrap();
-    let mut child = Command::new(core_bin())
-        .arg("--library")
-        .arg(&library)
-        .arg("--runtime-dir")
-        .arg(&runtime)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-        .unwrap();
-    let status =
-        wait_child_exit(&mut child, Duration::from_secs(5)).expect("incompatible schema must exit");
+    let mut child = CoreServer::spawn(
+        &shiori_testkit::shiori_core_bin!(),
+        &library,
+        &runtime,
+        &log,
+        &[],
+    );
+    let status = child
+        .wait_exit(Duration::from_secs(5))
+        .expect("incompatible schema must exit");
     assert!(!status.success());
     assert_eq!(status.code(), Some(4));
     let contents = read_log(&log);
@@ -1279,7 +1158,7 @@ fn incompatible_library_schema_is_rejected() {
 #[test]
 fn session_open_self_service_and_unlimited_expiry() {
     let (_tmp, library, runtime, log) = make_workspace();
-    let (proc, mut admin) = CoreProc::start(&library, &runtime, &log);
+    let (mut proc, mut admin) = start_core(&library, &runtime, &log);
     let library_id = admin
         .admin_server_info()
         .expect("admin server info")

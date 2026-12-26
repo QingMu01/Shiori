@@ -2,31 +2,19 @@
 //! non-PNG file package import, search locations and tool-missing degradation.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::Path;
+use std::process::Output;
 
 use serde_json::{Value, json};
+use shiori_testkit::assert::parse_json_output as parse_json;
+use shiori_testkit::cli::{CliRunner, for_shiori_bin};
 
-fn shiori_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_shiori"))
-}
-
-fn core_bin() -> PathBuf {
-    let shiori = shiori_bin();
-    let parent = shiori.parent().expect("shiori binary parent");
-    let candidate = parent.join(if cfg!(windows) {
-        "shiori-core.exe"
-    } else {
-        "shiori-core"
-    });
-    if candidate.is_file() {
-        candidate
-    } else {
-        panic!(
-            "shiori-core binary not found at {}; run cargo test --workspace",
-            candidate.display()
-        );
+fn cli_runner(envs: &[(&str, &str)]) -> CliRunner {
+    let mut runner = for_shiori_bin(shiori_testkit::shiori_cli_bin!());
+    for (key, value) in envs {
+        runner = runner.env(*key, *value);
     }
+    runner
 }
 
 fn run_shiori(runtime: &Path, args: &[&str]) -> Output {
@@ -34,32 +22,10 @@ fn run_shiori(runtime: &Path, args: &[&str]) -> Output {
 }
 
 fn run_shiori_env(runtime: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(shiori_bin());
-    command
-        .arg("--runtime-dir")
-        .arg(runtime)
-        .args(args)
-        .env("SHIORI_CORE_BIN", core_bin());
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    command.output().expect("run shiori")
-}
-
-fn parse_json(output: &Output) -> Value {
-    assert!(
-        output.status.success(),
-        "command failed: status={} stdout={} stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "invalid JSON output ({error}): {}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
+    let runtime = runtime.to_string_lossy();
+    let mut full: Vec<&str> = vec!["--runtime-dir", runtime.as_ref()];
+    full.extend_from_slice(args);
+    cli_runner(envs).run(&full)
 }
 
 fn run_json(runtime: &Path, args: &[&str]) -> Value {
@@ -315,24 +281,9 @@ fn wait_ready(runtime: &Path, items: &Value) {
     }
 }
 
-#[test]
-fn cli_content_formats_inspect_units_read_unit_preview_search_and_read() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let library = tmp.path().join("library");
-    let runtime = tmp.path().join("runtime");
-    let (root_id, items) = import_documents(&runtime, tmp.path(), &library);
-    let asset_id = |index: usize| items[index]["asset_id"].as_str().unwrap().to_string();
-    let version_id = |index: usize| items[index]["version_id"].as_str().unwrap().to_string();
-    let md = asset_id(0);
-    let csv = asset_id(1);
-    let srt = asset_id(2);
-    let html = asset_id(3);
-    let svg = asset_id(4);
-    let _txt = asset_id(5);
-    wait_ready(&runtime, &items);
-
+fn assert_content_formats(runtime: &Path) {
     // content.formats reports supported versions, capabilities and tool availability.
-    let formats = run_json(&runtime, &["content", "formats", "--json"]);
+    let formats = run_json(runtime, &["content", "formats", "--json"]);
     let format_list = formats["formats"].as_array().unwrap();
     for expected in [
         "aseprite_json",
@@ -384,11 +335,29 @@ fn cli_content_formats_inspect_units_read_unit_preview_search_and_read() {
     ] {
         assert!(class_ids.contains(&expected), "missing class {expected}");
     }
-    let formats_text = run_text(&runtime, &["content", "formats"]);
+    let formats_text = run_text(runtime, &["content", "formats"]);
     assert!(formats_text.contains("format_id=csv"));
     assert!(formats_text.contains("supported_versions=[rfc4180]"));
     assert!(formats_text.contains("pdftotext"));
     assert!(formats_text.contains("capabilities=parse:true,preview:true"));
+}
+
+#[test]
+fn cli_content_formats_inspect_units_read_unit_preview_search_and_read() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let library = tmp.path().join("library");
+    let runtime = tmp.path().join("runtime");
+    let (root_id, items) = import_documents(&runtime, tmp.path(), &library);
+    let asset_id = |index: usize| items[index]["asset_id"].as_str().unwrap().to_string();
+    let version_id = |index: usize| items[index]["version_id"].as_str().unwrap().to_string();
+    let md = asset_id(0);
+    let csv = asset_id(1);
+    let srt = asset_id(2);
+    let html = asset_id(3);
+    let svg = asset_id(4);
+    let _txt = asset_id(5);
+    wait_ready(&runtime, &items);
+    assert_content_formats(&runtime);
 
     // content.inspect with units and profile.
     let inspect = run_json(
