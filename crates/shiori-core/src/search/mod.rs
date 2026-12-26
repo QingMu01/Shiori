@@ -48,6 +48,7 @@ pub(crate) use self::cards::{
     apply_search_previews, build_asset_card, build_frame_card, push_unique,
 };
 pub(crate) use self::compare::{CompareQueryOutput, run_compare_query};
+pub(crate) use self::documents::reconcile_search_index_full;
 pub use self::documents::{
     current_index_generation, reconcile_search_index, refresh_search_document_tx,
 };
@@ -289,6 +290,48 @@ mod tests {
         assert_eq!(stage.frame_direction.as_deref(), Some("up"));
         assert!(stage.terms.iter().any(|term| term == "灰白"));
         assert!(stage.terms.iter().any(|term| term == "burst"));
+    }
+
+    #[test]
+    fn parser_stopword_splits_keep_standalone_single_char_terms() {
+        let groups = test_groups();
+        let cases: &[(&str, &[&str])] = &[
+            ("拖尾与风", &["拖尾", "风"]),
+            ("红色的光", &["红色", "光"]),
+            ("风", &["风"]),
+            ("红与灰", &["红", "灰"]),
+            ("红色与光", &["红色", "光"]),
+            ("灰白与色", &["灰白", "色"]),
+            ("灰白色", &["灰白"]),
+            (
+                "适合角色脚下的灰白色向上爆发特效",
+                &["角色脚下", "灰白", "向上爆发", "特效"],
+            ),
+        ];
+        for (query, expected) in cases {
+            let understanding = understand_query(Some(query), &SearchFilters::default(), &groups);
+            let terms: Vec<&str> = understanding.terms.iter().map(String::as_str).collect();
+            assert_eq!(&terms, expected, "query {query}");
+        }
+
+        let combined = understand_query(
+            Some("红色的光向上爆发特效"),
+            &SearchFilters::default(),
+            &groups,
+        );
+        assert_eq!(combined.terms, vec!["红色", "光", "向上爆发", "特效"]);
+        assert!(
+            combined
+                .soft_intents
+                .iter()
+                .any(|intent| intent.kind == "color" && intent.value == "red")
+        );
+        assert!(
+            combined
+                .alias_matches
+                .iter()
+                .any(|alias| alias.canonical == "向上爆发" && alias.matched == "向上爆发")
+        );
     }
 
     #[test]

@@ -827,6 +827,7 @@ fn atlas_formats_parse_geometry_sequences_and_missing_dependencies() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("first".to_string()),
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -2882,6 +2883,7 @@ fn detect_and_previews_capability_for_non_frame_and_atlas() {
         kind: PreviewKind::Frame,
         sequence: None,
         frame_key: None,
+        frame_selector: None,
         background: None,
         columns: None,
     }));

@@ -967,6 +967,10 @@ pub struct PreviewRef {
     pub background: PreviewBackground,
     pub asset_id: String,
     pub version_id: String,
+    /// Hint for `previews.read`: request a thumbnail bounded by this longest
+    /// side. The manifest and `preview_id` remain the full preview identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

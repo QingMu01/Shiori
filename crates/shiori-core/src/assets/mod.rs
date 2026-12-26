@@ -48,7 +48,8 @@ pub(crate) use self::restore_version::{
 };
 pub use self::rows::{AssetRow, VersionRow, load_asset, load_version};
 pub(crate) use self::rows::{
-    load_asset_derivation, load_asset_view, load_history, load_metadata_view, load_relations,
+    load_active_assets, load_active_current_versions, load_asset_derivation, load_asset_view,
+    load_history, load_metadata_view, load_relations,
 };
 pub(crate) use self::update_metadata::{
     UpdateMetadataPrep, check_relation_targets, process_update_metadata_item, update_metadata,

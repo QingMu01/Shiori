@@ -934,6 +934,7 @@ fn upload_import_plan_commit_preview_options_and_placement() {
     let read = data
         .previews_read(&PreviewReadParams {
             preview_id: preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("read draft preview");
     assert_eq!(read.preview.background, PreviewBackground::Dark);
@@ -1001,6 +1002,7 @@ fn upload_import_plan_commit_preview_options_and_placement() {
     let read_overlay = admin
         .previews_read(&PreviewReadParams {
             preview_id: overlay.preview_id.clone(),
+            max_size: None,
         })
         .expect("read overlay");
     assert_eq!(read_overlay.preview.background, PreviewBackground::Light);
@@ -2416,6 +2418,7 @@ fn replace_content_upload_and_reuse_frame_structure() {
             kind: PreviewKind::SlotOverlay,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -2423,6 +2426,7 @@ fn replace_content_upload_and_reuse_frame_structure() {
     let read_old = admin
         .previews_read(&PreviewReadParams {
             preview_id: old_preview.preview_id,
+            max_size: None,
         })
         .expect("read old preview");
     assert_eq!(read_old.preview.version_id, asset_v1.version.version_id);
@@ -2647,6 +2651,7 @@ fn set_frame_structure_diff_versions_acceptance_and_tag_invalidation() {
             kind: PreviewKind::SlotOverlay,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -3322,6 +3327,7 @@ fn lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -3329,6 +3335,7 @@ fn lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers() {
     admin
         .previews_read(&PreviewReadParams {
             preview_id: warm_preview.preview_id,
+            max_size: None,
         })
         .expect("warm preview read");
     // Pause index/outbox consumption; search visibility still follows authority.
@@ -3368,6 +3375,7 @@ fn lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -3375,6 +3383,7 @@ fn lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers() {
     let read = admin
         .previews_read(&PreviewReadParams {
             preview_id: preview.preview_id,
+            max_size: None,
         })
         .expect("read trashed preview");
     assert_eq!(read.mime, "image/png");
@@ -3629,6 +3638,7 @@ fn lifecycle_restore_with_index_paused_placement_conflict_and_purge_markers() {
         kind: PreviewKind::Frame,
         sequence: None,
         frame_key: None,
+        frame_selector: None,
         background: None,
         columns: None,
     }));

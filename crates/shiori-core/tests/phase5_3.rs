@@ -245,6 +245,7 @@ fn gltf_glb_obj_import_preview_units_and_cache() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: preview.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("previews.read");
     assert_eq!(read.mime, "image/png");
@@ -273,6 +274,7 @@ fn gltf_glb_obj_import_preview_units_and_cache() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: preview.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("rebuild read");
     assert_eq!(rebuilt.image_sha256, inline.image_sha256);
@@ -317,6 +319,7 @@ fn gltf_glb_obj_import_preview_units_and_cache() {
         kind: PreviewKind::Frame,
         sequence: None,
         frame_key: None,
+        frame_selector: None,
         background: None,
         columns: None,
     }));
@@ -352,6 +355,7 @@ fn gltf_glb_obj_import_preview_units_and_cache() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: preview_ref.preview_id.clone(),
+            max_size: None,
         })
         .expect("read content preview");
     assert!(content_read.byte_length > 0);
@@ -1343,6 +1347,7 @@ fn model_replace_content_texture_and_animation_versions() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: old_preview.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("old read");
     assert_eq!(old_read.image_sha256, old_sha);
@@ -1351,6 +1356,7 @@ fn model_replace_content_texture_and_animation_versions() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: old_preview.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("old rebuild");
     assert_eq!(old_rebuilt.image_sha256, old_sha);
@@ -2593,6 +2599,7 @@ fn model_renderer_disabled_fallback_and_readable_degradation() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: fallback_preview.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("read fallback");
     assert_eq!(read_fallback.image_sha256, inline.image_sha256);
@@ -2618,6 +2625,7 @@ fn model_renderer_disabled_fallback_and_readable_degradation() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: preview_model.previews[0].preview_id.clone(),
+            max_size: None,
         })
         .expect("read content fallback preview");
     assert!(read_content_preview.byte_length > 0);
@@ -2791,6 +2799,7 @@ fn model_export_package_roundtrip_preserves_roles_hashes_and_preview() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: original_preview.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("original read");
     let original_sha = original_read.image_sha256.clone();
@@ -2949,6 +2958,7 @@ fn model_export_package_roundtrip_preserves_roles_hashes_and_preview() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: preview2.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("reimport read");
     assert_eq!(read2.image_sha256, original_sha);
@@ -3001,6 +3011,7 @@ fn schema_v20_to_v21_migration_backup_restore_lazy_rebuild_and_index_rebuild() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: original_preview.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("original read");
     let original_image_sha = original_read.image_sha256.clone();
@@ -3262,6 +3273,7 @@ fn schema_v20_to_v21_migration_backup_restore_lazy_rebuild_and_index_rebuild() {
     let restored_read = restored_admin
         .previews_read(&PreviewReadParams {
             preview_id: restored_preview.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("restored preview read");
     assert_eq!(restored_read.image_sha256, original_image_sha);
@@ -3298,6 +3310,7 @@ fn schema_v20_to_v21_migration_backup_restore_lazy_rebuild_and_index_rebuild() {
     assert!(rebuild.removed_preview_files >= 1);
     let missing_old = expect_api_error(restored_admin.previews_read(&PreviewReadParams {
         preview_id: restored_preview.preview.preview_id.clone(),
+        max_size: None,
     }));
     assert_eq!(missing_old.code, ErrorCode::NotFound);
     let rebuilt_preview = restored_admin
@@ -3315,6 +3328,7 @@ fn schema_v20_to_v21_migration_backup_restore_lazy_rebuild_and_index_rebuild() {
     let rebuilt_read = restored_admin
         .previews_read(&PreviewReadParams {
             preview_id: rebuilt_preview.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("read after rebuild");
     assert_eq!(rebuilt_read.image_sha256, original_image_sha);
@@ -3931,6 +3945,7 @@ fn model_cached_primary_preview_refuses_rebuild_when_renderer_disabled() {
     ws.restart();
     let refused = expect_api_error(ws.admin.previews_read(&PreviewReadParams {
         preview_id: primary.preview.preview_id.clone(),
+        max_size: None,
     }));
     assert_eq!(refused.code, ErrorCode::UnsupportedType);
     assert_eq!(refused.details["reason"], json!("renderer_unavailable"));
@@ -3956,6 +3971,7 @@ fn model_cached_primary_preview_refuses_rebuild_when_renderer_disabled() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: fallback.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("fallback rebuild");
     assert_eq!(
@@ -4321,6 +4337,7 @@ fn previews_get_model_capability_reflects_disabled_renderer() {
         kind: PreviewKind::Frame,
         sequence: None,
         frame_key: None,
+        frame_selector: None,
         background: None,
         columns: None,
     }));

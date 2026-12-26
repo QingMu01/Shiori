@@ -6,7 +6,7 @@
 //! revision appends a history entry with per-field before/after values; reverts
 //! replay that history into a new revision instead of deleting it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -256,6 +256,29 @@ pub fn load_state(conn: &Connection, asset_id: &str) -> Result<Option<RightsStat
 
 pub fn load_state_or_unknown(conn: &Connection, asset_id: &str) -> Result<RightsState, ApiError> {
     Ok(load_state(conn, asset_id)?.unwrap_or_else(|| RightsState::unknown(1)))
+}
+
+/// Loads the rights rows of all active assets in one query keyed by asset id.
+pub(crate) fn load_active_states(
+    conn: &Connection,
+) -> Result<HashMap<String, RightsState>, ApiError> {
+    let sql = format!(
+        "SELECT {RIGHTS_COLUMNS} FROM asset_rights
+         WHERE asset_id IN (
+             SELECT a.asset_id FROM assets a
+             WHERE a.lifecycle = 'active' AND a.current_version_id IS NOT NULL
+         )"
+    );
+    let mut statement = crate::storage::db::map_db("active rights prepare", conn.prepare(&sql))?;
+    let rows = statement
+        .query_map([], row_from_row)
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let rows = crate::storage::db::map_db("active rights query", rows)?;
+    let mut states = HashMap::with_capacity(rows.len());
+    for (asset_id, _, state, _) in rows {
+        states.insert(asset_id, state);
+    }
+    Ok(states)
 }
 
 pub(crate) fn load_history(

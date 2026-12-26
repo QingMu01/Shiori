@@ -176,8 +176,11 @@ export const api = {
   contentAudition: (params: Params): Promise<Params> => call("content.audition", params),
 
   previewsGet: (params: Params): Promise<PreviewManifest> => call("previews.get", params),
-  previewsRead: (previewId: string): Promise<PreviewReadResult> =>
-    call("previews.read", { preview_id: previewId }),
+  previewsRead: (previewId: string, maxSize?: number): Promise<PreviewReadResult> =>
+    call(
+      "previews.read",
+      maxSize === undefined ? { preview_id: previewId } : { preview_id: previewId, max_size: maxSize },
+    ),
   previewsTimed: (params: Params): Promise<Params> => call("previews.timed", params),
   previewsModel: (params: Params): Promise<Params> => call("previews.model", params),
 

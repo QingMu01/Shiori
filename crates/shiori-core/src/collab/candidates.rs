@@ -1442,6 +1442,7 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
             "kind",
             "sequence",
             "frame_key",
+            "frame_selector",
             "background",
             "columns",
         ],
@@ -1497,10 +1498,12 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
         .background
         .unwrap_or(shiori_api::PreviewBackground::Checkerboard);
     let effective_frame = match parsed.kind {
-        shiori_api::PreviewKind::Frame => parsed
-            .frame_key
-            .as_deref()
-            .or(state_row.frame_key.as_deref()),
+        shiori_api::PreviewKind::Frame
+            if parsed.frame_key.is_some() || parsed.frame_selector.is_some() =>
+        {
+            parsed.frame_key.as_deref()
+        }
+        shiori_api::PreviewKind::Frame => state_row.frame_key.as_deref(),
         _ => parsed.frame_key.as_deref(),
     };
     let effective_sequence = match parsed.kind {
@@ -1519,6 +1522,7 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
             background,
             sequence: effective_sequence,
             frame_key: effective_frame,
+            frame_selector: parsed.frame_selector,
             columns: parsed.columns,
         },
     )?;

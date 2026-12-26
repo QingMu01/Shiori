@@ -11,7 +11,8 @@ use shiori_api::{
 
 use super::content::{content_compact_json, model_preview_meta_lines};
 use super::import::{
-    decode_base64_std, parse_preview_background, parse_preview_kind, write_local_file,
+    decode_base64_std, parse_frame_selector, parse_preview_background, parse_preview_kind,
+    write_local_file,
 };
 use super::session::{preview_background_name, preview_kind_name};
 use super::{CliError, admin_client, client_error_message, print_json};
@@ -22,6 +23,7 @@ pub(crate) struct PreviewGetArgs {
     pub(crate) kind: String,
     pub(crate) sequence: Option<String>,
     pub(crate) frame_key: Option<String>,
+    pub(crate) frame_selector: Option<String>,
     pub(crate) background: Option<String>,
     pub(crate) columns: Option<u32>,
     pub(crate) output: Option<PathBuf>,
@@ -283,6 +285,10 @@ pub(crate) fn cmd_preview_get(
         Some(text) => Some(parse_preview_background(text)?),
         None => None,
     };
+    let frame_selector = match args.frame_selector.as_deref() {
+        Some(text) => Some(parse_frame_selector(text)?),
+        None => None,
+    };
     let mut client = admin_client(runtime_dir)?;
     let params = PreviewsGetParams {
         asset_id: args.asset_id,
@@ -290,6 +296,7 @@ pub(crate) fn cmd_preview_get(
         kind,
         sequence: args.sequence,
         frame_key: args.frame_key,
+        frame_selector,
         background,
         columns: args.columns,
     };
@@ -300,6 +307,7 @@ pub(crate) fn cmd_preview_get(
         let read = client
             .previews_read(&PreviewReadParams {
                 preview_id: manifest.preview_id.clone(),
+                max_size: None,
             })
             .map_err(|error| CliError::new(client_error_message(error)))?;
         let bytes = decode_base64_std(&read.data_base64)?;
@@ -326,7 +334,10 @@ pub(crate) fn cmd_preview_read(
 ) -> Result<(), CliError> {
     let mut client = admin_client(runtime_dir)?;
     let result: PreviewReadResult = client
-        .previews_read(&PreviewReadParams { preview_id })
+        .previews_read(&PreviewReadParams {
+            preview_id,
+            max_size: None,
+        })
         .map_err(|error| CliError::new(client_error_message(error)))?;
     if let Some(output) = &output {
         let bytes = decode_base64_std(&result.data_base64)?;
@@ -433,6 +444,7 @@ pub(crate) fn cmd_preview_timed(
         let read = client
             .previews_read(&PreviewReadParams {
                 preview_id: result.preview.preview_id.clone(),
+                max_size: None,
             })
             .map_err(|error| CliError::new(client_error_message(error)))?;
         let bytes = decode_base64_std(&read.data_base64)?;
@@ -524,6 +536,7 @@ pub(crate) fn cmd_preview_model(
         let read = client
             .previews_read(&PreviewReadParams {
                 preview_id: result.preview.preview_id.clone(),
+                max_size: None,
             })
             .map_err(|error| CliError::new(client_error_message(error)))?;
         let bytes = decode_base64_std(&read.data_base64)?;

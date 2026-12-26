@@ -4,10 +4,8 @@ use rusqlite::OptionalExtension;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, params};
-use serde_json::Value;
 use shiori_api::{
-    ApiError, AssetClass, FileRole, LifecycleState, MetadataFields, ProcessingState, Rational,
-    TaskKind,
+    ApiError, AssetClass, FileRole, MetadataFields, ProcessingState, Rational, TaskKind,
 };
 
 use super::documents::{
@@ -144,6 +142,28 @@ pub(crate) struct SearchProviders {
 }
 
 impl SearchProviders {
+    fn none() -> Self {
+        Self {
+            text: None,
+            visual: None,
+            semantic: None,
+            ocr: None,
+            rerank: false,
+            text_space_id: None,
+            visual_space_id: None,
+            text_head_generation: None,
+            visual_head_generation: None,
+            semantic_space_id: None,
+            semantic_head_generation: None,
+            ocr_space_id: None,
+            ocr_head_generation: None,
+            text_explicit: false,
+            visual_explicit: false,
+            text_state: "missing",
+            visual_state: "missing",
+        }
+    }
+
     pub(crate) fn load_with_overrides(
         conn: &Connection,
         overrides: Option<&SnapshotOverrides>,
@@ -203,6 +223,21 @@ impl SearchProviders {
 
 pub(crate) type ActiveRevision = (String, String, u64);
 
+type StoredSearchDocumentRow = (
+    String,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
+
 pub(crate) fn active_revisions(conn: &Connection) -> Result<Vec<ActiveRevision>, ApiError> {
     let mut statement = crate::storage::db::map_db(
         "active asset revisions prepare",
@@ -252,39 +287,6 @@ pub(crate) fn snapshot_state_matches(
         && snapshot.aliases == load_alias_groups(conn)?
         && snapshot.derived_paused == crate::jobs::derived::derived_paused_conn(conn)?
         && snapshot.access_generation == crate::storage::store::access_generation(conn)?)
-}
-
-fn load_candidate_derived(
-    conn: &Connection,
-    version_id: &str,
-) -> Result<Option<DerivedFeatures>, ApiError> {
-    let raw: Option<String> = crate::storage::db::map_db(
-        "derived features lookup",
-        conn.query_row(
-            "SELECT manifest_json FROM derived_outputs
-             WHERE version_id = ?1 AND output_kind = 'version_stats'
-               AND processor_id = ?2 AND processor_version = ?3
-               AND manifest_json IS NOT NULL
-             ORDER BY generated_at DESC, cache_key DESC LIMIT 1",
-            params![
-                version_id,
-                crate::jobs::derived::PROCESSOR_ID,
-                crate::jobs::derived::PROCESSOR_VERSION
-            ],
-            |row| row.get(0),
-        )
-        .optional(),
-    )?;
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
-        return Ok(None);
-    };
-    let Some(derived) = value.get("derived") else {
-        return Ok(None);
-    };
-    Ok(serde_json::from_value::<DerivedFeatures>(derived.clone()).ok())
 }
 
 pub(crate) fn load_current_vector(
@@ -342,286 +344,409 @@ pub(super) fn primary_filename(version: &VersionRow) -> String {
         .unwrap_or_default()
 }
 
-#[allow(clippy::type_complexity)]
 pub(crate) fn load_snapshot(conn: &Connection) -> Result<Snapshot, ApiError> {
-    load_snapshot_with_overrides(conn, None)
+    load_snapshot_inner(conn, None, false)
 }
 
-#[allow(clippy::type_complexity)]
 pub(crate) fn load_snapshot_with_overrides(
     conn: &Connection,
     overrides: Option<&SnapshotOverrides>,
 ) -> Result<Snapshot, ApiError> {
-    let aliases = load_alias_groups(conn)?;
-    let derived_paused = crate::jobs::derived::derived_paused_conn(conn)?;
-    let index_generation = crate::storage::store::index_generation(conn)?;
-    let access_generation = crate::storage::store::access_generation(conn)?;
-    let providers = SearchProviders::load_with_overrides(conn, overrides)?;
-    let heads = analysis::list_index_heads(conn)?;
-    let search_service = crate::search::search_service_core::read_config(conn)?;
+    load_snapshot_inner(conn, overrides, false)
+}
 
-    let index_rows: Vec<(
-        String,
-        String,
-        i64,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-    )> = {
-        let mut statement = crate::storage::db::map_db(
-            "search documents prepare",
-            conn.prepare(
-                "SELECT asset_id, version_id, metadata_revision, filename, title, summary,
-                        description, tags_json, aliases_json, semantic_json, ocr_json, content_json
-                 FROM search_documents ORDER BY asset_id ASC",
-            ),
-        )?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                    row.get(10)?,
-                    row.get(11)?,
-                ))
-            })
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        crate::storage::db::map_db("search documents query", rows)?
+/// Lightweight snapshot for `facets.list`: skips search documents, semantic
+/// evidence, OCR, content units, derived features, vectors and timed frames
+/// that facets never consume.
+pub(crate) fn load_snapshot_for_facets(conn: &Connection) -> Result<Snapshot, ApiError> {
+    load_snapshot_inner(conn, None, true)
+}
+
+fn load_snapshot_inner(
+    conn: &Connection,
+    overrides: Option<&SnapshotOverrides>,
+    facets_only: bool,
+) -> Result<Snapshot, ApiError> {
+    let aliases = load_alias_groups(conn)?;
+    let derived_paused = if facets_only {
+        false
+    } else {
+        crate::jobs::derived::derived_paused_conn(conn)?
     };
-    let mut index_docs: HashMap<String, IndexedSearchDoc> =
-        HashMap::with_capacity(index_rows.len());
-    for (
-        asset_id,
-        version_id,
-        metadata_revision,
-        filename,
-        title,
-        summary,
-        description,
-        tags_json,
-        aliases_json,
-        semantic_json,
-        ocr_json,
-        content_json,
-    ) in index_rows
-    {
-        let tags: Vec<String> = serde_json::from_str(&tags_json)
-            .map_err(|error| crate::storage::db::internal_error("search tags decode", error))?;
-        let doc_aliases: Vec<String> = serde_json::from_str(&aliases_json)
-            .map_err(|error| crate::storage::db::internal_error("search aliases decode", error))?;
-        let content_entries = crate::content::parse_content_doc_json(&content_json)?;
-        index_docs.insert(
+    let index_generation = crate::storage::store::index_generation(conn)?;
+    let access_generation = if facets_only {
+        0
+    } else {
+        crate::storage::store::access_generation(conn)?
+    };
+    let providers = if facets_only {
+        SearchProviders::none()
+    } else {
+        SearchProviders::load_with_overrides(conn, overrides)?
+    };
+    let heads = if facets_only {
+        Vec::new()
+    } else {
+        analysis::list_index_heads(conn)?
+    };
+    let search_service = if facets_only {
+        crate::search::search_service_core::SearchServiceConfig::default()
+    } else {
+        crate::search::search_service_core::read_config(conn)?
+    };
+
+    let mut index_docs: HashMap<String, IndexedSearchDoc> = HashMap::new();
+    if !facets_only {
+        let index_rows: Vec<StoredSearchDocumentRow> = {
+            let mut statement = crate::storage::db::map_db(
+                "search documents prepare",
+                conn.prepare(
+                    "SELECT asset_id, version_id, metadata_revision, filename, title, summary,
+                            description, tags_json, aliases_json, semantic_json, ocr_json, content_json
+                     FROM search_documents ORDER BY asset_id ASC",
+                ),
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                        row.get(11)?,
+                    ))
+                })
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+            crate::storage::db::map_db("search documents query", rows)?
+        };
+        index_docs = HashMap::with_capacity(index_rows.len());
+        for (
             asset_id,
-            IndexedSearchDoc {
-                version_id,
-                metadata_revision: metadata_revision.max(0) as u64,
-                doc: LexicalDoc {
-                    filename,
-                    title,
-                    summary,
-                    description,
-                    tags,
-                    aliases: doc_aliases,
-                    semantic_summary: String::new(),
-                    semantic_description: String::new(),
-                    semantic_tags: Vec::new(),
-                    semantic_scenes: Vec::new(),
-                    ocr: Vec::new(),
-                    content: content_entries,
+            version_id,
+            metadata_revision,
+            filename,
+            title,
+            summary,
+            description,
+            tags_json,
+            aliases_json,
+            semantic_json,
+            ocr_json,
+            content_json,
+        ) in index_rows
+        {
+            let tags: Vec<String> = serde_json::from_str(&tags_json)
+                .map_err(|error| crate::storage::db::internal_error("search tags decode", error))?;
+            let doc_aliases: Vec<String> =
+                serde_json::from_str(&aliases_json).map_err(|error| {
+                    crate::storage::db::internal_error("search aliases decode", error)
+                })?;
+            let content_entries = crate::content::parse_content_doc_json(&content_json)?;
+            index_docs.insert(
+                asset_id,
+                IndexedSearchDoc {
+                    version_id,
+                    metadata_revision: metadata_revision.max(0) as u64,
+                    doc: LexicalDoc {
+                        filename,
+                        title,
+                        summary,
+                        description,
+                        tags,
+                        aliases: doc_aliases,
+                        semantic_summary: String::new(),
+                        semantic_description: String::new(),
+                        semantic_tags: Vec::new(),
+                        semantic_scenes: Vec::new(),
+                        ocr: Vec::new(),
+                        content: content_entries,
+                    },
+                    aliases_json,
+                    semantic_json,
+                    ocr_json,
+                    content_json,
                 },
-                aliases_json,
-                semantic_json,
-                ocr_json,
-                content_json,
-            },
-        );
+            );
+        }
     }
 
-    let revisions = active_revisions(conn)?;
-    let mut candidates = Vec::with_capacity(revisions.len());
+    let active_assets = assets::load_active_assets(conn)?;
+    let revisions: Vec<ActiveRevision> = active_assets
+        .iter()
+        .filter_map(|asset| {
+            asset.current_version_id.as_ref().map(|version_id| {
+                (
+                    asset.asset_id.clone(),
+                    version_id.clone(),
+                    asset.metadata_revision,
+                )
+            })
+        })
+        .collect();
+    let mut active_versions = assets::load_active_current_versions(conn)?;
+    let profiles = crate::content::load_active_profile_views(conn)?;
+    let rights_states = crate::access::rights::load_active_states(conn)?;
+    let derived_features_map = if facets_only {
+        HashMap::new()
+    } else {
+        crate::jobs::derived::load_active_derived_features(conn)?
+    };
+    let units_map = if facets_only {
+        HashMap::new()
+    } else {
+        crate::content::load_active_units(conn)?
+    };
+    let transcription_identity = if facets_only {
+        None
+    } else {
+        analysis::effective_provider_view(conn, TaskKind::Transcription)?.identity
+    };
+    let mut candidates = Vec::with_capacity(active_assets.len());
     let mut lexical_indexed = 0u64;
     let mut semantic_indexed = 0u64;
     let mut semantic_partial = 0u64;
     let mut derived_features_indexed = 0u64;
     let mut text_vector_indexed = 0u64;
     let mut visual_vector_indexed = 0u64;
-    for (asset_id, _, _) in &revisions {
-        let Some(asset) = assets::load_asset(conn, asset_id)? else {
-            continue;
-        };
-        if asset.lifecycle != LifecycleState::Active {
-            continue;
-        }
+    for asset in active_assets {
         let Some(version_id) = asset.current_version_id.clone() else {
             continue;
         };
-        let Some(version) = assets::load_version(conn, &version_id)? else {
+        let Some(version) = active_versions.remove(&version_id) else {
             continue;
         };
-        let filename = primary_filename(&version);
-        let authoritative_doc = build_lexical_doc(filename, &asset.metadata, &aliases);
-        let semantic = analysis::current_semantic_evidence(conn, asset_id, &version)?;
-        if let Some(evidence) = &semantic {
-            semantic_indexed += 1;
-            if !evidence.coverage_complete {
-                semantic_partial += 1;
-            }
-        }
-        let ocr_entries = analysis::current_ocr_entries(conn, asset_id, &version)?;
-        let expected_aliases_json = serde_json::to_string(&authoritative_doc.aliases)
-            .map_err(|error| crate::storage::db::internal_error("search aliases encode", error))?;
-        let expected_semantic_json = semantic_doc_json(semantic.as_ref())?;
-        let expected_ocr_json = ocr_doc_json(&ocr_entries)?;
-        let expected_content_json = crate::content::content_doc_json(conn, &version.version_id)?;
-        let mut fresh_index = false;
-        let base_doc = match index_docs.get(asset_id) {
-            Some(indexed)
-                if indexed.version_id == version.version_id
-                    && indexed.metadata_revision == asset.metadata_revision
-                    && indexed.doc.filename == authoritative_doc.filename
-                    && indexed.doc.title == authoritative_doc.title
-                    && indexed.doc.summary == authoritative_doc.summary
-                    && indexed.doc.description == authoritative_doc.description
-                    && indexed.doc.tags == authoritative_doc.tags
-                    && canonical_json_opt(&indexed.aliases_json)
-                        == canonical_json_opt(&expected_aliases_json)
-                    && canonical_json_opt(&indexed.semantic_json)
-                        == canonical_json_opt(&expected_semantic_json)
-                    && canonical_json_opt(&indexed.ocr_json)
-                        == canonical_json_opt(&expected_ocr_json)
-                    && canonical_json_opt(&indexed.content_json)
-                        == canonical_json_opt(&expected_content_json) =>
-            {
-                fresh_index = true;
-                indexed.doc.clone()
-            }
-            _ => authoritative_doc.clone(),
-        };
-        let mut doc = apply_ocr_to_doc(
-            apply_semantic_to_doc(base_doc, semantic.as_ref()),
-            &ocr_entries,
-        );
-        if !fresh_index {
-            doc.content = crate::content::parse_content_doc_json(&expected_content_json)?;
-        }
-        if fresh_index {
-            lexical_indexed += 1;
-        }
-        let search_index_state = if fresh_index {
-            ProcessingState::Ready
-        } else if index_docs.contains_key(asset_id) || derived_paused {
-            ProcessingState::Pending
+        let stored_profile = profiles.get(&version.version_id);
+        let (format_id, format_subtype) =
+            crate::content::search_format_identity_from_profile(&version, stored_profile);
+        let model_facts = crate::content::model_search_facts_from_profile(stored_profile);
+        let rights_state = rights_states
+            .get(&asset.asset_id)
+            .cloned()
+            .unwrap_or_else(|| crate::access::rights::RightsState::unknown(1));
+        let (
+            doc,
+            search_index_state,
+            semantic,
+            derived_features,
+            text_vector,
+            visual_vectors,
+            timed_frames,
+        ) = if facets_only {
+            let filename = primary_filename(&version);
+            let doc = LexicalDoc {
+                filename,
+                title: String::new(),
+                summary: String::new(),
+                description: String::new(),
+                tags: Vec::new(),
+                aliases: Vec::new(),
+                semantic_summary: String::new(),
+                semantic_description: String::new(),
+                semantic_tags: Vec::new(),
+                semantic_scenes: Vec::new(),
+                ocr: Vec::new(),
+                content: Vec::new(),
+            };
+            (
+                doc,
+                ProcessingState::Missing,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+            )
         } else {
-            ProcessingState::Missing
-        };
-        let rights_state = crate::access::rights::load_state_or_unknown(conn, asset_id)?;
-        let (format_id, format_subtype) = crate::content::search_format_identity(conn, &version)?;
-        let model_facts = crate::content::load_model_search_facts(conn, &version.version_id)?;
-        let derived_features = load_candidate_derived(conn, &version.version_id)?;
-        if derived_features.is_some() {
-            derived_features_indexed += 1;
-        }
-        let text_vector = if let Some(identity) = &providers.text {
-            let digest = analysis::text_digest_for(conn, &asset, &version)?;
-            load_current_vector(
-                conn,
-                "text_embedding",
-                asset_id,
-                &version.version_id,
-                "",
-                &digest,
-                identity,
-            )?
-        } else {
-            None
-        };
-        if text_vector.is_some() {
-            text_vector_indexed += 1;
-        }
-        let mut visual_vectors = Vec::new();
-        let mut timed_frames = Vec::new();
-        if asset.asset_class == AssetClass::TimedMedia {
-            let analysis_frames = analysis::applicable_timed_frames(conn, &version.version_id)?;
-            let mut seen_keys = HashSet::new();
-            for timed in &analysis_frames {
-                let analysis_key = timed.analysis_key();
-                if !seen_keys.insert(analysis_key) {
-                    continue;
+            let filename = primary_filename(&version);
+            let authoritative_doc = build_lexical_doc(filename, &asset.metadata, &aliases);
+            let semantic = match &providers.semantic {
+                Some(identity) => analysis::current_semantic_evidence_for_identity(
+                    conn,
+                    &asset.asset_id,
+                    &version,
+                    identity,
+                )?,
+                None => None,
+            };
+            if let Some(evidence) = &semantic {
+                semantic_indexed += 1;
+                if !evidence.coverage_complete {
+                    semantic_partial += 1;
                 }
-                timed_frames.push(TimedSearchFrame {
-                    track_id: timed.track.track_id.clone(),
-                    frame_key: timed.frame.frame_key.clone(),
-                    decode_index: timed.frame.decode_index,
-                    start_ms: timed.start_ms,
-                    end_ms: timed.end_ms,
-                    source_pts_ticks: timed.frame.source_pts_ticks,
-                    time_base: timed.track.time_base,
-                    height: timed
-                        .frame
-                        .display_height
-                        .or(timed.frame.height)
-                        .unwrap_or(0),
-                });
             }
-            if let Some(identity) = &providers.visual {
+            let ocr_entries = match &providers.ocr {
+                Some(identity) => analysis::current_ocr_entries_for_identity(
+                    conn,
+                    &asset.asset_id,
+                    &version,
+                    identity,
+                )?,
+                None => Vec::new(),
+            };
+            let expected_aliases_json =
+                serde_json::to_string(&authoritative_doc.aliases).map_err(|error| {
+                    crate::storage::db::internal_error("search aliases encode", error)
+                })?;
+            let expected_semantic_json = semantic_doc_json(semantic.as_ref())?;
+            let expected_ocr_json = ocr_doc_json(&ocr_entries)?;
+            let units = units_map
+                .get(&version.version_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let expected_content_json = crate::content::content_doc_json_from_units(
+                units,
+                transcription_identity.as_ref(),
+                providers.ocr.as_ref(),
+            )?;
+            let mut fresh_index = false;
+            let base_doc = match index_docs.get(&asset.asset_id) {
+                Some(indexed)
+                    if indexed.version_id == version.version_id
+                        && indexed.metadata_revision == asset.metadata_revision
+                        && indexed.doc.filename == authoritative_doc.filename
+                        && indexed.doc.title == authoritative_doc.title
+                        && indexed.doc.summary == authoritative_doc.summary
+                        && indexed.doc.description == authoritative_doc.description
+                        && indexed.doc.tags == authoritative_doc.tags
+                        && canonical_json_opt(&indexed.aliases_json)
+                            == canonical_json_opt(&expected_aliases_json)
+                        && canonical_json_opt(&indexed.semantic_json)
+                            == canonical_json_opt(&expected_semantic_json)
+                        && canonical_json_opt(&indexed.ocr_json)
+                            == canonical_json_opt(&expected_ocr_json)
+                        && canonical_json_opt(&indexed.content_json)
+                            == canonical_json_opt(&expected_content_json) =>
+                {
+                    fresh_index = true;
+                    indexed.doc.clone()
+                }
+                _ => authoritative_doc.clone(),
+            };
+            let mut doc = apply_ocr_to_doc(
+                apply_semantic_to_doc(base_doc, semantic.as_ref()),
+                &ocr_entries,
+            );
+            if !fresh_index {
+                doc.content = crate::content::parse_content_doc_json(&expected_content_json)?;
+            }
+            if fresh_index {
+                lexical_indexed += 1;
+            }
+            let search_index_state = if fresh_index {
+                ProcessingState::Ready
+            } else if index_docs.contains_key(&asset.asset_id) || derived_paused {
+                ProcessingState::Pending
+            } else {
+                ProcessingState::Missing
+            };
+            let derived_features = derived_features_map.get(&version.version_id).cloned();
+            if derived_features.is_some() {
+                derived_features_indexed += 1;
+            }
+            let text_vector = if let Some(identity) = &providers.text {
+                let digest = analysis::text_digest_for(conn, &asset, &version)?;
+                load_current_vector(
+                    conn,
+                    "text_embedding",
+                    &asset.asset_id,
+                    &version.version_id,
+                    "",
+                    &digest,
+                    identity,
+                )?
+            } else {
+                None
+            };
+            if text_vector.is_some() {
+                text_vector_indexed += 1;
+            }
+            let mut visual_vectors = Vec::new();
+            let mut timed_frames = Vec::new();
+            if asset.asset_class == AssetClass::TimedMedia {
+                let analysis_frames = analysis::applicable_timed_frames(conn, &version.version_id)?;
+                let mut seen_keys = HashSet::new();
                 for timed in &analysis_frames {
-                    let digest = analysis::timed_frame_digest_for(
-                        &version.version_id,
-                        &timed.track,
-                        &timed.frame,
-                        identity,
-                    );
+                    let analysis_key = timed.analysis_key();
+                    if !seen_keys.insert(analysis_key) {
+                        continue;
+                    }
+                    timed_frames.push(TimedSearchFrame {
+                        track_id: timed.track.track_id.clone(),
+                        frame_key: timed.frame.frame_key.clone(),
+                        decode_index: timed.frame.decode_index,
+                        start_ms: timed.start_ms,
+                        end_ms: timed.end_ms,
+                        source_pts_ticks: timed.frame.source_pts_ticks,
+                        time_base: timed.track.time_base,
+                        height: timed
+                            .frame
+                            .display_height
+                            .or(timed.frame.height)
+                            .unwrap_or(0),
+                    });
+                }
+                if let Some(identity) = &providers.visual {
+                    for timed in &analysis_frames {
+                        let digest = analysis::timed_frame_digest_for(
+                            &version.version_id,
+                            &timed.track,
+                            &timed.frame,
+                            identity,
+                        );
+                        if let Some(vector) = load_current_vector(
+                            conn,
+                            "visual_embedding",
+                            &asset.asset_id,
+                            &version.version_id,
+                            &timed.analysis_key(),
+                            &digest,
+                            identity,
+                        )? {
+                            visual_vectors.push((timed.analysis_key(), vector));
+                        }
+                    }
+                    visual_vectors.dedup_by(|left, right| left.0 == right.0);
+                }
+            } else if let Some(identity) = &providers.visual {
+                for frame in analysis::applicable_frames(&version) {
+                    let digest = analysis::visual_digest_for(&version, &frame, identity)?;
                     if let Some(vector) = load_current_vector(
                         conn,
                         "visual_embedding",
-                        asset_id,
+                        &asset.asset_id,
                         &version.version_id,
-                        &timed.analysis_key(),
+                        &frame.key,
                         &digest,
                         identity,
                     )? {
-                        visual_vectors.push((timed.analysis_key(), vector));
+                        visual_vectors.push((frame.key.clone(), vector));
                     }
                 }
-                visual_vectors.dedup_by(|left, right| left.0 == right.0);
             }
-        } else if let Some(identity) = &providers.visual {
-            for frame in analysis::applicable_frames(&version) {
-                let digest = analysis::visual_digest_for(&version, &frame, identity)?;
-                if let Some(vector) = load_current_vector(
-                    conn,
-                    "visual_embedding",
-                    asset_id,
-                    &version.version_id,
-                    &frame.key,
-                    &digest,
-                    identity,
-                )? {
-                    visual_vectors.push((frame.key.clone(), vector));
-                }
+            if !visual_vectors.is_empty() {
+                visual_vector_indexed += 1;
             }
-        }
-        if !visual_vectors.is_empty() {
-            visual_vector_indexed += 1;
-        }
+            (
+                doc,
+                search_index_state,
+                semantic,
+                derived_features,
+                text_vector,
+                visual_vectors,
+                timed_frames,
+            )
+        };
         candidates.push(Candidate {
-            asset_id: asset_id.clone(),
+            asset_id: asset.asset_id,
             asset_class: asset.asset_class,
-            placement_path: asset.placement_path.clone(),
+            placement_path: asset.placement_path,
             format_id,
             format_subtype,
             model_facts,

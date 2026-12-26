@@ -2667,6 +2667,7 @@ fn hybrid_frame_level_results_stage_hints_collapse_and_pagination() {
                 background: None,
                 inline: Some(true),
                 columns: None,
+                max_size: None,
             }),
             result_level: Some(SearchResultLevel::Frame),
         })
@@ -3847,6 +3848,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
             kind: PreviewKind::ContactSheet,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -3855,6 +3857,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
     let old_series_read = data
         .previews_read(&PreviewReadParams {
             preview_id: old_series_preview_id.clone(),
+            max_size: None,
         })
         .expect("warm old series preview");
     assert_eq!(old_series_read.preview.version_id, series.version_id);
@@ -3866,6 +3869,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
             kind: PreviewKind::ContactSheet,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -3873,6 +3877,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
     let old_red_read = data
         .previews_read(&PreviewReadParams {
             preview_id: old_red_preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("warm old red preview");
     assert_eq!(old_red_read.preview.version_id, red.version_id);
@@ -3939,6 +3944,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
                 background: None,
                 inline: Some(true),
                 columns: None,
+                max_size: None,
             }),
             result_level: Some(SearchResultLevel::Asset),
         })
@@ -3994,6 +4000,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
     let old_series_after = data
         .previews_read(&PreviewReadParams {
             preview_id: old_series_preview_id.clone(),
+            max_size: None,
         })
         .expect("old preview explicit read after replace");
     assert_eq!(old_series_after.preview.version_id, series.version_id);
@@ -4005,6 +4012,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
             kind: PreviewKind::ContactSheet,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -4018,6 +4026,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
     }
     let new_read_error = expect_api_error(data.previews_read(&PreviewReadParams {
         preview_id: new_ref.preview_id.clone(),
+        max_size: None,
     }));
     assert_eq!(new_read_error.code, ErrorCode::Conflict);
     assert_eq!(new_read_error.details["reason"], "derived_paused");
@@ -4309,12 +4318,14 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
         kind: PreviewKind::ContactSheet,
         sequence: None,
         frame_key: None,
+        frame_selector: None,
         background: None,
         columns: None,
     }));
     assert_eq!(revoked_preview_get.code, ErrorCode::Unauthenticated);
     let revoked_preview_read = expect_api_error(data.previews_read(&PreviewReadParams {
         preview_id: old_series_preview_id.clone(),
+        max_size: None,
     }));
     assert_eq!(revoked_preview_read.code, ErrorCode::Unauthenticated);
     let revoked_content = expect_api_error(data.content_read(&ContentReadParams {
@@ -4367,6 +4378,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
                 background: None,
                 inline: Some(true),
                 columns: None,
+                max_size: None,
             }),
             result_level: Some(SearchResultLevel::Asset),
         })
@@ -4401,6 +4413,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
     let new_read_after_resume = admin
         .previews_read(&PreviewReadParams {
             preview_id: new_ref.preview_id.clone(),
+            max_size: None,
         })
         .expect("new preview read after resume");
     assert_eq!(new_read_after_resume.preview, inline.preview);
@@ -4674,6 +4687,7 @@ fn search_preview_mode(
                 background: Some(PreviewBackground::Checkerboard),
                 inline: Some(true),
                 columns: (kind == PreviewKind::ContactSheet).then_some(3),
+                max_size: None,
             }),
             result_level,
         })

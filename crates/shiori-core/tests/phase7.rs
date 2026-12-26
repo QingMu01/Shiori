@@ -391,6 +391,7 @@ fn verify_upgraded_capabilities(ws: &mut Workspace, seed: &HistoricalLibrary) {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -759,6 +760,7 @@ fn verify_upgraded_capabilities(ws: &mut Workspace, seed: &HistoricalLibrary) {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("f01".to_string()),
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -898,6 +900,7 @@ fn historical_mvp_v4_library_upgrades_to_v23_with_backup_and_new_capabilities() 
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("f01".to_string()),
+            frame_selector: None,
             background: Some(PreviewBackground::Checkerboard),
             columns: None,
         })
@@ -908,6 +911,7 @@ fn historical_mvp_v4_library_upgrades_to_v23_with_backup_and_new_capabilities() 
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("read preview");
     let image_bytes = base64::engine::general_purpose::STANDARD
@@ -1022,6 +1026,7 @@ fn historical_v1_v14_library_upgrades_and_reruns_old_tasks() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -2373,6 +2378,7 @@ fn run_joint_workflow(upgraded: bool) {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("f01".to_string()),
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -2446,6 +2452,7 @@ fn run_joint_workflow(upgraded: bool) {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Checkerboard),
             columns: None,
         })
@@ -2688,6 +2695,7 @@ fn run_joint_workflow(upgraded: bool) {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -3089,6 +3097,7 @@ fn run_joint_workflow(upgraded: bool) {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("f01".to_string()),
+            frame_selector: None,
             background: Some(PreviewBackground::Checkerboard),
             columns: None,
         })
@@ -3097,6 +3106,7 @@ fn run_joint_workflow(upgraded: bool) {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: frame_preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("historical frame read");
     assert_eq!(
@@ -3806,6 +3816,7 @@ fn run_joint_workflow(upgraded: bool) {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("f01".to_string()),
+            frame_selector: None,
             background: Some(PreviewBackground::Checkerboard),
             columns: None,
         })
@@ -3814,6 +3825,7 @@ fn run_joint_workflow(upgraded: bool) {
     let restored_frame_read = restored_ai
         .previews_read(&PreviewReadParams {
             preview_id: restored_frame_preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("restored historical preview read");
     assert!(!restored_frame_read.data_base64.is_empty());

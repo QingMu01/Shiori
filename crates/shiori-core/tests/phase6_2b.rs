@@ -1293,6 +1293,7 @@ fn search_service_matches_in_process_and_tracks_scope_and_versions() {
                 background: None,
                 inline: Some(false),
                 columns: None,
+                max_size: None,
             }),
             ..SearchParams::default()
         })
@@ -1369,6 +1370,7 @@ fn search_service_matches_in_process_and_tracks_scope_and_versions() {
                 background: None,
                 inline: Some(false),
                 columns: None,
+                max_size: None,
             }),
             ..SearchParams::default()
         })

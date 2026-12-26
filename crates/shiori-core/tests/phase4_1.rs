@@ -1227,6 +1227,7 @@ fn candidate_sets_management_isolation_limits_and_expiry() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })),
@@ -1467,6 +1468,7 @@ fn candidate_set_resolution_preview_and_writeback() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -1802,6 +1804,7 @@ fn candidate_set_resolution_preview_and_writeback() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -1874,6 +1877,7 @@ fn candidate_set_resolution_preview_and_writeback() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -1910,6 +1914,7 @@ fn candidate_set_resolution_preview_and_writeback() {
         kind: PreviewKind::Frame,
         sequence: None,
         frame_key: None,
+        frame_selector: None,
         background: None,
         columns: None,
     }));
@@ -2327,6 +2332,7 @@ fn find_similar_visual_search_and_no_index_errors() {
                 background: Some(PreviewBackground::Dark),
                 inline: Some(true),
                 columns: Some(2),
+                max_size: None,
             }),
             exclude_same_asset: None,
             include_identical_sources: None,

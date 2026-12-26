@@ -1316,7 +1316,9 @@ fn compute_similar(
     if has_more {
         search::push_unique(&mut truncation_reasons, "page_limit");
     }
-    let mut inline_omitted = false;
+    let mut inline_preview_returned: Option<u32> = None;
+    let mut inline_preview_omitted: Option<u32> = None;
+    let mut inline_truncated = false;
     if let Some(preview_request) = &parsed.preview
         && !cards_work.is_empty()
     {
@@ -1328,17 +1330,37 @@ fn compute_similar(
             derived_paused,
             &mut truncation_reasons,
         )?;
-        inline_omitted = apply.inline_requested && apply.inline_omitted;
+        if apply.inline_requested {
+            inline_preview_returned = Some(apply.inline_returned);
+            inline_preview_omitted = Some(apply.inline_omitted);
+            inline_truncated = apply.inline_omitted > 0;
+        }
     }
     {
         let conn = state.db.lock();
         let paused_now = crate::jobs::derived::derived_paused_conn(&conn)?;
+        let version_ids: Vec<String> = cards_work
+            .iter()
+            .map(|work| {
+                snapshot.candidates[work.candidate_index]
+                    .version
+                    .version_id
+                    .clone()
+            })
+            .collect();
+        let preview_states =
+            crate::jobs::derived::preview_processing_states(&conn, &version_ids, paused_now)?;
+        let fallback = if paused_now {
+            shiori_api::ProcessingState::Pending
+        } else {
+            shiori_api::ProcessingState::Missing
+        };
         for work in &mut cards_work {
             let candidate = &snapshot.candidates[work.candidate_index];
-            let previews = crate::jobs::derived::preview_processing_state(
-                &conn,
-                &candidate.version.version_id,
-            )?;
+            let previews = preview_states
+                .get(&candidate.version.version_id)
+                .copied()
+                .unwrap_or(fallback);
             work.card.processing = shiori_api::ProcessingStatus {
                 previews,
                 search_index: candidate.search_index_state,
@@ -1404,7 +1426,7 @@ fn compute_similar(
         notes,
         search_service: None,
     };
-    let truncated = has_more || inline_omitted;
+    let truncated = has_more || inline_truncated;
     let result = FindSimilarResult {
         reference: reference.info.clone(),
         items,
@@ -1414,6 +1436,8 @@ fn compute_similar(
         next_cursor,
         truncated,
         truncation_reasons,
+        inline_preview_returned,
+        inline_preview_omitted,
         suggestions,
     };
     serde_json::to_value(&result)
@@ -1437,6 +1461,7 @@ fn is_empty_filters(filters: &SearchFilters) -> bool {
         && filters.tags.is_none()
         && filters.collection_ids.is_none()
         && filters.series.is_none()
+        && filters.category.is_none()
         && filters.rights_status.is_none()
         && filters.rights_review_status.is_none()
         && filters.rights_license_scope.is_none()

@@ -502,6 +502,17 @@ fn collect_preview_cache_files(library_root: &Path) -> Vec<PathBuf> {
             paths.push(entry.path());
         }
     }
+    // Committed thumbnail variants are derived preview caches too; they live
+    // under `derived/previews/thumbs/<preview_id>_<max_size>.png` and must be
+    // cleared by index rebuilds and collected by orphan-cache GC.
+    let mut thumb_files = Vec::new();
+    collect_files(&previews_dir.join("thumbs"), &mut thumb_files);
+    for path in thumb_files {
+        let name = path.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| name.starts_with("pv_")) {
+            paths.push(path);
+        }
+    }
     for subdir in ["media_frames", "waveforms", "audition"] {
         let mut files = Vec::new();
         collect_files(&derived.join(subdir), &mut files);

@@ -12,7 +12,8 @@ use shiori_api::{
 
 use super::args::CandidateCommands;
 use super::import::{
-    decode_base64_std, parse_preview_background, parse_preview_kind, write_local_file,
+    decode_base64_std, parse_frame_selector, parse_preview_background, parse_preview_kind,
+    write_local_file,
 };
 use super::preview::preview_manifest_human;
 use super::{CliError, admin_client, client_error_message, load_items_value, print_json};
@@ -295,6 +296,7 @@ pub(crate) fn cmd_candidate(
             kind,
             sequence,
             frame_key,
+            frame_selector,
             background,
             columns,
             output,
@@ -304,6 +306,10 @@ pub(crate) fn cmd_candidate(
                 Some(text) => Some(parse_preview_background(text)?),
                 None => None,
             };
+            let frame_selector = match frame_selector.as_deref() {
+                Some(text) => Some(parse_frame_selector(text)?),
+                None => None,
+            };
             let result = client
                 .candidates_preview(&CandidatesPreviewParams {
                     candidate_set_id,
@@ -311,6 +317,7 @@ pub(crate) fn cmd_candidate(
                     kind,
                     sequence,
                     frame_key,
+                    frame_selector,
                     background,
                     columns,
                 })
@@ -319,6 +326,7 @@ pub(crate) fn cmd_candidate(
                 let read = client
                     .previews_read(&PreviewReadParams {
                         preview_id: result.preview.preview_id.clone(),
+                        max_size: None,
                     })
                     .map_err(|error| CliError::new(client_error_message(error)))?;
                 let bytes = decode_base64_std(&read.data_base64)?;

@@ -1,7 +1,9 @@
 /**
  * Preview image cache. Previews are derived data keyed by `preview_id` (which
  * Core derives from the cache key), so identical references can be reused
- * freely; failures are returned to the caller and not cached.
+ * freely; failures are returned to the caller and not cached. Thumbnail
+ * variants (`max_size`) get their own cache entry because the manifest is
+ * identical but the PNG bytes differ.
  */
 
 import { api } from "../core/api.ts";
@@ -16,6 +18,17 @@ export interface PreviewImage {
 
 const cache = new Map<string, PreviewImage>();
 const pending = new Map<string, Promise<PreviewImage>>();
+
+/** Cache key for a preview and its optional thumbnail size cap. */
+export function previewCacheKey(previewId: string, maxSize?: number): string {
+  return `${previewId}:${maxSize ?? "full"}`;
+}
+
+/** Clears cached preview images (used by tests). */
+export function resetPreviewCache(): void {
+  cache.clear();
+  pending.clear();
+}
 
 function dataUrl(mime: string, base64: string): string {
   return `data:${mime};base64,${base64}`;
@@ -57,32 +70,37 @@ export function inlinePreviewImage(inline: InlinePreview): PreviewImage {
 }
 
 /** Load a committed preview by reference; concurrent requests share one call. */
-export function loadPreview(ref: Pick<PreviewRef, "preview_id">): Promise<PreviewImage> {
-  const cached = cache.get(ref.preview_id);
+export function loadPreview(
+  ref: Pick<PreviewRef, "preview_id" | "max_size">,
+): Promise<PreviewImage> {
+  const key = previewCacheKey(ref.preview_id, ref.max_size);
+  const cached = cache.get(key);
   if (cached) return Promise.resolve(cached);
-  const running = pending.get(ref.preview_id);
+  const running = pending.get(key);
   if (running) return running;
   const task = (async () => {
     await acquire();
     try {
-      const result = await api.previewsRead(ref.preview_id);
+      const result = await api.previewsRead(ref.preview_id, ref.max_size);
       const entry: PreviewImage = {
         url: dataUrl(result.mime, result.data_base64),
         manifest: result.preview,
       };
-      cache.set(ref.preview_id, entry);
+      cache.set(key, entry);
       evict();
       return entry;
     } finally {
-      pending.delete(ref.preview_id);
+      pending.delete(key);
       release();
     }
   })();
-  pending.set(ref.preview_id, task);
+  pending.set(key, task);
   return task;
 }
 
 /** Resolve only the image data URL when the manifest is not needed. */
-export function loadPreviewImage(ref: Pick<PreviewRef, "preview_id">): Promise<string> {
+export function loadPreviewImage(
+  ref: Pick<PreviewRef, "preview_id" | "max_size">,
+): Promise<string> {
   return loadPreview(ref).then((entry) => entry.url);
 }

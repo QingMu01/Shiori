@@ -3733,3 +3733,130 @@ fn http_library_directory_autostarts_core_and_serves_library() {
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn http_tools_call_and_resources_read_accept_meta() {
+    let mut fixture = Fixture::setup();
+    let session = issue_session(
+        &mut fixture.admin,
+        "params-meta-http",
+        CapabilityTier::ReadOnly,
+    );
+    let ready = fixture._tmp.path().join("params-meta-ready.json");
+    let stdout = fixture._tmp.path().join("params-meta.stdout");
+    let stderr = fixture._tmp.path().join("params-meta.stderr");
+    let server = HttpServer::start(
+        &fixture.runtime,
+        &session.token,
+        &[],
+        "127.0.0.1:0",
+        &ready,
+        &stdout,
+        &stderr,
+    );
+    let addr = server.addr;
+    let token = session.token.clone();
+    let init = rpc_request(
+        json!(1),
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "params-meta-http", "version": "1" }
+        }),
+    );
+    let init_response = http_rpc_at(addr, &token, &init);
+    assert!(
+        init_response.get("error").is_none() || init_response["error"].is_null(),
+        "initialize failed: {init_response}"
+    );
+
+    // tools/call accepts RequestParams `_meta` with and without arguments.
+    let with_arguments = rpc_request(
+        json!(2),
+        "tools/call",
+        json!({
+            "name": "search_assets",
+            "arguments": { "query": "向上爆发" },
+            "_meta": { "progressToken": "http-p1" }
+        }),
+    );
+    let search = assert_success_tool(&http_rpc_at(addr, &token, &with_arguments));
+    assert!(
+        !search["structuredContent"]["items"]
+            .as_array()
+            .expect("items")
+            .is_empty()
+    );
+    let without_arguments = rpc_request(
+        json!(3),
+        "tools/call",
+        json!({
+            "name": "get_capabilities",
+            "_meta": { "progressToken": "http-p2" }
+        }),
+    );
+    assert_success_tool(&http_rpc_at(addr, &token, &without_arguments));
+
+    // resources/read accepts `_meta` and reads the resource.
+    let content_uri = format!(
+        "shiori://content/{}/{}/primary",
+        fixture.a.asset_id, fixture.a.version_id
+    );
+    let read = rpc_request(
+        json!(4),
+        "resources/read",
+        json!({
+            "uri": content_uri,
+            "_meta": { "progressToken": "http-p3" }
+        }),
+    );
+    let read_response = http_rpc_at(addr, &token, &read);
+    assert!(
+        read_response.get("error").is_none() || read_response["error"].is_null(),
+        "resources/read failed: {read_response}"
+    );
+    assert_eq!(
+        read_response["result"]["contents"][0]["mimeType"],
+        json!("image/png")
+    );
+
+    // Unknown params keys remain Invalid params; argument validation is unchanged.
+    let unknown_call = rpc_request(
+        json!(5),
+        "tools/call",
+        json!({ "name": "get_capabilities", "arguments": {}, "extra": true }),
+    );
+    assert_eq!(
+        http_rpc_at(addr, &token, &unknown_call)["error"]["code"],
+        json!(-32602)
+    );
+    let unknown_read = rpc_request(
+        json!(6),
+        "resources/read",
+        json!({
+            "uri": content_uri,
+            "_meta": { "progressToken": "http-p4" },
+            "extra": true
+        }),
+    );
+    assert_eq!(
+        http_rpc_at(addr, &token, &unknown_read)["error"]["code"],
+        json!(-32602)
+    );
+    let invalid_arguments = rpc_request(
+        json!(7),
+        "tools/call",
+        json!({
+            "name": "get_capabilities",
+            "arguments": { "bogus": true },
+            "_meta": { "progressToken": "http-p5" }
+        }),
+    );
+    let error = assert_tool_error_response(&http_rpc_at(addr, &token, &invalid_arguments));
+    assert_eq!(error["code"], json!("invalid_request"));
+    assert_eq!(error["details"]["reason"], json!("unknown_field"));
+
+    let _ = server.shutdown();
+    fixture.stop();
+}

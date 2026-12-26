@@ -10,9 +10,10 @@ const props = withDefaults(
     collections: CollectionView[];
     tags?: string[];
     series?: string[];
+    categories?: string[];
     loading?: boolean;
   }>(),
-  { tags: () => [], series: () => [], loading: false },
+  { tags: () => [], series: () => [], categories: () => [], loading: false },
 );
 
 /** Emits the exact `assets.search` params; paging and previews are handled by the parent. */
@@ -38,6 +39,7 @@ const form = reactive({
   tags: "",
   collection_ids: [] as string[],
   series: "",
+  category: "",
   missing_fields: [] as string[],
   transparent: "",
   has_alpha_channel: "",
@@ -57,6 +59,7 @@ const activeFilterCount = computed(() => {
   if (form.asset_class) count += 1;
   if (form.tags.trim()) count += 1;
   if (form.series.trim()) count += 1;
+  if (form.category.trim()) count += 1;
   if (form.collection_ids.length > 0) count += 1;
   if (form.frame_structure_mode) count += 1;
   if (form.missing_fields.length > 0) count += 1;
@@ -91,6 +94,7 @@ function buildFilters(): SearchFilters {
   if (tags.length > 0) filters.tags = tags;
   if (form.collection_ids.length > 0) filters.collection_ids = [...form.collection_ids];
   if (form.series.trim()) filters.series = form.series.trim();
+  if (form.category.trim()) filters.category = form.category.trim();
   if (form.missing_fields.length > 0) filters.missing_fields = [...form.missing_fields];
   const transparent = flagOrOmit(form.transparent);
   if (transparent !== undefined) filters.transparent = transparent;
@@ -121,7 +125,7 @@ function buildParams(): Record<string, unknown> {
   const params: Record<string, unknown> = {
     filters: buildFilters(),
     limit: 24,
-    preview: { kind: "contact_sheet", background: "checkerboard", columns: 4 },
+    preview: { kind: "contact_sheet", background: "checkerboard", columns: 4, max_size: 256 },
   };
   if (form.query.trim()) params.query = form.query.trim();
   return params;
@@ -138,6 +142,7 @@ function reset(): void {
     tags: "",
     collection_ids: [],
     series: "",
+    category: "",
     missing_fields: [],
     transparent: "",
     has_alpha_channel: "",
@@ -206,6 +211,13 @@ function reset(): void {
           <input v-model="form.series" class="input input-sm w-full" list="library-series-options" placeholder="系列名称" />
           <datalist id="library-series-options">
             <option v-for="item in props.series" :key="item" :value="item" />
+          </datalist>
+        </label>
+        <label class="form-control">
+          <span class="mb-1 text-xs text-base-content/60">分类</span>
+          <input v-model="form.category" class="input input-sm w-full" list="library-category-options" placeholder="分类名称" />
+          <datalist id="library-category-options">
+            <option v-for="item in props.categories" :key="item" :value="item" />
           </datalist>
         </label>
         <label class="form-control sm:col-span-2 xl:col-span-2">

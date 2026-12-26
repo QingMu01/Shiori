@@ -4,7 +4,7 @@
 //! search indexes) under `<library>/derived/` and records them in
 //! `derived_outputs`, keyed by source version and processor identity.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -262,66 +262,42 @@ pub fn reconcile_version_stats(state: &CoreState) -> Result<bool, ApiError> {
     if derived_paused_conn(&conn)? {
         return Ok(false);
     }
-    let active: Vec<(String, String)> = {
+    let missing: Vec<(String, String)> = {
         let mut statement = crate::storage::db::map_db(
-            "derived reconcile active prepare",
+            "derived reconcile stats prepare",
             conn.prepare(
-                "SELECT a.asset_id, a.current_version_id FROM assets a
+                "SELECT a.asset_id, a.current_version_id
+                 FROM assets a
                  JOIN asset_versions v ON v.version_id = a.current_version_id
                  WHERE a.lifecycle = 'active' AND a.current_version_id IS NOT NULL
                    AND COALESCE(json_extract(v.frame_map_json, '$.mode'), 'single') != 'none'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM outbox o
+                     WHERE o.acknowledged_at IS NULL
+                       AND o.kind = 'derived.version_stats'
+                       AND (
+                         CASE WHEN json_valid(o.payload_json)
+                              THEN json_extract(o.payload_json, '$.version_id')
+                         END
+                       ) = a.current_version_id
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM derived_outputs d
+                     WHERE d.version_id = a.current_version_id
+                       AND d.output_kind = 'version_stats'
+                       AND d.processor_id = ?1 AND d.processor_version = ?2
+                       AND d.manifest_json IS NOT NULL
+                   )
                  ORDER BY a.asset_id ASC",
             ),
         )?;
         let rows = statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        crate::storage::db::map_db("derived reconcile active query", rows)?
-    };
-    let pending: HashSet<String> = {
-        let mut statement = crate::storage::db::map_db(
-            "derived reconcile outbox prepare",
-            conn.prepare(
-                "SELECT payload_json FROM outbox
-                 WHERE acknowledged_at IS NULL AND kind = 'derived.version_stats'",
-            ),
-        )?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        crate::storage::db::map_db("derived reconcile outbox query", rows)?
-            .into_iter()
-            .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .filter_map(|payload| {
-                payload
-                    .get("version_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
+            .query_map(params![PROCESSOR_ID, PROCESSOR_VERSION], |row| {
+                Ok((row.get(0)?, row.get(1)?))
             })
-            .collect()
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        crate::storage::db::map_db("derived reconcile stats query", rows)?
     };
-    let mut missing: Vec<(String, String)> = Vec::new();
-    for (asset_id, version_id) in active {
-        if pending.contains(&version_id) {
-            continue;
-        }
-        let valid: Option<i64> = crate::storage::db::map_db(
-            "derived reconcile stats lookup",
-            conn.query_row(
-                "SELECT 1 FROM derived_outputs
-                 WHERE version_id = ?1 AND output_kind = 'version_stats'
-                   AND processor_id = ?2 AND processor_version = ?3
-                   AND manifest_json IS NOT NULL
-                 LIMIT 1",
-                params![version_id, PROCESSOR_ID, PROCESSOR_VERSION],
-                |row| row.get(0),
-            )
-            .optional(),
-        )?;
-        if valid.is_none() {
-            missing.push((asset_id, version_id));
-        }
-    }
     if missing.is_empty() {
         return Ok(false);
     }
@@ -350,14 +326,31 @@ pub fn reconcile_previews(state: &CoreState) -> Result<bool, ApiError> {
     if derived_paused_conn(&conn)? {
         return Ok(false);
     }
-    let active: Vec<(String, String)> = {
+    let missing: Vec<(String, String)> = {
         let mut statement = crate::storage::db::map_db(
             "preview reconcile active prepare",
             conn.prepare(
-                "SELECT a.asset_id, a.current_version_id FROM assets a
+                "SELECT a.asset_id, a.current_version_id
+                 FROM assets a
                  JOIN asset_versions v ON v.version_id = a.current_version_id
                  WHERE a.lifecycle = 'active' AND a.current_version_id IS NOT NULL
                    AND COALESCE(json_extract(v.frame_map_json, '$.mode'), 'single') != 'none'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM derived_outputs d
+                     WHERE d.version_id = a.current_version_id
+                       AND d.output_kind = 'preview'
+                       AND d.content_sha256 != '' AND d.manifest_json IS NOT NULL
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM outbox o
+                     WHERE o.kind = 'derived.preview'
+                       AND (o.acknowledged_at IS NULL OR o.attempts >= 3)
+                       AND (
+                         CASE WHEN json_valid(o.payload_json)
+                              THEN json_extract(o.payload_json, '$.version_id')
+                         END
+                       ) = a.current_version_id
+                   )
                  ORDER BY a.asset_id ASC",
             ),
         )?;
@@ -366,41 +359,6 @@ pub fn reconcile_previews(state: &CoreState) -> Result<bool, ApiError> {
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
         crate::storage::db::map_db("preview reconcile active query", rows)?
     };
-    let mut missing: Vec<(String, String)> = Vec::new();
-    for (asset_id, version_id) in active {
-        let ready: Option<i64> = crate::storage::db::map_db(
-            "preview reconcile output lookup",
-            conn.query_row(
-                "SELECT 1 FROM derived_outputs
-                 WHERE version_id = ?1 AND output_kind = 'preview'
-                   AND content_sha256 != '' AND manifest_json IS NOT NULL
-                 LIMIT 1",
-                params![version_id],
-                |row| row.get(0),
-            )
-            .optional(),
-        )?;
-        if ready.is_some() {
-            continue;
-        }
-        let queued: Option<i64> = crate::storage::db::map_db(
-            "preview reconcile outbox lookup",
-            conn.query_row(
-                "SELECT 1 FROM outbox
-                 WHERE kind = 'derived.preview'
-                   AND json_extract(payload_json, '$.version_id') = ?1
-                   AND (acknowledged_at IS NULL OR attempts >= 3)
-                 LIMIT 1",
-                params![version_id],
-                |row| row.get(0),
-            )
-            .optional(),
-        )?;
-        if queued.is_some() {
-            continue;
-        }
-        missing.push((asset_id, version_id));
-    }
     if missing.is_empty() {
         return Ok(false);
     }
@@ -635,6 +593,50 @@ pub fn preview_processing_state(
     }
 }
 
+/// Batched `preview_processing_state` for a page of search cards: one
+/// `derived_outputs` query per chunk covers every requested version.
+pub(crate) fn preview_processing_states(
+    conn: &rusqlite::Connection,
+    version_ids: &[String],
+    derived_paused: bool,
+) -> Result<HashMap<String, ProcessingState>, ApiError> {
+    let mut ready = HashSet::new();
+    for chunk in version_ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT DISTINCT version_id FROM derived_outputs
+             WHERE output_kind = 'preview' AND content_sha256 != ''
+               AND version_id IN ({placeholders})"
+        );
+        let mut statement =
+            crate::storage::db::map_db("preview readiness batch prepare", conn.prepare(&sql))?;
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                row.get::<_, String>(0)
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        for version_id in crate::storage::db::map_db("preview readiness batch query", rows)? {
+            ready.insert(version_id);
+        }
+    }
+    let fallback = if derived_paused {
+        ProcessingState::Pending
+    } else {
+        ProcessingState::Missing
+    };
+    Ok(version_ids
+        .iter()
+        .map(|version_id| {
+            let state = if ready.contains(version_id) {
+                ProcessingState::Ready
+            } else {
+                fallback
+            };
+            (version_id.clone(), state)
+        })
+        .collect())
+}
+
 fn round4(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
 }
@@ -673,6 +675,52 @@ pub(crate) struct DerivedFeatures {
     pub(crate) subject_bbox: Option<Rect>,
     pub(crate) stage_frames: StageFrames,
     pub(crate) frames: Vec<FrameFeatureMetrics>,
+}
+
+fn decode_derived_features(raw: &str) -> Option<DerivedFeatures> {
+    let value = serde_json::from_str::<Value>(raw).ok()?;
+    let derived = value.get("derived")?;
+    serde_json::from_value::<DerivedFeatures>(derived.clone()).ok()
+}
+
+/// Loads the latest `version_stats` derived features for every active current
+/// version in one query, grouping by version and keeping the same
+/// `ORDER BY generated_at DESC, cache_key DESC` priority as the per-version
+/// lookup.
+pub(crate) fn load_active_derived_features(
+    conn: &rusqlite::Connection,
+) -> Result<HashMap<String, DerivedFeatures>, ApiError> {
+    let mut statement = crate::storage::db::map_db(
+        "active derived features prepare",
+        conn.prepare(
+            "SELECT d.version_id, d.manifest_json
+             FROM derived_outputs d
+             JOIN assets a ON a.current_version_id = d.version_id
+             WHERE a.lifecycle = 'active' AND a.current_version_id IS NOT NULL
+               AND d.output_kind = 'version_stats'
+               AND d.processor_id = ?1 AND d.processor_version = ?2
+               AND d.manifest_json IS NOT NULL
+             ORDER BY d.version_id ASC, d.generated_at DESC, d.cache_key DESC",
+        ),
+    )?;
+    let rows = statement
+        .query_map(params![PROCESSOR_ID, PROCESSOR_VERSION], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    let mut features_by_version: HashMap<String, DerivedFeatures> = HashMap::new();
+    let mut seen_versions = HashSet::new();
+    for (version_id, manifest_json) in
+        crate::storage::db::map_db("active derived features query", rows)?
+    {
+        if !seen_versions.insert(version_id.clone()) {
+            continue;
+        }
+        if let Some(derived) = decode_derived_features(&manifest_json) {
+            features_by_version.insert(version_id, derived);
+        }
+    }
+    Ok(features_by_version)
 }
 
 fn classify_color(r: u8, g: u8, b: u8) -> &'static str {

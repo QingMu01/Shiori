@@ -187,7 +187,7 @@ fn tools_list_schema_visibility_and_session_restart() {
         assert_eq!(
             search["description"],
             json!(
-                "Search active assets by query and structured facts; optionally return numbered previews."
+                "Search active assets by query and structured facts; optionally return per-card numbered previews (preview renders one image per card, not a combined cross-card sheet; inline=true embeds one PNG block per card within budget and results report inline_preview_returned/inline_preview_omitted counts; preview resource_link URIs (shiori://preview/<preview_id>) are readable via resources/read). filters.category matches exact trimmed authoritative metadata.category; request the category facet explicitly via list_facets."
             )
         );
         let search_props = search["inputSchema"]["properties"].as_object().unwrap();
@@ -364,7 +364,8 @@ fn tools_list_schema_visibility_and_session_restart() {
                 "rights_status",
                 "rights_review_status",
                 "rights_license_scope",
-                "rights_responsible_party"
+                "rights_responsible_party",
+                "category"
             ])
         );
         assert_eq!(
@@ -570,6 +571,38 @@ fn search_assets_inline_preview_and_resource_reads() {
     assert_eq!(
         common::sha256_hex(&inline_bytes),
         inline["image_sha256"].as_str().unwrap()
+    );
+
+    // max_size only shrinks inline PNG bytes and propagates on preview_ref.
+    let scaled_args = target_search_args(Some(json!({
+        "kind": "contact_sheet",
+        "background": "checkerboard",
+        "inline": true,
+        "columns": 2,
+        "max_size": 64
+    })));
+    let scaled_response = client.tools_call("search_assets", scaled_args);
+    let scaled_result = tool_ok(&scaled_response);
+    let scaled_card = &scaled_result["structuredContent"]["items"][0];
+    assert_eq!(scaled_card["preview_ref"]["max_size"], json!(64));
+    let scaled_inline = &scaled_card["inline_preview"];
+    assert_eq!(
+        scaled_inline["preview"]["preview_id"],
+        inline["preview"]["preview_id"]
+    );
+    assert_eq!(
+        scaled_inline["preview"]["width"],
+        inline["preview"]["width"]
+    );
+    let scaled_bytes = png_bytes(scaled_inline["data_base64"].as_str().unwrap());
+    assert_eq!(
+        scaled_bytes.len() as u64,
+        scaled_inline["byte_length"].as_u64().unwrap()
+    );
+    assert!(scaled_bytes.len() < inline_bytes.len());
+    assert_eq!(
+        common::sha256_hex(&scaled_bytes),
+        scaled_inline["image_sha256"].as_str().unwrap()
     );
 
     let content = result["content"].as_array().expect("content blocks");
@@ -918,6 +951,52 @@ fn get_assets_get_previews_and_read_content_tools() {
     assert_eq!(overlay_preview["frames"].as_array().unwrap().len(), 8);
     assert_eq!(overlay_preview["frames"][7]["empty"], json!(true));
     assert_eq!(overlay_preview["frames"][0]["label"], json!(1));
+    let scaled_overlay = client.tools_call(
+        "get_previews",
+        json!({
+            "asset_id": fixture.a.asset_id,
+            "kind": "slot_overlay",
+            "background": "dark",
+            "max_size": 64
+        }),
+    );
+    let scaled_overlay_result = tool_ok(&scaled_overlay);
+    let scaled_overlay_preview = &scaled_overlay_result["structuredContent"]["preview"];
+    assert_eq!(
+        scaled_overlay_preview["preview_id"],
+        overlay_preview["preview_id"]
+    );
+    assert_eq!(scaled_overlay_preview["width"], overlay_preview["width"]);
+    assert_eq!(scaled_overlay_preview["height"], overlay_preview["height"]);
+    let scaled_overlay_bytes = png_bytes(
+        scaled_overlay_result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|block| block["type"] == json!("image"))
+            .expect("scaled image block")["data"]
+            .as_str()
+            .unwrap(),
+    );
+    let overlay_bytes = png_bytes(
+        overlay_result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|block| block["type"] == json!("image"))
+            .expect("overlay image block")["data"]
+            .as_str()
+            .unwrap(),
+    );
+    assert!(scaled_overlay_bytes.len() < overlay_bytes.len());
+    assert_eq!(
+        scaled_overlay_result["structuredContent"]["byte_length"],
+        json!(scaled_overlay_bytes.len() as u64)
+    );
+    assert_eq!(
+        scaled_overlay_result["structuredContent"]["image_sha256"],
+        json!(common::sha256_hex(&scaled_overlay_bytes))
+    );
 
     // Preview errors: invalid combo, missing frame key, missing sequence/version.
     let frame_without_key = client.tools_call(
@@ -1163,6 +1242,7 @@ fn preview_id_read_succeeds(admin: &mut ApiClient, preview_id: &str) -> bool {
     let read: PreviewReadResult = admin
         .previews_read(&PreviewReadParams {
             preview_id: preview_id.to_string(),
+            max_size: None,
         })
         .expect("read preview");
     let _ = read.mime;

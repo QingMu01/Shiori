@@ -11,18 +11,24 @@ use super::detect::parse_package;
 use super::model;
 use super::profile::package_files_for_version;
 use super::registry::format_descriptor;
-use super::store::{insert_parsed_content_tx, load_profile_view, load_units_visible};
+use super::store::{
+    ContentUnitRow, StoredContentProfile, insert_parsed_content_tx, load_units_visible,
+    unit_is_visible,
+};
 use crate::assets::{self, VersionRow};
 use crate::process::state::CoreState;
 use crate::storage::time::now_rfc3339;
 
 /// Returns the content format identity used by search snapshot/facets.
-pub(crate) fn search_format_identity(
-    conn: &Connection,
+pub(crate) fn search_format_identity_from_profile(
     version: &VersionRow,
-) -> Result<(Option<String>, Option<String>), ApiError> {
-    if let Some(stored) = load_profile_view(conn, &version.version_id)? {
-        return Ok((Some(stored.profile.format_id), stored.profile.subtype));
+    stored: Option<&StoredContentProfile>,
+) -> (Option<String>, Option<String>) {
+    if let Some(stored) = stored {
+        return (
+            Some(stored.profile.format_id.clone()),
+            stored.profile.subtype.clone(),
+        );
     }
     let primary_png = version
         .file_refs
@@ -37,9 +43,9 @@ pub(crate) fn search_format_identity(
             FrameStructureMode::Files => "files",
             FrameStructureMode::None => "none",
         };
-        return Ok((Some("png".to_string()), Some(subtype.to_string())));
+        return (Some("png".to_string()), Some(subtype.to_string()));
     }
-    Ok((None, None))
+    (None, None)
 }
 
 /// Structural model facts used by search filters and facets.
@@ -53,18 +59,13 @@ pub(crate) struct ModelSearchFacts {
     pub motion_groups: Vec<String>,
 }
 
-pub(crate) fn load_model_search_facts(
-    conn: &Connection,
-    version_id: &str,
-) -> Result<Option<ModelSearchFacts>, ApiError> {
-    let Some(stored) = load_profile_view(conn, version_id)? else {
-        return Ok(None);
-    };
-    let Some(descriptor) = format_descriptor(&stored.profile.format_id) else {
-        return Ok(None);
-    };
+pub(crate) fn model_search_facts_from_profile(
+    stored: Option<&StoredContentProfile>,
+) -> Option<ModelSearchFacts> {
+    let stored = stored?;
+    let descriptor = format_descriptor(&stored.profile.format_id)?;
     if descriptor.asset_class != AssetClass::Model {
-        return Ok(None);
+        return None;
     }
     let statistics = &stored.profile.statistics;
     let family = statistics
@@ -72,37 +73,38 @@ pub(crate) fn load_model_search_facts(
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| model::family_for_format_id(&stored.profile.format_id).to_string());
-    Ok(Some(ModelSearchFacts {
+    Some(ModelSearchFacts {
         family,
         actions: model::strings_from_statistics(statistics, "action_names"),
         skins: model::strings_from_statistics(statistics, "skin_names"),
         expressions: model::strings_from_statistics(statistics, "expression_names"),
         materials: model::strings_from_statistics(statistics, "material_names"),
         motion_groups: model::strings_from_statistics(statistics, "motion_group_names"),
-    }))
+    })
 }
 
-/// Serializes content units for the derived lexical search document.
-pub(crate) fn content_doc_json(conn: &Connection, version_id: &str) -> Result<String, ApiError> {
-    let units = load_units_visible(conn, version_id, None)?;
+fn content_doc_json_for_refs<'a, I>(units: I) -> Result<String, ApiError>
+where
+    I: IntoIterator<Item = &'a ContentUnitRow>,
+{
     let payload: Vec<Value> = units
         .into_iter()
         .filter_map(|unit| {
-            let text = unit.text?;
+            let text = unit.text.as_ref()?;
             if text.is_empty() {
                 return None;
             }
             Some(json!({
-                "unit_id": unit.unit_id,
+                "unit_id": &unit.unit_id,
                 "order_index": unit.order_index,
-                "kind": unit.kind,
+                "kind": &unit.kind,
                 "file_role": assets::role_as_str(unit.file_role),
                 "ordinal": unit.ordinal,
-                "relative_path": unit.relative_path,
-                "locator": unit.locator,
+                "relative_path": &unit.relative_path,
+                "locator": &unit.locator,
                 "text": text,
-                "text_sha256": unit.text_sha256,
-                "track_id": unit.track_id,
+                "text_sha256": &unit.text_sha256,
+                "track_id": &unit.track_id,
                 "start_ms": unit.start_ms,
                 "end_ms": unit.end_ms,
             }))
@@ -111,6 +113,26 @@ pub(crate) fn content_doc_json(conn: &Connection, version_id: &str) -> Result<St
     Ok(crate::storage::store::canonical_json(&Value::Array(
         payload,
     )))
+}
+
+/// Serializes content units for the derived lexical search document.
+pub(crate) fn content_doc_json(conn: &Connection, version_id: &str) -> Result<String, ApiError> {
+    let units = load_units_visible(conn, version_id, None)?;
+    content_doc_json_for_refs(units.iter())
+}
+
+/// Batch variant of `content_doc_json` that reuses provider identities already
+/// resolved for a snapshot.
+pub(crate) fn content_doc_json_from_units(
+    units: &[ContentUnitRow],
+    transcription_identity: Option<&crate::analysis::ProviderIdentity>,
+    ocr_identity: Option<&crate::analysis::ProviderIdentity>,
+) -> Result<String, ApiError> {
+    content_doc_json_for_refs(
+        units
+            .iter()
+            .filter(|unit| unit_is_visible(unit, transcription_identity, ocr_identity)),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,30 +245,44 @@ pub(crate) fn repair_missing_content_for_read(state: &CoreState) -> Result<u64, 
     }
 }
 
+/// Active non-PNG current versions that have no derived content profile yet.
+/// PNG-backed versions are handled by their frame map alone; excluding them in
+/// SQL keeps the read-path repair from loading every image asset on each
+/// search/facet request.
+fn missing_content_versions(conn: &Connection) -> Result<Vec<(String, String)>, ApiError> {
+    let mut statement = crate::storage::db::map_db(
+        "content repair active prepare",
+        conn.prepare(
+            "SELECT a.asset_id, a.current_version_id
+             FROM assets a JOIN asset_versions v ON v.version_id = a.current_version_id
+             WHERE a.lifecycle = 'active' AND a.current_version_id IS NOT NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM content_profiles cp WHERE cp.version_id = a.current_version_id
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM version_file_refs f
+                 WHERE f.version_id = a.current_version_id
+                   AND f.role = 'primary'
+                   AND f.mime = 'image/png'
+               )
+             ORDER BY a.asset_id ASC",
+        ),
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+    crate::storage::db::map_db("content repair active query", rows)
+}
+
 /// Re-derives content profiles/units for active non-PNG versions whose
 /// derived content rows are missing (for example after manual derived
 /// cleanup). Runs parsing outside any database lock.
 pub(crate) fn repair_missing_content(state: &CoreState) -> Result<u64, ApiError> {
     let active: Vec<(String, String)> = {
         let conn = state.db.lock();
-        let mut statement = crate::storage::db::map_db(
-            "content repair active prepare",
-            conn.prepare(
-                "SELECT a.asset_id, a.current_version_id
-                 FROM assets a JOIN asset_versions v ON v.version_id = a.current_version_id
-                 WHERE a.lifecycle = 'active' AND a.current_version_id IS NOT NULL
-                   AND NOT EXISTS (
-                     SELECT 1 FROM content_profiles cp WHERE cp.version_id = a.current_version_id
-                   )
-                 ORDER BY a.asset_id ASC",
-            ),
-        )?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        crate::storage::db::map_db("content repair active query", rows)?
+        missing_content_versions(&conn)?
     };
     let mut repaired = 0u64;
     for (asset_id, version_id) in active {
@@ -294,4 +330,84 @@ pub(crate) fn repair_missing_content(state: &CoreState) -> Result<u64, ApiError>
         repaired += 1;
     }
     Ok(repaired)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::missing_content_versions;
+    use crate::library::Library;
+    use rusqlite::Connection;
+
+    fn insert_asset(conn: &Connection, asset_id: &str, version_id: &str, refs: &[(&str, &str)]) {
+        let now = "2026-12-26T00:00:00Z";
+        conn.execute(
+            "INSERT INTO assets(
+                asset_id, asset_class, lifecycle, placement_path, current_version_id,
+                metadata_revision, created_at, updated_at
+             ) VALUES (?1, 'static_image', 'active', ?2, ?3, 1, ?4, ?4)",
+            rusqlite::params![asset_id, format!("/{asset_id}"), version_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO asset_versions(
+                version_id, asset_id, version_number, origin, created_at, created_by_json,
+                technical_facts_json, frame_map_json, sequences_json,
+                frame_structure_summary_json
+             ) VALUES (?1, ?2, 1, 'import', ?3, '{}', '{}', '{\"mode\":\"single\"}', '[]', '{}')",
+            rusqlite::params![version_id, asset_id, now],
+        )
+        .unwrap();
+        for (ordinal, (role, mime)) in refs.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO version_file_refs(
+                    version_id, role, ordinal, position, name, mime, blob_sha256, size_bytes
+                 ) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, 1)",
+                rusqlite::params![
+                    version_id,
+                    role,
+                    ordinal as i64,
+                    format!("{asset_id}-{ordinal}.bin"),
+                    mime,
+                    format!("{asset_id}{ordinal}").repeat(8),
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_content_candidates_skip_primary_png_versions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (_library, database) =
+            Library::open_or_init(&tmp.path().join("library")).expect("open library");
+        let conn = database.lock();
+        insert_asset(&conn, "a-png", "v-png", &[("primary", "image/png")]);
+        insert_asset(&conn, "b-text", "v-text", &[("primary", "text/markdown")]);
+        insert_asset(
+            &conn,
+            "c-model",
+            "v-model",
+            &[("primary", "model/gltf+json"), ("texture", "image/png")],
+        );
+        assert_eq!(
+            missing_content_versions(&conn).expect("missing candidates"),
+            vec![
+                ("b-text".to_string(), "v-text".to_string()),
+                ("c-model".to_string(), "v-model".to_string()),
+            ]
+        );
+        conn.execute(
+            "INSERT INTO content_profiles(
+                version_id, asset_id, format_id, parser_id, parser_version,
+                parse_state, preview_state, created_at, updated_at
+             ) VALUES ('v-text', 'b-text', 'text', 'test', '1', 'parsed', 'unsupported',
+                       '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            missing_content_versions(&conn).expect("missing after profile"),
+            vec![("c-model".to_string(), "v-model".to_string())]
+        );
+    }
 }

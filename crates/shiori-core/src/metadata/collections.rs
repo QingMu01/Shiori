@@ -598,6 +598,7 @@ fn result_failed(
         ok: false,
         error: Some(error),
         collection_id,
+        name: None,
         revision: None,
         status: CollectionOperationStatus::Failed,
         added: Vec::new(),
@@ -696,6 +697,7 @@ fn process_create(
         ok: true,
         error: None,
         collection_id: (!dry_run).then_some(collection_id),
+        name: Some(name.to_string()),
         revision: (!dry_run).then_some(1),
         status: if dry_run {
             CollectionOperationStatus::WouldApply
@@ -777,6 +779,7 @@ fn process_rename(
             ok: true,
             error: None,
             collection_id: Some(collection_id.to_string()),
+            name: Some(current.name.clone()),
             revision: Some(current.revision),
             status: if dry_run {
                 CollectionOperationStatus::WouldUnchanged
@@ -857,6 +860,7 @@ fn process_rename(
         ok: true,
         error: None,
         collection_id: Some(collection_id.to_string()),
+        name: Some(final_name.to_string()),
         revision: Some(if dry_run {
             current.revision
         } else {
@@ -1005,6 +1009,7 @@ fn process_delete(
         ok: true,
         error: None,
         collection_id: Some(collection_id.to_string()),
+        name: None,
         revision: None,
         status: if dry_run {
             CollectionOperationStatus::WouldApply
@@ -1180,6 +1185,7 @@ fn process_members(
             ok: false,
             error: Some(error),
             collection_id: Some(collection_id.to_string()),
+            name: None,
             revision: None,
             status: CollectionOperationStatus::Failed,
             added,
@@ -1256,6 +1262,7 @@ fn process_members(
         ok: true,
         error: None,
         collection_id: Some(collection_id.to_string()),
+        name: None,
         revision: Some(if dry_run || !member_changed {
             current.revision
         } else {
@@ -1377,6 +1384,7 @@ fn sanitize_replayed_update_result(
             && !scope.can_read_collection(collection_id)
         {
             operation.collection_id = None;
+            operation.name = None;
             operation.revision = None;
             operation.added.clear();
             operation.removed.clear();

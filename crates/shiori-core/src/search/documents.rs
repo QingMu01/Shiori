@@ -289,8 +289,7 @@ pub fn refresh_search_document_tx(
     upsert_search_document_from_authority(conn, asset_id, &groups, now_text)
 }
 
-#[allow(clippy::type_complexity)]
-fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
+fn search_index_counts_stale(conn: &Connection) -> Result<bool, ApiError> {
     let active: i64 = crate::storage::db::map_db(
         "search index active count",
         conn.query_row(
@@ -319,13 +318,17 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
             |row| row.get(0),
         ),
     )?;
-    if active != fresh || documents != fresh {
-        return Ok(true);
-    }
-    // Version and metadata revision alone miss alias and semantic drift: a
-    // controlled-term update or settled semantic suggestion changes the
-    // derived document without touching authority, and schema v9 documents
-    // can carry stale aliases and semantic_json='{}'.
+    Ok(active != fresh || documents != fresh)
+}
+
+/// Expensive comparison of stored documents against authoritative metadata,
+/// controlled-term aliases, semantic evidence, OCR and content units. Version
+/// and metadata revision alone miss alias and semantic drift: a controlled-term
+/// update or settled semantic suggestion changes the derived document without
+/// touching authority, and schema v9 documents can carry stale aliases and
+/// semantic_json='{}'.
+#[allow(clippy::type_complexity)]
+fn search_index_drifted(conn: &Connection) -> Result<bool, ApiError> {
     let groups = load_alias_groups(conn)?;
     let stored: Vec<(
         String,
@@ -419,16 +422,36 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
 }
 
 /// Rebuilds the derived lexical index from authoritative rows if it is
-/// missing, stale, or has rows for non-active assets. A no-op while derived
-/// processing is paused.
+/// missing, stale, flagged, or has rows for non-active assets. This lightweight
+/// variant checks counts only; the worker runs the expensive drift comparison
+/// periodically. A no-op while derived processing is paused.
 pub fn reconcile_search_index(state: &CoreState) -> Result<bool, ApiError> {
+    reconcile_search_index_with_drift(state, false)
+}
+
+/// Like [`reconcile_search_index`], and also compares every stored document
+/// against current aliases, semantic evidence, OCR and content units.
+pub(crate) fn reconcile_search_index_full(state: &CoreState) -> Result<bool, ApiError> {
+    reconcile_search_index_with_drift(state, true)
+}
+
+fn reconcile_search_index_with_drift(
+    state: &CoreState,
+    check_drift: bool,
+) -> Result<bool, ApiError> {
     {
         let conn = state.db.lock();
         if crate::jobs::derived::derived_paused_conn(&conn)? {
             return Ok(false);
         }
+        let flagged = crate::storage::store::get_setting(&conn, "search_documents_reconcile")?
+            .map(|value| value == "true")
+            .unwrap_or(false);
+        if !flagged && !check_drift && !search_index_counts_stale(&conn)? {
+            return Ok(false);
+        }
     }
-    // Restore and derived cleanup clear content profiles/units; rebuild them
+    // Restore and derived cleanup clear content profiles/units; repair them
     // outside any database lock before synthesizing search documents.
     crate::content::repair_missing_content(state)?;
     let mut conn = state.db.lock();
@@ -438,7 +461,10 @@ pub fn reconcile_search_index(state: &CoreState) -> Result<bool, ApiError> {
     let flagged = crate::storage::store::get_setting(&conn, "search_documents_reconcile")?
         .map(|value| value == "true")
         .unwrap_or(false);
-    if !flagged && !search_index_needs_rebuild(&conn)? {
+    if !flagged
+        && !search_index_counts_stale(&conn)?
+        && !(check_drift && search_index_drifted(&conn)?)
+    {
         return Ok(false);
     }
     let groups = load_alias_groups(&conn)?;

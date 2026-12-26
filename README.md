@@ -4,7 +4,7 @@
 
 Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版本与权限集中在单一 Core 进程，AI 通过 MCP 检索和操作资产，人类通过桌面 UI 创建/打开素材库、导入素材、连接 AI、授权智能体并处理审批待办。
 
-> **当前状态（2026-12-25，应用版本 0.3.0 预发布）**：完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已实现并完成本地 Linux 自动验收与 0.3.0 复验（库 schema v23；MCP 21 个工具、档位可见 13/15/21；Core API v0.50、MCP v0.41、设计书 v0.39、实现与交付计划 v0.36、验收记录 v0.31）。0.3.0 预发布在完整版基础上加入导入帧结构检测与草稿预演优化（规则网格整图均分、大图解码/预览预算、逐条目预演与分批上传、窗口任意位置拖放）以及桌面素材库缩略图裁剪与详情弹窗播放改版；本地验证 workspace 619 项、前端 169 项、桌面 Rust 50 项、版本检查 38 项通过。未验证项（Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件重建）不得视为已验证。详见[验收手册 0.3.0 复验记录](docs/handbook/04-acceptance.md#030-完整版复验记录2026-12-24)、[阶段 7 联合验收记录](docs/handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)与[设计覆盖表](docs/handbook/04-acceptance.md#设计覆盖表)。2026-12-26 做了一次不改功能的代码结构重构（大文件拆分、平铺模块按领域归组），见[结构重构复验记录](docs/handbook/04-acceptance.md#代码结构重构复验2026-12-26)。
+> **当前状态（2026-12-26，应用版本 0.3.1）**：完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已实现并完成本地 Linux 自动验收与 0.3.0 复验（库 schema v23；MCP 21 个工具、档位可见 13/15/21；Core API v0.51、MCP v0.42、设计书 v0.40、实现与交付计划 v0.37、验收记录 v0.32）。0.3.0 预发布加入导入帧结构检测与草稿预演优化（规则网格整图均分、大图解码/预览预算、逐条目预演与分批上传、窗口任意位置拖放）以及桌面素材库缩略图裁剪与详情弹窗播放改版。0.3.1 优化迭代提升 MCP 传输对 `_meta` 的兼容、worker 对账、检索快照读取与预览读取性能，并补充中文停用词分隔、`category` 精确过滤/显式 facet、集合操作结果 `name`、内联预览返回/省略计数、`frame_selector = representative` 代表性帧选择、`max_size` 预览缩略图与桌面缩略图懒加载/facets 按事件代际缓存/200ms 去抖；`category` 词法索引（schema v24/快照 v3）延后为独立里程碑。本地验证 workspace 656 项、前端 179 项、桌面 Rust 50 项、版本检查 38 项通过。未验证项（Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件重建）不得视为已验证。详见[0.3.1 优化迭代验收记录](docs/handbook/04-acceptance.md#031-优化迭代验收记录2026-12-26)、[验收手册 0.3.0 复验记录](docs/handbook/04-acceptance.md#030-完整版复验记录2026-12-24)、[阶段 7 联合验收记录](docs/handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)与[设计覆盖表](docs/handbook/04-acceptance.md#设计覆盖表)。2026-12-26 做了一次不改功能的代码结构重构（大文件拆分、平铺模块按领域归组），见[结构重构复验记录](docs/handbook/04-acceptance.md#代码结构重构复验2026-12-26)。
 
 ## 完整版概览
 
@@ -50,7 +50,7 @@ Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版
 - `shiori-mcp`：独立 MCP 适配器（stdio 与鉴权回环 HTTP，21 个工具、档位 13/15/21）。
 - `shiori-desktop`：Tauri 2 桌面应用。
 
-从源码构建需要 Rust、Node.js、pnpm 与 Tauri 平台依赖（见“开发”）。发布工件（Linux `tar.gz`、Windows `zip`、Arch `.pkg.tar.zst`）由 `scripts/package-release.mjs`/`scripts/package-arch.mjs` 生成，包含 `shiori-core`、`shiori-search`、`shiori`、`shiori-mcp`、`shiori-desktop`、`INSTALL.md`、`RELEASE.json` 与 `SHA256SUMS`；安装、升级、备份恢复与 MCP 配置详见 [包装与安装说明](packaging/release/INSTALL.md)。完整版本地验收与 0.3.0 复验已通过，0.3.0 Linux debug 工件已完成打包校验与首搜冒烟，但完整版 release profile 工件尚未重建；本轮 0.3.0 预发布变化与验证结果见[验收手册](docs/handbook/04-acceptance.md)。
+从源码构建需要 Rust、Node.js、pnpm 与 Tauri 平台依赖（见“开发”）。发布工件（Linux `tar.gz`、Windows `zip`、Arch `.pkg.tar.zst`）由 `scripts/package-release.mjs`/`scripts/package-arch.mjs` 生成，包含 `shiori-core`、`shiori-search`、`shiori`、`shiori-mcp`、`shiori-desktop`、`INSTALL.md`、`RELEASE.json` 与 `SHA256SUMS`；安装、升级、备份恢复与 MCP 配置详见 [包装与安装说明](packaging/release/INSTALL.md)。完整版本地验收与 0.3.0 复验已通过，0.3.0 Linux debug 工件已完成打包校验与首搜冒烟，但完整版 release profile 工件尚未重建；0.3.0 预发布与 0.3.1 优化迭代的变化与验证结果见[验收手册](docs/handbook/04-acceptance.md)。
 
 ### 最小快速开始
 
@@ -144,7 +144,7 @@ shiori --runtime-dir "$RUNTIME" search-service set --enabled false --json
 | [MCP 契约](docs/contracts/mcp.md) | MCP 适配器 stdio/HTTP 行为、工具 schema、可见性、资源 URI 与错误映射 |
 | [实现与交付计划](docs/IMPLEMENTATION.md) | 技术基线、交付阶段、验收条件与后续能力 |
 | [安装与使用说明](packaging/release/INSTALL.md) | 发布工件校验、安装/升级/备份恢复、MCP 配置与已知限制 |
-| [验收手册](docs/handbook/04-acceptance.md) | 各交付点的验收范围、结果、阶段 4.1–7 记录、阶段 7 联合验收与设计覆盖表 |
+| [验收手册](docs/handbook/04-acceptance.md) | 各交付点的验收范围、结果、阶段 4.1–7 记录、阶段 7 联合验收、0.3.1 优化迭代验收与设计覆盖表 |
 | [完整版手册](docs/handbook/03-full.md) | 阶段 4.1–7 连续选材、模型切换、权利/访问、格式、音视频、模型动画、多库、远程租户与实时协作的验收步骤 |
 | [AGENTS.md](AGENTS.md) | 仓库开发约定、实现与测试命令、注释与 Git 约定 |
 

@@ -498,6 +498,35 @@ fn cli_metadata_collections_policies_tags_terms_audit_jobs_search_and_coverage()
     );
     assert!(search_series_text.status.success());
     assert!(String::from_utf8_lossy(&search_series_text.stdout).contains("series: 系列A"));
+    let search_category = run_json(
+        &runtime,
+        &[
+            "search",
+            "--collection",
+            &collection_id,
+            "--category",
+            "分类",
+            "--json",
+        ],
+    );
+    let category_items = search_category["items"].as_array().unwrap();
+    assert_eq!(category_items.len(), 1);
+    assert_eq!(category_items[0]["asset_id"], json!(b));
+    assert_eq!(category_items[0]["title"], json!("CLI 资产 B"));
+    let search_category_text = run_shiori(
+        &runtime,
+        &[
+            "search",
+            "--collection",
+            &collection_id,
+            "--category",
+            "分类",
+        ],
+    );
+    assert!(search_category_text.status.success());
+    assert!(
+        String::from_utf8_lossy(&search_category_text.stdout).contains("\"category\":\"分类\"")
+    );
     let search_missing = run_json(
         &runtime,
         &[

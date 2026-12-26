@@ -623,6 +623,7 @@ fn search_target_scenario_interpretation_pagination_and_validation() {
             background: None,
             inline: None,
             columns: None,
+            max_size: None,
         }),
     ));
     assert_eq!(error.code, ErrorCode::InvalidRequest);
@@ -637,6 +638,7 @@ fn search_target_scenario_interpretation_pagination_and_validation() {
             background: None,
             inline: None,
             columns: Some(4),
+            max_size: None,
         }),
     ));
     assert_eq!(error.code, ErrorCode::InvalidRequest);
@@ -655,6 +657,7 @@ fn search_target_scenario_interpretation_pagination_and_validation() {
             background: None,
             inline: None,
             columns: Some(17),
+            max_size: None,
         }),
     ));
     assert_eq!(error.code, ErrorCode::InvalidRequest);
@@ -1330,6 +1333,143 @@ fn lexical_matching_aliases_chinese_fallback_and_reason_fields() {
     proc.stop();
 }
 
+#[test]
+fn chinese_stopword_splits_keep_single_char_terms_and_retrieve() {
+    let workspace = make_workspace();
+    let (proc, mut admin) = CoreProc::start(&workspace.library, &workspace.runtime, &workspace.log);
+    let assets = import_samples(&mut admin, &workspace);
+    wait_index_ready(&workspace.library, 4);
+
+    let a = assets[&SampleCode::A].clone();
+    admin
+        .assets_update_metadata(
+            &UpdateMetadataParams {
+                approval_id: None,
+                dry_run: None,
+                items: vec![UpdateMetadataItem {
+                    asset_id: a.asset_id.clone(),
+                    expected_metadata_revision: 1,
+                    expected_version: None,
+                    patch: MetadataPatch {
+                        title: Some("拖尾".to_string()),
+                        summary: Some("拖尾与风".to_string()),
+                        ..MetadataPatch::default()
+                    },
+                    mode: None,
+                }],
+                atomic: None,
+            },
+            None,
+        )
+        .expect("update A metadata");
+    wait_until(Duration::from_secs(10), || {
+        let db = open_db(&workspace.library);
+        if count(
+            &db,
+            "SELECT COUNT(*) FROM outbox WHERE acknowledged_at IS NULL",
+        ) != 0
+        {
+            return false;
+        }
+        db.query_row(
+            "SELECT title, summary FROM search_documents WHERE asset_id = ?1",
+            rusqlite::params![a.asset_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .map(|(title, summary)| title == "拖尾" && summary == "拖尾与风")
+        .unwrap_or(false)
+    });
+
+    let session = issue_session(&mut admin, "stopword-ro", CapabilityTier::ReadOnly);
+    let mut data = ApiClient::connect_data(&workspace.runtime, &session.token).expect("data");
+
+    let split = search(
+        &mut data,
+        Some("拖尾与风"),
+        SearchFilters::default(),
+        Some(50),
+        None,
+        None,
+    )
+    .expect("拖尾与风");
+    assert_eq!(split.interpretation.terms, vec!["拖尾", "风"]);
+    assert!(
+        search_ids(&split).contains(&a.asset_id),
+        "拖尾与风 should retrieve the asset whose summary contains 风: {:?}",
+        split.items
+    );
+    let card = split
+        .items
+        .iter()
+        .find(|card| card.asset_id == a.asset_id)
+        .expect("A card");
+    assert!(
+        card.reasons
+            .iter()
+            .any(|reason| reason.field == "summary" && reason.detail.contains('风')),
+        "expected a summary hit for 风: {:?}",
+        card.reasons
+    );
+
+    let red_light = search(
+        &mut data,
+        Some("红色的光"),
+        SearchFilters::default(),
+        Some(50),
+        None,
+        None,
+    )
+    .expect("红色的光");
+    assert_eq!(red_light.interpretation.terms, vec!["红色", "光"]);
+
+    let wind = search(
+        &mut data,
+        Some("风"),
+        SearchFilters::default(),
+        Some(50),
+        None,
+        None,
+    )
+    .expect("风");
+    assert_eq!(wind.interpretation.terms, vec!["风"]);
+    assert!(search_ids(&wind).contains(&a.asset_id));
+
+    let grayish = search(
+        &mut data,
+        Some("灰白色"),
+        SearchFilters::default(),
+        Some(50),
+        None,
+        None,
+    )
+    .expect("灰白色");
+    assert_eq!(grayish.interpretation.terms, vec!["灰白"]);
+
+    let alternating = search(
+        &mut data,
+        Some("红与灰"),
+        SearchFilters::default(),
+        Some(50),
+        None,
+        None,
+    )
+    .expect("红与灰");
+    assert_eq!(alternating.interpretation.terms, vec!["红", "灰"]);
+
+    let separated = search(
+        &mut data,
+        Some("灰白与色"),
+        SearchFilters::default(),
+        Some(50),
+        None,
+        None,
+    )
+    .expect("灰白与色");
+    assert_eq!(separated.interpretation.terms, vec!["灰白", "色"]);
+
+    proc.stop();
+}
+
 fn decode_b64(value: &str) -> Vec<u8> {
     base64::engine::general_purpose::STANDARD
         .decode(value)
@@ -1358,6 +1498,7 @@ fn search_previews_inline_pause_resume_and_static_rules() {
             background: Some(PreviewBackground::Dark),
             inline: Some(false),
             columns: Some(2),
+            max_size: None,
         }),
     )
     .expect("preview no inline");
@@ -1372,6 +1513,7 @@ fn search_previews_inline_pause_resume_and_static_rules() {
     let read = admin
         .previews_read(&shiori_api::PreviewReadParams {
             preview_id: preview_ref.preview_id.clone(),
+            max_size: None,
         })
         .expect("read preview from search ref");
     assert_eq!(read.preview.preview_id, preview_ref.preview_id);
@@ -1392,6 +1534,7 @@ fn search_previews_inline_pause_resume_and_static_rules() {
             background: Some(PreviewBackground::Checkerboard),
             inline: Some(true),
             columns: Some(3),
+            max_size: None,
         }),
     )
     .expect("inline contact sheet");
@@ -1418,6 +1561,7 @@ fn search_previews_inline_pause_resume_and_static_rules() {
     let read_inline = admin
         .previews_read(&shiori_api::PreviewReadParams {
             preview_id: inline.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("read inline preview");
     assert_eq!(decode_b64(&read_inline.data_base64), bytes);
@@ -1439,6 +1583,7 @@ fn search_previews_inline_pause_resume_and_static_rules() {
             background: None,
             inline: Some(true),
             columns: None,
+            max_size: None,
         }),
     )
     .expect("filmstrip inline");
@@ -1466,6 +1611,7 @@ fn search_previews_inline_pause_resume_and_static_rules() {
             background: None,
             inline: Some(true),
             columns: None,
+            max_size: None,
         }),
     )
     .expect("static filmstrip");
@@ -1491,6 +1637,7 @@ fn search_previews_inline_pause_resume_and_static_rules() {
             background: None,
             inline: Some(true),
             columns: None,
+            max_size: None,
         }),
     )
     .expect("static contact sheet");
@@ -1509,6 +1656,7 @@ fn search_previews_inline_pause_resume_and_static_rules() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -1532,6 +1680,7 @@ fn search_previews_inline_pause_resume_and_static_rules() {
             background: Some(PreviewBackground::Checkerboard),
             inline: Some(true),
             columns: Some(3),
+            max_size: None,
         }),
     )
     .expect("paused search");
@@ -1570,6 +1719,7 @@ fn search_previews_inline_pause_resume_and_static_rules() {
             background: Some(PreviewBackground::Checkerboard),
             inline: Some(true),
             columns: Some(3),
+            max_size: None,
         }),
     )
     .expect("resumed search");
@@ -1969,6 +2119,7 @@ fn lifecycle_version_index_lag_rebuild_and_read_only_side_effects() {
             background: None,
             inline: Some(true),
             columns: None,
+            max_size: None,
         }),
     )
     .expect("paused target");

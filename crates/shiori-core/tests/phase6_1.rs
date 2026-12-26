@@ -938,6 +938,7 @@ fn transfer_export_import_finalize_preserves_asset_and_restores_source() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -1608,6 +1609,7 @@ fn transfer_model_package_preserves_files_and_lazy_derivations() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: preview.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("target preview read");
     assert!(!preview_read.data_base64.is_empty());

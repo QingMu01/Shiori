@@ -172,6 +172,9 @@ pub(crate) enum Commands {
         /// Exact authoritative series name
         #[arg(long)]
         series: Option<String>,
+        /// Exact authoritative category name
+        #[arg(long)]
+        category: Option<String>,
         /// Require these metadata fields to be missing (repeatable, comma-separated)
         #[arg(long = "missing-field", value_delimiter = ',')]
         missing_fields: Vec<String>,

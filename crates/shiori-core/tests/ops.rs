@@ -1637,6 +1637,7 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
             kind: PreviewKind::SlotOverlay,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -1644,6 +1645,7 @@ fn backup_restore_roundtrip_clears_runtime_and_rebuilds() {
     let preview_read = admin2
         .previews_read(&PreviewReadParams {
             preview_id: preview_manifest.preview_id.clone(),
+            max_size: None,
         })
         .expect("read preview after restore");
     assert_eq!(preview_read.mime, "image/png");

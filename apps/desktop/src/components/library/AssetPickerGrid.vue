@@ -55,7 +55,12 @@ function factsText(card: SearchCard): string {
             <span class="min-w-0 text-xs break-words">{{ card.title || "（无标题）" }}</span>
           </label>
           <button type="button" class="text-left" title="在整理视图中打开" @click="emit('open', card.asset_id)">
-            <Thumbnail :preview-ref="card.preview_ref" :inline="card.inline_preview" :alt="card.title ?? card.asset_id" />
+            <Thumbnail
+              :preview-ref="card.preview_ref"
+              :inline="card.inline_preview"
+              :alt="card.title ?? card.asset_id"
+              :lazy="true"
+            />
           </button>
           <div class="flex flex-wrap items-center gap-1">
             <Badge :text="label(ASSET_CLASS_LABELS, card.asset_class)" tone="ghost" />

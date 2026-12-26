@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use shiori_api::{
-    AddImportRootParams, ClientError, GetJobParams, ImportCommitParams, ImportCommitResult,
-    ImportManifest, ImportPlanParams, ImportPlanResult, ImportPreviewOptions, PreviewBackground,
-    PreviewKind, RemoveImportRootParams,
+    AddImportRootParams, ClientError, FrameSelector, GetJobParams, ImportCommitParams,
+    ImportCommitResult, ImportManifest, ImportPlanParams, ImportPlanResult, ImportPreviewOptions,
+    PreviewBackground, PreviewKind, RemoveImportRootParams,
 };
 
 use super::jobs::print_job_human;
@@ -25,6 +25,16 @@ pub(crate) fn parse_preview_kind(text: &str) -> Result<PreviewKind, CliError> {
             format!(
                 "invalid preview kind `{other}` (expected frame, contact_sheet, filmstrip or slot_overlay)"
             ),
+            2,
+        )),
+    }
+}
+
+pub(crate) fn parse_frame_selector(text: &str) -> Result<FrameSelector, CliError> {
+    match text {
+        "representative" => Ok(FrameSelector::Representative),
+        other => Err(CliError::with_code(
+            format!("invalid frame selector `{other}` (expected representative)"),
             2,
         )),
     }

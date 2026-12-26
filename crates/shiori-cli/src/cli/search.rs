@@ -24,6 +24,7 @@ pub(crate) struct SearchArgs {
     pub(crate) cursor: Option<String>,
     pub(crate) collections: Vec<String>,
     pub(crate) series: Option<String>,
+    pub(crate) category: Option<String>,
     pub(crate) missing_fields: Vec<String>,
 }
 
@@ -76,7 +77,11 @@ pub(crate) fn cmd_search(
     }
     let mut params = serde_json::Map::new();
     let mut filters = load_search_filters(&args)?;
-    if !args.collections.is_empty() || args.series.is_some() || !args.missing_fields.is_empty() {
+    if !args.collections.is_empty()
+        || args.series.is_some()
+        || args.category.is_some()
+        || !args.missing_fields.is_empty()
+    {
         let object = filters.get_or_insert_with(|| Value::Object(serde_json::Map::new()));
         let Some(map) = object.as_object_mut() else {
             return Err(CliError::new("filters must be a JSON object"));
@@ -95,6 +100,9 @@ pub(crate) fn cmd_search(
         }
         if let Some(series) = &args.series {
             map.insert("series".to_string(), Value::String(series.clone()));
+        }
+        if let Some(category) = &args.category {
+            map.insert("category".to_string(), Value::String(category.clone()));
         }
         if !args.missing_fields.is_empty() {
             map.insert(
@@ -330,6 +338,7 @@ pub(crate) fn cmd_find_similar(
                 background,
                 inline: args.preview_inline.then_some(true),
                 columns: args.preview_columns,
+                max_size: None,
             })
         }
         None => None,

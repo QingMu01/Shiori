@@ -320,6 +320,7 @@ fn import_plan_commit_and_previews_end_to_end() {
     let read = admin
         .previews_read(&PreviewReadParams {
             preview_id: draft_preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("read draft preview");
     assert_eq!(read.mime, "image/png");
@@ -375,6 +376,7 @@ fn import_plan_commit_and_previews_end_to_end() {
     );
     let draft_gone = expect_api_error(admin.previews_read(&PreviewReadParams {
         preview_id: draft_preview.preview_id.clone(),
+        max_size: None,
     }));
     assert_eq!(draft_gone.code, ErrorCode::NotFound);
 
@@ -487,6 +489,7 @@ fn import_plan_commit_and_previews_end_to_end() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -507,6 +510,7 @@ fn import_plan_commit_and_previews_end_to_end() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -521,6 +525,7 @@ fn import_plan_commit_and_previews_end_to_end() {
     let read_a = admin
         .previews_read(&PreviewReadParams {
             preview_id: get_a.preview_id.clone(),
+            max_size: None,
         })
         .expect("read A filmstrip");
     let png_a = base64::engine::general_purpose::STANDARD
@@ -533,6 +538,7 @@ fn import_plan_commit_and_previews_end_to_end() {
     let read_a2 = admin
         .previews_read(&PreviewReadParams {
             preview_id: get_a.preview_id.clone(),
+            max_size: None,
         })
         .expect("read A filmstrip cached");
     assert_eq!(read_a.image_sha256, read_a2.image_sha256);
@@ -545,6 +551,7 @@ fn import_plan_commit_and_previews_end_to_end() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("f04".to_string()),
+            frame_selector: None,
             background: Some(PreviewBackground::Checkerboard),
             columns: None,
         })
@@ -566,6 +573,7 @@ fn import_plan_commit_and_previews_end_to_end() {
     let read_frame = admin
         .previews_read(&PreviewReadParams {
             preview_id: frame.preview_id.clone(),
+            max_size: None,
         })
         .expect("read f04");
     let frame_png = base64::engine::general_purpose::STANDARD
@@ -584,6 +592,7 @@ fn import_plan_commit_and_previews_end_to_end() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("f04".to_string()),
+            frame_selector: None,
             background: Some(PreviewBackground::Light),
             columns: None,
         })
@@ -592,6 +601,7 @@ fn import_plan_commit_and_previews_end_to_end() {
     let read_light = admin
         .previews_read(&PreviewReadParams {
             preview_id: light.preview_id.clone(),
+            max_size: None,
         })
         .expect("read light");
     assert_ne!(read_light.image_sha256, read_frame.image_sha256);
@@ -626,6 +636,7 @@ fn import_plan_commit_and_previews_end_to_end() {
         kind: PreviewKind::Frame,
         sequence: Some("default".to_string()),
         frame_key: Some("f00".to_string()),
+        frame_selector: None,
         background: None,
         columns: None,
     }));
@@ -640,6 +651,7 @@ fn import_plan_commit_and_previews_end_to_end() {
         kind: PreviewKind::Frame,
         sequence: None,
         frame_key: Some("f99".to_string()),
+        frame_selector: None,
         background: None,
         columns: None,
     }));
@@ -650,6 +662,7 @@ fn import_plan_commit_and_previews_end_to_end() {
         kind: PreviewKind::Filmstrip,
         sequence: Some("missing".to_string()),
         frame_key: None,
+        frame_selector: None,
         background: None,
         columns: None,
     }));
@@ -660,6 +673,7 @@ fn import_plan_commit_and_previews_end_to_end() {
         kind: PreviewKind::Filmstrip,
         sequence: None,
         frame_key: None,
+        frame_selector: None,
         background: None,
         columns: None,
     }));
@@ -721,14 +735,17 @@ fn import_permissions_draft_isolation_and_validation() {
     // Same session can read draft preview; other session and admin cannot.
     a.previews_read(&PreviewReadParams {
         preview_id: dpv.clone(),
+        max_size: None,
     })
     .expect("creator reads draft preview");
     let other = expect_api_error(b.previews_read(&PreviewReadParams {
         preview_id: dpv.clone(),
+        max_size: None,
     }));
     assert_eq!(other.code, ErrorCode::NotFound);
     let admin_read = expect_api_error(admin.previews_read(&PreviewReadParams {
         preview_id: dpv.clone(),
+        max_size: None,
     }));
     assert_eq!(admin_read.code, ErrorCode::NotFound);
     let other_commit = expect_api_error(b.assets_import_commit(
@@ -828,6 +845,7 @@ fn import_permissions_draft_isolation_and_validation() {
             preview_id: exp_plan.items[0].draft.as_ref().unwrap().draft_previews[0]
                 .preview_id
                 .clone(),
+            max_size: None,
         }),
     );
     assert_eq!(expired.code, ErrorCode::NotFound);
@@ -1139,6 +1157,7 @@ fn preview_draft_replay_and_derived_pause_resume() {
     admin
         .previews_read(&PreviewReadParams {
             preview_id: dpv.clone(),
+            max_size: None,
         })
         .expect("rebuild draft preview after clearing derived");
 
@@ -1168,12 +1187,14 @@ fn preview_draft_replay_and_derived_pause_resume() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
         .expect("previews.get while paused");
     let paused_read = expect_api_error(admin.previews_read(&PreviewReadParams {
         preview_id: get.preview_id.clone(),
+        max_size: None,
     }));
     assert_eq!(paused_read.code, ErrorCode::Conflict);
     assert_eq!(
@@ -1213,6 +1234,7 @@ fn preview_draft_replay_and_derived_pause_resume() {
     let read = admin
         .previews_read(&PreviewReadParams {
             preview_id: get.preview_id.clone(),
+            max_size: None,
         })
         .expect("read after resume");
     assert_eq!(read.preview.preview_id, get.preview_id);
@@ -1226,6 +1248,7 @@ fn preview_draft_replay_and_derived_pause_resume() {
     let rebuilt = admin
         .previews_read(&PreviewReadParams {
             preview_id: get.preview_id.clone(),
+            max_size: None,
         })
         .expect("rebuild committed preview");
     let second_bytes = base64::engine::general_purpose::STANDARD
@@ -1277,6 +1300,7 @@ fn pluggable_processor_switch_and_unavailable() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -1285,6 +1309,7 @@ fn pluggable_processor_switch_and_unavailable() {
     let default_read = admin
         .previews_read(&PreviewReadParams {
             preview_id: default_manifest.preview_id.clone(),
+            max_size: None,
         })
         .expect("read default");
     proc.stop();
@@ -1306,6 +1331,7 @@ fn pluggable_processor_switch_and_unavailable() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -1327,6 +1353,7 @@ fn pluggable_processor_switch_and_unavailable() {
     let alt_read = admin2
         .previews_read(&PreviewReadParams {
             preview_id: alt_manifest.preview_id.clone(),
+            max_size: None,
         })
         .expect("read alt");
     let alt_png = base64::engine::general_purpose::STANDARD
@@ -1366,6 +1393,7 @@ fn pluggable_processor_switch_and_unavailable() {
     let old_read = admin3
         .previews_read(&PreviewReadParams {
             preview_id: default_manifest.preview_id.clone(),
+            max_size: None,
         })
         .expect("old default cache");
     assert_eq!(old_read.preview.processor.id, "shiori-frame-preview");
@@ -1387,6 +1415,7 @@ fn pluggable_processor_switch_and_unavailable() {
         kind: PreviewKind::Filmstrip,
         sequence: None,
         frame_key: None,
+        frame_selector: None,
         background: None,
         columns: None,
     }));
@@ -2035,6 +2064,7 @@ fn preview_outbox_fault_replay_produces_single_output() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -2042,6 +2072,7 @@ fn preview_outbox_fault_replay_produces_single_output() {
     admin2
         .previews_read(&PreviewReadParams {
             preview_id: get.preview_id,
+            max_size: None,
         })
         .expect("preview read");
     proc2.stop();
@@ -2107,6 +2138,7 @@ fn preview_versions_trash_and_purge_semantics() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -2139,6 +2171,7 @@ fn preview_versions_trash_and_purge_semantics() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -2156,6 +2189,7 @@ fn preview_versions_trash_and_purge_semantics() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -2164,6 +2198,7 @@ fn preview_versions_trash_and_purge_semantics() {
     admin
         .previews_read(&PreviewReadParams {
             preview_id: old.preview_id,
+            max_size: None,
         })
         .expect("read old preview");
 
@@ -2189,6 +2224,7 @@ fn preview_versions_trash_and_purge_semantics() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -2197,6 +2233,7 @@ fn preview_versions_trash_and_purge_semantics() {
     admin
         .previews_read(&PreviewReadParams {
             preview_id: trashed.preview_id,
+            max_size: None,
         })
         .expect("read trashed preview");
 
@@ -2215,12 +2252,14 @@ fn preview_versions_trash_and_purge_semantics() {
         kind: PreviewKind::Frame,
         sequence: None,
         frame_key: None,
+        frame_selector: None,
         background: Some(PreviewBackground::Dark),
         columns: None,
     }));
     assert_eq!(purged_get.code, ErrorCode::NotFound);
     let purged_read = expect_api_error(admin.previews_read(&PreviewReadParams {
         preview_id: get2.preview_id,
+        max_size: None,
     }));
     assert_eq!(purged_read.code, ErrorCode::NotFound);
 
@@ -2522,6 +2561,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -2535,6 +2575,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
             kind: PreviewKind::Filmstrip,
             sequence: Some("default".to_string()),
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -2549,6 +2590,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
             kind: PreviewKind::Filmstrip,
             sequence: Some("short".to_string()),
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -2580,6 +2622,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
             kind: PreviewKind::Filmstrip,
             sequence: Some("short".to_string()),
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -2594,6 +2637,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
             kind: PreviewKind::Filmstrip,
             sequence: Some("dense".to_string()),
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -2625,6 +2669,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
             kind: PreviewKind::ContactSheet,
             sequence: Some("short".to_string()),
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: Some(1),
         })
@@ -2650,6 +2695,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
             kind: PreviewKind::ContactSheet,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: Some(1),
         })
@@ -2661,6 +2707,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
             kind: PreviewKind::ContactSheet,
             sequence: Some("default".to_string()),
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: Some(1),
         })
@@ -2675,6 +2722,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
     let short_read = admin
         .previews_read(&PreviewReadParams {
             preview_id: short_filmstrip.preview_id.clone(),
+            max_size: None,
         })
         .expect("read short filmstrip");
     assert_eq!(short_read.preview.sequence.as_deref(), Some("short"));
@@ -2682,6 +2730,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
     let short_read_again = admin
         .previews_read(&PreviewReadParams {
             preview_id: short_filmstrip.preview_id.clone(),
+            max_size: None,
         })
         .expect("read short filmstrip cached");
     assert_eq!(short_read.image_sha256, short_read_again.image_sha256);
@@ -2693,6 +2742,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("f05".to_string()),
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -2709,6 +2759,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
             kind,
             sequence: Some("missing".to_string()),
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         }));
@@ -2806,6 +2857,7 @@ fn legacy_preview_manifest_defaults_and_read_compatibility() {
     let draft_baseline = admin
         .previews_read(&PreviewReadParams {
             preview_id: dpv.clone(),
+            max_size: None,
         })
         .expect("baseline draft preview read");
     {
@@ -2829,6 +2881,7 @@ fn legacy_preview_manifest_defaults_and_read_compatibility() {
     let draft_rebuilt = admin
         .previews_read(&PreviewReadParams {
             preview_id: dpv.clone(),
+            max_size: None,
         })
         .expect("legacy draft preview read");
     assert_eq!(draft_rebuilt.image_sha256, draft_baseline.image_sha256);
@@ -2887,6 +2940,7 @@ fn legacy_preview_manifest_defaults_and_read_compatibility() {
             kind: PreviewKind::ContactSheet,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: Some(3),
         })
@@ -2894,6 +2948,7 @@ fn legacy_preview_manifest_defaults_and_read_compatibility() {
     let committed_baseline = admin
         .previews_read(&PreviewReadParams {
             preview_id: preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("baseline committed read");
     {
@@ -2921,6 +2976,7 @@ fn legacy_preview_manifest_defaults_and_read_compatibility() {
     let committed_rebuilt = admin
         .previews_read(&PreviewReadParams {
             preview_id: preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("legacy committed preview read");
     assert_eq!(

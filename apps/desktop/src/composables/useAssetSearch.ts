@@ -19,7 +19,7 @@ export interface AssetSearch {
   clear: () => void;
 }
 
-const PREVIEW = { kind: "contact_sheet", background: "checkerboard", columns: 4 };
+const PREVIEW = { kind: "contact_sheet", background: "checkerboard", columns: 4, max_size: 256 };
 
 export function useAssetSearch(): AssetSearch {
   const loader = useLoader();

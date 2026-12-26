@@ -2,12 +2,12 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.36 |
-| 日期 | 2026-12-25 |
+| 版本 | v0.37 |
+| 日期 | 2026-12-26 |
 | 状态 | 从工程骨架到完整交付的实施计划 |
-| 设计依据 | [设计书](./DESIGN.md) v0.39 |
+| 设计依据 | [设计书](./DESIGN.md) v0.40 |
 
-当前已完成阶段 0.1–3.3（MVP 与 v1 单机版；0.1.1 会话自助与 0.2.0 桌面五视图迭代）以及阶段 4.1–4.3、5.1–5.3、6.1–6.3 与阶段 7 联合验收（完整版本地开发与自动验收完成）：连续选材（会话候选集、`find_similar`、能力查询、任务取消/历史）、模型切换与索引代次、权利事实与独立读取访问控制、格式适配与内容定位、时间媒体采样/检索/字幕/转写/试听、模型与骨骼动画、多库协调与跨库移动（`crates/shiori-hub`）、远程 TCP/多租户与主机接管、独立只读检索服务 `shiori-search`、实时协作与冲突合并以及历史库升级/联合验收均已实现并经本地 Linux 自动测试验证；库 schema 为 v23（阶段 7 未变更 schema），MCP 工具面 21 个（档位 13/15/21，阶段 6.x/7 不新增工具），二进制为 `shiori-core`、`shiori-search`、`shiori`、`shiori-mcp` 与桌面 `shiori-desktop`。当前接口与文档版本为 Core API v0.50、MCP v0.41、设计书 v0.39、实现计划 v0.36 与验收记录 v0.30（应用版本 0.3.0；完整版阶段 4.1–7 独立复验通过；2026-12-25 0.3.0 预发布补充导入检测/预演优化与桌面素材库缩略图/详情播放改版）。各阶段实测结果、测试计数、设计覆盖表与未验证项见[验收与设计覆盖表](./handbook/04-acceptance.md)（阶段 7 见[阶段 7 联合验收记录](./handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)）。尚未验证项包括 Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查，且完整版 release profile 发布工件尚未重建。
+当前已完成阶段 0.1–3.3（MVP 与 v1 单机版；0.1.1 会话自助与 0.2.0 桌面五视图迭代）以及阶段 4.1–4.3、5.1–5.3、6.1–6.3 与阶段 7 联合验收（完整版本地开发与自动验收完成）：连续选材（会话候选集、`find_similar`、能力查询、任务取消/历史）、模型切换与索引代次、权利事实与独立读取访问控制、格式适配与内容定位、时间媒体采样/检索/字幕/转写/试听、模型与骨骼动画、多库协调与跨库移动（`crates/shiori-hub`）、远程 TCP/多租户与主机接管、独立只读检索服务 `shiori-search`、实时协作与冲突合并以及历史库升级/联合验收均已实现并经本地 Linux 自动测试验证；库 schema 为 v23（阶段 7 未变更 schema），MCP 工具面 21 个（档位 13/15/21，阶段 6.x/7 不新增工具），二进制为 `shiori-core`、`shiori-search`、`shiori`、`shiori-mcp` 与桌面 `shiori-desktop`。当前接口与文档版本为 Core API v0.51、MCP v0.42、设计书 v0.40、实现计划 v0.37 与验收记录 v0.32（应用版本 0.3.1；完整版阶段 4.1–7 独立复验通过；0.3.0 补入导入检测/预演优化与桌面素材库缩略图/详情播放改版；2026-12-26 的 0.3.1 优化迭代提升 MCP `_meta` 兼容、检索/快照/预览读取性能与桌面缩略图懒加载，并补充中文停用词、`category` 过滤/facet、集合返回 `name`、内联预览计数与代表性帧选择）。各阶段实测结果、测试计数、设计覆盖表与未验证项见[验收与设计覆盖表](./handbook/04-acceptance.md)（阶段 7 见[阶段 7 联合验收记录](./handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)，0.3.1 见[0.3.1 优化迭代验收记录](./handbook/04-acceptance.md#031-优化迭代验收记录2026-12-26)）。尚未验证项包括 Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查，且完整版 release profile 发布工件尚未重建。
 
 | 交付点 | 用户此时能完成的事 | 实施手册 |
 |---|---|---|
@@ -181,6 +181,29 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 - 既有 Core 权限、字段策略、受控上传一次性消耗、审批绑定/一次性消耗与活跃-only 检索语义不变；库 schema 保持 v14，MCP 15 工具与档位 7/9/15 不变。
 - 前端单元测试（132 项）、桌面 Rust 桥接测试（46 项）、workspace 测试（364 项，含只读直接导出路径校验与 MCP 库目录自动启动/复用 Core、拒绝其他库、资源读取拒绝、固定 token 跨库、自定义运行时覆盖与 HTTP 启动失败校验）、`fmt`/`clippy`、前端构建与版本对齐检查通过；本地 Linux 实测结果、未验证平台与原生交互限制见[0.2.0 桌面体验迭代验收记录](./handbook/04-acceptance.md#020-桌面体验迭代验收记录2026-12-22)。
 
+### 0.3.1 优化迭代（2026-12-26）
+
+此处的 0.3.1 是应用版本，基于 0.3.0 与结构重构后的分支实施；不改变库 schema（保持 v23）、MCP 工具面（保持 21 个、档位 13/15/21）与权威数据模型。
+
+实施范围：
+
+- **P0-1 MCP 传输兼容**：`tools/call` 与 `resources/read` params 接受并忽略可选 `_meta`（任意值类型，不转发 Core）；除已知字段外仍拒绝未知键（`-32602`）；`initialize`/`tools/list`/`resources/list`/`ping` 继续宽容忽略多余 params 字段，`arguments` 层校验不变。
+- **P0-2 后台 worker 降频与对账优化**：空闲轮询降频（`IDLE_SLEEP` 100ms；版本统计/预览对账 2s、媒体修复 2s、搜索漂移全量扫描 10s，`search_documents_reconcile` 触发仍立即重建）；版本统计与预览对账改用集合 SQL；`repair_missing_content` 的 SQL 排除 primary PNG；显著降低派生开启时的空闲 CPU。
+- **P0-3a 检索快照批量读取**：快照加载改为批量读取，无 provider 时跳过无语义/OCR/向量工作，轻量 facets 与批量预览状态读取；`previews.read` 完整缓存命中且派生摘要已记录时不无条件更新 `derived_outputs`。
+- **P1-1 中文停用词**：`与`/`和`/`或`/`的` 等中文停用词作为片段分隔符，停用词切出的独立单字片段保留（`拖尾与风`→`["拖尾","风"]`、`红色的光`→`["红色","光"]`、`红与灰`→`["红","灰"]`）；独立单字（`风`）保持；受控别名匹配后紧邻的残留孤立单字仍丢弃；长中文词中未由停用词切出的其他孤立单字不单独成词。
+- **P1-2a 预览缩略图**：`previews.read`、搜索预览请求与 `PreviewRef` 增加可选 `max_size`（16–2048，越界 `invalid_request`/`out_of_range`）；最长边超限时确定性面积平均（box filter、预乘 alpha）缩小且不放大；`PreviewManifest`/`preview_id`/完整缓存布局与 PNG 不变；已提交缩略图缓存到 `derived/previews/thumbs/<preview_id>_<max_size>.png` 并以 `output_kind='preview_thumbnail'`、`cache_key='thumb_<preview_id>_<max_size>'`、`manifest_json=NULL` 记入 `derived_outputs` 参与 GC；草稿仅在内存降采样；搜索内联与 `preview_ref` 应用 `max_size`（完整缓存/索引仍记完整 PNG 摘要）。
+- **P1-2b 桌面体验**：`previews.read` 缓存键按 `preview_id:max_size|full` 分离；搜索卡片默认 `max_size=256`；`Thumbnail` 支持懒加载（`lazy=true` 卡片视口加载，内联立即显示，详情默认立即加载）；facets 单次请求 `["tags","series","category"]` 并按事件代际缓存；`events.assets` 刷新 200ms 去抖。
+- **P1-3 工具描述与补丁提示**：MCP 全部工具 input property description 已补（结构约束不变）；`update_metadata.patch` 仍为无约束对象，description 列出可写字段、标签/关系增量键、`collections` 只能经 `update_collections`、未知/只读键逐项 `invalid_request`/`field_not_writable`；`mode`/`fields`/`revert_to`/`candidate_set_id` 描述同步；Core `parse_patch` 对 `tags`/`relations`/`collections` 误用返回更可操作 message，保持 `details.field` 与 `reason='field_not_writable'`。
+- **P1-4 `category` 过滤与 facet**：`SearchFilters.category` trim 后精确匹配权威 `metadata.category`，缺失/空串/空白不匹配，非字符串 `invalid_type`，ACL 不可读字段 `out_of_scope`/`field_out_of_scope`；`find_similar` 同样支持；`facets.list` 显式字段增加 `category`（`Enum`，空白计入 `unknown_count`，默认 12 项不变）；CLI `search --category` 与桌面分类输入/facets 获取同步。
+- **P1-5 集合操作结果返回 `name`**：`CollectionOperationResult` 增加可选 `name`（`None` 不序列化）；create（含 `dry_run`）返回规范化名称，rename 成功/unchanged/would_unchanged/仅改 description 返回最终或当前名称，delete/成员操作与失败项缺省，冲突 `error.details.current.name` 不变；MCP/CLI 文本在 `revision=<n>` 后追加 ` name=<name>`，`structuredContent` 随 DTO 包含。采用方案 B 不新增 `list_collections` 工具（工具面保持 21/13/15/21，空集合仍经 CLI/桌面 `collections.list` 查看，MCP 暂无独立列表工具）。
+- **P1-6 内联预览可观察性**：`SearchResult` 与 `FindSimilarResult` 增加可选 `inline_preview_returned`/`inline_preview_omitted`（仅请求内联且存在预览处理时返回；`omitted > 0` 时 `truncated = true`，`truncation_reasons` 保留既有原因）；MCP 文本摘要新增 `inline_preview: returned=X omitted=Y` 行，instructions 明确每卡独立预览、图片块与 `resource_link` 顺序、`resources/read` 可直接读取资源链接、`resources/list` 为静态空列表、预算耗尽剩余卡只保留 `preview_ref`/`resource_link` 且计数可观察、资产内容不可信。
+- **P2-1 代表性帧选择器**：`FrameSelector` 枚举 `representative`，`PreviewsGetParams`/`CandidatesPreviewParams` 可选 `frame_selector`；仅 `kind=frame` 允许（否则 `frame_selector_not_allowed`），与 `frame_key` 冲突返回 `frame_selector_conflict`；回退顺序为最新 `version_stats` 派生 `representative_frame`（存在、非空、在 FrameMap 且非空帧）、默认序列首个非空帧、FrameMap 首个非空帧、`f00`、首帧，帧表为空走既有错误；`single` 保持 `f00`；候选预览显式 `frame_key`/`frame_selector` 时不使用捕获帧键，否则沿用捕获帧键；MCP `get_previews`（资产/候选模式）、`manage_candidates` preview、CLI `preview get`/`candidate preview`/`hub preview get` 支持；搜索预览不支持 selector。
+- **P2-3 文档小修**：`resources/list` 静态空列表说明在 §2.4 与 instructions/§5 同步；`category` 词法索引（schema v24/快照 v3）延后为独立里程碑，本迭代仅做精确字段过滤与显式 facet。
+
+暂缓项：P2-2 `category` 词法索引与快照 v3 未在本迭代实施；P0-3b 读池/跨请求快照缓存因 P0-3a 达标暂不引入。
+
+验收：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（656 项）、`pnpm --dir apps/desktop test`（179 项）与构建、`node scripts/check-versions.mjs --json`（38 项）通过。Core 新增测试文件 `worker_reconcile`（4）、`snapshot_batching`（1）、`preview_read_cache`（1）、`preview_thumbnail`（4）、`preview_frame_selector`（1）、`search_preview_counts`（3）、`category_filter_facets`（5）、`collections_result_name`（1）；MCP `params_meta`（1）、`collections_name`（1）、`frame_selector`（1）、`category_filter_facet`（2）、`preview_observability`（2）；CLI `frame_selector`（1）、`phase031_collections`（1）；前端新增 facets/debounce/preview 缓存与懒加载用例。性能 before/after、范围与未验证项见[0.3.1 优化迭代验收记录](./handbook/04-acceptance.md#031-优化迭代验收记录2026-12-26)。
+
 ## 4. 架构验收条件
 
 1. **单权威**：在代码权限和运行时验证上都只有 Core 可以修改权威库；MCP/UI 适配器不读写权威数据库或 Blob（库目录优先启动时仅读取 `library.json` 标记核对库身份，MCP 启动的 Core 仍独立运行并执行全部权限校验）。
@@ -243,6 +266,7 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.37 | 2026-12-26 | 0.3.1 优化迭代（应用版本 0.3.1，设计依据 v0.40、Core API v0.51、MCP v0.42、验收记录 v0.32）：库 schema 保持 v23、MCP 工具面保持 21/13/15/21；P0-1 传输接受并忽略 `_meta`；P0-2 worker 空闲轮询降频与版本统计/预览对账集合 SQL、媒体修复排除 primary PNG；P0-3a 检索快照批量读取/无 provider 跳过/轻量 facets/批量预览状态；P1-1 中文停用词分隔并保留停用词切出单字片段；P1-2a 桌面预览按 `preview_id:max_size` 缓存、卡片默认 256、Thumbnail 懒加载、facets 单请求按事件代际缓存与 200ms 去抖、`previews.read` 摘要已记录不重复写；P1-2b `max_size` 缩略图与缩略缓存（`preview_thumbnail`、绑定完整预览摘要、参与 GC 与索引重建清空）；P1-3 工具 property description 与 `parse_patch` 可操作提示；P1-4 `category` 精确过滤/显式 facet/CLI/桌面；P1-5 集合结果返回 `name`（方案 B 不新增 MCP 工具）；P1-6 内联预览 `inline_preview_returned`/`inline_preview_omitted` 与 instructions/资源说明；P2-1 `frame_selector = representative`；P2-3 `resources/list` 静态空列表同步；P2-2 `category` 词法索引（schema v24/快照 v3）延后，P0-3b 读池/跨请求快照缓存暂不引入。新增 Core 8 文件、MCP 5 文件、CLI 2 文件与前端 facets/debounce/preview 缓存测试；workspace 656 项（`shiori-api` 31、`shiori-core` 430、`shiori-cli` 61、`shiori-desktop` 50、`shiori-hub` 11、`shiori-mcp` 73）、前端 179 项与构建、`fmt`/`clippy`、版本检查 38 项通过。 |
 | v0.36 | 2026-12-25 | 自动检测与预演交互优化（设计依据 v0.39、Core API v0.50、MCP v0.41、验收记录 v0.29）：`assets.frame_structure.detect` 改为透明 Alpha/不透明背景亮度前景投影与单元格一致性检测，规则网格仅按整图行列均分（`origin [0,0]`、`gap [0,0]`、`cell` 向下取整），不生成偏移/间隙候选，支持不透明黑底网格并减少误检；桌面规则网格编辑仅需行列/顺序并自动计算单元格，手动页签随输入防抖自动刷新草稿预览；新增 Core 不透明网格检测测试与前端自动单元格测试，更新既有检测断言；库 schema 与 MCP 工具面保持不变，未验证项沿用。 |
 | v0.35 | 2026-12-24 | 完整版阶段 4.1–7 独立复验与 0.3.0：应用版本升级至 0.3.0，同步 Core API v0.46、MCP v0.37、设计书 v0.36、验收记录 v0.27；修复审查缺陷：候选隐藏+已清除优先级与不泄露版本/修订、标签/集合成员变化不改变访问范围与隐藏候选回归测试，CSV/TSV 预览仅物化可见行（防 ragged 输入内存放大）与 Spine 多页缺页样本，试听缓存 WAV 结构与派生摘要校验/损坏重建，Live2D moc3 真实公共头校验与二进制模型包贴图 `texture_thumb` 降级一致性，failover 目录不可见严格拒绝并补在线旧库不可见目录回归，阶段 7 数据库 schema 超前退出码 4 测试；全量 workspace 610 项（`shiori-api` 31、`shiori-core` 397、`shiori-hub` 11、`shiori-cli` 59、`shiori-desktop` 48、`shiori-mcp` 64）、前端 157 项与构建、桌面 Rust 48 项、版本检查 38 项、fmt/clippy、Tauri debug 构建与 Linux 0.3.0 debug 工件打包校验/冒烟通过；发布检查中 release profile 工件未重建等未验证项如实保留。 |
 | v0.34 | 2026-12-24 | 阶段 7 联合验收与完整版文档签收（设计依据 v0.35、Core API v0.45、MCP v0.36、验收记录 v0.26）：本地 Linux 完成历史库升级（MVP schema v4 与 v1 schema v14 样本库迁移到 v23、迁移前备份/单事务/失败回滚/未来 schema 退出码 4、旧任务与旧资产检索/预览/导出复跑、新表/权利种子/访问控制/候选集/相似检索/内容/合帧/转移/备份能力）与空环境/升级环境联合流程（双库+真实 Hub+两租户、rights/ACL、AI 检索/`find_similar`/候选集/时间媒体/转写/试听、人类确认/帧结构合并、模型/Spine/glTF 选定、Hub 跨库移动中断恢复、frames/timed_frames/source_files 导出与清单哈希、并行租户隔离、模型切换/回滚、Core kill/restart 任务恢复、`events.watch` 断线重连/epoch/审计、备份恢复到新路径/历史帧与媒体重定位/旧会话撤销、Hub failover）；`crates/shiori-core/tests/phase7.rs` 5 项通过，全量 workspace 测试通过（计数见验收记录），ffmpeg 条件跳过路径保留并已在无 PATH 下手动验证跳过，未验证平台/模型/真实部署与 release 工件未重建如实保留；更新 §3 实施顺序表 4.1–7 状态与验收链接、完整版实现范围摘要（schema v23、MCP 21/13/15/21、二进制与 Hub/桌面能力）与 §7 完整交付判定；同步验收手册 v0.26 与 Core API v0.45/MCP v0.36 版本引用。 |

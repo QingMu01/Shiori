@@ -24,6 +24,7 @@ export interface SearchFilters {
   tags?: string[];
   collection_ids?: string[];
   series?: string;
+  category?: string;
 }
 
 export interface SearchPreviewRequest {
@@ -31,6 +32,7 @@ export interface SearchPreviewRequest {
   background?: PreviewBackground;
   inline?: boolean;
   columns?: number;
+  max_size?: number;
 }
 
 export interface SearchParams {
@@ -84,6 +86,7 @@ export interface PreviewRef {
   background: PreviewBackground;
   asset_id: string;
   version_id: string;
+  max_size?: number;
 }
 
 export interface InlinePreview {
@@ -145,6 +148,8 @@ export interface SearchResult {
   next_cursor?: string;
   truncated: boolean;
   truncation_reasons: string[];
+  inline_preview_returned?: number;
+  inline_preview_omitted?: number;
   suggestions: string[];
 }
 

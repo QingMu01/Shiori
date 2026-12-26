@@ -7,6 +7,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
 use shiori_api::{ApiError, PreviewBackground, PreviewKind, SemanticCoverageInterval, TaskKind};
 
+use super::ProviderIdentity;
 use super::index_head::resolve_effective_provider;
 use super::providers::ProviderRow;
 use super::serialize_value;
@@ -792,16 +793,41 @@ pub(crate) fn current_semantic_evidence(
         provider.model.clone(),
         provider.version.clone(),
     );
-    let results = load_semantic_segment_results(conn, asset_id, version, &plan, &identity)?;
+    semantic_evidence_for_plan(conn, asset_id, version, plan, &identity)
+}
+
+/// Snapshot variant that reuses the provider identity already resolved for a
+/// search snapshot instead of resolving it per candidate.
+pub(crate) fn current_semantic_evidence_for_identity(
+    conn: &Connection,
+    asset_id: &str,
+    version: &VersionRow,
+    identity: &ProviderIdentity,
+) -> Result<Option<SemanticEvidence>, ApiError> {
+    let plan = semantic_plan(version)?;
+    if plan.segments.is_empty() {
+        return Ok(None);
+    }
+    semantic_evidence_for_plan(conn, asset_id, version, plan, identity)
+}
+
+fn semantic_evidence_for_plan(
+    conn: &Connection,
+    asset_id: &str,
+    version: &VersionRow,
+    plan: SemanticPlan,
+    identity: &ProviderIdentity,
+) -> Result<Option<SemanticEvidence>, ApiError> {
+    let results = load_semantic_segment_results(conn, asset_id, version, &plan, identity)?;
     let Some((suggestion, summary)) = aggregate_semantic_results(&plan, &results) else {
         return Ok(None);
     };
     Ok(Some(SemanticEvidence {
         suggestion,
         input_digest: plan.base_digest,
-        provider_id: provider.provider_id.clone(),
-        model: provider.model.clone(),
-        model_version: provider.version.clone(),
+        provider_id: identity.0.clone(),
+        model: identity.1.clone(),
+        model_version: identity.2.clone(),
         coverage_complete: summary.complete,
     }))
 }

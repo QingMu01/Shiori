@@ -12,6 +12,28 @@ import type { PreviewManifest, Rect } from "../types/index.ts";
 /** Label band above each frame cell (contract §9.3 preview layout). */
 const PREVIEW_LABEL_HEIGHT = 16;
 
+/** Extra viewport margin so the next card row starts loading before scrolling into view. */
+export const THUMBNAIL_LAZY_ROOT_MARGIN = "200px 0px";
+
+export type ThumbnailLoadMode = "inline" | "load" | "observe" | "idle";
+
+export interface ThumbnailLoadInput {
+  hasInline: boolean;
+  hasPreview: boolean;
+  lazy: boolean;
+  observerAvailable: boolean;
+  /** True once a lazy thumbnail entered the viewport. */
+  activated: boolean;
+}
+
+/** Decides whether a thumbnail renders inline, loads now, waits for intersection or stays empty. */
+export function thumbnailLoadMode(input: ThumbnailLoadInput): ThumbnailLoadMode {
+  if (input.hasInline) return "inline";
+  if (!input.hasPreview) return "idle";
+  if (input.lazy && input.observerAvailable && !input.activated) return "observe";
+  return "load";
+}
+
 /**
  * Returns the pixel region of a preview manifest that contains rendered frame
  * cells, including their label bands and excluding unused trailing cells and

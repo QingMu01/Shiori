@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
 
 import AssetDetailPanel from "./AssetDetailPanel.vue";
 import LibraryFilters from "./LibraryFilters.vue";
@@ -10,13 +10,13 @@ import JsonDetails from "../ui/JsonDetails.vue";
 import Thumbnail from "../ui/Thumbnail.vue";
 import { useAssetSearch } from "../../composables/useAssetSearch.ts";
 import { api } from "../../core/api.ts";
+import { createDebounced } from "../../core/debounce.ts";
 import { formatTime, shortId } from "../../core/format.ts";
 import { ASSET_CLASS_LABELS, FRAME_MODE_LABELS, PROCESSING_LABELS, label } from "../../core/labels.ts";
 import { emptySearchParams } from "../../core/library.ts";
 import { makeError, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
 import type {
   ApiError,
-  FacetField,
   LifecycleItemResult,
   MoveAssetItemResult,
   Params,
@@ -24,6 +24,7 @@ import type {
 } from "../../core/types/index.ts";
 import { collections, loadCollections } from "../../stores/collections.ts";
 import { events } from "../../stores/events.ts";
+import { facets as libraryFacets, loadFacets } from "../../stores/facets.ts";
 import { navigation, openAgents, openImport, openInbox } from "../../stores/navigation.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
 
@@ -39,7 +40,6 @@ const {
   refresh: refreshSearch,
 } = useAssetSearch();
 
-const facets = ref<FacetField[] | null>(null);
 const filterKey = ref(0);
 const selectedId = ref<string | null>(null);
 const selectedIds = ref<string[]>([]);
@@ -48,10 +48,15 @@ const detailCloseRef = ref<HTMLButtonElement | null>(null);
 
 const selectedSet = computed(() => new Set(selectedIds.value));
 const facetTags = computed(
-  () => facets.value?.find((field) => field.name === "tags")?.values.map((value) => value.value) ?? [],
+  () => libraryFacets.fields?.find((field) => field.name === "tags")?.values.map((value) => value.value) ?? [],
 );
 const facetSeries = computed(
-  () => facets.value?.find((field) => field.name === "series")?.values.map((value) => value.value) ?? [],
+  () =>
+    libraryFacets.fields?.find((field) => field.name === "series")?.values.map((value) => value.value) ?? [],
+);
+const facetCategories = computed(
+  () =>
+    libraryFacets.fields?.find((field) => field.name === "category")?.values.map((value) => value.value) ?? [],
 );
 
 const hasCriteria = computed(() => hasSearchCriteria(searchParams.value));
@@ -130,33 +135,48 @@ function consumeOpenAsset(): void {
   selectAsset(assetId);
 }
 
-async function loadFacets(): Promise<void> {
-  for (const field of ["tags", "series"]) {
-    api
-      .facetsList({ fields: [field] })
-      .then((outcome) => {
-        facets.value = [...(facets.value ?? []).filter((item) => item.name !== field), ...outcome.fields];
-      })
-      .catch(() => undefined);
-  }
-}
-
 let activatedOnce = false;
+let active = true;
+
+const EVENT_REFRESH_DEBOUNCE_MS = 200;
+const eventRefresh = createDebounced(() => {
+  void refreshSearch();
+}, EVENT_REFRESH_DEBOUNCE_MS);
+const facetRefresh = createDebounced(() => {
+  void loadFacets();
+}, EVENT_REFRESH_DEBOUNCE_MS);
 
 onMounted(() => {
-  void loadCollections();
-  void loadFacets();
-  void runSearch(emptySearchParams(24));
+  active = true;
   consumeOpenAsset();
+  void Promise.allSettled([
+    loadCollections(),
+    loadFacets(),
+    runSearch(emptySearchParams(24)),
+  ]);
 });
 
 onActivated(() => {
+  active = true;
   // The first activation follows onMounted; later activations re-read the current query.
   if (!activatedOnce) {
     activatedOnce = true;
     return;
   }
   if (searchParams.value) void refreshSearch();
+  void loadFacets();
+});
+
+onDeactivated(() => {
+  active = false;
+  eventRefresh.cancel();
+  facetRefresh.cancel();
+});
+
+onBeforeUnmount(() => {
+  active = false;
+  eventRefresh.cancel();
+  facetRefresh.cancel();
 });
 
 watch(
@@ -169,7 +189,17 @@ watch(
 watch(
   () => events.assets,
   () => {
-    void refreshSearch();
+    if (!active) return;
+    eventRefresh.schedule();
+    facetRefresh.schedule();
+  },
+);
+
+watch(
+  () => events.collections,
+  () => {
+    if (!active) return;
+    facetRefresh.schedule();
   },
 );
 
@@ -448,6 +478,7 @@ async function confirmTrash(): Promise<void> {
             :collections="collections.items"
             :tags="facetTags"
             :series="facetSeries"
+            :categories="facetCategories"
             :loading="searchLoading"
             @search="onSearch"
           />
@@ -614,6 +645,7 @@ async function confirmTrash(): Promise<void> {
                   :preview-ref="card.preview_ref"
                   :inline="card.inline_preview"
                   :alt="card.title ?? card.asset_id"
+                  :lazy="true"
                 />
                 <div class="flex flex-wrap items-center gap-1">
                   <Badge :text="label(ASSET_CLASS_LABELS, card.asset_class)" tone="ghost" />

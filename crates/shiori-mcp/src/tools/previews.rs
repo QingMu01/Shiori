@@ -219,6 +219,15 @@ fn candidate_preview_metadata(result: &CandidatesPreviewResult) -> Value {
     metadata
 }
 
+fn preview_read_params(preview_id: &str, object: &Map<String, Value>) -> Value {
+    let mut params = Map::new();
+    params.insert("preview_id".to_string(), json!(preview_id));
+    if let Some(max_size) = object.get("max_size") {
+        params.insert("max_size".to_string(), max_size.clone());
+    }
+    Value::Object(params)
+}
+
 pub(super) fn get_previews(
     config: &CoreConfig,
     arguments: &Value,
@@ -249,7 +258,7 @@ pub(super) fn get_previews(
         let result: PreviewsModelResult = parse_result(raw)?;
         let read_raw = config.call_value(
             "previews.read",
-            json!({ "preview_id": result.preview.preview_id }),
+            preview_read_params(&result.preview.preview_id, object),
         )?;
         let read: PreviewReadResult = parse_result(read_raw)?;
         let structured = json!({
@@ -290,7 +299,7 @@ pub(super) fn get_previews(
         let result: PreviewsTimedResult = parse_result(raw)?;
         let read_raw = config.call_value(
             "previews.read",
-            json!({ "preview_id": result.preview.preview_id }),
+            preview_read_params(&result.preview.preview_id, object),
         )?;
         let read: PreviewReadResult = parse_result(read_raw)?;
         let structured = json!({
@@ -319,7 +328,14 @@ pub(super) fn get_previews(
         if let Some(index) = object.get("candidate_index") {
             params.insert("index".to_string(), index.clone());
         }
-        for key in ["kind", "sequence", "frame_key", "background", "columns"] {
+        for key in [
+            "kind",
+            "sequence",
+            "frame_key",
+            "frame_selector",
+            "background",
+            "columns",
+        ] {
             if let Some(value) = object.get(key) {
                 params.insert(key.to_string(), value.clone());
             }
@@ -328,7 +344,7 @@ pub(super) fn get_previews(
         let result: CandidatesPreviewResult = parse_result(raw)?;
         let read_raw = config.call_value(
             "previews.read",
-            json!({ "preview_id": result.preview.preview_id }),
+            preview_read_params(&result.preview.preview_id, object),
         )?;
         let read: PreviewReadResult = parse_result(read_raw)?;
         let metadata = candidate_preview_metadata(&result);
@@ -356,11 +372,13 @@ pub(super) fn get_previews(
             structured,
         });
     }
-    let manifest_raw = config.call_value("previews.get", arguments.clone())?;
+    let mut get_params = object.clone();
+    get_params.remove("max_size");
+    let manifest_raw = config.call_value("previews.get", Value::Object(get_params))?;
     let manifest: PreviewManifest = parse_result(manifest_raw)?;
     let read_raw = config.call_value(
         "previews.read",
-        json!({ "preview_id": manifest.preview_id }),
+        preview_read_params(&manifest.preview_id, object),
     )?;
     let read: PreviewReadResult = parse_result(read_raw)?;
     let structured = json!({

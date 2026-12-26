@@ -4970,6 +4970,7 @@ fn replace_content_generates_default_preview_while_old_version_stays_readable() 
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -4978,12 +4979,14 @@ fn replace_content_generates_default_preview_while_old_version_stays_readable() 
     let new_read = admin
         .previews_read(&PreviewReadParams {
             preview_id: new_preview_id,
+            max_size: None,
         })
         .expect("new preview readable");
     assert_eq!(new_read.preview.version_id, new_version);
     let old_read = admin
         .previews_read(&PreviewReadParams {
             preview_id: old_preview_id,
+            max_size: None,
         })
         .expect("old preview still readable");
     assert_eq!(old_read.preview.version_id, seeded.version_id);

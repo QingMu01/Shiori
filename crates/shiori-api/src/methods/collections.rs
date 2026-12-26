@@ -176,6 +176,8 @@ pub struct CollectionOperationResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
     pub status: CollectionOperationStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

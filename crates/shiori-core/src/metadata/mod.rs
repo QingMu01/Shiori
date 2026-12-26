@@ -288,6 +288,18 @@ pub fn writable_relation_kind(kind: RelationKind) -> bool {
     )
 }
 
+/// Points common metadata patch misuses at the delta keys Core accepts while
+/// keeping the stable `field_not_writable` reason.
+fn patch_field_error(key: &str) -> ApiError {
+    let message = match key {
+        "tags" => "field `tags` is not writable in metadata patch; use `tags_add` and `tags_remove` with string arrays to add or remove tags".to_string(),
+        "relations" => "field `relations` is not writable in metadata patch; use `relations_add` and `relations_remove` with `{kind, asset_id}` objects (kind: variant_of, alternative_to, references)".to_string(),
+        "collections" => "field `collections` is not writable in metadata patch; collection membership is changed with `collections.update`".to_string(),
+        _ => format!("unknown field `{key}` in metadata patch"),
+    };
+    invalid(message, key, "field_not_writable")
+}
+
 /// Parses and type/length-checks a raw `MetadataPatch` object before any
 /// state is read or written. Tags are trimmed here and normalized later,
 /// once the caller holds the controlled vocabulary.
@@ -307,11 +319,7 @@ pub fn parse_patch(raw: &Value) -> Result<ParsedPatch, ApiError> {
             || key == "relations_add"
             || key == "relations_remove";
         if !known {
-            return Err(invalid(
-                format!("unknown field `{key}` in metadata patch"),
-                key,
-                "field_not_writable",
-            ));
+            return Err(patch_field_error(key));
         }
     }
 

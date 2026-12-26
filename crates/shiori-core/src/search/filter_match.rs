@@ -430,6 +430,30 @@ pub(crate) fn evaluate_filters(
         }
         reasons.push(filter_reason("series", format!("series is {expected}")));
     }
+    if let Some(category) = &filters.category {
+        if !candidate_field_readable(candidate, "category") {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        let expected = category.trim();
+        let actual = candidate
+            .metadata
+            .category
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if actual.is_empty() || actual != expected {
+            return FilterOutcome {
+                matched: false,
+                matched_sequence: None,
+                reasons,
+            };
+        }
+        reasons.push(filter_reason("category", format!("category is {expected}")));
+    }
     if let Some(expected) = filters.rights_status {
         if !candidate_field_readable(candidate, "valid_until") {
             return FilterOutcome {

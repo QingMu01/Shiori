@@ -6,6 +6,22 @@ use crate::model::{
     FileRole, InlinePreview, PreviewBackground, PreviewKind, PreviewManifest, Rational,
 };
 
+/// Allowed range for `max_size` on `previews.read` and search preview
+/// requests. Thumbnails only downscale the returned PNG bytes; manifests and
+/// `preview_id` stay unchanged.
+pub const MIN_PREVIEW_MAX_SIZE: u32 = 16;
+pub const MAX_PREVIEW_MAX_SIZE: u32 = 2048;
+
+/// Frame selection strategy for `kind = "frame"` previews when `frame_key`
+/// is omitted (contract §8.16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameSelector {
+    /// Prefer the derived representative frame and fall back to the first
+    /// non-empty frame of the default sequence or FrameMap.
+    Representative,
+}
+
 // ---------------------------------------------------------------------------
 // previews / content
 // ---------------------------------------------------------------------------
@@ -21,6 +37,8 @@ pub struct PreviewsGetParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_selector: Option<FrameSelector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<PreviewBackground>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub columns: Option<u32>,
@@ -30,6 +48,11 @@ pub struct PreviewsGetParams {
 #[serde(deny_unknown_fields)]
 pub struct PreviewReadParams {
     pub preview_id: String,
+    /// Optional longest-side cap for the returned PNG bytes. When the stored
+    /// preview is larger, Core returns a deterministic downsampled thumbnail
+    /// while keeping the manifest and `preview_id` unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

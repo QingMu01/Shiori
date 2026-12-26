@@ -1137,6 +1137,7 @@ fn timed_video_import_preview_export_save_as_and_replace() {
         kind: PreviewKind::Filmstrip,
         sequence: None,
         frame_key: None,
+        frame_selector: None,
         background: None,
         columns: None,
     }));
@@ -1220,6 +1221,7 @@ fn timed_video_import_preview_export_save_as_and_replace() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: manifest.preview_id.clone(),
+            max_size: None,
         })
         .expect("read timed preview");
     assert_eq!(read.mime, "image/png");
@@ -1280,6 +1282,7 @@ fn timed_video_import_preview_export_save_as_and_replace() {
     ws.admin
         .previews_read(&PreviewReadParams {
             preview_id: sheet.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("read contact sheet");
 
@@ -1289,6 +1292,7 @@ fn timed_video_import_preview_export_save_as_and_replace() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: manifest.preview_id.clone(),
+            max_size: None,
         })
         .expect("rebuild timed preview cache");
     assert_eq!(rebuilt.image_sha256, read.image_sha256);
@@ -1686,6 +1690,7 @@ fn timed_video_import_preview_export_save_as_and_replace() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -1706,6 +1711,7 @@ fn timed_video_import_preview_export_save_as_and_replace() {
         .admin
         .previews_read(&PreviewReadParams {
             preview_id: new_preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("read saved sequence preview");
     assert_eq!(new_preview_read.mime, "image/png");
@@ -2049,6 +2055,7 @@ fn timed_video_import_preview_export_save_as_and_replace() {
     assert_eq!(hidden_preview.code, ErrorCode::NotFound);
     let hidden_read = expect_api_error(hidden.previews_read(&PreviewReadParams {
         preview_id: manifest.preview_id.clone(),
+        max_size: None,
     }));
     assert_eq!(hidden_read.code, ErrorCode::NotFound);
     let hidden_inspect = expect_api_error(hidden.content_inspect(&ContentInspectParams {
@@ -2790,6 +2797,7 @@ fn timed_restore_clears_derived_and_rebuilds_track_and_preview() {
     let read = restored_admin
         .previews_read(&PreviewReadParams {
             preview_id: rebuilt.preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("read rebuilt preview");
     assert_eq!(read.mime, "image/png");

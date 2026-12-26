@@ -20,7 +20,8 @@ use super::args::{
 };
 use super::content::print_content_inspect_human;
 use super::import::{
-    decode_base64_std, parse_preview_background, parse_preview_kind, write_local_file,
+    decode_base64_std, parse_frame_selector, parse_preview_background, parse_preview_kind,
+    write_local_file,
 };
 use super::preview::preview_manifest_human;
 use super::session::parse_principal_kind;
@@ -315,6 +316,7 @@ pub(crate) fn cmd_hub(
                     background,
                     inline: preview_inline.then_some(true),
                     columns: preview_columns,
+                    max_size: None,
                 })
             } else {
                 None
@@ -441,6 +443,7 @@ pub(crate) fn cmd_hub(
                 kind,
                 sequence,
                 frame_key,
+                frame_selector,
                 background,
                 columns,
                 output,
@@ -451,6 +454,10 @@ pub(crate) fn cmd_hub(
                     kind: parse_preview_kind(&kind)?,
                     sequence,
                     frame_key,
+                    frame_selector: match frame_selector.as_deref() {
+                        Some(text) => Some(parse_frame_selector(text)?),
+                        None => None,
+                    },
                     background: match background.as_deref() {
                         Some(text) => Some(parse_preview_background(text)?),
                         None => None,
@@ -466,6 +473,7 @@ pub(crate) fn cmd_hub(
                             &library,
                             &PreviewReadParams {
                                 preview_id: result.result.preview_id.clone(),
+                                max_size: None,
                             },
                         )
                         .map_err(|error| CliError::new(hub_error_message(&error)))?;
@@ -488,7 +496,13 @@ pub(crate) fn cmd_hub(
                 output,
             } => {
                 let result = hub
-                    .preview_read(&library, &PreviewReadParams { preview_id })
+                    .preview_read(
+                        &library,
+                        &PreviewReadParams {
+                            preview_id,
+                            max_size: None,
+                        },
+                    )
                     .map_err(|error| CliError::new(hub_error_message(&error)))?;
                 if let Some(output) = &output {
                     let bytes = decode_base64_std(&result.result.data_base64)?;

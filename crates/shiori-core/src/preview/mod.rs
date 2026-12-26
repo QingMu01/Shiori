@@ -3,6 +3,7 @@
 
 pub mod media;
 pub mod processor;
+pub mod thumbnail;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,9 +13,10 @@ use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use shiori_api::{
-    ApiError, BatchStatus, ErrorCode, FileRefView, FileRole, FrameMapView, FrameStructureMode,
-    Point, PreviewBackground, PreviewFrame, PreviewKind, PreviewManifest, PreviewReadParams,
-    PreviewReadResult, PreviewsGetParams, Rect, SequenceView, Size, TechnicalFacts,
+    ApiError, BatchStatus, ErrorCode, FileRefView, FileRole, FrameMapView, FrameSelector,
+    FrameStructureMode, Point, PreviewBackground, PreviewFrame, PreviewKind, PreviewManifest,
+    PreviewReadParams, PreviewReadResult, PreviewsGetParams, Rect, SequenceView, Size,
+    TechnicalFacts,
 };
 
 use crate::assets::{self, VersionRow};
@@ -863,6 +865,83 @@ fn slots_frames(frame_map: &FrameMapView) -> Vec<SelectedFrame> {
         .collect()
 }
 
+fn load_derived_representative_frame(
+    conn: &rusqlite::Connection,
+    version_id: &str,
+) -> Result<Option<String>, ApiError> {
+    let raw: Option<String> = crate::storage::db::map_db(
+        "derived representative frame read",
+        conn.query_row(
+            "SELECT manifest_json FROM derived_outputs
+             WHERE version_id = ?1 AND output_kind = 'version_stats'
+               AND processor_id = ?2 AND processor_version = ?3
+               AND manifest_json IS NOT NULL
+             ORDER BY generated_at DESC, cache_key DESC
+             LIMIT 1",
+            params![
+                version_id,
+                crate::jobs::derived::PROCESSOR_ID,
+                crate::jobs::derived::PROCESSOR_VERSION,
+            ],
+            |row| row.get(0),
+        )
+        .optional(),
+    )?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(None);
+    };
+    Ok(value
+        .get("derived")
+        .and_then(|derived| derived.get("representative_frame"))
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string))
+}
+
+/// Resolves the fallback chain for `frame_selector = representative`: derived
+/// representative frame, first non-empty frame of the default sequence, first
+/// non-empty frame of the FrameMap, then `f00` or the first frame key.
+fn resolve_representative_frame_key(
+    state: &CoreState,
+    version: &VersionRow,
+) -> Result<Option<String>, ApiError> {
+    let frames = &version.frame_map.frames;
+    if frames.is_empty() {
+        return Ok(None);
+    }
+    let is_non_empty = |key: &str| {
+        frames
+            .iter()
+            .find(|frame| frame.key == key)
+            .is_some_and(|frame| !frame.empty)
+    };
+    let derived = {
+        let conn = state.db.lock();
+        load_derived_representative_frame(&conn, &version.version_id)?
+    };
+    if let Some(key) = derived
+        && is_non_empty(&key)
+    {
+        return Ok(Some(key));
+    }
+    if let Some(sequence) =
+        resolve_default_sequence(&version.sequences, version.default_sequence.as_deref())
+        && let Some(key) = sequence.frames.iter().find(|key| is_non_empty(key))
+    {
+        return Ok(Some(key.clone()));
+    }
+    if let Some(frame) = frames.iter().find(|frame| !frame.empty) {
+        return Ok(Some(frame.key.clone()));
+    }
+    if let Some(frame) = frames.iter().find(|frame| frame.key == "f00") {
+        return Ok(Some(frame.key.clone()));
+    }
+    Ok(frames.first().map(|frame| frame.key.clone()))
+}
+
 /// Resolves preview frame selection and validates parameter combinations per
 /// contract §8.16.
 pub fn select_frames(
@@ -1257,6 +1336,7 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
             background,
             sequence: parsed.sequence.as_deref(),
             frame_key: parsed.frame_key.as_deref(),
+            frame_selector: parsed.frame_selector,
             columns: parsed.columns,
         },
     )?;
@@ -1270,6 +1350,7 @@ pub(crate) struct PreviewRequest<'a> {
     pub background: PreviewBackground,
     pub sequence: Option<&'a str>,
     pub frame_key: Option<&'a str>,
+    pub frame_selector: Option<FrameSelector>,
     pub columns: Option<u32>,
 }
 
@@ -1289,13 +1370,38 @@ pub(crate) fn build_manifest(
     {
         return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
     }
+    if request.frame_selector.is_some() {
+        if request.kind != PreviewKind::Frame {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "frame_selector is only allowed for frame previews",
+            )
+            .with_detail("field", "frame_selector")
+            .with_detail("reason", "frame_selector_not_allowed"));
+        }
+        if request.frame_key.is_some() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "frame_key and frame_selector are mutually exclusive",
+            )
+            .with_detail("field", "frame_selector")
+            .with_detail("reason", "frame_selector_conflict"));
+        }
+    }
+    let resolved_frame_key = match (request.frame_key, request.frame_selector) {
+        (Some(key), _) => Some(key.to_string()),
+        (None, Some(FrameSelector::Representative)) => {
+            resolve_representative_frame_key(state, version)?
+        }
+        (None, None) => None,
+    };
     let selection = select_frames(
         &version.frame_map,
         &version.sequences,
         version.default_sequence.as_deref(),
         request.kind,
         request.sequence,
-        request.frame_key,
+        resolved_frame_key.as_deref(),
         request.columns,
     )?;
     let processor = crate::preview::processor::selected_processor(request.kind)?;
@@ -1396,24 +1502,35 @@ fn read_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<V
                 .with_detail("reason", "invalid_preview_id"),
         );
     };
-    let (manifest, bytes) = match kind {
-        PreviewIdKind::Committed => read_committed(state, auth, &parsed.preview_id)?,
-        PreviewIdKind::Draft => read_draft(state, auth, &parsed.preview_id)?,
+    let max_size = match parsed.max_size {
+        Some(value) => Some(crate::preview::thumbnail::validate_max_size(value)?),
+        None => None,
     };
-    let result = preview_read_result(manifest, bytes);
+    let read = match kind {
+        PreviewIdKind::Committed => read_committed(state, auth, &parsed.preview_id, max_size)?,
+        PreviewIdKind::Draft => read_draft(state, auth, &parsed.preview_id, max_size)?,
+    };
+    let result = preview_read_result(read);
     serde_json::to_value(&result)
         .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }
 
-fn preview_read_result(manifest: PreviewManifest, bytes: Vec<u8>) -> PreviewReadResult {
-    let byte_length = bytes.len() as u64;
-    let image_sha256 = sha256_hex(&bytes);
-    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+struct PreviewReadOutput {
+    manifest: PreviewManifest,
+    bytes: Vec<u8>,
+    image_sha256: String,
+}
+
+type PreviewIndexRow = (String, Option<String>, Option<String>, Option<String>);
+
+fn preview_read_result(read: PreviewReadOutput) -> PreviewReadResult {
+    let byte_length = read.bytes.len() as u64;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&read.bytes);
     PreviewReadResult {
-        preview: manifest,
+        preview: read.manifest,
         mime: "image/png".to_string(),
         byte_length,
-        image_sha256,
+        image_sha256: read.image_sha256,
         data_base64,
     }
 }
@@ -1422,20 +1539,22 @@ fn read_committed(
     state: &CoreState,
     auth: &AuthContext,
     preview_id: &str,
-) -> Result<(PreviewManifest, Vec<u8>), ApiError> {
-    let (manifest, version) = {
+    max_size: Option<u32>,
+) -> Result<PreviewReadOutput, ApiError> {
+    let (manifest, version, index_sha256, index_generated_at) = {
         let conn = state.db.lock();
-        let row: Option<(String, Option<String>)> = crate::storage::db::map_db(
+        let row: Option<PreviewIndexRow> = crate::storage::db::map_db(
             "preview index lookup",
             conn.query_row(
-                "SELECT asset_id, manifest_json FROM derived_outputs
+                "SELECT asset_id, manifest_json, content_sha256, generated_at
+                 FROM derived_outputs
                  WHERE cache_key = ?1 AND output_kind = 'preview'",
                 params![preview_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional(),
         )?;
-        let Some((_asset_id, Some(manifest_json))) = row else {
+        let Some((_asset_id, Some(manifest_json), index_sha256, index_generated_at)) = row else {
             return Err(not_found());
         };
         let manifest: PreviewManifest = serde_json::from_str(&manifest_json).map_err(|error| {
@@ -1467,26 +1586,111 @@ fn read_committed(
         {
             return Err(not_found());
         }
-        (manifest, version)
+        (manifest, version, index_sha256, index_generated_at)
     };
+    if let Some(max_size) = max_size
+        && crate::preview::thumbnail::needs_downscale(manifest.width, manifest.height, max_size)
+    {
+        // The full cache file gates the derived_paused conflict: only when it
+        // exists can a cached thumbnail serve the read without touching it.
+        let full_path_exists = preview_file_path(state.library.root(), preview_id).is_file();
+        if full_path_exists
+            && let Some(full_sha) = index_sha256.as_deref().filter(|value| !value.is_empty())
+            && let Some(output) =
+                read_cached_thumbnail(state, &manifest, preview_id, max_size, full_sha)?
+        {
+            return Ok(output);
+        }
+        let full = read_committed_full(
+            state,
+            &manifest,
+            preview_id,
+            &version,
+            index_sha256,
+            index_generated_at,
+        )?;
+        if let Some(output) =
+            read_cached_thumbnail(state, &manifest, preview_id, max_size, &full.image_sha256)?
+        {
+            return Ok(output);
+        }
+        let Some(thumb_bytes) =
+            crate::preview::thumbnail::downsample_png_bytes(&full.bytes, max_size)?
+        else {
+            return Ok(full);
+        };
+        crate::preview::thumbnail::write_thumbnail_cache(
+            state.library.root(),
+            preview_id,
+            max_size,
+            &thumb_bytes,
+        )?;
+        let thumb_sha = sha256_hex(&thumb_bytes);
+        let now_text = now_rfc3339();
+        {
+            let conn = state.db.lock();
+            upsert_thumbnail_index(
+                &conn,
+                &manifest,
+                preview_id,
+                max_size,
+                &thumb_sha,
+                &full.image_sha256,
+                &now_text,
+            )?;
+        }
+        return Ok(PreviewReadOutput {
+            manifest,
+            bytes: thumb_bytes,
+            image_sha256: thumb_sha,
+        });
+    }
+    read_committed_full(
+        state,
+        &manifest,
+        preview_id,
+        &version,
+        index_sha256,
+        index_generated_at,
+    )
+}
+
+fn read_committed_full(
+    state: &CoreState,
+    manifest: &PreviewManifest,
+    preview_id: &str,
+    version: &VersionRow,
+    index_sha256: Option<String>,
+    index_generated_at: Option<String>,
+) -> Result<PreviewReadOutput, ApiError> {
     let path = preview_file_path(state.library.root(), preview_id);
     match fs::read(&path) {
         Ok(bytes) => {
-            // A cache hit still repairs a missing/stale derived index digest.
             let content_sha = sha256_hex(&bytes);
-            let now_text = now_rfc3339();
-            let conn = state.db.lock();
-            crate::storage::db::map_db(
-                "preview cache index digest repair",
-                conn.execute(
-                    "UPDATE derived_outputs
-                     SET content_sha256 = ?1, generated_at = ?2
-                     WHERE cache_key = ?3 AND output_kind = 'preview'
-                       AND (content_sha256 IS NULL OR content_sha256 = '' OR content_sha256 != ?1)",
-                    params![content_sha, now_text, preview_id],
-                ),
-            )?;
-            return Ok((manifest, bytes));
+            // A cache hit still repairs a missing/stale derived index digest, but
+            // avoids taking a write lock when the index already records it.
+            let digest_recorded = index_sha256.as_deref() == Some(content_sha.as_str())
+                && index_generated_at
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty());
+            if !digest_recorded {
+                let now_text = now_rfc3339();
+                let conn = state.db.lock();
+                crate::storage::db::map_db(
+                    "preview cache index digest repair",
+                    conn.execute(
+                        "UPDATE derived_outputs
+                         SET content_sha256 = ?1, generated_at = ?2
+                         WHERE cache_key = ?3 AND output_kind = 'preview'",
+                        params![content_sha.as_str(), now_text, preview_id],
+                    ),
+                )?;
+            }
+            return Ok(PreviewReadOutput {
+                manifest: manifest.clone(),
+                bytes,
+                image_sha256: content_sha,
+            });
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -1504,12 +1708,12 @@ fn read_committed(
         }
     }
     let bytes = if manifest.timed.is_some() {
-        crate::timed::render_cached_timed_manifest(state, &manifest, &version)?
+        crate::timed::render_cached_timed_manifest(state, manifest, version)?
     } else if manifest.model.is_some() {
-        crate::content::model::render::render_cached_model_manifest(state, &manifest, &version)?
+        crate::content::model::render::render_cached_model_manifest(state, manifest, version)?
     } else {
-        let files = load_version_preview_files(state.library.root(), &version)?;
-        render_manifest_png(&manifest, &files)?
+        let files = load_version_preview_files(state.library.root(), version)?;
+        render_manifest_png(manifest, &files)?
     };
     write_preview_cache(state.library.root(), preview_id, &bytes)?;
     let now_text = now_rfc3339();
@@ -1522,11 +1726,128 @@ fn read_committed(
                 "UPDATE derived_outputs
                  SET content_sha256 = ?1, generated_at = ?2
                  WHERE cache_key = ?3 AND output_kind = 'preview'",
-                params![content_sha, now_text, preview_id],
+                params![content_sha.as_str(), now_text, preview_id],
             ),
         )?;
     }
-    Ok((manifest, bytes))
+    Ok(PreviewReadOutput {
+        manifest: manifest.clone(),
+        bytes,
+        image_sha256: content_sha,
+    })
+}
+
+fn upsert_thumbnail_index(
+    conn: &Connection,
+    manifest: &PreviewManifest,
+    preview_id: &str,
+    max_size: u32,
+    content_sha256: &str,
+    source_preview_sha256: &str,
+    now_text: &str,
+) -> Result<(), ApiError> {
+    let relative_path = crate::preview::thumbnail::thumbnail_relative_path(preview_id, max_size)?;
+    let cache_key = crate::preview::thumbnail::thumbnail_cache_key(preview_id, max_size);
+    // Bind each cached variant to the exact full preview bytes it was derived
+    // from so a rebuilt/refreshed full cache invalidates stale thumbnails.
+    let manifest_json = serde_json::json!({
+        "source_preview_sha256": source_preview_sha256,
+    })
+    .to_string();
+    crate::storage::db::map_db(
+        "preview thumbnail index upsert",
+        conn.execute(
+            "INSERT INTO derived_outputs(
+                cache_key, output_kind, asset_id, version_id, processor_id,
+                processor_version, relative_path, content_sha256, generated_at,
+                manifest_json
+             ) VALUES (?1, 'preview_thumbnail', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                output_kind = 'preview_thumbnail',
+                asset_id = excluded.asset_id,
+                version_id = excluded.version_id,
+                processor_id = excluded.processor_id,
+                processor_version = excluded.processor_version,
+                relative_path = excluded.relative_path,
+                content_sha256 = excluded.content_sha256,
+                generated_at = excluded.generated_at,
+                manifest_json = excluded.manifest_json",
+            params![
+                cache_key,
+                manifest.asset_id,
+                manifest.version_id,
+                manifest.processor.id,
+                manifest.processor.version,
+                relative_path,
+                content_sha256,
+                now_text,
+                manifest_json,
+            ],
+        ),
+    )?;
+    Ok(())
+}
+
+fn read_cached_thumbnail(
+    state: &CoreState,
+    manifest: &PreviewManifest,
+    preview_id: &str,
+    max_size: u32,
+    expected_full_sha256: &str,
+) -> Result<Option<PreviewReadOutput>, ApiError> {
+    let cache_key = crate::preview::thumbnail::thumbnail_cache_key(preview_id, max_size);
+    let recorded: Option<(String, String, Option<String>)> = {
+        let conn = state.db.lock();
+        crate::storage::db::map_db(
+            "preview thumbnail index lookup",
+            conn.query_row(
+                "SELECT content_sha256, generated_at, manifest_json FROM derived_outputs
+                 WHERE cache_key = ?1 AND output_kind = 'preview_thumbnail'",
+                params![cache_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional(),
+        )?
+    };
+    let Some((recorded_sha, generated_at, Some(manifest_json))) = recorded else {
+        return Ok(None);
+    };
+    if recorded_sha.is_empty() || generated_at.is_empty() {
+        return Ok(None);
+    }
+    let source_matches = serde_json::from_str::<serde_json::Value>(&manifest_json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("source_preview_sha256")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .is_some_and(|source| source == expected_full_sha256);
+    if !source_matches {
+        return Ok(None);
+    }
+    let path =
+        crate::preview::thumbnail::thumbnail_file_path(state.library.root(), preview_id, max_size)?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(crate::storage::db::internal_error(
+                "preview thumbnail cache read",
+                error,
+            ));
+        }
+    };
+    let content_sha = sha256_hex(&bytes);
+    if content_sha != recorded_sha {
+        return Ok(None);
+    }
+    Ok(Some(PreviewReadOutput {
+        manifest: manifest.clone(),
+        bytes,
+        image_sha256: content_sha,
+    }))
 }
 
 struct DraftPreviewLookup {
@@ -1539,12 +1860,38 @@ struct DraftPreviewLookup {
     plan_json: String,
 }
 
+fn apply_draft_thumbnail(
+    manifest: PreviewManifest,
+    bytes: Vec<u8>,
+    image_sha256: String,
+    max_size: Option<u32>,
+) -> Result<PreviewReadOutput, ApiError> {
+    if let Some(max_size) = max_size
+        && crate::preview::thumbnail::needs_downscale(manifest.width, manifest.height, max_size)
+        && let Some(thumb_bytes) =
+            crate::preview::thumbnail::downsample_png_bytes(&bytes, max_size)?
+    {
+        let thumb_sha = sha256_hex(&thumb_bytes);
+        return Ok(PreviewReadOutput {
+            manifest,
+            bytes: thumb_bytes,
+            image_sha256: thumb_sha,
+        });
+    }
+    Ok(PreviewReadOutput {
+        manifest,
+        bytes,
+        image_sha256,
+    })
+}
+
 #[allow(clippy::type_complexity)]
 fn read_draft(
     state: &CoreState,
     auth: &AuthContext,
     preview_id: &str,
-) -> Result<(PreviewManifest, Vec<u8>), ApiError> {
+    max_size: Option<u32>,
+) -> Result<PreviewReadOutput, ApiError> {
     let lookup = {
         let conn = state.db.lock();
         let row: Option<(
@@ -1648,7 +1995,10 @@ fn read_draft(
     };
     let path = preview_file_path(state.library.root(), preview_id);
     match fs::read(&path) {
-        Ok(bytes) => return Ok((lookup.manifest, bytes)),
+        Ok(bytes) => {
+            let image_sha256 = sha256_hex(&bytes);
+            return apply_draft_thumbnail(lookup.manifest, bytes, image_sha256, max_size);
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(crate::storage::db::internal_error(
@@ -1735,12 +2085,12 @@ fn read_draft(
             conn.execute(
                 "UPDATE draft_previews SET content_sha256 = ?1, generated_at = ?2
                  WHERE preview_id = ?3",
-                params![content_sha, now_text, preview_id],
+                params![content_sha.as_str(), now_text, preview_id],
             ),
         )?;
     }
     let _ = (lookup.draft_id, lookup.item_index);
-    Ok((lookup.manifest, bytes))
+    apply_draft_thumbnail(lookup.manifest, bytes, content_sha, max_size)
 }
 
 /// Helper used by previews.get callers/tests to check whether the default

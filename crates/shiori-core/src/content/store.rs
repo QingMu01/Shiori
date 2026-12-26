@@ -1,5 +1,7 @@
 //! Persistence of content profiles and units plus their loaders.
 
+use std::collections::HashMap;
+
 use rusqlite::OptionalExtension;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -243,40 +245,44 @@ fn decode_terms_json<T: serde::de::DeserializeOwned>(
     serde_json::from_str(raw).map_err(|error| crate::storage::db::internal_error(context, error))
 }
 
-pub(crate) fn load_profile_view(
-    conn: &Connection,
-    version_id: &str,
-) -> Result<Option<StoredContentProfile>, ApiError> {
-    let row = crate::storage::db::map_db(
-        "content profile query",
-        conn.query_row(
-            "SELECT format_id, format_version, subtype, parser_id, parser_version,
-                    parse_state, preview_state, statistics_json, warnings_json,
-                    dependencies_json, tools_json, limitations_json, created_at, updated_at
-             FROM content_profiles WHERE version_id = ?1",
-            params![version_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, String>(11)?,
-                    row.get::<_, String>(12)?,
-                    row.get::<_, String>(13)?,
-                ))
-            },
-        )
-        .optional(),
-    )?;
-    let Some((
+type ProfileRaw = (
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
+
+fn profile_raw_from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<ProfileRaw> {
+    Ok((
+        row.get(offset)?,
+        row.get(offset + 1)?,
+        row.get(offset + 2)?,
+        row.get(offset + 3)?,
+        row.get(offset + 4)?,
+        row.get(offset + 5)?,
+        row.get(offset + 6)?,
+        row.get(offset + 7)?,
+        row.get(offset + 8)?,
+        row.get(offset + 9)?,
+        row.get(offset + 10)?,
+        row.get(offset + 11)?,
+        row.get(offset + 12)?,
+        row.get(offset + 13)?,
+    ))
+}
+
+fn finish_profile_raw(
+    (
         format_id,
         format_version,
         subtype,
@@ -291,10 +297,8 @@ pub(crate) fn load_profile_view(
         limitations_json,
         created_at,
         updated_at,
-    )) = row
-    else {
-        return Ok(None);
-    };
+    ): ProfileRaw,
+) -> Result<StoredContentProfile, ApiError> {
     let parse_state = match parse_state.as_str() {
         "parsed" => ContentParseState::Parsed,
         "partial" => ContentParseState::Partial,
@@ -322,7 +326,7 @@ pub(crate) fn load_profile_view(
         decode_terms_json("content tools decode", &tools_json, Vec::new())?;
     let limitations: Vec<String> =
         decode_terms_json("content limitations decode", &limitations_json, Vec::new())?;
-    Ok(Some(StoredContentProfile {
+    Ok(StoredContentProfile {
         profile: ContentProfileView {
             format_id,
             format_version,
@@ -339,6 +343,143 @@ pub(crate) fn load_profile_view(
             updated_at,
         },
         limitations,
+    })
+}
+
+pub(crate) fn load_profile_view(
+    conn: &Connection,
+    version_id: &str,
+) -> Result<Option<StoredContentProfile>, ApiError> {
+    let row = crate::storage::db::map_db(
+        "content profile query",
+        conn.query_row(
+            "SELECT format_id, format_version, subtype, parser_id, parser_version,
+                    parse_state, preview_state, statistics_json, warnings_json,
+                    dependencies_json, tools_json, limitations_json, created_at, updated_at
+             FROM content_profiles WHERE version_id = ?1",
+            params![version_id],
+            |row| profile_raw_from_row(row, 0),
+        )
+        .optional(),
+    )?;
+    let Some(raw) = row else {
+        return Ok(None);
+    };
+    Ok(Some(finish_profile_raw(raw)?))
+}
+
+/// Loads the stored content profiles of all active current versions in one
+/// query keyed by version id.
+pub(crate) fn load_active_profile_views(
+    conn: &Connection,
+) -> Result<HashMap<String, StoredContentProfile>, ApiError> {
+    let rows: Vec<(String, ProfileRaw)> = {
+        let mut statement = crate::storage::db::map_db(
+            "content profiles prepare",
+            conn.prepare(
+                "SELECT cp.version_id, cp.format_id, cp.format_version, cp.subtype,
+                        cp.parser_id, cp.parser_version, cp.parse_state, cp.preview_state,
+                        cp.statistics_json, cp.warnings_json, cp.dependencies_json,
+                        cp.tools_json, cp.limitations_json, cp.created_at, cp.updated_at
+                 FROM content_profiles cp
+                 JOIN assets a ON a.current_version_id = cp.version_id
+                 WHERE a.lifecycle = 'active' AND a.current_version_id IS NOT NULL",
+            ),
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, profile_raw_from_row(row, 1)?))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        crate::storage::db::map_db("content profiles query", rows)?
+    };
+    let mut profiles = HashMap::with_capacity(rows.len());
+    for (version_id, raw) in rows {
+        profiles.insert(version_id, finish_profile_raw(raw)?);
+    }
+    Ok(profiles)
+}
+
+type UnitRaw = (
+    String,
+    String,
+    i64,
+    String,
+    i64,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    String,
+);
+
+fn unit_raw_from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<UnitRaw> {
+    Ok((
+        row.get(offset)?,
+        row.get(offset + 1)?,
+        row.get(offset + 2)?,
+        row.get(offset + 3)?,
+        row.get(offset + 4)?,
+        row.get(offset + 5)?,
+        row.get(offset + 6)?,
+        row.get(offset + 7)?,
+        row.get(offset + 8)?,
+        row.get(offset + 9)?,
+        row.get(offset + 10)?,
+        row.get(offset + 11)?,
+        row.get(offset + 12)?,
+    ))
+}
+
+fn finish_unit_raw(
+    raw: UnitRaw,
+    kind_filter: Option<&str>,
+) -> Result<Option<ContentUnitRow>, ApiError> {
+    let (
+        unit_id,
+        kind,
+        order_index,
+        role_text,
+        ordinal,
+        relative_path,
+        locator_json,
+        text,
+        text_sha256,
+        track_id,
+        start_ms,
+        end_ms,
+        metadata_json,
+    ) = raw;
+    if let Some(filter) = kind_filter
+        && kind != filter
+    {
+        return Ok(None);
+    }
+    let Some(file_role) = assets::parse_role(&role_text) else {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "invalid content unit file role",
+        ));
+    };
+    let locator: Value = decode_terms_json("content locator decode", &locator_json, json!({}))?;
+    let metadata: Value = decode_terms_json("content metadata decode", &metadata_json, json!({}))?;
+    Ok(Some(ContentUnitRow {
+        unit_id,
+        kind,
+        order_index: order_index.max(0) as u32,
+        file_role,
+        ordinal: ordinal.max(0) as u32,
+        relative_path,
+        locator,
+        text,
+        text_sha256,
+        track_id,
+        start_ms: start_ms.map(|value| value.max(0) as u64),
+        end_ms: end_ms.map(|value| value.max(0) as u64),
+        metadata,
     }))
 }
 
@@ -357,82 +498,74 @@ pub(crate) fn load_units(
         ),
     )?;
     let rows = statement
-        .query_map(params![version_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, Option<i64>>(10)?,
-                row.get::<_, Option<i64>>(11)?,
-                row.get::<_, String>(12)?,
-            ))
-        })
+        .query_map(params![version_id], |row| unit_raw_from_row(row, 0))
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
     let rows = crate::storage::db::map_db("content units query", rows)?;
     let mut units = Vec::with_capacity(rows.len());
-    for (
-        unit_id,
-        kind,
-        order_index,
-        role_text,
-        ordinal,
-        relative_path,
-        locator_json,
-        text,
-        text_sha256,
-        track_id,
-        start_ms,
-        end_ms,
-        metadata_json,
-    ) in rows
-    {
-        if let Some(filter) = kind_filter
-            && kind != filter
-        {
-            continue;
+    for raw in rows {
+        if let Some(unit) = finish_unit_raw(raw, kind_filter)? {
+            units.push(unit);
         }
-        let Some(file_role) = assets::parse_role(&role_text) else {
-            return Err(ApiError::new(
-                ErrorCode::Internal,
-                "invalid content unit file role",
-            ));
-        };
-        let locator: Value = decode_terms_json("content locator decode", &locator_json, json!({}))?;
-        let metadata: Value =
-            decode_terms_json("content metadata decode", &metadata_json, json!({}))?;
-        units.push(ContentUnitRow {
-            unit_id,
-            kind,
-            order_index: order_index.max(0) as u32,
-            file_role,
-            ordinal: ordinal.max(0) as u32,
-            relative_path,
-            locator,
-            text,
-            text_sha256,
-            track_id,
-            start_ms: start_ms.map(|value| value.max(0) as u64),
-            end_ms: end_ms.map(|value| value.max(0) as u64),
-            metadata,
-        });
     }
     Ok(units)
 }
 
-fn unit_provider_matches(metadata: &Value, identity: Option<&(String, String, String)>) -> bool {
+/// Loads all content units of active current versions in one query, grouped by
+/// version id and preserving per-version `order_index`/`unit_id` order.
+pub(crate) fn load_active_units(
+    conn: &Connection,
+) -> Result<HashMap<String, Vec<ContentUnitRow>>, ApiError> {
+    let rows: Vec<(String, UnitRaw)> = {
+        let mut statement = crate::storage::db::map_db(
+            "active content units prepare",
+            conn.prepare(
+                "SELECT cu.version_id, cu.unit_id, cu.unit_kind, cu.order_index, cu.file_role,
+                        cu.ordinal, cu.relative_path, cu.locator_json, cu.text,
+                        cu.text_sha256, cu.track_id, cu.start_ms, cu.end_ms, cu.metadata_json
+                 FROM content_units cu
+                 JOIN assets a ON a.current_version_id = cu.version_id
+                 WHERE a.lifecycle = 'active' AND a.current_version_id IS NOT NULL
+                 ORDER BY cu.version_id ASC, cu.order_index ASC, cu.unit_id ASC",
+            ),
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, unit_raw_from_row(row, 1)?))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        crate::storage::db::map_db("active content units query", rows)?
+    };
+    let mut units: HashMap<String, Vec<ContentUnitRow>> = HashMap::new();
+    for (version_id, raw) in rows {
+        if let Some(unit) = finish_unit_raw(raw, None)? {
+            units.entry(version_id).or_default().push(unit);
+        }
+    }
+    Ok(units)
+}
+
+fn unit_provider_matches(
+    metadata: &Value,
+    identity: Option<&crate::analysis::ProviderIdentity>,
+) -> bool {
     let Some(identity) = identity else {
         return false;
     };
     metadata.get("provider_id").and_then(Value::as_str) == Some(identity.0.as_str())
         && metadata.get("model").and_then(Value::as_str) == Some(identity.1.as_str())
         && metadata.get("model_version").and_then(Value::as_str) == Some(identity.2.as_str())
+}
+
+pub(crate) fn unit_is_visible(
+    unit: &ContentUnitRow,
+    transcription_identity: Option<&crate::analysis::ProviderIdentity>,
+    ocr_identity: Option<&crate::analysis::ProviderIdentity>,
+) -> bool {
+    match unit.kind.as_str() {
+        "transcript_segment" => unit_provider_matches(&unit.metadata, transcription_identity),
+        "ocr_frame" => unit_provider_matches(&unit.metadata, ocr_identity),
+        _ => true,
+    }
 }
 
 /// Loads content units that are current for querying: transcript and OCR
@@ -451,12 +584,8 @@ pub(crate) fn load_units_visible(
         crate::analysis::effective_provider_view(conn, shiori_api::TaskKind::Ocr)?.identity;
     Ok(units
         .into_iter()
-        .filter(|unit| match unit.kind.as_str() {
-            "transcript_segment" => {
-                unit_provider_matches(&unit.metadata, transcription_identity.as_ref())
-            }
-            "ocr_frame" => unit_provider_matches(&unit.metadata, ocr_identity.as_ref()),
-            _ => true,
+        .filter(|unit| {
+            unit_is_visible(unit, transcription_identity.as_ref(), ocr_identity.as_ref())
         })
         .collect())
 }

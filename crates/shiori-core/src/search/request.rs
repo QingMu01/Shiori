@@ -17,6 +17,7 @@ pub(crate) struct ParsedPreview {
     pub(crate) background: PreviewBackground,
     pub(crate) inline: bool,
     pub(crate) columns: Option<u32>,
+    pub(crate) max_size: Option<u32>,
 }
 
 pub(super) struct ParsedSearch {
@@ -37,7 +38,10 @@ pub(crate) fn parse_preview_request(raw: &Value) -> Result<ParsedPreview, ApiErr
         ));
     };
     for key in object.keys() {
-        if !matches!(key.as_str(), "kind" | "background" | "inline" | "columns") {
+        if !matches!(
+            key.as_str(),
+            "kind" | "background" | "inline" | "columns" | "max_size"
+        ) {
             return Err(ApiError::new(
                 ErrorCode::InvalidRequest,
                 format!("unknown preview field `{key}`"),
@@ -124,6 +128,32 @@ pub(crate) fn parse_preview_request(raw: &Value) -> Result<ParsedPreview, ApiErr
             Some(number as u32)
         }
     };
+    let max_size = match object.get("max_size") {
+        None => None,
+        Some(value) => {
+            let Some(number) = value.as_u64() else {
+                return Err(invalid(
+                    "preview max_size must be an integer",
+                    "max_size",
+                    "invalid_type",
+                ));
+            };
+            let size = u32::try_from(number).map_err(|_| {
+                invalid(
+                    format!(
+                        "max_size must be between {} and {}",
+                        shiori_api::MIN_PREVIEW_MAX_SIZE,
+                        shiori_api::MAX_PREVIEW_MAX_SIZE
+                    ),
+                    "max_size",
+                    "out_of_range",
+                )
+                .with_detail("min", shiori_api::MIN_PREVIEW_MAX_SIZE)
+                .with_detail("max", shiori_api::MAX_PREVIEW_MAX_SIZE)
+            })?;
+            Some(crate::preview::thumbnail::validate_max_size(size)?)
+        }
+    };
     if kind == PreviewKind::Filmstrip && columns.is_some() {
         return Err(invalid(
             "columns is only allowed for contact_sheet previews",
@@ -140,6 +170,7 @@ pub(crate) fn parse_preview_request(raw: &Value) -> Result<ParsedPreview, ApiErr
         } else {
             None
         },
+        max_size,
     })
 }
 

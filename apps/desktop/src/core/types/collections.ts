@@ -38,6 +38,7 @@ export interface CollectionOperationResult {
   ok: boolean;
   error?: ApiError;
   collection_id?: string;
+  name?: string;
   revision?: number;
   status: string;
   added?: string[];

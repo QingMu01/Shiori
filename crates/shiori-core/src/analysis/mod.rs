@@ -58,14 +58,20 @@ pub(crate) use self::providers::{
 pub(crate) use self::query::{QueryModality, QueryOutcome, RerankFrame, query_provider};
 pub(crate) use self::report::{coverage, usage};
 pub(crate) use self::scheduler::spawn_scheduler;
-pub(crate) use self::semantic::{SemanticEvidence, current_semantic_evidence, rerank_enabled};
+pub(crate) use self::semantic::{
+    SemanticEvidence, current_semantic_evidence, current_semantic_evidence_for_identity,
+    rerank_enabled,
+};
 pub(crate) use self::switch::{switch_preview, switch_submit};
 pub(crate) use self::switch_apply::{switch_activate, switch_rollback};
 pub(crate) use self::text_input::{OcrTextEntry, text_digest_for, visual_digest_for};
 pub(crate) use self::timed_units::{
     applicable_timed_frames, timed_analysis_frame_key, timed_frame_digest_for,
 };
-pub(crate) use self::units::{applicable_frames, current_ocr_entries, current_ocr_frame_count};
+pub(crate) use self::units::{
+    applicable_frames, current_ocr_entries, current_ocr_entries_for_identity,
+    current_ocr_frame_count,
+};
 
 static ANALYSIS_DIRTY: AtomicBool = AtomicBool::new(true);
 

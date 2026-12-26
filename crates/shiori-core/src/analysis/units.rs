@@ -130,6 +130,17 @@ pub(crate) fn current_ocr_entries(
         provider_row.model.clone(),
         provider_row.version.clone(),
     );
+    current_ocr_entries_for_identity(conn, asset_id, version, &identity)
+}
+
+/// Snapshot variant that reuses the OCR provider identity already resolved for
+/// a search snapshot instead of resolving it per candidate.
+pub(crate) fn current_ocr_entries_for_identity(
+    conn: &Connection,
+    asset_id: &str,
+    version: &VersionRow,
+    identity: &ProviderIdentity,
+) -> Result<Vec<OcrTextEntry>, ApiError> {
     let timed = version_is_timed(conn, &version.version_id)?;
     let mut entries = Vec::new();
     if timed {
@@ -141,7 +152,7 @@ pub(crate) fn current_ocr_entries(
                 &version.version_id,
                 &timed_frame.track,
                 &timed_frame.frame,
-                &identity,
+                identity,
             );
             let raw: Option<String> = crate::storage::db::map_db(
                 "timed ocr result lookup",
@@ -156,9 +167,9 @@ pub(crate) fn current_ocr_entries(
                         version.version_id,
                         key,
                         digest,
-                        provider_row.provider_id,
-                        provider_row.model,
-                        provider_row.version
+                        identity.0,
+                        identity.1,
+                        identity.2
                     ],
                     |row| row.get(0),
                 )
@@ -200,7 +211,7 @@ pub(crate) fn current_ocr_entries(
         return Ok(entries);
     }
     for frame in applicable_frames(version) {
-        let digest = ocr_digest_for(version, &frame, &identity)?;
+        let digest = ocr_digest_for(version, &frame, identity)?;
         let raw: Option<String> = crate::storage::db::map_db(
             "ocr result lookup",
             conn.query_row(
@@ -214,9 +225,9 @@ pub(crate) fn current_ocr_entries(
                     version.version_id,
                     frame.key,
                     digest,
-                    provider_row.provider_id,
-                    provider_row.model,
-                    provider_row.version
+                    identity.0,
+                    identity.1,
+                    identity.2
                 ],
                 |row| row.get(0),
             )

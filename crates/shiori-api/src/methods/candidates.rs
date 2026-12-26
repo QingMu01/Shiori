@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::metadata::{MetadataUpdateMode, UpdateMetadataItemStatus};
+use super::preview::FrameSelector;
 use crate::error::ApiError;
 use crate::model::{
     AssetView, BatchStatus, MetadataPatch, MetadataView, PreviewBackground, PreviewKind,
@@ -261,6 +262,8 @@ pub struct CandidatesPreviewParams {
     pub sequence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_selector: Option<FrameSelector>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<PreviewBackground>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

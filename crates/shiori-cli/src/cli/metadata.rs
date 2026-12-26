@@ -308,11 +308,11 @@ fn print_collections_update_human(result: &CollectionsUpdateResult) {
                 "unchanged": operation.unchanged,
                 "failed": operation.failed,
             });
-            println!(
-                "[{}] ok {}",
-                operation.index,
-                serde_json::to_string(&detail).unwrap_or_default()
-            );
+            let line = serde_json::to_string(&detail).unwrap_or_default();
+            match &operation.name {
+                Some(name) => println!("[{}] ok {line} name={name}", operation.index),
+                None => println!("[{}] ok {line}", operation.index),
+            }
         } else {
             let error = operation
                 .error

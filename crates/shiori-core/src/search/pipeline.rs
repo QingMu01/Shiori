@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 use shiori_api::{
-    ApiError, AssetClass, ErrorCode, HitReason, HitReasonKind, ProcessingStatus, RetrievalCoverage,
-    RetrievalInfo, RetrievalMode, RetrievalSearchService, SearchInterpretation, SearchResult,
-    SearchResultLevel, TimedHitBasis, TimedMatch, TimedTrackKind,
+    ApiError, AssetClass, ErrorCode, HitReason, HitReasonKind, ProcessingState, ProcessingStatus,
+    RetrievalCoverage, RetrievalInfo, RetrievalMode, RetrievalSearchService, SearchInterpretation,
+    SearchResult, SearchResultLevel, TimedHitBasis, TimedMatch, TimedTrackKind,
 };
 
 use super::cards::{
@@ -1418,7 +1418,9 @@ pub(super) fn search_snapshot(
     if route_truncated {
         push_unique(&mut truncation_reasons, "route_top_k");
     }
-    let mut inline_omitted = false;
+    let mut inline_preview_returned: Option<u32> = None;
+    let mut inline_preview_omitted: Option<u32> = None;
+    let mut inline_truncated = false;
     if let Some(preview_request) = &parsed.preview
         && !cards.is_empty()
     {
@@ -1430,18 +1432,38 @@ pub(super) fn search_snapshot(
             derived_paused,
             &mut truncation_reasons,
         )?;
-        inline_omitted = apply.inline_requested && apply.inline_omitted;
+        if apply.inline_requested {
+            inline_preview_returned = Some(apply.inline_returned);
+            inline_preview_omitted = Some(apply.inline_omitted);
+            inline_truncated = apply.inline_omitted > 0;
+        }
     }
 
     {
         let conn = state.db.lock();
         let paused_now = crate::jobs::derived::derived_paused_conn(&conn)?;
+        let version_ids: Vec<String> = cards
+            .iter()
+            .map(|work| {
+                snapshot.candidates[work.candidate_index]
+                    .version
+                    .version_id
+                    .clone()
+            })
+            .collect();
+        let preview_states =
+            crate::jobs::derived::preview_processing_states(&conn, &version_ids, paused_now)?;
+        let fallback = if paused_now {
+            ProcessingState::Pending
+        } else {
+            ProcessingState::Missing
+        };
         for work in &mut cards {
             let candidate = &snapshot.candidates[work.candidate_index];
-            let previews = crate::jobs::derived::preview_processing_state(
-                &conn,
-                &candidate.version.version_id,
-            )?;
+            let previews = preview_states
+                .get(&candidate.version.version_id)
+                .copied()
+                .unwrap_or(fallback);
             work.card.processing = ProcessingStatus {
                 previews,
                 search_index: candidate.search_index_state,
@@ -1505,7 +1527,7 @@ pub(super) fn search_snapshot(
         top_confidence,
     );
 
-    let truncated = has_more || inline_omitted || route_truncated;
+    let truncated = has_more || inline_truncated || route_truncated;
     let result = SearchResult {
         interpretation,
         items: cards.into_iter().map(|work| work.card).collect(),
@@ -1515,6 +1537,8 @@ pub(super) fn search_snapshot(
         next_cursor,
         truncated,
         truncation_reasons,
+        inline_preview_returned,
+        inline_preview_omitted,
         suggestions,
     };
     serde_json::to_value(&result)

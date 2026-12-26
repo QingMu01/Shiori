@@ -803,26 +803,42 @@ fn metadata_update_fill_missing_protection_tags_relations_and_atomic() {
         "018f4c2a-0000-7000-8000-000000000099"
     );
 
-    // Unknown and read-only patch fields are per-item errors.
-    let raw = admin
-        .call_value(
-            "assets.update_metadata",
-            json!({
-                "items": [{
-                    "asset_id": asset2.asset_id,
-                    "expected_metadata_revision": 4,
-                    "patch": { "collections": [] }
-                }]
-            }),
-            None,
-        )
-        .expect("collections patch");
-    assert_eq!(raw["items"][0]["ok"], false);
-    assert_eq!(raw["items"][0]["error"]["details"]["field"], "collections");
-    assert_eq!(
-        raw["items"][0]["error"]["details"]["reason"],
-        "field_not_writable"
-    );
+    // Unknown and read-only patch fields are per-item errors; common misuse
+    // points at the supported delta keys or commands.
+    for (patch, expected_field, hint) in [
+        (
+            json!({ "collections": [] }),
+            "collections",
+            "collections.update",
+        ),
+        (json!({ "tags": ["甲"] }), "tags", "tags_add"),
+        (json!({ "relations": [] }), "relations", "relations_add"),
+    ] {
+        let raw = admin
+            .call_value(
+                "assets.update_metadata",
+                json!({
+                    "items": [{
+                        "asset_id": asset2.asset_id,
+                        "expected_metadata_revision": 4,
+                        "patch": patch
+                    }]
+                }),
+                None,
+            )
+            .expect("invalid patch field");
+        assert_eq!(raw["items"][0]["ok"], false);
+        assert_eq!(raw["items"][0]["error"]["details"]["field"], expected_field);
+        assert_eq!(
+            raw["items"][0]["error"]["details"]["reason"],
+            "field_not_writable"
+        );
+        let message = raw["items"][0]["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(hint),
+            "message for {expected_field} should mention {hint}: {message}"
+        );
+    }
 
     // Field policy: restrict notes to human sessions and enforce it.
     let policy = admin

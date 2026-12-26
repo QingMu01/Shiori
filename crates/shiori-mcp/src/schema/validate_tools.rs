@@ -90,7 +90,7 @@ pub(super) fn validate_get_previews(arguments: &Value) -> Result<(), ApiError> {
                 "invalid_value",
             ));
         }
-        for forbidden in ["sequence", "frame_key"] {
+        for forbidden in ["sequence", "frame_key", "frame_selector"] {
             if object.contains_key(forbidden) {
                 return Err(invalid(
                     format!("`{forbidden}` is not allowed with model"),
@@ -126,7 +126,7 @@ pub(super) fn validate_get_previews(arguments: &Value) -> Result<(), ApiError> {
                 "missing_field",
             ));
         }
-        for forbidden in ["sequence", "frame_key"] {
+        for forbidden in ["sequence", "frame_key", "frame_selector"] {
             if object.contains_key(forbidden) {
                 return Err(invalid(
                     format!("`{forbidden}` is not allowed with timed"),
@@ -257,6 +257,7 @@ pub(super) fn validate_manage_candidates(arguments: &Value) -> Result<(), ApiErr
             "kind",
             "sequence",
             "frame_key",
+            "frame_selector",
             "background",
             "columns",
         ],

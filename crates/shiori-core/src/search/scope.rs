@@ -157,6 +157,9 @@ pub(crate) fn validate_search_filters_for_access(
     if filters.series.is_some() {
         require_field("series")?;
     }
+    if filters.category.is_some() {
+        require_field("category")?;
+    }
     if let Some(ids) = &filters.collection_ids {
         if !scope.field_potentially_readable("collections") {
             return Err(field_out_of_scope("collections"));

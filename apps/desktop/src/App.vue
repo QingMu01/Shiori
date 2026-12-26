@@ -25,6 +25,7 @@ import {
   switchLibrary,
 } from "./stores/connection.ts";
 import { events, latestEventSeq, startEvents, stopEvents } from "./stores/events.ts";
+import { resetFacets } from "./stores/facets.ts";
 import {
   clearImportDrop,
   importDrop,
@@ -130,6 +131,7 @@ watch(
         clearImportDrop();
         resetAttention();
         resetCollections();
+        resetFacets();
       }
       return;
     }
@@ -137,6 +139,7 @@ watch(
     if (libraryId !== activeLibraryId) {
       activeLibraryId = libraryId;
       resetCollections();
+      resetFacets();
     }
     const epoch = connection.epoch;
     let fromSeq = connection.server?.server.event_seq;

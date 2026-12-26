@@ -26,6 +26,14 @@ fn format_inline_mapping(preview: &PreviewManifest) -> String {
         .join("; ")
 }
 
+fn append_inline_preview_counts(summary: &mut String, returned: Option<u32>, omitted: Option<u32>) {
+    if let (Some(returned), Some(omitted)) = (returned, omitted) {
+        summary.push_str(&format!(
+            "\ninline_preview: returned={returned} omitted={omitted}"
+        ));
+    }
+}
+
 fn format_card(index: usize, card: &SearchCard) -> String {
     let mut lines = Vec::new();
     lines.push(format!("Card {}", index + 1));
@@ -201,6 +209,11 @@ pub(super) fn search_assets(
         result.retrieval.coverage.visual_vector_indexed,
         result.retrieval.notes.join("; "),
     );
+    append_inline_preview_counts(
+        &mut summary,
+        result.inline_preview_returned,
+        result.inline_preview_omitted,
+    );
     if let Some(cursor) = &result.next_cursor {
         summary.push_str(&format!("\nnext_cursor: {cursor}"));
     }
@@ -350,6 +363,11 @@ pub(super) fn find_similar(
         result.retrieval.coverage.text_vector_indexed,
         result.retrieval.coverage.visual_vector_indexed,
         result.retrieval.notes.join("; "),
+    );
+    append_inline_preview_counts(
+        &mut summary,
+        result.inline_preview_returned,
+        result.inline_preview_omitted,
     );
     if let Some(cursor) = &result.next_cursor {
         summary.push_str(&format!("\nnext_cursor: {cursor}"));

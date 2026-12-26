@@ -21,6 +21,13 @@ pub const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_SOURCE_DIMENSION: u32 = 8192;
 /// Total decoded pixel limit from contract §2.1 (8192 × 8192 RGBA8).
 pub const MAX_SOURCE_PIXELS: u64 = 64 * 1024 * 1024;
+/// Multi-frame preview canvases may exceed source limits (matching
+/// `preview::processor` output budgets); cached preview PNGs are decoded with
+/// these bounds when building thumbnails.
+const MAX_PREVIEW_DECODE_DIMENSION: u32 = 32_768;
+// Covers both multi-frame (64M px) and single-frame (+512 KiB overhead) budgets.
+const MAX_PREVIEW_DECODE_PIXELS: u64 = 64 * 1024 * 1024 + 512 * 1024;
+const MAX_PREVIEW_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
@@ -193,11 +200,54 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<DecodedPixels, ApiError> {
     decode_png_reader(&mut reader, bytes.len() as u64)
 }
 
+/// Decodes an internally generated preview PNG (which may be a multi-frame
+/// canvas larger than source image limits) for thumbnail downsampling.
+pub fn decode_png_bytes_for_preview(bytes: &[u8]) -> Result<DecodedPixels, ApiError> {
+    if bytes.len() as u64 > MAX_PREVIEW_DECODE_BYTES {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "preview PNG exceeds thumbnail decode byte limit",
+        ));
+    }
+    let mut reader = Cursor::new(bytes);
+    decode_png_reader_bounded(
+        &mut reader,
+        bytes.len() as u64,
+        DecodeLimits {
+            max_bytes: MAX_PREVIEW_DECODE_BYTES,
+            max_dimension: MAX_PREVIEW_DECODE_DIMENSION,
+            max_pixels: MAX_PREVIEW_DECODE_PIXELS,
+        },
+    )
+}
+
+struct DecodeLimits {
+    max_bytes: u64,
+    max_dimension: u32,
+    max_pixels: u64,
+}
+
 fn decode_png_reader<R: Read + Seek>(
     reader: &mut R,
     size_bytes: u64,
 ) -> Result<DecodedPixels, ApiError> {
-    if size_bytes > MAX_SOURCE_BYTES {
+    decode_png_reader_bounded(
+        reader,
+        size_bytes,
+        DecodeLimits {
+            max_bytes: MAX_SOURCE_BYTES,
+            max_dimension: MAX_SOURCE_DIMENSION,
+            max_pixels: MAX_SOURCE_PIXELS,
+        },
+    )
+}
+
+fn decode_png_reader_bounded<R: Read + Seek>(
+    reader: &mut R,
+    size_bytes: u64,
+    limits: DecodeLimits,
+) -> Result<DecodedPixels, ApiError> {
+    if size_bytes > limits.max_bytes {
         return Err(file_too_large_error());
     }
     let mut signature = [0u8; 8];
@@ -241,26 +291,32 @@ fn decode_png_reader<R: Read + Seek>(
                 .with_detail("field", "source"),
         );
     }
-    if width > MAX_SOURCE_DIMENSION || height > MAX_SOURCE_DIMENSION {
+    if width > limits.max_dimension || height > limits.max_dimension {
         return Err(ApiError::new(
             ErrorCode::InvalidRequest,
-            "source image exceeds maximum dimension of 8192 pixels",
+            format!(
+                "source image exceeds maximum dimension of {} pixels",
+                limits.max_dimension
+            ),
         )
         .with_detail("reason", "dimension_limit_exceeded")
         .with_detail("field", "source")
-        .with_detail("max_dimension", MAX_SOURCE_DIMENSION)
+        .with_detail("max_dimension", limits.max_dimension)
         .with_detail("source_width", width)
         .with_detail("source_height", height));
     }
     let total_pixels = width as u64 * height as u64;
-    if total_pixels > MAX_SOURCE_PIXELS {
+    if total_pixels > limits.max_pixels {
         return Err(ApiError::new(
             ErrorCode::InvalidRequest,
-            format!("source image exceeds maximum pixel count of {MAX_SOURCE_PIXELS}"),
+            format!(
+                "source image exceeds maximum pixel count of {}",
+                limits.max_pixels
+            ),
         )
         .with_detail("reason", "pixel_limit_exceeded")
         .with_detail("field", "source")
-        .with_detail("max_pixels", MAX_SOURCE_PIXELS)
+        .with_detail("max_pixels", limits.max_pixels)
         .with_detail("source_width", width)
         .with_detail("source_height", height));
     }

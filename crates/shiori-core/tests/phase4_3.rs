@@ -1644,6 +1644,7 @@ fn access_rules_crud_generations_cursor_and_subject_isolation() {
         kind: PreviewKind::Frame,
         sequence: None,
         frame_key: None,
+        frame_selector: None,
         background: None,
         columns: None,
     }));
@@ -2538,6 +2539,7 @@ fn access_previews_events_jobs_deliveries_and_export_publish_recheck() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("f00".to_string()),
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -2550,6 +2552,7 @@ fn access_previews_events_jobs_deliveries_and_export_publish_recheck() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("f00".to_string()),
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -2557,15 +2560,18 @@ fn access_previews_events_jobs_deliveries_and_export_publish_recheck() {
     ws.admin
         .previews_read(&PreviewReadParams {
             preview_id: preview_b.preview_id.clone(),
+            max_size: None,
         })
         .expect("cache b preview");
     let hidden_preview = expect_api_error(bob.previews_read(&PreviewReadParams {
         preview_id: preview_b.preview_id.clone(),
+        max_size: None,
     }));
     assert_eq!(hidden_preview.code, ErrorCode::NotFound);
     let visible_preview = bob
         .previews_read(&PreviewReadParams {
             preview_id: preview_a.preview_id.clone(),
+            max_size: None,
         })
         .expect("bob preview a");
     assert_eq!(visible_preview.preview.asset_id, a);
@@ -2946,6 +2952,7 @@ fn access_candidates_similar_and_coverage_filtering() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("f00".to_string()),
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -2957,6 +2964,7 @@ fn access_candidates_similar_and_coverage_filtering() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("f00".to_string()),
+            frame_selector: None,
             background: None,
             columns: None,
         }));
@@ -5122,6 +5130,7 @@ fn access_scope_is_independent_of_tags_and_collections_and_hides_purged_candidat
         kind: PreviewKind::Frame,
         sequence: None,
         frame_key: Some("f00".to_string()),
+        frame_selector: None,
         background: None,
         columns: None,
     }));

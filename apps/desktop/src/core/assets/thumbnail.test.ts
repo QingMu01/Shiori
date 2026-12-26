@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { previewContentCrop } from "./thumbnail.ts";
+import { previewContentCrop, thumbnailLoadMode } from "./thumbnail.ts";
 import type { PreviewFrame, PreviewManifest } from "../types/index.ts";
 
 function frame(index: number, x: number, y: number, width = 64, height = 64): PreviewFrame {
@@ -72,6 +72,18 @@ test("partial last row crops trailing empty columns only when no frame uses them
     width: 280,
     height: 168,
   });
+});
+
+test("thumbnail load mode keeps inline immediate and gates lazy refs on viewport", () => {
+  const base = { hasInline: false, hasPreview: true, lazy: true, observerAvailable: true, activated: false };
+  assert.equal(thumbnailLoadMode({ ...base, hasInline: true }), "inline");
+  assert.equal(thumbnailLoadMode({ ...base, hasPreview: false }), "idle");
+  assert.equal(thumbnailLoadMode(base), "observe");
+  assert.equal(thumbnailLoadMode({ ...base, activated: true }), "load");
+  // Non-lazy callers (e.g. detail views) keep loading immediately.
+  assert.equal(thumbnailLoadMode({ ...base, lazy: false }), "load");
+  // Without IntersectionObserver, lazy thumbnails also fall back to immediate loads.
+  assert.equal(thumbnailLoadMode({ ...base, observerAvailable: false }), "load");
 });
 
 test("manifests without usable frame rectangles are not cropped", () => {

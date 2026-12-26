@@ -35,13 +35,13 @@ pub(crate) use self::query::{capability_for_stored, formats, inspect, read_unit,
 pub(crate) use self::registry::{asset_class_for_file_ref, asset_class_for_format_id};
 pub use self::registry::{asset_class_registry, format_descriptor, format_registry};
 pub(crate) use self::search_doc::{
-    ContentDocEntry, ModelSearchFacts, content_doc_json, load_model_search_facts,
-    parse_content_doc_json, repair_missing_content, repair_missing_content_for_read,
-    search_format_identity,
+    ContentDocEntry, ModelSearchFacts, content_doc_json, content_doc_json_from_units,
+    model_search_facts_from_profile, parse_content_doc_json, repair_missing_content,
+    repair_missing_content_for_read, search_format_identity_from_profile,
 };
 pub(crate) use self::store::{
-    TimedUnitInput, delete_content_for_asset_except, insert_parsed_content_tx, load_profile_view,
-    load_units_visible,
+    TimedUnitInput, delete_content_for_asset_except, insert_parsed_content_tx,
+    load_active_profile_views, load_active_units, load_profile_view, load_units_visible,
 };
 
 pub(crate) mod atlas;

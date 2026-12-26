@@ -449,6 +449,9 @@ fn format_collections_update_text(result: &CollectionsUpdateResult) -> String {
                 operation.collection_id.as_deref().unwrap_or("-"),
                 collection_status_str(operation.status)
             );
+            if let Some(name) = operation.name.as_deref() {
+                line.push_str(&format!(" name={name}"));
+            }
             if matches!(
                 operation.op,
                 CollectionOperationKind::AddMembers | CollectionOperationKind::RemoveMembers

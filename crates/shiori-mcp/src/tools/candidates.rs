@@ -286,6 +286,7 @@ pub(super) fn manage_candidates(
                 "kind",
                 "sequence",
                 "frame_key",
+                "frame_selector",
                 "background",
                 "columns",
             ] {

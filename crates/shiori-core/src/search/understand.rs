@@ -115,20 +115,30 @@ fn extract_terms(residual: &str, groups: &[AliasGroup]) -> (Vec<String>, Vec<Ali
         }
         if has_cjk(&token) {
             let chars: Vec<char> = token.chars().flat_map(|ch| ch.to_lowercase()).collect();
-            let token_is_single_char = chars.len() == 1;
             let mut i = 0;
             let mut unknown = String::new();
-            let flush = |unknown: &mut String, terms: &mut Vec<String>| {
+            let mut unknown_left_clean = true;
+            let mut unknown_left_stopword = false;
+            let flush = |unknown: &mut String,
+                         left_clean: bool,
+                         left_stopword: bool,
+                         right_clean: bool,
+                         terms: &mut Vec<String>| {
                 let value = unknown.trim().to_string();
                 unknown.clear();
                 if value.is_empty() || is_stopword(&value) {
                     return;
                 }
-                // A single CJK character is kept when the query token itself is
-                // a standalone character (e.g. color words "红"/"灰"); leftover
-                // single characters inside a longer segmented token (e.g. "色"
-                // after matching "灰白") remain noise.
-                if has_cjk(&value) && value.chars().count() < 2 && !token_is_single_char {
+                // A single CJK character is kept when it is a standalone token
+                // or a new fragment cut by a stopword (e.g. "拖尾与风" keeps
+                // "风", "红色的光" keeps "光", "红与灰" keeps "红" and "灰");
+                // leftover single characters adjacent to an alias match remain
+                // noise (e.g. "色" after matching "灰白").
+                if has_cjk(&value)
+                    && value.chars().count() < 2
+                    && !left_stopword
+                    && !(left_clean && right_clean)
+                {
                     return;
                 }
                 push_term(terms, &value);
@@ -145,7 +155,13 @@ fn extract_terms(residual: &str, groups: &[AliasGroup]) -> (Vec<String>, Vec<Ali
                     }
                 }
                 if let Some((len, canonical, form_text)) = matched {
-                    flush(&mut unknown, &mut terms);
+                    flush(
+                        &mut unknown,
+                        unknown_left_clean,
+                        unknown_left_stopword,
+                        false,
+                        &mut terms,
+                    );
                     push_term(&mut terms, &canonical);
                     if !alias_matches.iter().any(|existing: &AliasMatch| {
                         existing.canonical == canonical && existing.matched == form_text
@@ -156,6 +172,8 @@ fn extract_terms(residual: &str, groups: &[AliasGroup]) -> (Vec<String>, Vec<Ali
                         });
                     }
                     i += len;
+                    unknown_left_clean = false;
+                    unknown_left_stopword = false;
                     continue;
                 }
                 let mut stop_len = 0;
@@ -169,14 +187,28 @@ fn extract_terms(residual: &str, groups: &[AliasGroup]) -> (Vec<String>, Vec<Ali
                     }
                 }
                 if stop_len > 0 {
-                    flush(&mut unknown, &mut terms);
+                    flush(
+                        &mut unknown,
+                        unknown_left_clean,
+                        unknown_left_stopword,
+                        true,
+                        &mut terms,
+                    );
                     i += stop_len;
+                    unknown_left_clean = true;
+                    unknown_left_stopword = true;
                     continue;
                 }
                 unknown.push(chars[i]);
                 i += 1;
             }
-            flush(&mut unknown, &mut terms);
+            flush(
+                &mut unknown,
+                unknown_left_clean,
+                unknown_left_stopword,
+                true,
+                &mut terms,
+            );
         } else {
             let cleaned = token.trim().to_lowercase();
             if !cleaned.is_empty() && !is_stopword(&cleaned) {
@@ -473,6 +505,7 @@ fn merge_filters(explicit: SearchFilters, parsed: SearchFilters) -> SearchFilter
         tags: explicit.tags.or(parsed.tags),
         collection_ids: explicit.collection_ids.or(parsed.collection_ids),
         series: explicit.series.or(parsed.series),
+        category: explicit.category.or(parsed.category),
         rights_status: explicit.rights_status.or(parsed.rights_status),
         rights_review_status: explicit
             .rights_review_status

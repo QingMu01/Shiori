@@ -553,6 +553,7 @@ fn explicit_atlas_geometry_preview_and_validation() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("f01".to_string()),
+            frame_selector: None,
             background: Some(PreviewBackground::Light),
             columns: None,
         })
@@ -617,6 +618,7 @@ fn explicit_atlas_geometry_preview_and_validation() {
     let read = admin
         .previews_read(&PreviewReadParams {
             preview_id: manifest.preview_id.clone(),
+            max_size: None,
         })
         .expect("read explicit preview");
     let png_bytes = base64::engine::general_purpose::STANDARD
@@ -650,6 +652,7 @@ fn explicit_atlas_geometry_preview_and_validation() {
             kind: PreviewKind::SlotOverlay,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: None,
             columns: None,
         })
@@ -1446,6 +1449,7 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -1475,6 +1479,7 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
     let seq_read = admin
         .previews_read(&PreviewReadParams {
             preview_id: seq_manifest.preview_id.clone(),
+            max_size: None,
         })
         .expect("read sequence filmstrip");
     let seq_png = base64::engine::general_purpose::STANDARD
@@ -1525,6 +1530,7 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -1571,6 +1577,7 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
             kind: PreviewKind::Frame,
             sequence: None,
             frame_key: Some("p2".to_string()),
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -1582,6 +1589,7 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
     let atlas_read = admin
         .previews_read(&PreviewReadParams {
             preview_id: atlas_frame_preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("read attachment frame");
     let atlas_png = base64::engine::general_purpose::STANDARD
@@ -1748,6 +1756,7 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -1896,6 +1905,7 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -2040,6 +2050,7 @@ fn hold_duplicate_empty_frame_playback_and_search_semantics() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -2113,6 +2124,7 @@ fn hold_duplicate_empty_frame_playback_and_search_semantics() {
     let read = admin
         .previews_read(&PreviewReadParams {
             preview_id: manifest.preview_id.clone(),
+            max_size: None,
         })
         .expect("read hold filmstrip");
     let png = base64::engine::general_purpose::STANDARD
@@ -2973,6 +2985,7 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -3022,6 +3035,7 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -3031,6 +3045,7 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
     let preview_read = admin
         .previews_read(&PreviewReadParams {
             preview_id: preview.preview_id.clone(),
+            max_size: None,
         })
         .expect("read multi filmstrip");
     let png = base64::engine::general_purpose::STANDARD
@@ -3178,6 +3193,7 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -3341,6 +3357,7 @@ fn same_frame_map_sequences_reverse_and_interleaved_are_independent() {
             kind: PreviewKind::Filmstrip,
             sequence: None,
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -3375,6 +3392,7 @@ fn same_frame_map_sequences_reverse_and_interleaved_are_independent() {
             kind: PreviewKind::Filmstrip,
             sequence: Some("default".to_string()),
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -3392,6 +3410,7 @@ fn same_frame_map_sequences_reverse_and_interleaved_are_independent() {
             kind: PreviewKind::Filmstrip,
             sequence: Some("reverse".to_string()),
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -3443,6 +3462,7 @@ fn same_frame_map_sequences_reverse_and_interleaved_are_independent() {
             kind: PreviewKind::Filmstrip,
             sequence: Some("reverse".to_string()),
             frame_key: None,
+            frame_selector: None,
             background: Some(PreviewBackground::Dark),
             columns: None,
         })
@@ -3452,11 +3472,13 @@ fn same_frame_map_sequences_reverse_and_interleaved_are_independent() {
     let default_read = admin
         .previews_read(&PreviewReadParams {
             preview_id: default_filmstrip.preview_id.clone(),
+            max_size: None,
         })
         .expect("read default filmstrip");
     let reverse_read = admin
         .previews_read(&PreviewReadParams {
             preview_id: reverse_filmstrip.preview_id.clone(),
+            max_size: None,
         })
         .expect("read reverse filmstrip");
     assert_eq!(default_read.preview.sequence.as_deref(), Some("default"));
@@ -3481,6 +3503,7 @@ fn same_frame_map_sequences_reverse_and_interleaved_are_independent() {
                     background: Some(PreviewBackground::Dark),
                     inline: Some(true),
                     columns: None,
+                    max_size: None,
                 }),
                 result_level: Some(shiori_api::SearchResultLevel::Frame),
             })

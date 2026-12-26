@@ -90,6 +90,10 @@ pub struct SearchFilters {
     /// Exact match on the trimmed authoritative `series`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series: Option<String>,
+    /// Exact match on the trimmed authoritative `category`. Missing or blank
+    /// categories never match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     /// Derived rights status (`valid`, `expired` or `unknown`, derived from
     /// the known `valid_until` fact). Unknown facts never match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +123,10 @@ pub struct SearchPreviewRequest {
     pub inline: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub columns: Option<u32>,
+    /// Optional longest-side cap for returned preview PNG bytes (inline
+    /// previews and `PreviewRef.max_size`). Manifests stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -510,6 +518,15 @@ pub struct SearchResult {
     pub truncated: bool,
     #[serde(default)]
     pub truncation_reasons: Vec<String>,
+    /// Number of cards that actually carry an `inline_preview` payload.
+    /// Present only when `preview.inline = true` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_preview_returned: Option<u32>,
+    /// Number of cards whose inline preview was omitted (unavailable, not
+    /// ready or over the inline budget). Present only when
+    /// `preview.inline = true` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_preview_omitted: Option<u32>,
     #[serde(default)]
     pub suggestions: Vec<String>,
 }
@@ -612,6 +629,15 @@ pub struct FindSimilarResult {
     pub truncated: bool,
     #[serde(default)]
     pub truncation_reasons: Vec<String>,
+    /// Number of cards that actually carry an `inline_preview` payload.
+    /// Present only when `preview.inline = true` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_preview_returned: Option<u32>,
+    /// Number of cards whose inline preview was omitted (unavailable, not
+    /// ready or over the inline budget). Present only when
+    /// `preview.inline = true` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_preview_omitted: Option<u32>,
     #[serde(default)]
     pub suggestions: Vec<String>,
 }

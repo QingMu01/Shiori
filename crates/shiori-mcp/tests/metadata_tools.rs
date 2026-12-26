@@ -435,6 +435,235 @@ fn write_tool_schema_validation_and_revoked_precedence() {
     fixture.stop();
 }
 
+fn assert_property_descriptions(schema: &Value, path: &str) {
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (key, child) in properties {
+            let child_path = format!("{path}.{key}");
+            let description = child
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{child_path} missing description: {child}"));
+            assert!(
+                !description.trim().is_empty(),
+                "{child_path} has empty description"
+            );
+            assert_property_descriptions(child, &child_path);
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        assert_property_descriptions(items, &format!("{path}[]"));
+    }
+}
+
+#[test]
+fn tool_schemas_document_properties_and_metadata_patch_misuse_reaches_core() {
+    let mut fixture = Fixture::setup();
+    let session = issue_session(
+        &mut fixture.admin,
+        "schema-descriptions",
+        CapabilityTier::FullContentWrite,
+    );
+    let mut client = McpClient::start(&fixture.runtime, &session.token);
+    client.initialize_and_notify();
+    let listed = client.request("tools/list", json!({}));
+    assert!(listed["error"].is_null(), "tools/list failed: {listed}");
+    let tools = listed["result"]["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 21);
+    let by_name = |name: &str| -> &Value {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == json!(name))
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    };
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        assert_property_descriptions(&tool["inputSchema"], name);
+    }
+
+    let update = by_name("update_metadata");
+    let update_props = update["inputSchema"]["properties"]
+        .as_object()
+        .expect("update_metadata properties");
+    for key in [
+        "dry_run",
+        "atomic",
+        "approval_id",
+        "candidate_set_id",
+        "idempotency_key",
+        "items",
+    ] {
+        assert!(
+            update_props[key]["description"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty()),
+            "update_metadata.{key} needs a description"
+        );
+    }
+    let item_props = update_props["items"]["items"]["properties"]
+        .as_object()
+        .expect("update_metadata item properties");
+    for key in [
+        "index",
+        "asset_id",
+        "expected_metadata_revision",
+        "expected_version",
+        "mode",
+        "patch",
+        "revert_to",
+        "fields",
+    ] {
+        assert!(
+            item_props[key]["description"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty()),
+            "update_metadata item.{key} needs a description"
+        );
+    }
+    let patch = &item_props["patch"];
+    // Patch stays an unconstrained object so Core keeps returning per-item errors.
+    assert_eq!(patch["type"], json!("object"));
+    assert!(patch.get("additionalProperties").is_none());
+    assert!(patch.get("required").is_none());
+    assert!(patch.get("properties").is_none());
+    let patch_description = patch["description"].as_str().expect("patch description");
+    for needle in [
+        "title",
+        "summary",
+        "description",
+        "category",
+        "series",
+        "notes",
+        "applicable_scenes",
+        "avoid_scenes",
+        "tags_add",
+        "tags_remove",
+        "relations_add",
+        "relations_remove",
+        "variant_of",
+        "alternative_to",
+        "references",
+        "collections",
+        "update_collections",
+    ] {
+        assert!(
+            patch_description.contains(needle),
+            "patch description missing {needle}: {patch_description}"
+        );
+    }
+    assert!(
+        patch_description.contains("tags and relations can only be changed through")
+            || patch_description.contains("Tags and relations can ONLY be changed through"),
+        "patch description must explain tag/relation deltas: {patch_description}"
+    );
+    assert!(
+        update_props["candidate_set_id"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("candidate"),
+        "candidate_set_id description should explain candidate mode"
+    );
+    assert!(
+        item_props["fields"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("revert_to"),
+        "fields description should mention revert_to"
+    );
+
+    // Core tools carry key descriptions for the most misused parameters.
+    let search = by_name("search_assets");
+    let search_props = &search["inputSchema"]["properties"];
+    assert!(
+        search_props["filters"]["properties"]["tags"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("all listed tags")
+    );
+    assert!(
+        search_props["filters"]["properties"]["missing_fields"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("absent")
+    );
+    assert!(
+        search_props["preview"]["properties"]["inline"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("inline")
+    );
+    assert!(
+        by_name("get_previews")["inputSchema"]["properties"]["kind"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("model")
+    );
+    assert!(
+        by_name("export_assets")["inputSchema"]["properties"]["spec"]["properties"]["mode"]
+            ["description"]
+            .as_str()
+            .unwrap()
+            .contains("timed_frames")
+    );
+    assert!(
+        by_name("update_collections")["inputSchema"]["properties"]["operations"]["items"]
+            ["properties"]["op"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("create")
+    );
+    assert!(
+        by_name("inspect_content")["inputSchema"]["properties"]["action"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("audition")
+    );
+    assert!(
+        by_name("find_similar")["inputSchema"]["properties"]["reference"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("candidate")
+    );
+
+    // Misused patch keys remain per-item Core errors with actionable messages.
+    for (field, patch, hint) in [
+        ("tags", json!({ "tags": ["甲"] }), "tags_add"),
+        ("relations", json!({ "relations": [] }), "relations_add"),
+        (
+            "collections",
+            json!({ "collections": [] }),
+            "collections.update",
+        ),
+        (
+            "sha256",
+            json!({ "sha256": "abc" }),
+            "unknown field `sha256`",
+        ),
+    ] {
+        let response = client.tools_call(
+            "update_metadata",
+            json!({
+                "items": [{
+                    "asset_id": fixture.a.asset_id,
+                    "expected_metadata_revision": 1,
+                    "patch": patch
+                }]
+            }),
+        );
+        let result = tool_ok(&response);
+        let error = &result["structuredContent"]["items"][0]["error"];
+        assert_eq!(error["code"], json!("invalid_request"), "{field}: {error}");
+        assert_eq!(error["details"]["field"], json!(field));
+        assert_eq!(error["details"]["reason"], json!("field_not_writable"));
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains(hint),
+            "message for {field} should mention {hint}: {message}"
+        );
+    }
+    drop(client);
+    fixture.stop();
+}
+
 #[test]
 fn update_metadata_merge_fill_missing_revert_dry_run_and_atomic() {
     let mut fixture = Fixture::setup();

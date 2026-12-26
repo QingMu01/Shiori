@@ -32,19 +32,32 @@ pub fn spawn(state: Arc<CoreState>) -> std::io::Result<JoinHandle<()>> {
         .spawn(move || run_loop(state))
 }
 
+const IDLE_SLEEP: Duration = Duration::from_millis(100);
+const PURGE_INTERVAL: Duration = Duration::from_secs(1);
+const GC_INTERVAL: Duration = Duration::from_secs(5);
+const VERSION_STATS_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+const PREVIEW_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+const MEDIA_REPAIR_INTERVAL: Duration = Duration::from_secs(2);
+// Comparing every stored document against authoritative metadata, aliases,
+// semantic evidence and content units is expensive; the lightweight count
+// check still runs each pass.
+const SEARCH_DRIFT_SCAN_INTERVAL: Duration = Duration::from_secs(10);
+
 fn run_loop(state: Arc<CoreState>) {
     recover_interrupted(&state);
-    let mut last_purge = Instant::now() - Duration::from_secs(10);
-    let mut last_gc = Instant::now() - Duration::from_secs(10);
-    let mut last_preview_reconcile = Instant::now() - Duration::from_secs(10);
-    let mut last_media_repair = Instant::now() - Duration::from_secs(10);
+    let mut last_purge = Instant::now() - PURGE_INTERVAL;
+    let mut last_gc = Instant::now() - GC_INTERVAL;
+    let mut last_version_stats = Instant::now() - VERSION_STATS_RECONCILE_INTERVAL;
+    let mut last_preview_reconcile = Instant::now() - PREVIEW_RECONCILE_INTERVAL;
+    let mut last_media_repair = Instant::now() - MEDIA_REPAIR_INTERVAL;
+    let mut last_search_drift: Option<Instant> = None;
     loop {
         if state.shutdown.is_requested() {
             break;
         }
         let mut did_work = false;
 
-        if last_purge.elapsed() >= Duration::from_secs(1) {
+        if last_purge.elapsed() >= PURGE_INTERVAL {
             last_purge = Instant::now();
             let mut purged = 0usize;
             match crate::library::maintenance::purge_expired(&state) {
@@ -54,7 +67,7 @@ fn run_loop(state: Arc<CoreState>) {
             if purged > 0 {
                 did_work = true;
             }
-            if purged > 0 || last_gc.elapsed() >= Duration::from_secs(5) {
+            if purged > 0 || last_gc.elapsed() >= GC_INTERVAL {
                 last_gc = Instant::now();
                 match crate::library::maintenance::automatic_gc(&state, 0) {
                     Ok(outcome)
@@ -76,12 +89,15 @@ fn run_loop(state: Arc<CoreState>) {
             Err(error) => log_worker_error("job", &error),
         }
 
-        match crate::jobs::derived::reconcile_version_stats(&state) {
-            Ok(true) => did_work = true,
-            Ok(false) => {}
-            Err(error) => log_worker_error("derived_reconcile", &error),
+        if last_version_stats.elapsed() >= VERSION_STATS_RECONCILE_INTERVAL {
+            last_version_stats = Instant::now();
+            match crate::jobs::derived::reconcile_version_stats(&state) {
+                Ok(true) => did_work = true,
+                Ok(false) => {}
+                Err(error) => log_worker_error("derived_reconcile", &error),
+            }
         }
-        if last_media_repair.elapsed() >= Duration::from_secs(1) {
+        if last_media_repair.elapsed() >= MEDIA_REPAIR_INTERVAL {
             last_media_repair = Instant::now();
             match crate::timed::media_index::repair_missing_media_index(&state) {
                 Ok(count) if count > 0 => did_work = true,
@@ -89,7 +105,7 @@ fn run_loop(state: Arc<CoreState>) {
                 Err(error) => log_worker_error("media_index_repair", &error),
             }
         }
-        if last_preview_reconcile.elapsed() >= Duration::from_millis(200) {
+        if last_preview_reconcile.elapsed() >= PREVIEW_RECONCILE_INTERVAL {
             last_preview_reconcile = Instant::now();
             match crate::jobs::derived::reconcile_previews(&state) {
                 Ok(true) => did_work = true,
@@ -103,13 +119,23 @@ fn run_loop(state: Arc<CoreState>) {
             Ok(false) => {}
             Err(error) => log_worker_error("derived", error),
         }
-        match crate::search::reconcile_search_index(&state) {
+        let drift_due = match last_search_drift {
+            None => true,
+            Some(last) => last.elapsed() >= SEARCH_DRIFT_SCAN_INTERVAL,
+        };
+        let search_outcome = if drift_due {
+            last_search_drift = Some(Instant::now());
+            crate::search::reconcile_search_index_full(&state)
+        } else {
+            crate::search::reconcile_search_index(&state)
+        };
+        match search_outcome {
             Ok(true) => did_work = true,
             Ok(false) => {}
             Err(error) => log_worker_error("search_index", &error),
         }
 
-        if !did_work && !sleep_interruptible(Duration::from_millis(20), &state.shutdown) {
+        if !did_work && !sleep_interruptible(IDLE_SLEEP, &state.shutdown) {
             break;
         }
     }

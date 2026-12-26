@@ -18,6 +18,9 @@ pub(crate) enum PreviewCommands {
         sequence: Option<String>,
         #[arg(long)]
         frame_key: Option<String>,
+        /// Frame selection when --frame-key is omitted (representative)
+        #[arg(long, value_name = "representative")]
+        frame_selector: Option<String>,
         #[arg(long, value_name = "checkerboard|light|dark")]
         background: Option<String>,
         #[arg(long)]

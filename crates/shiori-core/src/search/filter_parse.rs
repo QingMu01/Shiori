@@ -131,6 +131,7 @@ pub(crate) fn parse_filters(raw: &Value) -> Result<SearchFilters, ApiError> {
                 | "tags"
                 | "collection_ids"
                 | "series"
+                | "category"
                 | "rights_status"
                 | "rights_review_status"
                 | "rights_license_scope"
@@ -313,6 +314,16 @@ pub(crate) fn parse_filters(raw: &Value) -> Result<SearchFilters, ApiError> {
             return Err(invalid("series must be a string", "series", "invalid_type"));
         };
         filters.series = Some(text.to_string());
+    }
+    if let Some(value) = object.get("category") {
+        let Some(text) = value.as_str() else {
+            return Err(invalid(
+                "category must be a string",
+                "category",
+                "invalid_type",
+            ));
+        };
+        filters.category = Some(text.to_string());
     }
     if let Some(value) = object.get("rights_status") {
         let Some(text) = value.as_str() else {

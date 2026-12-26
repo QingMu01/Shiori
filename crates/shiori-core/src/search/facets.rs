@@ -16,7 +16,7 @@ use super::lexical::normalize_text;
 use super::scope::{
     apply_access_to_snapshot, field_out_of_scope, validate_search_filters_for_access,
 };
-use super::snapshot::{AliasGroup, Candidate, load_snapshot};
+use super::snapshot::{AliasGroup, Candidate, load_snapshot_for_facets};
 use crate::access::AccessScope;
 use crate::assets;
 use crate::process::state::CoreState;
@@ -42,6 +42,7 @@ const FACET_FIELD_NAMES: &[&str] = &[
     "loop",
     "tags",
     "series",
+    "category",
     "collection",
     "completeness",
     "rights_status",
@@ -157,6 +158,7 @@ fn facet_value_type(name: &str) -> FacetValueType {
         | "model_family"
         | "frame_structure_mode"
         | "series"
+        | "category"
         | "collection"
         | "rights_status"
         | "rights_review_status" => FacetValueType::Enum,
@@ -210,6 +212,19 @@ pub(super) fn facets_inner(
 ) -> Result<Value, ApiError> {
     let parsed = parse_facets_params(values)?;
     let now = now_epoch();
+    // Reject revoked sessions and unreadable filters before doing any read-path
+    // content repair so unauthorized requests cannot trigger parsing work.
+    {
+        let conn = state.db.lock();
+        crate::process::dispatch::recheck_session(
+            &conn,
+            state.library_id(),
+            auth.session().map(|session| session.session_id.as_str()),
+        )?;
+        let scope = AccessScope::load(&conn, auth)?;
+        validate_search_filters_for_access(&conn, &scope, &parsed.filters)?;
+    }
+    crate::content::repair_missing_content_for_read(state)?;
     let (snapshot, scope, collection_names) = {
         let conn = state.db.lock();
         crate::process::dispatch::recheck_session(
@@ -219,17 +234,7 @@ pub(super) fn facets_inner(
         )?;
         let scope = AccessScope::load(&conn, auth)?;
         validate_search_filters_for_access(&conn, &scope, &parsed.filters)?;
-        drop(conn);
-        crate::content::repair_missing_content_for_read(state)?;
-        let conn = state.db.lock();
-        crate::process::dispatch::recheck_session(
-            &conn,
-            state.library_id(),
-            auth.session().map(|session| session.session_id.as_str()),
-        )?;
-        let scope = AccessScope::load(&conn, auth)?;
-        validate_search_filters_for_access(&conn, &scope, &parsed.filters)?;
-        let mut snapshot = load_snapshot(&conn)?;
+        let mut snapshot = load_snapshot_for_facets(&conn)?;
         apply_access_to_snapshot(&conn, &mut snapshot, &scope)?;
         let mut statement = crate::storage::db::map_db(
             "facet collections prepare",
@@ -251,6 +256,7 @@ pub(super) fn facets_inner(
             let required = match name.as_str() {
                 "tags" => Some("tags"),
                 "series" => Some("series"),
+                "category" => Some("category"),
                 "collection" => Some("collections"),
                 "rights_status" => Some("valid_until"),
                 "rights_review_status" => Some("review_status"),
@@ -314,6 +320,7 @@ pub(super) fn facets_inner(
         let required_field = match name.as_str() {
             "tags" => Some("tags"),
             "series" => Some("series"),
+            "category" => Some("category"),
             "collection" => Some("collections"),
             "rights_status" => Some("valid_until"),
             "rights_review_status" => Some("review_status"),
@@ -473,6 +480,23 @@ pub(super) fn facets_inner(
                         .map(str::trim)
                         .filter(|value| !value.is_empty());
                     match series {
+                        Some(value) => {
+                            *counts.entry(value.to_string()).or_insert(0) += 1;
+                        }
+                        None => unknown_count += 1,
+                    }
+                }
+                "category" => {
+                    if !field_ok(candidate, "category") {
+                        continue;
+                    }
+                    let category = candidate
+                        .metadata
+                        .category
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    match category {
                         Some(value) => {
                             *counts.entry(value.to_string()).or_insert(0) += 1;
                         }
