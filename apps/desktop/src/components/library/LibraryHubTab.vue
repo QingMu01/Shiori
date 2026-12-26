@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 
-import Badge from "../Badge.vue";
-import EmptyState from "../EmptyState.vue";
-import ErrorNotice from "../ErrorNotice.vue";
+import Badge from "../ui/Badge.vue";
+import EmptyState from "../ui/EmptyState.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
 import { formatTime, shortId } from "../../core/format.ts";
 import {
   hubCoverageSummary,
@@ -14,7 +14,7 @@ import {
   searchHub,
   type HubSearchResult,
   type HubStatusResult,
-} from "../../core/hub.ts";
+} from "../../core/shell/hub.ts";
 import { makeError, normalizeError } from "../../core/transport.ts";
 import type { ApiError } from "../../core/types/index.ts";
 

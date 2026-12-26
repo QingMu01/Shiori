@@ -1,22 +1,22 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
 
-import Badge from "../components/Badge.vue";
-import ConfirmDialog from "../components/ConfirmDialog.vue";
-import EmptyState from "../components/EmptyState.vue";
-import ErrorNotice from "../components/ErrorNotice.vue";
-import JsonDetails from "../components/JsonDetails.vue";
+import Badge from "../components/ui/Badge.vue";
+import ConfirmDialog from "../components/ui/ConfirmDialog.vue";
+import EmptyState from "../components/ui/EmptyState.vue";
+import ErrorNotice from "../components/ui/ErrorNotice.vue";
+import JsonDetails from "../components/ui/JsonDetails.vue";
 import AgentConnectDialog from "../components/agents/AgentConnectDialog.vue";
 import ManualSessionIssue from "../components/agents/ManualSessionIssue.vue";
 import { useLoader } from "../composables/useLoader.ts";
 import { api } from "../core/api.ts";
-import { mcpHttpStop } from "../core/desktop.ts";
+import { mcpHttpStop } from "../core/shell/desktop.ts";
 import {
   createProfileForPrincipal,
   groupAgentSessions,
   type AgentGroupStatus,
   type AgentSessionGroup,
-} from "../core/agents.ts";
+} from "../core/agents/agents.ts";
 import { formatBytes, formatTime, shortId } from "../core/format.ts";
 import {
   AGENT_GROUP_STATUS_LABELS,
@@ -26,7 +26,7 @@ import {
   TIER_LABELS,
   label,
 } from "../core/labels.ts";
-import { MCP_CLIENT_PRESETS, findMcpClientPreset } from "../core/mcpConfig.ts";
+import { MCP_CLIENT_PRESETS, findMcpClientPreset } from "../core/agents/mcpConfig.ts";
 import { newIdempotencyKey, normalizeError } from "../core/transport.ts";
 import type {
   AgentProfile,

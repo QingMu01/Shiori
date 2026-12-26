@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
 
-import ErrorNotice from "../../components/ErrorNotice.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
 import { api } from "../../core/api.ts";
 import {
   approvalPolicyDirty,
   approvalPolicyFormFrom,
   buildApprovalPolicyPatch,
   type ApprovalPolicyForm,
-} from "../../core/approval.ts";
+} from "../../core/approval/approval.ts";
 import { formatTime } from "../../core/format.ts";
 import { makeError, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
 import type { ApiError, ApprovalPolicy } from "../../core/types/index.ts";

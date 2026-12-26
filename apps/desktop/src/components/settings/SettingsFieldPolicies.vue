@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 
-import Badge from "../../components/Badge.vue";
-import ErrorNotice from "../../components/ErrorNotice.vue";
+import Badge from "../ui/Badge.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
 import { api } from "../../core/api.ts";
 import { formatTime } from "../../core/format.ts";
 import { FIELD_LABELS, FIELD_POLICY_MODE_LABELS, SOURCE_KIND_LABELS, label } from "../../core/labels.ts";

@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { ref } from "vue";
 
-import Badge from "../../components/Badge.vue";
-import ConfirmDialog from "../../components/ConfirmDialog.vue";
-import ErrorNotice from "../../components/ErrorNotice.vue";
-import JsonDetails from "../../components/JsonDetails.vue";
-import PathField from "../../components/PathField.vue";
+import Badge from "../ui/Badge.vue";
+import ConfirmDialog from "../ui/ConfirmDialog.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
+import JsonDetails from "../ui/JsonDetails.vue";
+import PathField from "../ui/PathField.vue";
 import { api } from "../../core/api.ts";
 import { formatBytes, formatTime, shortId } from "../../core/format.ts";
 import { BACKUP_ISSUE_LABELS, label } from "../../core/labels.ts";

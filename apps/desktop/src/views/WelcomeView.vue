@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 
-import ErrorNotice from "../components/ErrorNotice.vue";
-import PathField from "../components/PathField.vue";
+import ErrorNotice from "../components/ui/ErrorNotice.vue";
+import PathField from "../components/ui/PathField.vue";
 import {
   desktopInfo as fetchDesktopInfo,
   isDesktopAvailable,
   pickDirectory,
-} from "../core/desktop.ts";
+} from "../core/shell/desktop.ts";
 import { formatTime } from "../core/format.ts";
 import { normalizeError } from "../core/transport.ts";
 import type { ApiError, DesktopInfo, RecentLibrary } from "../core/types/index.ts";

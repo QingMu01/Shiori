@@ -1,17 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onDeactivated, ref, watch } from "vue";
 
-import Badge from "../Badge.vue";
-import DraftPreviewPanel from "../DraftPreviewPanel.vue";
-import PlaybackStage from "../PlaybackStage.vue";
+import Badge from "../ui/Badge.vue";
+import DraftPreviewPanel from "./DraftPreviewPanel.vue";
+import PlaybackStage from "../ui/PlaybackStage.vue";
 import { formatBytes, formatDuration } from "../../core/format.ts";
 import {
   playbackCursorAt,
   playbackTimeline,
   timelineDurationMs,
   type PlaybackStep,
-} from "../../core/frameStructure.ts";
-import { playbackProgress } from "../../core/playbackStage.ts";
+} from "../../core/assets/frameStructure.ts";
+import { playbackProgress } from "../../core/assets/playbackStage.ts";
 import { ASSET_CLASS_LABELS, PREVIEW_KIND_LABELS, label } from "../../core/labels.ts";
 import type { ImportDraftItem } from "../../core/types/index.ts";
 import { summarizeFrameStructure } from "./importWizard.ts";

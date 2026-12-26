@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from "vue";
 
-import Badge from "../components/Badge.vue";
-import DraftPreviewPanel from "../components/DraftPreviewPanel.vue";
-import ErrorNotice from "../components/ErrorNotice.vue";
-import JsonDetails from "../components/JsonDetails.vue";
-import PlaybackStage from "../components/PlaybackStage.vue";
+import Badge from "../components/ui/Badge.vue";
+import DraftPreviewPanel from "../components/import/DraftPreviewPanel.vue";
+import ErrorNotice from "../components/ui/ErrorNotice.vue";
+import JsonDetails from "../components/ui/JsonDetails.vue";
+import PlaybackStage from "../components/ui/PlaybackStage.vue";
 import { api } from "../core/api.ts";
 import { formatBytes, formatDuration, formatTime, shortId } from "../core/format.ts";
 import {
@@ -24,15 +24,15 @@ import {
   type FrameStructureForm,
   type PlaybackStep,
   type SequenceForm,
-} from "../core/frameStructure.ts";
+} from "../core/assets/frameStructure.ts";
 import {
   ADDITIONAL_FILE_ROLES,
   buildImportManifestItem,
   buildPreviewOptions,
   defaultImportManifestForm,
   type ImportManifestForm,
-} from "../core/import.ts";
-import { playbackProgress } from "../core/playbackStage.ts";
+} from "../core/import/import.ts";
+import { playbackProgress } from "../core/assets/playbackStage.ts";
 import {
   ASSET_CLASS_LABELS,
   BACKGROUND_LABELS,

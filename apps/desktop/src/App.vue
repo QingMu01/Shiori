@@ -1,17 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from "vue";
 
-import Badge from "./components/Badge.vue";
-import ConfirmDialog from "./components/ConfirmDialog.vue";
-import ErrorNotice from "./components/ErrorNotice.vue";
-import ToastStack from "./components/ToastStack.vue";
+import Badge from "./components/ui/Badge.vue";
+import ConfirmDialog from "./components/ui/ConfirmDialog.vue";
+import ErrorNotice from "./components/ui/ErrorNotice.vue";
+import ToastStack from "./components/ui/ToastStack.vue";
 import WelcomeView from "./views/WelcomeView.vue";
 import LibraryView from "./views/LibraryView.vue";
 import ImportView from "./views/ImportView.vue";
 import AgentsView from "./views/AgentsView.vue";
 import InboxView from "./views/InboxView.vue";
 import SettingsView from "./views/SettingsView.vue";
-import { isDesktopAvailable, pickDirectory } from "./core/desktop.ts";
+import { isDesktopAvailable, pickDirectory } from "./core/shell/desktop.ts";
 import { makeError, normalizeError } from "./core/transport.ts";
 import type { ApiError } from "./core/types/index.ts";
 import { attention, refreshAttention, resetAttention, startAttention, stopAttention } from "./stores/attention.ts";

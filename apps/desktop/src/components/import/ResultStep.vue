@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
-import Badge from "../Badge.vue";
-import ErrorNotice from "../ErrorNotice.vue";
+import Badge from "../ui/Badge.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
 import { shortId } from "../../core/format.ts";
 import { JOB_STATUS_LABELS, label } from "../../core/labels.ts";
 import type { ApiError, ImportCommitJobResult, JobStatus } from "../../core/types/index.ts";

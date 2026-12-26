@@ -10,7 +10,7 @@ import { api } from "../core/api.ts";
 import {
   libraryCreate as desktopLibraryCreate,
   libraryOpen as desktopLibraryOpen,
-} from "../core/desktop.ts";
+} from "../core/shell/desktop.ts";
 import { libraryNameFromPath } from "../core/library.ts";
 import {
   makeError,

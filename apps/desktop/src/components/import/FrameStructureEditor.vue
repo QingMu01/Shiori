@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 
-import JsonDetails from "../JsonDetails.vue";
+import JsonDetails from "../ui/JsonDetails.vue";
 import {
   autoGridCell,
   buildFrameStructure,
@@ -14,7 +14,7 @@ import {
   splitKeyList,
   type FrameStructureForm,
   type SequenceForm,
-} from "../../core/frameStructure.ts";
+} from "../../core/assets/frameStructure.ts";
 import { FRAME_MODE_LABELS, GRID_ORDER_LABELS, label } from "../../core/labels.ts";
 import { notify } from "../../stores/notice.ts";
 import { FRAME_MODES, FRAME_SOURCE_ROLES } from "./importWizard.ts";

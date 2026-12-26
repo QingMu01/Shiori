@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 
-import ErrorNotice from "../ErrorNotice.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
 import { formatBytes, formatTime } from "../../core/format.ts";
 import { FRAME_MODE_LABELS, label } from "../../core/labels.ts";
-import { splitTags } from "../../core/metadata.ts";
+import { splitTags } from "../../core/assets/metadata.ts";
 import type { ApiError } from "../../core/types/index.ts";
 import { notify } from "../../stores/notice.ts";
 import {

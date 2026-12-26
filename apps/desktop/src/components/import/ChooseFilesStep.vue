@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onActivated, onMounted, ref, watch } from "vue";
 
-import ErrorNotice from "../ErrorNotice.vue";
-import { isDesktopAvailable, pickDirectory, pickFiles } from "../../core/desktop.ts";
+import ErrorNotice from "../ui/ErrorNotice.vue";
+import { isDesktopAvailable, pickDirectory, pickFiles } from "../../core/shell/desktop.ts";
 import { formatBytes } from "../../core/format.ts";
 import {
   IMPORT_LIMIT_HINT,
@@ -10,7 +10,7 @@ import {
   isSupportedImagePath,
   summarizeImportSelection,
   type ImportSelectionSummary,
-} from "../../core/importSources.ts";
+} from "../../core/import/importSources.ts";
 import { normalizeError } from "../../core/transport.ts";
 import type { ApiError } from "../../core/types/index.ts";
 import { importDrop, takeImportDropPaths } from "../../stores/importDrop.ts";

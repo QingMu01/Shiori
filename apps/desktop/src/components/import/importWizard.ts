@@ -5,15 +5,15 @@ import {
   buildFrameStructure,
   defaultFrameStructureForm,
   type FrameStructureForm,
-} from "../../core/frameStructure.ts";
+} from "../../core/assets/frameStructure.ts";
 import {
   buildImportManifestItemForUpload,
   defaultAssetTitle,
   normalizeImportMetadata,
-} from "../../core/importSources.ts";
-import { ADDITIONAL_FILE_ROLES } from "../../core/import.ts";
+} from "../../core/import/importSources.ts";
+import { ADDITIONAL_FILE_ROLES } from "../../core/import/import.ts";
 import { FRAME_MODE_LABELS, label } from "../../core/labels.ts";
-import { splitTags } from "../../core/metadata.ts";
+import { splitTags } from "../../core/assets/metadata.ts";
 import { errorReason } from "../../core/transport.ts";
 import type {
   ApiError,

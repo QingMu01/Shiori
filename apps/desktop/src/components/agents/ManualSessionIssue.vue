@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { reactive, ref } from "vue";
 
-import Badge from "../Badge.vue";
-import ErrorNotice from "../ErrorNotice.vue";
+import Badge from "../ui/Badge.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
 import { api } from "../../core/api.ts";
 import { PRINCIPAL_KIND_LABELS, TIER_LABELS, label } from "../../core/labels.ts";
 import { shortId } from "../../core/format.ts";

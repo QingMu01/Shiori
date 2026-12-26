@@ -3,11 +3,11 @@ import { computed, nextTick, onActivated, onMounted, ref, watch } from "vue";
 
 import AssetDetailPanel from "./AssetDetailPanel.vue";
 import LibraryFilters from "./LibraryFilters.vue";
-import Badge from "../Badge.vue";
-import ConfirmDialog from "../ConfirmDialog.vue";
-import ErrorNotice from "../ErrorNotice.vue";
-import JsonDetails from "../JsonDetails.vue";
-import Thumbnail from "../Thumbnail.vue";
+import Badge from "../ui/Badge.vue";
+import ConfirmDialog from "../ui/ConfirmDialog.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
+import JsonDetails from "../ui/JsonDetails.vue";
+import Thumbnail from "../ui/Thumbnail.vue";
 import { useAssetSearch } from "../../composables/useAssetSearch.ts";
 import { api } from "../../core/api.ts";
 import { formatTime, shortId } from "../../core/format.ts";

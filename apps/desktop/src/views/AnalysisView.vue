@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
 
-import Badge from "../components/Badge.vue";
-import ConfirmDialog from "../components/ConfirmDialog.vue";
-import ErrorNotice from "../components/ErrorNotice.vue";
-import FractionBar from "../components/FractionBar.vue";
-import JsonDetails from "../components/JsonDetails.vue";
+import Badge from "../components/ui/Badge.vue";
+import ConfirmDialog from "../components/ui/ConfirmDialog.vue";
+import ErrorNotice from "../components/ui/ErrorNotice.vue";
+import FractionBar from "../components/ui/FractionBar.vue";
+import JsonDetails from "../components/ui/JsonDetails.vue";
 import { useLoader } from "../composables/useLoader.ts";
 import { hasRetryableFailures, retryFailedHint } from "../core/analysis.ts";
 import { api } from "../core/api.ts";

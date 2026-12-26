@@ -9,7 +9,7 @@ import { reactive } from "vue";
 import {
   loadPreferences as desktopLoadPreferences,
   savePreferences as desktopSavePreferences,
-} from "../core/desktop.ts";
+} from "../core/shell/desktop.ts";
 import {
   applyPreferencesPatch,
   clonePreferences,
@@ -20,7 +20,7 @@ import {
   removeRecentLibraryIn,
   setHintIn,
   upsertAgentProfileIn,
-} from "../core/preferences.ts";
+} from "../core/shell/preferences.ts";
 import { normalizeError } from "../core/transport.ts";
 import type { AgentProfile, ApiError, Preferences, PreferencesPatch } from "../core/types/index.ts";
 

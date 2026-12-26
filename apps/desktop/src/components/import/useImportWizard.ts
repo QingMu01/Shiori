@@ -9,11 +9,11 @@ import {
   importUploadPrepare,
   subscribeImportUploadProgress,
   type ImportUploadProgress,
-} from "../../core/desktop.ts";
+} from "../../core/shell/desktop.ts";
 import { shortId } from "../../core/format.ts";
-import { defaultFrameStructureForm, formFromSpec } from "../../core/frameStructure.ts";
-import { batchItemOffset, flattenUploadBatches } from "../../core/importSources.ts";
-import { buildPreviewOptions } from "../../core/import.ts";
+import { defaultFrameStructureForm, formFromSpec } from "../../core/assets/frameStructure.ts";
+import { batchItemOffset, flattenUploadBatches } from "../../core/import/importSources.ts";
+import { buildPreviewOptions } from "../../core/import/import.ts";
 import { makeError, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
 import type {
   ApiError,

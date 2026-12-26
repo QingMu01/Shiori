@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
 
-import Badge from "../components/Badge.vue";
-import ErrorNotice from "../components/ErrorNotice.vue";
-import JsonDetails from "../components/JsonDetails.vue";
+import Badge from "../components/ui/Badge.vue";
+import ErrorNotice from "../components/ui/ErrorNotice.vue";
+import JsonDetails from "../components/ui/JsonDetails.vue";
 import { useLoader } from "../composables/useLoader.ts";
 import { api } from "../core/api.ts";
 import { formatBytes, formatTime, shortId } from "../core/format.ts";

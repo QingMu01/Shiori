@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 
-import Badge from "../Badge.vue";
-import ErrorNotice from "../ErrorNotice.vue";
+import Badge from "../ui/Badge.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
 import { formatBytes, formatTime } from "../../core/format.ts";
 import {
   BACKGROUND_LABELS,

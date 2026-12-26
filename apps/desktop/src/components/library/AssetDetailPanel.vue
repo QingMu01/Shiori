@@ -1,23 +1,23 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from "vue";
 
-import AssetContentActions from "../AssetContentActions.vue";
-import AssetMediaStage from "../AssetMediaStage.vue";
-import Badge from "../Badge.vue";
-import CollectionsPanel from "../CollectionsPanel.vue";
-import ErrorNotice from "../ErrorNotice.vue";
-import FieldTable from "../FieldTable.vue";
-import HistoryPanel from "../HistoryPanel.vue";
-import JsonDetails from "../JsonDetails.vue";
-import MetadataEditor from "../MetadataEditor.vue";
-import SuggestionsPanel from "../SuggestionsPanel.vue";
+import AssetContentActions from "./AssetContentActions.vue";
+import AssetMediaStage from "./AssetMediaStage.vue";
+import Badge from "../ui/Badge.vue";
+import CollectionsPanel from "./CollectionsPanel.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
+import FieldTable from "./FieldTable.vue";
+import HistoryPanel from "./HistoryPanel.vue";
+import JsonDetails from "../ui/JsonDetails.vue";
+import MetadataEditor from "./MetadataEditor.vue";
+import SuggestionsPanel from "./SuggestionsPanel.vue";
 import { useLoader } from "../../composables/useLoader.ts";
 import { api } from "../../core/api.ts";
 import {
   assetFactRows,
   frameGeometryText,
   sequenceTimingText,
-} from "../../core/assetFacts.ts";
+} from "../../core/assets/assetFacts.ts";
 import { formatTime, jsonText, shortId } from "../../core/format.ts";
 import {
   ASSET_CLASS_LABELS,

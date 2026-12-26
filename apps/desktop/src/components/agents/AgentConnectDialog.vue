@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 
-import ErrorNotice from "../ErrorNotice.vue";
-import StepIndicator from "../StepIndicator.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
+import StepIndicator from "../ui/StepIndicator.vue";
 import {
   desktopInfo,
   isDesktopAvailable,
@@ -14,7 +14,7 @@ import {
   pickFile,
   pickMcpConfigTarget,
   saveTextFile,
-} from "../../core/desktop.ts";
+} from "../../core/shell/desktop.ts";
 import {
   MCP_CLIENT_PRESETS,
   buildMcpConfigDocument,
@@ -28,7 +28,7 @@ import {
   suggestPrincipalId,
   type McpClientPreset,
   type McpServerConfigEntry,
-} from "../../core/mcpConfig.ts";
+} from "../../core/agents/mcpConfig.ts";
 import {
   desktopUnavailableError,
   normalizeError,

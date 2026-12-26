@@ -2,7 +2,7 @@
 import { computed, reactive } from "vue";
 
 import { FIELD_LABELS } from "../../core/labels.ts";
-import { splitTags } from "../../core/metadata.ts";
+import { splitTags } from "../../core/assets/metadata.ts";
 import type { CollectionView, SearchFilters } from "../../core/types/index.ts";
 
 const props = withDefaults(

@@ -5,7 +5,7 @@
  */
 
 import { splitLines } from "./format.ts";
-import { splitTags } from "./metadata.ts";
+import { splitTags } from "./assets/metadata.ts";
 import type {
   ExportItemRequest,
   ExportMode,

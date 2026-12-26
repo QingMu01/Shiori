@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { defineAsyncComponent, ref, watch } from "vue";
 
-import StepIndicator from "../components/StepIndicator.vue";
+import StepIndicator from "../components/ui/StepIndicator.vue";
 import ChooseFilesStep from "../components/import/ChooseFilesStep.vue";
 import DetectPreviewStep from "../components/import/DetectPreviewStep.vue";
 import MetadataStep from "../components/import/MetadataStep.vue";

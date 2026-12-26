@@ -1,16 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
-import Badge from "../Badge.vue";
-import ConfirmDialog from "../ConfirmDialog.vue";
-import ErrorNotice from "../ErrorNotice.vue";
-import JsonDetails from "../JsonDetails.vue";
+import Badge from "../ui/Badge.vue";
+import ConfirmDialog from "../ui/ConfirmDialog.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
+import JsonDetails from "../ui/JsonDetails.vue";
 import {
   canDecideApproval,
   canExecuteApproval,
   canRevokeApproval,
-} from "../../core/approval.ts";
-import type { ApprovalPresentation } from "../../core/approvalPresentation.ts";
+} from "../../core/approval/approval.ts";
+import type { ApprovalPresentation } from "../../core/approval/approvalPresentation.ts";
 import { formatTime, jsonText, shortId } from "../../core/format.ts";
 import {
   APPROVAL_DECISION_LABELS,

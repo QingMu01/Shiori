@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
 
-import Badge from "../../components/Badge.vue";
-import ErrorNotice from "../../components/ErrorNotice.vue";
+import Badge from "../ui/Badge.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
 import { api } from "../../core/api.ts";
 import { TASK_KIND_LABELS, TRIGGER_LABELS, label } from "../../core/labels.ts";
 import { newIdempotencyKey, normalizeError } from "../../core/transport.ts";

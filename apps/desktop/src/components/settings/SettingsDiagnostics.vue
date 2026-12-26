@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import StatusView from "../../views/StatusView.vue";
+import StatusView from "./StatusView.vue";
 </script>
 
 <template>

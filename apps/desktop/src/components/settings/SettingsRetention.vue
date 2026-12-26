@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 
-import Badge from "../../components/Badge.vue";
-import ConfirmDialog from "../../components/ConfirmDialog.vue";
-import ErrorNotice from "../../components/ErrorNotice.vue";
+import Badge from "../ui/Badge.vue";
+import ConfirmDialog from "../ui/ConfirmDialog.vue";
+import ErrorNotice from "../ui/ErrorNotice.vue";
 import { api } from "../../core/api.ts";
 import { formatTime, parseCount } from "../../core/format.ts";
 import {

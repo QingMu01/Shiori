@@ -1,15 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
 
-import Badge from "../components/Badge.vue";
-import EmptyState from "../components/EmptyState.vue";
-import ErrorNotice from "../components/ErrorNotice.vue";
+import Badge from "../components/ui/Badge.vue";
+import EmptyState from "../components/ui/EmptyState.vue";
+import ErrorNotice from "../components/ui/ErrorNotice.vue";
 import ApprovalCard from "../components/inbox/ApprovalCard.vue";
 import { api } from "../core/api.ts";
 import {
   presentApproval,
   type ApprovalPresentationContext,
-} from "../core/approvalPresentation.ts";
+} from "../core/approval/approvalPresentation.ts";
 import { formatTime, shortId } from "../core/format.ts";
 import {
   APPROVAL_ACTION_LABELS,

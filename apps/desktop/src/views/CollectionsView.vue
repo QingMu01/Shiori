@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
 
-import AssetPickerGrid from "../components/AssetPickerGrid.vue";
-import Badge from "../components/Badge.vue";
-import ConfirmDialog from "../components/ConfirmDialog.vue";
-import ErrorNotice from "../components/ErrorNotice.vue";
-import JsonDetails from "../components/JsonDetails.vue";
+import AssetPickerGrid from "../components/library/AssetPickerGrid.vue";
+import Badge from "../components/ui/Badge.vue";
+import ConfirmDialog from "../components/ui/ConfirmDialog.vue";
+import ErrorNotice from "../components/ui/ErrorNotice.vue";
+import JsonDetails from "../components/ui/JsonDetails.vue";
 import { structuredParams, useAssetSearch } from "../composables/useAssetSearch.ts";
 import { api } from "../core/api.ts";
 import { formatTime } from "../core/format.ts";

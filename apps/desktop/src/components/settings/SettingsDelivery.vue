@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import DeliveriesPanel from "../DeliveriesPanel.vue";
+import DeliveriesPanel from "./DeliveriesPanel.vue";
 </script>
 
 <template>
