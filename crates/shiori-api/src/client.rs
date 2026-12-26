@@ -1432,7 +1432,8 @@ mod win {
     use std::os::windows::ffi::OsStrExt;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -1456,6 +1457,8 @@ mod win {
     }
 
     pub fn connect(pipe_name: &str) -> io::Result<PipeStream> {
+        use std::time::{Duration, Instant};
+
         let name = wide(pipe_name);
         let open = || unsafe {
             CreateFileW(
@@ -1468,19 +1471,50 @@ mod win {
                 std::ptr::null_mut(),
             )
         };
-        let handle = open();
-        if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
-            return Ok(PipeStream { handle });
-        }
-        let first_error = io::Error::last_os_error();
-        let waited = unsafe { WaitNamedPipeW(name.as_ptr(), 2000) };
-        if waited != 0 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut busy_observed = false;
+        loop {
             let handle = open();
             if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
                 return Ok(PipeStream { handle });
             }
+            let error = io::Error::last_os_error();
+            let code = error.raw_os_error();
+            // The server creates the next listening instance only after
+            // accepting a connection, so concurrent clients see
+            // ERROR_PIPE_BUSY and must wait for a new instance instead of
+            // giving up after one retry.
+            let retryable = code == Some(ERROR_PIPE_BUSY as i32)
+                || (busy_observed && code == Some(ERROR_FILE_NOT_FOUND as i32));
+            if !retryable {
+                return Err(error);
+            }
+            if code == Some(ERROR_PIPE_BUSY as i32) {
+                busy_observed = true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(error);
+            }
+            let remaining_ms = (deadline - now).as_millis().clamp(1, u32::MAX as u128) as u32;
+            let waited = unsafe { WaitNamedPipeW(name.as_ptr(), remaining_ms) };
+            if waited != 0 {
+                continue;
+            }
+            let wait_error = io::Error::last_os_error();
+            let wait_code = wait_error.raw_os_error();
+            if matches!(
+                wait_code,
+                Some(code)
+                    if code == ERROR_FILE_NOT_FOUND as i32
+                        || code == ERROR_PIPE_BUSY as i32
+            ) && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            return Err(error);
         }
-        Err(first_error)
     }
 
     impl Read for PipeStream {
