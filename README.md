@@ -4,7 +4,7 @@
 
 Shiori 是一个面向 AI 的本地资产库：把资产的事实、内容、版本与权限集中在单一 Core 进程，AI 通过 MCP 检索和操作资产，人类通过桌面 UI 创建/打开素材库、导入素材、连接 AI、授权智能体并处理审批待办。
 
-> **当前状态（2026-12-25，应用版本 0.3.0 预发布）**：完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已实现并完成本地 Linux 自动验收与 0.3.0 复验（库 schema v23；MCP 21 个工具、档位可见 13/15/21；Core API v0.50、MCP v0.41、设计书 v0.39、实现与交付计划 v0.36、验收记录 v0.30）。0.3.0 预发布在完整版基础上加入导入帧结构检测与草稿预演优化（规则网格整图均分、大图解码/预览预算、逐条目预演与分批上传、窗口任意位置拖放）以及桌面素材库缩略图裁剪与详情弹窗播放改版；本地验证 workspace 619 项、前端 171 项、桌面 Rust 50 项、版本检查 38 项通过。未验证项（Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件重建）不得视为已验证。详见[验收手册 0.3.0 复验记录](docs/handbook/04-acceptance.md#030-完整版复验记录2026-12-24)、[阶段 7 联合验收记录](docs/handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)与[设计覆盖表](docs/handbook/04-acceptance.md#设计覆盖表)。
+> **当前状态（2026-12-25，应用版本 0.3.0 预发布）**：完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已实现并完成本地 Linux 自动验收与 0.3.0 复验（库 schema v23；MCP 21 个工具、档位可见 13/15/21；Core API v0.50、MCP v0.41、设计书 v0.39、实现与交付计划 v0.36、验收记录 v0.31）。0.3.0 预发布在完整版基础上加入导入帧结构检测与草稿预演优化（规则网格整图均分、大图解码/预览预算、逐条目预演与分批上传、窗口任意位置拖放）以及桌面素材库缩略图裁剪与详情弹窗播放改版；本地验证 workspace 619 项、前端 169 项、桌面 Rust 50 项、版本检查 38 项通过。未验证项（Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release profile 工件重建）不得视为已验证。详见[验收手册 0.3.0 复验记录](docs/handbook/04-acceptance.md#030-完整版复验记录2026-12-24)、[阶段 7 联合验收记录](docs/handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)与[设计覆盖表](docs/handbook/04-acceptance.md#设计覆盖表)。2026-12-26 做了一次不改功能的代码结构重构（大文件拆分、平铺模块按领域归组），见[结构重构复验记录](docs/handbook/04-acceptance.md#代码结构重构复验2026-12-26)。
 
 ## 完整版概览
 
@@ -111,6 +111,8 @@ packaging/       Arch Linux 打包配方与发布安装说明
 scripts/         版本校验、发布打包与干净安装冒烟脚本
 docs/            设计书、实现计划、接口契约与验收手册
 ```
+
+源码按职责分目录：`shiori-core/src/` 分为 `process/`、`storage/`、`library/`、`metadata/`、`access/`、`preview/`、`jobs/`、`collab/` 与按命令族划分的 `analysis/`、`assets/`、`import/`、`search/`、`timed/` 等目录；`shiori-api/src/methods/` 与 `shiori-mcp/src/tools/` 按 API / 工具族分文件；`shiori-cli/src/cli/` 每个命令族一个模块；桌面端 `core/types/` 按 API 家族拆分，`components/` 按 `ui/`、`library/`、`import/`、`settings/` 等用途分目录。各目录的 `mod.rs` 说明子文件职责。
 
 
 ### 独立只读检索服务（可选，默认关闭）

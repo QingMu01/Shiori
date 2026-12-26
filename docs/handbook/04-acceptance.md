@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.30 |
-| 日期 | 2026-12-25 |
+| 版本 | v0.31 |
+| 日期 | 2026-12-26 |
 | 依据 | [设计书 v0.39](../DESIGN.md) · [实现与交付计划 v0.36](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
@@ -1221,6 +1221,58 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 
 沿用 0.3.0 复验未验证项；本轮未执行 Tauri 原生 GUI 手工走查（裁剪渲染与详情交互以浏览器无头/本机预览验证），未改变 Core/契约/MCP/schema。
 
+## 代码结构重构复验（2026-12-26）
+
+### 范围
+
+在不改动功能的前提下整理源码布局：把过大的文件按职责拆小、把平铺的模块按领域归组、删除没有任何引用的文件。不改函数体、接口、契约、库 schema、错误码与 MCP 工具面；应用版本与 Core API/MCP/设计书/实现计划版本不变。
+
+| 范围 | 重构前 | 重构后 |
+|---|---|---|
+| `shiori-api` | `methods.rs` 6,553 行 | `methods/` 按 API 家族分 28 个文件，`mod.rs` 以 `pub use self::x::*;` 保持 `shiori_api::X` 扁平路径 |
+| `shiori-cli` | `main.rs` 12,568 行 | `main.rs` 46 行；`cli/` 每个命令族一个模块（21 个），`cli/args/` 为 clap 定义 |
+| `shiori-core` | 11 个 2.5k 行以上的命令族单文件（`analysis.rs` 13,900 行、`search.rs` 8,863 行等）与根目录 65 个平铺 `.rs` | 每个命令族一个目录并按阶段拆分（`analysis/`、`search/`、`backup/`、`assets/`、`timed/`、`export/`、`content/`、`transfer/`、`approvals/`、`save_as/`、`import/`）；平铺模块归入 `process/`、`storage/`、`library/`、`metadata/`、`access/`、`preview/`、`jobs/`、`collab/`，其余并入对应命令族目录；根目录只剩 `lib.rs`、`main.rs`、`samples.rs`、`test_support.rs` 与 `bin/` |
+| `shiori-mcp` | `tools.rs` 3,757 行、`schema.rs` 1,771 行 | `tools/`（`mod.rs` 为 `tools/call` 分发与输出信封，107 行；12 个按工具族划分的文件，`text.rs` 为共用格式化）；`schema/`（`defs.rs` 工具面、`fragments.rs`、`validate.rs`、`validate_tools.rs`） |
+| 桌面前端 | `core/types.ts` 2,075 行；`components/` 根目录 26 个组件；`core/` 根目录 26 个模块 | `core/types/` 19 个家族文件加 `index.ts`；`components/ui/`（通用控件）、`components/library/`（资产详情面板），导入与设置专用组件并入既有 `components/import/`、`components/settings/`；`core/` 根目录剩 10 个模块，其余归入 `core/assets/`、`agents/`、`approval/`、`import/`、`shell/` |
+| 桌面 Tauri | `src-tauri/src/lib.rs` 2,263 行 | `lib.rs` 1,231 行（`ALLOWED_METHODS`、状态、Tauri 命令、`run()` 与单元测试）；`src-tauri/src/core/`（进程生命周期、路径解析、错误构造） |
+| 无引用文件 | `components/AssetPreviewPanel.vue`、`AssetSearchForm.vue`、`RestoreAssetPanel.vue` 与 `core/lifecycle.ts` 在 `src/` 内没有任何导入方 | 删除（连同 `lifecycle.test.ts` 的 2 项测试） |
+
+拆分方法：按顶层条目移动代码，只调整可见性限定符与 `use` 语句；每个 Rust 拆分都用逐条目文本比对确认原文件的每个顶层条目在拆分后原样存在。集成测试目录 `crates/*/tests/` 与函数体内部结构未改动。
+
+### 路径变化对照
+
+本节之前的各记录保留写入当时的文件路径，按下表对照现行位置：
+
+| 记录中的路径 | 现行位置 |
+|---|---|
+| `crates/shiori-core/src/db.rs` | `crates/shiori-core/src/storage/db.rs` |
+| `crates/shiori-core/src/detect.rs` | `crates/shiori-core/src/assets/detect.rs` |
+| `crates/shiori-core/src/retention.rs`、`maintenance.rs` | `crates/shiori-core/src/assets/retention.rs`、`crates/shiori-core/src/library/maintenance.rs` |
+| `crates/shiori-core/src/search_service.rs`、`search_service_core.rs` | `crates/shiori-core/src/search/` 下同名文件 |
+| `crates/shiori-cli/src/main.rs`（命令实现与其单元测试） | `crates/shiori-cli/src/cli/` 对应命令族模块 |
+| `crates/shiori-mcp/src/schema.rs`、`tools.rs` | `crates/shiori-mcp/src/schema/`、`crates/shiori-mcp/src/tools/` |
+| `apps/desktop/src/core/playbackStage.ts` | `apps/desktop/src/core/assets/playbackStage.ts` |
+| `apps/desktop/src/components/PlaybackStage.vue` | `apps/desktop/src/components/ui/PlaybackStage.vue` |
+| `apps/desktop/src/views/StatusView.vue` | `apps/desktop/src/components/settings/StatusView.vue` |
+| `apps/desktop/src/core/lifecycle.ts` | 已删除（无引用） |
+
+随路径调整的测试与脚本：`scripts/check-versions.mjs` 读取源码的两个路径改为 `crates/shiori-core/src/storage/db.rs` 与 `crates/shiori-mcp/src/schema/defs.rs`；`apps/desktop/src/core/methods.test.ts` 读取 Tauri `lib.rs` 断言 `admin.shutdown` 由桥接直接调用，该调用移入 `src-tauri/src/core/mod.rs` 后测试改为读取新位置，断言不变。
+
+### 自动验证结果
+
+| 命令 | 结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过 |
+| `cargo test --workspace --locked` | 619 项通过（`shiori-api` 31、`shiori-core` 404、`shiori-hub` 11、`shiori-cli` 59、`shiori-desktop` 50、`shiori-mcp` 64），与 `main` 基线一致 |
+| `pnpm --dir apps/desktop test` | 169 项通过（`main` 的 171 项减去被删模块的 2 项） |
+| `pnpm --dir apps/desktop build` | 通过（含 `vue-tsc --noEmit`） |
+| `node scripts/check-versions.mjs --json` | 38 项通过 |
+
+### 未验证项
+
+与 0.3.0 复验口径相同：Windows 原生构建/运行、Arch 实机、GitHub Actions 实跑、真实外部模型、真实专用模型运行时、真实跨主机/TLS、发布版桌面二进制与原生 GUI 手工走查均未因本次重构重新执行；重构后的源码树只在本地 Linux 完成上表验证。
+
 ## 发布检查
 
 在仓库根目录运行现有构建命令。Linux 与 Windows 分别执行，记录 runner、工具链版本、实际执行的测试数和失败项。
@@ -1261,6 +1313,7 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.31 | 2026-12-26 | 代码结构重构复验：不改功能，拆分 `shiori-api/src/methods.rs`、`shiori-cli/src/main.rs`、`shiori-mcp` 的 `tools.rs`/`schema.rs`、`shiori-core` 的 11 个命令族单文件与桌面端 `core/types.ts`、Tauri `lib.rs`，并把 `shiori-core/src` 与桌面 `components/`、`core/` 的平铺模块按领域归组；删除 4 个无引用的桌面前端文件；记录旧路径到现行位置的对照、测试与脚本的路径调整及验证计数（workspace 619 项、前端 169 项、桌面 Rust 50 项、版本检查 38 项）。 |
 | v0.30 | 2026-12-25 | 素材库缩略图与详情弹窗改版：`previews.read` 清单用于裁剪联络表/帧条缩略图有效区域（排除尾部空列与外围空白、中性底色、网格 `sm:2/lg:3/2xl:4` 列）；素材详情由右侧/底部面板改为居中 modal，并重写为展示与资产数据优先布局：左侧 `AssetMediaStage` 大舞台支持多帧序列播放/暂停/逐帧/进度/序列与底色切换及帧缩略图跳转，右侧展示标题摘要标签、资产数据（尺寸/帧结构/网格/播放/透明/源文件/位置/版本/修订/时间）、播放序列与帧明细，`元数据与编辑`/`机器建议`/`修订历史`/`操作与交付` 改为次级标签页；`PlaybackStage` 支持 `bare`/大尺寸上限与 `frame` 单帧清单；新增 `core/thumbnail.test.ts` 4 项、`core/assetFacts.test.ts` 5 项并扩展 `playbackStage` 用例；前端 171 项与构建通过，Firefox 无头截图与临时 Core + Vite dev bridge 实测裁剪、网格播放与帧跳转、静态图详情；应用版本/Core/契约/MCP/schema 不变。 |
 | v0.29 | 2026-12-25 | 自动检测与自动预演优化：`assets.frame_structure.detect` 改为 Alpha/不透明背景亮度前景投影与单元格一致性规则网格检测（整图行列均分、`origin/gap` 为 0、单元格向下取整，不生成偏移/间隙候选；支持不透明黑底，全分辨率位图判定空槽）；桌面规则网格编辑仅需列/行/顺序并自动计算单元格与余量，手动页签移除暂停改为 350ms 防抖自动刷新草稿预览；新增 Core 不透明网格检测测试并更新既有检测断言；workspace 619 项、前端 162 项与构建、`fmt`/`clippy`、`check-versions` 38 项通过；本地 150 张人工录入特效素材参考集对照旧算法 6/66 网格命中提升为 65/66，单图误报 2/84（参考集仅存 `.scratch/` 不提交）；文档同步 Core API v0.50、MCP v0.41、设计书 v0.39、实现与交付计划 v0.36。 |
 | v0.28 | 2026-12-25 | 导入大图、手动网格、逐条目预演与性能修复：源 PNG 像素预算提高至 67,108,864，单帧预览画布 8,256/67,633,152，错误 details 带源图尺寸；`assets.import.plan` 草稿预览超预算自动选列或跳过并记 `draft_preview_skipped`；规则网格手动微调简化为列/行/顺序 + 自动计算单元格/余量，高级参数折叠，自动模式随原点/间隙/行列即时重算并同步序列槽位键；手动页签暂停自动预演、显式刷新；`preview_options.render_previews` 支持跳过草稿预览渲染，桌面改为逐条目独立计划/缓存，非当前条目按需无预览校验，提交前按批次生成无预览草稿并提交批次任务；Core 预览整行/整图快速路径、`Arc` 像素共享、内容哈希 LRU 解码缓存与开发依赖优化；Core `media` 单元与 `import_preview` 集成测试、前端 162 项与构建、workspace 617 项、`fmt`/`clippy`、真实 6144×6144 与 3000×2048 纹理检测/预演及耗时验证通过；文档同步 Core API v0.49、MCP v0.40、设计书 v0.38、验收记录 v0.28。 |
