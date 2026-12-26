@@ -9,9 +9,7 @@ use super::semantic::current_semantic_evidence;
 use super::serialize_value;
 use super::units::current_ocr_entries;
 use crate::assets::{AssetRow, VersionRow};
-use crate::auth::sha256_hex;
-use crate::db;
-use crate::store;
+use crate::process::auth::sha256_hex;
 
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub(crate) struct OcrTextEntry {
@@ -53,7 +51,7 @@ pub(crate) struct TextInputData {
 impl TextInputData {
     pub(super) fn digest(&self) -> Result<String, ApiError> {
         let value = serialize_value(self)?;
-        Ok(sha256_hex(store::canonical_json(&value)))
+        Ok(sha256_hex(crate::storage::store::canonical_json(&value)))
     }
 
     pub(super) fn render_text(&self) -> String {
@@ -124,7 +122,7 @@ fn text_aliases(conn: &Connection, tags: &[String]) -> Result<Vec<String>, ApiEr
     if tags.is_empty() {
         return Ok(Vec::new());
     }
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "controlled terms prepare",
         conn.prepare("SELECT canonical, aliases_json FROM controlled_terms ORDER BY canonical"),
     )?;
@@ -133,7 +131,7 @@ fn text_aliases(conn: &Connection, tags: &[String]) -> Result<Vec<String>, ApiEr
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let rows = db::map_db("controlled terms query", rows)?;
+    let rows = crate::storage::db::map_db("controlled terms query", rows)?;
     let lowered: Vec<String> = tags.iter().map(|tag| tag.trim().to_lowercase()).collect();
     let mut aliases = Vec::new();
     for (canonical, aliases_json) in rows {
@@ -261,7 +259,7 @@ fn frame_render_digest(
             );
         }
     }
-    Ok(sha256_hex(store::canonical_json(&payload)))
+    Ok(sha256_hex(crate::storage::store::canonical_json(&payload)))
 }
 
 pub(crate) fn visual_digest_for(

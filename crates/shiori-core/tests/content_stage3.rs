@@ -722,7 +722,7 @@ fn upload_session_create_put_seal_cancel_list_and_errors() {
     assert_eq!(sealed.files[0].size_bytes, png.len() as u64);
     assert_eq!(
         sealed.files[0].sha256.as_deref(),
-        Some(shiori_core::auth::sha256_hex(&png).as_str())
+        Some(shiori_core::process::auth::sha256_hex(&png).as_str())
     );
     // Repeated seal is idempotent and audited only once.
     let sealed_again = admin

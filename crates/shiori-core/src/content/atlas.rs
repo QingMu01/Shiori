@@ -15,7 +15,7 @@ use super::{
     FormatDescriptor, PackageFile, ParsedContent, format_descriptor, resolve_package_dependency,
     warning_with,
 };
-use crate::frames::{self, SourceFileInfo};
+use crate::assets::frames::SourceFileInfo;
 
 fn parse_error(reason: &str, message: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::InvalidRequest, message)
@@ -50,7 +50,8 @@ fn apply_structure(
     spec: &FrameStructureSpec,
     files: &[PackageFile],
 ) -> Result<(), ApiError> {
-    let normalized = frames::normalize_frame_structure_with_files(spec, &file_infos(files))?;
+    let normalized =
+        crate::assets::frames::normalize_frame_structure_with_files(spec, &file_infos(files))?;
     parsed.asset_class = AssetClass::FrameSequence;
     parsed.frame_map = normalized.frame_map;
     parsed.sequences = normalized.sequences;

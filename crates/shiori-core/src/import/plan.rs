@@ -23,20 +23,11 @@ use super::preview::{
     DraftPreviewBuild, DraftPreviewOptions, PlanItemOutcome, build_draft_previews,
     remove_preview_files,
 };
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::frames;
-use crate::import_roots;
-use crate::media;
 use crate::metadata::TagNormalizer;
-use crate::params;
-use crate::placement;
-use crate::preview::{self, PreviewFileInfo, PreviewFilePixels};
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{format_epoch, now_epoch, now_rfc3339};
-use crate::upload;
+use crate::preview::{PreviewFileInfo, PreviewFilePixels};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{format_epoch, now_epoch, now_rfc3339};
 
 #[allow(clippy::too_many_arguments)]
 fn process_plan_item(
@@ -63,7 +54,7 @@ fn process_plan_item(
     };
     let placement = match &item.placement {
         None => context.default_placement(),
-        Some(raw) => match placement::parse_placement_value(raw) {
+        Some(raw) => match crate::assets::placement::parse_placement_value(raw) {
             Ok(placement) => placement,
             Err(error) => return Ok(fail(error)),
         },
@@ -83,7 +74,7 @@ fn process_plan_item(
         }
     }
     if let Some(target) = context.upload_target_placement()
-        && !placement::placement_within_target(&placement.path, &target.path)
+        && !crate::assets::placement::placement_within_target(&placement.path, &target.path)
     {
         return Ok(fail(
             ApiError::new(
@@ -94,13 +85,13 @@ fn process_plan_item(
             .with_detail("reason", "placement_outside_target"),
         ));
     }
-    if !placement::is_root(&placement.path) {
+    if !crate::assets::placement::is_root(&placement.path) {
         let conflict = {
             let conn = state.db.lock();
-            placement::find_active_placement_owner(&conn, &placement.path, None)?
+            crate::assets::placement::find_active_placement_owner(&conn, &placement.path, None)?
         };
         if let Some(owner) = conflict {
-            return Ok(fail(placement::placement_conflict_error(
+            return Ok(fail(crate::assets::placement::placement_conflict_error(
                 &owner,
                 &placement.path,
             )));
@@ -120,10 +111,11 @@ fn process_plan_item(
         return Ok(fail(error));
     }
     let file_name = basename_or_default(&item.source);
-    let (primary_bytes, primary_sha, primary_size) = match media::read_source_bytes(&source_path) {
-        Ok(value) => value,
-        Err(error) => return Ok(fail(error)),
-    };
+    let (primary_bytes, primary_sha, primary_size) =
+        match crate::preview::media::read_source_bytes(&source_path) {
+            Ok(value) => value,
+            Err(error) => return Ok(fail(error)),
+        };
     let primary_mime = crate::content::mime_for_path_and_bytes(&item.source, &primary_bytes);
     if primary_mime != "image/png" {
         return Ok(process_non_png_plan_item(
@@ -143,11 +135,12 @@ fn process_plan_item(
             placement,
         ));
     }
-    let pixels = match media::decode_png_bytes_cached(&primary_sha, &primary_bytes) {
+    let pixels = match crate::preview::media::decode_png_bytes_cached(&primary_sha, &primary_bytes)
+    {
         Ok(pixels) => pixels,
         Err(error) => return Ok(fail(error)),
     };
-    let decoded = media::DecodedSource {
+    let decoded = crate::preview::media::DecodedSource {
         sha256: primary_sha,
         size_bytes: primary_size,
         pixels,
@@ -193,7 +186,7 @@ fn process_plan_item(
                 spec.ordinal,
             )));
         }
-        let decoded = match media::read_and_decode_source(&file_path) {
+        let decoded = match crate::preview::media::read_and_decode_source(&file_path) {
             Ok(decoded) => decoded,
             Err(error) => {
                 return Ok(fail(with_file_context(
@@ -230,19 +223,21 @@ fn process_plan_item(
         frames: None,
         sequences: None,
     });
-    let file_infos: Vec<frames::SourceFileInfo> = files
+    let file_infos: Vec<crate::assets::frames::SourceFileInfo> = files
         .iter()
-        .map(|file| frames::SourceFileInfo {
+        .map(|file| crate::assets::frames::SourceFileInfo {
             role: file.role,
             ordinal: file.ordinal,
             width: file.decoded.pixels.width,
             height: file.decoded.pixels.height,
         })
         .collect();
-    let normalized = match frames::normalize_frame_structure_with_files(&frame_spec, &file_infos) {
-        Ok(normalized) => normalized,
-        Err(error) => return Ok(fail(error)),
-    };
+    let normalized =
+        match crate::assets::frames::normalize_frame_structure_with_files(&frame_spec, &file_infos)
+        {
+            Ok(normalized) => normalized,
+            Err(error) => return Ok(fail(error)),
+        };
     let metadata = match parse_import_metadata(item.metadata.as_ref()) {
         Ok(mut metadata) => {
             metadata.tags = tag_normalizer.normalize_all(&metadata.tags);
@@ -426,7 +421,8 @@ fn process_non_png_plan_item(
                 spec.ordinal,
             ));
         }
-        let (bytes, sha256, size_bytes) = match media::read_source_bytes(&file_path) {
+        let (bytes, sha256, size_bytes) = match crate::preview::media::read_source_bytes(&file_path)
+        {
             Ok(value) => value,
             Err(error) => {
                 return fail(with_file_context(
@@ -452,7 +448,7 @@ fn process_non_png_plan_item(
                     spec.ordinal,
                 ));
             }
-            match media::decode_png_bytes(&bytes) {
+            match crate::preview::media::decode_png_bytes(&bytes) {
                 Ok(pixels) => Some(pixels),
                 Err(error) => {
                     return fail(with_file_context(
@@ -647,15 +643,17 @@ fn plan_inner(
     request_id: &str,
 ) -> Result<(Value, bool), ApiError> {
     const METHOD: &str = "assets.import.plan";
-    let raw: RawImportPlanParams = params::deserialize(values)?;
+    let raw: RawImportPlanParams = crate::process::params::deserialize(values)?;
     if raw.manifest.items.is_empty() {
-        return Err(params::invalid_params("manifest items must not be empty")
-            .with_detail("field", "items")
-            .with_detail("reason", "empty_batch"));
+        return Err(
+            crate::process::params::invalid_params("manifest items must not be empty")
+                .with_detail("field", "items")
+                .with_detail("reason", "empty_batch"),
+        );
     }
     if raw.manifest.items.len() > MAX_BATCH_ITEMS {
         return Err(
-            params::invalid_params("manifest exceeds maximum item count")
+            crate::process::params::invalid_params("manifest exceeds maximum item count")
                 .with_detail("field", "items")
                 .with_detail("reason", "batch_too_large")
                 .with_detail("max_items", MAX_BATCH_ITEMS),
@@ -673,11 +671,11 @@ fn plan_inner(
             .with_detail("reason", "conflicting_source"));
         }
         (None, None) => {
-            return Err(
-                params::invalid_params("exactly one of root_id or upload_id is required")
-                    .with_detail("field", "root_id")
-                    .with_detail("reason", "missing_field"),
-            );
+            return Err(crate::process::params::invalid_params(
+                "exactly one of root_id or upload_id is required",
+            )
+            .with_detail("field", "root_id")
+            .with_detail("reason", "missing_field"));
         }
     };
     let preview_options = match &raw.preview_options {
@@ -685,11 +683,13 @@ fn plan_inner(
             if let Some(columns) = options.columns
                 && !(MIN_PREVIEW_COLUMNS..=MAX_PREVIEW_COLUMNS).contains(&columns)
             {
-                return Err(params::invalid_params("columns must be between 1 and 16")
-                    .with_detail("field", "preview_options.columns")
-                    .with_detail("reason", "out_of_range")
-                    .with_detail("min", MIN_PREVIEW_COLUMNS)
-                    .with_detail("max", MAX_PREVIEW_COLUMNS));
+                return Err(crate::process::params::invalid_params(
+                    "columns must be between 1 and 16",
+                )
+                .with_detail("field", "preview_options.columns")
+                .with_detail("reason", "out_of_range")
+                .with_detail("min", MIN_PREVIEW_COLUMNS)
+                .with_detail("max", MAX_PREVIEW_COLUMNS));
             }
             DraftPreviewOptions {
                 background: options
@@ -708,21 +708,21 @@ fn plan_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
 
     let source_context = {
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
         if let Some(key) = idempotency_key
             && let Some(replayed) =
-                store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+                crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
         {
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             return Ok((replayed, false));
         }
         let context = match &upload_id {
             Some(upload_id) => {
-                let resolved = upload::resolve_for_use(
+                let resolved = crate::import::upload::resolve_for_use(
                     &tx,
                     state.library.root(),
                     upload_id,
@@ -733,11 +733,11 @@ fn plan_inner(
                 SourceContext::upload(resolved)
             }
             None => {
-                let root = import_roots::find_root(&tx, &root_id)?.ok_or_else(not_found)?;
+                let root = crate::import::roots::find_root(&tx, &root_id)?.ok_or_else(not_found)?;
                 SourceContext::root(root_id.clone(), root.path)
             }
         };
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         context
     };
 
@@ -748,7 +748,7 @@ fn plan_inner(
 
     let tag_normalizer = {
         let conn = state.db.lock();
-        crate::controlled_terms::load_normalizer(&conn)?
+        crate::metadata::controlled_terms::load_normalizer(&conn)?
     };
     let mut results = Vec::with_capacity(raw.manifest.items.len());
     let mut records = Vec::new();
@@ -797,7 +797,7 @@ fn plan_inner(
         items: records,
         precheck_failures,
     })
-    .map_err(|error| db::internal_error("draft plan encode", error))?;
+    .map_err(|error| crate::storage::db::internal_error("draft plan encode", error))?;
     let result = ImportPlanResult {
         draft_id: draft_id.clone(),
         expires_at: expires_at.clone(),
@@ -807,24 +807,24 @@ fn plan_inner(
         status,
     };
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
 
     let mut cleanup_on_replay = false;
     let transaction_result: Result<(), ApiError> = (|| {
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
         if let Some(key) = idempotency_key
             && let Some(replayed) =
-                store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+                crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
         {
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             // The concurrently created draft must not persist; files are
             // cleaned after releasing the lock.
             cleanup_on_replay = true;
             let _ = replayed;
             return Err(ApiError::new(ErrorCode::Internal, "__replayed__"));
         }
-        db::map_db(
+        crate::storage::db::map_db(
             "import draft insert",
             tx.execute(
                 "INSERT INTO import_drafts(
@@ -851,7 +851,7 @@ fn plan_inner(
             ),
         )?;
         for preview in &previews {
-            db::map_db(
+            crate::storage::db::map_db(
                 "draft preview insert",
                 tx.execute(
                     "INSERT INTO draft_previews(
@@ -871,7 +871,7 @@ fn plan_inner(
             )?;
         }
         let resource = format!("draft:{draft_id}");
-        store::insert_audit(
+        crate::storage::store::insert_audit(
             &tx,
             &auth.audit_record(
                 &now_text,
@@ -886,7 +886,7 @@ fn plan_inner(
                     "upload_id": upload_id,
                     "source_kind": source_kind,
                     "preview_options": {
-                        "background": preview::background_as_str(preview_options.background),
+                        "background": crate::preview::background_as_str(preview_options.background),
                         "columns": preview_options.columns,
                         "render_previews": preview_options.render_previews,
                     },
@@ -895,9 +895,9 @@ fn plan_inner(
                 }),
             ),
         )
-        .map_err(|error| db::internal_error("audit insert", error))?;
+        .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
         if let Some(key) = idempotency_key {
-            store::record_idempotency(
+            crate::storage::store::record_idempotency(
                 &tx,
                 &principal,
                 METHOD,
@@ -908,17 +908,18 @@ fn plan_inner(
                 now + IDEMPOTENCY_RETENTION_SECONDS as i64,
             )?;
         }
-        fault::trigger("tx.after_authority_writes_before_commit");
-        db::map_db("transaction commit", tx.commit())?;
+        crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         Ok(())
     })();
     if cleanup_on_replay {
         remove_preview_files(state.library.root(), &pending_preview_ids);
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
         if let Some(key) = idempotency_key {
-            let replayed = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?;
-            db::map_db("transaction commit", tx.commit())?;
+            let replayed =
+                crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             if let Some(replayed) = replayed {
                 return Ok((replayed, false));
             }
@@ -932,6 +933,6 @@ fn plan_inner(
         remove_preview_files(state.library.root(), &pending_preview_ids);
         return Err(error);
     }
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok((value, true))
 }

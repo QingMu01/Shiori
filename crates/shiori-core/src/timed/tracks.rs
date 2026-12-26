@@ -19,7 +19,6 @@ use super::probe::{
 use super::sampling::invalid_spec;
 use crate::content::tools::{self};
 use crate::content::{FormatDescriptor, PackageFile, ParsedContent, warning, warning_with};
-use crate::db;
 
 /// Parses a timed media package (probe-only, never decodes to PNG). Tool
 /// absence degrades to `tool_missing`; invalid media produces a `failed`
@@ -70,7 +69,7 @@ pub fn parse_timed_media(
     }
     let work_dir = temp_dir.join(format!("timed-probe-{}", uuid::Uuid::new_v4()));
     if fs::create_dir_all(&work_dir).is_err() {
-        return Err(db::internal_error(
+        return Err(crate::storage::db::internal_error(
             "timed probe dir",
             "failed to create timed probe work directory",
         ));
@@ -278,14 +277,14 @@ pub(crate) fn insert_timed_derived_tx(
     frames: &[StoredMediaFrame],
     now_text: &str,
 ) -> Result<(), ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "timed frames delete",
         conn.execute(
             "DELETE FROM media_frames WHERE version_id = ?1",
             params![version_id],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "timed tracks delete",
         conn.execute(
             "DELETE FROM timed_tracks WHERE version_id = ?1",
@@ -293,8 +292,8 @@ pub(crate) fn insert_timed_derived_tx(
         ),
     )?;
     for track in tracks {
-        let metadata_json = crate::store::canonical_json(&track.metadata);
-        db::map_db(
+        let metadata_json = crate::storage::store::canonical_json(&track.metadata);
+        crate::storage::db::map_db(
             "timed track insert",
             conn.execute(
                 "INSERT INTO timed_tracks(
@@ -343,7 +342,7 @@ pub(crate) fn insert_media_frames_tx(
     now_text: &str,
 ) -> Result<(), ApiError> {
     for frame in frames {
-        db::map_db(
+        crate::storage::db::map_db(
             "media frame insert",
             conn.execute(
                 "INSERT OR REPLACE INTO media_frames(
@@ -386,7 +385,7 @@ pub fn replace_media_frames_tx(
     frames: &[StoredMediaFrame],
     now_text: &str,
 ) -> Result<(), ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "media frames track delete",
         conn.execute(
             "DELETE FROM media_frames WHERE version_id = ?1 AND track_id = ?2",
@@ -400,7 +399,7 @@ pub fn load_timed_tracks(
     conn: &Connection,
     version_id: &str,
 ) -> Result<Vec<TimedTrackView>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "timed tracks prepare",
         conn.prepare(
             "SELECT track_id, stream_index, kind, codec, codec_tag, time_base_num,
@@ -438,7 +437,7 @@ pub fn load_timed_tracks(
             ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let rows = db::map_db("timed tracks query", rows)?;
+    let rows = crate::storage::db::map_db("timed tracks query", rows)?;
     let mut tracks = Vec::with_capacity(rows.len());
     for (
         track_id,
@@ -523,7 +522,7 @@ pub fn load_media_frames(
     version_id: &str,
     track_id: &str,
 ) -> Result<Vec<StoredMediaFrame>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "media frames prepare",
         conn.prepare(
             "SELECT track_id, frame_key, decode_index, source_pts_ticks, duration_ticks,
@@ -555,7 +554,7 @@ pub fn load_media_frames(
             ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let rows = db::map_db("media frames query", rows)?;
+    let rows = crate::storage::db::map_db("media frames query", rows)?;
     let mut frames = Vec::with_capacity(rows.len());
     for (
         track_id,

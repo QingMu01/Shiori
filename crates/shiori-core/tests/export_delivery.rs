@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use shiori_api::*;
-use shiori_core::auth::sha256_hex;
-use shiori_core::media::decode_png_bytes;
+use shiori_core::preview::media::decode_png_bytes;
+use shiori_core::process::auth::sha256_hex;
 use shiori_core::samples::{self, SampleCode};
 use tempfile::TempDir;
 
@@ -903,7 +903,8 @@ fn export_frames_source_files_manifest_limits_and_validation() {
         let bytes = fs::read(&path).expect("output file exists");
         assert_eq!(bytes.len() as u64, output["size_bytes"].as_u64().unwrap());
         assert_eq!(sha256_hex(&bytes), output["sha256"].as_str().unwrap());
-        shiori_core::export_manifest::verify_png_no_ancillary(&bytes).expect("no ancillary chunks");
+        shiori_core::export::manifest::verify_png_no_ancillary(&bytes)
+            .expect("no ancillary chunks");
         let decoded = decode_png_bytes(&bytes).expect("decode png");
         assert_eq!(decoded.width, 64);
         assert_eq!(decoded.height, 64);

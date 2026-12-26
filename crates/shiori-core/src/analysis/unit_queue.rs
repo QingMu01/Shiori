@@ -5,8 +5,6 @@ use rusqlite::{Connection, params};
 use shiori_api::ApiError;
 
 use super::units::UnitSpec;
-use crate::db;
-use crate::jobs::{self};
 
 type UnitBrief = (i64, String, Option<String>, String);
 
@@ -14,7 +12,7 @@ pub(super) fn unit_row_id(
     conn: &Connection,
     spec: &UnitSpec,
 ) -> Result<Option<UnitBrief>, ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis unit lookup",
         conn.query_row(
             "SELECT unit_id, status, wait_reason, input_digest FROM analysis_units
@@ -38,7 +36,7 @@ pub(super) fn matching_inflight_unit(
     conn: &Connection,
     spec: &UnitSpec,
 ) -> Result<Option<(i64, String)>, ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis inflight unit lookup",
         conn.query_row(
             "SELECT unit_id, status FROM analysis_units
@@ -68,7 +66,7 @@ pub(super) fn matching_failed_unit(
     conn: &Connection,
     spec: &UnitSpec,
 ) -> Result<Option<i64>, ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis failed unit lookup",
         conn.query_row(
             "SELECT unit_id FROM analysis_units
@@ -98,7 +96,7 @@ pub(super) fn matching_cancelled_unit(
     conn: &Connection,
     spec: &UnitSpec,
 ) -> Result<Option<i64>, ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis cancelled unit lookup",
         conn.query_row(
             "SELECT unit_id FROM analysis_units
@@ -140,7 +138,7 @@ pub(super) fn latest_unit_for_scope(
     conn: &Connection,
     spec: &UnitSpec,
 ) -> Result<Option<LatestUnitRow>, ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis latest unit lookup",
         conn.query_row(
             "SELECT status, input_digest, provider_id, model, model_version, error_json
@@ -191,7 +189,7 @@ pub(super) fn matching_active_exact_excluding(
     spec: &UnitSpec,
     exclude_unit_id: Option<i64>,
 ) -> Result<Option<(i64, String)>, ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis active exact lookup",
         conn.query_row(
             "SELECT unit_id, status FROM analysis_units
@@ -231,7 +229,7 @@ pub(super) fn queued_unit_for_scope_excluding(
     spec: &UnitSpec,
     exclude_unit_id: Option<i64>,
 ) -> Result<Option<i64>, ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis queued scope lookup",
         conn.query_row(
             "SELECT unit_id FROM analysis_units
@@ -268,7 +266,7 @@ pub(super) fn merge_unit_into(
     if from_unit_id == to_unit_id {
         return Ok(());
     }
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "merged unit jobs prepare",
         conn.prepare(
             "SELECT DISTINCT job_id FROM job_items WHERE unit_id = ?1 ORDER BY job_id ASC",
@@ -277,16 +275,16 @@ pub(super) fn merge_unit_into(
     let job_ids = statement
         .query_map(params![from_unit_id], |row| row.get::<_, String>(0))
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let job_ids = db::map_db("merged unit jobs", job_ids)?;
+    let job_ids = crate::storage::db::map_db("merged unit jobs", job_ids)?;
     drop(statement);
-    db::map_db(
+    crate::storage::db::map_db(
         "job items retarget unit",
         conn.execute(
             "UPDATE job_items SET unit_id = ?1, updated_at = ?2 WHERE unit_id = ?3",
             params![to_unit_id, now_text, from_unit_id],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "duplicate unit delete",
         conn.execute(
             "DELETE FROM analysis_units WHERE unit_id = ?1",
@@ -294,7 +292,7 @@ pub(super) fn merge_unit_into(
         ),
     )?;
     for job_id in job_ids {
-        let active: Option<i64> = db::map_db(
+        let active: Option<i64> = crate::storage::db::map_db(
             "merged unit job status",
             conn.query_row(
                 "SELECT 1 FROM jobs WHERE job_id = ?1 AND status IN ('queued', 'running')",
@@ -304,7 +302,7 @@ pub(super) fn merge_unit_into(
             .optional(),
         )?;
         if active.is_some() {
-            jobs::refresh_job_progress(conn, &job_id, now_text)?;
+            crate::jobs::refresh_job_progress(conn, &job_id, now_text)?;
         }
     }
     Ok(())
@@ -325,7 +323,7 @@ pub(super) fn upsert_queued_for_spec(
             merge_unit_into(conn, queued_id, existing_id, now_text)?;
         }
         if status == "queued" && job_id.is_some() {
-            db::map_db(
+            crate::storage::db::map_db(
                 "analysis unit reuse update",
                 conn.execute(
                     "UPDATE analysis_units
@@ -339,7 +337,7 @@ pub(super) fn upsert_queued_for_spec(
         return Ok(existing_id);
     }
     if let Some(queued_id) = queued_unit_for_scope(conn, spec)? {
-        db::map_db(
+        crate::storage::db::map_db(
             "analysis queued unit retarget",
             conn.execute(
                 "UPDATE analysis_units
@@ -365,7 +363,7 @@ pub(super) fn upsert_queued_for_spec(
         )?;
         return Ok(queued_id);
     }
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis unit insert",
         conn.execute(
             "INSERT INTO analysis_units(
@@ -392,7 +390,7 @@ pub(super) fn upsert_queued_for_spec(
             ],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis unit id read",
         conn.query_row("SELECT last_insert_rowid()", [], |row| row.get(0)),
     )

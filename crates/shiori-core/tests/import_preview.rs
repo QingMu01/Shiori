@@ -327,7 +327,10 @@ fn import_plan_commit_and_previews_end_to_end() {
         .decode(&read.data_base64)
         .unwrap();
     assert_eq!(read.byte_length as usize, bytes.len());
-    assert_eq!(read.image_sha256, shiori_core::auth::sha256_hex(&bytes));
+    assert_eq!(
+        read.image_sha256,
+        shiori_core::process::auth::sha256_hex(&bytes)
+    );
     let (width, height, rgba) = decode_png_rgba(&bytes);
     assert_eq!((width, height), (draft_preview.width, draft_preview.height));
     // Label area above preview_rect must not be touched by source pixels; the
@@ -472,7 +475,7 @@ fn import_plan_commit_and_previews_end_to_end() {
     let raw = base64::engine::general_purpose::STANDARD
         .decode(content.data_base64)
         .unwrap();
-    assert_eq!(shiori_core::auth::sha256_hex(&raw), content.sha256);
+    assert_eq!(shiori_core::process::auth::sha256_hex(&raw), content.sha256);
 
     // Preview filmstrip for A and B differ despite shared Blob.
     let a_version = a_view.current_version_id.clone();
@@ -1960,7 +1963,7 @@ fn preview_outbox_fault_replay_produces_single_output() {
             "INSERT INTO outbox(kind, payload_json, created_at) VALUES ('derived.preview', ?1, ?2)",
             rusqlite::params![
                 json!({"asset_id": asset_id, "version_id": version_id}).to_string(),
-                shiori_core::time::now_rfc3339()
+                shiori_core::storage::time::now_rfc3339()
             ],
         )
         .unwrap();
@@ -2493,7 +2496,7 @@ fn non_default_named_sequence_previews_and_cache_keys() {
             let len = (rect.width * 4) as usize;
             pixels.extend_from_slice(&atlas[start..start + len]);
         }
-        shiori_core::auth::sha256_hex(&pixels)
+        shiori_core::process::auth::sha256_hex(&pixels)
     };
     let expected_fingerprint = |key: &str,
                                 sequence: &str,
@@ -2506,7 +2509,10 @@ fn non_default_named_sequence_previews_and_cache_keys() {
             "shiori-frame-fingerprint-v1\n{blob_sha}\n{version_id}\n{key}\nx={};y={};width={};height={}\n{sequence}\n{sequence_frames}\n{timing}\n{loop_text}",
             rect.x, rect.y, rect.width, rect.height
         );
-        format!("fp1_{}", shiori_core::auth::sha256_hex(text.as_bytes()))
+        format!(
+            "fp1_{}",
+            shiori_core::process::auth::sha256_hex(text.as_bytes())
+        )
     };
 
     let default_filmstrip = admin

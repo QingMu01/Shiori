@@ -385,11 +385,11 @@ fn rehash_manifest(backup_dir: &Path, mutate: impl FnOnce(&mut Value)) {
     let bytes = fs::read(&manifest_path).expect("manifest");
     let mut value: Value = serde_json::from_slice(&bytes).expect("manifest json");
     let catalog_bytes = fs::read(backup_dir.join("catalog.db")).expect("catalog");
-    let catalog_sha = shiori_core::auth::sha256_hex(&catalog_bytes);
+    let catalog_sha = shiori_core::process::auth::sha256_hex(&catalog_bytes);
     value["catalog_sha256"] = Value::String(catalog_sha);
     mutate(&mut value);
-    let canonical =
-        shiori_core::canonical_json::canonical_json_bytes(&value).expect("canonical manifest");
+    let canonical = shiori_core::storage::canonical_json::canonical_json_bytes(&value)
+        .expect("canonical manifest");
     fs::write(&manifest_path, canonical).expect("write manifest");
 }
 
@@ -429,24 +429,24 @@ fn backup_create_verify_manifest_and_path_guards() {
     let manifest_bytes = fs::read(backup_path.join("backup.json")).unwrap();
     let manifest_value: Value = serde_json::from_slice(&manifest_bytes).unwrap();
     assert_eq!(
-        shiori_core::canonical_json::canonical_json_bytes(&manifest_value).unwrap(),
+        shiori_core::storage::canonical_json::canonical_json_bytes(&manifest_value).unwrap(),
         manifest_bytes
     );
     assert_eq!(
-        shiori_core::auth::sha256_hex(&manifest_bytes),
+        shiori_core::process::auth::sha256_hex(&manifest_bytes),
         info.snapshot_sha256
     );
     assert_eq!(manifest_value["schema"], json!("shiori-backup-manifest-v1"));
     assert_eq!(manifest_value["backup_id"], json!(info.backup_id));
     assert_eq!(
         manifest_value["catalog_sha256"],
-        json!(shiori_core::auth::sha256_hex(
+        json!(shiori_core::process::auth::sha256_hex(
             fs::read(backup_path.join("catalog.db")).unwrap()
         ))
     );
     assert_eq!(
         manifest_value["library_meta_sha256"],
-        json!(shiori_core::auth::sha256_hex(
+        json!(shiori_core::process::auth::sha256_hex(
             fs::read(backup_path.join("library.json")).unwrap()
         ))
     );
@@ -717,7 +717,8 @@ fn backup_verify_detects_corruption() {
         serde_json::to_vec_pretty(&meta).unwrap(),
     )
     .unwrap();
-    let meta_sha = shiori_core::auth::sha256_hex(fs::read(copy.join("library.json")).unwrap());
+    let meta_sha =
+        shiori_core::process::auth::sha256_hex(fs::read(copy.join("library.json")).unwrap());
     rehash_manifest(&copy, |value| {
         value["library_meta_sha256"] = json!(meta_sha);
     });
@@ -735,7 +736,8 @@ fn backup_verify_detects_corruption() {
         serde_json::to_vec_pretty(&meta).unwrap(),
     )
     .unwrap();
-    let meta_sha = shiori_core::auth::sha256_hex(fs::read(copy.join("library.json")).unwrap());
+    let meta_sha =
+        shiori_core::process::auth::sha256_hex(fs::read(copy.join("library.json")).unwrap());
     rehash_manifest(&copy, |value| {
         value["library_schema_version"] = json!(99);
         value["library_meta_sha256"] = json!(meta_sha);
@@ -2014,8 +2016,8 @@ fn build_backup_from_library(library: &Path, backup_path: &Path, schema_version:
         blob_bytes += *size;
         blob_entries.push(json!({ "sha256": sha, "size_bytes": size }));
     }
-    let catalog_sha = shiori_core::auth::sha256_hex(fs::read(&catalog_path).unwrap());
-    let meta_sha = shiori_core::auth::sha256_hex(&library_meta);
+    let catalog_sha = shiori_core::process::auth::sha256_hex(fs::read(&catalog_path).unwrap());
+    let meta_sha = shiori_core::process::auth::sha256_hex(&library_meta);
     let meta_value: Value = serde_json::from_slice(&library_meta).unwrap();
     let manifest = json!({
         "schema": "shiori-backup-manifest-v1",
@@ -2035,9 +2037,9 @@ fn build_backup_from_library(library: &Path, backup_path: &Path, schema_version:
         },
         "excludes": ["backups", "core.lock", "derived", "tmp"],
     });
-    let bytes = shiori_core::canonical_json::canonical_json_bytes(&manifest).unwrap();
+    let bytes = shiori_core::storage::canonical_json::canonical_json_bytes(&manifest).unwrap();
     fs::write(backup_path.join("backup.json"), &bytes).unwrap();
-    shiori_core::auth::sha256_hex(&bytes)
+    shiori_core::process::auth::sha256_hex(&bytes)
 }
 
 #[test]
@@ -3257,7 +3259,7 @@ fn fault_backup_after_rename_recovers_with_same_idempotency_key() {
     assert!(destination.is_dir());
     let manifest_bytes = fs::read(destination.join("backup.json")).expect("manifest");
     let manifest: Value = serde_json::from_slice(&manifest_bytes).expect("manifest json");
-    let published_sha = shiori_core::auth::sha256_hex(&manifest_bytes);
+    let published_sha = shiori_core::process::auth::sha256_hex(&manifest_bytes);
     assert_eq!(
         db_count(
             &open_db(&ws.library),

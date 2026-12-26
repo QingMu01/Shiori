@@ -12,10 +12,8 @@ use shiori_api::{
     Placement, SequenceView, TechnicalFacts,
 };
 
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::media;
 use crate::preview::{PreviewFileInfo, PreviewFilePixels};
+use crate::process::dispatch::AuthContext;
 
 pub const DRAFT_RETENTION_SECONDS: i64 = 3600;
 
@@ -181,7 +179,7 @@ pub(super) struct DraftFileData {
     pub(super) ordinal: u32,
     pub(super) source: String,
     pub(super) name: String,
-    pub(super) decoded: media::DecodedSource,
+    pub(super) decoded: crate::preview::media::DecodedSource,
     pub(super) technical_facts: TechnicalFacts,
 }
 
@@ -236,7 +234,7 @@ pub(crate) fn find_draft_item_in_plan(
     item_index: u32,
 ) -> Result<DraftItemRecord, ApiError> {
     let plan: DraftPlan = serde_json::from_str(plan_json)
-        .map_err(|error| db::internal_error("draft plan decode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("draft plan decode", error))?;
     plan.items
         .into_iter()
         .find(|item| item.index == item_index)
@@ -336,7 +334,7 @@ pub(crate) fn purge_expired_drafts_tx(
     now_text: &str,
 ) -> Result<Vec<String>, ApiError> {
     let expired_ids: Vec<String> = {
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "expired draft select prepare",
             conn.prepare(
                 "SELECT draft_id FROM import_drafts
@@ -355,26 +353,29 @@ pub(crate) fn purge_expired_drafts_tx(
         let rows = statement
             .query_map(params![now, now_text], |row| row.get::<_, String>(0))
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("expired draft select", rows)?
+        crate::storage::db::map_db("expired draft select", rows)?
     };
     let mut paths = Vec::new();
     for draft_id in expired_ids {
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "expired draft preview select prepare",
             conn.prepare("SELECT relative_path FROM draft_previews WHERE draft_id = ?1"),
         )?;
         let rows = statement
             .query_map(params![draft_id], |row| row.get::<_, String>(0))
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        paths.extend(db::map_db("expired draft preview select", rows)?);
-        db::map_db(
+        paths.extend(crate::storage::db::map_db(
+            "expired draft preview select",
+            rows,
+        )?);
+        crate::storage::db::map_db(
             "expired draft preview delete",
             conn.execute(
                 "DELETE FROM draft_previews WHERE draft_id = ?1",
                 params![draft_id],
             ),
         )?;
-        db::map_db(
+        crate::storage::db::map_db(
             "expired draft delete",
             conn.execute(
                 "DELETE FROM import_drafts WHERE draft_id = ?1",

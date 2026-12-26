@@ -13,9 +13,8 @@ use super::profile::package_files_for_version;
 use super::registry::format_descriptor;
 use super::store::{insert_parsed_content_tx, load_profile_view, load_units_visible};
 use crate::assets::{self, VersionRow};
-use crate::db;
-use crate::state::CoreState;
-use crate::time::now_rfc3339;
+use crate::process::state::CoreState;
+use crate::storage::time::now_rfc3339;
 
 /// Returns the content format identity used by search snapshot/facets.
 pub(crate) fn search_format_identity(
@@ -109,7 +108,9 @@ pub(crate) fn content_doc_json(conn: &Connection, version_id: &str) -> Result<St
             }))
         })
         .collect();
-    Ok(crate::store::canonical_json(&Value::Array(payload)))
+    Ok(crate::storage::store::canonical_json(&Value::Array(
+        payload,
+    )))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,7 +134,7 @@ pub(crate) fn parse_content_doc_json(raw: &str) -> Result<Vec<ContentDocEntry>, 
         return Ok(Vec::new());
     }
     let value: Value = serde_json::from_str(raw)
-        .map_err(|error| db::internal_error("search content_json decode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("search content_json decode", error))?;
     let Some(items) = value.as_array() else {
         return Ok(Vec::new());
     };
@@ -203,14 +204,14 @@ fn _content_placeholder(_: HashMap<String, String>, _: FileRefView, _: &Path) {}
 pub(crate) fn repair_missing_content_for_read(state: &CoreState) -> Result<u64, ApiError> {
     {
         let conn = state.db.lock();
-        if crate::derived::derived_paused_conn(&conn)? {
+        if crate::jobs::derived::derived_paused_conn(&conn)? {
             return Ok(0);
         }
     }
     match repair_missing_content(state) {
         Ok(count) => Ok(count),
         Err(error) => {
-            crate::log::warn(
+            crate::process::log::warn(
                 "content_repair_failed",
                 &[
                     ("error_code", Value::String(error.code.as_str().to_string())),
@@ -228,7 +229,7 @@ pub(crate) fn repair_missing_content_for_read(state: &CoreState) -> Result<u64, 
 pub(crate) fn repair_missing_content(state: &CoreState) -> Result<u64, ApiError> {
     let active: Vec<(String, String)> = {
         let conn = state.db.lock();
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "content repair active prepare",
             conn.prepare(
                 "SELECT a.asset_id, a.current_version_id
@@ -245,7 +246,7 @@ pub(crate) fn repair_missing_content(state: &CoreState) -> Result<u64, ApiError>
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("content repair active query", rows)?
+        crate::storage::db::map_db("content repair active query", rows)?
     };
     let mut repaired = 0u64;
     for (asset_id, version_id) in active {
@@ -281,7 +282,7 @@ pub(crate) fn repair_missing_content(state: &CoreState) -> Result<u64, ApiError>
         let parsed = parse_package(&primary, &files, &temp_dir)?;
         let now_text = now_rfc3339();
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
         insert_parsed_content_tx(
             &tx,
             &version.version_id,
@@ -289,7 +290,7 @@ pub(crate) fn repair_missing_content(state: &CoreState) -> Result<u64, ApiError>
             &parsed,
             &now_text,
         )?;
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         repaired += 1;
     }
     Ok(repaired)

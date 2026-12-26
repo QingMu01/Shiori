@@ -40,9 +40,6 @@ use serde::Serialize;
 use serde_json::Value;
 use shiori_api::{AnalysisUnitError, ApiError};
 
-use crate::db;
-use crate::params;
-
 pub(crate) use self::auto_enqueue::{
     on_media_index_ready_tx, on_metadata_updated_tx, on_version_created_tx,
 };
@@ -111,13 +108,13 @@ pub(super) fn decode_unit_error(raw: Option<&str>) -> Option<AnalysisUnitError> 
 }
 
 pub(super) fn invalid(field: &str, reason: &str, message: impl Into<String>) -> ApiError {
-    params::invalid_params(message)
+    crate::process::params::invalid_params(message)
         .with_detail("field", field)
         .with_detail("reason", reason)
 }
 
 pub(super) fn serialize_value<T: Serialize>(value: &T) -> Result<Value, ApiError> {
-    serde_json::to_value(value).map_err(|error| db::internal_error("encode", error))
+    serde_json::to_value(value).map_err(|error| crate::storage::db::internal_error("encode", error))
 }
 
 pub(crate) type ProviderIdentity = (String, String, String);
@@ -138,10 +135,10 @@ mod tests {
     use super::semantic::semantic_plan;
     use crate::assets;
     use crate::library::Library;
-    use crate::quota::QuotaTracker;
-    use crate::shutdown::Shutdown;
-    use crate::state::CoreState;
-    use crate::time::now_rfc3339;
+    use crate::process::quota::QuotaTracker;
+    use crate::process::shutdown::Shutdown;
+    use crate::process::state::CoreState;
+    use crate::storage::time::now_rfc3339;
 
     fn assert_protocol(result: Result<Vec<u8>, HttpError>, label: &str) {
         match result {

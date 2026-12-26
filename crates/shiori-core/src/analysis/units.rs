@@ -14,7 +14,6 @@ use super::timed_units::{
     transcription_segments, version_is_timed,
 };
 use crate::assets::{self, AssetRow, VersionRow};
-use crate::db;
 
 #[derive(Debug, serde::Deserialize)]
 struct StoredOcrResult {
@@ -58,7 +57,7 @@ pub(crate) fn current_ocr_frame_count(
                 &timed_frame.frame,
                 &identity,
             );
-            let exists: Option<i64> = db::map_db(
+            let exists: Option<i64> = crate::storage::db::map_db(
                 "timed ocr result exists lookup",
                 conn.query_row(
                     "SELECT 1 FROM analysis_results
@@ -87,7 +86,7 @@ pub(crate) fn current_ocr_frame_count(
     }
     for frame in applicable_frames(version) {
         let digest = ocr_digest_for(version, &frame, &identity)?;
-        let exists: Option<i64> = db::map_db(
+        let exists: Option<i64> = crate::storage::db::map_db(
             "ocr result exists lookup",
             conn.query_row(
                 "SELECT 1 FROM analysis_results
@@ -144,7 +143,7 @@ pub(crate) fn current_ocr_entries(
                 &timed_frame.frame,
                 &identity,
             );
-            let raw: Option<String> = db::map_db(
+            let raw: Option<String> = crate::storage::db::map_db(
                 "timed ocr result lookup",
                 conn.query_row(
                     "SELECT result_json FROM analysis_results
@@ -202,7 +201,7 @@ pub(crate) fn current_ocr_entries(
     }
     for frame in applicable_frames(version) {
         let digest = ocr_digest_for(version, &frame, &identity)?;
-        let raw: Option<String> = db::map_db(
+        let raw: Option<String> = crate::storage::db::map_db(
             "ocr result lookup",
             conn.query_row(
                 "SELECT result_json FROM analysis_results
@@ -457,7 +456,7 @@ pub(crate) fn result_is_valid_identity(
         spec.task_kind,
         TaskKind::SemanticAnalysis | TaskKind::Ocr | TaskKind::Transcription
     ) {
-        db::map_db(
+        crate::storage::db::map_db(
             "result validity",
             conn.query_row(
                 "SELECT 1 FROM analysis_results
@@ -480,7 +479,7 @@ pub(crate) fn result_is_valid_identity(
             .optional(),
         )?
     } else {
-        db::map_db(
+        crate::storage::db::map_db(
             "vector result validity",
             conn.query_row(
                 "SELECT 1 FROM analysis_vectors

@@ -11,11 +11,12 @@ use super::{
     ExtractedFrameMeta, ExtractedSourceFrame, FRAME_EXTRACT_TIMEOUT_MS,
     MAX_TIMED_TASK_DECODED_BYTES, StoredMediaFrame, TimedMappedTarget,
 };
-use crate::auth::sha256_hex;
 use crate::content::tools::{self, MediaTools};
-use crate::db;
-use crate::media::{DecodedPixels, MAX_SOURCE_BYTES, MAX_SOURCE_DIMENSION, MAX_SOURCE_PIXELS};
-use crate::state::CoreState;
+use crate::preview::media::{
+    DecodedPixels, MAX_SOURCE_BYTES, MAX_SOURCE_DIMENSION, MAX_SOURCE_PIXELS,
+};
+use crate::process::auth::sha256_hex;
+use crate::process::state::CoreState;
 
 /// Enforces the per-task raw decoded byte budget for unique source frames.
 pub fn ensure_timed_decode_budget(unique_frames: usize, frame_bytes: u64) -> Result<(), ApiError> {
@@ -486,7 +487,7 @@ pub fn update_media_frame_digests(
     }
     let conn = state.db.lock();
     for (decode_index, source) in extracted {
-        db::map_db(
+        crate::storage::db::map_db(
             "media frame digest update",
             conn.execute(
                 "UPDATE media_frames SET pixel_sha256 = ?1

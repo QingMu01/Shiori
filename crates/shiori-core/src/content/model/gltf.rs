@@ -15,7 +15,6 @@ use super::{
     register_dependency, resolve_dependency, unique_name,
 };
 use crate::content::{FormatDescriptor, PackageFile, ParsedContent};
-use crate::media;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TextureImage {
@@ -931,7 +930,7 @@ pub(crate) fn parse(
                             None,
                         );
                         texture_budget.reserve_png_bytes(&bytes)?;
-                        match media::decode_png_bytes(&bytes) {
+                        match crate::preview::media::decode_png_bytes(&bytes) {
                             Ok(decoded) => {
                                 info_path = Some(format!("embedded:texture/{index}"));
                                 present = true;
@@ -1015,7 +1014,7 @@ pub(crate) fn parse(
                 None,
             );
             texture_budget.reserve_png_bytes(bytes)?;
-            match media::decode_png_bytes(bytes) {
+            match crate::preview::media::decode_png_bytes(bytes) {
                 Ok(decoded) => {
                     info_path = Some(format!("embedded:texture/{index}"));
                     present = true;

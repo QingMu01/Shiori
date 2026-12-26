@@ -4,11 +4,14 @@
 //!
 //! `geometry`, `sampling` and `media_timing` are pure; `probe`, `tracks` and
 //! `resolution` talk to the external tools and the database; `preview` and
-//! `audition` render derived outputs. This file holds the extractor/processor
-//! identities, the shared row types and the re-exports other modules use.
+//! `audition` render derived outputs; `media_index` runs the checkpointed index
+//! job (subtitles, storyboard frames, waveforms). This file holds the
+//! extractor/processor identities, the shared row types and the re-exports
+//! other modules use.
 
 mod audition;
 mod geometry;
+pub mod media_index;
 mod media_timing;
 mod preview;
 mod probe;
@@ -19,7 +22,7 @@ mod tracks;
 use serde::{Deserialize, Serialize};
 use shiori_api::Rational;
 
-use crate::media::DecodedPixels;
+use crate::preview::media::DecodedPixels;
 
 pub use self::audition::{
     audio_input_start_ms, extract_audio_wav, extract_embedded_subtitle, map_plan_to_mapped_targets,

@@ -18,13 +18,10 @@ use super::{
     BackupManifest, LibraryMeta, PENDING_PUBLICATION_SETTING_PREFIX, STAGING_MARKER_SUFFIX,
     STAGING_SUFFIX, STALE_ORPHAN_MARKER_AGE_SECONDS,
 };
-use crate::auth::sha256_hex;
-use crate::db::{self};
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::now_epoch;
+use crate::process::auth::sha256_hex;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::now_epoch;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -87,7 +84,7 @@ impl StagingGuard {
                 .marker_file
                 .as_mut()
                 .expect("marker file present during creation");
-            let locked = crate::lock::try_lock_exclusive(file).map_err(|error| {
+            let locked = crate::process::lock::try_lock_exclusive(file).map_err(|error| {
                 log_io_error("staging marker lock", error);
                 ApiError::new(ErrorCode::Internal, "failed to lock staging marker")
             })?;
@@ -104,8 +101,9 @@ impl StagingGuard {
                 created_at_epoch: now_epoch(),
                 pid: std::process::id(),
             };
-            let bytes = serde_json::to_vec(&marker)
-                .map_err(|error| db::internal_error("staging marker encode", error))?;
+            let bytes = serde_json::to_vec(&marker).map_err(|error| {
+                crate::storage::db::internal_error("staging marker encode", error)
+            })?;
             file.write_all(&bytes).map_err(|error| {
                 log_io_error("staging marker write", error);
                 ApiError::new(ErrorCode::Internal, "failed to write staging marker")
@@ -204,7 +202,7 @@ fn claim_staging_marker(path: &Path, operation: &str, staging_id: &str) -> Optio
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     let mut file = options.open(path).ok()?;
-    match crate::lock::try_lock_exclusive(&file).ok()? {
+    match crate::process::lock::try_lock_exclusive(&file).ok()? {
         true => {}
         false => return None,
     }
@@ -305,13 +303,13 @@ fn load_pending_publication(
 ) -> Result<Option<PendingPublication>, ApiError> {
     let raw = {
         let conn = state.db.lock();
-        store::get_setting(&conn, setting_key)?
+        crate::storage::store::get_setting(&conn, setting_key)?
     };
     let Some(raw) = raw else {
         return Ok(None);
     };
     let pending: PendingPublication = serde_json::from_str(&raw)
-        .map_err(|error| db::internal_error("pending publication decode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("pending publication decode", error))?;
     if pending.version != 1 {
         return Err(ApiError::new(
             ErrorCode::Internal,
@@ -327,24 +325,24 @@ pub(super) fn save_pending_publication(
     pending: &PendingPublication,
 ) -> Result<(), ApiError> {
     let raw = serde_json::to_string(pending)
-        .map_err(|error| db::internal_error("pending publication encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("pending publication encode", error))?;
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
-    store::set_setting(&tx, setting_key, &raw)?;
-    db::map_db("transaction commit", tx.commit())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
+    crate::storage::store::set_setting(&tx, setting_key, &raw)?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     Ok(())
 }
 
 pub(super) fn clear_pending_publication(state: &CoreState, setting_key: &str) {
     let outcome = (|| -> Result<(), ApiError> {
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
-        store::delete_setting(&tx, setting_key)?;
-        db::map_db("transaction commit", tx.commit())?;
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
+        crate::storage::store::delete_setting(&tx, setting_key)?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         Ok(())
     })();
     if let Err(error) = outcome {
-        crate::log::error(
+        crate::process::log::error(
             "pending_publication_clear_failed",
             &[
                 ("code", Value::String(error.code.as_str().to_string())),
@@ -473,9 +471,9 @@ fn finalize_pending_publication(
     let now_text = pending.request_at.clone();
     let now = now_epoch().max(pending.request_epoch);
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(
+        && let Some(replayed) = crate::storage::store::check_idempotency(
             &tx,
             &principal,
             &pending.method,
@@ -484,8 +482,8 @@ fn finalize_pending_publication(
             now,
         )?
     {
-        store::delete_setting(&tx, setting_key)?;
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::store::delete_setting(&tx, setting_key)?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let result = &pending.result;
@@ -541,7 +539,7 @@ fn finalize_pending_publication(
             ));
         }
     };
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -553,9 +551,9 @@ fn finalize_pending_publication(
             detail,
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             &pending.method,
@@ -566,11 +564,11 @@ fn finalize_pending_publication(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    store::delete_setting(&tx, setting_key)?;
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::storage::store::delete_setting(&tx, setting_key)?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(result.clone())
 }
 

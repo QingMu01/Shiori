@@ -6,9 +6,7 @@ use shiori_api::{ApiError, ApprovalStatus, BatchStatus};
 
 use super::rows::{ApprovalRow, load_approval, payload_digest, preview_digest, requester_matches};
 use super::{conflict, not_found};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::store::{self};
+use crate::process::dispatch::AuthContext;
 
 // ---------------------------------------------------------------------------
 // Retry resolution and consumption
@@ -95,8 +93,8 @@ pub(crate) fn consume_approval_tx(
     actor: Option<&Value>,
 ) -> Result<(), ApiError> {
     let result_json = serde_json::to_string(execution_result)
-        .map_err(|error| db::internal_error("approval result encode", error))?;
-    let changed = db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("approval result encode", error))?;
+    let changed = crate::storage::db::map_db(
         "approval consume update",
         conn.execute(
             "UPDATE approvals
@@ -120,8 +118,8 @@ pub(crate) fn consume_approval_tx(
     if let Some(actor) = actor {
         event["actor"] = actor.clone();
     }
-    store::insert_event(conn, "approval.executed", executed_at, &event)
-        .map_err(|error| db::internal_error("event insert", error))?;
+    crate::storage::store::insert_event(conn, "approval.executed", executed_at, &event)
+        .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
     Ok(())
 }
 

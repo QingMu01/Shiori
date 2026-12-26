@@ -13,10 +13,10 @@ use super::create::parse_params;
 use super::inspect_catalog::inspect_catalog;
 use super::io::{hash_file, invalid, log_io_error};
 use super::{BackupManifest, EXCLUDES, LibraryMeta};
-use crate::auth::sha256_hex;
-use crate::canonical_json::canonical_json_bytes;
-use crate::db::{self, CURRENT_SCHEMA_VERSION};
-use crate::state::CoreState;
+use crate::process::auth::sha256_hex;
+use crate::process::state::CoreState;
+use crate::storage::canonical_json::canonical_json_bytes;
+use crate::storage::db::CURRENT_SCHEMA_VERSION;
 
 // ---------------------------------------------------------------------------
 // admin.backup.verify
@@ -78,7 +78,7 @@ fn verify_inner(values: &Value) -> Result<Value, ApiError> {
     }
     let inspection = inspect_backup(path)?;
     serde_json::to_value(&inspection.result)
-        .map_err(|error| db::internal_error("backup verify result encode", error))
+        .map_err(|error| crate::storage::db::internal_error("backup verify result encode", error))
 }
 
 pub(super) struct BackupInspection {

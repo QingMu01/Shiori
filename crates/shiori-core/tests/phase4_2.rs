@@ -1493,8 +1493,9 @@ fn frozen_sample_compare_metrics_billing_audit_and_head_unchanged() {
     assert_eq!(result.k, 5);
     assert_eq!(result.sample_hash.len(), 64);
     let expected_samples_value = serde_json::to_value(&samples).unwrap();
-    let expected_hash = shiori_core::auth::sha256_hex(
-        shiori_core::canonical_json::canonical_json_string(&expected_samples_value).unwrap(),
+    let expected_hash = shiori_core::process::auth::sha256_hex(
+        shiori_core::storage::canonical_json::canonical_json_string(&expected_samples_value)
+            .unwrap(),
     );
     assert_eq!(result.sample_hash, expected_hash);
 

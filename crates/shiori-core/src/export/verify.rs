@@ -14,11 +14,9 @@ use super::job_items::{DeliveryItemRow, load_delivery_items};
 use super::spec::with_item_context;
 use super::staging::safe_manifest_relative;
 use crate::assets;
-use crate::auth::sha256_hex;
-use crate::media;
-use crate::sessions;
-use crate::state::CoreState;
-use crate::time::now_epoch;
+use crate::process::auth::sha256_hex;
+use crate::process::state::CoreState;
+use crate::storage::time::now_epoch;
 
 pub(super) fn verify_published_target(
     target: &Path,
@@ -53,7 +51,7 @@ pub(super) fn verify_published_target(
             if meta.len() != output.size_bytes {
                 return Err(());
             }
-            let (sha, size) = media::file_sha256(&path).map_err(|_| ())?;
+            let (sha, size) = crate::preview::media::file_sha256(&path).map_err(|_| ())?;
             if size != output.size_bytes || sha != output.sha256 {
                 return Err(());
             }
@@ -220,7 +218,7 @@ pub(super) fn publish_precheck_reason(
         let Some(session_id) = delivery.owner_session_id.as_deref() else {
             return Ok(Some("session_revoked".to_string()));
         };
-        let Some(row) = sessions::find_session_by_id(&conn, session_id)? else {
+        let Some(row) = crate::process::sessions::find_session_by_id(&conn, session_id)? else {
             return Ok(Some("session_revoked".to_string()));
         };
         if row.revoked_at.is_some() {

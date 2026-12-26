@@ -247,7 +247,7 @@ fn raw_crop_rgba(rgba: &[u8], width: u32, rect: Rect) -> Vec<u8> {
 }
 
 fn raw_crop_sha256(rgba: &[u8], width: u32, rect: Rect) -> String {
-    shiori_core::auth::sha256_hex(raw_crop_rgba(rgba, width, rect))
+    shiori_core::process::auth::sha256_hex(raw_crop_rgba(rgba, width, rect))
 }
 
 fn compose_expected_canvas(
@@ -611,7 +611,7 @@ fn explicit_atlas_geometry_preview_and_validation() {
     );
     assert_eq!(
         preview.pixel_sha256,
-        shiori_core::auth::sha256_hex(&expected_canvas)
+        shiori_core::process::auth::sha256_hex(&expected_canvas)
     );
 
     let read = admin
@@ -1422,7 +1422,7 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
         assert_eq!(content.name, names[index]);
         assert_eq!(
             content.sha256,
-            shiori_core::auth::sha256_hex(&seq_bytes[index])
+            shiori_core::process::auth::sha256_hex(&seq_bytes[index])
         );
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(&content.data_base64)
@@ -1462,15 +1462,15 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
     assert_eq!(seq_manifest.frames[2].source_file, Some(FileRole::Texture));
     assert_eq!(
         seq_manifest.frames[0].pixel_sha256,
-        shiori_core::auth::sha256_hex(&seq0)
+        shiori_core::process::auth::sha256_hex(&seq0)
     );
     assert_eq!(
         seq_manifest.frames[1].pixel_sha256,
-        shiori_core::auth::sha256_hex(&seq1)
+        shiori_core::process::auth::sha256_hex(&seq1)
     );
     assert_eq!(
         seq_manifest.frames[2].pixel_sha256,
-        shiori_core::auth::sha256_hex(&seq2)
+        shiori_core::process::auth::sha256_hex(&seq2)
     );
     let seq_read = admin
         .previews_read(&PreviewReadParams {
@@ -1558,7 +1558,7 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
     );
     assert_eq!(
         atlas_manifest.frames[2].pixel_sha256,
-        shiori_core::auth::sha256_hex(&page2)
+        shiori_core::process::auth::sha256_hex(&page2)
     );
     assert_eq!(
         atlas_manifest.frames[2].source_file,
@@ -1577,7 +1577,7 @@ fn files_mode_multifile_sequence_atlas_and_bounds() {
         .expect("atlas attachment frame preview");
     assert_eq!(
         atlas_frame_preview.frames[0].pixel_sha256,
-        shiori_core::auth::sha256_hex(&page2)
+        shiori_core::process::auth::sha256_hex(&page2)
     );
     let atlas_read = admin
         .previews_read(&PreviewReadParams {
@@ -1763,7 +1763,7 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
     );
     let expected_fingerprint = format!(
         "fp1_{}",
-        shiori_core::auth::sha256_hex(fingerprint_text.as_bytes())
+        shiori_core::process::auth::sha256_hex(fingerprint_text.as_bytes())
     );
     assert_eq!(filmstrip.frames[1].fingerprint, expected_fingerprint);
 
@@ -1903,11 +1903,11 @@ fn frame_durations_timing_fingerprint_and_replace_content() {
     assert_eq!(preview.frames.len(), 2);
     assert_eq!(
         preview.frames[0].pixel_sha256,
-        shiori_core::auth::sha256_hex(&seq0_rgba)
+        shiori_core::process::auth::sha256_hex(&seq0_rgba)
     );
     assert_eq!(
         preview.frames[1].pixel_sha256,
-        shiori_core::auth::sha256_hex(&seq1_rgba)
+        shiori_core::process::auth::sha256_hex(&seq1_rgba)
     );
     // Old version remains readable.
     let old_asset = admin
@@ -2068,7 +2068,7 @@ fn hold_duplicate_empty_frame_playback_and_search_semantics() {
             height: 8,
         },
     );
-    let h0_hash = shiori_core::auth::sha256_hex(&h0_pixels);
+    let h0_hash = shiori_core::process::auth::sha256_hex(&h0_pixels);
     assert_eq!(manifest.frames[0].pixel_sha256, h0_hash);
     assert_eq!(manifest.frames[2].pixel_sha256, h0_hash);
     assert_eq!(
@@ -2082,7 +2082,7 @@ fn hold_duplicate_empty_frame_playback_and_search_semantics() {
 
     // Empty frame digest is over the fully transparent display canvas.
     let transparent_canvas = vec![0u8; 8 * 8 * 4];
-    let empty_hash = shiori_core::auth::sha256_hex(&transparent_canvas);
+    let empty_hash = shiori_core::process::auth::sha256_hex(&transparent_canvas);
     assert_eq!(manifest.frames[1].pixel_sha256, empty_hash);
     assert_ne!(
         manifest.frames[1].pixel_sha256,
@@ -2187,8 +2187,8 @@ fn hold_duplicate_empty_frame_playback_and_search_semantics() {
 
 #[test]
 fn rotated_false_normalizes_to_omitted() {
-    use shiori_core::frames::{SourceFileInfo, normalize_frame_structure_with_files};
-    use shiori_core::media;
+    use shiori_core::assets::frames::{SourceFileInfo, normalize_frame_structure_with_files};
+    use shiori_core::preview::media;
     use shiori_core::preview::{
         PreviewFileInfo, PreviewFilePixels, PreviewIdentityInput, PreviewInput, SelectedFrame,
         frame_fingerprint, plan_preview, preview_identity,
@@ -2244,7 +2244,7 @@ fn rotated_false_normalizes_to_omitted() {
     let file_info = PreviewFileInfo {
         role: FileRole::Primary,
         ordinal: 0,
-        blob_sha256: shiori_core::auth::sha256_hex(&png),
+        blob_sha256: shiori_core::process::auth::sha256_hex(&png),
         width: 16,
         height: 16,
     };
@@ -2252,7 +2252,8 @@ fn rotated_false_normalizes_to_omitted() {
         info: file_info.clone(),
         pixels: pixels.into(),
     }];
-    let processor = shiori_core::processor::selected_processor(PreviewKind::Frame).expect("proc");
+    let processor =
+        shiori_core::preview::processor::selected_processor(PreviewKind::Frame).expect("proc");
     let make_selected = |rotated: Option<bool>| SelectedFrame {
         frame_key: "f00".to_string(),
         empty: false,
@@ -2865,7 +2866,7 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
         let facts = file_ref.technical_facts.as_ref().unwrap();
         assert_eq!(
             facts.sha256,
-            shiori_core::auth::sha256_hex(&png_files[index])
+            shiori_core::process::auth::sha256_hex(&png_files[index])
         );
         assert_eq!(facts.source_width, 8);
         assert_eq!(facts.source_height, 8);
@@ -2910,7 +2911,7 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
         assert_eq!(file_ref.ordinal, (index - 1) as u32);
         assert_eq!(
             file_ref.technical_facts.as_ref().unwrap().sha256,
-            shiori_core::auth::sha256_hex(&png_files[index])
+            shiori_core::process::auth::sha256_hex(&png_files[index])
         );
     }
 
@@ -2941,7 +2942,10 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
                 format!("frame{index}.png")
             }
         );
-        assert_eq!(content.sha256, shiori_core::auth::sha256_hex(file_png));
+        assert_eq!(
+            content.sha256,
+            shiori_core::process::auth::sha256_hex(file_png)
+        );
         assert_eq!(
             base64::engine::general_purpose::STANDARD
                 .decode(&content.data_base64)
@@ -2986,10 +2990,10 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
         }
         assert_eq!(
             frame.pixel_sha256,
-            shiori_core::auth::sha256_hex(&rgba_files[index])
+            shiori_core::process::auth::sha256_hex(&rgba_files[index])
         );
     }
-    let blob_sha_ordinal1 = shiori_core::auth::sha256_hex(&png_files[2]);
+    let blob_sha_ordinal1 = shiori_core::process::auth::sha256_hex(&png_files[2]);
     let expected_fp_text = format!(
         "shiori-frame-fingerprint-v1\n{blob_sha_ordinal1}\n{version_id}\nf02\nx=0;y=0;width=8;height=8\ndefault\nf00,f01,f02,f03,f04,f05,f06,f07\n10.000\nfalse\nsource_file_ordinal=1"
     );
@@ -2997,18 +3001,18 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
         preview.frames[2].fingerprint,
         format!(
             "fp1_{}",
-            shiori_core::auth::sha256_hex(expected_fp_text.as_bytes())
+            shiori_core::process::auth::sha256_hex(expected_fp_text.as_bytes())
         )
     );
     let expected_fp_ordinal0 = format!(
         "shiori-frame-fingerprint-v1\n{}\n{version_id}\nf01\nx=0;y=0;width=8;height=8\ndefault\nf00,f01,f02,f03,f04,f05,f06,f07\n10.000\nfalse",
-        shiori_core::auth::sha256_hex(&png_files[1])
+        shiori_core::process::auth::sha256_hex(&png_files[1])
     );
     assert_eq!(
         preview.frames[1].fingerprint,
         format!(
             "fp1_{}",
-            shiori_core::auth::sha256_hex(expected_fp_ordinal0.as_bytes())
+            shiori_core::process::auth::sha256_hex(expected_fp_ordinal0.as_bytes())
         )
     );
     let preview_again = admin
@@ -3182,7 +3186,7 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
     for (index, frame) in new_preview.frames.iter().enumerate() {
         assert_eq!(
             frame.pixel_sha256,
-            shiori_core::auth::sha256_hex(&rep_rgba[index])
+            shiori_core::process::auth::sha256_hex(&rep_rgba[index])
         );
     }
     // Old version remains fully readable.
@@ -3198,7 +3202,7 @@ fn multifile_repeated_role_ordinals_content_preview_and_replace() {
         .expect("old version ordinal 6");
     assert_eq!(
         old_content.sha256,
-        shiori_core::auth::sha256_hex(&png_files[7])
+        shiori_core::process::auth::sha256_hex(&png_files[7])
     );
 
     proc.stop();
@@ -3324,7 +3328,10 @@ fn same_frame_map_sequences_reverse_and_interleaved_are_independent() {
             "shiori-frame-fingerprint-v1\n{blob_sha}\n{version_id}\n{key}\nx={};y={};width={};height={}\n{sequence}\n{sequence_frames}\n{timing}\n{loop_text}",
             rect.x, rect.y, rect.width, rect.height
         );
-        format!("fp1_{}", shiori_core::auth::sha256_hex(text.as_bytes()))
+        format!(
+            "fp1_{}",
+            shiori_core::process::auth::sha256_hex(text.as_bytes())
+        )
     };
 
     let default_filmstrip = admin

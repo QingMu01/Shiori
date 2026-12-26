@@ -5,8 +5,7 @@ use serde_json::{Value, json};
 use shiori_api::{ApiError, SearchFilters, SearchResultLevel};
 
 use super::{SEARCH_CURSOR_VERSION, invalid};
-use crate::auth::sha256_hex;
-use crate::store;
+use crate::process::auth::sha256_hex;
 
 // ---------------------------------------------------------------------------
 // Cursor
@@ -56,7 +55,7 @@ pub(super) fn cursor_payload(
 pub(super) fn encode_cursor(library_id: &str, payload: &Value) -> String {
     let checksum = sha256_hex(format!(
         "shiori-search-cursor-v1\n{library_id}\n{}",
-        store::canonical_json(payload)
+        crate::storage::store::canonical_json(payload)
     ));
     let envelope = json!({ "d": payload, "c": checksum });
     let bytes = serde_json::to_vec(&envelope).unwrap_or_default();
@@ -127,7 +126,7 @@ pub(super) fn decode_cursor(
     };
     let expected = sha256_hex(format!(
         "shiori-search-cursor-v1\n{library_id}\n{}",
-        store::canonical_json(payload)
+        crate::storage::store::canonical_json(payload)
     ));
     if checksum != expected {
         return Err(invalid_cursor());
@@ -143,16 +142,25 @@ pub(super) fn decode_cursor(
     let result_level_expected = serde_json::to_value(result_level).unwrap_or(Value::Null);
     let query_matches = fields
         .get("q")
-        .map(|value| store::canonical_json(value) == store::canonical_json(&query_expected))
+        .map(|value| {
+            crate::storage::store::canonical_json(value)
+                == crate::storage::store::canonical_json(&query_expected)
+        })
         .unwrap_or(false);
     let filters_match = fields
         .get("f")
-        .map(|value| store::canonical_json(value) == store::canonical_json(&filters_expected))
+        .map(|value| {
+            crate::storage::store::canonical_json(value)
+                == crate::storage::store::canonical_json(&filters_expected)
+        })
         .unwrap_or(false);
     let limit_matches = fields.get("l").and_then(Value::as_u64) == Some(limit as u64);
     let result_level_matches = fields
         .get("r")
-        .map(|value| store::canonical_json(value) == store::canonical_json(&result_level_expected))
+        .map(|value| {
+            crate::storage::store::canonical_json(value)
+                == crate::storage::store::canonical_json(&result_level_expected)
+        })
         .unwrap_or(false);
     let access_generation_matches =
         fields.get("g").and_then(Value::as_u64) == Some(access_generation);

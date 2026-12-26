@@ -12,8 +12,7 @@ use super::scoring::SearchCalls;
 use super::snapshot::{
     CompareSpaceOverride, SnapshotOverrides, load_snapshot_with_overrides, snapshot_state_matches,
 };
-use crate::db;
-use crate::state::CoreState;
+use crate::process::state::CoreState;
 
 pub(crate) struct CompareQueryOutput {
     pub(crate) asset_ids: Vec<String>,
@@ -72,7 +71,7 @@ pub(crate) fn run_compare_query(
         }
         let value = result?;
         let result: SearchResult = serde_json::from_value(value)
-            .map_err(|error| db::internal_error("compare decode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("compare decode", error))?;
         let must_exclude: HashSet<&str> = must_exclude.iter().map(String::as_str).collect();
         let mut asset_ids = Vec::with_capacity(result.items.len());
         let mut violations = 0u64;

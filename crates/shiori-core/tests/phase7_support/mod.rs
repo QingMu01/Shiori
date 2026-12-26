@@ -896,9 +896,9 @@ fn transcription_response(input: &Value) -> Value {
     json!({"language": "en", "segments": segments})
 }
 
-fn decode_png_input(input: &Value) -> Option<shiori_core::media::DecodedPixels> {
+fn decode_png_input(input: &Value) -> Option<shiori_core::preview::media::DecodedPixels> {
     let bytes = decode_base64(input, "image_base64");
-    shiori_core::media::decode_png_bytes(&bytes).ok()
+    shiori_core::preview::media::decode_png_bytes(&bytes).ok()
 }
 
 fn ocr_response(input: &Value) -> Value {

@@ -13,13 +13,10 @@ use super::scoring::{ResultConfidence, SequenceFrameInfo, dedup_reasons};
 use super::snapshot::Candidate;
 use super::understand::Understanding;
 use super::{LOW_CONFIDENCE_SCORE, MAX_INLINE_PREVIEW_BASE64_BYTES};
-use crate::auth::sha256_hex;
-use crate::db;
-use crate::preview::{self, PreviewIdentityInput, PreviewInput};
-use crate::processor;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::now_rfc3339;
+use crate::preview::{PreviewIdentityInput, PreviewInput};
+use crate::process::auth::sha256_hex;
+use crate::process::state::CoreState;
+use crate::storage::time::now_rfc3339;
 
 // ---------------------------------------------------------------------------
 // Cards and previews
@@ -102,10 +99,10 @@ fn upsert_preview_index(
     content_sha256: &str,
     now_text: &str,
 ) -> Result<(), ApiError> {
-    let relative_path = preview::preview_relative_path(&manifest.preview_id);
+    let relative_path = crate::preview::preview_relative_path(&manifest.preview_id);
     let manifest_json = serde_json::to_string(manifest)
-        .map_err(|error| db::internal_error("preview manifest encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("preview manifest encode", error))?;
+    crate::storage::db::map_db(
         "search preview index upsert",
         conn.execute(
             "INSERT INTO derived_outputs(
@@ -169,7 +166,7 @@ pub(crate) fn apply_search_previews(
             }
             continue;
         }
-        let selection = match preview::select_frames(
+        let selection = match crate::preview::select_frames(
             &candidate.version.frame_map,
             &candidate.version.sequences,
             candidate.version.default_sequence.as_deref(),
@@ -194,7 +191,7 @@ pub(crate) fn apply_search_previews(
             }
             continue;
         }
-        let processor = match processor::selected_processor(request.kind) {
+        let processor = match crate::preview::processor::selected_processor(request.kind) {
             Ok(processor) => processor,
             Err(_) => {
                 if request.inline {
@@ -204,7 +201,7 @@ pub(crate) fn apply_search_previews(
                 continue;
             }
         };
-        let file_infos = match preview::version_preview_file_infos(&candidate.version) {
+        let file_infos = match crate::preview::version_preview_file_infos(&candidate.version) {
             Ok(infos) => infos,
             Err(_) => {
                 if request.inline {
@@ -226,7 +223,7 @@ pub(crate) fn apply_search_previews(
             draft: None,
             files: &file_infos,
         };
-        let identity = match preview::preview_identity(&identity_input) {
+        let identity = match crate::preview::preview_identity(&identity_input) {
             Ok(identity) => identity,
             Err(_) => {
                 if request.inline {
@@ -250,7 +247,7 @@ pub(crate) fn apply_search_previews(
             }
             continue;
         }
-        let files = match preview::load_version_preview_files(root, &candidate.version) {
+        let files = match crate::preview::load_version_preview_files(root, &candidate.version) {
             Ok(files) => files,
             Err(_) => {
                 if request.inline {
@@ -273,7 +270,7 @@ pub(crate) fn apply_search_previews(
             draft: None,
             files: &files,
         };
-        let plan = match preview::plan_preview(&input) {
+        let plan = match crate::preview::plan_preview(&input) {
             Ok(plan) => plan,
             Err(_) => {
                 if request.inline {
@@ -292,7 +289,7 @@ pub(crate) fn apply_search_previews(
             version_id: manifest.version_id.clone(),
         });
         if request.inline {
-            let bytes = match preview::render_plan_png(&plan, &files) {
+            let bytes = match crate::preview::render_plan_png(&plan, &files) {
                 Ok(bytes) => bytes,
                 Err(_) => {
                     inline_omitted = true;
@@ -316,7 +313,7 @@ pub(crate) fn apply_search_previews(
                 });
                 continue;
             }
-            if preview::write_preview_cache(root, &manifest.preview_id, &bytes).is_err() {
+            if crate::preview::write_preview_cache(root, &manifest.preview_id, &bytes).is_err() {
                 inline_omitted = true;
                 push_unique(truncation_reasons, "inline_preview_unavailable");
                 pending.push(PendingPreviewIndex {
@@ -486,7 +483,7 @@ pub(super) fn build_suggestions(
                 let from_explicit = explicit
                     .as_object()
                     .is_some_and(|object| object.contains_key(field));
-                let rendered = store::canonical_json(value);
+                let rendered = crate::storage::store::canonical_json(value);
                 if from_explicit {
                     suggestions.push(format!("Relax explicit filter {field}={rendered}."));
                 } else {

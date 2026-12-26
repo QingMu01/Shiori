@@ -20,11 +20,9 @@ use super::manifest::{
 };
 use super::{TRANSFER_PACKAGE_SCHEMA_VERSION, conflict, invalid, log_io, not_found};
 use crate::assets::{self, AssetRow};
-use crate::auth::sha256_hex;
-use crate::blob;
-use crate::canonical_json::canonical_json_bytes;
-use crate::db;
-use crate::state::CoreState;
+use crate::process::auth::sha256_hex;
+use crate::process::state::CoreState;
+use crate::storage::canonical_json::canonical_json_bytes;
 
 // ---------------------------------------------------------------------------
 // Export snapshot and package publication
@@ -38,7 +36,7 @@ fn load_metadata_view_for_export(
     conn: &Connection,
     asset: &AssetRow,
 ) -> Result<MetadataView, ApiError> {
-    let field_sources = crate::metadata_commands::load_field_sources(conn, &asset.asset_id)?;
+    let field_sources = crate::metadata::commands::load_field_sources(conn, &asset.asset_id)?;
     let history = assets::load_history(conn, &asset.asset_id)?;
     Ok(MetadataView {
         revision: asset.metadata_revision,
@@ -49,7 +47,7 @@ fn load_metadata_view_for_export(
 }
 
 fn load_package_rights(conn: &Connection, asset_id: &str) -> Result<PackageRights, ApiError> {
-    let row = db::map_db(
+    let row = crate::storage::db::map_db(
         "transfer rights lookup",
         conn.query_row(
             "SELECT source_credential_known, source_credential,
@@ -112,7 +110,7 @@ fn load_package_rights(conn: &Connection, asset_id: &str) -> Result<PackageRight
         updated_by_json,
     )) = row
     else {
-        return Err(db::internal_error(
+        return Err(crate::storage::db::internal_error(
             "transfer rights lookup",
             "asset is missing rights row",
         ));
@@ -171,10 +169,11 @@ fn load_package_rights(conn: &Connection, asset_id: &str) -> Result<PackageRight
             value: note_value,
         },
     );
-    let updated_by: ActorRef = serde_json::from_str(&updated_by_json)
-        .map_err(|error| db::internal_error("transfer rights updated_by decode", error))?;
+    let updated_by: ActorRef = serde_json::from_str(&updated_by_json).map_err(|error| {
+        crate::storage::db::internal_error("transfer rights updated_by decode", error)
+    })?;
     let history_rows: Vec<PackageRightsHistory> = {
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "transfer rights history prepare",
             conn.prepare(
                 "SELECT revision, at, source_json, changes_json, batch_id
@@ -194,12 +193,15 @@ fn load_package_rights(conn: &Connection, asset_id: &str) -> Result<PackageRight
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
         let mut out = Vec::new();
         for (revision, at, source_json, changes_json, batch_id) in
-            db::map_db("transfer rights history query", rows)?
+            crate::storage::db::map_db("transfer rights history query", rows)?
         {
-            let source: RightsSource = serde_json::from_str(&source_json)
-                .map_err(|error| db::internal_error("transfer rights source decode", error))?;
-            let changes: Vec<RightsFieldChange> = serde_json::from_str(&changes_json)
-                .map_err(|error| db::internal_error("transfer rights changes decode", error))?;
+            let source: RightsSource = serde_json::from_str(&source_json).map_err(|error| {
+                crate::storage::db::internal_error("transfer rights source decode", error)
+            })?;
+            let changes: Vec<RightsFieldChange> =
+                serde_json::from_str(&changes_json).map_err(|error| {
+                    crate::storage::db::internal_error("transfer rights changes decode", error)
+                })?;
             out.push(PackageRightsHistory {
                 revision: revision.max(0) as u64,
                 at,
@@ -225,7 +227,7 @@ fn load_package_collections(
     conn: &Connection,
     asset_id: &str,
 ) -> Result<Vec<PackageCollection>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "transfer collections prepare",
         conn.prepare(
             "SELECT c.collection_id, c.name, c.description, c.revision,
@@ -263,12 +265,14 @@ fn load_package_collections(
         created_by_json,
         added_at,
         added_by_json,
-    ) in db::map_db("transfer collections query", rows)?
+    ) in crate::storage::db::map_db("transfer collections query", rows)?
     {
-        let created_by: ActorRef = serde_json::from_str(&created_by_json)
-            .map_err(|error| db::internal_error("transfer collection created_by decode", error))?;
-        let added_by: ActorRef = serde_json::from_str(&added_by_json)
-            .map_err(|error| db::internal_error("transfer collection added_by decode", error))?;
+        let created_by: ActorRef = serde_json::from_str(&created_by_json).map_err(|error| {
+            crate::storage::db::internal_error("transfer collection created_by decode", error)
+        })?;
+        let added_by: ActorRef = serde_json::from_str(&added_by_json).map_err(|error| {
+            crate::storage::db::internal_error("transfer collection added_by decode", error)
+        })?;
         out.push(PackageCollection {
             collection_id,
             name,
@@ -289,7 +293,7 @@ fn load_package_versions(
     asset_id: &str,
 ) -> Result<Vec<PackageVersion>, ApiError> {
     let version_ids: Vec<String> = {
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "transfer versions prepare",
             conn.prepare(
                 "SELECT version_id FROM asset_versions
@@ -299,17 +303,17 @@ fn load_package_versions(
         let rows = statement
             .query_map(params![asset_id], |row| row.get::<_, String>(0))
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("transfer versions query", rows)?
+        crate::storage::db::map_db("transfer versions query", rows)?
     };
     let mut out = Vec::with_capacity(version_ids.len());
     for version_id in version_ids {
         let Some(version) = assets::load_version(conn, &version_id)? else {
-            return Err(db::internal_error(
+            return Err(crate::storage::db::internal_error(
                 "transfer version lookup",
                 "version row disappeared",
             ));
         };
-        let mut position_statement = db::map_db(
+        let mut position_statement = crate::storage::db::map_db(
             "transfer version positions prepare",
             conn.prepare(
                 "SELECT position FROM version_file_refs
@@ -319,7 +323,7 @@ fn load_package_versions(
         let positions = position_statement
             .query_map(params![version_id], |row| row.get::<_, i64>(0))
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        let positions = db::map_db("transfer version positions query", positions)?;
+        let positions = crate::storage::db::map_db("transfer version positions query", positions)?;
         let file_refs = version
             .file_refs
             .iter()
@@ -392,7 +396,7 @@ pub(super) fn build_export_snapshot(
             "asset current version is missing",
         ));
     }
-    let created_by_json: String = db::map_db(
+    let created_by_json: String = crate::storage::db::map_db(
         "transfer asset created_by",
         conn.query_row(
             "SELECT created_by_json FROM assets WHERE asset_id = ?1",
@@ -400,8 +404,9 @@ pub(super) fn build_export_snapshot(
             |row| row.get(0),
         ),
     )?;
-    let created_by: ActorRef = serde_json::from_str(&created_by_json)
-        .map_err(|error| db::internal_error("transfer asset created_by decode", error))?;
+    let created_by: ActorRef = serde_json::from_str(&created_by_json).map_err(|error| {
+        crate::storage::db::internal_error("transfer asset created_by decode", error)
+    })?;
     let metadata = load_metadata_view_for_export(conn, &asset)?;
     let derivation = assets::load_asset_derivation(conn, asset_id)?;
     let relations = assets::load_relations(conn, asset_id)?;
@@ -413,7 +418,7 @@ pub(super) fn build_export_snapshot(
         for file_ref in &version.file_refs {
             if let Some(existing) = blob_sizes.get(&file_ref.blob_sha256) {
                 if *existing != file_ref.size_bytes {
-                    return Err(db::internal_error(
+                    return Err(crate::storage::db::internal_error(
                         "transfer blob size conflict",
                         "same blob referenced with different sizes",
                     ));
@@ -462,7 +467,7 @@ pub(super) fn manifest_digest(
     blob_sizes: &BTreeMap<String, u64>,
 ) -> Result<String, ApiError> {
     let mut value = serde_json::to_value(manifest)
-        .map_err(|error| db::internal_error("transfer manifest encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("transfer manifest encode", error))?;
     if let Some(object) = value.as_object_mut() {
         object.remove("package_digest");
     }
@@ -523,7 +528,7 @@ fn hash_reader(reader: &mut impl Read) -> Result<(String, u64), ApiError> {
     loop {
         let read = reader
             .read(&mut buffer)
-            .map_err(|error| db::internal_error("hash reader", error))?;
+            .map_err(|error| crate::storage::db::internal_error("hash reader", error))?;
         if read == 0 {
             break;
         }
@@ -538,7 +543,7 @@ pub(super) fn verify_source_blobs(
     snapshot: &ExportSnapshot,
 ) -> Result<(), ApiError> {
     for (sha, size) in &snapshot.blob_sizes {
-        let path = blob::blob_path(state.library.root(), sha);
+        let path = crate::storage::blob::blob_path(state.library.root(), sha);
         let meta = fs::symlink_metadata(&path).map_err(|_| {
             ApiError::new(ErrorCode::Internal, "source blob is missing")
                 .with_detail("reason", "source_blob_missing")
@@ -650,7 +655,7 @@ pub(super) fn copy_file_verified(
     loop {
         let read = reader
             .read(&mut buffer)
-            .map_err(|error| db::internal_error("read source blob", error))?;
+            .map_err(|error| crate::storage::db::internal_error("read source blob", error))?;
         if read == 0 {
             break;
         }
@@ -658,11 +663,11 @@ pub(super) fn copy_file_verified(
         hasher.update(&buffer[..read]);
         writer
             .write_all(&buffer[..read])
-            .map_err(|error| db::internal_error("write package blob", error))?;
+            .map_err(|error| crate::storage::db::internal_error("write package blob", error))?;
     }
     writer
         .sync_all()
-        .map_err(|error| db::internal_error("sync package blob", error))?;
+        .map_err(|error| crate::storage::db::internal_error("sync package blob", error))?;
     let sha = hex::encode(hasher.finalize());
     if sha != expected_sha || size != expected_size {
         return Err(

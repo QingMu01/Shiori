@@ -17,17 +17,9 @@ use super::draft::{
 };
 use super::params::{not_found, resolve_import_source_for_import};
 use crate::assets;
-use crate::blob;
-use crate::db;
-use crate::fault;
-use crate::import_roots;
-use crate::jobs::{self, ClaimedJob, JobRunner};
-use crate::media;
-use crate::placement;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::now_rfc3339;
-use crate::upload;
+use crate::jobs::{ClaimedJob, JobRunner};
+use crate::process::state::CoreState;
+use crate::storage::time::now_rfc3339;
 
 // ---------------------------------------------------------------------------
 // import_commit job runner
@@ -35,7 +27,7 @@ use crate::upload;
 pub struct ImportCommitRunner;
 
 pub fn register_default_runner() {
-    jobs::register_runner(Arc::new(ImportCommitRunner));
+    crate::jobs::register_runner(Arc::new(ImportCommitRunner));
 }
 
 struct RunnerDraft {
@@ -68,7 +60,7 @@ fn load_runner_draft(state: &CoreState, job: &ClaimedJob) -> Result<RunnerDraft,
         String,
         String,
         Option<String>,
-    )> = db::map_db(
+    )> = crate::storage::db::map_db(
         "runner draft lookup",
         conn.query_row(
             "SELECT root_id, owner_kind, owner_session_id, principal_kind, principal_id,
@@ -111,7 +103,7 @@ fn load_runner_draft(state: &CoreState, job: &ClaimedJob) -> Result<RunnerDraft,
         ));
     };
     let plan: DraftPlan = serde_json::from_str(&plan_json)
-        .map_err(|error| db::internal_error("draft plan decode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("draft plan decode", error))?;
     Ok(RunnerDraft {
         draft_id,
         root_id,
@@ -183,14 +175,14 @@ fn record_failure(
         error: Some(error.clone()),
     };
     let value = serde_json::to_value(&item_result)
-        .map_err(|err| db::internal_error("job item encode", err))?;
+        .map_err(|err| crate::storage::db::internal_error("job item encode", err))?;
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
-    jobs::mark_item_failed(&tx, job_id, index, &value, &now_text)?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
+    crate::jobs::mark_item_failed(&tx, job_id, index, &value, &now_text)?;
     let resource = format!("asset_import:{}", draft.draft_id);
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
-        &store::AuditRecord {
+        &crate::storage::store::AuditRecord {
             at: &now_text,
             principal_kind: Some(&draft.owner.principal_kind),
             principal_id: Some(&draft.owner.principal_id),
@@ -210,8 +202,8 @@ fn record_failure(
             }),
         },
     )
-    .map_err(|err| db::internal_error("audit insert", err))?;
-    db::map_db("transaction commit", tx.commit())?;
+    .map_err(|err| crate::storage::db::internal_error("audit insert", err))?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     Ok(())
 }
 
@@ -250,7 +242,7 @@ struct StagedCommitFile {
     mime: String,
     relative_path: Option<String>,
     technical_facts: TechnicalFacts,
-    placed: blob::PlacedBlob,
+    placed: crate::storage::blob::PlacedBlob,
 }
 
 enum RunnerSource {
@@ -265,8 +257,8 @@ impl RunnerSource {
                 resolve_import_source_for_import(state, Path::new(root_path), source)
             }
             RunnerSource::Upload { base_dir } => {
-                upload::validate_source_relative_path(source)?;
-                upload::resolve_upload_source_path(base_dir, source)
+                crate::import::upload::validate_source_relative_path(source)?;
+                crate::import::upload::resolve_upload_source_path(base_dir, source)
             }
         }
     }
@@ -281,12 +273,12 @@ fn runner_source(state: &CoreState, draft: &RunnerDraft) -> Result<RunnerSource,
             )));
         };
         Ok(RunnerSource::Upload {
-            base_dir: upload::upload_dir_path(state.library.root(), upload_id),
+            base_dir: crate::import::upload::upload_dir_path(state.library.root(), upload_id),
         })
     } else {
         let root_path: Option<String> = {
             let conn = state.db.lock();
-            import_roots::find_root(&conn, &draft.root_id)
+            crate::import::roots::find_root(&conn, &draft.root_id)
                 .map_err(ItemFailure::Transient)?
                 .map(|root| root.path)
         };
@@ -356,7 +348,7 @@ fn commit_item(
                 )));
             }
         };
-        match media::file_sha256(&source_path) {
+        match crate::preview::media::file_sha256(&source_path) {
             Ok((actual_sha, actual_size)) => {
                 if actual_sha != file.source_sha256 || actual_size != file.size_bytes {
                     return Err(ItemFailure::Deterministic(
@@ -388,23 +380,24 @@ fn commit_item(
             let mut texture_budget = crate::content::model::TextureBudget::new();
             let mut package_files = Vec::with_capacity(resolved.len());
             for (file, source_path) in &resolved {
-                let (bytes, sha256, size_bytes) = match media::read_source_bytes(source_path) {
-                    Ok(value) => value,
-                    Err(error) if error.code == ErrorCode::NotFound => {
-                        return Err(ItemFailure::Deterministic(not_found()));
-                    }
-                    Err(_) => {
-                        return Err(ItemFailure::Deterministic(
-                            conflict_source_changed_with_role(
-                                &file.source,
-                                None,
-                                None,
-                                file.role,
-                                file.ordinal,
-                            ),
-                        ));
-                    }
-                };
+                let (bytes, sha256, size_bytes) =
+                    match crate::preview::media::read_source_bytes(source_path) {
+                        Ok(value) => value,
+                        Err(error) if error.code == ErrorCode::NotFound => {
+                            return Err(ItemFailure::Deterministic(not_found()));
+                        }
+                        Err(_) => {
+                            return Err(ItemFailure::Deterministic(
+                                conflict_source_changed_with_role(
+                                    &file.source,
+                                    None,
+                                    None,
+                                    file.role,
+                                    file.ordinal,
+                                ),
+                            ));
+                        }
+                    };
                 if sha256 != file.source_sha256 || size_bytes != file.size_bytes {
                     return Err(ItemFailure::Deterministic(
                         conflict_source_changed_with_role(
@@ -425,14 +418,16 @@ fn commit_item(
                             file.ordinal,
                         )));
                     }
-                    Some(media::decode_png_bytes(&bytes).map_err(|error| {
-                        ItemFailure::Deterministic(with_file_context(
-                            error,
-                            &file.source,
-                            file.role,
-                            file.ordinal,
-                        ))
-                    })?)
+                    Some(
+                        crate::preview::media::decode_png_bytes(&bytes).map_err(|error| {
+                            ItemFailure::Deterministic(with_file_context(
+                                error,
+                                &file.source,
+                                file.role,
+                                file.ordinal,
+                            ))
+                        })?,
+                    )
                 } else {
                     None
                 };
@@ -476,7 +471,7 @@ fn commit_item(
     let mut staged_files = Vec::with_capacity(resolved.len());
     for (file, source_path) in resolved {
         let (sha256, size_bytes, placed) = if use_raw_staging {
-            let staged = match blob::stage_raw_source_file(
+            let staged = match crate::storage::blob::stage_raw_source_file(
                 state.library.root(),
                 &source_path,
                 file.name.clone(),
@@ -515,7 +510,7 @@ fn commit_item(
             };
             (sha256, size_bytes, placed)
         } else {
-            let staged = match blob::stage_source_file(
+            let staged = match crate::storage::blob::stage_source_file(
                 state.library.root(),
                 &source_path,
                 file.name.clone(),
@@ -600,8 +595,8 @@ fn commit_item(
     });
     let result = (|| -> Result<Value, ApiError> {
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
-        let item_status: Option<String> = db::map_db(
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
+        let item_status: Option<String> = crate::storage::db::map_db(
             "job item status read",
             tx.query_row(
                 "SELECT status FROM job_items WHERE job_id = ?1 AND item_index = ?2",
@@ -611,16 +606,19 @@ fn commit_item(
             .optional(),
         )?;
         if item_status.as_deref() != Some("pending") {
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             return Ok(Value::Null);
         }
         // Recheck at commit time so concurrent moves or another item in the
         // same batch cannot create a second active holder at the same path.
-        if !placement::is_root(&record.placement.path)
-            && let Some(owner) =
-                placement::find_active_placement_owner(&tx, &record.placement.path, None)?
+        if !crate::assets::placement::is_root(&record.placement.path)
+            && let Some(owner) = crate::assets::placement::find_active_placement_owner(
+                &tx,
+                &record.placement.path,
+                None,
+            )?
         {
-            return Err(placement::placement_conflict_error(
+            return Err(crate::assets::placement::placement_conflict_error(
                 &owner,
                 &record.placement.path,
             ));
@@ -654,9 +652,9 @@ fn commit_item(
         }
         crate::analysis::on_version_created_tx(&tx, &asset_id, &version_id, &now_text)?;
         let resource = format!("asset:{asset_id}");
-        store::insert_audit(
+        crate::storage::store::insert_audit(
             &tx,
-            &store::AuditRecord {
+            &crate::storage::store::AuditRecord {
                 at: &now_text,
                 principal_kind: Some(&draft.owner.principal_kind),
                 principal_id: Some(&draft.owner.principal_id),
@@ -678,7 +676,7 @@ fn commit_item(
                 }),
             },
         )
-        .map_err(|error| db::internal_error("audit insert", error))?;
+        .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
         let item_result = ImportCommitItemResult {
             index: record.index,
             source: record.source.clone(),
@@ -688,8 +686,8 @@ fn commit_item(
             error: None,
         };
         let item_value = serde_json::to_value(&item_result)
-            .map_err(|error| db::internal_error("job item encode", error))?;
-        jobs::mark_item_succeeded(
+            .map_err(|error| crate::storage::db::internal_error("job item encode", error))?;
+        crate::jobs::mark_item_succeeded(
             &tx,
             &job.job_id,
             record.index,
@@ -697,8 +695,8 @@ fn commit_item(
             &item_value,
             &now_text,
         )?;
-        fault::trigger("tx.after_authority_writes_before_commit");
-        db::map_db("transaction commit", tx.commit())?;
+        crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         Ok(item_value)
     })();
     match result {
@@ -722,7 +720,7 @@ fn load_import_job_result_items(
     conn: &Connection,
     job_id: &str,
 ) -> Result<Vec<ImportCommitItemResult>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "import job result items prepare",
         conn.prepare(
             "SELECT item_index, result_json FROM job_items
@@ -734,14 +732,14 @@ fn load_import_job_result_items(
             Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let rows = db::map_db("import job result items query", rows)?;
+    let rows = crate::storage::db::map_db("import job result items query", rows)?;
     drop(statement);
     let mut items = Vec::with_capacity(rows.len());
     for (index, result_json) in rows {
         let result_json = result_json
             .ok_or_else(|| ApiError::new(ErrorCode::Internal, "job item result is missing"))?;
         let item: ImportCommitItemResult = serde_json::from_str(&result_json)
-            .map_err(|error| db::internal_error("job item result decode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("job item result decode", error))?;
         if item.index as i64 != index {
             return Err(ApiError::new(
                 ErrorCode::Internal,
@@ -768,11 +766,11 @@ fn encode_import_job_result(
         failure_count,
     };
     serde_json::to_value(JobResult::ImportCommit(job_result))
-        .map_err(|error| db::internal_error("job result encode", error))
+        .map_err(|error| crate::storage::db::internal_error("job result encode", error))
 }
 
 fn load_job_draft_id(conn: &Connection, job_id: &str) -> Result<String, ApiError> {
-    let payload_json: Option<String> = db::map_db(
+    let payload_json: Option<String> = crate::storage::db::map_db(
         "import job payload read",
         conn.query_row(
             "SELECT payload_json FROM jobs WHERE job_id = ?1",
@@ -800,8 +798,8 @@ pub(crate) fn finalize_cancelled_import_job_tx(
     job_id: &str,
     now_text: &str,
 ) -> Result<Value, ApiError> {
-    let cancel_error = jobs::job_failed_error(job_id, "job_cancelled");
-    jobs::fail_pending_items_quiet(conn, job_id, now_text, |index, payload| {
+    let cancel_error = crate::jobs::job_failed_error(job_id, "job_cancelled");
+    crate::jobs::fail_pending_items_quiet(conn, job_id, now_text, |index, payload| {
         let source = payload
             .get("source")
             .and_then(Value::as_str)
@@ -815,7 +813,8 @@ pub(crate) fn finalize_cancelled_import_job_tx(
             version_id: None,
             error: Some(cancel_error.clone()),
         };
-        serde_json::to_value(&item).map_err(|error| db::internal_error("job item encode", error))
+        serde_json::to_value(&item)
+            .map_err(|error| crate::storage::db::internal_error("job item encode", error))
     })?;
     let draft_id = load_job_draft_id(conn, job_id)?;
     encode_import_job_result(conn, job_id, &draft_id)
@@ -830,7 +829,7 @@ impl JobRunner for ImportCommitRunner {
         let draft = load_runner_draft(state, job)?;
         let completed = {
             let conn = state.db.lock();
-            jobs::completed_items(&conn, &job.job_id)?
+            crate::jobs::completed_items(&conn, &job.job_id)?
         };
         for failure in &draft.precheck_failures {
             if completed.contains_key(&failure.index) {
@@ -849,8 +848,8 @@ impl JobRunner for ImportCommitRunner {
             if completed.contains_key(&record.index) {
                 continue;
             }
-            if jobs::is_cancel_requested(state, &job.job_id) {
-                return Err(jobs::job_cancelled_error(&job.job_id));
+            if crate::jobs::is_cancel_requested(state, &job.job_id) {
+                return Err(crate::jobs::job_cancelled_error(&job.job_id));
             }
             match commit_item(state, job, &draft, record) {
                 Ok(()) => {}

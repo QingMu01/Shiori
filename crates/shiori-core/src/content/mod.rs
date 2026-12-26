@@ -107,7 +107,7 @@ pub struct PackageFile {
     pub size_bytes: u64,
     pub technical_facts: TechnicalFacts,
     /// Decoded PNG pixels for image pages/textures. Non-PNG files carry None.
-    pub pixels: Option<crate::media::DecodedPixels>,
+    pub pixels: Option<crate::preview::media::DecodedPixels>,
 }
 
 impl PackageFile {
@@ -189,7 +189,7 @@ impl ParsedContent {
         parser_version: &str,
     ) -> Self {
         let (frame_map, sequences, default_sequence, summary) =
-            crate::frames::empty_non_frame_structure(FrameStructureMode::None);
+            crate::assets::frames::empty_non_frame_structure(FrameStructureMode::None);
         Self {
             asset_class,
             format_id: format_id.to_string(),

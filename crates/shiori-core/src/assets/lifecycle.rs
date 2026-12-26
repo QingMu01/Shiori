@@ -12,14 +12,9 @@ use super::{
     batch_status, not_found_error, require_access_asset, require_access_placement,
     stale_version_error, validate_batch_items,
 };
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::params;
-use crate::placement;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{format_epoch, now_epoch, now_rfc3339};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{format_epoch, now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // assets.trash / assets.restore
@@ -69,15 +64,16 @@ fn lifecycle_batch_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let is_data = matches!(auth, AuthContext::Session(_));
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if !dry_run
         && let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, method, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, method, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         drop(conn);
         return Ok(replayed);
     }
@@ -147,7 +143,7 @@ fn lifecycle_batch_inner(
             .with_detail("planned_changes", simulation.planned_changes)
             .with_detail("preview_digest", digest);
             attachment.augment_error(&mut error);
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             drop(conn);
             return Err(error);
         }
@@ -211,12 +207,12 @@ fn lifecycle_batch_inner(
         }
     }
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
 
     if !dry_run {
         if any_changed || idempotency_key.is_some() || approval_row.is_some() {
             if any_changed {
-                store::bump_index_generation(&tx)?;
+                crate::storage::store::bump_index_generation(&tx)?;
             }
             if let Some(row) = &approval_row {
                 crate::approvals::consume_bound_retry_tx(
@@ -231,7 +227,7 @@ fn lifecycle_batch_inner(
                 )?;
             }
             if let Some(key) = idempotency_key {
-                store::record_idempotency(
+                crate::storage::store::record_idempotency(
                     &tx,
                     &principal,
                     method,
@@ -242,10 +238,10 @@ fn lifecycle_batch_inner(
                     now + IDEMPOTENCY_RETENTION_SECONDS as i64,
                 )?;
             }
-            fault::trigger("tx.after_authority_writes_before_commit");
-            db::map_db("transaction commit", tx.commit())?;
+            crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             drop(conn);
-            fault::trigger("response.after_commit_before_send");
+            crate::process::fault::trigger("response.after_commit_before_send");
         } else {
             drop(tx);
         }
@@ -279,39 +275,46 @@ fn parse_lifecycle_params(
 ) -> Result<(bool, Option<String>, Vec<LifecyclePrep>), ApiError> {
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     for key in object.keys() {
         if !matches!(key.as_str(), "dry_run" | "items" | "approval_id") {
-            return Err(params::unknown_field(key, &format!("{method} params")));
+            return Err(crate::process::params::unknown_field(
+                key,
+                &format!("{method} params"),
+            ));
         }
     }
-    let dry_run = params::optional_bool(object, "dry_run")?.unwrap_or(false);
+    let dry_run = crate::process::params::optional_bool(object, "dry_run")?.unwrap_or(false);
     let approval_id = match object.get("approval_id") {
         None => None,
         Some(_) if op == LifecycleOp::Restore => {
-            return Err(
-                params::invalid_params("approval_id is not allowed for assets.restore")
-                    .with_detail("field", "approval_id")
-                    .with_detail("reason", "field_not_allowed"),
-            );
+            return Err(crate::process::params::invalid_params(
+                "approval_id is not allowed for assets.restore",
+            )
+            .with_detail("field", "approval_id")
+            .with_detail("reason", "field_not_allowed"));
         }
         Some(value) => {
             let Some(text) = value.as_str() else {
-                return Err(params::invalid_params("approval_id must be a string")
-                    .with_detail("field", "approval_id")
-                    .with_detail("reason", "invalid_type"));
+                return Err(
+                    crate::process::params::invalid_params("approval_id must be a string")
+                        .with_detail("field", "approval_id")
+                        .with_detail("reason", "invalid_type"),
+                );
             };
             if text.is_empty() {
-                return Err(params::invalid_params("approval_id must not be empty")
-                    .with_detail("field", "approval_id")
-                    .with_detail("reason", "invalid_value"));
+                return Err(crate::process::params::invalid_params(
+                    "approval_id must not be empty",
+                )
+                .with_detail("field", "approval_id")
+                .with_detail("reason", "invalid_value"));
             }
             if dry_run {
-                return Err(
-                    params::invalid_params("approval_id is not allowed with dry_run")
-                        .with_detail("field", "approval_id")
-                        .with_detail("reason", "not_allowed_with_dry_run"),
-                );
+                return Err(crate::process::params::invalid_params(
+                    "approval_id is not allowed with dry_run",
+                )
+                .with_detail("field", "approval_id")
+                .with_detail("reason", "not_allowed_with_dry_run"));
             }
             Some(text.to_string())
         }
@@ -324,35 +327,44 @@ fn parse_lifecycle_params(
     let mut items = Vec::with_capacity(raw_items.len());
     for raw in raw_items {
         let Some(item) = raw.as_object() else {
-            return Err(params::invalid_params("item must be an object")
-                .with_detail("field", "items")
-                .with_detail("reason", "invalid_type"));
+            return Err(
+                crate::process::params::invalid_params("item must be an object")
+                    .with_detail("field", "items")
+                    .with_detail("reason", "invalid_type"),
+            );
         };
         for key in item.keys() {
             if !matches!(key.as_str(), "asset_id" | "expected_version" | "placement") {
-                return Err(params::unknown_field(key, &format!("{method} item")));
+                return Err(crate::process::params::unknown_field(
+                    key,
+                    &format!("{method} item"),
+                ));
             }
         }
         let asset_id_value = item.get("asset_id").ok_or_else(|| {
-            params::invalid_params("missing field `asset_id`")
+            crate::process::params::invalid_params("missing field `asset_id`")
                 .with_detail("field", "asset_id")
                 .with_detail("reason", "missing_field")
         })?;
-        let asset_id = params::require_string(asset_id_value, "asset_id", false)?.to_string();
+        let asset_id =
+            crate::process::params::require_string(asset_id_value, "asset_id", false)?.to_string();
         let expected_version = match item.get("expected_version") {
             None => None,
-            Some(value) => {
-                Some(params::require_string(value, "expected_version", false)?.to_string())
-            }
+            Some(value) => Some(
+                crate::process::params::require_string(value, "expected_version", false)?
+                    .to_string(),
+            ),
         };
         let placement = match item.get("placement") {
             None => Ok(None),
-            Some(_) if op == LifecycleOp::Trash => Err(params::invalid_params(
+            Some(_) if op == LifecycleOp::Trash => Err(crate::process::params::invalid_params(
                 "placement is not allowed for assets.trash",
             )
             .with_detail("field", "placement")
             .with_detail("reason", "field_not_allowed")),
-            Some(raw_placement) => placement::parse_placement_value(raw_placement).map(Some),
+            Some(raw_placement) => {
+                crate::assets::placement::parse_placement_value(raw_placement).map(Some)
+            }
         };
         items.push(LifecyclePrep {
             asset_id,
@@ -430,11 +442,11 @@ fn process_lifecycle_item(
                     placement: None,
                 });
             }
-            let retention = crate::retention::retention_seconds(conn)?;
+            let retention = crate::assets::retention::retention_seconds(conn)?;
             let purge_epoch = now.saturating_add(retention as i64);
             let purge_after = format_epoch(purge_epoch);
             if dry_run {
-                db::map_db(
+                crate::storage::db::map_db(
                     "asset dry run trash update",
                     conn.execute(
                         "UPDATE assets
@@ -456,7 +468,7 @@ fn process_lifecycle_item(
                     placement: None,
                 });
             }
-            db::map_db(
+            crate::storage::db::map_db(
                 "asset trash update",
                 conn.execute(
                     "UPDATE assets
@@ -476,7 +488,7 @@ fn process_lifecycle_item(
                     Value::String(approval_id.to_string()),
                 );
             }
-            store::insert_audit(
+            crate::storage::store::insert_audit(
                 conn,
                 &auth.audit_record(
                     now_text,
@@ -488,15 +500,15 @@ fn process_lifecycle_item(
                     audit_detail,
                 ),
             )
-            .map_err(|error| db::internal_error("audit insert", error))?;
-            store::insert_outbox(
+            .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+            crate::storage::store::insert_outbox(
                 conn,
                 "derived.lifecycle_stats",
                 &json!({ "asset_id": item.asset_id, "lifecycle": "trashed" }),
                 now_text,
             )
-            .map_err(|error| db::internal_error("outbox insert", error))?;
-            store::insert_event(
+            .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
+            crate::storage::store::insert_event(
                 conn,
                 "asset.trashed",
                 now_text,
@@ -507,7 +519,7 @@ fn process_lifecycle_item(
                     "actor": auth.event_actor(),
                 }),
             )
-            .map_err(|error| db::internal_error("event insert", error))?;
+            .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
             *any_changed = true;
             Ok(LifecycleItemResult {
                 asset_id: item.asset_id.clone(),
@@ -543,21 +555,21 @@ fn process_lifecycle_item(
                 });
             }
             let target_placement = placement_override.unwrap_or(current_placement);
-            if !placement::is_root(&target_placement.path) {
-                let owner = placement::find_active_placement_owner(
+            if !crate::assets::placement::is_root(&target_placement.path) {
+                let owner = crate::assets::placement::find_active_placement_owner(
                     conn,
                     &target_placement.path,
                     Some(&asset.asset_id),
                 )?;
                 if let Some(owner) = owner {
-                    return Ok(failed(placement::placement_conflict_error(
+                    return Ok(failed(crate::assets::placement::placement_conflict_error(
                         &owner,
                         &target_placement.path,
                     )));
                 }
             }
             if dry_run {
-                db::map_db(
+                crate::storage::db::map_db(
                     "asset dry run restore update",
                     conn.execute(
                         "UPDATE assets
@@ -580,7 +592,7 @@ fn process_lifecycle_item(
                     placement: Some(target_placement),
                 });
             }
-            db::map_db(
+            crate::storage::db::map_db(
                 "asset restore update",
                 conn.execute(
                     "UPDATE assets
@@ -592,7 +604,7 @@ fn process_lifecycle_item(
                 ),
             )?;
             let resource = format!("asset:{}", item.asset_id);
-            store::insert_audit(
+            crate::storage::store::insert_audit(
                 conn,
                 &auth.audit_record(
                     now_text,
@@ -607,8 +619,8 @@ fn process_lifecycle_item(
                     }),
                 ),
             )
-            .map_err(|error| db::internal_error("audit insert", error))?;
-            store::insert_outbox(
+            .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+            crate::storage::store::insert_outbox(
                 conn,
                 "derived.metadata_stats",
                 &json!({
@@ -617,30 +629,30 @@ fn process_lifecycle_item(
                 }),
                 now_text,
             )
-            .map_err(|error| db::internal_error("outbox insert", error))?;
+            .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
             if let Some(version_id) = &asset.current_version_id {
-                store::insert_outbox(
+                crate::storage::store::insert_outbox(
                     conn,
                     "derived.version_stats",
                     &json!({ "asset_id": item.asset_id, "version_id": version_id }),
                     now_text,
                 )
-                .map_err(|error| db::internal_error("outbox insert", error))?;
-                store::insert_outbox(
+                .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
+                crate::storage::store::insert_outbox(
                     conn,
                     "derived.preview",
                     &json!({ "asset_id": item.asset_id, "version_id": version_id }),
                     now_text,
                 )
-                .map_err(|error| db::internal_error("outbox insert", error))?;
+                .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
             }
-            store::insert_event(
+            crate::storage::store::insert_event(
                 conn,
                 "asset.restored",
                 now_text,
                 &json!({ "asset_id": item.asset_id, "actor": auth.event_actor() }),
             )
-            .map_err(|error| db::internal_error("event insert", error))?;
+            .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
             *any_changed = true;
             Ok(LifecycleItemResult {
                 asset_id: item.asset_id.clone(),

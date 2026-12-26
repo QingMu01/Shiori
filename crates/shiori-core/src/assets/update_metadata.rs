@@ -9,14 +9,9 @@ use shiori_api::{
 
 use super::rows::load_asset;
 use super::{not_found_error, stale_version_error};
-use crate::controlled_terms;
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::field_policy;
-use crate::metadata::{self, ParsedPatch, TagNormalizer};
-use crate::metadata_commands;
-use crate::params;
-use crate::state::CoreState;
+use crate::metadata::{ParsedPatch, TagNormalizer};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
 
 // ---------------------------------------------------------------------------
 // assets.update_metadata
@@ -74,7 +69,7 @@ pub(crate) fn update_metadata(
                     .unwrap_or_else(|| json!({"items": []})),
             });
     let mut normalizer: Option<TagNormalizer> = None;
-    let result = metadata_commands::run_metadata_batch(
+    let result = crate::metadata::commands::run_metadata_batch(
         state,
         auth,
         values,
@@ -88,7 +83,7 @@ pub(crate) fn update_metadata(
         |item: &UpdateMetadataPrep| item.asset_id.clone(),
         |conn, item, now_text, any_changed, approval| {
             if normalizer.is_none() {
-                normalizer = Some(controlled_terms::load_normalizer(conn)?);
+                normalizer = Some(crate::metadata::controlled_terms::load_normalizer(conn)?);
             }
             process_update_metadata_item(
                 conn,
@@ -111,10 +106,10 @@ pub(crate) fn update_metadata(
                 items,
                 success_count,
                 failure_count,
-                status: metadata_commands::batch_status(success_count, failure_count),
+                status: crate::metadata::commands::batch_status(success_count, failure_count),
             };
             serde_json::to_value(&result)
-                .map_err(|error| db::internal_error("result encode", error))
+                .map_err(|error| crate::storage::db::internal_error("result encode", error))
         },
     );
     let result = match result {
@@ -139,7 +134,7 @@ pub(crate) fn update_metadata(
 
 fn parse_update_metadata(values: &Value) -> Result<UpdateMetadataParsed, ApiError> {
     const METHOD: &str = "assets.update_metadata";
-    let (dry_run, atomic, raw_items) = metadata_commands::parse_batch_envelope(
+    let (dry_run, atomic, raw_items) = crate::metadata::commands::parse_batch_envelope(
         values,
         METHOD,
         &["dry_run", "atomic", "approval_id", "items"],
@@ -153,9 +148,9 @@ fn parse_update_metadata(values: &Value) -> Result<UpdateMetadataParsed, ApiErro
     )?;
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
-    let approval_id = metadata_commands::parse_optional_approval_id(object, dry_run)?;
-    metadata_commands::verify_single_item_approval(&approval_id, raw_items.len())?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
+    let approval_id = crate::metadata::commands::parse_optional_approval_id(object, dry_run)?;
+    crate::metadata::commands::verify_single_item_approval(&approval_id, raw_items.len())?;
     let approval_normalized = match &approval_id {
         Some(_) => Some(crate::approvals::normalized_update_command_params(values)?),
         None => None,
@@ -163,7 +158,7 @@ fn parse_update_metadata(values: &Value) -> Result<UpdateMetadataParsed, ApiErro
     let mut items = Vec::with_capacity(raw_items.len());
     for raw in raw_items {
         let item = raw.as_object().ok_or_else(|| {
-            params::invalid_params("item must be an object")
+            crate::process::params::invalid_params("item must be an object")
                 .with_detail("field", "items")
                 .with_detail("reason", "invalid_type")
         })?;
@@ -178,9 +173,10 @@ fn parse_update_metadata(values: &Value) -> Result<UpdateMetadataParsed, ApiErro
             .unwrap_or_default();
         let expected_version = match item.get("expected_version") {
             None => None,
-            Some(value) => {
-                Some(params::require_string(value, "expected_version", false)?.to_string())
-            }
+            Some(value) => Some(
+                crate::process::params::require_string(value, "expected_version", false)?
+                    .to_string(),
+            ),
         };
         let mode = match item.get("mode") {
             None => MetadataUpdateMode::Merge,
@@ -188,24 +184,30 @@ fn parse_update_metadata(values: &Value) -> Result<UpdateMetadataParsed, ApiErro
                 "merge" => MetadataUpdateMode::Merge,
                 "fill_missing" => MetadataUpdateMode::FillMissing,
                 _ => {
-                    return Err(params::invalid_params("mode must be merge or fill_missing")
-                        .with_detail("field", "mode")
-                        .with_detail("reason", "invalid_value"));
+                    return Err(crate::process::params::invalid_params(
+                        "mode must be merge or fill_missing",
+                    )
+                    .with_detail("field", "mode")
+                    .with_detail("reason", "invalid_value"));
                 }
             },
             Some(_) => {
-                return Err(params::invalid_params("mode must be a string")
-                    .with_detail("field", "mode")
-                    .with_detail("reason", "invalid_type"));
+                return Err(
+                    crate::process::params::invalid_params("mode must be a string")
+                        .with_detail("field", "mode")
+                        .with_detail("reason", "invalid_type"),
+                );
             }
         };
         let raw_patch = item.get("patch").cloned().unwrap_or(Value::Null);
         let patch = match item.get("patch") {
-            None => Err(params::invalid_params("missing field `patch`")
-                .with_detail("field", "patch")
-                .with_detail("reason", "missing_field")),
-            Some(raw_patch) => metadata::parse_patch(raw_patch).and_then(|patch| {
-                metadata::check_self_relations(&patch, &asset_id).map(|()| patch)
+            None => Err(
+                crate::process::params::invalid_params("missing field `patch`")
+                    .with_detail("field", "patch")
+                    .with_detail("reason", "missing_field"),
+            ),
+            Some(raw_patch) => crate::metadata::parse_patch(raw_patch).and_then(|patch| {
+                crate::metadata::check_self_relations(&patch, &asset_id).map(|()| patch)
             }),
         };
         let normalized_item = crate::approvals::normalized_update_item_value(
@@ -236,8 +238,8 @@ fn parse_update_metadata(values: &Value) -> Result<UpdateMetadataParsed, ApiErro
 fn update_failed(
     item: &UpdateMetadataPrep,
     error: ApiError,
-) -> metadata_commands::BatchItem<UpdateMetadataItemResult> {
-    metadata_commands::BatchItem::failed(
+) -> crate::metadata::commands::BatchItem<UpdateMetadataItemResult> {
+    crate::metadata::commands::BatchItem::failed(
         UpdateMetadataItemResult {
             asset_id: item.asset_id.clone(),
             ok: false,
@@ -262,8 +264,8 @@ fn update_succeeded(
     skipped_fields: Vec<String>,
     metadata_revision: u64,
     metadata: MetadataView,
-) -> metadata_commands::BatchItem<UpdateMetadataItemResult> {
-    metadata_commands::BatchItem::ok(UpdateMetadataItemResult {
+) -> crate::metadata::commands::BatchItem<UpdateMetadataItemResult> {
+    crate::metadata::commands::BatchItem::ok(UpdateMetadataItemResult {
         asset_id: item.asset_id.clone(),
         ok: true,
         error: None,
@@ -286,7 +288,7 @@ fn restrict_to_missing(
     let mut restricted = patch.clone();
     let mut skipped = Vec::new();
     for field in patch.touched_fields() {
-        if !metadata::field_missing(current, field) {
+        if !crate::metadata::field_missing(current, field) {
             skipped.push(field.to_string());
             restricted = restricted.without_field(field);
         }
@@ -330,7 +332,7 @@ pub(crate) fn process_update_metadata_item(
     any_changed: &mut bool,
     approval: Option<&crate::approvals::ApprovalRow>,
     defer_restricted_approval: bool,
-) -> Result<metadata_commands::BatchItem<UpdateMetadataItemResult>, ApiError> {
+) -> Result<crate::metadata::commands::BatchItem<UpdateMetadataItemResult>, ApiError> {
     // A malformed patch is reported before the asset is looked up, so a
     // caller sees the fixable problem instead of a resource error.
     let parsed = match &item.patch {
@@ -343,21 +345,21 @@ pub(crate) fn process_update_metadata_item(
             "tag normalizer unavailable",
         ));
     };
-    let resolved = match metadata::resolve_patch(parsed, normalizer) {
+    let resolved = match crate::metadata::resolve_patch(parsed, normalizer) {
         Ok(resolved) => resolved,
         Err(error) => return Ok(update_failed(item, error)),
     };
-    let asset = match metadata_commands::load_active_asset(conn, auth, &item.asset_id)? {
+    let asset = match crate::metadata::commands::load_active_asset(conn, auth, &item.asset_id)? {
         Ok(asset) => asset,
         Err(error) => return Ok(update_failed(item, error)),
     };
-    if let Err(error) = metadata_commands::metadata_access_error(conn, auth, &asset, &[]) {
+    if let Err(error) = crate::metadata::commands::metadata_access_error(conn, auth, &asset, &[]) {
         return Ok(update_failed(item, error));
     }
     if asset.metadata_revision != item.expected_revision {
         return Ok(update_failed(
             item,
-            metadata_commands::stale_revision_error_for_auth(conn, auth, &asset)?,
+            crate::metadata::commands::stale_revision_error_for_auth(conn, auth, &asset)?,
         ));
     }
     if let Some(expected_version) = &item.expected_version
@@ -384,11 +386,14 @@ pub(crate) fn process_update_metadata_item(
         .iter()
         .map(|field| (*field).to_string())
         .collect();
-    if let Err(error) = metadata_commands::metadata_access_error(conn, auth, &asset, &touched) {
+    if let Err(error) =
+        crate::metadata::commands::metadata_access_error(conn, auth, &asset, &touched)
+    {
         return Ok(update_failed(item, error));
     }
     if approval.is_none()
-        && let Err(error) = field_policy::check_field_policies(conn, &touched, auth)
+        && let Err(error) =
+            crate::metadata::field_policy::check_field_policies(conn, &touched, auth)
     {
         let mut error = error;
         if !defer_restricted_approval {
@@ -417,15 +422,19 @@ pub(crate) fn process_update_metadata_item(
         }
         return Ok(update_failed(item, error));
     }
-    let applied = match metadata::apply_patch(&asset.metadata, &patch) {
+    let applied = match crate::metadata::apply_patch(&asset.metadata, &patch) {
         Ok(applied) => applied,
         Err(error) => return Ok(update_failed(item, error)),
     };
     // fill_missing never touches a non-missing value, so it cannot trip the
     // protection; merge mode can.
     if item.mode != MetadataUpdateMode::FillMissing
-        && let Some(error) =
-            metadata_commands::human_value_protection(conn, &asset, &applied.changed_fields, auth)?
+        && let Some(error) = crate::metadata::commands::human_value_protection(
+            conn,
+            &asset,
+            &applied.changed_fields,
+            auth,
+        )?
     {
         return Ok(update_failed(item, error));
     }
@@ -433,7 +442,7 @@ pub(crate) fn process_update_metadata_item(
         return Ok(update_failed(item, error));
     }
     if applied.changes.is_empty() {
-        let metadata = metadata_commands::load_metadata_view_for_auth(conn, auth, &asset)?;
+        let metadata = crate::metadata::commands::load_metadata_view_for_auth(conn, auth, &asset)?;
         let status = if dry_run {
             UpdateMetadataItemStatus::WouldUnchanged
         } else {
@@ -450,7 +459,7 @@ pub(crate) fn process_update_metadata_item(
         ));
     }
     let dry_metadata = if dry_run {
-        Some(metadata_commands::load_metadata_view_for_auth(
+        Some(crate::metadata::commands::load_metadata_view_for_auth(
             conn, auth, &asset,
         )?)
     } else {
@@ -478,14 +487,14 @@ pub(crate) fn process_update_metadata_item(
     );
     // Dry runs write inside the transaction so later items observe this
     // item's revision and values; the caller rolls the transaction back.
-    let commit = metadata_commands::commit_metadata_change(
+    let commit = crate::metadata::commands::commit_metadata_change(
         conn,
-        &metadata_commands::MetadataCommitRequest {
+        &crate::metadata::commands::MetadataCommitRequest {
             asset: &asset,
             new_fields: &applied.fields,
             source: &source,
             audit: Some(audit),
-            event_type: metadata_commands::EVENT_METADATA_UPDATED,
+            event_type: crate::metadata::commands::EVENT_METADATA_UPDATED,
             event_extra: None,
             actor: Some(auth.event_actor()),
             now_text,
@@ -509,7 +518,7 @@ pub(crate) fn process_update_metadata_item(
     updated.metadata = applied.fields;
     updated.metadata_revision = commit.revision;
     updated.updated_at = now_text.to_string();
-    let metadata = metadata_commands::load_metadata_view_for_auth(conn, auth, &updated)?;
+    let metadata = crate::metadata::commands::load_metadata_view_for_auth(conn, auth, &updated)?;
     *any_changed = true;
     Ok(update_succeeded(
         item,

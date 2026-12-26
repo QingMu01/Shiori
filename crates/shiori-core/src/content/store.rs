@@ -10,8 +10,7 @@ use shiori_api::{
 
 use super::{MAX_CONTENT_UNITS, ParsedContent};
 use crate::assets::{self};
-use crate::auth::sha256_hex;
-use crate::db;
+use crate::process::auth::sha256_hex;
 
 #[derive(Debug, Clone)]
 pub(crate) struct StoredContentProfile {
@@ -37,7 +36,7 @@ pub(crate) struct ContentUnitRow {
 }
 
 pub(super) fn canonical_json_string(value: &Value) -> String {
-    crate::store::canonical_json(value)
+    crate::storage::store::canonical_json(value)
 }
 
 pub(crate) fn deterministic_unit_id(
@@ -55,21 +54,21 @@ pub(crate) fn delete_content_for_asset_except(
     asset_id: &str,
     keep_version_id: &str,
 ) -> Result<u32, ApiError> {
-    let removed = db::map_db(
+    let removed = crate::storage::db::map_db(
         "content units cleanup",
         conn.execute(
             "DELETE FROM content_units WHERE asset_id = ?1 AND version_id != ?2",
             params![asset_id, keep_version_id],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "content profiles cleanup",
         conn.execute(
             "DELETE FROM content_profiles WHERE asset_id = ?1 AND version_id != ?2",
             params![asset_id, keep_version_id],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "timed frames cleanup",
         conn.execute(
             "DELETE FROM media_frames WHERE version_id IN (
@@ -79,7 +78,7 @@ pub(crate) fn delete_content_for_asset_except(
             params![asset_id, keep_version_id],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "timed tracks cleanup",
         conn.execute(
             "DELETE FROM timed_tracks WHERE version_id IN (
@@ -89,7 +88,7 @@ pub(crate) fn delete_content_for_asset_except(
             params![asset_id, keep_version_id],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "timed checkpoints cleanup",
         conn.execute(
             "DELETE FROM media_checkpoints WHERE version_id IN (
@@ -99,7 +98,7 @@ pub(crate) fn delete_content_for_asset_except(
             params![asset_id, keep_version_id],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "media index state cleanup",
         conn.execute(
             "DELETE FROM media_index_state WHERE version_id IN (
@@ -121,14 +120,15 @@ pub(crate) fn insert_parsed_content_tx(
 ) -> Result<(), ApiError> {
     let statistics_json = canonical_json_string(&parsed.statistics);
     let warnings_json = serde_json::to_string(&parsed.warnings)
-        .map_err(|error| db::internal_error("content warnings encode", error))?;
-    let dependencies_json = serde_json::to_string(&parsed.dependencies)
-        .map_err(|error| db::internal_error("content dependencies encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("content warnings encode", error))?;
+    let dependencies_json = serde_json::to_string(&parsed.dependencies).map_err(|error| {
+        crate::storage::db::internal_error("content dependencies encode", error)
+    })?;
     let tools_json = serde_json::to_string(&parsed.tools)
-        .map_err(|error| db::internal_error("content tools encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("content tools encode", error))?;
     let limitations_json = serde_json::to_string(&parsed.limitations)
-        .map_err(|error| db::internal_error("content limitations encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("content limitations encode", error))?;
+    crate::storage::db::map_db(
         "content profile upsert",
         conn.execute(
             "INSERT INTO content_profiles(
@@ -170,7 +170,7 @@ pub(crate) fn insert_parsed_content_tx(
             ],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "content units delete",
         conn.execute(
             "DELETE FROM content_units WHERE version_id = ?1",
@@ -193,7 +193,7 @@ pub(crate) fn insert_parsed_content_tx(
             .text
             .as_ref()
             .map(|text| sha256_hex(text.as_bytes()));
-        db::map_db(
+        crate::storage::db::map_db(
             "content unit insert",
             conn.execute(
                 "INSERT INTO content_units(
@@ -240,14 +240,14 @@ fn decode_terms_json<T: serde::de::DeserializeOwned>(
     if raw.trim().is_empty() {
         return Ok(fallback);
     }
-    serde_json::from_str(raw).map_err(|error| db::internal_error(context, error))
+    serde_json::from_str(raw).map_err(|error| crate::storage::db::internal_error(context, error))
 }
 
 pub(crate) fn load_profile_view(
     conn: &Connection,
     version_id: &str,
 ) -> Result<Option<StoredContentProfile>, ApiError> {
-    let row = db::map_db(
+    let row = crate::storage::db::map_db(
         "content profile query",
         conn.query_row(
             "SELECT format_id, format_version, subtype, parser_id, parser_version,
@@ -347,7 +347,7 @@ pub(crate) fn load_units(
     version_id: &str,
     kind_filter: Option<&str>,
 ) -> Result<Vec<ContentUnitRow>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "content units prepare",
         conn.prepare(
             "SELECT unit_id, unit_kind, order_index, file_role, ordinal, relative_path,
@@ -375,7 +375,7 @@ pub(crate) fn load_units(
             ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let rows = db::map_db("content units query", rows)?;
+    let rows = crate::storage::db::map_db("content units query", rows)?;
     let mut units = Vec::with_capacity(rows.len());
     for (
         unit_id,

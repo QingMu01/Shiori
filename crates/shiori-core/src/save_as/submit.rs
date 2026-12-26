@@ -13,16 +13,11 @@ use super::job_payload::save_as_stale_error;
 use super::params::{METHOD_SUBMIT, RawSaveAs, invalid, parse_raw_params, parse_save_as_metadata};
 use super::selection::{PreparedTimedSaveAs, ResolvedSaveAsSelection, resolve_save_as_selection};
 use crate::assets::{self};
-use crate::canonical_json::canonical_json_string;
-use crate::controlled_terms;
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::jobs::{self, NewJob};
-use crate::placement;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::jobs::NewJob;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::canonical_json::canonical_json_string;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 pub(crate) fn submit(
     state: &CoreState,
@@ -144,7 +139,7 @@ fn verify_delivery_timed_spec_tx(
     item_index: u32,
     plan: &TimedSamplingPlan,
 ) -> Result<(), ApiError> {
-    let manifest_json: Option<String> = db::map_db(
+    let manifest_json: Option<String> = crate::storage::db::map_db(
         "save_as delivery manifest read",
         conn.query_row(
             "SELECT manifest_json FROM export_deliveries WHERE delivery_id = ?1",
@@ -160,7 +155,7 @@ fn verify_delivery_timed_spec_tx(
         ));
     };
     let manifest: ExportManifest = serde_json::from_str(&manifest_json)
-        .map_err(|error| db::internal_error("delivery manifest decode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("delivery manifest decode", error))?;
     let Some(item) = manifest.items.iter().find(|item| item.index == item_index) else {
         return Err(delivery_timed_mismatch(
             "delivery_item_index",
@@ -217,27 +212,33 @@ fn submit_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     {
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
         if let Some(key) = idempotency_key
-            && let Some(replayed) =
-                store::check_idempotency(&tx, &principal, METHOD_SUBMIT, key, &hash, now)?
+            && let Some(replayed) = crate::storage::store::check_idempotency(
+                &tx,
+                &principal,
+                METHOD_SUBMIT,
+                key,
+                &hash,
+                now,
+            )?
         {
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             return Ok((replayed, true));
         }
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
     }
     let normalizer = {
         let conn = state.db.lock();
-        controlled_terms::load_normalizer(&conn)?
+        crate::metadata::controlled_terms::load_normalizer(&conn)?
     };
     let provided_metadata = parse_save_as_metadata(raw.metadata.as_ref(), &normalizer)?;
     let metadata_provided = raw.metadata.is_some();
     let provided_metadata_value = serde_json::to_value(&provided_metadata)
-        .map_err(|error| db::internal_error("metadata encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("metadata encode", error))?;
 
     let owner_kind = match auth {
         AuthContext::Admin => JobOwnerKind::Admin,
@@ -259,7 +260,7 @@ fn submit_inner(
         _ => "admin",
     };
     let actor_ref_value = serde_json::to_value(&actor_ref)
-        .map_err(|error| db::internal_error("actor encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("actor encode", error))?;
     let adapter = match auth {
         AuthContext::Admin => Some("admin".to_string()),
         AuthContext::Session(session) => Some(session.adapter.clone()),
@@ -273,12 +274,18 @@ fn submit_inner(
     };
 
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) =
-            store::check_idempotency(&tx, &principal, METHOD_SUBMIT, key, &hash, now)?
+        && let Some(replayed) = crate::storage::store::check_idempotency(
+            &tx,
+            &principal,
+            METHOD_SUBMIT,
+            key,
+            &hash,
+            now,
+        )?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok((replayed, true));
     }
     let delivery = match (&raw.delivery_id, raw.delivery_item_index) {
@@ -397,12 +404,16 @@ fn submit_inner(
     }
     let selection_value = resolved_selection.selection_json();
     let selection_json = canonical_json_string(&selection_value)
-        .map_err(|error| db::internal_error("selection canonical", error))?;
+        .map_err(|error| crate::storage::db::internal_error("selection canonical", error))?;
     let _ = selection_json;
-    if !placement::is_root(&placement_path)
-        && let Some(owner) = placement::find_active_placement_owner(&tx, &placement_path, None)?
+    if !crate::assets::placement::is_root(&placement_path)
+        && let Some(owner) =
+            crate::assets::placement::find_active_placement_owner(&tx, &placement_path, None)?
     {
-        return Err(placement::placement_conflict_error(&owner, &placement_path));
+        return Err(crate::assets::placement::placement_conflict_error(
+            &owner,
+            &placement_path,
+        ));
     }
     if let Some((delivery_id, item_index)) = &delivery {
         let Some((item_asset_id, item_version_id)) =
@@ -425,7 +436,7 @@ fn submit_inner(
             verify_delivery_timed_spec_tx(&tx, delivery_id, *item_index, plan)?;
         }
     }
-    let job_id = jobs::new_job_id();
+    let job_id = crate::jobs::new_job_id();
     let library_visible = owner_kind == JobOwnerKind::Admin;
     let plan_payload = json!({
         "source_asset_id": raw.asset_id,
@@ -444,7 +455,7 @@ fn submit_inner(
         "delivery_id": delivery.as_ref().map(|(id, _)| id.clone()),
         "delivery_item_index": delivery.as_ref().map(|(_, index)| *index),
     });
-    jobs::insert_job(
+    crate::jobs::insert_job(
         &tx,
         &NewJob {
             job_id: job_id.clone(),
@@ -460,13 +471,13 @@ fn submit_inner(
             payload: plan_payload,
             created_at: now_text.clone(),
         },
-        &[jobs::JobItemInput {
+        &[crate::jobs::JobItemInput {
             index: 0,
             payload: json!({}),
         }],
     )?;
     let resource = format!("asset:{}", raw.asset_id);
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -484,15 +495,15 @@ fn submit_inner(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     let result = SaveAsSubmitResult {
         job_id: job_id.clone(),
         status: JobStatus::Queued,
     };
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD_SUBMIT,
@@ -503,9 +514,9 @@ fn submit_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok((value, true))
 }

@@ -18,15 +18,10 @@ use super::policy::{is_configurable_task, load_policy};
 use super::providers::{ProviderRow, load_provider, space_id_for_provider, validate_provider_id};
 use super::unit_queue::{merge_unit_into, queued_unit_for_scope, upsert_queued_for_spec};
 use super::{invalid, mark_analysis_dirty};
-use crate::db;
-use crate::derived;
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::jobs::{self, JobItemInput, NewJob};
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::jobs::{JobItemInput, NewJob};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // Index heads, model switching and frozen-sample comparison
@@ -38,7 +33,7 @@ struct ParsedSwitch {
 }
 
 fn parse_switch_params(conn: &Connection, values: &Value) -> Result<ParsedSwitch, ApiError> {
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &[
             "targets",
@@ -51,7 +46,7 @@ fn parse_switch_params(conn: &Connection, values: &Value) -> Result<ParsedSwitch
     )?;
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     let selectors = ["asset_ids", "asset_class", "collection_id"]
         .iter()
         .filter(|key| object.contains_key(**key))
@@ -63,7 +58,7 @@ fn parse_switch_params(conn: &Connection, values: &Value) -> Result<ParsedSwitch
             "asset_ids, asset_class and collection_id are mutually exclusive",
         ));
     }
-    let mut parsed: AnalysisSwitchParams = params::deserialize(values)?;
+    let mut parsed: AnalysisSwitchParams = crate::process::params::deserialize(values)?;
     if parsed.targets.is_empty() || parsed.targets.len() > 4 {
         return Err(invalid(
             "targets",
@@ -162,7 +157,7 @@ pub(crate) fn switch_preview(state: &CoreState, values: &Value) -> (Result<Value
     let result = (|| -> Result<Value, ApiError> {
         let conn = state.db.lock();
         let parsed = parse_switch_params(&conn, values)?;
-        let paused = derived::analysis_paused_conn(&conn)?;
+        let paused = crate::jobs::derived::analysis_paused_conn(&conn)?;
         let mut target_results = Vec::with_capacity(parsed.targets.len());
         let mut summary = AnalysisSwitchSummary {
             targets: parsed.targets.len() as u64,
@@ -229,7 +224,8 @@ pub(crate) fn switch_preview(state: &CoreState, values: &Value) -> (Result<Value
             targets: target_results,
             summary,
         };
-        serde_json::to_value(result).map_err(|error| db::internal_error("result encode", error))
+        serde_json::to_value(result)
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }
@@ -270,7 +266,7 @@ pub(super) struct SwitchJobRecord {
 }
 
 pub(super) fn list_switch_jobs(conn: &Connection) -> Result<Vec<SwitchJobRecord>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "switch jobs prepare",
         conn.prepare(
             "SELECT job_id, status, progress_completed, progress_total, payload_json
@@ -289,7 +285,7 @@ pub(super) fn list_switch_jobs(conn: &Connection) -> Result<Vec<SwitchJobRecord>
             ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let rows = db::map_db("switch jobs query", rows)?;
+    let rows = crate::storage::db::map_db("switch jobs query", rows)?;
     drop(statement);
     let mut jobs = Vec::new();
     for (job_id, status_text, completed, total, payload_text) in rows {
@@ -299,7 +295,7 @@ pub(super) fn list_switch_jobs(conn: &Connection) -> Result<Vec<SwitchJobRecord>
         if payload.get("switch").and_then(Value::as_bool) != Some(true) {
             continue;
         }
-        let Some(status) = jobs::parse_status(&status_text) else {
+        let Some(status) = crate::jobs::parse_status(&status_text) else {
             continue;
         };
         jobs.push(SwitchJobRecord {
@@ -400,17 +396,18 @@ fn switch_submit_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let parsed = parse_switch_params(&tx, values)?;
-    let paused = derived::analysis_paused_conn(&tx)?;
+    let paused = crate::jobs::derived::analysis_paused_conn(&tx)?;
     let mut target_results = Vec::with_capacity(parsed.targets.len());
     let mut created_jobs = Vec::new();
     let mut audit_targets = Vec::new();
@@ -442,7 +439,7 @@ fn switch_submit_inner(
         }
         let unit_count = selection.pending_units + selection.restricted_units;
         let reused_count = selection.reusable_units;
-        let job_id = jobs::new_job_id();
+        let job_id = crate::jobs::new_job_id();
         let submit_result = AnalysisBatchSubmitResult {
             job_id: job_id.clone(),
             task_kind: ctx.task_kind,
@@ -452,7 +449,7 @@ fn switch_submit_inner(
             estimated_cost_cents: selection.estimated_cost_cents,
         };
         let submit_value = serde_json::to_value(&submit_result)
-            .map_err(|error| db::internal_error("result encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
         let mut job_items = Vec::with_capacity(selection.candidates.len());
         for (index, candidate) in selection.candidates.iter().enumerate() {
             let spec = &candidate.spec;
@@ -465,7 +462,7 @@ fn switch_submit_inner(
                 {
                     merge_unit_into(&tx, queued_id, retry_id, &now_text)?;
                 }
-                db::map_db(
+                crate::storage::db::map_db(
                     "switch pinned unit retry requeue",
                     tx.execute(
                         "UPDATE analysis_units
@@ -550,7 +547,7 @@ fn switch_submit_inner(
             }],
             "space_ids": [ctx.space_id],
         });
-        jobs::insert_job(
+        crate::jobs::insert_job(
             &tx,
             &NewJob {
                 job_id: job_id.clone(),
@@ -593,10 +590,10 @@ fn switch_submit_inner(
         targets: target_results,
     };
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if !created_jobs.is_empty() {
         let resource = format!("analysis_switch:{}", created_jobs.join(","));
-        store::insert_audit(
+        crate::storage::store::insert_audit(
             &tx,
             &auth.audit_record(
                 &now_text,
@@ -614,10 +611,10 @@ fn switch_submit_inner(
                 }),
             ),
         )
-        .map_err(|error| db::internal_error("audit insert", error))?;
+        .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     }
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -628,10 +625,10 @@ fn switch_submit_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     mark_analysis_dirty();
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }

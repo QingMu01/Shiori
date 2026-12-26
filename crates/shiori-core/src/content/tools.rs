@@ -444,7 +444,7 @@ fn write_media_tools_cache(library_root: &Path, tools: &MediaTools) {
         ffprobe: tools.ffprobe.clone(),
     };
     if let Ok(bytes) = serde_json::to_vec(&cache) {
-        let _ = crate::fsutil::write_atomic_private(&path, &bytes);
+        let _ = crate::storage::fsutil::write_atomic_private(&path, &bytes);
     }
 }
 

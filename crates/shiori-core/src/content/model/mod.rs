@@ -666,7 +666,7 @@ pub(crate) fn strings_from_statistics(value: &Value, key: &str) -> Vec<String> {
 
 pub(crate) fn decode_texture_png<'a>(
     file: &'a PackageFile,
-) -> Result<Cow<'a, crate::media::DecodedPixels>, ApiError> {
+) -> Result<Cow<'a, crate::preview::media::DecodedPixels>, ApiError> {
     if let Some(pixels) = &file.pixels
         && (pixels.has_alpha_channel
             || pixels.rgba.len() == (pixels.width as usize) * (pixels.height as usize) * 4)
@@ -680,7 +680,7 @@ pub(crate) fn decode_texture_png<'a>(
             format!("texture `{}` is not a PNG image", file.relative_path),
         ));
     }
-    crate::media::decode_png_bytes(&file.bytes)
+    crate::preview::media::decode_png_bytes(&file.bytes)
         .map(Cow::Owned)
         .map_err(|_| {
             parse_error(

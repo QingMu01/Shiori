@@ -12,9 +12,6 @@ use shiori_api::{
 
 use super::names::{parse_asset_class, parse_lifecycle, parse_origin, parse_role};
 use super::not_found_error;
-use crate::db;
-use crate::metadata::{self};
-use crate::metadata_commands;
 
 #[derive(Debug, Clone)]
 pub struct AssetRow {
@@ -58,7 +55,7 @@ purge_after_epoch, trashed_at_epoch";
 
 pub fn load_asset(conn: &Connection, asset_id: &str) -> Result<Option<AssetRow>, ApiError> {
     let sql = format!("SELECT {ASSET_COLUMNS} FROM assets WHERE asset_id = ?1");
-    let row = db::map_db(
+    let row = crate::storage::db::map_db(
         "asset lookup",
         conn.query_row(&sql, params![asset_id], |row| {
             let asset_class_text: String = row.get(1)?;
@@ -126,7 +123,7 @@ pub fn load_asset(conn: &Connection, asset_id: &str) -> Result<Option<AssetRow>,
     };
     let parse_list = |text: String| -> Result<Vec<String>, ApiError> {
         serde_json::from_str::<Vec<String>>(&text)
-            .map_err(|error| db::internal_error("metadata list decode", error))
+            .map_err(|error| crate::storage::db::internal_error("metadata list decode", error))
     };
     let relations = load_relations(conn, &asset_id)?;
     let collections = load_collection_ids(conn, &asset_id)?;
@@ -165,7 +162,10 @@ pub(crate) fn parse_relation_kind(text: &str) -> Result<RelationKind, ApiError> 
         "alternative_to" => Ok(RelationKind::AlternativeTo),
         "references" => Ok(RelationKind::References),
         "derived_from" => Ok(RelationKind::DerivedFrom),
-        _ => Err(db::internal_error("relation kind decode", text)),
+        _ => Err(crate::storage::db::internal_error(
+            "relation kind decode",
+            text,
+        )),
     }
 }
 
@@ -176,7 +176,7 @@ pub(crate) fn load_relations(
     conn: &Connection,
     asset_id: &str,
 ) -> Result<Vec<RelationRef>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "asset relations prepare",
         conn.prepare(
             "SELECT kind, target_asset_id FROM asset_relations
@@ -189,7 +189,7 @@ pub(crate) fn load_relations(
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
     let mut relations = Vec::new();
-    for (kind_text, target_asset_id) in db::map_db("asset relations query", rows)? {
+    for (kind_text, target_asset_id) in crate::storage::db::map_db("asset relations query", rows)? {
         relations.push(RelationRef {
             kind: parse_relation_kind(&kind_text)?,
             asset_id: target_asset_id,
@@ -204,7 +204,7 @@ pub(crate) fn load_collection_ids(
     conn: &Connection,
     asset_id: &str,
 ) -> Result<Vec<String>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "collection members prepare",
         conn.prepare(
             "SELECT collection_id FROM collection_members WHERE asset_id = ?1
@@ -214,7 +214,7 @@ pub(crate) fn load_collection_ids(
     let rows = statement
         .query_map(params![asset_id], |row| row.get::<_, String>(0))
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    db::map_db("collection members query", rows)
+    crate::storage::db::map_db("collection members query", rows)
 }
 
 #[derive(Debug, Clone)]
@@ -266,7 +266,7 @@ pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<Versio
         String,
         Option<String>,
         String,
-    )> = db::map_db(
+    )> = crate::storage::db::map_db(
         "version lookup",
         conn.query_row(
             "SELECT version_id, asset_id, version_number, origin, created_at,
@@ -312,16 +312,16 @@ pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<Versio
         return Err(ApiError::new(ErrorCode::Internal, "invalid version origin"));
     };
     let created_by: ActorRef = serde_json::from_str(&created_by_json)
-        .map_err(|error| db::internal_error("version created_by decode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("version created_by decode", error))?;
     let technical_facts: TechnicalFacts = serde_json::from_str(&technical_facts_json)
-        .map_err(|error| db::internal_error("version facts decode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("version facts decode", error))?;
     let frame_map: FrameMapView = serde_json::from_str(&frame_map_json)
-        .map_err(|error| db::internal_error("version frame_map decode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("version frame_map decode", error))?;
     let sequences: Vec<SequenceView> = serde_json::from_str(&sequences_json)
-        .map_err(|error| db::internal_error("version sequences decode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("version sequences decode", error))?;
     let summary: FrameStructureSummary = serde_json::from_str(&summary_json)
-        .map_err(|error| db::internal_error("version summary decode", error))?;
-    let mut statement = db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("version summary decode", error))?;
+    let mut statement = crate::storage::db::map_db(
         "file refs prepare",
         conn.prepare(
             "SELECT role, ordinal, name, mime, blob_sha256, size_bytes, technical_facts_json,
@@ -343,7 +343,7 @@ pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<Versio
             ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let ref_rows = db::map_db("file refs query", ref_rows)?;
+    let ref_rows = crate::storage::db::map_db("file refs query", ref_rows)?;
     let mut file_refs = Vec::with_capacity(ref_rows.len());
     for (role_text, ordinal, name, mime, blob_sha256, size_bytes, facts_json, relative_path) in
         ref_rows
@@ -351,13 +351,13 @@ pub fn load_version(conn: &Connection, version_id: &str) -> Result<Option<Versio
         let Some(role) = parse_role(&role_text) else {
             return Err(ApiError::new(ErrorCode::Internal, "invalid file role"));
         };
-        let technical_facts = match facts_json {
-            Some(json) => Some(
-                serde_json::from_str::<TechnicalFacts>(&json)
-                    .map_err(|error| db::internal_error("file facts decode", error))?,
-            ),
-            None => None,
-        };
+        let technical_facts =
+            match facts_json {
+                Some(json) => Some(serde_json::from_str::<TechnicalFacts>(&json).map_err(
+                    |error| crate::storage::db::internal_error("file facts decode", error),
+                )?),
+                None => None,
+            };
         file_refs.push(FileRefView {
             role,
             ordinal: ordinal.max(0) as u32,
@@ -389,7 +389,7 @@ pub(crate) fn load_history(
     conn: &Connection,
     asset_id: &str,
 ) -> Result<Vec<MetadataRevisionEntry>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "history prepare",
         conn.prepare(
             "SELECT revision, at, source_json, changes_json FROM metadata_history
@@ -407,15 +407,17 @@ pub(crate) fn load_history(
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
     let mut history = Vec::new();
-    for (revision, at, source_json, changes_json) in db::map_db("history query", rows)? {
+    for (revision, at, source_json, changes_json) in
+        crate::storage::db::map_db("history query", rows)?
+    {
         let source: FieldSource = serde_json::from_str(&source_json)
-            .map_err(|error| db::internal_error("history source decode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("history source decode", error))?;
         let changes: Vec<MetadataChange> = serde_json::from_str(&changes_json)
-            .map_err(|error| db::internal_error("history changes decode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("history changes decode", error))?;
         history.push(MetadataRevisionEntry {
             revision: revision.max(0) as u64,
             at,
-            source: metadata::with_default_review_status(source),
+            source: crate::metadata::with_default_review_status(source),
             changes,
         });
     }
@@ -426,7 +428,7 @@ pub(crate) fn load_metadata_view(
     conn: &Connection,
     asset: &AssetRow,
 ) -> Result<MetadataView, ApiError> {
-    let field_sources = metadata_commands::load_field_sources(conn, &asset.asset_id)?;
+    let field_sources = crate::metadata::commands::load_field_sources(conn, &asset.asset_id)?;
     let history = load_history(conn, &asset.asset_id)?;
     Ok(MetadataView {
         revision: asset.metadata_revision,
@@ -451,7 +453,7 @@ pub(crate) fn load_asset_derivation(
         Option<String>,
         Option<i64>,
         String,
-    )> = db::map_db(
+    )> = crate::storage::db::map_db(
         "asset derivation lookup",
         conn.query_row(
             "SELECT source_asset_id, source_version_id, selection_json,
@@ -489,10 +491,12 @@ pub(crate) fn load_asset_derivation(
     else {
         return Ok(None);
     };
-    let selection: Value = serde_json::from_str(&selection_json)
-        .map_err(|error| db::internal_error("asset derivation selection decode", error))?;
-    let params: Value = serde_json::from_str(&params_json)
-        .map_err(|error| db::internal_error("asset derivation params decode", error))?;
+    let selection: Value = serde_json::from_str(&selection_json).map_err(|error| {
+        crate::storage::db::internal_error("asset derivation selection decode", error)
+    })?;
+    let params: Value = serde_json::from_str(&params_json).map_err(|error| {
+        crate::storage::db::internal_error("asset derivation params decode", error)
+    })?;
     Ok(Some(AssetDerivationView {
         source_asset_id,
         source_version_id,

@@ -20,12 +20,10 @@ use super::timed_units::{
 use super::validate::ValidatedOutput;
 use super::{serialize_value, unit_error};
 use crate::assets::{self, AssetRow, VersionRow};
-use crate::auth::sha256_hex;
-use crate::db;
-use crate::preview::{self, PreviewInput};
-use crate::processor::{self};
-use crate::state::CoreState;
-use crate::time::now_rfc3339;
+use crate::preview::PreviewInput;
+use crate::process::auth::sha256_hex;
+use crate::process::state::CoreState;
+use crate::storage::time::now_rfc3339;
 
 #[derive(Debug, Clone)]
 pub(super) struct TranscriptionContext {
@@ -88,10 +86,10 @@ fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, ApiE
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder
             .write_header()
-            .map_err(|error| db::internal_error("analysis png header", error))?;
+            .map_err(|error| crate::storage::db::internal_error("analysis png header", error))?;
         writer
             .write_image_data(rgba)
-            .map_err(|error| db::internal_error("analysis png write", error))?;
+            .map_err(|error| crate::storage::db::internal_error("analysis png write", error))?;
     }
     Ok(output)
 }
@@ -133,9 +131,9 @@ fn build_semantic_input(
     let total_frames = target_frame_keys.len();
     let sequence = plan.sequence.clone();
     let manifest_sequence = plan.manifest_sequence.clone();
-    let files = preview::load_version_preview_files(state.library.root(), version)
+    let files = crate::preview::load_version_preview_files(state.library.root(), version)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
-    let descriptor = processor::selected_processor(preview_kind_value)
+    let descriptor = crate::preview::processor::selected_processor(preview_kind_value)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let input = PreviewInput {
         asset_id: version.asset_id.clone(),
@@ -150,9 +148,9 @@ fn build_semantic_input(
         draft: None,
         files: &files,
     };
-    let plan = preview::plan_preview(&input)
+    let plan = crate::preview::plan_preview(&input)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
-    let png = preview::render_plan_png(&plan, &files)
+    let png = crate::preview::render_plan_png(&plan, &files)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let image_base64 = base64::engine::general_purpose::STANDARD.encode(&png);
     let mut frame_manifest = Vec::with_capacity(plan.manifest.frames.len());
@@ -283,7 +281,7 @@ fn upsert_media_frame_derived_output(
         "png_cache_key": png_cache_key,
         "relative_path": relative_path,
     });
-    db::map_db(
+    crate::storage::db::map_db(
         "media frame derived output upsert",
         conn.execute(
             "INSERT INTO derived_outputs(
@@ -300,12 +298,12 @@ fn upsert_media_frame_derived_output(
                 cache_key,
                 asset_id,
                 version_id,
-                crate::media_index::MEDIA_INDEX_PROCESSOR_ID,
-                crate::media_index::MEDIA_INDEX_PROCESSOR_VERSION,
+                crate::timed::media_index::MEDIA_INDEX_PROCESSOR_ID,
+                crate::timed::media_index::MEDIA_INDEX_PROCESSOR_VERSION,
                 relative_path,
                 pixel_sha256,
                 now_text,
-                crate::store::canonical_json(&manifest),
+                crate::storage::store::canonical_json(&manifest),
             ],
         ),
     )?;
@@ -417,7 +415,7 @@ fn prepare_timed_frame_image(
                 .ok_or_else(|| {
                     PrepError::NoCall(unit_error("input_unavailable", "source file is missing"))
                 })?;
-            let blob_path = crate::blob::blob_path(&root, &primary.blob_sha256);
+            let blob_path = crate::storage::blob::blob_path(&root, &primary.blob_sha256);
             if fs::symlink_metadata(&blob_path).is_err() {
                 return Err(PrepError::NoCall(unit_error(
                     "input_unavailable",
@@ -439,7 +437,7 @@ fn prepare_timed_frame_image(
             if let Some(parent) = cache_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            crate::fsutil::write_atomic_private(&cache_path, &png).map_err(|error| {
+            crate::storage::fsutil::write_atomic_private(&cache_path, &png).map_err(|error| {
                 PrepError::NoCall(unit_error("input_unavailable", error.to_string()))
             })?;
             let now_text = now_rfc3339();
@@ -447,7 +445,7 @@ fn prepare_timed_frame_image(
             frame.png_cache_key = Some(png_cache_key.clone());
             {
                 let conn = state.db.lock();
-                let _ = db::map_db(
+                let _ = crate::storage::db::map_db(
                     "media frame digest update",
                     conn.execute(
                         "UPDATE media_frames SET pixel_sha256 = ?1, png_cache_key = ?2
@@ -600,7 +598,7 @@ fn build_transcription_input(
         .ok_or_else(|| {
             PrepError::NoCall(unit_error("input_unavailable", "source file is missing"))
         })?;
-    let blob_path = crate::blob::blob_path(&root, &primary.blob_sha256);
+    let blob_path = crate::storage::blob::blob_path(&root, &primary.blob_sha256);
     if fs::symlink_metadata(&blob_path).is_err() {
         return Err(PrepError::NoCall(unit_error(
             "input_unavailable",
@@ -687,7 +685,7 @@ pub(super) fn build_visual_input(
             "frame is now an empty slot",
         )));
     }
-    let files = preview::load_version_preview_files(state.library.root(), version)
+    let files = crate::preview::load_version_preview_files(state.library.root(), version)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let file = files
         .iter()
@@ -701,7 +699,7 @@ pub(super) fn build_visual_input(
             ))
         })?;
     let display = frame.frame_size();
-    let canvas = processor::compose_frame_pixels(
+    let canvas = crate::preview::processor::compose_frame_pixels(
         &file.pixels.rgba,
         file.pixels.width,
         file.pixels.height,
@@ -715,7 +713,7 @@ pub(super) fn build_visual_input(
     let png = encode_png_rgba(display.width, display.height, &canvas)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let image_base64 = base64::engine::general_purpose::STANDARD.encode(&png);
-    let selected = preview::SelectedFrame {
+    let selected = crate::preview::SelectedFrame {
         frame_key: frame.key.clone(),
         empty: frame.empty,
         source_file: frame.source_file,
@@ -727,8 +725,12 @@ pub(super) fn build_visual_input(
         pivot: frame.pivot,
         time_ms: None,
     };
-    let fingerprint =
-        preview::frame_fingerprint(&file.info.blob_sha256, &version.version_id, &selected, None);
+    let fingerprint = crate::preview::frame_fingerprint(
+        &file.info.blob_sha256,
+        &version.version_id,
+        &selected,
+        None,
+    );
     let pixel_sha256 = sha256_hex(&canvas);
     let input_digest = visual_digest_for(version, frame, provider_identity)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
@@ -803,7 +805,7 @@ fn build_ocr_input(
             "frame is now an empty slot",
         )));
     }
-    let files = preview::load_version_preview_files(state.library.root(), version)
+    let files = crate::preview::load_version_preview_files(state.library.root(), version)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let file = files
         .iter()
@@ -817,7 +819,7 @@ fn build_ocr_input(
             ))
         })?;
     let display = frame.frame_size();
-    let canvas = processor::compose_frame_pixels(
+    let canvas = crate::preview::processor::compose_frame_pixels(
         &file.pixels.rgba,
         file.pixels.width,
         file.pixels.height,
@@ -831,7 +833,7 @@ fn build_ocr_input(
     let png = encode_png_rgba(display.width, display.height, &canvas)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;
     let image_base64 = base64::engine::general_purpose::STANDARD.encode(&png);
-    let selected = preview::SelectedFrame {
+    let selected = crate::preview::SelectedFrame {
         frame_key: frame.key.clone(),
         empty: frame.empty,
         source_file: frame.source_file,
@@ -843,8 +845,12 @@ fn build_ocr_input(
         pivot: frame.pivot,
         time_ms: None,
     };
-    let fingerprint =
-        preview::frame_fingerprint(&file.info.blob_sha256, &version.version_id, &selected, None);
+    let fingerprint = crate::preview::frame_fingerprint(
+        &file.info.blob_sha256,
+        &version.version_id,
+        &selected,
+        None,
+    );
     let pixel_sha256 = sha256_hex(&canvas);
     let input_digest = ocr_digest_for(version, frame, provider_identity)
         .map_err(|error| PrepError::NoCall(unit_error("input_unavailable", error.to_string())))?;

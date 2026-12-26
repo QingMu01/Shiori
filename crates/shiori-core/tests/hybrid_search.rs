@@ -3475,9 +3475,12 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
             Some(eval_sha256_hex(&rgba).as_str()),
             "whole-image pixel sha256 drifted for {key}"
         );
-        let normalized =
-            shiori_core::frames::normalize_frame_structure(&spec.frame_structure, width, height)
-                .unwrap_or_else(|error| panic!("normalize fixture structure for {key}: {error:?}"));
+        let normalized = shiori_core::assets::frames::normalize_frame_structure(
+            &spec.frame_structure,
+            width,
+            height,
+        )
+        .unwrap_or_else(|error| panic!("normalize fixture structure for {key}: {error:?}"));
         let fixture_frames = asset["frames"].as_array().expect("fixture frames");
         assert_eq!(
             fixture_frames.len(),
@@ -4577,7 +4580,7 @@ fn retrieval_evaluation_baseline_vs_hybrid() {
         assert_eq!(metrics.leakage, 0);
         assert_eq!(
             metrics.schema_version,
-            shiori_core::db::CURRENT_SCHEMA_VERSION
+            shiori_core::storage::db::CURRENT_SCHEMA_VERSION
         );
         assert_eq!(metrics.coverage.as_ref().unwrap().total_active, 12);
     }
@@ -5656,7 +5659,7 @@ fn schema_v8_to_v9_upgrade_backfills_v2_derived_stats_and_rebuilds_documents() {
             .server_info()
             .expect("server info")
             .library_schema_version,
-        shiori_core::db::CURRENT_SCHEMA_VERSION
+        shiori_core::storage::db::CURRENT_SCHEMA_VERSION
     );
     wait_until("v2 derived features backfill", || {
         let result = admin

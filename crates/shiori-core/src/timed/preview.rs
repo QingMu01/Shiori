@@ -21,22 +21,20 @@ use super::{
     TIMED_PREVIEW_PROCESSOR_VERSION, TimedMappedTarget,
 };
 use crate::assets::VersionRow;
-use crate::auth::sha256_hex;
 use crate::content::tools::MediaTools;
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
-use crate::processor::{
-    self, FrameLayoutInput, LayoutRenderCanvas, LayoutRequest, RenderFrame, RenderSource,
+use crate::preview::processor::{
+    FrameLayoutInput, LayoutRenderCanvas, LayoutRequest, RenderFrame, RenderSource,
 };
-use crate::state::CoreState;
-use crate::time::now_rfc3339;
+use crate::process::auth::sha256_hex;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::now_rfc3339;
 
 // ---------------------------------------------------------------------------
 // Timed preview ("previews.timed")
 // ---------------------------------------------------------------------------
-fn preview_layout_params() -> processor::LayoutParams {
-    processor::LayoutParams::default()
+fn preview_layout_params() -> crate::preview::processor::LayoutParams {
+    crate::preview::processor::LayoutParams::default()
 }
 
 fn validate_timed_preview_kind(kind: PreviewKind) -> Result<PreviewKind, ApiError> {
@@ -120,7 +118,7 @@ fn timed_preview_cache_key(
     kind: PreviewKind,
     background: PreviewBackground,
     columns: u32,
-    layout: &processor::LayoutParams,
+    layout: &crate::preview::processor::LayoutParams,
     tools: &MediaTools,
 ) -> Value {
     let targets: Vec<Value> = mapped
@@ -147,7 +145,7 @@ fn timed_preview_cache_key(
         "cache_kind": "timed_preview",
         "processor": {"id": TIMED_PREVIEW_PROCESSOR_ID, "version": TIMED_PREVIEW_PROCESSOR_VERSION},
         "extractor": {"id": EXTRACTOR_ID, "version": EXTRACTOR_VERSION},
-        "preview_kind": processor::kind_as_str(kind),
+        "preview_kind": crate::preview::processor::kind_as_str(kind),
         "background": crate::preview::background_as_str(background),
         "asset_id": asset_id,
         "version_id": version_id,
@@ -233,7 +231,8 @@ fn build_timed_preview_bytes(
             })
             .collect(),
     };
-    let layout = processor::compute_layout_for_preview(layout_params, &layout_request)?;
+    let layout =
+        crate::preview::processor::compute_layout_for_preview(layout_params, &layout_request)?;
     let render_frames: Vec<RenderFrame> = mapped
         .iter()
         .enumerate()
@@ -293,7 +292,7 @@ fn build_timed_preview_bytes(
         |source| {
             let decode_index = source.frame.decode_index;
             let indices = groups.get(&decode_index).ok_or_else(|| {
-                db::internal_error("timed preview", "extracted frame has no target")
+                crate::storage::db::internal_error("timed preview", "extracted frame has no target")
             })?;
             let pixels = &source.pixels;
             let render_source = RenderSource {
@@ -306,7 +305,7 @@ fn build_timed_preview_bytes(
             for &index in indices {
                 let target = &mapped[index];
                 if target.output_width != pixels.width || target.output_height != pixels.height {
-                    return Err(db::internal_error(
+                    return Err(crate::storage::db::internal_error(
                         "timed preview",
                         "extracted frame dimensions do not match the target canvas",
                     ));
@@ -359,7 +358,9 @@ fn build_timed_preview_bytes(
     let frames: Vec<PreviewFrame> = frames
         .into_iter()
         .map(|frame| {
-            frame.ok_or_else(|| db::internal_error("timed preview", "extracted frame missing"))
+            frame.ok_or_else(|| {
+                crate::storage::db::internal_error("timed preview", "extracted frame missing")
+            })
         })
         .collect::<Result<_, _>>()?;
     let meta = TimedPreviewMeta {
@@ -403,13 +404,12 @@ pub fn render_cached_timed_manifest(
     manifest: &PreviewManifest,
     version: &VersionRow,
 ) -> Result<Vec<u8>, ApiError> {
-    let meta = manifest
-        .timed
-        .as_ref()
-        .ok_or_else(|| db::internal_error("timed preview", "manifest has no timed metadata"))?;
+    let meta = manifest.timed.as_ref().ok_or_else(|| {
+        crate::storage::db::internal_error("timed preview", "manifest has no timed metadata")
+    })?;
     let asset_id = manifest.asset_id.clone();
     let resolved = resolve_timed_track(state, &asset_id, version, Some(meta.track_id.as_str()))?;
-    let layout = processor::PreviewLayout {
+    let layout = crate::preview::processor::PreviewLayout {
         width: manifest.width,
         height: manifest.height,
         frames: manifest
@@ -427,9 +427,9 @@ pub fn render_cached_timed_manifest(
     )?;
     let mut groups: HashMap<u32, Vec<usize>> = HashMap::new();
     for (index, frame) in manifest.frames.iter().enumerate() {
-        let decode_index = frame
-            .decode_index
-            .ok_or_else(|| db::internal_error("timed preview manifest", "missing decode_index"))?;
+        let decode_index = frame.decode_index.ok_or_else(|| {
+            crate::storage::db::internal_error("timed preview manifest", "missing decode_index")
+        })?;
         groups.entry(decode_index).or_default().push(index);
     }
     let decode_indices: Vec<u32> = groups.keys().copied().collect();
@@ -446,7 +446,10 @@ pub fn render_cached_timed_manifest(
         |source| {
             let decode_index = source.frame.decode_index;
             let indices = groups.get(&decode_index).ok_or_else(|| {
-                db::internal_error("timed preview manifest", "extracted frame has no target")
+                crate::storage::db::internal_error(
+                    "timed preview manifest",
+                    "extracted frame has no target",
+                )
             })?;
             let pixels = &source.pixels;
             let render_source = RenderSource {
@@ -459,7 +462,7 @@ pub fn render_cached_timed_manifest(
             for &index in indices {
                 let frame = &manifest.frames[index];
                 if frame.pixel_sha256 != source.pixel_sha256 {
-                    return Err(db::internal_error(
+                    return Err(crate::storage::db::internal_error(
                         "timed preview manifest",
                         "re-extracted source frame does not match the manifest digest",
                     ));
@@ -467,7 +470,7 @@ pub fn render_cached_timed_manifest(
                 if frame.source_rect.width != pixels.width
                     || frame.source_rect.height != pixels.height
                 {
-                    return Err(db::internal_error(
+                    return Err(crate::storage::db::internal_error(
                         "timed preview manifest",
                         "re-extracted source frame dimensions do not match the manifest",
                     ));
@@ -487,10 +490,10 @@ fn store_timed_preview_index(
     now_text: &str,
 ) -> Result<(), ApiError> {
     let manifest_json = serde_json::to_string(manifest)
-        .map_err(|error| db::internal_error("manifest encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("manifest encode", error))?;
     let relative_path = crate::preview::preview_relative_path(&manifest.preview_id);
     let conn = state.db.lock();
-    db::map_db(
+    crate::storage::db::map_db(
         "timed preview manifest index upsert",
         conn.execute(
             "INSERT INTO derived_outputs(
@@ -530,18 +533,22 @@ pub(crate) fn previews_timed(
     values: &Value,
 ) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        let parsed: PreviewsTimedParams = params::deserialize(values)?;
+        let parsed: PreviewsTimedParams = crate::process::params::deserialize(values)?;
         if parsed.asset_id.is_empty() {
-            return Err(params::invalid_params("asset_id must not be empty")
-                .with_detail("field", "asset_id")
-                .with_detail("reason", "invalid_value"));
+            return Err(
+                crate::process::params::invalid_params("asset_id must not be empty")
+                    .with_detail("field", "asset_id")
+                    .with_detail("reason", "invalid_value"),
+            );
         }
         if let Some(version_id) = &parsed.version_id
             && version_id.is_empty()
         {
-            return Err(params::invalid_params("version_id must not be empty")
-                .with_detail("field", "version_id")
-                .with_detail("reason", "invalid_value"));
+            return Err(
+                crate::process::params::invalid_params("version_id must not be empty")
+                    .with_detail("field", "version_id")
+                    .with_detail("reason", "invalid_value"),
+            );
         }
         let kind = validate_timed_preview_kind(parsed.kind.unwrap_or(PreviewKind::Filmstrip))?;
         let background = parsed.background.unwrap_or(PreviewBackground::Checkerboard);
@@ -607,7 +614,8 @@ pub(crate) fn previews_timed(
             preview: manifest,
             inline,
         };
-        serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+        serde_json::to_value(&result)
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     let result = result.map_err(|error| {
         if let Some(field) = error

@@ -9,7 +9,7 @@ use shiori_api::{
 
 use super::snapshot::Candidate;
 use crate::assets::{self};
-use crate::time::now_epoch;
+use crate::storage::time::now_epoch;
 
 pub(super) fn metadata_field_missing(metadata: &MetadataFields, field: &str) -> bool {
     crate::metadata::field_missing(metadata, field)

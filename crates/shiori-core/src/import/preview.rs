@@ -10,10 +10,8 @@ use shiori_api::{
 };
 
 use super::draft::DraftItemRecord;
-use crate::db;
-use crate::preview::{self, DraftKey, PreviewFilePixels, PreviewInput};
-use crate::processor;
-use crate::state::CoreState;
+use crate::preview::{DraftKey, PreviewFilePixels, PreviewInput};
+use crate::process::state::CoreState;
 
 pub(super) struct PendingDraftPreview {
     pub(super) preview_id: String,
@@ -51,9 +49,10 @@ fn skipped_preview_warning(kind: shiori_api::PreviewKind, error: &ApiError) -> I
         "draft_preview_skipped",
         "draft preview skipped because its canvas exceeds the preview budget",
     );
-    warning
-        .details
-        .insert("kind".to_string(), json!(processor::kind_as_str(kind)));
+    warning.details.insert(
+        "kind".to_string(),
+        json!(crate::preview::processor::kind_as_str(kind)),
+    );
     if let Some(max_dimension) = error.details.get("max_dimension") {
         warning
             .details
@@ -68,9 +67,9 @@ fn skipped_preview_warning(kind: shiori_api::PreviewKind, error: &ApiError) -> I
 }
 
 fn fitting_preview_columns(
-    processor: &Arc<dyn processor::FramePreviewProcessor>,
+    processor: &Arc<dyn crate::preview::processor::FramePreviewProcessor>,
     kind: shiori_api::PreviewKind,
-    selection: &preview::PreviewSelection,
+    selection: &crate::preview::PreviewSelection,
     requested: u32,
 ) -> Option<u32> {
     let mut candidates = vec![requested];
@@ -81,7 +80,7 @@ fn fitting_preview_columns(
     }
     candidates.into_iter().find(|&columns| {
         processor
-            .layout(&preview::layout_request_for(
+            .layout(&crate::preview::layout_request_for(
                 kind,
                 PreviewBackground::Checkerboard,
                 columns,
@@ -111,7 +110,7 @@ pub(super) fn build_draft_previews(
         let mut selections = Vec::new();
         match record.frame_map.mode {
             FrameStructureMode::Single => {
-                let selection = preview::select_frames(
+                let selection = crate::preview::select_frames(
                     &record.frame_map,
                     &record.sequences,
                     record.default_sequence.as_deref(),
@@ -123,7 +122,7 @@ pub(super) fn build_draft_previews(
                 selections.push((shiori_api::PreviewKind::Frame, selection));
             }
             _ => {
-                let overlay = preview::select_frames(
+                let overlay = crate::preview::select_frames(
                     &record.frame_map,
                     &record.sequences,
                     record.default_sequence.as_deref(),
@@ -134,7 +133,7 @@ pub(super) fn build_draft_previews(
                 )?;
                 selections.push((shiori_api::PreviewKind::SlotOverlay, overlay));
                 if !record.sequences.is_empty() {
-                    let filmstrip = preview::select_frames(
+                    let filmstrip = crate::preview::select_frames(
                         &record.frame_map,
                         &record.sequences,
                         record.default_sequence.as_deref(),
@@ -150,7 +149,7 @@ pub(super) fn build_draft_previews(
         let mut previews = Vec::with_capacity(selections.len());
         let mut warnings = Vec::new();
         for (kind, mut selection) in selections {
-            let processor = processor::selected_processor(kind)?;
+            let processor = crate::preview::processor::selected_processor(kind)?;
             if matches!(
                 kind,
                 shiori_api::PreviewKind::SlotOverlay | shiori_api::PreviewKind::ContactSheet
@@ -160,7 +159,9 @@ pub(super) fn build_draft_previews(
                     Some(columns) => selection.columns = columns,
                     None => {
                         let (max_dimension, max_pixels) =
-                            processor::preview_output_limits(selection.frames.len());
+                            crate::preview::processor::preview_output_limits(
+                                selection.frames.len(),
+                            );
                         warnings.push(skipped_preview_warning(
                             kind,
                             &ApiError::new(
@@ -191,7 +192,7 @@ pub(super) fn build_draft_previews(
                 }),
                 files,
             };
-            let plan = match preview::plan_preview(&input) {
+            let plan = match crate::preview::plan_preview(&input) {
                 Ok(plan) => plan,
                 Err(error) if is_preview_budget_error(&error) => {
                     warnings.push(skipped_preview_warning(kind, &error));
@@ -199,7 +200,7 @@ pub(super) fn build_draft_previews(
                 }
                 Err(error) => return Err(error),
             };
-            let png_bytes = match preview::render_plan_png(&plan, files) {
+            let png_bytes = match crate::preview::render_plan_png(&plan, files) {
                 Ok(bytes) => bytes,
                 Err(error) if is_preview_budget_error(&error) => {
                     warnings.push(skipped_preview_warning(kind, &error));
@@ -207,20 +208,21 @@ pub(super) fn build_draft_previews(
                 }
                 Err(error) => return Err(error),
             };
-            preview::write_preview_cache(
+            crate::preview::write_preview_cache(
                 state.library.root(),
                 &plan.manifest.preview_id,
                 &png_bytes,
             )?;
             written.push(plan.manifest.preview_id.clone());
-            let manifest_json = serde_json::to_string(&plan.manifest)
-                .map_err(|error| db::internal_error("draft manifest encode", error))?;
-            let content_sha256 = crate::auth::sha256_hex(&png_bytes);
+            let manifest_json = serde_json::to_string(&plan.manifest).map_err(|error| {
+                crate::storage::db::internal_error("draft manifest encode", error)
+            })?;
+            let content_sha256 = crate::process::auth::sha256_hex(&png_bytes);
             let pending = PendingDraftPreview {
                 preview_id: plan.manifest.preview_id.clone(),
                 item_index,
                 manifest_json,
-                relative_path: preview::preview_relative_path(&plan.manifest.preview_id),
+                relative_path: crate::preview::preview_relative_path(&plan.manifest.preview_id),
                 content_sha256,
             };
             previews.push((plan.manifest, pending));
@@ -235,7 +237,7 @@ pub(super) fn build_draft_previews(
 
 pub(super) fn remove_preview_files(library_root: &Path, preview_ids: &[String]) {
     for preview_id in preview_ids {
-        let path = preview::preview_file_path(library_root, preview_id);
+        let path = crate::preview::preview_file_path(library_root, preview_id);
         let _ = fs::remove_file(path);
     }
 }

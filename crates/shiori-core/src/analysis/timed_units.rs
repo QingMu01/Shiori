@@ -7,9 +7,7 @@ use shiori_api::{ApiError, FileRole, TimedTrackKind, TimedTrackView};
 
 use super::prepare::TranscriptionContext;
 use crate::assets::VersionRow;
-use crate::auth::sha256_hex;
-use crate::db;
-use crate::store;
+use crate::process::auth::sha256_hex;
 
 const TRANSCRIPTION_SEGMENT_MS: u64 = 30_000;
 
@@ -49,7 +47,7 @@ impl TimedAnalysisFrame {
 }
 
 pub(crate) fn version_is_timed(conn: &Connection, version_id: &str) -> Result<bool, ApiError> {
-    let exists: Option<i64> = db::map_db(
+    let exists: Option<i64> = crate::storage::db::map_db(
         "timed version lookup",
         conn.query_row(
             "SELECT 1 FROM timed_tracks WHERE version_id = ?1 LIMIT 1",
@@ -122,7 +120,7 @@ pub(crate) fn timed_frame_digest_for(
         "sar": track.sar.map(|ratio| json!({"num": ratio.num, "den": ratio.den})),
         "pixel_sha256": frame.pixel_sha256,
     });
-    sha256_hex(store::canonical_json(&payload))
+    sha256_hex(crate::storage::store::canonical_json(&payload))
 }
 
 #[derive(Debug, Clone)]
@@ -207,7 +205,7 @@ pub(crate) fn transcription_digest_for(
         "model": provider_identity.1,
         "model_version": provider_identity.2,
     });
-    sha256_hex(store::canonical_json(&payload))
+    sha256_hex(crate::storage::store::canonical_json(&payload))
 }
 
 pub(super) fn transcription_segment_for_key(

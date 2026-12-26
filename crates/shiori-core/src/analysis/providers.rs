@@ -13,14 +13,10 @@ use shiori_api::{
 use super::index_head::list_index_heads;
 use super::policy::{is_configurable_task, parse_timezone_offset};
 use super::{invalid, mark_analysis_dirty};
-use crate::auth::sha256_hex;
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::auth::sha256_hex;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // Provider configuration
@@ -111,7 +107,7 @@ pub(super) fn load_provider(
     conn: &Connection,
     provider_id: &str,
 ) -> Result<Option<ProviderRow>, ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis provider lookup",
         conn.query_row(
             "SELECT provider_id, endpoint, model, version, capabilities_json,
@@ -126,7 +122,7 @@ pub(super) fn load_provider(
 }
 
 pub(super) fn list_providers(conn: &Connection) -> Result<Vec<ProviderRow>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "analysis providers prepare",
         conn.prepare(
             "SELECT provider_id, endpoint, model, version, capabilities_json,
@@ -138,7 +134,7 @@ pub(super) fn list_providers(conn: &Connection) -> Result<Vec<ProviderRow>, ApiE
     let rows = statement
         .query_map([], provider_from_row)
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    db::map_db("analysis providers query", rows)
+    crate::storage::db::map_db("analysis providers query", rows)
 }
 
 /// Deterministic vector space identifier derived from the provider identity,
@@ -177,7 +173,7 @@ pub(crate) fn space_id_for(
         "task_group": task_group,
         "shared_image_text_space": shared_image_text_space,
     });
-    sha256_hex(store::canonical_json(&payload))
+    sha256_hex(crate::storage::store::canonical_json(&payload))
 }
 
 pub(crate) fn space_id_for_provider(task: TaskKind, provider: &ProviderRow) -> String {
@@ -291,7 +287,7 @@ fn validate_env_name(value: &str) -> Result<(), ApiError> {
 }
 
 fn parse_set_provider(values: &Value) -> Result<SetAnalysisProviderParams, ApiError> {
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &[
             "provider_id",
@@ -309,7 +305,7 @@ fn parse_set_provider(values: &Value) -> Result<SetAnalysisProviderParams, ApiEr
         ],
         "provider set params",
     )?;
-    let parsed: SetAnalysisProviderParams = params::deserialize(values)?;
+    let parsed: SetAnalysisProviderParams = crate::process::params::deserialize(values)?;
     validate_provider_id(&parsed.provider_id)?;
     if parsed.endpoint.trim().is_empty() {
         return Err(invalid("endpoint", "missing_value", "endpoint is required"));
@@ -447,13 +443,14 @@ fn provider_set_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let existing = load_provider(&tx, &parsed.provider_id)?;
@@ -473,10 +470,12 @@ fn provider_set_inner(
         existing.ok_or_else(|| ApiError::new(ErrorCode::Internal, "provider disappeared"))?
     } else {
         let capabilities_json = serde_json::to_string(&parsed.capabilities)
-            .map_err(|error| db::internal_error("capabilities encode", error))?;
-        let local_capabilities_json = serde_json::to_string(&parsed.local_capabilities)
-            .map_err(|error| db::internal_error("local capabilities encode", error))?;
-        db::map_db(
+            .map_err(|error| crate::storage::db::internal_error("capabilities encode", error))?;
+        let local_capabilities_json =
+            serde_json::to_string(&parsed.local_capabilities).map_err(|error| {
+                crate::storage::db::internal_error("local capabilities encode", error)
+            })?;
+        crate::storage::db::map_db(
             "analysis provider upsert",
             tx.execute(
                 "INSERT INTO analysis_providers(
@@ -534,7 +533,7 @@ fn provider_set_inner(
                 continue;
             }
             let next_generation = head.generation.saturating_add(1);
-            db::map_db(
+            crate::storage::db::map_db(
                 "analysis index head provider sync",
                 tx.execute(
                     "UPDATE analysis_index_heads
@@ -550,7 +549,7 @@ fn provider_set_inner(
                     ],
                 ),
             )?;
-            store::insert_event(
+            crate::storage::store::insert_event(
                 &tx,
                 "analysis.index_head_changed",
                 &now_text,
@@ -566,7 +565,7 @@ fn provider_set_inner(
                     "previous_space_id": head.space_id,
                 }),
             )
-            .map_err(|error| db::internal_error("event insert", error))?;
+            .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
             synced_heads.push(json!({
                 "task_kind": head.task_kind,
                 "generation": next_generation,
@@ -574,7 +573,7 @@ fn provider_set_inner(
             }));
         }
         let resource = format!("provider:{}", provider.provider_id);
-        store::insert_audit(
+        crate::storage::store::insert_audit(
             &tx,
             &auth.audit_record(
                 &now_text,
@@ -600,20 +599,20 @@ fn provider_set_inner(
                 }),
             ),
         )
-        .map_err(|error| db::internal_error("audit insert", error))?;
+        .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
         provider
     };
     if !unchanged {
-        store::set_setting(&tx, "search_documents_reconcile", "true")?;
-        store::bump_index_generation(&tx)?;
+        crate::storage::store::set_setting(&tx, "search_documents_reconcile", "true")?;
+        crate::storage::store::bump_index_generation(&tx)?;
     }
     let result = SetAnalysisProviderResult {
         provider: provider.info(),
     };
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -625,28 +624,28 @@ fn provider_set_inner(
         )?;
     }
     if !unchanged {
-        fault::trigger("tx.after_authority_writes_before_commit");
+        crate::process::fault::trigger("tx.after_authority_writes_before_commit");
     }
-    db::map_db("transaction commit", tx.commit())?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     if !unchanged {
         mark_analysis_dirty();
-        fault::trigger("response.after_commit_before_send");
+        crate::process::fault::trigger("response.after_commit_before_send");
     }
     Ok(value)
 }
 
 pub(crate) fn provider_list(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
-    params::check_known_keys(values, &[], "provider list params")
+    crate::process::params::check_known_keys(values, &[], "provider list params")
         .and_then(|_| {
-            let _: shiori_api::EmptyParams = params::deserialize(values)?;
+            let _: shiori_api::EmptyParams = crate::process::params::deserialize(values)?;
             let conn = state.db.lock();
             let providers: Vec<AnalysisProviderInfo> = list_providers(&conn)?
                 .iter()
                 .map(ProviderRow::info)
                 .collect();
             serde_json::to_value(ListAnalysisProvidersResult { providers })
-                .map_err(|error| db::internal_error("result encode", error))
+                .map_err(|error| crate::storage::db::internal_error("result encode", error))
         })
         .map_or_else(|error| (Err(error), false), |value| (Ok(value), false))
 }
@@ -672,22 +671,23 @@ fn provider_remove_inner(
     request_id: &str,
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "admin.analysis.provider.remove";
-    params::check_known_keys(values, &["provider_id"], "provider remove params")?;
-    let parsed: RemoveAnalysisProviderParams = params::deserialize(values)?;
+    crate::process::params::check_known_keys(values, &["provider_id"], "provider remove params")?;
+    let parsed: RemoveAnalysisProviderParams = crate::process::params::deserialize(values)?;
     validate_provider_id(&parsed.provider_id)?;
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
-    let changed = db::map_db(
+    let changed = crate::storage::db::map_db(
         "analysis provider delete",
         tx.execute(
             "DELETE FROM analysis_providers WHERE provider_id = ?1",
@@ -698,7 +698,7 @@ fn provider_remove_inner(
         return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
     }
     let resource = format!("provider:{}", parsed.provider_id);
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -710,17 +710,17 @@ fn provider_remove_inner(
             json!({ "provider_id": parsed.provider_id }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    store::set_setting(&tx, "search_documents_reconcile", "true")?;
-    store::bump_index_generation(&tx)?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+    crate::storage::store::set_setting(&tx, "search_documents_reconcile", "true")?;
+    crate::storage::store::bump_index_generation(&tx)?;
     let result = RemoveAnalysisProviderResult {
         provider_id: parsed.provider_id.clone(),
         removed: true,
     };
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -731,11 +731,11 @@ fn provider_remove_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     mark_analysis_dirty();
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }
 
@@ -743,7 +743,7 @@ fn provider_remove_inner(
 // Settings and policies
 // ---------------------------------------------------------------------------
 pub(crate) fn load_settings(conn: &Connection) -> Result<AnalysisSettings, ApiError> {
-    let row: Option<(String, i64, i64)> = db::map_db(
+    let row: Option<(String, i64, i64)> = crate::storage::db::map_db(
         "analysis settings read",
         conn.query_row(
             "SELECT timezone, daily_budget_cents, max_concurrency
@@ -765,11 +765,12 @@ pub(crate) fn load_settings(conn: &Connection) -> Result<AnalysisSettings, ApiEr
 
 pub(crate) fn settings_get(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(values, &[], "settings get params")?;
-        let _: shiori_api::EmptyParams = params::deserialize(values)?;
+        crate::process::params::check_known_keys(values, &[], "settings get params")?;
+        let _: shiori_api::EmptyParams = crate::process::params::deserialize(values)?;
         let conn = state.db.lock();
         let settings = load_settings(&conn)?;
-        serde_json::to_value(settings).map_err(|error| db::internal_error("result encode", error))
+        serde_json::to_value(settings)
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }
@@ -795,12 +796,12 @@ fn settings_set_inner(
     request_id: &str,
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "admin.analysis.settings.set";
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &["timezone", "daily_budget_cents", "max_concurrency"],
         "settings set params",
     )?;
-    let parsed: SetAnalysisSettingsParams = params::deserialize(values)?;
+    let parsed: SetAnalysisSettingsParams = crate::process::params::deserialize(values)?;
     if let Some(timezone) = &parsed.timezone {
         parse_timezone_offset(timezone)?;
     }
@@ -816,13 +817,14 @@ fn settings_set_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let current = load_settings(&tx)?;
@@ -833,7 +835,7 @@ fn settings_set_inner(
             .unwrap_or(current.daily_budget_cents),
         max_concurrency: parsed.max_concurrency.unwrap_or(current.max_concurrency),
     };
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis settings update",
         tx.execute(
             "INSERT INTO analysis_settings(id, timezone, daily_budget_cents, max_concurrency, updated_at)
@@ -852,7 +854,7 @@ fn settings_set_inner(
         ),
     )?;
     let resource = "analysis:settings";
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -868,11 +870,11 @@ fn settings_set_inner(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    let value =
-        serde_json::to_value(&next).map_err(|error| db::internal_error("result encode", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+    let value = serde_json::to_value(&next)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -883,10 +885,10 @@ fn settings_set_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     mark_analysis_dirty();
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }

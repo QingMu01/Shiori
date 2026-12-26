@@ -8,9 +8,8 @@ use shiori_api::{ApiError, DeliveryStatus};
 
 use super::deliveries::parse_delivery_status;
 use super::staging::STAGING_PREFIX;
-use crate::db;
-use crate::state::CoreState;
-use crate::time::now_epoch;
+use crate::process::state::CoreState;
+use crate::storage::time::now_epoch;
 
 // ---------------------------------------------------------------------------
 // Maintenance: remove terminal delivery staging and job directories
@@ -50,7 +49,7 @@ pub(crate) fn cleanup_staging_for_gc(
     }
     let (deliveries, terminal_export_jobs, active_export_jobs) = {
         let conn = state.db.lock();
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "gc deliveries prepare",
             conn.prepare("SELECT delivery_id, target_path, status FROM export_deliveries"),
         )?;
@@ -64,7 +63,7 @@ pub(crate) fn cleanup_staging_for_gc(
                 ))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        let deliveries = db::map_db("gc deliveries query", mapped)?
+        let deliveries = crate::storage::db::map_db("gc deliveries query", mapped)?
             .into_iter()
             .filter_map(|(delivery_id, target_path, status)| {
                 status.map(|status| DeliveryStage {
@@ -74,7 +73,7 @@ pub(crate) fn cleanup_staging_for_gc(
                 })
             })
             .collect::<Vec<_>>();
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "gc export jobs prepare",
             conn.prepare("SELECT job_id, status FROM jobs WHERE kind = 'export_assets'"),
         )?;
@@ -85,7 +84,7 @@ pub(crate) fn cleanup_staging_for_gc(
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
         let mut terminal_jobs = BTreeSet::new();
         let mut active_jobs = BTreeSet::new();
-        for (job_id, status_text) in db::map_db("gc export jobs query", mapped)? {
+        for (job_id, status_text) in crate::storage::db::map_db("gc export jobs query", mapped)? {
             match status_text.as_str() {
                 "queued" | "running" => {
                     active_jobs.insert(job_id);

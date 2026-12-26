@@ -4,8 +4,7 @@ use serde_json::{Map, Value, json};
 use shiori_api::{ApiError, MetadataUpdateMode};
 
 use super::invalid;
-use crate::metadata::{self, ParsedPatch};
-use crate::params;
+use crate::metadata::ParsedPatch;
 
 // ---------------------------------------------------------------------------
 // Normalization helpers
@@ -133,7 +132,7 @@ pub(crate) fn normalized_revert_command_params(values: &Value) -> Result<Value, 
             .unwrap_or_default();
         let fields = match item.get("fields") {
             None => None,
-            Some(raw_fields) => match crate::metadata_commands::parse_field_names(raw_fields) {
+            Some(raw_fields) => match crate::metadata::commands::parse_field_names(raw_fields) {
                 Ok(fields) => Some(fields),
                 Err(_) => Some(
                     raw_fields
@@ -245,7 +244,10 @@ pub(crate) fn normalize_update_item_strict(raw: &Value) -> Result<NormalizedUpda
             key.as_str(),
             "asset_id" | "expected_metadata_revision" | "expected_version" | "mode" | "patch"
         ) {
-            return Err(params::unknown_field(key, "assets.update_metadata item"));
+            return Err(crate::process::params::unknown_field(
+                key,
+                "assets.update_metadata item",
+            ));
         }
     }
     let asset_id = parse_field_string(object, "asset_id")?.to_string();
@@ -284,8 +286,8 @@ pub(crate) fn normalize_update_item_strict(raw: &Value) -> Result<NormalizedUpda
     let Some(patch_raw) = object.get("patch") else {
         return Err(invalid("missing field `patch`", "patch", "missing_field"));
     };
-    let parsed_patch = metadata::parse_patch(patch_raw)?;
-    metadata::check_self_relations(&parsed_patch, &asset_id)?;
+    let parsed_patch = crate::metadata::parse_patch(patch_raw)?;
+    crate::metadata::check_self_relations(&parsed_patch, &asset_id)?;
     let normalized = normalized_update_item_value(
         &asset_id,
         expected_revision,
@@ -319,7 +321,10 @@ pub(crate) fn normalize_revert_item_strict(raw: &Value) -> Result<NormalizedReve
             key.as_str(),
             "asset_id" | "expected_metadata_revision" | "to_revision" | "fields"
         ) {
-            return Err(params::unknown_field(key, "assets.revert_metadata item"));
+            return Err(crate::process::params::unknown_field(
+                key,
+                "assets.revert_metadata item",
+            ));
         }
     }
     let asset_id = parse_field_string(object, "asset_id")?.to_string();
@@ -327,7 +332,7 @@ pub(crate) fn normalize_revert_item_strict(raw: &Value) -> Result<NormalizedReve
     let to_revision = parse_u64_field(object, "to_revision")?;
     let fields = match object.get("fields") {
         None => None,
-        Some(raw_fields) => Some(crate::metadata_commands::parse_field_names(raw_fields)?),
+        Some(raw_fields) => Some(crate::metadata::commands::parse_field_names(raw_fields)?),
     };
     let normalized =
         normalized_revert_item_value(&asset_id, expected_revision, to_revision, fields.as_deref());
@@ -348,7 +353,10 @@ pub(crate) fn normalize_trash_item_strict(
     };
     for key in object.keys() {
         if !matches!(key.as_str(), "asset_id" | "expected_version") {
-            return Err(params::unknown_field(key, "assets.trash item"));
+            return Err(crate::process::params::unknown_field(
+                key,
+                "assets.trash item",
+            ));
         }
     }
     let asset_id = parse_field_string(object, "asset_id")?.to_string();

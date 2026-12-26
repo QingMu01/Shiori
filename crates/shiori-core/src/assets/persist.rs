@@ -8,9 +8,6 @@ use shiori_api::{
 };
 
 use super::names::{asset_class_as_str, origin_as_str, role_as_str};
-use crate::db;
-use crate::metadata::{self};
-use crate::store;
 
 // ---------------------------------------------------------------------------
 // Shared persistence helpers (also used by import commit)
@@ -32,16 +29,16 @@ pub fn insert_version_row(
     summary: &FrameStructureSummary,
 ) -> Result<(), ApiError> {
     let created_by_json = serde_json::to_string(created_by)
-        .map_err(|error| db::internal_error("created_by encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("created_by encode", error))?;
     let facts_json = serde_json::to_string(technical_facts)
-        .map_err(|error| db::internal_error("facts encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("facts encode", error))?;
     let frame_map_json = serde_json::to_string(frame_map)
-        .map_err(|error| db::internal_error("frame map encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("frame map encode", error))?;
     let sequences_json = serde_json::to_string(sequences)
-        .map_err(|error| db::internal_error("sequences encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("sequences encode", error))?;
     let summary_json = serde_json::to_string(summary)
-        .map_err(|error| db::internal_error("summary encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("summary encode", error))?;
+    crate::storage::db::map_db(
         "version insert",
         conn.execute(
             "INSERT INTO asset_versions(
@@ -65,14 +62,14 @@ pub fn insert_version_row(
         ),
     )?;
     for (position, file_ref) in file_refs.iter().enumerate() {
-        let facts_json = match &file_ref.technical_facts {
-            Some(facts) => Some(
-                serde_json::to_string(facts)
-                    .map_err(|error| db::internal_error("file facts encode", error))?,
-            ),
-            None => None,
-        };
-        db::map_db(
+        let facts_json =
+            match &file_ref.technical_facts {
+                Some(facts) => Some(serde_json::to_string(facts).map_err(|error| {
+                    crate::storage::db::internal_error("file facts encode", error)
+                })?),
+                None => None,
+            };
+        crate::storage::db::map_db(
             "file ref insert",
             conn.execute(
                 "INSERT INTO version_file_refs(
@@ -103,7 +100,7 @@ pub fn ensure_blob_row(
     size_bytes: u64,
     now_text: &str,
 ) -> Result<(), ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "blob metadata upsert",
         conn.execute(
             "INSERT INTO blobs(sha256, size_bytes, created_at, verified_at)
@@ -138,23 +135,24 @@ pub fn insert_initial_asset(
     field_source: &FieldSource,
     actor: Option<&Value>,
 ) -> Result<(), ApiError> {
-    crate::placement::validate_placement_path(placement_path, "placement.path")?;
-    if let Some(owner) = crate::placement::find_active_placement_owner(conn, placement_path, None)?
+    crate::assets::placement::validate_placement_path(placement_path, "placement.path")?;
+    if let Some(owner) =
+        crate::assets::placement::find_active_placement_owner(conn, placement_path, None)?
     {
-        return Err(crate::placement::placement_conflict_error(
+        return Err(crate::assets::placement::placement_conflict_error(
             &owner,
             placement_path,
         ));
     }
     let created_by_json = serde_json::to_string(created_by)
-        .map_err(|error| db::internal_error("created_by encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("created_by encode", error))?;
     let scenes_a = serde_json::to_string(&metadata.applicable_scenes)
-        .map_err(|error| db::internal_error("scene encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("scene encode", error))?;
     let scenes_b = serde_json::to_string(&metadata.avoid_scenes)
-        .map_err(|error| db::internal_error("scene encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("scene encode", error))?;
     let tags_json = serde_json::to_string(&metadata.tags)
-        .map_err(|error| db::internal_error("tags encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("tags encode", error))?;
+    crate::storage::db::map_db(
         "asset insert",
         conn.execute(
             "INSERT INTO assets(
@@ -203,10 +201,10 @@ pub fn insert_initial_asset(
         ensure_blob_row(conn, &file_ref.blob_sha256, file_ref.size_bytes, now_text)?;
     }
     let source_json = serde_json::to_string(field_source)
-        .map_err(|error| db::internal_error("field source encode", error))?;
-    for field in metadata::METADATA_FIELD_ORDER {
-        if metadata::field_value_json(metadata, field).is_some() {
-            db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("field source encode", error))?;
+    for field in crate::metadata::METADATA_FIELD_ORDER {
+        if crate::metadata::field_value_json(metadata, field).is_some() {
+            crate::storage::db::map_db(
                 "import field source insert",
                 conn.execute(
                     "INSERT INTO metadata_field_sources(asset_id, field, source_json)
@@ -216,10 +214,10 @@ pub fn insert_initial_asset(
             )?;
         }
     }
-    let changes = metadata::initial_history_changes(metadata);
+    let changes = crate::metadata::initial_history_changes(metadata);
     let changes_json = serde_json::to_string(&changes)
-        .map_err(|error| db::internal_error("history changes encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("history changes encode", error))?;
+    crate::storage::db::map_db(
         "import history insert",
         conn.execute(
             "INSERT INTO metadata_history(asset_id, revision, at, source_json, changes_json)
@@ -227,27 +225,27 @@ pub fn insert_initial_asset(
             params![asset_id, now_text, source_json, changes_json],
         ),
     )?;
-    crate::rights::seed_for_new_asset(conn, asset_id, now_text)?;
-    store::insert_outbox(
+    crate::access::rights::seed_for_new_asset(conn, asset_id, now_text)?;
+    crate::storage::store::insert_outbox(
         conn,
         "derived.version_stats",
         &json!({ "asset_id": asset_id, "version_id": version_id }),
         now_text,
     )
-    .map_err(|error| db::internal_error("outbox insert", error))?;
-    store::insert_outbox(
+    .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
+    crate::storage::store::insert_outbox(
         conn,
         "derived.preview",
         &json!({ "asset_id": asset_id, "version_id": version_id }),
         now_text,
     )
-    .map_err(|error| db::internal_error("outbox insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
     let mut event = json!({ "asset_id": asset_id, "version_id": version_id });
     if let Some(actor) = actor {
         event["actor"] = actor.clone();
     }
-    store::insert_event(conn, "asset.created", now_text, &event)
-        .map_err(|error| db::internal_error("event insert", error))?;
-    store::bump_index_generation(conn)?;
+    crate::storage::store::insert_event(conn, "asset.created", now_text, &event)
+        .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
+    crate::storage::store::bump_index_generation(conn)?;
     Ok(())
 }

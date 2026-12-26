@@ -11,12 +11,9 @@ use super::{
     DEFAULT_APPROVAL_TTL_SECONDS, DEFAULT_BULK_DELETE_THRESHOLD, DEFAULT_MAX_PENDING_PER_SESSION,
     DEFAULT_RESTRICTED_FIELD_APPROVAL, POLICY_SETTING, POLICY_UPDATED_SETTING, invalid,
 };
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
-use crate::state::CoreState;
-use crate::store::{self};
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // Policy
@@ -29,9 +26,9 @@ pub(crate) fn load_policy(conn: &Connection) -> Result<ApprovalPolicy, ApiError>
         max_pending_per_session: DEFAULT_MAX_PENDING_PER_SESSION,
         updated_at: None,
     };
-    if let Some(raw) = store::get_setting(conn, POLICY_SETTING)? {
+    if let Some(raw) = crate::storage::store::get_setting(conn, POLICY_SETTING)? {
         let value: Value = serde_json::from_str(&raw)
-            .map_err(|error| db::internal_error("approval policy decode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("approval policy decode", error))?;
         if let Some(value) = value.get("bulk_delete_threshold").and_then(Value::as_u64) {
             policy.bulk_delete_threshold = value.min(u32::MAX as u64) as u32;
         }
@@ -48,7 +45,7 @@ pub(crate) fn load_policy(conn: &Connection) -> Result<ApprovalPolicy, ApiError>
             policy.max_pending_per_session = value.min(u32::MAX as u64) as u32;
         }
     }
-    policy.updated_at = store::get_setting(conn, POLICY_UPDATED_SETTING)?;
+    policy.updated_at = crate::storage::store::get_setting(conn, POLICY_UPDATED_SETTING)?;
     Ok(policy)
 }
 
@@ -60,18 +57,19 @@ fn save_policy(conn: &Connection, policy: &ApprovalPolicy) -> Result<(), ApiErro
         "max_pending_per_session": policy.max_pending_per_session,
     });
     let encoded = serde_json::to_string(&value)
-        .map_err(|error| db::internal_error("approval policy encode", error))?;
-    store::set_setting(conn, POLICY_SETTING, &encoded)
+        .map_err(|error| crate::storage::db::internal_error("approval policy encode", error))?;
+    crate::storage::store::set_setting(conn, POLICY_SETTING, &encoded)
 }
 
 fn policy_view(policy: &ApprovalPolicy) -> Result<Value, ApiError> {
-    serde_json::to_value(policy).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(policy)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }
 
 pub(crate) fn policy_get(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(values, &[], "approval policy get params")?;
-        let _: shiori_api::EmptyParams = params::deserialize(values)?;
+        crate::process::params::check_known_keys(values, &[], "approval policy get params")?;
+        let _: shiori_api::EmptyParams = crate::process::params::deserialize(values)?;
         let _ = expire_due(state)?;
         let conn = state.db.lock();
         let policy = load_policy(&conn)?;
@@ -94,7 +92,7 @@ pub(crate) fn policy_set(
 }
 
 fn parse_policy_patch(values: &Value) -> Result<ApprovalPolicySetParams, ApiError> {
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &[
             "bulk_delete_threshold",
@@ -106,7 +104,7 @@ fn parse_policy_patch(values: &Value) -> Result<ApprovalPolicySetParams, ApiErro
     )?;
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     let parse_u32 = |field: &str, min: u32, max: u32| -> Result<Option<u32>, ApiError> {
         let Some(value) = object.get(field) else {
             return Ok(None);
@@ -181,13 +179,14 @@ fn policy_set_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let previous = load_policy(&tx)?;
@@ -213,7 +212,7 @@ fn policy_set_inner(
     if unchanged {
         let value = policy_view(&previous)?;
         if let Some(key) = idempotency_key {
-            store::record_idempotency(
+            crate::storage::store::record_idempotency(
                 &tx,
                 &principal,
                 METHOD,
@@ -223,19 +222,19 @@ fn policy_set_inner(
                 &now_text,
                 now + IDEMPOTENCY_RETENTION_SECONDS as i64,
             )?;
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
         }
         return Ok(value);
     }
     let mut next = updated;
     next.updated_at = Some(now_text.clone());
     save_policy(&tx, &next)?;
-    store::set_setting(&tx, POLICY_UPDATED_SETTING, &now_text)?;
+    crate::storage::store::set_setting(&tx, POLICY_UPDATED_SETTING, &now_text)?;
     let previous_value = serde_json::to_value(&previous)
-        .map_err(|error| db::internal_error("result encode", error))?;
-    let new_value =
-        serde_json::to_value(&next).map_err(|error| db::internal_error("result encode", error))?;
-    store::insert_audit(
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
+    let new_value = serde_json::to_value(&next)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -247,10 +246,10 @@ fn policy_set_inner(
             json!({ "previous": previous_value, "new": new_value }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     let value = policy_view(&next)?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -261,9 +260,9 @@ fn policy_set_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    crate::fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
-    crate::fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }

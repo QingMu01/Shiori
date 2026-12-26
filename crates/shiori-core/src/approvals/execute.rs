@@ -17,14 +17,10 @@ use super::{
     ACTION_ASSETS_TRASH, ACTION_MERGE_METADATA, ACTION_RETENTION_PURGE, ACTION_REVERT_METADATA,
     ACTION_SESSION_SET_TIER, ACTION_UPDATE_METADATA, conflict, invalid, is_executable_action,
 };
-use crate::auth::{parse_tier, tier_as_str, tier_rank};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
-use crate::sessions::{self};
-use crate::state::CoreState;
-use crate::store::{self};
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::auth::{parse_tier, tier_as_str, tier_rank};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // Preview recomputation for execute
@@ -44,7 +40,7 @@ pub(crate) fn recompute_preview_snapshot(
             let Some(requested_tier) = normalized_params.get("tier").and_then(Value::as_str) else {
                 return Ok(None);
             };
-            let Some(row) = sessions::find_session_by_id(conn, session_id)? else {
+            let Some(row) = crate::process::sessions::find_session_by_id(conn, session_id)? else {
                 return Ok(None);
             };
             Ok(Some(json!({
@@ -101,8 +97,8 @@ fn record_execution_error_tx(
     error: &ApiError,
 ) -> Result<(), ApiError> {
     let error_json = serde_json::to_string(error)
-        .map_err(|error| db::internal_error("approval error encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("approval error encode", error))?;
+    crate::storage::db::map_db(
         "approval execution error update",
         conn.execute(
             "UPDATE approvals SET execution_error_json = ?1
@@ -139,7 +135,7 @@ fn recheck_session_execution(
                     "approval params are invalid",
                 ));
             };
-            let Some(row) = sessions::find_session_by_id(conn, session_id)? else {
+            let Some(row) = crate::process::sessions::find_session_by_id(conn, session_id)? else {
                 return Err(conflict(
                     "approval_preview_mismatch",
                     "target session no longer exists",
@@ -205,7 +201,7 @@ fn run_action_tx(
                     "invalid_value",
                 )
             })?;
-            let result = sessions::set_tier_in_tx(
+            let result = crate::process::sessions::set_tier_in_tx(
                 conn,
                 session_id,
                 tier,
@@ -252,7 +248,7 @@ fn run_action_tx(
                     .map(str::to_string);
                 items.push((asset_id, expected_version));
             }
-            let outcome = crate::retention::apply_purge_tx(
+            let outcome = crate::assets::retention::apply_purge_tx(
                 conn,
                 auth,
                 &items,
@@ -292,35 +288,37 @@ fn execute_inner(
     request_id: &str,
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "admin.approval.execute";
-    params::check_known_keys(values, &["approval_id"], "approval execute params")?;
+    crate::process::params::check_known_keys(values, &["approval_id"], "approval execute params")?;
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     let approval_id = parse_field_string(object, "approval_id")?.to_string();
-    let _parsed: ApprovalExecuteParams = params::deserialize(values)?;
+    let _parsed: ApprovalExecuteParams = crate::process::params::deserialize(values)?;
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
 
     // Same-key replay precedes filesystem validation (contract §6.1).
     if let Some(key) = idempotency_key {
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
-        if let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
+        if let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
         {
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             return Ok(replayed);
         }
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
     }
     let _ = expire_due(state)?;
     let mut conn = state.db.lock();
-    let mut tx = db::map_db("transaction begin", conn.transaction())?;
+    let mut tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let row = require_approval(&tx, &approval_id)?;
@@ -330,7 +328,7 @@ fn execute_inner(
     ) && row.expires_epoch <= now
     {
         let _ = expire_due_tx(&tx, now, &now_text)?;
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Err(ApiError::new(ErrorCode::Conflict, "approval has expired")
             .with_detail("reason", "approval_expired")
             .with_detail("status", "expired"));
@@ -368,7 +366,7 @@ fn execute_inner(
             "approval preview digest does not match current state",
         );
         record_execution_error_tx(&tx, &approval_id, &error)?;
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Err(error);
     };
     let digest = preview_digest(&row.action, &current_snapshot)?;
@@ -378,7 +376,7 @@ fn execute_inner(
             "approval preview digest does not match current state",
         );
         record_execution_error_tx(&tx, &approval_id, &error)?;
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Err(error);
     }
     if let Err(error) = recheck_session_execution(&tx, &row.action, &params, now) {
@@ -388,15 +386,15 @@ fn execute_inner(
         );
         if mismatch {
             record_execution_error_tx(&tx, &approval_id, &error)?;
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
         }
         return Err(error);
     }
     let action_result = {
-        let mut savepoint = db::map_db("savepoint begin", tx.savepoint())?;
+        let mut savepoint = crate::storage::db::map_db("savepoint begin", tx.savepoint())?;
         match run_action_tx(&savepoint, auth, &row, &params, request_id, now, &now_text) {
             Ok(execution) => {
-                db::map_db("savepoint commit", savepoint.commit())?;
+                crate::storage::db::map_db("savepoint commit", savepoint.commit())?;
                 Ok(execution)
             }
             Err(error) => {
@@ -409,7 +407,7 @@ fn execute_inner(
         Ok(execution) => execution,
         Err(error) => {
             record_execution_error_tx(&tx, &approval_id, &error)?;
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             return Err(error);
         }
     };
@@ -429,9 +427,9 @@ fn execute_inner(
         result: execution.result,
     };
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -443,19 +441,19 @@ fn execute_inner(
         )?;
     }
     if execution.retention_changed {
-        store::bump_index_generation(&tx)?;
+        crate::storage::store::bump_index_generation(&tx)?;
     }
-    crate::fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     if execution.retention_changed
-        && let Err(error) = crate::maintenance::automatic_gc(state, 0)
+        && let Err(error) = crate::library::maintenance::automatic_gc(state, 0)
     {
-        crate::log::error(
+        crate::process::log::error(
             "retention_purge_gc_failed",
             &[("detail", Value::String(error.to_string()))],
         );
     }
-    crate::fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }

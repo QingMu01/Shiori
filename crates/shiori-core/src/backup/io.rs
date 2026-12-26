@@ -10,8 +10,6 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::Value;
 use shiori_api::{ApiError, ErrorCode};
 
-use crate::fsutil;
-
 pub(super) fn ops_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -28,7 +26,7 @@ pub(super) fn conflict(reason: &str, message: impl Into<String>) -> ApiError {
 }
 
 pub(super) fn log_io_error(context: &'static str, error: impl std::fmt::Display) {
-    crate::log::error(
+    crate::process::log::error(
         "backup_io_error",
         &[
             ("context", Value::String(context.to_string())),
@@ -38,14 +36,14 @@ pub(super) fn log_io_error(context: &'static str, error: impl std::fmt::Display)
 }
 
 pub(super) fn ensure_private_dir(path: &Path) -> Result<(), ApiError> {
-    fsutil::ensure_private_dir(path).map_err(|error| {
+    crate::storage::fsutil::ensure_private_dir(path).map_err(|error| {
         log_io_error("ensure_private_dir", error);
         ApiError::new(ErrorCode::Internal, "failed to prepare directory")
     })
 }
 
 pub(super) fn set_private_file(path: &Path) -> Result<(), ApiError> {
-    fsutil::set_file_private(path).map_err(|error| {
+    crate::storage::fsutil::set_file_private(path).map_err(|error| {
         log_io_error("set_private_file", error);
         ApiError::new(ErrorCode::Internal, "failed to secure file")
     })
@@ -200,7 +198,7 @@ pub(super) fn copy_file_verified(
     }
     output.sync_all().map_err(CopyFailure::Io)?;
     drop(output);
-    fsutil::set_file_private(destination).map_err(CopyFailure::Io)?;
+    crate::storage::fsutil::set_file_private(destination).map_err(CopyFailure::Io)?;
     Ok(size)
 }
 

@@ -19,10 +19,8 @@ use super::scope::{
 use super::snapshot::{AliasGroup, Candidate, load_snapshot};
 use crate::access::AccessScope;
 use crate::assets::{self};
-use crate::db;
-use crate::params;
-use crate::state::CoreState;
-use crate::time::now_epoch;
+use crate::process::state::CoreState;
+use crate::storage::time::now_epoch;
 
 const FACET_FIELD_NAMES: &[&str] = &[
     "asset_class",
@@ -90,12 +88,16 @@ struct ParsedFacets {
 fn parse_facets_params(values: &Value) -> Result<ParsedFacets, ApiError> {
     let Some(object) = values.as_object() else {
         return Err(
-            params::invalid_params("params must be an object").with_detail("field", "params")
+            crate::process::params::invalid_params("params must be an object")
+                .with_detail("field", "params"),
         );
     };
     for key in object.keys() {
         if !matches!(key.as_str(), "filters" | "fields") {
-            return Err(params::unknown_field(key, "facets.list params"));
+            return Err(crate::process::params::unknown_field(
+                key,
+                "facets.list params",
+            ));
         }
     }
     let filters = match object.get("filters") {
@@ -204,13 +206,13 @@ fn facet_aliases(value: &str, group: &str, groups: &[AliasGroup]) -> Vec<String>
 pub(super) fn facets_inner(
     state: &CoreState,
     values: &Value,
-    auth: &crate::dispatch::AuthContext,
+    auth: &crate::process::dispatch::AuthContext,
 ) -> Result<Value, ApiError> {
     let parsed = parse_facets_params(values)?;
     let now = now_epoch();
     let (snapshot, scope, collection_names) = {
         let conn = state.db.lock();
-        crate::dispatch::recheck_session(
+        crate::process::dispatch::recheck_session(
             &conn,
             state.library_id(),
             auth.session().map(|session| session.session_id.as_str()),
@@ -220,7 +222,7 @@ pub(super) fn facets_inner(
         drop(conn);
         crate::content::repair_missing_content_for_read(state)?;
         let conn = state.db.lock();
-        crate::dispatch::recheck_session(
+        crate::process::dispatch::recheck_session(
             &conn,
             state.library_id(),
             auth.session().map(|session| session.session_id.as_str()),
@@ -229,7 +231,7 @@ pub(super) fn facets_inner(
         validate_search_filters_for_access(&conn, &scope, &parsed.filters)?;
         let mut snapshot = load_snapshot(&conn)?;
         apply_access_to_snapshot(&conn, &mut snapshot, &scope)?;
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "facet collections prepare",
             conn.prepare("SELECT collection_id, name FROM collections ORDER BY collection_id ASC"),
         )?;
@@ -239,7 +241,7 @@ pub(super) fn facets_inner(
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
         let collection_names: BTreeMap<String, String> =
-            db::map_db("facet collections query", rows)?
+            crate::storage::db::map_db("facet collections query", rows)?
                 .into_iter()
                 .collect();
         (snapshot, scope, collection_names)
@@ -573,5 +575,6 @@ pub(super) fn facets_inner(
         fields: result_fields,
         index_generation: snapshot.index_generation,
     };
-    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&result)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }

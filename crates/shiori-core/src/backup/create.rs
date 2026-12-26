@@ -21,16 +21,10 @@ use super::staging::{
 };
 use super::targets::validate_backup_destination;
 use super::{BACKUP_PREFIX, BackupManifest, BackupManifestBlob, BackupManifestCounts, EXCLUDES};
-use crate::auth::sha256_hex;
-use crate::blob;
-use crate::db::{self};
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::fsutil;
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::auth::sha256_hex;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 pub(super) fn parse_params<P>(
     values: &Value,
@@ -40,8 +34,8 @@ pub(super) fn parse_params<P>(
 where
     P: serde::de::DeserializeOwned,
 {
-    params::check_known_keys(values, allowed, context)?;
-    params::deserialize(values)
+    crate::process::params::check_known_keys(values, allowed, context)?;
+    crate::process::params::deserialize(values)
 }
 
 // ---------------------------------------------------------------------------
@@ -61,7 +55,7 @@ pub(crate) fn create(
 }
 
 fn source_blob_failure(reason: &str, sha256: &str) -> ApiError {
-    crate::log::error(
+    crate::process::log::error(
         "backup_source_blob_invalid",
         &[
             ("reason", Value::String(reason.to_string())),
@@ -95,15 +89,16 @@ fn create_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
 
     let pending_key = idempotency_key.map(|key| pending_setting_key(&principal, METHOD, key));
     if let Some(key) = idempotency_key {
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
-        if let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
+        if let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
         {
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             return Ok(replayed);
         }
         drop(tx);
@@ -142,10 +137,10 @@ fn create_inner(
         )
     })?;
 
-    let snapshot_outcome = blob::with_gc_lock(|registry| -> Result<_, ApiError> {
+    let snapshot_outcome = crate::storage::blob::with_gc_lock(|registry| -> Result<_, ApiError> {
         {
             let conn = state.db.lock();
-            db::map_db(
+            crate::storage::db::map_db(
                 "backup snapshot",
                 conn.execute("VACUUM INTO ?1", params![catalog_dest_str]),
             )?;
@@ -156,12 +151,12 @@ fn create_inner(
             &catalog_dest,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|error| db::internal_error("backup snapshot open", error))?;
+        .map_err(|error| crate::storage::db::internal_error("backup snapshot open", error))?;
         let counts = snapshot_counts(&snapshot)?;
         let blob_refs = snapshot_blob_refs(&snapshot)?;
         drop(snapshot);
         let hashes: Vec<String> = blob_refs.iter().map(|(sha, _)| sha.clone()).collect();
-        let protection = blob::protect_in_registry(registry, &hashes);
+        let protection = crate::storage::blob::protect_in_registry(registry, &hashes);
         Ok((blob_refs, counts, protection))
     })?;
     let (blob_refs, counts, _protection) = snapshot_outcome;
@@ -174,7 +169,7 @@ fn create_inner(
     let library_meta_sha256 = sha256_hex(&library_meta_bytes);
     write_bytes_synced(&staging_path.join("library.json"), &library_meta_bytes)?;
 
-    let delay = fault::backup_copy_delay();
+    let delay = crate::process::fault::backup_copy_delay();
     if !delay.is_zero() {
         std::thread::sleep(delay);
     }
@@ -278,8 +273,8 @@ fn create_inner(
         blob_bytes,
     };
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("backup result encode", error))?;
-    fault::trigger("backup.after_staging_before_rename");
+        .map_err(|error| crate::storage::db::internal_error("backup result encode", error))?;
+    crate::process::fault::trigger("backup.after_staging_before_rename");
     if let Some(setting_key) = pending_key.as_deref() {
         let pending = PendingPublication {
             version: 1,
@@ -298,8 +293,10 @@ fn create_inner(
         };
         save_pending_publication(state, setting_key, &pending)?;
     }
-    fault::trigger("backup.after_pending_before_rename");
-    if let Err(error) = fsutil::rename_dir_noreplace(&staging_path, &destination.target) {
+    crate::process::fault::trigger("backup.after_pending_before_rename");
+    if let Err(error) =
+        crate::storage::fsutil::rename_dir_noreplace(&staging_path, &destination.target)
+    {
         if let Some(setting_key) = pending_key.as_deref() {
             clear_pending_publication(state, setting_key);
         }
@@ -318,23 +315,24 @@ fn create_inner(
     staging.disarm_after_rename();
     sync_dir(&destination.parent);
     drop(_protection);
-    fault::trigger("backup.after_rename_before_commit");
+    crate::process::fault::trigger("backup.after_rename_before_commit");
 
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
         if let Some(setting_key) = pending_key.as_deref() {
-            store::delete_setting(&tx, setting_key)?;
+            crate::storage::store::delete_setting(&tx, setting_key)?;
         }
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         drop(conn);
         staging.finish();
         return Ok(replayed);
     }
     let resource = format!("backup:{backup_id}");
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -352,9 +350,9 @@ fn create_inner(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -366,18 +364,18 @@ fn create_inner(
         )?;
     }
     if let Some(setting_key) = pending_key.as_deref() {
-        store::delete_setting(&tx, setting_key)?;
+        crate::storage::store::delete_setting(&tx, setting_key)?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     staging.finish();
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }
 
 fn blob_file_path(library_root: &Path, sha256: &str) -> PathBuf {
-    crate::blob::blob_path(library_root, sha256)
+    crate::storage::blob::blob_path(library_root, sha256)
 }
 
 struct SnapshotCounts {
@@ -388,7 +386,7 @@ struct SnapshotCounts {
 
 fn snapshot_counts(conn: &Connection) -> Result<SnapshotCounts, ApiError> {
     let count = |sql: &str| -> Result<u64, ApiError> {
-        let value: i64 = db::map_db(
+        let value: i64 = crate::storage::db::map_db(
             "backup snapshot count",
             conn.query_row(sql, [], |row| row.get(0)),
         )?;
@@ -402,7 +400,7 @@ fn snapshot_counts(conn: &Connection) -> Result<SnapshotCounts, ApiError> {
 }
 
 fn snapshot_blob_refs(conn: &Connection) -> Result<Vec<(String, u64)>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "backup snapshot blob refs prepare",
         conn.prepare(
             "SELECT DISTINCT f.blob_sha256, f.size_bytes
@@ -418,7 +416,7 @@ fn snapshot_blob_refs(conn: &Connection) -> Result<Vec<(String, u64)>, ApiError>
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let rows = db::map_db("backup snapshot blob refs query", rows)?;
+    let rows = crate::storage::db::map_db("backup snapshot blob refs query", rows)?;
     let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
     for (sha, size_bytes) in rows {
         let size = size_bytes.max(0) as u64;

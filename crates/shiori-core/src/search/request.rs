@@ -8,7 +8,6 @@ use shiori_api::{
 
 use super::filter_parse::parse_filters;
 use super::invalid;
-use crate::params;
 
 // ---------------------------------------------------------------------------
 // Request parsing
@@ -147,7 +146,8 @@ pub(crate) fn parse_preview_request(raw: &Value) -> Result<ParsedPreview, ApiErr
 pub(super) fn parse_search_params(values: &Value) -> Result<ParsedSearch, ApiError> {
     let Some(object) = values.as_object() else {
         return Err(
-            params::invalid_params("params must be an object").with_detail("field", "params")
+            crate::process::params::invalid_params("params must be an object")
+                .with_detail("field", "params"),
         );
     };
     for key in object.keys() {
@@ -155,7 +155,10 @@ pub(super) fn parse_search_params(values: &Value) -> Result<ParsedSearch, ApiErr
             key.as_str(),
             "query" | "filters" | "limit" | "cursor" | "preview" | "result_level"
         ) {
-            return Err(params::unknown_field(key, "assets.search params"));
+            return Err(crate::process::params::unknown_field(
+                key,
+                "assets.search params",
+            ));
         }
     }
     let query = match object.get("query") {
@@ -224,7 +227,7 @@ pub(super) fn parse_search_params(values: &Value) -> Result<ParsedSearch, ApiErr
     };
     // Validate DTO deserialization too so any future DTO drift is caught.
     let _: SearchParams =
-        serde_json::from_value(values.clone()).map_err(params::map_serde_error)?;
+        serde_json::from_value(values.clone()).map_err(crate::process::params::map_serde_error)?;
     Ok(ParsedSearch {
         query,
         filters,

@@ -11,12 +11,9 @@ use shiori_api::{
 };
 
 use super::job_items::load_delivery_items;
-use crate::auth::sha256_hex;
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
+use crate::process::auth::sha256_hex;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
 
 // ---------------------------------------------------------------------------
 // Delivery records: deliveries.list / deliveries.get
@@ -99,7 +96,7 @@ fn delivery_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryRo
 
 fn load_delivery(conn: &Connection, delivery_id: &str) -> Result<Option<DeliveryRow>, ApiError> {
     let sql = format!("SELECT {DELIVERY_COLUMNS} FROM export_deliveries WHERE delivery_id = ?1");
-    db::map_db(
+    crate::storage::db::map_db(
         "delivery lookup",
         conn.query_row(&sql, params![delivery_id], delivery_row_from_row)
             .optional(),
@@ -111,7 +108,7 @@ pub(super) fn load_delivery_by_job(
     job_id: &str,
 ) -> Result<Option<DeliveryRow>, ApiError> {
     let sql = format!("SELECT {DELIVERY_COLUMNS} FROM export_deliveries WHERE job_id = ?1");
-    db::map_db(
+    crate::storage::db::map_db(
         "delivery lookup by job",
         conn.query_row(&sql, params![job_id], delivery_row_from_row)
             .optional(),
@@ -159,7 +156,7 @@ pub(crate) fn event_delivery_visible(
 
 fn parse_error_json(text: &str) -> Result<ApiError, ApiError> {
     serde_json::from_str::<ApiError>(text)
-        .map_err(|error| db::internal_error("delivery error decode", error))
+        .map_err(|error| crate::storage::db::internal_error("delivery error decode", error))
 }
 
 fn delivery_summary(row: &DeliveryRow) -> Result<DeliverySummary, ApiError> {
@@ -224,7 +221,7 @@ pub(crate) fn delivery_item_identity(
     delivery_id: &str,
     item_index: u32,
 ) -> Result<Option<(String, String)>, ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "delivery item identity",
         conn.query_row(
             "SELECT asset_id, version_id FROM export_delivery_items
@@ -282,8 +279,8 @@ fn filtered_manifest_json(
     if scope.is_unrestricted() {
         return Ok((raw.to_string(), false));
     }
-    let mut value: Value =
-        serde_json::from_str(raw).map_err(|error| db::internal_error("manifest decode", error))?;
+    let mut value: Value = serde_json::from_str(raw)
+        .map_err(|error| crate::storage::db::internal_error("manifest decode", error))?;
     let mut filtered = false;
     if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
         let before = items.len();
@@ -306,7 +303,7 @@ fn filtered_manifest_json(
         *items = kept;
     }
     let text = serde_json::to_string(&value)
-        .map_err(|error| db::internal_error("manifest encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("manifest encode", error))?;
     Ok((text, filtered))
 }
 
@@ -332,7 +329,7 @@ fn encode_deliveries_cursor(library_id: &str, payload: &Value) -> String {
         "d": payload,
         "c": sha256_hex(format!(
             "shiori-deliveries-cursor-v1\n{library_id}\n{}",
-            store::canonical_json(payload)
+            crate::storage::store::canonical_json(payload)
         )),
     });
     let bytes = serde_json::to_vec(&envelope).unwrap_or_default();
@@ -353,7 +350,7 @@ fn decode_deliveries_cursor(
     let payload = value.get("d").ok_or_else(invalid_cursor)?;
     let expected = sha256_hex(format!(
         "shiori-deliveries-cursor-v1\n{library_id}\n{}",
-        store::canonical_json(payload)
+        crate::storage::store::canonical_json(payload)
     ));
     if value.get("c").and_then(Value::as_str) != Some(expected.as_str()) {
         return Err(invalid_cursor());
@@ -378,14 +375,14 @@ fn deliveries_list_inner(
     auth: &AuthContext,
     values: &Value,
 ) -> Result<Value, ApiError> {
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &["status", "limit", "cursor"],
         "deliveries.list params",
     )?;
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     if let Some(value) = object.get("status") {
         let Some(text) = value.as_str() else {
             return Err(deliveries_invalid(
@@ -411,7 +408,7 @@ fn deliveries_list_inner(
             "invalid_type",
         ));
     }
-    let parsed: DeliveriesListParams = params::deserialize(values)?;
+    let parsed: DeliveriesListParams = crate::process::params::deserialize(values)?;
     let limit = match parsed.limit {
         None => DEFAULT_DELIVERIES_LIST_LIMIT,
         Some(raw) if !(1..=MAX_DELIVERIES_LIST_LIMIT).contains(&raw) => {
@@ -455,11 +452,12 @@ fn deliveries_list_inner(
         binds.push(rusqlite::types::Value::Integer(offset as i64));
     }
     let rows = {
-        let mut statement = db::map_db("deliveries list prepare", conn.prepare(&sql))?;
+        let mut statement =
+            crate::storage::db::map_db("deliveries list prepare", conn.prepare(&sql))?;
         let mapped = statement
             .query_map(rusqlite::params_from_iter(binds), delivery_row_from_row)
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("deliveries list query", mapped)?
+        crate::storage::db::map_db("deliveries list query", mapped)?
     };
     let (deliveries, has_more) = if restricted {
         let mut visible = Vec::new();
@@ -499,7 +497,8 @@ fn deliveries_list_inner(
         next_cursor,
         has_more,
     };
-    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&result)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }
 
 pub(crate) fn deliveries_get(
@@ -518,20 +517,21 @@ fn deliveries_get_inner(
     auth: &AuthContext,
     values: &Value,
 ) -> Result<Value, ApiError> {
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &["delivery_id", "include_manifest"],
         "deliveries.get params",
     )?;
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     let delivery_id_value = object.get("delivery_id").ok_or_else(|| {
-        params::invalid_params("missing field `delivery_id`")
+        crate::process::params::invalid_params("missing field `delivery_id`")
             .with_detail("field", "delivery_id")
             .with_detail("reason", "missing_field")
     })?;
-    let delivery_id = params::require_string(delivery_id_value, "delivery_id", false)?;
+    let delivery_id =
+        crate::process::params::require_string(delivery_id_value, "delivery_id", false)?;
     if let Some(value) = object.get("include_manifest")
         && !value.is_boolean()
     {
@@ -541,7 +541,7 @@ fn deliveries_get_inner(
             "invalid_type",
         ));
     }
-    let parsed: DeliveriesGetParams = params::deserialize(values)?;
+    let parsed: DeliveriesGetParams = crate::process::params::deserialize(values)?;
     let conn = state.db.lock();
     let Some(row) = load_delivery(&conn, delivery_id)? else {
         return Err(ApiError::new(ErrorCode::NotFound, "resource not found"));
@@ -573,5 +573,6 @@ fn deliveries_get_inner(
         delivery: summary,
         manifest_json,
     };
-    serde_json::to_value(&view).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&view)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }

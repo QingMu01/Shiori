@@ -1410,7 +1410,10 @@ fn search_previews_inline_pause_resume_and_static_rules() {
         &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
     );
     assert_eq!(bytes.len() as u64, inline.byte_length);
-    assert_eq!(shiori_core::auth::sha256_hex(&bytes), inline.image_sha256);
+    assert_eq!(
+        shiori_core::process::auth::sha256_hex(&bytes),
+        inline.image_sha256
+    );
     assert_eq!(card.processing.previews, shiori_api::ProcessingState::Ready);
     let read_inline = admin
         .previews_read(&shiori_api::PreviewReadParams {
@@ -2400,7 +2403,7 @@ fn derived_pause_backlog_replay_is_idempotent_and_generation_monotonic() {
         assert_eq!(title, "向上爆发");
         assert_eq!(revision, 1);
         // Duplicate pending outbox entries represent a replayed index update.
-        let now = shiori_core::time::now_rfc3339();
+        let now = shiori_core::storage::time::now_rfc3339();
         db.execute(
             "INSERT INTO outbox(kind, payload_json, created_at) VALUES ('derived.metadata_stats', ?1, ?2)",
             rusqlite::params![
@@ -2603,7 +2606,7 @@ fn write_png_for_search(root: &Path, relative: &str, width: u32, height: u32) ->
     let path = root.join(relative);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, encode_png_for_search(width, height, &rgba)).unwrap();
-    shiori_core::auth::sha256_hex(&rgba)
+    shiori_core::process::auth::sha256_hex(&rgba)
 }
 
 #[test]

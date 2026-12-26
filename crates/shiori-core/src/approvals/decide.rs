@@ -12,13 +12,9 @@ use super::normalize::parse_field_string;
 use super::policy::load_policy;
 use super::rows::{expire_due, expire_due_tx, require_approval};
 use super::{MAX_REASON_CHARS, invalid};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
-use crate::sessions::{self};
-use crate::state::CoreState;
-use crate::store::{self};
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // Decide / revoke
@@ -43,7 +39,7 @@ fn parse_reason(object: &Map<String, Value>) -> Result<Option<String>, ApiError>
 fn admin_actor_json() -> Value {
     json!({
         "kind": "human",
-        "principal_id": sessions::ADMIN_PRINCIPAL_ID,
+        "principal_id": crate::process::sessions::ADMIN_PRINCIPAL_ID,
     })
 }
 
@@ -68,14 +64,14 @@ fn decide_inner(
     request_id: &str,
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "admin.approval.decide";
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &["approval_id", "decision", "reason"],
         "approval decide params",
     )?;
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     let approval_id = parse_field_string(object, "approval_id")?.to_string();
     let decision_text = parse_field_string(object, "decision")?;
     let decision = match decision_text {
@@ -94,13 +90,14 @@ fn decide_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let mut conn = state.db.lock();
-    let mut tx = db::map_db("transaction begin", conn.transaction())?;
+    let mut tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let row = require_approval(&tx, &approval_id)?;
@@ -112,7 +109,7 @@ fn decide_inner(
         let _ = expire_due_tx(&tx, now, &now_text)?;
         let row = require_approval(&tx, &approval_id)?;
         if row.status == ApprovalStatus::Expired {
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             return Err(ApiError::new(ErrorCode::Conflict, "approval has expired")
                 .with_detail("reason", "approval_expired")
                 .with_detail("status", "expired"));
@@ -128,9 +125,9 @@ fn decide_inner(
                 || (row.status == ApprovalStatus::Denied && decision == ApprovalDecision::Deny);
             if same {
                 let value = serde_json::to_value(row.view()?)
-                    .map_err(|error| db::internal_error("result encode", error))?;
+                    .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
                 if let Some(key) = idempotency_key {
-                    store::record_idempotency(
+                    crate::storage::store::record_idempotency(
                         &tx,
                         &principal,
                         METHOD,
@@ -140,7 +137,7 @@ fn decide_inner(
                         &now_text,
                         now + IDEMPOTENCY_RETENTION_SECONDS as i64,
                     )?;
-                    db::map_db("transaction commit", tx.commit())?;
+                    crate::storage::db::map_db("transaction commit", tx.commit())?;
                 }
                 return Ok(value);
             }
@@ -168,8 +165,8 @@ fn decide_inner(
         ApprovalDecision::Deny => ApprovalStatus::Denied,
     };
     let decided_by_json = serde_json::to_string(&admin_actor_json())
-        .map_err(|error| db::internal_error("actor encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("actor encode", error))?;
+    crate::storage::db::map_db(
         "approval decide update",
         tx.execute(
             "UPDATE approvals
@@ -185,7 +182,7 @@ fn decide_inner(
         ),
     )?;
     let resource = format!("approval:{approval_id}");
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -201,8 +198,8 @@ fn decide_inner(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    store::insert_event(
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+    crate::storage::store::insert_event(
         &tx,
         "approval.decided",
         &now_text,
@@ -215,12 +212,12 @@ fn decide_inner(
             "actor": auth.event_actor(),
         }),
     )
-    .map_err(|error| db::internal_error("event insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
     let updated = require_approval(&tx, &approval_id)?;
     let value = serde_json::to_value(updated.view()?)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -231,11 +228,11 @@ fn decide_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    crate::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
     let _ = &mut tx;
-    db::map_db("transaction commit", tx.commit())?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
-    crate::fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }
 
@@ -260,23 +257,28 @@ fn revoke_inner(
     request_id: &str,
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "admin.approval.revoke";
-    params::check_known_keys(values, &["approval_id", "reason"], "approval revoke params")?;
+    crate::process::params::check_known_keys(
+        values,
+        &["approval_id", "reason"],
+        "approval revoke params",
+    )?;
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     let approval_id = parse_field_string(object, "approval_id")?.to_string();
     let reason = parse_reason(object)?;
     let _ = expire_due(state)?;
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let row = require_approval(&tx, &approval_id)?;
@@ -284,12 +286,12 @@ fn revoke_inner(
         ApprovalStatus::Pending | ApprovalStatus::Approved => {
             if row.expires_epoch <= now {
                 let _ = expire_due_tx(&tx, now, &now_text)?;
-                db::map_db("transaction commit", tx.commit())?;
+                crate::storage::db::map_db("transaction commit", tx.commit())?;
                 return Err(ApiError::new(ErrorCode::Conflict, "approval has expired")
                     .with_detail("reason", "approval_expired")
                     .with_detail("status", "expired"));
             }
-            db::map_db(
+            crate::storage::db::map_db(
                 "approval revoke update",
                 tx.execute(
                     "UPDATE approvals
@@ -299,7 +301,7 @@ fn revoke_inner(
                 ),
             )?;
             let resource = format!("approval:{approval_id}");
-            store::insert_audit(
+            crate::storage::store::insert_audit(
                 &tx,
                 &auth.audit_record(
                     &now_text,
@@ -311,8 +313,8 @@ fn revoke_inner(
                     json!({ "reason": reason }),
                 ),
             )
-            .map_err(|error| db::internal_error("audit insert", error))?;
-            store::insert_event(
+            .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+            crate::storage::store::insert_event(
                 &tx,
                 "approval.revoked",
                 &now_text,
@@ -323,12 +325,12 @@ fn revoke_inner(
                     "actor": auth.event_actor(),
                 }),
             )
-            .map_err(|error| db::internal_error("event insert", error))?;
+            .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
             let updated = require_approval(&tx, &approval_id)?;
             let value = serde_json::to_value(updated.view()?)
-                .map_err(|error| db::internal_error("result encode", error))?;
+                .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
             if let Some(key) = idempotency_key {
-                store::record_idempotency(
+                crate::storage::store::record_idempotency(
                     &tx,
                     &principal,
                     METHOD,
@@ -339,17 +341,17 @@ fn revoke_inner(
                     now + IDEMPOTENCY_RETENTION_SECONDS as i64,
                 )?;
             }
-            crate::fault::trigger("tx.after_authority_writes_before_commit");
-            db::map_db("transaction commit", tx.commit())?;
+            crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             drop(conn);
-            crate::fault::trigger("response.after_commit_before_send");
+            crate::process::fault::trigger("response.after_commit_before_send");
             Ok(value)
         }
         ApprovalStatus::Revoked => {
             let value = serde_json::to_value(row.view()?)
-                .map_err(|error| db::internal_error("result encode", error))?;
+                .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
             if let Some(key) = idempotency_key {
-                store::record_idempotency(
+                crate::storage::store::record_idempotency(
                     &tx,
                     &principal,
                     METHOD,
@@ -359,7 +361,7 @@ fn revoke_inner(
                     &now_text,
                     now + IDEMPOTENCY_RETENTION_SECONDS as i64,
                 )?;
-                db::map_db("transaction commit", tx.commit())?;
+                crate::storage::db::map_db("transaction commit", tx.commit())?;
             }
             Ok(value)
         }
@@ -411,7 +413,7 @@ pub(crate) fn patch_atomic_restricted_failures(
     let now_text = now_rfc3339();
     let mut patched_failures = Vec::with_capacity(failures.len());
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     for failure in failures {
         let mut failure = failure;
         let needs_approval = failure
@@ -465,7 +467,7 @@ pub(crate) fn patch_atomic_restricted_failures(
         }
         patched_failures.push(failure);
     }
-    db::map_db("transaction commit", tx.commit())?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     error
         .details

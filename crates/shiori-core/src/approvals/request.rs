@@ -21,15 +21,13 @@ use super::{
     is_session_action, not_found,
 };
 use crate::assets::{self};
-use crate::auth::{self as auth_mod, capability_error, parse_tier, tier_as_str, tier_rank};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::metadata::{self};
-use crate::params;
-use crate::sessions::{self, SessionRow};
-use crate::state::CoreState;
-use crate::store::{self};
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::auth::{
+    self as auth_mod, capability_error, parse_tier, tier_as_str, tier_rank,
+};
+use crate::process::dispatch::AuthContext;
+use crate::process::sessions::SessionRow;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // Action request validation for approval.request
@@ -41,7 +39,8 @@ struct ValidatedAction {
 }
 
 fn active_session(conn: &Connection, session_id: &str, now: i64) -> Result<SessionRow, ApiError> {
-    let row = sessions::find_session_by_id(conn, session_id)?.ok_or_else(not_found)?;
+    let row =
+        crate::process::sessions::find_session_by_id(conn, session_id)?.ok_or_else(not_found)?;
     match row.status_at(now) {
         shiori_api::SessionStatus::Active => Ok(row),
         shiori_api::SessionStatus::Revoked => {
@@ -57,7 +56,7 @@ fn active_session(conn: &Connection, session_id: &str, now: i64) -> Result<Sessi
 
 /// Status string used in previews for session-bearing actions.
 pub(super) fn session_status_text(row: &SessionRow, now: i64) -> &'static str {
-    sessions::status_as_str(row.status_at(now))
+    crate::process::sessions::status_as_str(row.status_at(now))
 }
 
 fn validate_action_params(
@@ -77,7 +76,7 @@ fn validate_action_params(
     };
     match action {
         ACTION_SESSION_SET_TIER => {
-            params::check_known_keys(
+            crate::process::params::check_known_keys(
                 action_params,
                 &["session_id", "tier"],
                 "session.set_tier action params",
@@ -125,7 +124,11 @@ fn validate_action_params(
             })
         }
         ACTION_RETENTION_PURGE => {
-            params::check_known_keys(action_params, &["items"], "retention purge action params")?;
+            crate::process::params::check_known_keys(
+                action_params,
+                &["items"],
+                "retention purge action params",
+            )?;
             let raw_items = parse_batch_items_values(object, "retention purge action params")?;
             let mut items = Vec::with_capacity(raw_items.len());
             for raw in raw_items {
@@ -134,7 +137,10 @@ fn validate_action_params(
                 };
                 for key in item.keys() {
                     if !matches!(key.as_str(), "asset_id" | "expected_version") {
-                        return Err(params::unknown_field(key, "retention purge item"));
+                        return Err(crate::process::params::unknown_field(
+                            key,
+                            "retention purge item",
+                        ));
                     }
                 }
                 let asset_id = parse_field_string(item, "asset_id")?.to_string();
@@ -169,7 +175,11 @@ fn validate_action_params(
             })
         }
         ACTION_ASSETS_TRASH => {
-            params::check_known_keys(action_params, &["items"], "assets.trash action params")?;
+            crate::process::params::check_known_keys(
+                action_params,
+                &["items"],
+                "assets.trash action params",
+            )?;
             let raw_items = parse_batch_items_values(object, "assets.trash action params")?;
             let mut items = Vec::new();
             for raw in raw_items {
@@ -201,7 +211,7 @@ fn validate_action_params(
             })
         }
         ACTION_UPDATE_METADATA => {
-            params::check_known_keys(
+            crate::process::params::check_known_keys(
                 action_params,
                 &["items"],
                 "assets.update_metadata action params",
@@ -237,7 +247,7 @@ fn validate_action_params(
                 .collect();
             for field in &touched {
                 if !scope.can_read_field(&asset.asset_id, &asset.placement_path, field) {
-                    return Err(crate::rights::field_out_of_scope(field));
+                    return Err(crate::access::rights::field_out_of_scope(field));
                 }
             }
             if asset.metadata_revision != item.expected_revision {
@@ -269,7 +279,7 @@ fn validate_action_params(
             })
         }
         ACTION_MERGE_METADATA => {
-            params::check_known_keys(
+            crate::process::params::check_known_keys(
                 action_params,
                 &[
                     "asset_id",
@@ -313,7 +323,7 @@ fn validate_action_params(
                 .collect();
             for field in &touched {
                 if !scope.can_read_field(&asset.asset_id, &asset.placement_path, field) {
-                    return Err(crate::rights::field_out_of_scope(field));
+                    return Err(crate::access::rights::field_out_of_scope(field));
                 }
             }
             let requester = requester_from_auth(auth);
@@ -333,7 +343,7 @@ fn validate_action_params(
             })
         }
         ACTION_REVERT_METADATA => {
-            params::check_known_keys(
+            crate::process::params::check_known_keys(
                 action_params,
                 &["items"],
                 "assets.revert_metadata action params",
@@ -363,14 +373,14 @@ fn validate_action_params(
             }
             let fields: Vec<String> = match &item.fields {
                 Some(fields) => fields.clone(),
-                None => metadata::METADATA_FIELD_ORDER
+                None => crate::metadata::METADATA_FIELD_ORDER
                     .iter()
                     .map(|field| (*field).to_string())
                     .collect(),
             };
             for field in &fields {
                 if !scope.can_read_field(&asset.asset_id, &asset.placement_path, field) {
-                    return Err(crate::rights::field_out_of_scope(field));
+                    return Err(crate::access::rights::field_out_of_scope(field));
                 }
             }
             if asset.metadata_revision != item.expected_revision {
@@ -509,14 +519,14 @@ fn request_inner(
     request_id: &str,
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "approval.request";
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &["action", "params", "target_session_id"],
         "approval request params",
     )?;
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     let action = parse_field_string(object, "action")?.to_string();
     if !ALL_ACTIONS.contains(&action.as_str()) {
         return Err(invalid(
@@ -558,27 +568,29 @@ fn request_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     // Same-key replay must precede filesystem validation (contract §6.1).
     if let Some(key) = idempotency_key {
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
-        if let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
+        if let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
         {
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             return Ok(replayed);
         }
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
     }
 
     let _ = expire_due(state)?;
 
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let validated = validate_action_params(state, &tx, auth, &action, &action_params, now)?;
@@ -605,9 +617,9 @@ fn request_inner(
         }
     };
     let value = serde_json::to_value(row.view()?)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -618,9 +630,9 @@ fn request_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    crate::fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
-    crate::fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }

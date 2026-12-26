@@ -15,15 +15,11 @@ use super::spec::{
     validate_export_target_dir, validate_relative_dir_syntax, with_item_context,
 };
 use crate::assets;
-use crate::canonical_json::canonical_json_string;
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::export_manifest::{self};
-use crate::fault;
-use crate::jobs::{self, NewJob};
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::jobs::NewJob;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::canonical_json::canonical_json_string;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 fn load_export_plans(
     conn: &mut Connection,
@@ -109,17 +105,21 @@ fn load_export_plans(
                         &item.asset_id,
                     ));
                 }
-                let resolved = export_manifest::resolve_export_selection(
+                let resolved = crate::export::manifest::resolve_export_selection(
                     ExportMode::Frames,
                     spec.selection.as_ref(),
                     &version,
                 )
                 .map_err(|error| with_item_context(error, index_u32, &item.asset_id))?
                 .ok_or_else(|| {
-                    db::internal_error("export selection", "frames selection was not resolved")
+                    crate::storage::db::internal_error(
+                        "export selection",
+                        "frames selection was not resolved",
+                    )
                 })?;
-                let frames = export_manifest::selected_output_frames(&resolved, &version)
-                    .map_err(|error| with_item_context(error, index_u32, &item.asset_id))?;
+                let frames =
+                    crate::export::manifest::selected_output_frames(&resolved, &version)
+                        .map_err(|error| with_item_context(error, index_u32, &item.asset_id))?;
                 let selection_json = canonical_json_string(&resolved.normalized_json())
                     .map_err(|error| with_item_context(error, index_u32, &item.asset_id))?;
                 (selection_json, frames.len() as u32, None)
@@ -135,14 +135,14 @@ fn load_export_plans(
                 ));
             }
             ExportMode::SourceFiles => {
-                export_manifest::resolve_export_selection(
+                crate::export::manifest::resolve_export_selection(
                     ExportMode::SourceFiles,
                     spec.selection.as_ref(),
                     &version,
                 )
                 .map_err(|error| with_item_context(error, index_u32, &item.asset_id))?;
                 let mut bytes = 0u64;
-                if export_manifest::is_package_version(&version) {
+                if crate::export::manifest::is_package_version(&version) {
                     package_source_files = true;
                 }
                 for file_ref in &version.file_refs {
@@ -351,7 +351,7 @@ fn check_replay(
     now: i64,
 ) -> Result<Option<Value>, ApiError> {
     let Some(key) = key else { return Ok(None) };
-    store::check_idempotency(conn, principal, method, key, hash, now)
+    crate::storage::store::check_idempotency(conn, principal, method, key, hash, now)
 }
 
 fn sanitize_export_replay(
@@ -467,22 +467,22 @@ fn submit_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
 
     {
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
         if let Some(replayed) = check_replay(&tx, &principal, METHOD, idempotency_key, &hash, now)?
         {
             let replayed = sanitize_export_replay(&tx, auth, replayed)?;
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             return Ok((replayed, true));
         }
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
     }
 
     let delivery_id = uuid::Uuid::new_v4().to_string();
-    let job_id = jobs::new_job_id();
+    let job_id = crate::jobs::new_job_id();
     let relative_dir = params
         .relative_dir
         .clone()
@@ -497,9 +497,9 @@ fn submit_inner(
             state,
             auth,
             &params,
-            spec.timed
-                .as_ref()
-                .ok_or_else(|| db::internal_error("timed export", "timed spec is missing"))?,
+            spec.timed.as_ref().ok_or_else(|| {
+                crate::storage::db::internal_error("timed export", "timed spec is missing")
+            })?,
         )?
     } else {
         let mut conn = state.db.lock();
@@ -525,15 +525,15 @@ fn submit_inner(
     let library_visible = matches!(auth, AuthContext::Admin);
 
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(replayed) = check_replay(&tx, &principal, METHOD, idempotency_key, &hash, now)? {
         let replayed = sanitize_export_replay(&tx, auth, replayed)?;
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok((replayed, true));
     }
     let submit_scope = crate::access::AccessScope::load(&tx, auth)?;
     recheck_items_for_submit(&tx, &plans, &submit_scope)?;
-    let duplicate: Option<String> = db::map_db(
+    let duplicate: Option<String> = crate::storage::db::map_db(
         "export delivery duplicate check",
         tx.query_row(
             "SELECT delivery_id FROM export_deliveries WHERE target_path = ?1",
@@ -549,7 +549,7 @@ fn submit_inner(
         ));
     }
     let target_path_text = target_path.to_string_lossy().into_owned();
-    db::map_db(
+    crate::storage::db::map_db(
         "export delivery insert",
         tx.execute(
             "INSERT INTO export_deliveries(
@@ -577,7 +577,7 @@ fn submit_inner(
         ),
     )?;
     for plan in &plans {
-        db::map_db(
+        crate::storage::db::map_db(
             "export delivery item insert",
             tx.execute(
                 "INSERT INTO export_delivery_items(
@@ -600,9 +600,9 @@ fn submit_inner(
     } else {
         JobOwnerKind::Session
     };
-    let item_inputs: Vec<jobs::JobItemInput> = plans
+    let item_inputs: Vec<crate::jobs::JobItemInput> = plans
         .iter()
-        .map(|plan| jobs::JobItemInput {
+        .map(|plan| crate::jobs::JobItemInput {
             index: plan.index,
             payload: json!({
                 "asset_id": plan.asset_id,
@@ -610,7 +610,7 @@ fn submit_inner(
             }),
         })
         .collect();
-    jobs::insert_job(
+    crate::jobs::insert_job(
         &tx,
         &NewJob {
             job_id: job_id.clone(),
@@ -664,7 +664,7 @@ fn submit_inner(
     {
         object.insert("timed".to_string(), json!(timed));
     }
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -676,7 +676,7 @@ fn submit_inner(
             audit_detail,
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     let result = ExportSubmitResult {
         job_id: job_id.clone(),
         delivery_id: delivery_id.clone(),
@@ -699,9 +699,9 @@ fn submit_inner(
             .collect(),
     };
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -712,9 +712,9 @@ fn submit_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok((value, true))
 }

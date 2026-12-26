@@ -18,10 +18,7 @@ use super::{
     validate_id, validate_transfer_id,
 };
 use crate::assets::{self};
-use crate::blob;
-use crate::db;
-use crate::placement;
-use crate::state::CoreState;
+use crate::process::state::CoreState;
 
 pub(super) fn publish_package(
     state: &CoreState,
@@ -52,12 +49,12 @@ pub(super) fn publish_package(
         ApiError::new(ErrorCode::Internal, "failed to stage transfer package")
     })?;
     for (sha, size) in blob_sizes {
-        let source = blob::blob_path(state.library.root(), sha);
+        let source = crate::storage::blob::blob_path(state.library.root(), sha);
         let dest = blobs_dir.join(sha);
         copy_file_verified(&source, &dest, sha, *size)?;
     }
     let manifest_json = serde_json::to_vec_pretty(manifest)
-        .map_err(|error| db::internal_error("transfer manifest encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("transfer manifest encode", error))?;
     write_synced(&temp_path.join("transfer.json"), &manifest_json)?;
     match fs::symlink_metadata(target) {
         Ok(_) => {
@@ -269,8 +266,11 @@ fn validate_manifest(manifest: &TransferManifest) -> Result<(), ApiError> {
     if manifest.versions.is_empty() {
         return Err(bad("manifest has no versions"));
     }
-    placement::validate_placement_path(&manifest.asset.placement.path, "placement.path")
-        .map_err(|_| bad("manifest placement is invalid"))?;
+    crate::assets::placement::validate_placement_path(
+        &manifest.asset.placement.path,
+        "placement.path",
+    )
+    .map_err(|_| bad("manifest placement is invalid"))?;
     if manifest.asset.created_at.is_empty() || manifest.asset.updated_at.is_empty() {
         return Err(bad("manifest asset timestamps are empty"));
     }
@@ -521,9 +521,9 @@ pub(super) fn manifest_source_changes(
     current: &TransferManifest,
 ) -> Result<Vec<String>, ApiError> {
     let mut expected_value = serde_json::to_value(expected)
-        .map_err(|error| db::internal_error("transfer manifest encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("transfer manifest encode", error))?;
     let mut current_value = serde_json::to_value(current)
-        .map_err(|error| db::internal_error("transfer manifest encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("transfer manifest encode", error))?;
     strip_volatile_manifest_fields(&mut expected_value);
     strip_volatile_manifest_fields(&mut current_value);
     let mut changes = Vec::new();

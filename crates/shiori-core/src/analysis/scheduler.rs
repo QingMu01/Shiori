@@ -34,12 +34,8 @@ use super::unit_snapshot::{
 use super::units::{UnitSpec, asset_unit_specs, result_is_valid};
 use super::{mark_analysis_dirty, take_analysis_dirty, unit_error, unit_error_json};
 use crate::assets::{self};
-use crate::db;
-use crate::derived;
-use crate::fault;
-use crate::jobs::{self};
-use crate::state::CoreState;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 pub(super) fn schedule_allows(policy: &PolicyRow, local_minutes: u32) -> bool {
     if policy.trigger != AnalysisTrigger::Scheduled {
@@ -71,7 +67,7 @@ pub(super) fn reschedule_queued_units_tx(
 ) -> Result<(), ApiError> {
     if policy.trigger == AnalysisTrigger::Scheduled {
         if schedule_allows(policy, local_minutes) {
-            db::map_db(
+            crate::storage::db::map_db(
                 "policy schedule release queued",
                 conn.execute(
                     "UPDATE analysis_units
@@ -82,7 +78,7 @@ pub(super) fn reschedule_queued_units_tx(
                 ),
             )?;
         } else {
-            db::map_db(
+            crate::storage::db::map_db(
                 "policy schedule wait queued",
                 conn.execute(
                     "UPDATE analysis_units
@@ -95,7 +91,7 @@ pub(super) fn reschedule_queued_units_tx(
             )?;
         }
     } else {
-        db::map_db(
+        crate::storage::db::map_db(
             "policy schedule clear outside wait",
             conn.execute(
                 "UPDATE analysis_units
@@ -122,7 +118,7 @@ pub(crate) fn budget_allows(
 }
 
 pub(crate) fn usage_totals(conn: &Connection, day: &str) -> Result<(u64, u64), ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis usage totals",
         conn.query_row(
             "SELECT
@@ -141,7 +137,7 @@ pub(crate) fn usage_totals(conn: &Connection, day: &str) -> Result<(u64, u64), A
 }
 
 pub(crate) fn active_reservation_count(conn: &Connection) -> Result<u64, ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis active reservations",
         conn.query_row(
             "SELECT COUNT(*) FROM analysis_usage WHERE status = 'reserved'",
@@ -225,13 +221,13 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
     let now = now_epoch();
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     let settings = load_settings(&tx)?;
     let offset = parse_timezone_offset(&settings.timezone)?;
     let (_, local_minutes) = local_date_and_minutes(now, offset);
-    let paused = derived::analysis_paused_conn(&tx)?;
+    let paused = crate::jobs::derived::analysis_paused_conn(&tx)?;
     let queued_ids: Vec<i64> = {
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "queued analysis units prepare",
             tx.prepare(
                 "SELECT unit_id FROM analysis_units WHERE status = 'queued' ORDER BY unit_id ASC",
@@ -240,7 +236,7 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
         let rows = statement
             .query_map([], |row| row.get::<_, i64>(0))
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("queued analysis units", rows)?
+        crate::storage::db::map_db("queued analysis units", rows)?
     };
     for unit_id in queued_ids {
         let Some(unit) = load_unit_by_id(&tx, unit_id)? else {
@@ -250,7 +246,7 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
             continue;
         }
         let Some(asset) = assets::load_asset(&tx, &unit.asset_id)? else {
-            db::map_db(
+            crate::storage::db::map_db(
                 "queued unit missing asset",
                 tx.execute(
                     "UPDATE analysis_units
@@ -270,7 +266,7 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
             continue;
         };
         if asset.lifecycle != shiori_api::LifecycleState::Active {
-            db::map_db(
+            crate::storage::db::map_db(
                 "queued unit inactive asset",
                 tx.execute(
                     "UPDATE analysis_units
@@ -290,7 +286,7 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
             continue;
         }
         if asset.current_version_id.as_deref() != Some(unit.version_id.as_str()) {
-            db::map_db(
+            crate::storage::db::map_db(
                 "queued unit old version",
                 tx.execute(
                     "UPDATE analysis_units
@@ -321,7 +317,7 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
                     None => Some("provider_missing".to_string()),
                 };
             if unit.wait_reason != wait_reason {
-                db::map_db(
+                crate::storage::db::map_db(
                     "pinned queued unit wait refresh",
                     tx.execute(
                         "UPDATE analysis_units
@@ -342,7 +338,7 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
             &provider,
         )?;
         let Some(digest) = digest else {
-            db::map_db(
+            crate::storage::db::map_db(
                 "queued unit input changed",
                 tx.execute(
                     "UPDATE analysis_units
@@ -409,7 +405,7 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
             && let Some(provider_row) = provider.provider()
             && result_is_valid(&tx, &candidate_spec, provider_row)?
         {
-            db::map_db(
+            crate::storage::db::map_db(
                 "queued unit reuse result",
                 tx.execute(
                     "UPDATE analysis_units
@@ -431,7 +427,7 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
                 provider_id.as_deref(),
                 model.as_deref(),
             );
-            jobs::mark_items_for_unit(
+            crate::jobs::mark_items_for_unit(
                 &tx,
                 unit_id.max(0) as u64,
                 "succeeded",
@@ -455,7 +451,7 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
             || unit.model_version != model_version
             || unit.wait_reason != wait_reason
         {
-            db::map_db(
+            crate::storage::db::map_db(
                 "queued unit refresh",
                 tx.execute(
                     "UPDATE analysis_units
@@ -475,7 +471,7 @@ fn refresh_queued_units(state: &CoreState) -> Result<(), ApiError> {
             )?;
         }
     }
-    db::map_db("transaction commit", tx.commit())?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     Ok(())
 }
 
@@ -483,7 +479,7 @@ fn scheduled_scan(state: &CoreState) -> Result<(), ApiError> {
     let now = now_epoch();
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     let settings = load_settings(&tx)?;
     let offset = parse_timezone_offset(&settings.timezone)?;
     let (_, local_minutes) = local_date_and_minutes(now, offset);
@@ -531,7 +527,7 @@ fn scheduled_scan(state: &CoreState) -> Result<(), ApiError> {
             }
         }
     }
-    db::map_db("transaction commit", tx.commit())?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     Ok(())
 }
 
@@ -556,7 +552,7 @@ pub(super) struct Reservation {
 pub(super) const QUEUED_SCAN_BATCH: i64 = 200;
 
 fn queued_unit_ids_after(conn: &Connection, after_unit_id: i64) -> Result<Vec<i64>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "queued units for dispatch prepare",
         conn.prepare(
             "SELECT unit_id FROM analysis_units
@@ -569,18 +565,18 @@ fn queued_unit_ids_after(conn: &Connection, after_unit_id: i64) -> Result<Vec<i6
             row.get::<_, i64>(0)
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    db::map_db("queued units for dispatch", rows)
+    crate::storage::db::map_db("queued units for dispatch", rows)
 }
 
 pub(super) fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>, ApiError> {
     let now = now_epoch();
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     let settings = load_settings(&tx)?;
     let offset = parse_timezone_offset(&settings.timezone)?;
     let (day, local_minutes) = local_date_and_minutes(now, offset);
-    let paused = derived::analysis_paused_conn(&tx)?;
+    let paused = crate::jobs::derived::analysis_paused_conn(&tx)?;
     let (spent, reserved) = usage_totals(&tx, &day)?;
     let active_slots = active_reservation_count(&tx)?;
     let slots_full = active_slots >= settings.max_concurrency as u64;
@@ -601,7 +597,7 @@ pub(super) fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>,
                 continue;
             }
             if let Some(job_id) = &unit.job_id
-                && let Some(cancelled) = db::map_db(
+                && let Some(cancelled) = crate::storage::db::map_db(
                     "dispatch job cancel check",
                     tx.query_row(
                         "SELECT 1 FROM jobs
@@ -618,8 +614,10 @@ pub(super) fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>,
                     "reason": "job_cancelled",
                     "message": "job cancelled",
                 }))
-                .map_err(|error| db::internal_error("analysis cancel error encode", error))?;
-                db::map_db(
+                .map_err(|error| {
+                    crate::storage::db::internal_error("analysis cancel error encode", error)
+                })?;
+                crate::storage::db::map_db(
                     "dispatch job cancel skip",
                     tx.execute(
                         "UPDATE analysis_units
@@ -639,7 +637,7 @@ pub(super) fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>,
             }
             let wait = prerequisite_wait_reason(&tx, &unit, &settings, paused, local_minutes)?;
             if let Some((reason, _)) = wait {
-                db::map_db(
+                crate::storage::db::map_db(
                     "dispatch unit wait update",
                     tx.execute(
                         "UPDATE analysis_units SET wait_reason = ?1, updated_at = ?2
@@ -650,7 +648,7 @@ pub(super) fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>,
                 continue;
             }
             let Some(provider) = provider_state.provider().cloned() else {
-                db::map_db(
+                crate::storage::db::map_db(
                 "dispatch provider missing update",
                 tx.execute(
                     "UPDATE analysis_units SET wait_reason = 'provider_missing', updated_at = ?1
@@ -661,7 +659,7 @@ pub(super) fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>,
                 continue;
             };
             if !budget_allows(&settings, spent, reserved, provider.cost_cents_per_call) {
-                db::map_db(
+                crate::storage::db::map_db(
                     "dispatch budget wait update",
                     tx.execute(
                         "UPDATE analysis_units SET wait_reason = 'waiting_budget', updated_at = ?1
@@ -681,7 +679,7 @@ pub(super) fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>,
             if asset.lifecycle != shiori_api::LifecycleState::Active
                 || asset.current_version_id.as_deref() != Some(unit.version_id.as_str())
             {
-                db::map_db(
+                crate::storage::db::map_db(
                     "dispatch stale asset update",
                     tx.execute(
                         "UPDATE analysis_units
@@ -732,7 +730,7 @@ pub(super) fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>,
                 &provider_state,
             )?;
             let Some(digest) = digest else {
-                db::map_db(
+                crate::storage::db::map_db(
                     "dispatch input changed update",
                     tx.execute(
                         "UPDATE analysis_units
@@ -766,7 +764,7 @@ pub(super) fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>,
                 merge_unit_into(&tx, unit_id, other_id, &now_text)?;
                 continue;
             }
-            let claimed = db::map_db(
+            let claimed = crate::storage::db::map_db(
                 "dispatch unit claim",
                 tx.execute(
                     "UPDATE analysis_units
@@ -788,7 +786,7 @@ pub(super) fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>,
                 continue;
             }
             let external = !provider.is_local(unit.task_kind);
-            db::map_db(
+            crate::storage::db::map_db(
                 "analysis usage reserve",
                 tx.execute(
                     "INSERT INTO analysis_usage(
@@ -815,7 +813,7 @@ pub(super) fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>,
                     ],
                 ),
             )?;
-            let entry_id: i64 = db::map_db(
+            let entry_id: i64 = crate::storage::db::map_db(
                 "analysis usage entry id",
                 tx.query_row("SELECT last_insert_rowid()", [], |row| row.get(0)),
             )?;
@@ -844,7 +842,7 @@ pub(super) fn try_reserve_next(state: &CoreState) -> Result<Option<Reservation>,
             break;
         }
     }
-    db::map_db("transaction commit", tx.commit())?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     Ok(reservation)
 }
 
@@ -880,7 +878,7 @@ fn run_scheduler(state: Arc<CoreState>) {
         if let Err(error) = scheduler_tick(&state, &mut handles, &mut clock) {
             log_analysis_error("tick", &error);
         }
-        if !crate::worker::sleep_interruptible(Duration::from_millis(50), &state.shutdown) {
+        if !crate::jobs::worker::sleep_interruptible(Duration::from_millis(50), &state.shutdown) {
             break;
         }
     }
@@ -920,8 +918,8 @@ fn scheduler_transitions(state: &CoreState, clock: &mut SchedulerClock) -> Resul
 fn rollback_reservation(state: &CoreState, reservation: &Reservation) -> Result<(), ApiError> {
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
-    db::map_db(
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
+    crate::storage::db::map_db(
         "reservation rollback usage",
         tx.execute(
             "UPDATE analysis_usage
@@ -930,7 +928,7 @@ fn rollback_reservation(state: &CoreState, reservation: &Reservation) -> Result<
             params![now_text, reservation.entry_id],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "reservation rollback unit",
         tx.execute(
             "UPDATE analysis_units
@@ -942,7 +940,7 @@ fn rollback_reservation(state: &CoreState, reservation: &Reservation) -> Result<
             params![now_text, reservation.unit_id],
         ),
     )?;
-    db::map_db("transaction commit", tx.commit())?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     mark_analysis_dirty();
     Ok(())
@@ -966,11 +964,14 @@ fn scheduler_tick(
         let Some(reservation) = try_reserve_next(state)? else {
             break;
         };
-        if fault::analysis_spawn_fail() {
+        if crate::process::fault::analysis_spawn_fail() {
             rollback_reservation(state, &reservation)?;
             log_analysis_error(
                 "spawn",
-                &db::internal_error("analysis call spawn", "simulated spawn failure"),
+                &crate::storage::db::internal_error(
+                    "analysis call spawn",
+                    "simulated spawn failure",
+                ),
             );
             break;
         }
@@ -983,7 +984,10 @@ fn scheduler_tick(
             Ok(handle) => handle,
             Err(error) => {
                 rollback_reservation(state, &reservation)?;
-                log_analysis_error("spawn", &db::internal_error("analysis call spawn", error));
+                log_analysis_error(
+                    "spawn",
+                    &crate::storage::db::internal_error("analysis call spawn", error),
+                );
                 break;
             }
         };
@@ -994,7 +998,7 @@ fn scheduler_tick(
 }
 
 pub(super) fn log_analysis_error(context: &str, error: &ApiError) {
-    crate::log::error(
+    crate::process::log::error(
         "analysis_error",
         &[
             ("context", Value::String(context.to_string())),

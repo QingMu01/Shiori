@@ -11,14 +11,12 @@ use super::rows::{
     require_approval,
 };
 use super::{ACTION_SESSION_SET_TIER, DEFAULT_MAX_PENDING_PER_SESSION};
-use crate::auth::{capability_error, tier_as_str};
-use crate::canonical_json::canonical_json_string;
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::sessions::{self, SessionRow};
-use crate::state::CoreState;
-use crate::store::{self};
-use crate::time::{format_epoch, now_epoch, now_rfc3339};
+use crate::process::auth::{capability_error, tier_as_str};
+use crate::process::dispatch::AuthContext;
+use crate::process::sessions::SessionRow;
+use crate::process::state::CoreState;
+use crate::storage::canonical_json::canonical_json_string;
+use crate::storage::time::{format_epoch, now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // Create / reuse and attachments
@@ -118,7 +116,7 @@ pub(crate) fn create_or_reuse_tx(
     let payload_digest = payload_digest(action, normalized_params)?;
     let preview_digest = preview_digest(action, preview_snapshot)?;
     let requester_session_id = requester.session_id.as_deref();
-    let existing: Option<String> = db::map_db(
+    let existing: Option<String> = crate::storage::db::map_db(
         "approval pending reuse lookup",
         conn.query_row(
             "SELECT approval_id FROM approvals
@@ -149,7 +147,7 @@ pub(crate) fn create_or_reuse_tx(
     {
         return Ok(CreateOutcome::Reused(row));
     }
-    let pending_count: i64 = db::map_db(
+    let pending_count: i64 = crate::storage::db::map_db(
         "approval pending count",
         conn.query_row(
             "SELECT COUNT(*) FROM approvals
@@ -173,7 +171,7 @@ pub(crate) fn create_or_reuse_tx(
     let expires_epoch = now.saturating_add(policy.approval_ttl_seconds as i64);
     let expires_at = format_epoch(expires_epoch);
     let params_json = canonical_json_string(normalized_params)?;
-    db::map_db(
+    crate::storage::db::map_db(
         "approval insert",
         conn.execute(
             "INSERT INTO approvals(
@@ -199,7 +197,7 @@ pub(crate) fn create_or_reuse_tx(
         ),
     )?;
     let resource = format!("approval:{approval_id}");
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         conn,
         &auth.audit_record(
             now_text,
@@ -216,8 +214,8 @@ pub(crate) fn create_or_reuse_tx(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    store::insert_event(
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+    crate::storage::store::insert_event(
         conn,
         "approval.requested",
         now_text,
@@ -228,7 +226,7 @@ pub(crate) fn create_or_reuse_tx(
             "actor": auth.event_actor(),
         }),
     )
-    .map_err(|error| db::internal_error("event insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
     let row = require_approval(conn, &approval_id)?;
     Ok(CreateOutcome::Created(row))
 }
@@ -278,7 +276,7 @@ pub(crate) fn try_create_or_reuse_tx(
 }
 
 fn log_auto_approval_failure(action: &str, error: &ApiError) {
-    crate::log::error(
+    crate::process::log::error(
         "auto_approval_failed",
         &[
             ("action", Value::String(action.to_string())),
@@ -304,7 +302,7 @@ pub(crate) fn capability_approval_error(
     });
     let preview = json!({
         "session_id": row.session_id,
-        "status": sessions::status_as_str(row.status_at(now_epoch())),
+        "status": crate::process::sessions::status_as_str(row.status_at(now_epoch())),
         "current_tier": tier_as_str(row.tier),
         "requested_tier": tier_as_str(required_tier),
     });
@@ -325,7 +323,7 @@ pub(crate) fn capability_approval_error(
                     &now_text,
                 );
                 if let Err(db_error) = tx.commit() {
-                    crate::log::error(
+                    crate::process::log::error(
                         "auto_approval_commit_failed",
                         &[("detail", Value::String(db_error.to_string()))],
                     );
@@ -333,7 +331,7 @@ pub(crate) fn capability_approval_error(
                 attachment
             }
             Err(db_error) => {
-                crate::log::error(
+                crate::process::log::error(
                     "auto_approval_tx_failed",
                     &[("detail", Value::String(db_error.to_string()))],
                 );

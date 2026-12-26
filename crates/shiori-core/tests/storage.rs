@@ -14,7 +14,7 @@ use shiori_api::{
     IssueSessionResult, MetadataPatch, PreviewKind, PreviewReadParams, PreviewsGetParams,
     PrincipalKind, PrincipalRef, SessionQuota, UpdateMetadataParams,
 };
-use shiori_core::frames;
+use shiori_core::assets::frames;
 use shiori_core::samples::{self, SampleCode};
 use shiori_core::test_support::{self, SeedAssetSpec};
 use tempfile::TempDir;
@@ -3230,7 +3230,7 @@ fn insert_job_row(
     owner_session_id: Option<&str>,
     library_visible: bool,
 ) {
-    let now = shiori_core::time::now_rfc3339();
+    let now = shiori_core::storage::time::now_rfc3339();
     let result = json!({
         "import_commit": {
             "draft_id": uuid::Uuid::new_v4().to_string(),
@@ -3369,10 +3369,10 @@ impl shiori_core::jobs::JobRunner for TestImportRunner {
 
     fn run(
         &self,
-        state: &shiori_core::state::CoreState,
+        state: &shiori_core::process::state::CoreState,
         job: &shiori_core::jobs::ClaimedJob,
     ) -> Result<Value, shiori_api::ApiError> {
-        let now = shiori_core::time::now_rfc3339();
+        let now = shiori_core::storage::time::now_rfc3339();
         let fail_first = job
             .payload
             .get("fail_first")
@@ -3430,8 +3430,8 @@ impl shiori_core::jobs::JobRunner for TestImportRunner {
 fn worker_recovers_jobs_retries_transient_failures_and_fixes_terminal_state() {
     use shiori_core::jobs::{self, JobItemInput, NewJob};
     use shiori_core::library::Library;
-    use shiori_core::shutdown::Shutdown;
-    use shiori_core::state::CoreState;
+    use shiori_core::process::shutdown::Shutdown;
+    use shiori_core::process::state::CoreState;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let library_dir = tmp.path().join("library");
@@ -3441,13 +3441,13 @@ fn worker_recovers_jobs_retries_transient_failures_and_fixes_terminal_state() {
         db: database,
         runtime_dir: tmp.path().join("runtime"),
         admin_token: "test-admin-token".to_string(),
-        started_at: shiori_core::time::now_rfc3339(),
+        started_at: shiori_core::storage::time::now_rfc3339(),
         shutdown: Arc::new(Shutdown::default()),
         quota: Default::default(),
         data_listen: None,
         admin_listen: None,
     });
-    let now = shiori_core::time::now_rfc3339();
+    let now = shiori_core::storage::time::now_rfc3339();
     let retry_job = uuid::Uuid::new_v4().to_string();
     let recovered_job = uuid::Uuid::new_v4().to_string();
     {
@@ -3519,7 +3519,7 @@ fn worker_recovers_jobs_retries_transient_failures_and_fixes_terminal_state() {
     }
 
     jobs::register_runner(Arc::new(TestImportRunner));
-    let handle = shiori_core::worker::spawn(state.clone()).expect("spawn worker");
+    let handle = shiori_core::jobs::worker::spawn(state.clone()).expect("spawn worker");
     wait_until(Duration::from_secs(8), || {
         let conn = state.db.lock();
         let retry = jobs::load_job_view(&conn, &retry_job).unwrap().unwrap();
@@ -3577,7 +3577,7 @@ fn worker_recovers_jobs_retries_transient_failures_and_fixes_terminal_state() {
             &retry_job,
             Some(&json!({"import_commit": {"draft_id": "other", "items": [], "success_count": 0, "failure_count": 0}})),
             Some(&jobs::job_failed_error(&retry_job, "late_failure")),
-            &shiori_core::time::now_rfc3339(),
+            &shiori_core::storage::time::now_rfc3339(),
         )
         .expect("finish terminal noop");
         tx.commit().expect("commit");
@@ -3764,10 +3764,10 @@ fn v1_library_migrates_to_v2_preserving_sessions_events_and_settings() {
     let session_id = uuid::Uuid::new_v4().to_string();
     let secret = "0123456789abcdef".repeat(4);
     let token = format!("shiori_{session_id}_{secret}");
-    let token_hash = shiori_core::auth::sha256_hex(&token);
-    let now = shiori_core::time::now_rfc3339();
-    let expires_epoch = shiori_core::time::now_epoch() + 3600;
-    let expires_at = shiori_core::time::format_epoch(expires_epoch);
+    let token_hash = shiori_core::process::auth::sha256_hex(&token);
+    let now = shiori_core::storage::time::now_rfc3339();
+    let expires_epoch = shiori_core::storage::time::now_epoch() + 3600;
+    let expires_at = shiori_core::storage::time::format_epoch(expires_epoch);
     {
         let conn = Connection::open(library.join("catalog.db")).expect("v1 catalog");
         conn.execute_batch(
@@ -3980,7 +3980,7 @@ fn failed_migration_rolls_back_all_pending_steps_and_keeps_v1_library() {
     let log = tmp.path().join("core.log");
     fs::create_dir_all(&library).unwrap();
     let library_id = uuid::Uuid::new_v4().to_string();
-    let now = shiori_core::time::now_rfc3339();
+    let now = shiori_core::storage::time::now_rfc3339();
     {
         let conn = Connection::open(library.join("catalog.db")).expect("v1 catalog");
         conn.execute_batch(
@@ -4643,10 +4643,10 @@ fn quota_rejections_do_not_consume_request_rate_counters() {
 #[test]
 fn committed_draft_survives_expiry_cleanup_and_job_recovers() {
     use shiori_api::Channel;
-    use shiori_core::dispatch;
     use shiori_core::library::Library;
-    use shiori_core::shutdown::Shutdown;
-    use shiori_core::state::CoreState;
+    use shiori_core::process::dispatch;
+    use shiori_core::process::shutdown::Shutdown;
+    use shiori_core::process::state::CoreState;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let library_dir = tmp.path().join("library");
@@ -4661,7 +4661,7 @@ fn committed_draft_survives_expiry_cleanup_and_job_recovers() {
         db: database,
         runtime_dir,
         admin_token: "a".repeat(64),
-        started_at: shiori_core::time::now_rfc3339(),
+        started_at: shiori_core::storage::time::now_rfc3339(),
         shutdown: Arc::new(Shutdown::default()),
         quota: Default::default(),
         data_listen: None,
@@ -4715,7 +4715,7 @@ fn committed_draft_survives_expiry_cleanup_and_job_recovers() {
                 draft_id,
                 draft_probe_relative,
                 "0".repeat(64),
-                shiori_core::time::now_rfc3339(),
+                shiori_core::storage::time::now_rfc3339(),
             ],
         )
         .unwrap();
@@ -4769,7 +4769,7 @@ fn committed_draft_survives_expiry_cleanup_and_job_recovers() {
 
     // Start the worker; the recovered job completes from the retained plan.
     shiori_core::import::register_default_runner();
-    let handle = shiori_core::worker::spawn(state.clone()).expect("spawn worker");
+    let handle = shiori_core::jobs::worker::spawn(state.clone()).expect("spawn worker");
     wait_until(Duration::from_secs(10), || {
         let db = open_db(&library_dir);
         let job_status: String = db
@@ -5733,7 +5733,7 @@ fn schema_v9_to_v10_migration_marks_search_rebuild_before_worker_runs() {
     downgrade_library_to_v9(&library);
     {
         let mut db = open_db(&library);
-        let version = shiori_core::db::migrate(&mut db).expect("apply v10 migration");
+        let version = shiori_core::storage::db::migrate(&mut db).expect("apply v10 migration");
         assert_eq!(version, 23);
         let reconcile: String = db
             .query_row(

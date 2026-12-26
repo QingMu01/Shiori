@@ -12,15 +12,10 @@ use shiori_api::{
 
 use super::draft::{DraftPlan, draft_visible_to};
 use super::params::{draft_expired_error, not_found};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::jobs::{self, JobItemInput, NewJob};
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
-use crate::upload;
+use crate::jobs::{JobItemInput, NewJob};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // assets.import.commit
@@ -47,23 +42,26 @@ fn commit_inner(
     request_id: &str,
 ) -> Result<(Value, bool), ApiError> {
     const METHOD: &str = "assets.import.commit";
-    let parsed: ImportCommitParams = params::deserialize(values)?;
+    let parsed: ImportCommitParams = crate::process::params::deserialize(values)?;
     if parsed.draft_id.is_empty() {
-        return Err(params::invalid_params("draft_id must not be empty")
-            .with_detail("field", "draft_id")
-            .with_detail("reason", "invalid_value"));
+        return Err(
+            crate::process::params::invalid_params("draft_id must not be empty")
+                .with_detail("field", "draft_id")
+                .with_detail("reason", "invalid_value"),
+        );
     }
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
 
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok((replayed, false));
     }
     let row: Option<(
@@ -81,7 +79,7 @@ fn commit_inner(
         String,
         String,
         Option<String>,
-    )> = db::map_db(
+    )> = crate::storage::db::map_db(
         "import draft lookup",
         tx.query_row(
             "SELECT owner_kind, owner_session_id, principal_kind, principal_id, adapter,
@@ -143,7 +141,7 @@ fn commit_inner(
         return Err(draft_expired_error());
     }
     let plan: DraftPlan = serde_json::from_str(&plan_json)
-        .map_err(|error| db::internal_error("draft plan decode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("draft plan decode", error))?;
     if plan.items.is_empty() {
         return Err(ApiError::new(
             ErrorCode::InvalidRequest,
@@ -158,8 +156,15 @@ fn commit_inner(
                     .with_detail("reason", "upload_unavailable"),
             );
         };
-        if upload::resolve_for_use(&tx, state.library.root(), &upload_id, auth, now, &now_text)
-            .is_err()
+        if crate::import::upload::resolve_for_use(
+            &tx,
+            state.library.root(),
+            &upload_id,
+            auth,
+            now,
+            &now_text,
+        )
+        .is_err()
         {
             return Err(
                 ApiError::new(ErrorCode::Conflict, "upload session is unavailable")
@@ -170,7 +175,7 @@ fn commit_inner(
     } else {
         None
     };
-    let job_id = jobs::new_job_id();
+    let job_id = crate::jobs::new_job_id();
     let owner_kind_enum = if owner_kind == "admin" {
         JobOwnerKind::Admin
     } else {
@@ -191,7 +196,7 @@ fn commit_inner(
         }))
         .collect();
     item_inputs.sort_by_key(|item| item.index);
-    jobs::insert_job(
+    crate::jobs::insert_job(
         &tx,
         &NewJob {
             job_id: job_id.clone(),
@@ -210,23 +215,23 @@ fn commit_inner(
         &item_inputs,
     )?;
     let preview_paths: Vec<String> = {
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "draft preview list prepare",
             tx.prepare("SELECT relative_path FROM draft_previews WHERE draft_id = ?1"),
         )?;
         let rows = statement
             .query_map(params![parsed.draft_id], |row| row.get::<_, String>(0))
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("draft preview list", rows)?
+        crate::storage::db::map_db("draft preview list", rows)?
     };
-    db::map_db(
+    crate::storage::db::map_db(
         "draft preview delete",
         tx.execute(
             "DELETE FROM draft_previews WHERE draft_id = ?1",
             params![parsed.draft_id],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "draft commit update",
         tx.execute(
             "UPDATE import_drafts
@@ -236,10 +241,10 @@ fn commit_inner(
         ),
     )?;
     if let Some(upload_id) = &upload_to_consume {
-        upload::consume_in_tx(&tx, upload_id, Some(&job_id), &now_text)?;
+        crate::import::upload::consume_in_tx(&tx, upload_id, Some(&job_id), &now_text)?;
     }
     let resource = format!("draft:{}", parsed.draft_id);
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -255,16 +260,16 @@ fn commit_inner(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     let result = ImportCommitResult {
         job_id: job_id.clone(),
         draft_id: parsed.draft_id.clone(),
         status: JobStatus::Queued,
     };
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -275,13 +280,13 @@ fn commit_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     let library_root = state.library.root().to_path_buf();
     for relative_path in preview_paths {
         let _ = fs::remove_file(library_root.join(relative_path));
     }
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok((value, true))
 }

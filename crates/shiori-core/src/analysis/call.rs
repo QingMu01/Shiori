@@ -27,10 +27,8 @@ use super::validate::{
 };
 use super::{unit_error, unit_error_with_status};
 use crate::assets::{self};
-use crate::derived;
-use crate::fault;
-use crate::state::CoreState;
-use crate::time::now_epoch;
+use crate::process::state::CoreState;
+use crate::storage::time::now_epoch;
 
 enum RecheckOutcome {
     Proceed,
@@ -70,7 +68,7 @@ fn recheck_before_call(
     };
     let settings = load_settings(&conn)?;
     let policy = load_policy(&conn, reservation.task_kind)?;
-    let paused = derived::analysis_paused_conn(&conn)?;
+    let paused = crate::jobs::derived::analysis_paused_conn(&conn)?;
     let offset = parse_timezone_offset(&settings.timezone)?;
     let (day, local_minutes) = local_date_and_minutes(now_epoch(), offset);
     let provider_state = if reservation.provider_pinned {
@@ -255,11 +253,11 @@ pub(super) fn analysis_call_worker(state: Arc<CoreState>, reservation: Reservati
 }
 
 fn prepare_and_call(state: &CoreState, reservation: &mut Reservation) -> CallOutcome {
-    let dispatch_delay = fault::analysis_dispatch_delay();
+    let dispatch_delay = crate::process::fault::analysis_dispatch_delay();
     if !dispatch_delay.is_zero() {
         thread::sleep(dispatch_delay);
     }
-    if fault::analysis_worker_panic() {
+    if crate::process::fault::analysis_worker_panic() {
         panic!("analysis worker test panic");
     }
     match recheck_before_call(state, reservation) {
@@ -280,7 +278,7 @@ fn prepare_and_call(state: &CoreState, reservation: &mut Reservation) -> CallOut
             };
         }
     }
-    let prepare_delay = fault::analysis_prepare_delay();
+    let prepare_delay = crate::process::fault::analysis_prepare_delay();
     if !prepare_delay.is_zero() {
         thread::sleep(prepare_delay);
     }

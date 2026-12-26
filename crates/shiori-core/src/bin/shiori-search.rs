@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use shiori_core::search_service::{load_snapshot_file, parse_loopback_listen, serve_listener};
+use shiori_core::search::search_service::{
+    load_snapshot_file, parse_loopback_listen, serve_listener,
+};
 
 const USAGE: &str = "usage: shiori-search --snapshot <path> --listen <ip:port> [--ready-file <path>] [--shutdown-on-stdin-eof]\n\nRuns the Shiori read-only derived snapshot search service on a literal loopback address.\n--shutdown-on-stdin-eof requests a graceful stop (ready-file cleanup) when stdin closes;\nUnix builds also stop on SIGINT/SIGTERM.";
 

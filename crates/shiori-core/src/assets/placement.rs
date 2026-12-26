@@ -1,351 +1,145 @@
-//! `assets.move` between placements.
+//! Placement path validation, namespace containment and active-holder
+//! uniqueness checks (contract §7.1, §8.8, §8.34).
 
-use rusqlite::params;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use shiori_api::{
-    ApiError, ErrorCode, IDEMPOTENCY_RETENTION_SECONDS, LifecycleState, MoveAssetItemResult,
-    MoveAssetItemStatus, MoveAssetsResult, Placement,
-};
+use shiori_api::{ApiError, ErrorCode, Placement};
 
-use super::rows::load_asset;
-use super::{
-    asset_not_active_error, batch_status, not_found_error, require_access_asset,
-    require_access_placement, stale_version_error, validate_batch_items,
-};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::params;
-use crate::placement;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+pub const ROOT_PLACEMENT: &str = "/";
+pub const MAX_PLACEMENT_CHARS: usize = 1024;
+pub const MAX_PLACEMENT_SEGMENTS: usize = 64;
 
-// ---------------------------------------------------------------------------
-// assets.move
-// ---------------------------------------------------------------------------
-struct MovePrep {
-    asset_id: String,
-    expected_version: Option<String>,
-    expected_placement: Option<Value>,
-    placement: Option<Value>,
+pub fn invalid_placement_path_error(field: &str) -> ApiError {
+    ApiError::new(ErrorCode::InvalidRequest, "placement path is invalid")
+        .with_detail("field", field)
+        .with_detail("reason", "invalid_placement_path")
 }
 
-pub(crate) fn move_assets(
-    state: &CoreState,
-    auth: &AuthContext,
-    values: &Value,
-    idempotency_key: Option<&str>,
-    request_id: &str,
-) -> (Result<Value, ApiError>, bool) {
-    match move_assets_inner(state, auth, values, idempotency_key, request_id) {
-        Ok(value) => (Ok(value), true),
-        Err(error) => (Err(error), false),
+/// Validates a canonical absolute library placement path per contract §7.1.
+pub fn validate_placement_path(path: &str, field: &str) -> Result<(), ApiError> {
+    let invalid = || invalid_placement_path_error(field);
+    if path.is_empty() || path.chars().count() > MAX_PLACEMENT_CHARS {
+        return Err(invalid());
     }
-}
-
-fn move_assets_inner(
-    state: &CoreState,
-    auth: &AuthContext,
-    values: &Value,
-    idempotency_key: Option<&str>,
-    request_id: &str,
-) -> Result<Value, ApiError> {
-    const METHOD: &str = "assets.move";
-    let raw_items = validate_batch_items(values, &["dry_run", "items"], "assets.move params")?;
-    let object = values
-        .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
-    let dry_run = params::optional_bool(object, "dry_run")?.unwrap_or(false);
-    let mut items = Vec::with_capacity(raw_items.len());
-    for raw in raw_items {
-        let Some(item) = raw.as_object() else {
-            return Err(params::invalid_params("item must be an object")
-                .with_detail("field", "items")
-                .with_detail("reason", "invalid_type"));
-        };
-        for key in item.keys() {
-            if !matches!(
-                key.as_str(),
-                "asset_id" | "expected_version" | "expected_placement" | "placement"
-            ) {
-                return Err(params::unknown_field(key, "assets.move item"));
-            }
-        }
-        let Some(asset_value) = item.get("asset_id") else {
-            return Err(params::invalid_params("missing field `asset_id`")
-                .with_detail("field", "asset_id")
-                .with_detail("reason", "missing_field"));
-        };
-        let asset_id = params::require_string(asset_value, "asset_id", false)?.to_string();
-        let expected_version = match item.get("expected_version") {
-            None => None,
-            Some(value) => {
-                Some(params::require_string(value, "expected_version", false)?.to_string())
-            }
-        };
-        items.push(MovePrep {
-            asset_id,
-            expected_version,
-            expected_placement: item.get("expected_placement").cloned(),
-            placement: item.get("placement").cloned(),
-        });
+    if !path.starts_with('/') {
+        return Err(invalid());
     }
-
-    let now = now_epoch();
-    let now_text = now_rfc3339();
-    let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
-    let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
-    if !dry_run
-        && let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+    if path
+        .chars()
+        .any(|ch| ch == '\\' || ch == '\0' || ch.is_control())
     {
-        db::map_db("transaction commit", tx.commit())?;
-        return Ok(replayed);
+        return Err(invalid());
     }
+    if path == ROOT_PLACEMENT {
+        return Ok(());
+    }
+    if path.ends_with('/') {
+        return Err(invalid());
+    }
+    let mut segments = 0usize;
+    for segment in path[1..].split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(invalid());
+        }
+        segments += 1;
+        if segments > MAX_PLACEMENT_SEGMENTS {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
 
-    let mut results = Vec::with_capacity(items.len());
-    let mut success_count = 0u32;
-    let mut failure_count = 0u32;
-    let mut any_changed = false;
-    for item in items {
-        let failed = |error: ApiError| MoveAssetItemResult {
-            asset_id: item.asset_id.clone(),
-            ok: false,
-            error: Some(error),
-            applied: false,
-            changed: false,
-            status: MoveAssetItemStatus::Failed,
-            placement: None,
-        };
-        let asset = load_asset(&tx, &item.asset_id)?;
-        let Some(asset) = asset else {
-            failure_count += 1;
-            results.push(failed(not_found_error()));
-            continue;
-        };
-        if let Err(error) = require_access_asset(&tx, auth, &asset) {
-            failure_count += 1;
-            results.push(failed(error));
-            continue;
-        }
-        match asset.lifecycle {
-            LifecycleState::Purged => {
-                failure_count += 1;
-                results.push(failed(
-                    not_found_error().with_detail("reason", "asset_purged"),
-                ));
-                continue;
-            }
-            LifecycleState::Trashed => {
-                failure_count += 1;
-                results.push(failed(asset_not_active_error()));
-                continue;
-            }
-            LifecycleState::Active => {}
-        }
-        if let Some(expected) = &item.expected_version {
-            let current = asset.current_version_id.as_deref().unwrap_or("");
-            if expected != current {
-                failure_count += 1;
-                results.push(failed(stale_version_error(&tx, &asset.asset_id, current)));
-                continue;
-            }
-        }
-        if let Some(raw_expected_placement) = &item.expected_placement {
-            let expected = match placement::parse_placement_value(raw_expected_placement) {
-                Ok(placement) => placement,
-                Err(error) => {
-                    failure_count += 1;
-                    results.push(failed(error));
-                    continue;
-                }
-            };
-            if expected.path != asset.placement_path {
-                let error = ApiError::new(ErrorCode::Conflict, "asset placement changed")
-                    .with_detail("reason", "placement_changed")
-                    .with_detail(
-                        "current",
-                        json!({
-                            "asset_id": asset.asset_id,
-                            "placement": { "path": asset.placement_path },
-                        }),
-                    );
-                failure_count += 1;
-                results.push(failed(error));
-                continue;
-            }
-        }
-        let Some(raw_target) = &item.placement else {
-            failure_count += 1;
-            results.push(failed(
-                params::invalid_params("missing field `placement`")
-                    .with_detail("field", "placement")
-                    .with_detail("reason", "missing_field"),
-            ));
-            continue;
-        };
-        let target = match placement::parse_placement_value(raw_target) {
-            Ok(placement) => placement,
-            Err(error) => {
-                failure_count += 1;
-                results.push(failed(error));
-                continue;
-            }
-        };
-        if let Err(error) = require_access_placement(&tx, auth, &target.path) {
-            failure_count += 1;
-            results.push(failed(error));
-            continue;
-        }
-        if !placement::is_root(&target.path)
-            && let Some(owner) =
-                placement::find_active_placement_owner(&tx, &target.path, Some(&asset.asset_id))?
-        {
-            failure_count += 1;
-            results.push(failed(placement::placement_conflict_error(
-                &owner,
-                &target.path,
-            )));
-            continue;
-        }
-        if target.path == asset.placement_path {
-            success_count += 1;
-            results.push(MoveAssetItemResult {
-                asset_id: item.asset_id.clone(),
-                ok: true,
-                error: None,
-                applied: false,
-                changed: false,
-                status: if dry_run {
-                    MoveAssetItemStatus::WouldUnchanged
-                } else {
-                    MoveAssetItemStatus::Unchanged
-                },
-                placement: Some(Placement {
-                    path: asset.placement_path.clone(),
-                }),
-            });
-            continue;
-        }
-        if dry_run {
-            db::map_db(
-                "asset dry run move update",
-                tx.execute(
-                    "UPDATE assets SET placement_path = ?1, updated_at = ?2 WHERE asset_id = ?3",
-                    params![target.path, now_text, item.asset_id],
-                ),
-            )?;
-            success_count += 1;
-            results.push(MoveAssetItemResult {
-                asset_id: item.asset_id.clone(),
-                ok: true,
-                error: None,
-                applied: false,
-                changed: true,
-                status: MoveAssetItemStatus::WouldMove,
-                placement: Some(target),
-            });
-            continue;
-        }
-        let previous_placement = Placement {
-            path: asset.placement_path.clone(),
-        };
-        db::map_db(
-            "asset move update",
-            tx.execute(
-                "UPDATE assets SET placement_path = ?1, updated_at = ?2 WHERE asset_id = ?3",
-                params![target.path, now_text, item.asset_id],
-            ),
-        )?;
-        let resource = format!("asset:{}", item.asset_id);
-        store::insert_audit(
-            &tx,
-            &auth.audit_record(
-                &now_text,
-                request_id,
-                METHOD,
-                Some(&resource),
-                "ok",
-                None,
-                json!({
-                    "previous_placement": { "path": previous_placement.path },
-                    "placement": { "path": target.path },
-                }),
-            ),
-        )
-        .map_err(|error| db::internal_error("audit insert", error))?;
-        store::insert_outbox(
-            &tx,
-            "derived.metadata_stats",
-            &json!({
-                "asset_id": item.asset_id,
-                "metadata_revision": asset.metadata_revision,
-            }),
-            &now_text,
-        )
-        .map_err(|error| db::internal_error("outbox insert", error))?;
-        store::insert_event(
-            &tx,
-            "asset.moved",
-            &now_text,
-            &json!({
-                "asset_id": item.asset_id,
-                "previous_placement": { "path": previous_placement.path },
-                "placement": { "path": target.path },
-                "actor": auth.event_actor(),
-            }),
-        )
-        .map_err(|error| db::internal_error("event insert", error))?;
-        any_changed = true;
-        success_count += 1;
-        results.push(MoveAssetItemResult {
-            asset_id: item.asset_id.clone(),
-            ok: true,
-            error: None,
-            applied: true,
-            changed: true,
-            status: MoveAssetItemStatus::Moved,
-            placement: Some(target),
-        });
-    }
-    let result = MoveAssetsResult {
-        dry_run,
-        items: results,
-        success_count,
-        failure_count,
-        status: batch_status(success_count, failure_count),
+pub fn validate_placement(placement: &Placement, field: &str) -> Result<(), ApiError> {
+    validate_placement_path(&placement.path, field)
+}
+
+/// Parses and validates a `{"path": "..."}` request value.
+pub fn parse_placement_value(value: &Value) -> Result<Placement, ApiError> {
+    let Some(object) = value.as_object() else {
+        return Err(
+            ApiError::new(ErrorCode::InvalidRequest, "placement must be an object")
+                .with_detail("field", "placement")
+                .with_detail("reason", "invalid_type"),
+        );
     };
-    let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
-    if !dry_run {
-        if any_changed || idempotency_key.is_some() {
-            if any_changed {
-                store::bump_index_generation(&tx)?;
-            }
-            if let Some(key) = idempotency_key {
-                store::record_idempotency(
-                    &tx,
-                    &principal,
-                    METHOD,
-                    key,
-                    &hash,
-                    &value,
-                    &now_text,
-                    now + IDEMPOTENCY_RETENTION_SECONDS as i64,
-                )?;
-            }
-            fault::trigger("tx.after_authority_writes_before_commit");
-            db::map_db("transaction commit", tx.commit())?;
-            drop(conn);
-            fault::trigger("response.after_commit_before_send");
-        } else {
-            drop(tx);
+    for key in object.keys() {
+        if key != "path" {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!("unknown field `{key}` in placement"),
+            )
+            .with_detail("field", key.as_str())
+            .with_detail("reason", "unknown_field"));
         }
-    } else {
-        drop(tx);
     }
-    Ok(value)
+    let Some(path_value) = object.get("path") else {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "missing field `path` in placement",
+        )
+        .with_detail("field", "placement.path")
+        .with_detail("reason", "missing_field"));
+    };
+    let Some(path) = path_value.as_str() else {
+        return Err(
+            ApiError::new(ErrorCode::InvalidRequest, "placement.path must be a string")
+                .with_detail("field", "placement.path")
+                .with_detail("reason", "invalid_type"),
+        );
+    };
+    validate_placement_path(path, "placement.path")?;
+    Ok(Placement {
+        path: path.to_string(),
+    })
+}
+
+pub fn is_root(path: &str) -> bool {
+    path == ROOT_PLACEMENT
+}
+
+/// True when `path` is the upload target itself or lives beneath its
+/// namespace. Root allows everything.
+pub fn placement_within_target(path: &str, target: &str) -> bool {
+    if target == ROOT_PLACEMENT {
+        return true;
+    }
+    if path == target {
+        return true;
+    }
+    path.len() > target.len()
+        && path.starts_with(target)
+        && path.as_bytes().get(target.len()) == Some(&b'/')
+}
+
+/// Returns the active asset currently holding a non-root placement path.
+pub fn find_active_placement_owner(
+    conn: &Connection,
+    path: &str,
+    exclude_asset_id: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    if is_root(path) {
+        return Ok(None);
+    }
+    crate::storage::db::map_db(
+        "placement owner lookup",
+        conn.query_row(
+            "SELECT asset_id FROM assets
+             WHERE lifecycle = 'active' AND placement_path = ?1
+               AND (?2 IS NULL OR asset_id != ?2)
+             ORDER BY asset_id ASC LIMIT 1",
+            params![path, exclude_asset_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional(),
+    )
+}
+
+pub fn placement_conflict_error(current_asset_id: &str, path: &str) -> ApiError {
+    ApiError::new(
+        ErrorCode::Conflict,
+        "placement is already occupied by an active asset",
+    )
+    .with_detail("reason", "placement_conflict")
+    .with_detail("current_asset_id", current_asset_id)
+    .with_detail("placement", json!({ "path": path }))
 }

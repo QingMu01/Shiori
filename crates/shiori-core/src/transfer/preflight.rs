@@ -11,10 +11,7 @@ use shiori_api::{
 use super::receipts::{ReceiptRow, latest_receipt_for_asset};
 use super::validate_id;
 use crate::assets::{self, AssetRow};
-use crate::db;
-use crate::params;
-use crate::placement;
-use crate::state::CoreState;
+use crate::process::state::CoreState;
 
 // ---------------------------------------------------------------------------
 // Asset snapshot helpers
@@ -23,7 +20,7 @@ fn asset_file_stats(conn: &Connection, version_id: Option<&str>) -> Result<(u64,
     let Some(version_id) = version_id else {
         return Ok((0, 0));
     };
-    let row: Option<(i64, i64)> = db::map_db(
+    let row: Option<(i64, i64)> = crate::storage::db::map_db(
         "transfer file stats",
         conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM version_file_refs
@@ -67,17 +64,17 @@ pub(crate) fn preflight(state: &CoreState, values: &Value) -> (Result<Value, Api
 }
 
 fn preflight_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &["asset_id", "target_library_id", "target_placement"],
         "transfer preflight params",
     )?;
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
-    let asset_id = params::require_string(
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
+    let asset_id = crate::process::params::require_string(
         object.get("asset_id").ok_or_else(|| {
-            params::invalid_params("missing field `asset_id`")
+            crate::process::params::invalid_params("missing field `asset_id`")
                 .with_detail("field", "asset_id")
                 .with_detail("reason", "missing_field")
         })?,
@@ -89,15 +86,15 @@ fn preflight_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError>
     let target_library_id = match object.get("target_library_id") {
         None => None,
         Some(value) => {
-            let text = params::require_string(value, "target_library_id", false)?;
+            let text = crate::process::params::require_string(value, "target_library_id", false)?;
             Some(validate_id(text, "target_library_id")?)
         }
     };
     let target_placement = match object.get("target_placement") {
         None => None,
-        Some(raw) => Some(placement::parse_placement_value(raw)?),
+        Some(raw) => Some(crate::assets::placement::parse_placement_value(raw)?),
     };
-    let _: TransferPreflightParams = params::deserialize(values)?;
+    let _: TransferPreflightParams = crate::process::params::deserialize(values)?;
 
     let conn = state.db.lock();
     let asset = assets::load_asset(&conn, &asset_id)?;
@@ -150,9 +147,12 @@ fn preflight_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError>
         .as_ref()
         .map(|placement| placement.path.clone())
         .or_else(|| asset.as_ref().map(|row| row.placement_path.clone()))
-        .unwrap_or_else(|| placement::ROOT_PLACEMENT.to_string());
-    placement::validate_placement_path(&effective_placement_path, "target_placement.path")?;
-    let owner = placement::find_active_placement_owner(
+        .unwrap_or_else(|| crate::assets::placement::ROOT_PLACEMENT.to_string());
+    crate::assets::placement::validate_placement_path(
+        &effective_placement_path,
+        "target_placement.path",
+    )?;
+    let owner = crate::assets::placement::find_active_placement_owner(
         &conn,
         &effective_placement_path,
         asset.as_ref().map(|row| row.asset_id.as_str()),
@@ -220,5 +220,6 @@ fn preflight_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError>
         existing_export_receipt: existing_export_receipt.as_ref().map(ReceiptRow::view),
         existing_import_receipt: existing_import_receipt.as_ref().map(ReceiptRow::view),
     };
-    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&result)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }

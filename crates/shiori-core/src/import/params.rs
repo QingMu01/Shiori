@@ -10,10 +10,7 @@ use shiori_api::{
 };
 
 use super::runner::conflict_source_changed_with_role;
-use crate::blob;
-use crate::media;
-use crate::state::CoreState;
-use crate::upload;
+use crate::process::state::CoreState;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,7 +49,7 @@ pub(super) struct RawManifestItem {
 #[derive(Debug, Clone)]
 pub(crate) struct SourceContext {
     root_path: String,
-    upload: Option<upload::ResolvedUpload>,
+    upload: Option<crate::import::upload::ResolvedUpload>,
 }
 
 impl SourceContext {
@@ -63,7 +60,7 @@ impl SourceContext {
         }
     }
 
-    pub fn upload(resolved: upload::ResolvedUpload) -> Self {
+    pub fn upload(resolved: crate::import::upload::ResolvedUpload) -> Self {
         Self {
             root_path: String::new(),
             upload: Some(resolved),
@@ -92,11 +89,11 @@ impl SourceContext {
 
     pub fn resolve(&self, state: &CoreState, source: &str) -> Result<PathBuf, ApiError> {
         if let Some(upload) = &self.upload {
-            upload::validate_source_relative_path(source)?;
+            crate::import::upload::validate_source_relative_path(source)?;
             if !upload.files.iter().any(|file| file.path == source) {
                 return Err(not_found());
             }
-            upload::resolve_upload_source_path(&upload.base_dir, source)
+            crate::import::upload::resolve_upload_source_path(&upload.base_dir, source)
         } else {
             resolve_import_source_for_import(state, Path::new(&self.root_path), source)
         }
@@ -137,7 +134,7 @@ impl SourceContext {
         let Some((expected_sha, expected_size)) = self.expected_upload_file(source) else {
             return Ok(());
         };
-        match media::file_sha256(path) {
+        match crate::preview::media::file_sha256(path) {
             Ok((sha256, size_bytes)) if sha256 == expected_sha && size_bytes == expected_size => {
                 Ok(())
             }
@@ -202,7 +199,12 @@ pub(crate) fn resolve_import_source_for_import(
             return Err(outside_root());
         }
     }
-    match blob::resolve_import_source(root_path, source, state.library.root(), &state.runtime_dir) {
+    match crate::storage::blob::resolve_import_source(
+        root_path,
+        source,
+        state.library.root(),
+        &state.runtime_dir,
+    ) {
         Ok(path) => Ok(path),
         Err(error)
             if error.code == ErrorCode::InvalidRequest

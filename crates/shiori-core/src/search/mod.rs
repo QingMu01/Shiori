@@ -10,7 +10,11 @@
 //! The pipeline stages live in sibling files: `snapshot` (loading), `scope`
 //! (access rules), `filter_*`, `lexical`, `query_parser` / `understand`,
 //! `pipeline` (fusion and ranking), `cards` (result shaping) and `facets`.
-//! This file holds the entry points, shared ranking constants and cursors.
+//! `similar` is the reference-frame similarity search (`assets.find_similar`);
+//! `search_service` (shared with the `shiori-search` binary) and
+//! `search_service_core` are the independent read-only search service and its
+//! Core-side client. This file holds the entry points, shared ranking constants
+//! and cursors.
 
 mod cards;
 mod compare;
@@ -27,6 +31,9 @@ mod query_parser;
 mod request;
 mod scope;
 mod scoring;
+pub mod search_service;
+pub mod search_service_core;
+pub mod similar;
 mod snapshot;
 mod understand;
 
@@ -35,7 +42,7 @@ use shiori_api::{ApiError, ErrorCode};
 
 use self::facets::facets_inner;
 use self::pipeline::search_inner;
-use crate::state::CoreState;
+use crate::process::state::CoreState;
 
 pub(crate) use self::cards::{
     apply_search_previews, build_asset_card, build_frame_card, push_unique,
@@ -89,13 +96,13 @@ pub(super) fn invalid(message: impl Into<String>, field: &str, reason: &str) -> 
 // assets.search
 // ---------------------------------------------------------------------------
 pub fn search(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
-    search_for_session(state, values, &crate::dispatch::AuthContext::Admin)
+    search_for_session(state, values, &crate::process::dispatch::AuthContext::Admin)
 }
 
 pub(crate) fn search_for_session(
     state: &CoreState,
     values: &Value,
-    auth: &crate::dispatch::AuthContext,
+    auth: &crate::process::dispatch::AuthContext,
 ) -> (Result<Value, ApiError>, bool) {
     (search_inner(state, values, auth), false)
 }
@@ -104,7 +111,7 @@ pub(crate) fn search_for_session(
 // facets.list
 // ---------------------------------------------------------------------------
 pub fn facets(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
-    match facets_inner(state, values, &crate::dispatch::AuthContext::Admin) {
+    match facets_inner(state, values, &crate::process::dispatch::AuthContext::Admin) {
         Ok(value) => (Ok(value), false),
         Err(error) => (Err(error), false),
     }
@@ -112,7 +119,7 @@ pub fn facets(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bo
 
 pub(crate) fn facets_for_auth(
     state: &CoreState,
-    auth: &crate::dispatch::AuthContext,
+    auth: &crate::process::dispatch::AuthContext,
     values: &Value,
 ) -> (Result<Value, ApiError>, bool) {
     match facets_inner(state, values, auth) {

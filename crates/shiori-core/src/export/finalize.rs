@@ -14,13 +14,9 @@ use super::deliveries::DeliveryRow;
 use super::job_items::{DeliveryItemRow, load_delivery_items};
 use super::staging::{cleanup_working_dirs, derived_export_job_dir};
 use super::verify::verify_published_target;
-use crate::db;
-use crate::fault;
-use crate::jobs::{self, ClaimedJob};
-use crate::sessions;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::now_rfc3339;
+use crate::jobs::ClaimedJob;
+use crate::process::state::CoreState;
+use crate::storage::time::now_rfc3339;
 
 pub(super) fn results_from_delivery_rows(
     rows: &[DeliveryItemRow],
@@ -90,7 +86,7 @@ fn load_worker_owner(
     if delivery.owner_kind == "session"
         && let Some(session_id) = &delivery.owner_session_id
     {
-        if let Some(row) = sessions::find_session_by_id(conn, session_id)? {
+        if let Some(row) = crate::process::sessions::find_session_by_id(conn, session_id)? {
             let principal_kind = match row.principal.kind {
                 shiori_api::PrincipalKind::Ai => "ai",
                 shiori_api::PrincipalKind::Human => "human",
@@ -111,7 +107,7 @@ fn load_worker_owner(
     }
     Ok(WorkerAuditOwner {
         principal_kind: Some("human".to_string()),
-        principal_id: Some(sessions::ADMIN_PRINCIPAL_ID.to_string()),
+        principal_id: Some(crate::process::sessions::ADMIN_PRINCIPAL_ID.to_string()),
         session_id: None,
         adapter: Some("admin".to_string()),
     })
@@ -127,8 +123,8 @@ fn worker_audit_record<'a>(
     result: &'a str,
     error_code: Option<&'a str>,
     detail: Value,
-) -> store::AuditRecord<'a> {
-    store::AuditRecord {
+) -> crate::storage::store::AuditRecord<'a> {
+    crate::storage::store::AuditRecord {
         at,
         principal_kind: owner.principal_kind.as_deref(),
         principal_id: owner.principal_id.as_deref(),
@@ -152,9 +148,9 @@ fn mark_job_items_results(
 ) -> Result<(), ApiError> {
     for result in results {
         let value = serde_json::to_value(result)
-            .map_err(|error| db::internal_error("job item result encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("job item result encode", error))?;
         if result.ok {
-            jobs::mark_item_succeeded(
+            crate::jobs::mark_item_succeeded(
                 conn,
                 job_id,
                 result.index,
@@ -163,10 +159,10 @@ fn mark_job_items_results(
                 now_text,
             )?;
         } else {
-            jobs::mark_item_failed(conn, job_id, result.index, &value, now_text)?;
+            crate::jobs::mark_item_failed(conn, job_id, result.index, &value, now_text)?;
         }
     }
-    let pending = jobs::pending_job_items(conn, job_id)?;
+    let pending = crate::jobs::pending_job_items(conn, job_id)?;
     if !pending.is_empty() {
         let fallback_value = serde_json::to_value(ApiError::new(
             ErrorCode::JobFailed,
@@ -174,7 +170,7 @@ fn mark_job_items_results(
         ))
         .unwrap_or_else(|_| json!({ "code": "job_failed" }));
         for (index, _, _) in pending {
-            jobs::mark_item_failed(conn, job_id, index, &fallback_value, now_text)?;
+            crate::jobs::mark_item_failed(conn, job_id, index, &fallback_value, now_text)?;
         }
     }
     Ok(())
@@ -189,7 +185,7 @@ pub(super) fn save_manifest_window(
     results: &[ExportJobItemResult],
     now_text: &str,
 ) -> Result<(), ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "export manifest window update",
         conn.execute(
             "UPDATE export_deliveries
@@ -211,11 +207,11 @@ pub(super) fn save_manifest_window(
         let error_json = match &result.error {
             Some(error) => Some(
                 serde_json::to_string(error)
-                    .map_err(|err| db::internal_error("item error encode", err))?,
+                    .map_err(|err| crate::storage::db::internal_error("item error encode", err))?,
             ),
             None => None,
         };
-        db::map_db(
+        crate::storage::db::map_db(
             "export delivery item window update",
             conn.execute(
                 "UPDATE export_delivery_items
@@ -255,14 +251,14 @@ fn finalize_export_cancelled(
         aborted: true,
     };
     let result_value = serde_json::to_value(JobResult::ExportAssets(result))
-        .map_err(|error| db::internal_error("job result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("job result encode", error))?;
     let error_json = serde_json::to_string(cancel_error)
-        .map_err(|error| db::internal_error("job error encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("job error encode", error))?;
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     let owner = load_worker_owner(&tx, delivery)?;
-    db::map_db(
+    crate::storage::db::map_db(
         "export delivery cancel update",
         tx.execute(
             "UPDATE export_deliveries
@@ -274,7 +270,7 @@ fn finalize_export_cancelled(
             params![now_text, error_json, delivery.delivery_id],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "export delivery items cancel reset",
         tx.execute(
             "UPDATE export_delivery_items
@@ -285,7 +281,7 @@ fn finalize_export_cancelled(
     )?;
     mark_job_items_results(&tx, &job.job_id, &results, cancel_error, &now_text)?;
     let resource = format!("delivery:{}", delivery.delivery_id);
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &worker_audit_record(
             &owner,
@@ -303,8 +299,8 @@ fn finalize_export_cancelled(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    store::insert_event(
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+    crate::storage::store::insert_event(
         &tx,
         "export.failed",
         &now_text,
@@ -316,14 +312,14 @@ fn finalize_export_cancelled(
             "actor": owner.event_actor(),
         }),
     )
-    .map_err(|error| db::internal_error("event insert", error))?;
-    jobs::mark_job_cancelled(&tx, &job.job_id, Some(&result_value), &now_text)?;
-    db::map_db("transaction commit", tx.commit())?;
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
+    crate::jobs::mark_job_cancelled(&tx, &job.job_id, Some(&result_value), &now_text)?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     Ok(())
 }
 
 pub(super) fn export_cancel_requested(state: &CoreState, job_id: &str) -> bool {
-    jobs::is_cancel_requested(state, job_id)
+    crate::jobs::is_cancel_requested(state, job_id)
 }
 
 pub(super) fn finalize_export_cancellation(
@@ -332,7 +328,7 @@ pub(super) fn finalize_export_cancellation(
     delivery: &DeliveryRow,
     rows: &[DeliveryItemRow],
 ) -> Result<(), ApiError> {
-    let cancel_error = jobs::job_failed_error(&job.job_id, "job_cancelled");
+    let cancel_error = crate::jobs::job_failed_error(&job.job_id, "job_cancelled");
     let results = results_from_delivery_rows(rows, &cancel_error);
     cleanup_working_dirs(state, &job.job_id, delivery);
     finalize_export_cancelled(state, job, delivery, results, &cancel_error)
@@ -346,7 +342,7 @@ pub(super) fn finalize_export_failure(
     results: Vec<ExportJobItemResult>,
     fallback_error: &ApiError,
 ) -> Result<(), ApiError> {
-    let job_error = jobs::job_failed_error(&job.job_id, reason);
+    let job_error = crate::jobs::job_failed_error(&job.job_id, reason);
     let success_count = results.iter().filter(|item| item.ok).count() as u32;
     let failure_count = results.iter().filter(|item| !item.ok).count() as u32;
     let result = ExportJobResult {
@@ -360,14 +356,14 @@ pub(super) fn finalize_export_failure(
         aborted: true,
     };
     let result_value = serde_json::to_value(JobResult::ExportAssets(result))
-        .map_err(|error| db::internal_error("job result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("job result encode", error))?;
     let error_json = serde_json::to_string(&job_error)
-        .map_err(|error| db::internal_error("job error encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("job error encode", error))?;
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     let owner = load_worker_owner(&tx, delivery)?;
-    db::map_db(
+    crate::storage::db::map_db(
         "export delivery failure update",
         tx.execute(
             "UPDATE export_deliveries
@@ -379,7 +375,7 @@ pub(super) fn finalize_export_failure(
             params![now_text, error_json, delivery.delivery_id],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "export delivery items failure reset",
         tx.execute(
             "UPDATE export_delivery_items
@@ -392,11 +388,11 @@ pub(super) fn finalize_export_failure(
         let item_error_json = match &result.error {
             Some(error) => Some(
                 serde_json::to_string(error)
-                    .map_err(|err| db::internal_error("item error encode", err))?,
+                    .map_err(|err| crate::storage::db::internal_error("item error encode", err))?,
             ),
             None => None,
         };
-        db::map_db(
+        crate::storage::db::map_db(
             "export delivery item failure update",
             tx.execute(
                 "UPDATE export_delivery_items
@@ -423,7 +419,7 @@ pub(super) fn finalize_export_failure(
     }
     mark_job_items_results(&tx, &job.job_id, &results, fallback_error, &now_text)?;
     let resource = format!("delivery:{}", delivery.delivery_id);
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &worker_audit_record(
             &owner,
@@ -441,8 +437,8 @@ pub(super) fn finalize_export_failure(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    store::insert_event(
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+    crate::storage::store::insert_event(
         &tx,
         "export.failed",
         &now_text,
@@ -454,16 +450,16 @@ pub(super) fn finalize_export_failure(
             "actor": owner.event_actor(),
         }),
     )
-    .map_err(|error| db::internal_error("event insert", error))?;
-    jobs::finish_job(
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
+    crate::jobs::finish_job(
         &tx,
         &job.job_id,
         Some(&result_value),
         Some(&job_error),
         &now_text,
     )?;
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     Ok(())
 }
 
@@ -502,12 +498,12 @@ pub(super) fn finalize_export_delivered(
         aborted: false,
     };
     let result_value = serde_json::to_value(JobResult::ExportAssets(result))
-        .map_err(|error| db::internal_error("job result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("job result encode", error))?;
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     let owner = load_worker_owner(&tx, delivery)?;
-    db::map_db(
+    crate::storage::db::map_db(
         "export delivery delivered update",
         tx.execute(
             "UPDATE export_deliveries
@@ -532,11 +528,11 @@ pub(super) fn finalize_export_delivered(
         let error_json = match &result.error {
             Some(error) => Some(
                 serde_json::to_string(error)
-                    .map_err(|err| db::internal_error("item error encode", err))?,
+                    .map_err(|err| crate::storage::db::internal_error("item error encode", err))?,
             ),
             None => None,
         };
-        db::map_db(
+        crate::storage::db::map_db(
             "export delivery item delivered update",
             tx.execute(
                 "UPDATE export_delivery_items
@@ -556,7 +552,7 @@ pub(super) fn finalize_export_delivered(
     let fallback = ApiError::new(ErrorCode::Internal, "delivery item result missing");
     mark_job_items_results(&tx, &job.job_id, results, &fallback, &now_text)?;
     let resource = format!("delivery:{}", delivery.delivery_id);
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &worker_audit_record(
             &owner,
@@ -577,8 +573,8 @@ pub(super) fn finalize_export_delivered(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    store::insert_event(
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+    crate::storage::store::insert_event(
         &tx,
         "export.delivered",
         &now_text,
@@ -594,10 +590,10 @@ pub(super) fn finalize_export_delivered(
             "actor": owner.event_actor(),
         }),
     )
-    .map_err(|error| db::internal_error("event insert", error))?;
-    jobs::finish_job(&tx, &job.job_id, Some(&result_value), None, &now_text)?;
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
+    crate::jobs::finish_job(&tx, &job.job_id, Some(&result_value), None, &now_text)?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     Ok(())
 }
 

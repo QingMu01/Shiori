@@ -4,8 +4,10 @@
 //! Import only accepts controlled upload sessions or whitelisted import roots.
 //! Planning validates every item and builds a draft with previews; commit turns
 //! the draft into an asynchronous job. Sibling files: `params` / `draft` /
-//! `preview` / `plan` (planning side), `commit` and `runner` (execution side).
-//! This file re-exports the entry points other modules call
+//! `preview` / `plan` (planning side), `commit` and `runner` (execution side),
+//! plus the two accepted sources: `upload` (controlled upload sessions) and
+//! `roots` (whitelisted import roots). This file re-exports the entry points
+//! other modules call
 //! (`crate::import::X`).
 
 mod commit;
@@ -13,7 +15,9 @@ mod draft;
 mod params;
 mod plan;
 mod preview;
+pub mod roots;
 mod runner;
+pub mod upload;
 
 pub(crate) use self::commit::commit;
 pub use self::draft::{DRAFT_RETENTION_SECONDS, remove_draft_preview_files};

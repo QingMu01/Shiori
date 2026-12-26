@@ -44,27 +44,24 @@ use super::{
 };
 use crate::access::AccessScope;
 use crate::analysis;
-use crate::auth::sha256_hex;
-use crate::db;
-use crate::derived::{self};
-use crate::search_service::{MAX_MATCHED_TERMS, MAX_SERVICE_TERMS};
-use crate::state::CoreState;
-use crate::store;
+use crate::process::auth::sha256_hex;
+use crate::process::state::CoreState;
+use crate::search::search_service::{MAX_MATCHED_TERMS, MAX_SERVICE_TERMS};
 
 pub(super) fn search_inner(
     state: &CoreState,
     values: &Value,
-    auth: &crate::dispatch::AuthContext,
+    auth: &crate::process::dispatch::AuthContext,
 ) -> Result<Value, ApiError> {
     let parsed = parse_search_params(values)?;
     let session_id = auth.session().map(|row| row.session_id.as_str());
     let keyset_mode = keyset_mode_requested(&parsed.query, &parsed.filters);
     let access_generation = {
         let conn = state.db.lock();
-        crate::dispatch::recheck_session(&conn, state.library_id(), session_id)?;
+        crate::process::dispatch::recheck_session(&conn, state.library_id(), session_id)?;
         let scope = AccessScope::load(&conn, auth)?;
         validate_search_filters_for_access(&conn, &scope, &parsed.filters)?;
-        store::access_generation(&conn)?
+        crate::storage::store::access_generation(&conn)?
     };
     crate::content::repair_missing_content_for_read(state)?;
     // Reject malformed or mismatched cursors before any paid provider calls.
@@ -88,7 +85,7 @@ pub(super) fn search_inner(
     for _ in 0..3 {
         let mut snapshot = {
             let conn = state.db.lock();
-            crate::dispatch::recheck_session(&conn, state.library_id(), session_id)?;
+            crate::process::dispatch::recheck_session(&conn, state.library_id(), session_id)?;
             let scope = AccessScope::load(&conn, auth)?;
             let mut snapshot = load_snapshot(&conn)?;
             apply_access_to_snapshot(&conn, &mut snapshot, &scope)?;
@@ -97,7 +94,7 @@ pub(super) fn search_inner(
         let result = search_snapshot(state, &parsed, &cursor, &mut snapshot, &mut calls);
         // Model calls and preview rendering run with the catalog unlocked.
         let conn = state.db.lock();
-        crate::dispatch::recheck_session(&conn, state.library_id(), session_id)?;
+        crate::process::dispatch::recheck_session(&conn, state.library_id(), session_id)?;
         if snapshot_state_matches(&conn, &snapshot, None)? {
             return result;
         }
@@ -185,15 +182,17 @@ pub(super) fn search_snapshot(
             snapshot.search_service.enabled && snapshot.search_service.endpoint.is_some();
         let mut use_service = service_enabled && !filtered.is_empty();
         let mut service_terms: Vec<String> = Vec::new();
-        let mut service_query_units: Option<Vec<crate::search_service::SearchServiceQueryUnit>> =
-            None;
+        let mut service_query_units: Option<
+            Vec<crate::search::search_service::SearchServiceQueryUnit>,
+        > = None;
         let mut service_local_units: Option<Vec<QueryUnit>> = None;
-        let mut service_fallback: Option<crate::search_service_core::FallbackReason> = None;
+        let mut service_fallback: Option<crate::search::search_service_core::FallbackReason> = None;
         if use_service {
             let units = build_query_units(Some(query_phrase), &understanding.terms, &aliases);
             if units.len() > MAX_SERVICE_TERMS {
                 use_service = false;
-                service_fallback = Some(crate::search_service_core::FallbackReason::ProtocolError);
+                service_fallback =
+                    Some(crate::search::search_service_core::FallbackReason::ProtocolError);
             } else if units.is_empty() {
                 use_service = false;
             } else {
@@ -201,10 +200,12 @@ pub(super) fn search_snapshot(
                 service_query_units = Some(
                     units
                         .iter()
-                        .map(|unit| crate::search_service::SearchServiceQueryUnit {
-                            term: unit.needle.clone(),
-                            factor: unit.factor,
-                        })
+                        .map(
+                            |unit| crate::search::search_service::SearchServiceQueryUnit {
+                                term: unit.needle.clone(),
+                                factor: unit.factor,
+                            },
+                        )
                         .collect(),
                 );
                 service_local_units = Some(units);
@@ -229,7 +230,7 @@ pub(super) fn search_snapshot(
                 .iter()
                 .map(|filter| {
                     let candidate = &snapshot.candidates[filter.candidate_index];
-                    crate::search_service::SearchServiceCandidateRef {
+                    crate::search::search_service::SearchServiceCandidateRef {
                         asset_id: candidate.asset_id.clone(),
                         version_id: candidate.version.version_id.clone(),
                         fields_mask: service_candidate_fields_mask(candidate),
@@ -238,12 +239,13 @@ pub(super) fn search_snapshot(
                 .collect();
             let service_literal_filename = literal_filename
                 .filter(|name| {
-                    name.chars().count() <= crate::search_service::MAX_LITERAL_FILENAME_CHARS
+                    name.chars().count()
+                        <= crate::search::search_service::MAX_LITERAL_FILENAME_CHARS
                         && !name.chars().any(char::is_control)
                 })
                 .map(str::to_string);
-            let limit = crate::search_service::MAX_SERVICE_LIMIT;
-            match crate::search_service_core::query_with_sync(
+            let limit = crate::search::search_service::MAX_SERVICE_LIMIT;
+            match crate::search::search_service_core::query_with_sync(
                 state,
                 &snapshot.search_service,
                 snapshot.index_generation,
@@ -256,14 +258,16 @@ pub(super) fn search_snapshot(
                 Ok(used) => {
                     let mut review_ok = true;
                     let mut review_reason =
-                        crate::search_service_core::FallbackReason::ReviewMismatch;
+                        crate::search::search_service_core::FallbackReason::ReviewMismatch;
                     let mut verified: Vec<(usize, LexicalHit, Vec<String>)> = Vec::new();
                     if used.response.truncated {
                         review_ok = false;
-                        review_reason = crate::search_service_core::FallbackReason::Truncated;
+                        review_reason =
+                            crate::search::search_service_core::FallbackReason::Truncated;
                     } else if used.response.total_matched != used.response.results.len() as u64 {
                         review_ok = false;
-                        review_reason = crate::search_service_core::FallbackReason::InvalidResponse;
+                        review_reason =
+                            crate::search::search_service_core::FallbackReason::InvalidResponse;
                     } else {
                         let local_units = service_local_units.as_deref().unwrap_or(&[]);
                         let mut seen = HashSet::new();
@@ -1309,7 +1313,7 @@ pub(super) fn search_snapshot(
                 let frame_key = hit.frame.search_key();
                 prefix.push((version.version_id.clone(), Some(frame_key)));
             }
-            sha256_hex(store::canonical_json(&json!(prefix)))
+            sha256_hex(crate::storage::store::canonical_json(&json!(prefix)))
         };
         let start = offset as usize;
         if let Some(expected) = &cursor.prefix
@@ -1431,10 +1435,13 @@ pub(super) fn search_snapshot(
 
     {
         let conn = state.db.lock();
-        let paused_now = derived::derived_paused_conn(&conn)?;
+        let paused_now = crate::jobs::derived::derived_paused_conn(&conn)?;
         for work in &mut cards {
             let candidate = &snapshot.candidates[work.candidate_index];
-            let previews = derived::preview_processing_state(&conn, &candidate.version.version_id)?;
+            let previews = crate::jobs::derived::preview_processing_state(
+                &conn,
+                &candidate.version.version_id,
+            )?;
             work.card.processing = ProcessingStatus {
                 previews,
                 search_index: candidate.search_index_state,
@@ -1510,5 +1517,6 @@ pub(super) fn search_snapshot(
         truncation_reasons,
         suggestions,
     };
-    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&result)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }

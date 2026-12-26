@@ -12,13 +12,9 @@ use shiori_api::{
 use super::providers::{load_settings, validate_provider_id};
 use super::scheduler::reschedule_queued_units_tx;
 use super::{invalid, mark_analysis_dirty};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // Timezone and local time helpers
@@ -278,7 +274,7 @@ fn default_policy_rows() -> Vec<PolicyRow> {
 
 pub(crate) fn load_policy(conn: &Connection, task_kind: TaskKind) -> Result<PolicyRow, ApiError> {
     type PolicyDbRow = (i64, String, Option<String>, Option<String>, i64);
-    let row: Option<PolicyDbRow> = db::map_db(
+    let row: Option<PolicyDbRow> = crate::storage::db::map_db(
         "analysis policy lookup",
         conn.query_row(
             "SELECT enabled, trigger, windows_json, provider_id, outbound_authorized
@@ -304,13 +300,13 @@ pub(crate) fn load_policy(conn: &Connection, task_kind: TaskKind) -> Result<Poli
     };
     let trigger = parse_trigger(&trigger_text)
         .ok_or_else(|| ApiError::new(ErrorCode::Internal, "invalid policy trigger"))?;
-    let windows = match windows_json {
-        Some(text) => Some(
-            serde_json::from_str::<Vec<AnalysisWindow>>(&text)
-                .map_err(|error| db::internal_error("policy windows decode", error))?,
-        ),
-        None => None,
-    };
+    let windows =
+        match windows_json {
+            Some(text) => Some(serde_json::from_str::<Vec<AnalysisWindow>>(&text).map_err(
+                |error| crate::storage::db::internal_error("policy windows decode", error),
+            )?),
+            None => None,
+        };
     Ok(PolicyRow {
         task_kind,
         enabled: enabled != 0,
@@ -331,8 +327,8 @@ pub(crate) fn load_all_policies(conn: &Connection) -> Result<Vec<PolicyRow>, Api
 
 pub(crate) fn policy_get(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(values, &["task_kind"], "policy get params")?;
-        let parsed: GetAnalysisPolicyParams = params::deserialize(values)?;
+        crate::process::params::check_known_keys(values, &["task_kind"], "policy get params")?;
+        let parsed: GetAnalysisPolicyParams = crate::process::params::deserialize(values)?;
         if !is_configurable_task(parsed.task_kind) {
             return Err(invalid(
                 "task_kind",
@@ -343,22 +339,22 @@ pub(crate) fn policy_get(state: &CoreState, values: &Value) -> (Result<Value, Ap
         let conn = state.db.lock();
         let policy = load_policy(&conn, parsed.task_kind)?;
         serde_json::to_value(policy.to_api())
-            .map_err(|error| db::internal_error("result encode", error))
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }
 
 pub(crate) fn policy_list(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(values, &[], "policy list params")?;
-        let _: shiori_api::EmptyParams = params::deserialize(values)?;
+        crate::process::params::check_known_keys(values, &[], "policy list params")?;
+        let _: shiori_api::EmptyParams = crate::process::params::deserialize(values)?;
         let conn = state.db.lock();
         let policies: Vec<AnalysisPolicy> = load_all_policies(&conn)?
             .iter()
             .map(PolicyRow::to_api)
             .collect();
         serde_json::to_value(AnalysisPolicyListResult { policies })
-            .map_err(|error| db::internal_error("result encode", error))
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }
@@ -384,7 +380,7 @@ fn policy_set_inner(
     request_id: &str,
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "admin.analysis.policy.set";
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &[
             "task_kind",
@@ -396,7 +392,7 @@ fn policy_set_inner(
         ],
         "policy set params",
     )?;
-    let parsed: AnalysisPolicy = params::deserialize(values)?;
+    let parsed: AnalysisPolicy = crate::process::params::deserialize(values)?;
     if !is_configurable_task(parsed.task_kind) {
         return Err(invalid(
             "task_kind",
@@ -428,23 +424,24 @@ fn policy_set_inner(
     let windows_json = match &parsed.windows {
         Some(windows) if parsed.trigger == AnalysisTrigger::Scheduled => Some(
             serde_json::to_string(windows)
-                .map_err(|error| db::internal_error("windows encode", error))?,
+                .map_err(|error| crate::storage::db::internal_error("windows encode", error))?,
         ),
         _ => None,
     };
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis policy upsert",
         tx.execute(
             "INSERT INTO analysis_policies(
@@ -479,7 +476,7 @@ fn policy_set_inner(
     let (_, local_minutes) = local_date_and_minutes(now, offset);
     reschedule_queued_units_tx(&tx, &stored, local_minutes, &now_text)?;
     let resource = format!("policy:{}", parsed.task_kind.as_str());
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -498,13 +495,13 @@ fn policy_set_inner(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    store::set_setting(&tx, "search_documents_reconcile", "true")?;
-    store::bump_index_generation(&tx)?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+    crate::storage::store::set_setting(&tx, "search_documents_reconcile", "true")?;
+    crate::storage::store::bump_index_generation(&tx)?;
     let value = serde_json::to_value(stored.to_api())
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -515,10 +512,10 @@ fn policy_set_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     mark_analysis_dirty();
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }

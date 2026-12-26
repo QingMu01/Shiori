@@ -18,21 +18,11 @@ use shiori_api::{
 #[cfg(debug_assertions)]
 use crate::assets;
 #[cfg(debug_assertions)]
-use crate::blob;
-#[cfg(debug_assertions)]
-use crate::db;
-#[cfg(debug_assertions)]
-use crate::frames;
-#[cfg(debug_assertions)]
 use crate::library::Library;
-#[cfg(debug_assertions)]
-use crate::metadata;
 #[cfg(debug_assertions)]
 use crate::samples::{self, SampleCode};
 #[cfg(debug_assertions)]
-use crate::store;
-#[cfg(debug_assertions)]
-use crate::time::now_rfc3339;
+use crate::storage::time::now_rfc3339;
 
 /// Historical schema versions used by the phase 7 upgrade fixtures.
 pub const HISTORICAL_MVP_SCHEMA_VERSION: u32 = 4;
@@ -103,12 +93,12 @@ pub fn seed_imported_asset(
                 format!("failed to open library for fixture: {error}"),
             )
         })?;
-        let staged = blob::stage_source_file(
+        let staged = crate::storage::blob::stage_source_file(
             library.root(),
             spec.source_path,
             spec.source_name.to_string(),
         )?;
-        let normalized = frames::normalize_frame_structure(
+        let normalized = crate::assets::frames::normalize_frame_structure(
             spec.frame_structure,
             staged.decoded.width,
             staged.decoded.height,
@@ -150,7 +140,7 @@ pub fn seed_imported_asset(
         }];
         {
             let mut conn = database.lock();
-            let tx = db::map_db("fixture transaction begin", conn.transaction())?;
+            let tx = crate::storage::db::map_db("fixture transaction begin", conn.transaction())?;
             assets::insert_initial_asset(
                 &tx,
                 &asset_id,
@@ -170,7 +160,7 @@ pub fn seed_imported_asset(
                 None,
             )?;
             let resource = format!("asset:{asset_id}");
-            let record = store::AuditRecord {
+            let record = crate::storage::store::AuditRecord {
                 at: &now_text,
                 principal_kind: Some("human"),
                 principal_id: Some("local-admin"),
@@ -186,9 +176,9 @@ pub fn seed_imported_asset(
                     "version_id": version_id,
                 }),
             };
-            store::insert_audit(&tx, &record)
-                .map_err(|error| db::internal_error("audit insert", error))?;
-            db::map_db("fixture transaction commit", tx.commit())?;
+            crate::storage::store::insert_audit(&tx, &record)
+                .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+            crate::storage::db::map_db("fixture transaction commit", tx.commit())?;
         }
         drop(placed);
         Ok(SeedAssetResult {
@@ -224,8 +214,8 @@ pub fn seed_import_root(
         let root_id = uuid::Uuid::new_v4().to_string();
         let now_text = now_rfc3339();
         let mut conn = database.lock();
-        let tx = db::map_db("fixture transaction begin", conn.transaction())?;
-        db::map_db(
+        let tx = crate::storage::db::map_db("fixture transaction begin", conn.transaction())?;
+        crate::storage::db::map_db(
             "fixture import root insert",
             tx.execute(
                 "INSERT INTO import_roots(root_id, path, label, added_at) VALUES (?1, ?2, ?3, ?4)",
@@ -237,7 +227,7 @@ pub fn seed_import_root(
                 ],
             ),
         )?;
-        db::map_db("fixture transaction commit", tx.commit())?;
+        crate::storage::db::map_db("fixture transaction commit", tx.commit())?;
         Ok(root_id)
     }
 }
@@ -260,8 +250,8 @@ pub fn asset_class_str(class: AssetClass) -> &'static str {
 #[doc(hidden)]
 pub fn register_test_lossless_crop_processor() {
     #[cfg(debug_assertions)]
-    crate::processor::register_processor(std::sync::Arc::new(
-        crate::processor::LosslessCropPreviewProcessor,
+    crate::preview::processor::register_processor(std::sync::Arc::new(
+        crate::preview::processor::LosslessCropPreviewProcessor,
     ));
 }
 
@@ -270,7 +260,7 @@ pub fn register_test_lossless_crop_processor() {
 #[doc(hidden)]
 pub fn select_preview_processor_for_tests(selection: Option<&str>) {
     #[cfg(debug_assertions)]
-    crate::processor::set_selected_processor_for_tests(selection);
+    crate::preview::processor::set_selected_processor_for_tests(selection);
     #[cfg(not(debug_assertions))]
     let _ = selection;
 }
@@ -360,8 +350,8 @@ fn seed_historical_asset(
         .filter(|pixel| pixel[3] == 0)
         .count() as u64;
     let total_pixels = u64::from(width) * u64::from(height);
-    let sha256 = crate::auth::sha256_hex(&png);
-    let blob_path = blob::blob_path(library_dir, &sha256);
+    let sha256 = crate::process::auth::sha256_hex(&png);
+    let blob_path = crate::storage::blob::blob_path(library_dir, &sha256);
     if let Some(parent) = blob_path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
             ApiError::new(
@@ -388,15 +378,17 @@ fn seed_historical_asset(
         is_fully_opaque: transparent_pixels == 0,
     };
     let facts_json = serde_json::to_string(&facts)
-        .map_err(|error| db::internal_error("historical facts encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical facts encode", error))?;
     let spec = samples::sample_frame_structure(code);
-    let normalized = frames::normalize_frame_structure(&spec, width, height)?;
-    let frame_map_json = serde_json::to_string(&normalized.frame_map)
-        .map_err(|error| db::internal_error("historical frame map encode", error))?;
-    let sequences_json = serde_json::to_string(&normalized.sequences)
-        .map_err(|error| db::internal_error("historical sequences encode", error))?;
+    let normalized = crate::assets::frames::normalize_frame_structure(&spec, width, height)?;
+    let frame_map_json = serde_json::to_string(&normalized.frame_map).map_err(|error| {
+        crate::storage::db::internal_error("historical frame map encode", error)
+    })?;
+    let sequences_json = serde_json::to_string(&normalized.sequences).map_err(|error| {
+        crate::storage::db::internal_error("historical sequences encode", error)
+    })?;
     let summary_json = serde_json::to_string(&normalized.summary)
-        .map_err(|error| db::internal_error("historical summary encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical summary encode", error))?;
     let metadata = historical_metadata(code);
     let created_by = ActorRef {
         kind: ActorKind::Human,
@@ -404,7 +396,7 @@ fn seed_historical_asset(
         session_id: None,
     };
     let created_by_json = serde_json::to_string(&created_by)
-        .map_err(|error| db::internal_error("historical actor encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical actor encode", error))?;
     let source = FieldSource {
         kind: FieldSourceKind::Import,
         principal_id: None,
@@ -419,13 +411,13 @@ fn seed_historical_asset(
         promotion_batch: None,
     };
     let source_json = serde_json::to_string(&source)
-        .map_err(|error| db::internal_error("historical source encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical source encode", error))?;
     let scenes_a_json = serde_json::to_string(&metadata.applicable_scenes)
-        .map_err(|error| db::internal_error("historical scenes encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical scenes encode", error))?;
     let scenes_b_json = serde_json::to_string(&metadata.avoid_scenes)
-        .map_err(|error| db::internal_error("historical scenes encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical scenes encode", error))?;
     let tags_json = serde_json::to_string(&metadata.tags)
-        .map_err(|error| db::internal_error("historical tags encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical tags encode", error))?;
     let class_text = assets::asset_class_as_str(normalized.asset_class);
     if schema_version >= 12 {
         conn.execute(
@@ -455,7 +447,7 @@ fn seed_historical_asset(
                 created_by_json,
             ],
         )
-        .map_err(|error| db::internal_error("historical asset insert", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical asset insert", error))?;
     } else {
         conn.execute(
             "INSERT INTO assets(
@@ -484,7 +476,7 @@ fn seed_historical_asset(
                 created_by_json,
             ],
         )
-        .map_err(|error| db::internal_error("historical asset insert", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical asset insert", error))?;
     }
     conn.execute(
         "INSERT INTO asset_versions(
@@ -504,7 +496,7 @@ fn seed_historical_asset(
             summary_json,
         ],
     )
-    .map_err(|error| db::internal_error("historical version insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("historical version insert", error))?;
     if schema_version >= 7 {
         conn.execute(
             "INSERT INTO version_file_refs(
@@ -532,33 +524,35 @@ fn seed_historical_asset(
             ],
         )
     }
-    .map_err(|error| db::internal_error("historical file ref insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("historical file ref insert", error))?;
     conn.execute(
         "INSERT INTO blobs(sha256, size_bytes, created_at, verified_at)
          VALUES (?1, ?2, ?3, ?3)
          ON CONFLICT(sha256) DO NOTHING",
         rusqlite::params![sha256, png.len() as i64, created_at],
     )
-    .map_err(|error| db::internal_error("historical blob insert", error))?;
-    for field in metadata::METADATA_FIELD_ORDER {
-        if metadata::field_value_json(&metadata, field).is_some() {
+    .map_err(|error| crate::storage::db::internal_error("historical blob insert", error))?;
+    for field in crate::metadata::METADATA_FIELD_ORDER {
+        if crate::metadata::field_value_json(&metadata, field).is_some() {
             conn.execute(
                 "INSERT INTO metadata_field_sources(asset_id, field, source_json)
                  VALUES (?1, ?2, ?3)",
                 rusqlite::params![asset_id, field, source_json],
             )
-            .map_err(|error| db::internal_error("historical field source insert", error))?;
+            .map_err(|error| {
+                crate::storage::db::internal_error("historical field source insert", error)
+            })?;
         }
     }
-    let changes = metadata::initial_history_changes(&metadata);
+    let changes = crate::metadata::initial_history_changes(&metadata);
     let changes_json = serde_json::to_string(&changes)
-        .map_err(|error| db::internal_error("historical changes encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical changes encode", error))?;
     conn.execute(
         "INSERT INTO metadata_history(asset_id, revision, at, source_json, changes_json)
          VALUES (?1, 1, ?2, ?3, ?4)",
         rusqlite::params![asset_id, created_at, source_json, changes_json],
     )
-    .map_err(|error| db::internal_error("historical history insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("historical history insert", error))?;
     conn.execute(
         "INSERT INTO search_documents(
             asset_id, version_id, metadata_revision, filename, title, summary,
@@ -575,7 +569,9 @@ fn seed_historical_asset(
             created_at,
         ],
     )
-    .map_err(|error| db::internal_error("historical search document insert", error))?;
+    .map_err(|error| {
+        crate::storage::db::internal_error("historical search document insert", error)
+    })?;
     for kind in ["derived.version_stats", "derived.preview"] {
         let payload = serde_json::json!({
             "asset_id": asset_id,
@@ -586,7 +582,7 @@ fn seed_historical_asset(
             "INSERT INTO outbox(kind, payload_json, created_at) VALUES (?1, ?2, ?3)",
             rusqlite::params![kind, payload, created_at],
         )
-        .map_err(|error| db::internal_error("historical outbox insert", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical outbox insert", error))?;
     }
     Ok(HistoricalSeedAsset {
         code: code.as_str().to_string(),
@@ -668,7 +664,7 @@ fn seed_historical_job(
             created_at,
         ],
     )
-    .map_err(|error| db::internal_error("historical job insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("historical job insert", error))?;
     Ok(job_id)
 }
 
@@ -707,12 +703,12 @@ fn create_historical_library_impl(
         )
     })?;
     conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
-        .map_err(|error| db::internal_error("historical pragma", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical pragma", error))?;
     conn.pragma_update(None, "foreign_keys", "ON")
-        .map_err(|error| db::internal_error("historical pragma", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical pragma", error))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|error| db::internal_error("historical pragma", error))?;
-    db::apply_migrations_up_to(&mut conn, schema_version).map_err(|error| {
+        .map_err(|error| crate::storage::db::internal_error("historical pragma", error))?;
+    crate::storage::db::apply_migrations_up_to(&mut conn, schema_version).map_err(|error| {
         ApiError::new(
             ErrorCode::Internal,
             format!("failed to build historical schema v{schema_version}: {error}"),
@@ -746,7 +742,7 @@ fn create_historical_library_impl(
         "created_at": created_at,
     });
     let mut bytes = serde_json::to_vec_pretty(&meta)
-        .map_err(|error| db::internal_error("historical meta encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("historical meta encode", error))?;
     bytes.push(b'\n');
     std::fs::write(library_dir.join("library.json"), bytes).map_err(|error| {
         ApiError::new(

@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use shiori_core::error::{StartupError, StartupErrorKind};
+use shiori_core::process::error::{StartupError, StartupErrorKind};
 use shiori_core::{CoreOptions, run_daemon};
 
 const USAGE: &str = "usage: shiori-core --library <dir> --runtime-dir <dir> [--data-listen <ip:port>] [--admin-listen <ip:port>]\n\nRuns the Shiori Core daemon in the foreground.";

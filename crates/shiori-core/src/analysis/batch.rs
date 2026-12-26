@@ -23,15 +23,10 @@ use super::units::{
 };
 use super::{invalid, mark_analysis_dirty};
 use crate::assets::{self};
-use crate::db;
-use crate::derived;
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::jobs::{self, JobItemInput, NewJob};
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::jobs::{JobItemInput, NewJob};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // Batch preview / submit
@@ -40,7 +35,7 @@ pub(super) fn collection_active_asset_ids(
     conn: &Connection,
     collection_id: &str,
 ) -> Result<Vec<String>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "analysis collection scope prepare",
         conn.prepare(
             "SELECT m.asset_id FROM collection_members m
@@ -53,11 +48,11 @@ pub(super) fn collection_active_asset_ids(
     let ids = statement
         .query_map(params![collection_id], |row| row.get(0))
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    db::map_db("analysis collection scope query", ids)
+    crate::storage::db::map_db("analysis collection scope query", ids)
 }
 
 fn parse_batch_params(conn: &Connection, values: &Value) -> Result<AnalysisBatchParams, ApiError> {
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &[
             "task_kind",
@@ -70,7 +65,7 @@ fn parse_batch_params(conn: &Connection, values: &Value) -> Result<AnalysisBatch
     )?;
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     let selectors = ["asset_ids", "asset_class", "collection_id"]
         .iter()
         .filter(|key| object.contains_key(**key))
@@ -82,7 +77,7 @@ fn parse_batch_params(conn: &Connection, values: &Value) -> Result<AnalysisBatch
             "asset_ids, asset_class and collection_id are mutually exclusive",
         ));
     }
-    let mut parsed: AnalysisBatchParams = params::deserialize(values)?;
+    let mut parsed: AnalysisBatchParams = crate::process::params::deserialize(values)?;
     if let Some(class) = parsed.asset_class.take() {
         parsed.asset_ids = Some(active_asset_ids(conn, Some(class))?);
     }
@@ -103,7 +98,7 @@ pub(super) fn active_asset_ids(
     conn: &Connection,
     class: Option<shiori_api::AssetClass>,
 ) -> Result<Vec<String>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "analysis scope prepare",
         conn.prepare(
             "SELECT asset_id FROM assets
@@ -115,7 +110,7 @@ pub(super) fn active_asset_ids(
     let ids = statement
         .query_map([class.map(assets::asset_class_as_str)], |row| row.get(0))
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    db::map_db("analysis scope query", ids)
+    crate::storage::db::map_db("analysis scope query", ids)
 }
 
 pub(super) fn resolve_batch_scope(
@@ -346,7 +341,7 @@ pub(crate) fn batch_preview(state: &CoreState, values: &Value) -> (Result<Value,
     let result = (|| -> Result<Value, ApiError> {
         let conn = state.db.lock();
         let params_parsed = parse_batch_params(&conn, values)?;
-        let paused = derived::analysis_paused_conn(&conn)?;
+        let paused = crate::jobs::derived::analysis_paused_conn(&conn)?;
         let policy = load_policy(&conn, params_parsed.task_kind)?;
         let provider = resolve_effective_provider(&conn, params_parsed.task_kind)?;
         let local = effective_provider_locality(&conn, params_parsed.task_kind)?;
@@ -362,7 +357,8 @@ pub(crate) fn batch_preview(state: &CoreState, values: &Value) -> (Result<Value,
             wait_reason: selection.wait_reason,
             excluded: selection.excluded,
         };
-        serde_json::to_value(result).map_err(|error| db::internal_error("result encode", error))
+        serde_json::to_value(result)
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }
@@ -390,7 +386,7 @@ pub(super) fn job_covers_units(
     }
     // A running job can refer to an older version, text digest or model for the same asset.
     let mut missing: HashSet<_> = candidates.iter().map(|candidate| &candidate.spec).collect();
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "analysis job units prepare",
         conn.prepare(
             "SELECT u.asset_id, u.version_id, u.frame_key, u.input_digest,
@@ -399,7 +395,7 @@ pub(super) fn job_covers_units(
              WHERE i.job_id = ?1 AND u.task_kind = ?2",
         ),
     )?;
-    let rows = db::map_db(
+    let rows = crate::storage::db::map_db(
         "analysis job units",
         statement.query_map(params![job_id, task_kind.as_str()], |row| {
             Ok(UnitSpec {
@@ -416,7 +412,7 @@ pub(super) fn job_covers_units(
         }),
     )?;
     for row in rows {
-        missing.remove(&db::map_db("analysis job unit", row)?);
+        missing.remove(&crate::storage::db::map_db("analysis job unit", row)?);
         if missing.is_empty() {
             return Ok(true);
         }
@@ -430,7 +426,7 @@ fn find_covering_active_job(
     selection: &BatchSelection,
 ) -> Result<Option<Value>, ApiError> {
     let retry_failed = params.retry_failed.unwrap_or(false);
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "active analysis jobs prepare",
         conn.prepare(
             "SELECT job_id, payload_json FROM jobs
@@ -443,7 +439,7 @@ fn find_covering_active_job(
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let rows = db::map_db("active analysis jobs", rows)?;
+    let rows = crate::storage::db::map_db("active analysis jobs", rows)?;
     drop(statement);
     for (job_id, payload_text) in rows {
         let Ok(payload) = serde_json::from_str::<Value>(&payload_text) else {
@@ -499,24 +495,25 @@ fn batch_submit_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok((replayed, false));
     }
     let params_parsed = parse_batch_params(&tx, values)?;
-    let paused = derived::analysis_paused_conn(&tx)?;
+    let paused = crate::jobs::derived::analysis_paused_conn(&tx)?;
     let policy = load_policy(&tx, params_parsed.task_kind)?;
     let provider = resolve_effective_provider(&tx, params_parsed.task_kind)?;
     let local = effective_provider_locality(&tx, params_parsed.task_kind)?;
     let selection = select_batch(&tx, &params_parsed, paused, &policy, &provider, local)?;
     if let Some(covered) = find_covering_active_job(&tx, &params_parsed, &selection)? {
         if let Some(key) = idempotency_key {
-            store::record_idempotency(
+            crate::storage::store::record_idempotency(
                 &tx,
                 &principal,
                 METHOD,
@@ -527,12 +524,12 @@ fn batch_submit_inner(
                 now + IDEMPOTENCY_RETENTION_SECONDS as i64,
             )?;
         }
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok((covered, false));
     }
     let unit_count = selection.pending_units + selection.restricted_units;
     let reused_count = selection.reusable_units;
-    let job_id = jobs::new_job_id();
+    let job_id = crate::jobs::new_job_id();
     let submit_result = AnalysisBatchSubmitResult {
         job_id: job_id.clone(),
         task_kind: params_parsed.task_kind,
@@ -542,7 +539,7 @@ fn batch_submit_inner(
         estimated_cost_cents: selection.estimated_cost_cents,
     };
     let submit_value = serde_json::to_value(&submit_result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     let mut job_items = Vec::with_capacity(selection.candidates.len());
     for (index, candidate) in selection.candidates.iter().enumerate() {
         let spec = &candidate.spec;
@@ -567,7 +564,7 @@ fn batch_submit_inner(
             {
                 merge_unit_into(&tx, queued_id, retry_id, &now_text)?;
             }
-            db::map_db(
+            crate::storage::db::map_db(
                 "analysis unit retry requeue",
                 tx.execute(
                     "UPDATE analysis_units
@@ -635,7 +632,7 @@ fn batch_submit_inner(
         "estimated_cost_cents": selection.estimated_cost_cents,
         "submit_result": submit_value,
     });
-    jobs::insert_job(
+    crate::jobs::insert_job(
         &tx,
         &NewJob {
             job_id: job_id.clone(),
@@ -650,7 +647,7 @@ fn batch_submit_inner(
         &job_items,
     )?;
     let resource = format!("analysis_batch:{job_id}");
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -669,9 +666,9 @@ fn batch_submit_inner(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -682,10 +679,10 @@ fn batch_submit_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     mark_analysis_dirty();
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok((submit_value, true))
 }

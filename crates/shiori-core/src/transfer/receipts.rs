@@ -5,8 +5,6 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use shiori_api::{ApiError, TransferReceiptView};
 
-use crate::db;
-
 // ---------------------------------------------------------------------------
 // Receipt storage
 // ---------------------------------------------------------------------------
@@ -76,7 +74,7 @@ pub(super) fn load_receipt(
         "SELECT {RECEIPT_COLUMNS} FROM transfer_receipts
          WHERE transfer_id = ?1 AND direction = ?2"
     );
-    db::map_db(
+    crate::storage::db::map_db(
         "transfer receipt lookup",
         conn.query_row(&sql, params![transfer_id, direction], receipt_from_row)
             .optional(),
@@ -93,7 +91,7 @@ pub(super) fn latest_receipt_for_asset(
          WHERE asset_id = ?1 AND direction = ?2
          ORDER BY updated_at DESC, transfer_id DESC LIMIT 1"
     );
-    db::map_db(
+    crate::storage::db::map_db(
         "transfer receipt asset lookup",
         conn.query_row(&sql, params![asset_id, direction], receipt_from_row)
             .optional(),
@@ -115,8 +113,8 @@ pub(super) fn insert_receipt(
     now_text: &str,
 ) -> Result<(), ApiError> {
     let detail_json = serde_json::to_string(detail)
-        .map_err(|error| db::internal_error("transfer detail encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("transfer detail encode", error))?;
+    crate::storage::db::map_db(
         "transfer receipt insert",
         conn.execute(
             "INSERT INTO transfer_receipts(
@@ -149,8 +147,8 @@ pub(super) fn update_receipt_state(
     now_text: &str,
 ) -> Result<(), ApiError> {
     let detail_json = serde_json::to_string(detail)
-        .map_err(|error| db::internal_error("transfer detail encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("transfer detail encode", error))?;
+    crate::storage::db::map_db(
         "transfer receipt update",
         conn.execute(
             "UPDATE transfer_receipts

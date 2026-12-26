@@ -26,14 +26,11 @@ use super::staging::{
 use super::targets::validate_restore_target;
 use super::validate_restore::validate_restored_catalog;
 use super::{BackupManifest, LibraryMeta, RESTORE_PREFIX};
-use crate::auth::sha256_hex;
-use crate::db::{self, CURRENT_SCHEMA_VERSION};
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::fsutil;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::auth::sha256_hex;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::db::CURRENT_SCHEMA_VERSION;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // admin.backup.restore
@@ -80,14 +77,15 @@ fn restore_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let pending_key = idempotency_key.map(|key| pending_setting_key(&principal, METHOD, key));
     if let Some(key) = idempotency_key {
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
-        if let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
+        if let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
         {
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             return Ok(replayed);
         }
         drop(tx);
@@ -143,7 +141,7 @@ fn restore_inner(
     }
     if !inspection.result.valid {
         let details_value = serde_json::to_value(&inspection.result.issues)
-            .map_err(|error| db::internal_error("issues encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("issues encode", error))?;
         let codes: Vec<String> = inspection
             .result
             .issues
@@ -310,7 +308,7 @@ fn restore_inner(
         if manifest.library_schema_version < restore_schema_version {
             let migration = {
                 let mut migrate_conn = conn;
-                let outcome = db::migrate(&mut migrate_conn);
+                let outcome = crate::storage::db::migrate(&mut migrate_conn);
                 match outcome {
                     Ok(version) => {
                         if version != restore_schema_version {
@@ -325,7 +323,7 @@ fn restore_inner(
                         }
                     }
                     Err(error) => {
-                        crate::log::error(
+                        crate::process::log::error(
                             "restore_migration_failed",
                             &[("detail", Value::String(error.to_string()))],
                         );
@@ -340,8 +338,8 @@ fn restore_inner(
             };
             conn = migration?;
         }
-        let applied = db::applied_schema_version(&conn).map_err(|error| {
-            crate::log::error(
+        let applied = crate::storage::db::applied_schema_version(&conn).map_err(|error| {
+            crate::process::log::error(
                 "restore_schema_inspect_failed",
                 &[("detail", Value::String(error.to_string()))],
             );
@@ -366,8 +364,9 @@ fn restore_inner(
                 schema_version: restore_schema_version,
                 created_at: library_meta.created_at.clone(),
             };
-            let mut bytes = serde_json::to_vec_pretty(&updated)
-                .map_err(|error| db::internal_error("library meta encode", error))?;
+            let mut bytes = serde_json::to_vec_pretty(&updated).map_err(|error| {
+                crate::storage::db::internal_error("library meta encode", error)
+            })?;
             bytes.push(b'\n');
             fs::write(&staging_library_meta, &bytes).map_err(|error| {
                 log_io_error("restore library meta write", error);
@@ -397,7 +396,7 @@ fn restore_inner(
         }
 
         let purged_count: u64 = {
-            let count: i64 = db::map_db(
+            let count: i64 = crate::storage::db::map_db(
                 "restore purged count",
                 conn.query_row(
                     "SELECT COUNT(*) FROM assets WHERE lifecycle = 'purged'",
@@ -450,7 +449,7 @@ fn restore_inner(
             warnings,
         };
         let value = serde_json::to_value(&result)
-            .map_err(|error| db::internal_error("restore result encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("restore result encode", error))?;
         let staging_catalog_sha256 =
             hash_file(&staging_catalog)
                 .map(|(sha, _)| sha)
@@ -467,7 +466,7 @@ fn restore_inner(
                     "failed to hash staged library metadata",
                 )
             })?;
-        fault::trigger("restore.after_staging_before_rename");
+        crate::process::fault::trigger("restore.after_staging_before_rename");
         if let Some(setting_key) = pending_key.as_deref() {
             let pending = PendingPublication {
                 version: 1,
@@ -486,8 +485,10 @@ fn restore_inner(
             };
             save_pending_publication(state, setting_key, &pending)?;
         }
-        fault::trigger("restore.after_pending_before_rename");
-        if let Err(error) = fsutil::rename_dir_noreplace(&staging_path, &target.target) {
+        crate::process::fault::trigger("restore.after_pending_before_rename");
+        if let Err(error) =
+            crate::storage::fsutil::rename_dir_noreplace(&staging_path, &target.target)
+        {
             if let Some(setting_key) = pending_key.as_deref() {
                 clear_pending_publication(state, setting_key);
             }
@@ -502,18 +503,18 @@ fn restore_inner(
         }
         staging.disarm_after_rename();
         sync_dir(&target.parent);
-        fault::trigger("restore.after_rename_before_commit");
+        crate::process::fault::trigger("restore.after_rename_before_commit");
 
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
         if let Some(key) = idempotency_key
             && let Some(replayed) =
-                store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+                crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
         {
             if let Some(setting_key) = pending_key.as_deref() {
-                store::delete_setting(&tx, setting_key)?;
+                crate::storage::store::delete_setting(&tx, setting_key)?;
             }
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             drop(conn);
             staging.finish();
             return Ok(replayed);
@@ -527,7 +528,7 @@ fn restore_inner(
             restore_schema_version,
         );
         let resource = format!("library:{}", library_meta.library_id);
-        store::insert_audit(
+        crate::storage::store::insert_audit(
             &tx,
             &auth.audit_record(
                 &now_text,
@@ -539,9 +540,9 @@ fn restore_inner(
                 detail,
             ),
         )
-        .map_err(|error| db::internal_error("audit insert", error))?;
+        .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
         if let Some(key) = idempotency_key {
-            store::record_idempotency(
+            crate::storage::store::record_idempotency(
                 &tx,
                 &principal,
                 METHOD,
@@ -553,13 +554,13 @@ fn restore_inner(
             )?;
         }
         if let Some(setting_key) = pending_key.as_deref() {
-            store::delete_setting(&tx, setting_key)?;
+            crate::storage::store::delete_setting(&tx, setting_key)?;
         }
-        fault::trigger("tx.after_authority_writes_before_commit");
-        db::map_db("transaction commit", tx.commit())?;
+        crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         drop(conn);
         staging.finish();
-        fault::trigger("response.after_commit_before_send");
+        crate::process::fault::trigger("response.after_commit_before_send");
         Ok(value)
     }
 }
@@ -601,15 +602,15 @@ fn apply_restore_postprocessing(
     previous_schema_version: u32,
     restore_schema_version: u32,
 ) -> Result<u64, ApiError> {
-    let tx = db::map_db("restore transaction begin", conn.transaction())?;
-    let sessions_revoked = db::map_db(
+    let tx = crate::storage::db::map_db("restore transaction begin", conn.transaction())?;
+    let sessions_revoked = crate::storage::db::map_db(
         "restore sessions revoke",
         tx.execute(
             "UPDATE sessions SET revoked_at = ?1 WHERE revoked_at IS NULL",
             params![now_text],
         ),
     )? as u64;
-    db::map_db(
+    crate::storage::db::map_db(
         "restore approvals revoke",
         tx.execute(
             "UPDATE approvals
@@ -634,34 +635,34 @@ fn apply_restore_postprocessing(
         "media_checkpoints",
         "media_index_state",
     ] {
-        db::map_db(
+        crate::storage::db::map_db(
             "restore clear table",
             tx.execute(&format!("DELETE FROM {table}"), []),
         )?;
     }
-    db::map_db(
+    crate::storage::db::map_db(
         "restore upload files clear",
         tx.execute("DELETE FROM upload_files", []),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "restore upload sessions clear",
         tx.execute("DELETE FROM upload_sessions", []),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "restore draft previews clear",
         tx.execute("DELETE FROM draft_previews", []),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "restore drafts clear",
         tx.execute("DELETE FROM import_drafts", []),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "restore outbox clear",
         tx.execute("DELETE FROM outbox WHERE acknowledged_at IS NULL", []),
     )?;
 
     let active_jobs: Vec<String> = {
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "restore active jobs select",
             tx.prepare(
                 "SELECT job_id FROM jobs WHERE status IN ('queued', 'running') ORDER BY job_id",
@@ -670,15 +671,15 @@ fn apply_restore_postprocessing(
         let rows = statement
             .query_map([], |row| row.get::<_, String>(0))
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("restore active jobs query", rows)?
+        crate::storage::db::map_db("restore active jobs query", rows)?
     };
     for job_id in &active_jobs {
         let error = ApiError::new(ErrorCode::JobFailed, "job interrupted by library restore")
             .with_detail("job_id", job_id.clone())
             .with_detail("reason", "library_restored");
         let error_json = serde_json::to_string(&error)
-            .map_err(|error| db::internal_error("job error encode", error))?;
-        db::map_db(
+            .map_err(|error| crate::storage::db::internal_error("job error encode", error))?;
+        crate::storage::db::map_db(
             "restore job fail",
             tx.execute(
                 "UPDATE jobs
@@ -687,7 +688,7 @@ fn apply_restore_postprocessing(
                 params![error_json, now_text, job_id],
             ),
         )?;
-        db::map_db(
+        crate::storage::db::map_db(
             "restore job items fail",
             tx.execute(
                 "UPDATE job_items SET status = 'failed', updated_at = ?1
@@ -705,7 +706,7 @@ fn apply_restore_postprocessing(
     }
 
     let active_deliveries: Vec<(String, String)> = {
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "restore deliveries select",
             tx.prepare(
                 "SELECT delivery_id, job_id FROM export_deliveries
@@ -717,15 +718,15 @@ fn apply_restore_postprocessing(
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("restore deliveries query", rows)?
+        crate::storage::db::map_db("restore deliveries query", rows)?
     };
     for (delivery_id, job_id) in &active_deliveries {
         let error = ApiError::new(ErrorCode::JobFailed, "job interrupted by library restore")
             .with_detail("job_id", job_id.clone())
             .with_detail("reason", "library_restored");
         let error_json = serde_json::to_string(&error)
-            .map_err(|error| db::internal_error("delivery error encode", error))?;
-        db::map_db(
+            .map_err(|error| crate::storage::db::internal_error("delivery error encode", error))?;
+        crate::storage::db::map_db(
             "restore delivery fail",
             tx.execute(
                 "UPDATE export_deliveries
@@ -734,7 +735,7 @@ fn apply_restore_postprocessing(
                 params![now_text, error_json, delivery_id],
             ),
         )?;
-        db::map_db(
+        crate::storage::db::map_db(
             "restore delivery items fail",
             tx.execute(
                 "UPDATE export_delivery_items
@@ -745,16 +746,16 @@ fn apply_restore_postprocessing(
         )?;
     }
 
-    store::set_setting(&tx, "search_documents_reconcile", "true")?;
-    let stream_epoch = store::get_setting(&tx, "event_stream_epoch")?
+    crate::storage::store::set_setting(&tx, "search_documents_reconcile", "true")?;
+    let stream_epoch = crate::storage::store::get_setting(&tx, "event_stream_epoch")?
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
-    store::set_setting(
+    crate::storage::store::set_setting(
         &tx,
         "event_stream_epoch",
         &stream_epoch.saturating_add(1).to_string(),
     )?;
-    store::bump_index_generation(&tx)?;
+    crate::storage::store::bump_index_generation(&tx)?;
 
     let detail = restore_audit_detail(
         &manifest.backup_id,
@@ -765,7 +766,7 @@ fn apply_restore_postprocessing(
         restore_schema_version,
     );
     let resource = format!("library:{library_id}");
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             now_text,
@@ -777,8 +778,8 @@ fn apply_restore_postprocessing(
             detail,
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    store::insert_event(
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+    crate::storage::store::insert_event(
         &tx,
         "library.restored",
         now_text,
@@ -788,9 +789,9 @@ fn apply_restore_postprocessing(
             "snapshot_sha256": snapshot_sha256,
         }),
     )
-    .map_err(|error| db::internal_error("event insert", error))?;
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("restore transaction commit", tx.commit())?;
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("restore transaction commit", tx.commit())?;
     Ok(sessions_revoked)
 }
 

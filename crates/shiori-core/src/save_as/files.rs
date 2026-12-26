@@ -17,14 +17,9 @@ use shiori_api::{
 use super::params::invalid;
 use super::selection::{ResolvedSaveAsSelection, timing_json};
 use crate::assets::{self, VersionRow};
-use crate::auth::sha256_hex;
-use crate::blob;
-use crate::db;
-use crate::frames;
-use crate::jobs::{self, ClaimedJob};
-use crate::preview;
-use crate::processor;
-use crate::state::CoreState;
+use crate::jobs::ClaimedJob;
+use crate::process::auth::sha256_hex;
+use crate::process::state::CoreState;
 
 struct SaveAsFrameSpec {
     source_frame: FrameView,
@@ -44,7 +39,7 @@ pub(super) struct BuiltSaveAsFiles {
     pub(super) summary: FrameStructureSummary,
     pub(super) created_blob_count: u32,
     pub(super) total_bytes: u64,
-    pub(super) placed_blobs: Vec<blob::PlacedBlob>,
+    pub(super) placed_blobs: Vec<crate::storage::blob::PlacedBlob>,
     pub(super) derivation_selection: Option<Value>,
     pub(super) derivation_processor: Option<(String, String, Value)>,
 }
@@ -59,18 +54,21 @@ pub(super) fn save_as_derived_dir(library_root: &Path, job_id: &str) -> PathBuf 
 
 fn write_temp_png(path: &Path, bytes: &[u8]) -> Result<(), ApiError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| db::internal_error("save_as temp dir", format!("{error}")))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            crate::storage::db::internal_error("save_as temp dir", format!("{error}"))
+        })?;
     }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    let mut file = options
-        .open(path)
-        .map_err(|error| db::internal_error("save_as temp create", format!("{error}")))?;
-    file.write_all(bytes)
-        .map_err(|error| db::internal_error("save_as temp write", format!("{error}")))?;
-    file.sync_all()
-        .map_err(|error| db::internal_error("save_as temp sync", format!("{error}")))?;
+    let mut file = options.open(path).map_err(|error| {
+        crate::storage::db::internal_error("save_as temp create", format!("{error}"))
+    })?;
+    file.write_all(bytes).map_err(|error| {
+        crate::storage::db::internal_error("save_as temp write", format!("{error}"))
+    })?;
+    file.sync_all().map_err(|error| {
+        crate::storage::db::internal_error("save_as temp sync", format!("{error}"))
+    })?;
     Ok(())
 }
 
@@ -83,10 +81,10 @@ fn find_source_frame<'a>(version: &'a VersionRow, key: &str) -> Option<&'a Frame
 }
 
 fn find_source_file(
-    files: &[preview::PreviewFilePixels],
+    files: &[crate::preview::PreviewFilePixels],
     role: FileRole,
     ordinal: u32,
-) -> Option<&preview::PreviewFilePixels> {
+) -> Option<&crate::preview::PreviewFilePixels> {
     files
         .iter()
         .find(|file| file.info.role == role && file.info.ordinal == ordinal)
@@ -98,7 +96,7 @@ pub(super) fn build_save_as_files(
     version: &VersionRow,
     selection: &ResolvedSaveAsSelection,
 ) -> Result<BuiltSaveAsFiles, ApiError> {
-    let files = preview::load_version_preview_files(state.library.root(), version)?;
+    let files = crate::preview::load_version_preview_files(state.library.root(), version)?;
     let derived_dir = save_as_derived_dir(state.library.root(), &job.job_id);
     let static_source = matches!(selection, ResolvedSaveAsSelection::All)
         && assets::asset_class_for_frame_map(&version.frame_map) == AssetClass::StaticImage;
@@ -242,15 +240,16 @@ pub(super) fn build_save_as_files(
         )
     };
 
-    let summary = frames::summarize(&frame_map, &sequences, default_sequence.as_deref());
+    let summary =
+        crate::assets::frames::summarize(&frame_map, &sequences, default_sequence.as_deref());
     let mut file_refs = Vec::with_capacity(frame_specs.len());
     let mut placed_blobs = Vec::with_capacity(frame_specs.len());
     let mut created_blob_count = 0u32;
     let mut total_bytes = 0u64;
     for (slot, spec) in frame_specs.iter().enumerate() {
-        if jobs::is_cancel_requested(state, &job.job_id) {
+        if crate::jobs::is_cancel_requested(state, &job.job_id) {
             let _ = fs::remove_dir_all(save_as_derived_dir(state.library.root(), &job.job_id));
-            return Err(jobs::job_cancelled_error(&job.job_id));
+            return Err(crate::jobs::job_cancelled_error(&job.job_id));
         }
         let source_file = find_source_file(
             &files,
@@ -258,10 +257,13 @@ pub(super) fn build_save_as_files(
             spec.source_frame.source_file_ordinal,
         )
         .ok_or_else(|| ApiError::new(ErrorCode::Internal, "save_as source file disappeared"))?;
-        let selected = preview::SelectedFrame::from_frame(&spec.source_frame, None);
-        let canvas = preview::render_frame_canvas(source_file, &selected)?;
-        let png =
-            processor::encode_rgba_png(spec.display_size.width, spec.display_size.height, &canvas)?;
+        let selected = crate::preview::SelectedFrame::from_frame(&spec.source_frame, None);
+        let canvas = crate::preview::render_frame_canvas(source_file, &selected)?;
+        let png = crate::preview::processor::encode_rgba_png(
+            spec.display_size.width,
+            spec.display_size.height,
+            &canvas,
+        )?;
         if png.len() as u64 > shiori_api::MAX_EXPORT_OUTPUT_FILE_BYTES {
             return Err(ApiError::new(
                 ErrorCode::Internal,
@@ -270,7 +272,11 @@ pub(super) fn build_save_as_files(
         }
         let temp_path = derived_dir.join(format!("frame-{slot:04}.png"));
         write_temp_png(&temp_path, &png)?;
-        let staged = blob::stage_source_file(state.library.root(), &temp_path, spec.name.clone())?;
+        let staged = crate::storage::blob::stage_source_file(
+            state.library.root(),
+            &temp_path,
+            spec.name.clone(),
+        )?;
         if staged.sha256 != sha256_hex(&png) || staged.size_bytes != png.len() as u64 {
             return Err(ApiError::new(
                 ErrorCode::Internal,
@@ -363,8 +369,9 @@ pub(super) fn build_save_as_timed_files(
     let mapped =
         crate::timed::map_targets_to_frames(&fresh_plan, &resolved.track, &resolved.frames)?;
     let (blob_path, expected_blob_sha) = crate::timed::primary_blob_path(state, version)?;
-    let (actual_blob_sha, _) = crate::media::file_sha256(&blob_path)
-        .map_err(|error| db::internal_error("save_as source blob hash", format!("{error}")))?;
+    let (actual_blob_sha, _) = crate::preview::media::file_sha256(&blob_path).map_err(|error| {
+        crate::storage::db::internal_error("save_as source blob hash", format!("{error}"))
+    })?;
     if actual_blob_sha != expected_blob_sha {
         return Err(invalid(
             "source blob does not match the version reference",
@@ -381,7 +388,7 @@ pub(super) fn build_save_as_timed_files(
         };
         let manifest_json: Option<String> = {
             let conn = state.db.lock();
-            db::map_db(
+            crate::storage::db::map_db(
                 "save_as delivery manifest read",
                 conn.query_row(
                     "SELECT manifest_json FROM export_deliveries WHERE delivery_id = ?1",
@@ -443,19 +450,22 @@ pub(super) fn build_save_as_timed_files(
         &resolved.tools,
         &temp_dir,
         || {
-            if jobs::is_cancel_requested(state, &job.job_id) {
-                Err(jobs::job_cancelled_error(&job.job_id))
+            if crate::jobs::is_cancel_requested(state, &job.job_id) {
+                Err(crate::jobs::job_cancelled_error(&job.job_id))
             } else {
                 Ok(())
             }
         },
         |source| {
-            if jobs::is_cancel_requested(state, &job.job_id) {
-                return Err(jobs::job_cancelled_error(&job.job_id));
+            if crate::jobs::is_cancel_requested(state, &job.job_id) {
+                return Err(crate::jobs::job_cancelled_error(&job.job_id));
             }
             let decode_index = source.frame.decode_index;
             let slots = groups.get(&decode_index).ok_or_else(|| {
-                db::internal_error("timed save-as", "extracted source frame has no target")
+                crate::storage::db::internal_error(
+                    "timed save-as",
+                    "extracted source frame has no target",
+                )
             })?;
             let pixels = &source.pixels;
             if let Some(expected_frames) = &delivery_frames {
@@ -487,7 +497,11 @@ pub(super) fn build_save_as_timed_files(
                     }
                 }
             }
-            let png = processor::encode_rgba_png(pixels.width, pixels.height, &pixels.rgba)?;
+            let png = crate::preview::processor::encode_rgba_png(
+                pixels.width,
+                pixels.height,
+                &pixels.rgba,
+            )?;
             if png.len() as u64 > shiori_api::MAX_EXPORT_OUTPUT_FILE_BYTES {
                 return Err(ApiError::new(
                     ErrorCode::Internal,
@@ -497,8 +511,8 @@ pub(super) fn build_save_as_timed_files(
             let sha256 = sha256_hex(&png);
             let size_bytes = png.len() as u64;
             for &slot in slots {
-                if jobs::is_cancel_requested(state, &job.job_id) {
-                    return Err(jobs::job_cancelled_error(&job.job_id));
+                if crate::jobs::is_cancel_requested(state, &job.job_id) {
+                    return Err(crate::jobs::job_cancelled_error(&job.job_id));
                 }
                 let temp_path = derived_dir.join(format!("frame-{slot:04}.png"));
                 write_temp_png(&temp_path, &png)?;
@@ -528,9 +542,9 @@ pub(super) fn build_save_as_timed_files(
     let mut created_blob_count = 0u32;
     let mut total_bytes = 0u64;
     for (slot, target) in mapped.iter().enumerate() {
-        if jobs::is_cancel_requested(state, &job.job_id) {
+        if crate::jobs::is_cancel_requested(state, &job.job_id) {
             let _ = fs::remove_dir_all(&derived_dir);
-            return Err(jobs::job_cancelled_error(&job.job_id));
+            return Err(crate::jobs::job_cancelled_error(&job.job_id));
         }
         let Some(slot_output) = slot_outputs[slot].take() else {
             return Err(ApiError::new(
@@ -544,8 +558,11 @@ pub(super) fn build_save_as_timed_files(
             (FileRole::Attachment, (slot - 1) as u32)
         };
         let name = format!("frame-{slot:04}.png");
-        let staged =
-            blob::stage_source_file(state.library.root(), &slot_output.path, name.clone())?;
+        let staged = crate::storage::blob::stage_source_file(
+            state.library.root(),
+            &slot_output.path,
+            name.clone(),
+        )?;
         if staged.sha256 != slot_output.sha256 || staged.size_bytes != slot_output.size_bytes {
             return Err(ApiError::new(
                 ErrorCode::Internal,
@@ -626,7 +643,7 @@ pub(super) fn build_save_as_timed_files(
     };
     let sequences = vec![sequence];
     let default_sequence = Some("default".to_string());
-    let summary = crate::frames::summarize(&frame_map, &sequences, Some("default"));
+    let summary = crate::assets::frames::summarize(&frame_map, &sequences, Some("default"));
     let technical_facts = file_refs
         .first()
         .and_then(|file_ref| file_ref.technical_facts.clone())
@@ -639,7 +656,7 @@ pub(super) fn build_save_as_timed_files(
         "frames": derived_frames,
     });
     let tools_json = serde_json::to_value(crate::timed::tool_refs_json(&resolved.tools))
-        .map_err(|error| db::internal_error("tools encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("tools encode", error))?;
     let params = json!({
         "format": "png",
         "extractor": {

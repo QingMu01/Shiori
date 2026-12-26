@@ -9,14 +9,12 @@ use shiori_api::{
 };
 
 use super::not_found;
-use crate::auth::{self as auth_mod};
-use crate::canonical_json::canonical_json_string;
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::sessions::{self};
-use crate::state::CoreState;
-use crate::store::{self, AuditRecord};
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::auth::{self as auth_mod};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::canonical_json::canonical_json_string;
+use crate::storage::store::AuditRecord;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // Persistence rows, expiry, digests
@@ -49,7 +47,7 @@ pub(crate) struct ApprovalRow {
 impl ApprovalRow {
     pub fn params_value(&self) -> Result<Value, ApiError> {
         serde_json::from_str(&self.params_json)
-            .map_err(|error| db::internal_error("approval params decode", error))
+            .map_err(|error| crate::storage::db::internal_error("approval params decode", error))
     }
 
     fn requester(&self) -> Result<ApprovalRequester, ApiError> {
@@ -66,24 +64,27 @@ impl ApprovalRow {
             .decided_by_json
             .as_deref()
             .map(|raw| {
-                serde_json::from_str::<Value>(raw)
-                    .map_err(|error| db::internal_error("approval decided_by decode", error))
+                serde_json::from_str::<Value>(raw).map_err(|error| {
+                    crate::storage::db::internal_error("approval decided_by decode", error)
+                })
             })
             .transpose()?;
         let execution_result = self
             .execution_result_json
             .as_deref()
             .map(|raw| {
-                serde_json::from_str::<Value>(raw)
-                    .map_err(|error| db::internal_error("approval result decode", error))
+                serde_json::from_str::<Value>(raw).map_err(|error| {
+                    crate::storage::db::internal_error("approval result decode", error)
+                })
             })
             .transpose()?;
         let execution_error = self
             .execution_error_json
             .as_deref()
             .map(|raw| {
-                serde_json::from_str::<ApiError>(raw)
-                    .map_err(|error| db::internal_error("approval error decode", error))
+                serde_json::from_str::<ApiError>(raw).map_err(|error| {
+                    crate::storage::db::internal_error("approval error decode", error)
+                })
             })
             .transpose()?;
         Ok(ApprovalView {
@@ -190,7 +191,7 @@ pub(super) fn load_approval(
     approval_id: &str,
 ) -> Result<Option<ApprovalRow>, ApiError> {
     let sql = format!("SELECT {APPROVAL_COLUMNS} FROM approvals WHERE approval_id = ?1");
-    db::map_db(
+    crate::storage::db::map_db(
         "approval lookup",
         conn.query_row(&sql, params![approval_id], row_from_row)
             .optional(),
@@ -232,7 +233,7 @@ pub(crate) fn expire_due_tx(
     now_text: &str,
 ) -> Result<usize, ApiError> {
     let rows: Vec<(String, String, String)> = {
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "approval expire select prepare",
             conn.prepare(
                 "SELECT approval_id, action, status FROM approvals
@@ -249,11 +250,11 @@ pub(crate) fn expire_due_tx(
                 ))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("approval expire select", mapped)?
+        crate::storage::db::map_db("approval expire select", mapped)?
     };
     let mut expired = 0usize;
     for (approval_id, action, previous_status) in rows {
-        let changed = db::map_db(
+        let changed = crate::storage::db::map_db(
             "approval expire update",
             conn.execute(
                 "UPDATE approvals SET status = 'expired'
@@ -265,7 +266,7 @@ pub(crate) fn expire_due_tx(
             continue;
         }
         let resource = format!("approval:{approval_id}");
-        store::insert_audit(
+        crate::storage::store::insert_audit(
             conn,
             &system_audit(
                 now_text,
@@ -278,14 +279,14 @@ pub(crate) fn expire_due_tx(
                 }),
             ),
         )
-        .map_err(|error| db::internal_error("audit insert", error))?;
-        store::insert_event(
+        .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+        crate::storage::store::insert_event(
             conn,
             "approval.expired",
             now_text,
             &json!({ "approval_id": approval_id, "action": action }),
         )
-        .map_err(|error| db::internal_error("event insert", error))?;
+        .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
         expired += 1;
     }
     Ok(expired)
@@ -295,9 +296,9 @@ pub(crate) fn expire_due(state: &CoreState) -> Result<usize, ApiError> {
     let now = now_epoch();
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     let count = expire_due_tx(&tx, now, &now_text)?;
-    db::map_db("transaction commit", tx.commit())?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     Ok(count)
 }
 
@@ -319,7 +320,7 @@ pub(super) fn requester_from_auth(auth: &AuthContext) -> ApprovalRequester {
     match auth {
         AuthContext::Admin => ApprovalRequester {
             kind: ApprovalRequesterKind::Admin,
-            principal_id: sessions::ADMIN_PRINCIPAL_ID.to_string(),
+            principal_id: crate::process::sessions::ADMIN_PRINCIPAL_ID.to_string(),
             session_id: None,
         },
         AuthContext::Session(row) => ApprovalRequester {

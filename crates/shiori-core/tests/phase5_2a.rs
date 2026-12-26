@@ -406,7 +406,7 @@ fn solid_rgba(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
 
 fn expected_pixel_sha(width: u32, height: u32, decode_index: u32, seed: u8) -> String {
     let rgba = solid_rgba(width, height, frame_color(decode_index, seed));
-    shiori_core::auth::sha256_hex(&rgba)
+    shiori_core::process::auth::sha256_hex(&rgba)
 }
 
 fn expected_pts_ms(index: u32, fps: u32) -> i64 {
@@ -1228,8 +1228,11 @@ fn timed_video_import_preview_export_save_as_and_replace() {
         .decode(&read.data_base64)
         .unwrap();
     assert_eq!(png_bytes.len() as u64, read.byte_length);
-    assert_eq!(shiori_core::auth::sha256_hex(&png_bytes), read.image_sha256);
-    let decoded = shiori_core::media::decode_png_bytes(&png_bytes).unwrap();
+    assert_eq!(
+        shiori_core::process::auth::sha256_hex(&png_bytes),
+        read.image_sha256
+    );
+    let decoded = shiori_core::preview::media::decode_png_bytes(&png_bytes).unwrap();
     assert_eq!(
         (decoded.width, decoded.height),
         (manifest.width, manifest.height)
@@ -1421,7 +1424,7 @@ fn timed_video_import_preview_export_save_as_and_replace() {
     let manifest_bytes = fs::read(export_target.join("frames/manifest.json")).unwrap();
     assert_eq!(manifest_bytes, manifest_json.as_bytes());
     assert_eq!(
-        shiori_core::auth::sha256_hex(&manifest_bytes),
+        shiori_core::process::auth::sha256_hex(&manifest_bytes),
         export_result.manifest_sha256
     );
     let export_manifest: ExportManifest = serde_json::from_str(&manifest_json).unwrap();
@@ -1459,8 +1462,11 @@ fn timed_video_import_preview_export_save_as_and_replace() {
         assert_eq!(output.frame_key.as_deref(), Some(expected_key.as_str()));
         let file_bytes = fs::read(export_target.join("frames").join(&expected_path)).unwrap();
         assert_eq!(file_bytes.len() as u64, output.size_bytes);
-        assert_eq!(shiori_core::auth::sha256_hex(&file_bytes), output.sha256);
-        let decoded = shiori_core::media::decode_png_bytes(&file_bytes).unwrap();
+        assert_eq!(
+            shiori_core::process::auth::sha256_hex(&file_bytes),
+            output.sha256
+        );
+        let decoded = shiori_core::preview::media::decode_png_bytes(&file_bytes).unwrap();
         assert_eq!((decoded.width, decoded.height), (CLIP_WIDTH, CLIP_HEIGHT));
         let frame = &timed_frames.frames[index];
         let preview_frame = &manifest.frames[index];
@@ -1488,7 +1494,7 @@ fn timed_video_import_preview_export_save_as_and_replace() {
             )
         );
         assert_eq!(
-            shiori_core::auth::sha256_hex(&decoded.rgba),
+            shiori_core::process::auth::sha256_hex(&decoded.rgba),
             frame.pixel_sha256
         );
         assert_eq!(
@@ -3338,7 +3344,7 @@ fn timed_unknown_extension_magic_mime_and_deferred_draft_plan() {
 
 #[test]
 fn timed_preview_multi_frame_budget_and_single_frame_limits() {
-    use shiori_core::processor::{
+    use shiori_core::preview::processor::{
         FrameLayoutInput, LayoutParams, LayoutRequest, PREVIEW_MULTI_MAX_DIMENSION,
         PREVIEW_MULTI_MAX_PIXELS, PREVIEW_SINGLE_MAX_DIMENSION, PREVIEW_SINGLE_MAX_PIXELS,
         compute_layout_for_preview, preview_output_limits,

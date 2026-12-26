@@ -69,7 +69,8 @@ fn recompute_package_digest(package_dir: &Path) {
     let manifest_path = package_dir.join("transfer.json");
     let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
     manifest.as_object_mut().unwrap().remove("package_digest");
-    let mut material = shiori_core::canonical_json::canonical_json_bytes(&manifest).unwrap();
+    let mut material =
+        shiori_core::storage::canonical_json::canonical_json_bytes(&manifest).unwrap();
     material.extend_from_slice(b"\nblobs\n");
     let mut blob_sizes: BTreeMap<String, u64> = BTreeMap::new();
     for entry in fs::read_dir(package_dir.join("blobs")).unwrap() {
@@ -81,7 +82,7 @@ fn recompute_package_digest(package_dir: &Path) {
     for (sha, size) in blob_sizes {
         material.extend_from_slice(format!("{sha}:{size}\n").as_bytes());
     }
-    let digest = shiori_core::auth::sha256_hex(&material);
+    let digest = shiori_core::process::auth::sha256_hex(&material);
     manifest["package_digest"] = json!(digest);
     fs::write(
         &manifest_path,

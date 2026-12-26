@@ -18,14 +18,9 @@ use super::settle::unit_outcome;
 use super::switch::{find_switch_job, resolve_switch_target};
 use super::units::{asset_unit_specs, load_active_asset_version, result_is_valid_identity};
 use super::{ProviderIdentity, invalid, mark_analysis_dirty, unit_error, unit_error_json};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::jobs::{self};
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 pub(super) fn conflict_error(reason: &str, message: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::Conflict, message).with_detail("reason", reason)
@@ -158,7 +153,7 @@ fn skip_stale_pinned_units(
         Option<String>,
         Option<String>,
     )> = {
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "stale pinned units prepare",
             conn.prepare(
                 "SELECT unit_id, asset_id, version_id, frame_key, provider_id, model, model_version
@@ -180,7 +175,7 @@ fn skip_stale_pinned_units(
                 ))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("stale pinned units query", mapped)?
+        crate::storage::db::map_db("stale pinned units query", mapped)?
     };
     let error = unit_error("index_head_changed", "superseded by active index head");
     let error_json = unit_error_json(&error);
@@ -196,7 +191,7 @@ fn skip_stale_pinned_units(
         }) {
             continue;
         }
-        let changed = db::map_db(
+        let changed = crate::storage::db::map_db(
             "stale pinned unit skip",
             conn.execute(
                 "UPDATE analysis_units
@@ -220,7 +215,13 @@ fn skip_stale_pinned_units(
             provider_id.as_deref(),
             model.as_deref(),
         );
-        jobs::mark_items_for_unit(conn, unit_id.max(0) as u64, "failed", &outcome, now_text)?;
+        crate::jobs::mark_items_for_unit(
+            conn,
+            unit_id.max(0) as u64,
+            "failed",
+            &outcome,
+            now_text,
+        )?;
         skipped += 1;
     }
     Ok(skipped)
@@ -247,7 +248,7 @@ fn switch_activate_inner(
     request_id: &str,
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "admin.analysis.switch.activate";
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &[
             "task_kind",
@@ -257,7 +258,7 @@ fn switch_activate_inner(
         ],
         "switch activate params",
     )?;
-    let parsed: AnalysisSwitchActivateParams = params::deserialize(values)?;
+    let parsed: AnalysisSwitchActivateParams = crate::process::params::deserialize(values)?;
     if !is_configurable_task(parsed.task_kind) {
         return Err(invalid(
             "task_kind",
@@ -279,14 +280,15 @@ fn switch_activate_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let allow_partial = parsed.allow_partial.unwrap_or(false);
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let target = AnalysisSwitchTarget {
@@ -331,9 +333,9 @@ fn switch_activate_inner(
         && head.space_id == ctx.space_id
     {
         let value = serde_json::to_value(head.view())
-            .map_err(|error| db::internal_error("result encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
         if let Some(key) = idempotency_key {
-            store::record_idempotency(
+            crate::storage::store::record_idempotency(
                 &tx,
                 &principal,
                 METHOD,
@@ -344,14 +346,14 @@ fn switch_activate_inner(
                 now + IDEMPOTENCY_RETENTION_SECONDS as i64,
             )?;
         }
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(value);
     }
     let active_job = find_switch_job(&tx, &ctx, true)?;
     let coverage = space_coverage_for_identity(&tx, ctx.task_kind, &identity)?;
     if !allow_partial {
         let coverage_json = serde_json::to_value(&coverage)
-            .map_err(|error| db::internal_error("coverage encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("coverage encode", error))?;
         if let Some(job) = &active_job {
             return Err(conflict_error(
                 "switch_build_incomplete",
@@ -395,7 +397,7 @@ fn switch_activate_inner(
         ),
         None => (None, None, None, None, None, None),
     };
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis index head activate",
         tx.execute(
             "INSERT INTO analysis_index_heads(
@@ -436,7 +438,7 @@ fn switch_activate_inner(
             ],
         ),
     )?;
-    store::bump_index_generation(&tx)?;
+    crate::storage::store::bump_index_generation(&tx)?;
     let event_detail = json!({
         "action": "activate",
         "task_kind": ctx.task_kind,
@@ -450,10 +452,15 @@ fn switch_activate_inner(
         "switch_job_id": switch_job_id,
         "allow_partial": allow_partial,
     });
-    store::insert_event(&tx, "analysis.index_head_changed", &now_text, &event_detail)
-        .map_err(|error| db::internal_error("event insert", error))?;
+    crate::storage::store::insert_event(
+        &tx,
+        "analysis.index_head_changed",
+        &now_text,
+        &event_detail,
+    )
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
     let resource = format!("analysis:index_head:{}", ctx.task_kind.as_str());
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -465,14 +472,14 @@ fn switch_activate_inner(
             event_detail,
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     skip_stale_pinned_units(&tx, ctx.task_kind, Some(&identity), &now_text)?;
     let head = load_index_head(&tx, ctx.task_kind)?
         .ok_or_else(|| ApiError::new(ErrorCode::Internal, "index head disappeared"))?;
     let value = serde_json::to_value(head.view())
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -483,11 +490,11 @@ fn switch_activate_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     mark_analysis_dirty();
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }
 
@@ -512,12 +519,12 @@ fn switch_rollback_inner(
     request_id: &str,
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "admin.analysis.switch.rollback";
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &["task_kind", "expected_generation"],
         "switch rollback params",
     )?;
-    let parsed: AnalysisSwitchRollbackParams = params::deserialize(values)?;
+    let parsed: AnalysisSwitchRollbackParams = crate::process::params::deserialize(values)?;
     if !is_configurable_task(parsed.task_kind) {
         return Err(invalid(
             "task_kind",
@@ -538,13 +545,14 @@ fn switch_rollback_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let Some(head) = load_index_head(&tx, parsed.task_kind)? else {
@@ -569,7 +577,7 @@ fn switch_rollback_inner(
             previous.model.clone(),
             previous.model_version.clone(),
         ));
-        db::map_db(
+        crate::storage::db::map_db(
             "analysis index head rollback",
             tx.execute(
                 "UPDATE analysis_index_heads
@@ -620,7 +628,7 @@ fn switch_rollback_inner(
             detail,
         )
     } else {
-        db::map_db(
+        crate::storage::db::map_db(
             "analysis index head remove",
             tx.execute(
                 "DELETE FROM analysis_index_heads WHERE task_kind = ?1",
@@ -657,11 +665,16 @@ fn switch_rollback_inner(
             detail,
         )
     };
-    store::bump_index_generation(&tx)?;
-    store::insert_event(&tx, "analysis.index_head_changed", &now_text, &event_detail)
-        .map_err(|error| db::internal_error("event insert", error))?;
+    crate::storage::store::bump_index_generation(&tx)?;
+    crate::storage::store::insert_event(
+        &tx,
+        "analysis.index_head_changed",
+        &now_text,
+        &event_detail,
+    )
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
     let resource = format!("analysis:index_head:{}", parsed.task_kind.as_str());
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -673,12 +686,12 @@ fn switch_rollback_inner(
             event_detail,
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     skip_stale_pinned_units(&tx, parsed.task_kind, restored_identity.as_ref(), &now_text)?;
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -689,10 +702,10 @@ fn switch_rollback_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     mark_analysis_dirty();
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }

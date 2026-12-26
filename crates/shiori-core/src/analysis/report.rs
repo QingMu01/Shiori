@@ -22,10 +22,8 @@ use super::semantic::{SemanticCoverageSummary, semantic_asset_coverage};
 use super::unit_queue::unit_row_id;
 use super::units::{asset_unit_specs, result_is_valid};
 use crate::assets::AssetRow;
-use crate::db;
-use crate::params;
-use crate::state::CoreState;
-use crate::time::now_epoch;
+use crate::process::state::CoreState;
+use crate::storage::time::now_epoch;
 
 // ---------------------------------------------------------------------------
 // Usage
@@ -41,8 +39,8 @@ fn validate_day(value: &str) -> Result<(), ApiError> {
 
 pub(crate) fn usage(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(values, &["day"], "usage params")?;
-        let parsed: AnalysisUsageParams = params::deserialize(values)?;
+        crate::process::params::check_known_keys(values, &["day"], "usage params")?;
+        let parsed: AnalysisUsageParams = crate::process::params::deserialize(values)?;
         let conn = state.db.lock();
         let settings = load_settings(&conn)?;
         let offset = parse_timezone_offset(&settings.timezone)?;
@@ -55,7 +53,7 @@ pub(crate) fn usage(state: &CoreState, values: &Value) -> (Result<Value, ApiErro
             None => today,
         };
         let rows = {
-            let mut statement = db::map_db(
+            let mut statement = crate::storage::db::map_db(
                 "analysis usage prepare",
                 conn.prepare(
                     "SELECT job_id, task_kind, asset_id, version_id, frame_key,
@@ -84,7 +82,7 @@ pub(crate) fn usage(state: &CoreState, values: &Value) -> (Result<Value, ApiErro
                     ))
                 })
                 .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-            db::map_db("analysis usage query", mapped)?
+            crate::storage::db::map_db("analysis usage query", mapped)?
         };
         let mut spent = 0u64;
         let mut reserved = 0u64;
@@ -185,7 +183,8 @@ pub(crate) fn usage(state: &CoreState, values: &Value) -> (Result<Value, ApiErro
             providers: provider_totals.into_values().collect(),
             entries,
         };
-        serde_json::to_value(result).map_err(|error| db::internal_error("result encode", error))
+        serde_json::to_value(result)
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }
@@ -195,21 +194,26 @@ pub(crate) fn usage(state: &CoreState, values: &Value) -> (Result<Value, ApiErro
 // ---------------------------------------------------------------------------
 pub(crate) fn coverage(
     state: &CoreState,
-    auth: &crate::dispatch::AuthContext,
+    auth: &crate::process::dispatch::AuthContext,
     values: &Value,
 ) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(values, &["asset_ids", "collection_id"], "coverage params")?;
-        let parsed: AnalysisCoverageParams = params::deserialize(values)?;
+        crate::process::params::check_known_keys(
+            values,
+            &["asset_ids", "collection_id"],
+            "coverage params",
+        )?;
+        let parsed: AnalysisCoverageParams = crate::process::params::deserialize(values)?;
         let conn = state.db.lock();
-        crate::dispatch::recheck_session(
+        crate::process::dispatch::recheck_session(
             &conn,
             state.library_id(),
             auth.session().map(|session| session.session_id.as_str()),
         )?;
         let access = crate::access::AccessScope::load(&conn, auth)?;
         let result = compute_coverage(&conn, &parsed, &access)?;
-        serde_json::to_value(result).map_err(|error| db::internal_error("result encode", error))
+        serde_json::to_value(result)
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }

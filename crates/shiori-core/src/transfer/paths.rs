@@ -7,8 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use shiori_api::ApiError;
 
 use super::{MAX_PACKAGE_DIR_CHARS, MAX_RELATIVE_PATH_CHARS, invalid};
-use crate::fsutil;
-use crate::state::CoreState;
+use crate::process::state::CoreState;
 
 // ---------------------------------------------------------------------------
 // Path safety
@@ -61,7 +60,9 @@ pub(super) fn validate_package_dir_path(
                         "package_dir path is not portable",
                     ));
                 };
-                if fsutil::portable_segment_invalid(text) || fsutil::reserved_shiori_prefix(text) {
+                if crate::storage::fsutil::portable_segment_invalid(text)
+                    || crate::storage::fsutil::reserved_shiori_prefix(text)
+                {
                     return Err(base_error(
                         "invalid_package_dir",
                         "package_dir path is not portable or uses a reserved name",
@@ -77,7 +78,9 @@ pub(super) fn validate_package_dir_path(
             "package_dir must not be a filesystem root",
         ));
     };
-    if fsutil::portable_segment_invalid(file_name) || fsutil::reserved_shiori_prefix(file_name) {
+    if crate::storage::fsutil::portable_segment_invalid(file_name)
+        || crate::storage::fsutil::reserved_shiori_prefix(file_name)
+    {
         return Err(base_error(
             "invalid_package_dir",
             "package_dir name is not allowed",
@@ -203,8 +206,8 @@ pub(super) fn validate_package_relative_path(path: &str) -> Result<(), ApiError>
             || segment == "."
             || segment == ".."
             || segment.contains(':')
-            || fsutil::portable_segment_invalid(segment)
-            || fsutil::reserved_shiori_prefix(segment)
+            || crate::storage::fsutil::portable_segment_invalid(segment)
+            || crate::storage::fsutil::reserved_shiori_prefix(segment)
         {
             return Err(invalid(
                 "relative_path",

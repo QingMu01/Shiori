@@ -56,7 +56,7 @@ pub(super) fn not_found(reason: &str, message: impl Into<String>) -> ApiError {
 }
 
 pub(super) fn log_io(context: &'static str, error: impl std::fmt::Display) {
-    crate::log::error(
+    crate::process::log::error(
         "transfer_io_error",
         &[
             ("context", Value::String(context.to_string())),

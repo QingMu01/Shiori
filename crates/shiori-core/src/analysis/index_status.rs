@@ -19,10 +19,8 @@ use super::providers::{load_provider, load_settings, space_id_for};
 use super::switch::{SwitchJobRecord, list_switch_jobs, switch_payload_matches_target};
 use super::switch_apply::space_coverage_for_identity;
 use super::{ProviderIdentity, invalid};
-use crate::db;
-use crate::params;
-use crate::state::CoreState;
-use crate::time::now_epoch;
+use crate::process::state::CoreState;
+use crate::storage::time::now_epoch;
 
 struct SpaceAccum {
     space_id: String,
@@ -64,7 +62,7 @@ pub(super) fn task_dimensions(
     if !matches!(task, TaskKind::TextEmbedding | TaskKind::VisualEmbedding) {
         return Ok(Vec::new());
     }
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "space dimensions prepare",
         conn.prepare(
             "SELECT DISTINCT dimensions FROM analysis_vectors
@@ -78,7 +76,7 @@ pub(super) fn task_dimensions(
             |row| row.get::<_, i64>(0),
         )
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let rows = db::map_db("space dimensions query", rows)?;
+    let rows = crate::storage::db::map_db("space dimensions query", rows)?;
     Ok(rows
         .into_iter()
         .filter_map(|value| u32::try_from(value.max(0)).ok())
@@ -126,7 +124,7 @@ fn space_usage_for_tasks(
         external_cost_cents: 0,
         local_cost_cents: 0,
     };
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "space usage prepare",
         conn.prepare(
             "SELECT task_kind, cost_cents, status, external FROM analysis_usage
@@ -143,7 +141,7 @@ fn space_usage_for_tasks(
             ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let rows = db::map_db("space usage query", rows)?;
+    let rows = crate::storage::db::map_db("space usage query", rows)?;
     for (task_kind, cost_cents, status, external) in rows {
         if !allowed.contains(task_kind.as_str()) {
             continue;
@@ -187,7 +185,7 @@ fn usage_today_summary(conn: &Connection) -> Result<IndexUsageToday, ApiError> {
         local_calls: 0,
         local_spent_cents: 0,
     };
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "usage today prepare",
         conn.prepare("SELECT cost_cents, status, external FROM analysis_usage WHERE day = ?1"),
     )?;
@@ -200,7 +198,7 @@ fn usage_today_summary(conn: &Connection) -> Result<IndexUsageToday, ApiError> {
             ))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let rows = db::map_db("usage today query", rows)?;
+    let rows = crate::storage::db::map_db("usage today query", rows)?;
     for (cost_cents, status, external) in rows {
         if !matches!(status.as_str(), "succeeded" | "failed" | "unknown") {
             continue;
@@ -219,8 +217,8 @@ fn usage_today_summary(conn: &Connection) -> Result<IndexUsageToday, ApiError> {
 
 pub(crate) fn index_status(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(values, &["task_kind"], "index status params")?;
-        let parsed: AnalysisIndexStatusParams = params::deserialize(values)?;
+        crate::process::params::check_known_keys(values, &["task_kind"], "index status params")?;
+        let parsed: AnalysisIndexStatusParams = crate::process::params::deserialize(values)?;
         if let Some(task) = parsed.task_kind
             && !is_configurable_task(task)
         {
@@ -371,7 +369,7 @@ pub(crate) fn index_status(state: &CoreState, values: &Value) -> (Result<Value, 
             }
         }
         let stored_spaces: Vec<(String, String, String, String)> = {
-            let mut statement = db::map_db(
+            let mut statement = crate::storage::db::map_db(
                 "stored spaces prepare",
                 conn.prepare(
                     "SELECT task_kind, provider_id, model, model_version FROM analysis_vectors
@@ -393,7 +391,7 @@ pub(crate) fn index_status(state: &CoreState, values: &Value) -> (Result<Value, 
                     ))
                 })
                 .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-            db::map_db("stored spaces query", rows)?
+            crate::storage::db::map_db("stored spaces query", rows)?
         };
         for (task_text, provider_id, model, model_version) in stored_spaces {
             let Some(task) = parse_task_kind(&task_text) else {
@@ -500,7 +498,8 @@ pub(crate) fn index_status(state: &CoreState, values: &Value) -> (Result<Value, 
             spaces: space_views,
             usage_today,
         };
-        serde_json::to_value(result).map_err(|error| db::internal_error("result encode", error))
+        serde_json::to_value(result)
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }

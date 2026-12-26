@@ -15,14 +15,9 @@ use super::paths::validate_package_dir_path;
 use super::receipts::{ReceiptRow, insert_receipt, load_receipt};
 use super::{conflict, invalid, validate_id, validate_transfer_id};
 use crate::assets::{self};
-use crate::blob;
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
-use crate::placement;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // admin.transfer.import
@@ -48,7 +43,7 @@ fn import_inner(
     request_id: &str,
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "admin.transfer.import";
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &[
             "transfer_id",
@@ -60,12 +55,12 @@ fn import_inner(
     )?;
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     let placement_override = match object.get("placement_override") {
         None => None,
-        Some(raw) => Some(placement::parse_placement_value(raw)?),
+        Some(raw) => Some(crate::assets::placement::parse_placement_value(raw)?),
     };
-    let parsed: TransferImportParams = params::deserialize(values)?;
+    let parsed: TransferImportParams = crate::process::params::deserialize(values)?;
     let transfer_id = validate_transfer_id(&parsed.transfer_id, "transfer_id")?;
     let source_library_id = validate_id(&parsed.source_library_id, "source_library_id")?;
     if source_library_id == state.library_id() {
@@ -112,12 +107,12 @@ fn import_inner(
     let target_placement = placement_override
         .clone()
         .unwrap_or_else(|| manifest.asset.placement.clone());
-    placement::validate_placement(&target_placement, "placement_override.path")?;
+    crate::assets::placement::validate_placement(&target_placement, "placement_override.path")?;
 
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
 
     // Check an existing import receipt before doing any blob work.
     {
@@ -134,8 +129,9 @@ fn import_inner(
             );
         }
         if let Some(key) = idempotency_key
-            && let Some(replayed) =
-                store::check_idempotency(&conn, &principal, METHOD, key, &hash, now)?
+            && let Some(replayed) = crate::storage::store::check_idempotency(
+                &conn, &principal, METHOD, key, &hash, now,
+            )?
         {
             return Ok(replayed);
         }
@@ -143,10 +139,10 @@ fn import_inner(
     }
 
     // Stage all blobs into the target content-addressed store outside locks.
-    let mut placed: Vec<blob::PlacedBlob> = Vec::with_capacity(blob_sizes.len());
+    let mut placed: Vec<crate::storage::blob::PlacedBlob> = Vec::with_capacity(blob_sizes.len());
     for (sha, size) in &blob_sizes {
         let source = package_path.join("blobs").join(sha);
-        let staged = blob::stage_raw_source_file(
+        let staged = crate::storage::blob::stage_raw_source_file(
             state.library.root(),
             &source,
             sha.clone(),
@@ -188,14 +184,15 @@ fn import_inner(
         package_digest: package_digest.clone(),
     };
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
 
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         drop(conn);
         drop(placed);
         return Ok(replayed);
@@ -211,7 +208,7 @@ fn import_inner(
             &package_digest,
             Some(&target_placement),
         )?;
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         drop(conn);
         drop(placed);
         return Ok(value);
@@ -224,9 +221,10 @@ fn import_inner(
         .with_detail("asset_id", asset_id));
     }
     check_import_version_id_conflicts(&tx, &manifest)?;
-    if let Some(owner) = placement::find_active_placement_owner(&tx, &target_placement.path, None)?
+    if let Some(owner) =
+        crate::assets::placement::find_active_placement_owner(&tx, &target_placement.path, None)?
     {
-        return Err(placement::placement_conflict_error(
+        return Err(crate::assets::placement::placement_conflict_error(
             &owner,
             &target_placement.path,
         ));
@@ -258,7 +256,7 @@ fn import_inner(
         &now_text,
     )?;
     let resource = format!("asset:{asset_id}");
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -282,8 +280,8 @@ fn import_inner(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    store::insert_event(
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+    crate::storage::store::insert_event(
         &tx,
         "transfer.imported",
         &now_text,
@@ -300,9 +298,9 @@ fn import_inner(
             "actor": auth.event_actor(),
         }),
     )
-    .map_err(|error| db::internal_error("event insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -313,16 +311,16 @@ fn import_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    crate::fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     drop(placed);
-    crate::fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
 
     // Best-effort derived rebuild outside the transaction; imported authority
     // rows stay committed even if a derivation pass fails.
     if let Err(error) = crate::search::reconcile_search_index(state) {
-        crate::log::warn(
+        crate::process::log::warn(
             "transfer_search_reconcile_failed",
             &[
                 ("error_code", Value::String(error.code.as_str().to_string())),
@@ -360,8 +358,9 @@ fn replay_import_value(
         .cloned()
         .or_else(|| requested_placement.map(|placement| json!({ "path": placement.path })))
         .unwrap_or_else(|| json!({ "path": "/" }));
-    let placement: Placement = serde_json::from_value(placement_value)
-        .map_err(|error| db::internal_error("transfer import placement decode", error))?;
+    let placement: Placement = serde_json::from_value(placement_value).map_err(|error| {
+        crate::storage::db::internal_error("transfer import placement decode", error)
+    })?;
     if let Some(requested) = requested_placement
         && requested.path != placement.path
     {
@@ -401,7 +400,8 @@ fn replay_import_value(
         already_imported: true,
         package_digest: package_digest.to_string(),
     };
-    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&result)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }
 
 fn insert_imported_asset(
@@ -413,14 +413,14 @@ fn insert_imported_asset(
 ) -> Result<(), ApiError> {
     let metadata_fields = &manifest.asset.metadata.fields;
     let scenes_a = serde_json::to_string(&metadata_fields.applicable_scenes)
-        .map_err(|error| db::internal_error("scene encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("scene encode", error))?;
     let scenes_b = serde_json::to_string(&metadata_fields.avoid_scenes)
-        .map_err(|error| db::internal_error("scene encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("scene encode", error))?;
     let tags_json = serde_json::to_string(&metadata_fields.tags)
-        .map_err(|error| db::internal_error("tags encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("tags encode", error))?;
     let created_by_json = serde_json::to_string(&manifest.asset.created_by)
-        .map_err(|error| db::internal_error("created_by encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("created_by encode", error))?;
+    crate::storage::db::map_db(
         "transfer asset insert",
         conn.execute(
             "INSERT INTO assets(
@@ -457,8 +457,8 @@ fn insert_imported_asset(
     }
     for (field, source) in &manifest.asset.metadata.field_sources {
         let source_json = serde_json::to_string(source)
-            .map_err(|error| db::internal_error("field source encode", error))?;
-        db::map_db(
+            .map_err(|error| crate::storage::db::internal_error("field source encode", error))?;
+        crate::storage::db::map_db(
             "transfer field source insert",
             conn.execute(
                 "INSERT INTO metadata_field_sources(asset_id, field, source_json)
@@ -469,10 +469,10 @@ fn insert_imported_asset(
     }
     for entry in &manifest.asset.metadata.history {
         let source_json = serde_json::to_string(&entry.source)
-            .map_err(|error| db::internal_error("history source encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("history source encode", error))?;
         let changes_json = serde_json::to_string(&entry.changes)
-            .map_err(|error| db::internal_error("history changes encode", error))?;
-        db::map_db(
+            .map_err(|error| crate::storage::db::internal_error("history changes encode", error))?;
+        crate::storage::db::map_db(
             "transfer history insert",
             conn.execute(
                 "INSERT INTO metadata_history(asset_id, revision, at, source_json, changes_json)
@@ -495,9 +495,9 @@ fn insert_imported_asset(
         .cloned()
         .unwrap_or_else(|| import_field_source(now_text));
     let relation_source_json = serde_json::to_string(&relation_source)
-        .map_err(|error| db::internal_error("relation source encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("relation source encode", error))?;
     for relation in &manifest.asset.relations {
-        db::map_db(
+        crate::storage::db::map_db(
             "transfer relation insert",
             conn.execute(
                 "INSERT INTO asset_relations(asset_id, kind, target_asset_id, source_json)
@@ -512,13 +512,15 @@ fn insert_imported_asset(
         )?;
     }
     if let Some(derivation) = &manifest.asset.derivation {
-        let selection_json = serde_json::to_string(&derivation.selection)
-            .map_err(|error| db::internal_error("derivation selection encode", error))?;
-        let params_json = serde_json::to_string(&derivation.params)
-            .map_err(|error| db::internal_error("derivation params encode", error))?;
+        let selection_json = serde_json::to_string(&derivation.selection).map_err(|error| {
+            crate::storage::db::internal_error("derivation selection encode", error)
+        })?;
+        let params_json = serde_json::to_string(&derivation.params).map_err(|error| {
+            crate::storage::db::internal_error("derivation params encode", error)
+        })?;
         let delivery_id = match &derivation.source_delivery_id {
             Some(delivery_id) => {
-                let exists: bool = db::map_db(
+                let exists: bool = crate::storage::db::map_db(
                     "transfer derivation delivery lookup",
                     conn.query_row(
                         "SELECT COUNT(*) > 0 FROM export_deliveries WHERE delivery_id = ?1",
@@ -533,7 +535,7 @@ fn insert_imported_asset(
         let delivery_index = delivery_id
             .as_ref()
             .and(derivation.source_delivery_item_index);
-        db::map_db(
+        crate::storage::db::map_db(
             "transfer derivation insert",
             conn.execute(
                 "INSERT INTO asset_derivations(
@@ -557,7 +559,7 @@ fn insert_imported_asset(
         )?;
     }
     insert_imported_rights(conn, &manifest.asset_id, &manifest.asset.rights)?;
-    store::insert_event(
+    crate::storage::store::insert_event(
         conn,
         "asset.created",
         now_text,
@@ -569,25 +571,25 @@ fn insert_imported_asset(
             "actor": actor,
         }),
     )
-    .map_err(|error| db::internal_error("event insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
     for version in &manifest.versions {
-        store::insert_outbox(
+        crate::storage::store::insert_outbox(
             conn,
             "derived.version_stats",
             &json!({ "asset_id": manifest.asset_id, "version_id": version.version_id }),
             now_text,
         )
-        .map_err(|error| db::internal_error("outbox insert", error))?;
-        store::insert_outbox(
+        .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
+        crate::storage::store::insert_outbox(
             conn,
             "derived.preview",
             &json!({ "asset_id": manifest.asset_id, "version_id": version.version_id }),
             now_text,
         )
-        .map_err(|error| db::internal_error("outbox insert", error))?;
+        .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
     }
-    store::set_setting(conn, "search_documents_reconcile", "true")?;
-    store::bump_index_generation(conn)?;
+    crate::storage::store::set_setting(conn, "search_documents_reconcile", "true")?;
+    crate::storage::store::bump_index_generation(conn)?;
     Ok(())
 }
 
@@ -613,16 +615,16 @@ fn insert_imported_version(
     version: &PackageVersion,
 ) -> Result<(), ApiError> {
     let created_by_json = serde_json::to_string(&version.created_by)
-        .map_err(|error| db::internal_error("created_by encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("created_by encode", error))?;
     let facts_json = serde_json::to_string(&version.technical_facts)
-        .map_err(|error| db::internal_error("facts encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("facts encode", error))?;
     let frame_map_json = serde_json::to_string(&version.frame_map)
-        .map_err(|error| db::internal_error("frame map encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("frame map encode", error))?;
     let sequences_json = serde_json::to_string(&version.sequences)
-        .map_err(|error| db::internal_error("sequences encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("sequences encode", error))?;
     let summary_json = serde_json::to_string(&version.summary)
-        .map_err(|error| db::internal_error("summary encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("summary encode", error))?;
+    crate::storage::db::map_db(
         "transfer version insert",
         conn.execute(
             "INSERT INTO asset_versions(
@@ -648,14 +650,14 @@ fn insert_imported_version(
     let mut file_refs: Vec<&PackageFileRef> = version.file_refs.iter().collect();
     file_refs.sort_by_key(|file_ref| file_ref.position);
     for file_ref in file_refs {
-        let facts_json = match &file_ref.technical_facts {
-            Some(facts) => Some(
-                serde_json::to_string(facts)
-                    .map_err(|error| db::internal_error("file facts encode", error))?,
-            ),
-            None => None,
-        };
-        db::map_db(
+        let facts_json =
+            match &file_ref.technical_facts {
+                Some(facts) => Some(serde_json::to_string(facts).map_err(|error| {
+                    crate::storage::db::internal_error("file facts encode", error)
+                })?),
+                None => None,
+            };
+        crate::storage::db::map_db(
             "transfer file ref insert",
             conn.execute(
                 "INSERT INTO version_file_refs(
@@ -708,8 +710,8 @@ fn insert_imported_rights(
     let (note_k, note_v) = fetch(RightsField::Note);
     let review_text = rs_v.unwrap_or_else(|| "unknown".to_string());
     let updated_by_json = serde_json::to_string(&rights.updated_by)
-        .map_err(|error| db::internal_error("rights updated_by encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("rights updated_by encode", error))?;
+    crate::storage::db::map_db(
         "transfer rights insert",
         conn.execute(
             "INSERT INTO asset_rights(
@@ -747,10 +749,10 @@ fn insert_imported_rights(
     )?;
     for entry in &rights.history {
         let source_json = serde_json::to_string(&entry.source)
-            .map_err(|error| db::internal_error("rights source encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("rights source encode", error))?;
         let changes_json = serde_json::to_string(&entry.changes)
-            .map_err(|error| db::internal_error("rights changes encode", error))?;
-        db::map_db(
+            .map_err(|error| crate::storage::db::internal_error("rights changes encode", error))?;
+        crate::storage::db::map_db(
             "transfer rights history insert",
             conn.execute(
                 "INSERT INTO asset_rights_history(
@@ -779,13 +781,13 @@ fn apply_import_collections(
 ) -> Result<Vec<Value>, ApiError> {
     let mut applied = Vec::new();
     let actor_json = serde_json::to_string(&auth.actor_ref())
-        .map_err(|error| db::internal_error("actor encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("actor encode", error))?;
     let source = import_field_source(now_text);
     let source_json = serde_json::to_string(&source)
-        .map_err(|error| db::internal_error("field source encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("field source encode", error))?;
     let mut has_membership = false;
     for collection in &manifest.asset.collections {
-        let existing: Option<(String, String, i64)> = db::map_db(
+        let existing: Option<(String, String, i64)> = crate::storage::db::map_db(
             "transfer collection lookup",
             conn.query_row(
                 "SELECT collection_id, name, revision FROM collections WHERE name = ?1",
@@ -798,7 +800,7 @@ fn apply_import_collections(
             Some((id, _, revision)) => (id, revision.max(0) as u64, false),
             None => {
                 let id = uuid::Uuid::new_v4().to_string();
-                db::map_db(
+                crate::storage::db::map_db(
                     "transfer collection insert",
                     conn.execute(
                         "INSERT INTO collections(
@@ -814,7 +816,7 @@ fn apply_import_collections(
                         ],
                     ),
                 )?;
-                store::insert_event(
+                crate::storage::store::insert_event(
                     conn,
                     "collection.created",
                     now_text,
@@ -825,9 +827,9 @@ fn apply_import_collections(
                         "actor": auth.event_actor(),
                     }),
                 )
-                .map_err(|error| db::internal_error("event insert", error))?;
+                .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
                 let resource = format!("collection:{id}");
-                store::insert_audit(
+                crate::storage::store::insert_audit(
                     conn,
                     &auth.audit_record(
                         now_text,
@@ -844,11 +846,11 @@ fn apply_import_collections(
                         }),
                     ),
                 )
-                .map_err(|error| db::internal_error("audit insert", error))?;
+                .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
                 (id, 1u64, true)
             }
         };
-        let already_member: bool = db::map_db(
+        let already_member: bool = crate::storage::db::map_db(
             "transfer collection member lookup",
             conn.query_row(
                 "SELECT COUNT(*) > 0 FROM collection_members
@@ -858,7 +860,7 @@ fn apply_import_collections(
             ),
         )?;
         if !already_member {
-            db::map_db(
+            crate::storage::db::map_db(
                 "transfer collection member insert",
                 conn.execute(
                     "INSERT INTO collection_members(collection_id, asset_id, added_at, added_by_json)
@@ -867,7 +869,7 @@ fn apply_import_collections(
                 ),
             )?;
             let next_revision = target_revision.saturating_add(1);
-            db::map_db(
+            crate::storage::db::map_db(
                 "transfer collection revision bump",
                 conn.execute(
                     "UPDATE collections SET revision = ?1, updated_at = ?2
@@ -875,7 +877,7 @@ fn apply_import_collections(
                     params![next_revision as i64, now_text, collection_id],
                 ),
             )?;
-            store::insert_event(
+            crate::storage::store::insert_event(
                 conn,
                 "collection.updated",
                 now_text,
@@ -887,9 +889,9 @@ fn apply_import_collections(
                     "actor": auth.event_actor(),
                 }),
             )
-            .map_err(|error| db::internal_error("event insert", error))?;
+            .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
             let resource = format!("collection:{collection_id}");
-            store::insert_audit(
+            crate::storage::store::insert_audit(
                 conn,
                 &auth.audit_record(
                     now_text,
@@ -907,7 +909,7 @@ fn apply_import_collections(
                     }),
                 ),
             )
-            .map_err(|error| db::internal_error("audit insert", error))?;
+            .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
             has_membership = true;
         }
         applied.push(json!({
@@ -918,7 +920,7 @@ fn apply_import_collections(
             "added": !already_member,
         }));
     }
-    let field_source_exists: bool = db::map_db(
+    let field_source_exists: bool = crate::storage::db::map_db(
         "transfer collections source lookup",
         conn.query_row(
             "SELECT COUNT(*) > 0 FROM metadata_field_sources
@@ -928,7 +930,7 @@ fn apply_import_collections(
         ),
     )?;
     if has_membership && !field_source_exists {
-        db::map_db(
+        crate::storage::db::map_db(
             "transfer collections source insert",
             conn.execute(
                 "INSERT INTO metadata_field_sources(asset_id, field, source_json)

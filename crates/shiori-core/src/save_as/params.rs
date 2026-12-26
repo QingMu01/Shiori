@@ -6,7 +6,6 @@ use shiori_api::{
 };
 
 use crate::metadata::TagNormalizer;
-use crate::placement;
 
 pub(super) const METHOD_SUBMIT: &str = "assets.save_as";
 
@@ -380,7 +379,7 @@ pub(super) fn parse_save_as_timing(raw: &Value) -> Result<SaveAsTiming, ApiError
 }
 
 pub(super) fn parse_raw_params(values: &Value) -> Result<RawSaveAs, ApiError> {
-    crate::params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &[
             "asset_id",
@@ -395,16 +394,19 @@ pub(super) fn parse_raw_params(values: &Value) -> Result<RawSaveAs, ApiError> {
     )?;
     let object = values
         .as_object()
-        .ok_or_else(|| crate::params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     let asset_id_value = object.get("asset_id").ok_or_else(|| {
-        crate::params::invalid_params("missing field `asset_id`")
+        crate::process::params::invalid_params("missing field `asset_id`")
             .with_detail("field", "asset_id")
             .with_detail("reason", "missing_field")
     })?;
-    let asset_id = crate::params::require_string(asset_id_value, "asset_id", false)?.to_string();
+    let asset_id =
+        crate::process::params::require_string(asset_id_value, "asset_id", false)?.to_string();
     let version_id = match object.get("version_id") {
         None => None,
-        Some(value) => Some(crate::params::require_string(value, "version_id", false)?.to_string()),
+        Some(value) => {
+            Some(crate::process::params::require_string(value, "version_id", false)?.to_string())
+        }
     };
     let selection = match object.get("selection") {
         None => None,
@@ -412,7 +414,7 @@ pub(super) fn parse_raw_params(values: &Value) -> Result<RawSaveAs, ApiError> {
     };
     let placement = match object.get("placement") {
         None => None,
-        Some(value) => Some(placement::parse_placement_value(value)?),
+        Some(value) => Some(crate::assets::placement::parse_placement_value(value)?),
     };
     let metadata = match object.get("metadata") {
         None => None,
@@ -422,7 +424,7 @@ pub(super) fn parse_raw_params(values: &Value) -> Result<RawSaveAs, ApiError> {
     let delivery_id = match object.get("delivery_id") {
         None => None,
         Some(value) => {
-            Some(crate::params::require_string(value, "delivery_id", false)?.to_string())
+            Some(crate::process::params::require_string(value, "delivery_id", false)?.to_string())
         }
     };
     let delivery_item_index = match object.get("delivery_item_index") {

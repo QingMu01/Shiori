@@ -394,11 +394,11 @@ pub fn rehash_backup_manifest(backup_dir: &Path, mutate: impl FnOnce(&mut Value)
     let bytes = fs::read(&manifest_path).expect("manifest");
     let mut value: Value = serde_json::from_slice(&bytes).expect("manifest json");
     let catalog_bytes = fs::read(backup_dir.join("catalog.db")).expect("catalog");
-    let catalog_sha = shiori_core::auth::sha256_hex(&catalog_bytes);
+    let catalog_sha = shiori_core::process::auth::sha256_hex(&catalog_bytes);
     value["catalog_sha256"] = Value::String(catalog_sha);
     mutate(&mut value);
-    let canonical =
-        shiori_core::canonical_json::canonical_json_bytes(&value).expect("canonical manifest");
+    let canonical = shiori_core::storage::canonical_json::canonical_json_bytes(&value)
+        .expect("canonical manifest");
     fs::write(&manifest_path, canonical).expect("write manifest");
 }
 

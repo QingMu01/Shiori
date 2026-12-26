@@ -17,18 +17,10 @@ use shiori_api::{
 use super::EXPORT_PROCESSOR_TIMEOUT;
 use super::finalize::export_cancel_requested;
 use crate::assets;
-use crate::auth::sha256_hex;
-use crate::blob;
-use crate::db;
-use crate::export_manifest::{
-    self, ResolvedExportSelection, SelectedOutputFrame, VersionManifestParts,
-};
-use crate::fault;
-use crate::jobs::{self};
-use crate::media;
-use crate::preview::{self, PreviewFilePixels};
-use crate::processor;
-use crate::state::CoreState;
+use crate::export::manifest::{ResolvedExportSelection, SelectedOutputFrame, VersionManifestParts};
+use crate::preview::PreviewFilePixels;
+use crate::process::auth::sha256_hex;
+use crate::process::state::CoreState;
 
 // ---------------------------------------------------------------------------
 // Export job runner and publish/recovery flow
@@ -50,7 +42,7 @@ pub(super) fn load_delivery_items(
     conn: &Connection,
     delivery_id: &str,
 ) -> Result<Vec<DeliveryItemRow>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "delivery items prepare",
         conn.prepare(
             "SELECT item_index, asset_id, version_id, bind_current, selection_json,
@@ -74,7 +66,7 @@ pub(super) fn load_delivery_items(
             })
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    db::map_db("delivery items query", mapped)
+    crate::storage::db::map_db("delivery items query", mapped)
 }
 
 #[derive(Clone, Copy)]
@@ -88,14 +80,14 @@ pub(super) struct ExportProcessorBudget {
 
 impl ExportProcessorBudget {
     pub(super) fn new(base_elapsed_ms: u64) -> Self {
-        let timeout =
-            fault::export_processor_timeout_override().unwrap_or(EXPORT_PROCESSOR_TIMEOUT);
+        let timeout = crate::process::fault::export_processor_timeout_override()
+            .unwrap_or(EXPORT_PROCESSOR_TIMEOUT);
         Self {
             base_elapsed_ms,
             timeout_ms: timeout.as_millis().min(u128::from(u64::MAX)) as u64,
             started_at: Instant::now(),
             synthetic_elapsed_ms: 0,
-            step_ms: fault::export_processor_step_override(),
+            step_ms: crate::process::fault::export_processor_step_override(),
         }
     }
 
@@ -130,7 +122,7 @@ impl ExportProcessorBudget {
         if let Some(step_ms) = self.step_ms {
             self.synthetic_elapsed_ms = self.synthetic_elapsed_ms.saturating_add(step_ms);
         }
-        let delay = fault::export_processor_delay();
+        let delay = crate::process::fault::export_processor_delay();
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
@@ -174,18 +166,20 @@ fn verification_error(item: &DeliveryItemRow, path: &str, field: &str) -> ApiErr
 fn write_candidate_file(path: &Path, bytes: &[u8]) -> Result<(), ApiError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
-            db::internal_error("export candidate dir", format!("failed: {error}"))
+            crate::storage::db::internal_error("export candidate dir", format!("failed: {error}"))
         })?;
     }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    let mut file = options
-        .open(path)
-        .map_err(|error| db::internal_error("export candidate create", format!("{error}")))?;
-    file.write_all(bytes)
-        .map_err(|error| db::internal_error("export candidate write", format!("{error}")))?;
-    file.sync_all()
-        .map_err(|error| db::internal_error("export candidate sync", format!("{error}")))?;
+    let mut file = options.open(path).map_err(|error| {
+        crate::storage::db::internal_error("export candidate create", format!("{error}"))
+    })?;
+    file.write_all(bytes).map_err(|error| {
+        crate::storage::db::internal_error("export candidate write", format!("{error}"))
+    })?;
+    file.sync_all().map_err(|error| {
+        crate::storage::db::internal_error("export candidate sync", format!("{error}"))
+    })?;
     Ok(())
 }
 
@@ -245,14 +239,15 @@ fn process_export_item_inner(
         let profile = crate::content::load_profile_view(&conn, &version.version_id)?;
         (version, class, profile)
     };
-    let package_mode = export_manifest::is_package_version(&version);
+    let package_mode = crate::export::manifest::is_package_version(&version);
 
     let files = if version.frame_map.mode == shiori_api::FrameStructureMode::None {
         Vec::new()
     } else {
-        preview::load_version_preview_files(state.library.root(), &version)?
+        crate::preview::load_version_preview_files(state.library.root(), &version)?
     };
-    let parts: VersionManifestParts = export_manifest::compute_version_parts(&version, &files)?;
+    let parts: VersionManifestParts =
+        crate::export::manifest::compute_version_parts(&version, &files)?;
     let mut outputs: Vec<ExportManifestOutput> = Vec::new();
     let mut item_output_bytes = 0u64;
     let mut next_output_index = output_index_start;
@@ -260,28 +255,29 @@ fn process_export_item_inner(
     let processor: shiori_api::ExportManifestProcessor = match mode {
         ExportMode::Frames => {
             let stored_selection: Value = serde_json::from_str(&item.selection_json)
-                .map_err(|error| db::internal_error("selection decode", error))?;
+                .map_err(|error| crate::storage::db::internal_error("selection decode", error))?;
             let resolved = ResolvedExportSelection::from_stored_json(&stored_selection)?;
             let selected: Vec<SelectedOutputFrame> =
-                export_manifest::selected_output_frames(&resolved, &version)?;
+                crate::export::manifest::selected_output_frames(&resolved, &version)?;
             let total = selected.len() as u32;
             for (output_position, selection) in selected.iter().enumerate() {
                 budget.check(item)?;
                 if export_cancel_requested(state, job_id) {
-                    return Err(jobs::job_cancelled_error(job_id));
+                    return Err(crate::jobs::job_cancelled_error(job_id));
                 }
-                let info = parts
-                    .frames
-                    .get(&selection.frame_key)
-                    .ok_or_else(|| db::internal_error("frame lookup", "frame missing"))?;
+                let info = parts.frames.get(&selection.frame_key).ok_or_else(|| {
+                    crate::storage::db::internal_error("frame lookup", "frame missing")
+                })?;
                 let file = find_preview_file(
                     &files,
                     info.selected.source_file,
                     info.selected.source_file_ordinal,
                 )
-                .ok_or_else(|| db::internal_error("file lookup", "source file missing"))?;
-                let canvas = preview::render_frame_canvas(file, &info.selected)?;
-                let png = processor::encode_rgba_png(
+                .ok_or_else(|| {
+                    crate::storage::db::internal_error("file lookup", "source file missing")
+                })?;
+                let canvas = crate::preview::render_frame_canvas(file, &info.selected)?;
+                let png = crate::preview::processor::encode_rgba_png(
                     info.display_size.width,
                     info.display_size.height,
                     &canvas,
@@ -295,22 +291,25 @@ fn process_export_item_inner(
                     .with_detail("reason", "output_file_too_large")
                     .with_detail("max_bytes", MAX_EXPORT_OUTPUT_FILE_BYTES));
                 }
-                let path =
-                    export_manifest::frame_output_path(item.index, output_position as u32, total);
+                let path = crate::export::manifest::frame_output_path(
+                    item.index,
+                    output_position as u32,
+                    total,
+                );
                 let candidate_path = outputs_dir.join(&path);
                 write_candidate_file(&candidate_path, &png)?;
                 let disk_bytes = fs::read(&candidate_path).map_err(|error| {
-                    db::internal_error("export candidate read", format!("{error}"))
+                    crate::storage::db::internal_error("export candidate read", format!("{error}"))
                 })?;
                 if disk_bytes != png {
                     return Err(verification_error(item, &path, "sha256"));
                 }
                 let size_bytes = disk_bytes.len() as u64;
                 let sha256 = sha256_hex(&disk_bytes);
-                if export_manifest::verify_png_no_ancillary(&disk_bytes).is_err() {
+                if crate::export::manifest::verify_png_no_ancillary(&disk_bytes).is_err() {
                     return Err(verification_error(item, &path, "chunks"));
                 }
-                let decoded = media::decode_png_bytes(&disk_bytes)
+                let decoded = crate::preview::media::decode_png_bytes(&disk_bytes)
                     .map_err(|_| verification_error(item, &path, "png_decode"))?;
                 if decoded.width != info.display_size.width
                     || decoded.height != info.display_size.height
@@ -331,7 +330,7 @@ fn process_export_item_inner(
                     .with_detail("reason", "export_total_bytes_limit_exceeded")
                     .with_detail("max_bytes", MAX_EXPORT_TOTAL_BYTES));
                 }
-                outputs.push(export_manifest::frame_output_entry(
+                outputs.push(crate::export::manifest::frame_output_entry(
                     next_output_index,
                     path,
                     size_bytes,
@@ -347,13 +346,13 @@ fn process_export_item_inner(
                 next_output_index = next_output_index.saturating_add(1);
                 item_output_bytes = item_output_bytes.saturating_add(size_bytes);
             }
-            export_manifest::frame_processor(resolved.manifest_params())
+            crate::export::manifest::frame_processor(resolved.manifest_params())
         }
         ExportMode::SourceFiles => {
             for (file_ref_index, file_ref) in version.file_refs.iter().enumerate() {
                 budget.check(item)?;
                 if export_cancel_requested(state, job_id) {
-                    return Err(jobs::job_cancelled_error(job_id));
+                    return Err(crate::jobs::job_cancelled_error(job_id));
                 }
                 if file_ref.size_bytes > MAX_EXPORT_OUTPUT_FILE_BYTES {
                     return Err(ApiError::new(
@@ -364,9 +363,13 @@ fn process_export_item_inner(
                     .with_detail("reason", "output_file_too_large")
                     .with_detail("max_bytes", MAX_EXPORT_OUTPUT_FILE_BYTES));
                 }
-                let blob_path = blob::blob_path(state.library.root(), &file_ref.blob_sha256);
+                let blob_path =
+                    crate::storage::blob::blob_path(state.library.root(), &file_ref.blob_sha256);
                 let bytes = fs::read(&blob_path).map_err(|error| {
-                    db::internal_error("export source blob read", format!("{error}"))
+                    crate::storage::db::internal_error(
+                        "export source blob read",
+                        format!("{error}"),
+                    )
                 })?;
                 let size_bytes = bytes.len() as u64;
                 let sha256 = sha256_hex(&bytes);
@@ -375,7 +378,7 @@ fn process_export_item_inner(
                         .relative_path
                         .clone()
                         .unwrap_or_else(|| file_ref.name.clone());
-                    let path = export_manifest::package_output_path(item.index, &relative)?;
+                    let path = crate::export::manifest::package_output_path(item.index, &relative)?;
                     if outputs.iter().any(|existing| existing.path == path) {
                         return Err(ApiError::new(
                             ErrorCode::InvalidRequest,
@@ -386,7 +389,7 @@ fn process_export_item_inner(
                     }
                     path
                 } else {
-                    export_manifest::source_output_path(item.index, file_ref_index as u32)
+                    crate::export::manifest::source_output_path(item.index, file_ref_index as u32)
                 };
                 if size_bytes != file_ref.size_bytes || sha256 != file_ref.blob_sha256 {
                     return Err(verification_error(item, &path, "sha256"));
@@ -394,7 +397,7 @@ fn process_export_item_inner(
                 let candidate_path = outputs_dir.join(&path);
                 write_candidate_file(&candidate_path, &bytes)?;
                 let disk_bytes = fs::read(&candidate_path).map_err(|error| {
-                    db::internal_error("export candidate read", format!("{error}"))
+                    crate::storage::db::internal_error("export candidate read", format!("{error}"))
                 })?;
                 if disk_bytes.len() as u64 != size_bytes || sha256_hex(&disk_bytes) != sha256 {
                     return Err(verification_error(item, &path, "sha256"));
@@ -409,7 +412,7 @@ fn process_export_item_inner(
                     .with_detail("reason", "export_total_bytes_limit_exceeded")
                     .with_detail("max_bytes", MAX_EXPORT_TOTAL_BYTES));
                 }
-                outputs.push(export_manifest::source_output_entry(
+                outputs.push(crate::export::manifest::source_output_entry(
                     next_output_index,
                     path,
                     size_bytes,
@@ -423,7 +426,7 @@ fn process_export_item_inner(
                 item_output_bytes = item_output_bytes.saturating_add(size_bytes);
             }
             if package_mode {
-                let mut processor = export_manifest::package_processor(json!({
+                let mut processor = crate::export::manifest::package_processor(json!({
                     "format": "package",
                     "mode": ExportMode::SourceFiles.as_str(),
                 }));
@@ -447,7 +450,7 @@ fn process_export_item_inner(
                 }
                 processor
             } else {
-                export_manifest::frame_processor(json!({
+                crate::export::manifest::frame_processor(json!({
                     "format": ExportFormat::Png.as_str(),
                     "mode": ExportMode::SourceFiles.as_str(),
                 }))
@@ -455,23 +458,29 @@ fn process_export_item_inner(
         }
         ExportMode::TimedFrames => {
             let stored_selection: Value = serde_json::from_str(&item.selection_json)
-                .map_err(|error| db::internal_error("selection decode", error))?;
+                .map_err(|error| crate::storage::db::internal_error("selection decode", error))?;
             if stored_selection.get("scope").and_then(Value::as_str) != Some("timed") {
-                return Err(db::internal_error(
+                return Err(crate::storage::db::internal_error(
                     "timed export selection",
                     "stored timed selection scope is invalid",
                 ));
             }
             let timed_value = stored_selection.get("timed").cloned().ok_or_else(|| {
-                db::internal_error("timed export selection", "stored timed spec is missing")
+                crate::storage::db::internal_error(
+                    "timed export selection",
+                    "stored timed spec is missing",
+                )
             })?;
             let spec: TimedSamplingSpec = serde_json::from_value(timed_value)
-                .map_err(|error| db::internal_error("timed spec decode", error))?;
+                .map_err(|error| crate::storage::db::internal_error("timed spec decode", error))?;
             let stored_plan_value = stored_selection.get("plan").cloned().ok_or_else(|| {
-                db::internal_error("timed export selection", "stored timed plan is missing")
+                crate::storage::db::internal_error(
+                    "timed export selection",
+                    "stored timed plan is missing",
+                )
             })?;
             let stored_plan: TimedSamplingPlan = serde_json::from_value(stored_plan_value)
-                .map_err(|error| db::internal_error("timed plan decode", error))?;
+                .map_err(|error| crate::storage::db::internal_error("timed plan decode", error))?;
             let resolved = crate::timed::resolve_timed_track(
                 state,
                 &item.asset_id,
@@ -501,9 +510,13 @@ fn process_export_item_inner(
             let mapped =
                 crate::timed::map_targets_to_frames(&plan, &resolved.track, &resolved.frames)?;
             let (blob_path, expected_blob_sha) = crate::timed::primary_blob_path(state, &version)?;
-            let (actual_sha, _) = media::file_sha256(&blob_path).map_err(|error| {
-                db::internal_error("export source blob hash", format!("{error}"))
-            })?;
+            let (actual_sha, _) =
+                crate::preview::media::file_sha256(&blob_path).map_err(|error| {
+                    crate::storage::db::internal_error(
+                        "export source blob hash",
+                        format!("{error}"),
+                    )
+                })?;
             if actual_sha != expected_blob_sha {
                 return Err(ApiError::new(
                     ErrorCode::InvalidRequest,
@@ -538,22 +551,28 @@ fn process_export_item_inner(
                 || {
                     budget_ref.check(item)?;
                     if export_cancel_requested(state, job_id) {
-                        return Err(jobs::job_cancelled_error(job_id));
+                        return Err(crate::jobs::job_cancelled_error(job_id));
                     }
                     Ok(())
                 },
                 |source| {
                     budget_ref.check(item)?;
                     if export_cancel_requested(state, job_id) {
-                        return Err(jobs::job_cancelled_error(job_id));
+                        return Err(crate::jobs::job_cancelled_error(job_id));
                     }
                     let decode_index = source.frame.decode_index;
                     let slots = groups.get(&decode_index).ok_or_else(|| {
-                        db::internal_error("timed export", "extracted source frame has no target")
+                        crate::storage::db::internal_error(
+                            "timed export",
+                            "extracted source frame has no target",
+                        )
                     })?;
                     let canvas = &source.pixels;
-                    let png =
-                        processor::encode_rgba_png(canvas.width, canvas.height, &canvas.rgba)?;
+                    let png = crate::preview::processor::encode_rgba_png(
+                        canvas.width,
+                        canvas.height,
+                        &canvas.rgba,
+                    )?;
                     if png.len() as u64 > MAX_EXPORT_OUTPUT_FILE_BYTES {
                         return Err(ApiError::new(
                             ErrorCode::InvalidRequest,
@@ -566,23 +585,27 @@ fn process_export_item_inner(
                     for &slot in slots {
                         budget_ref.check(item)?;
                         if export_cancel_requested(state, job_id) {
-                            return Err(jobs::job_cancelled_error(job_id));
+                            return Err(crate::jobs::job_cancelled_error(job_id));
                         }
-                        let path = export_manifest::timed_output_path(item.index, slot as u32);
+                        let path =
+                            crate::export::manifest::timed_output_path(item.index, slot as u32);
                         let candidate_path = outputs_dir.join(&path);
                         write_candidate_file(&candidate_path, &png)?;
                         let disk_bytes = fs::read(&candidate_path).map_err(|error| {
-                            db::internal_error("export candidate read", format!("{error}"))
+                            crate::storage::db::internal_error(
+                                "export candidate read",
+                                format!("{error}"),
+                            )
                         })?;
                         if disk_bytes != png {
                             return Err(verification_error(item, &path, "sha256"));
                         }
                         let size_bytes = disk_bytes.len() as u64;
                         let sha256 = sha256_hex(&disk_bytes);
-                        if export_manifest::verify_png_no_ancillary(&disk_bytes).is_err() {
+                        if crate::export::manifest::verify_png_no_ancillary(&disk_bytes).is_err() {
                             return Err(verification_error(item, &path, "chunks"));
                         }
-                        let decoded = media::decode_png_bytes(&disk_bytes)
+                        let decoded = crate::preview::media::decode_png_bytes(&disk_bytes)
                             .map_err(|_| verification_error(item, &path, "png_decode"))?;
                         if decoded.width != canvas.width || decoded.height != canvas.height {
                             return Err(verification_error(item, &path, "dimensions"));
@@ -623,13 +646,13 @@ fn process_export_item_inner(
             let mut timed_frames = Vec::with_capacity(mapped.len());
             for (slot, target) in mapped.iter().enumerate() {
                 let Some(output) = slot_outputs[slot].take() else {
-                    return Err(db::internal_error(
+                    return Err(crate::storage::db::internal_error(
                         "timed export",
                         "extracted source frame is missing",
                     ));
                 };
                 let output_index = output_base.saturating_add(slot as u32);
-                outputs.push(export_manifest::frame_output_entry(
+                outputs.push(crate::export::manifest::frame_output_entry(
                     output_index,
                     output.path.clone(),
                     output.size_bytes,
@@ -679,7 +702,7 @@ fn process_export_item_inner(
             }
         }
     };
-    let source = export_manifest::manifest_source(&item.asset_id, &version, asset_class);
+    let source = crate::export::manifest::manifest_source(&item.asset_id, &version, asset_class);
     let manifest_item = ExportManifestItem {
         index: item.index,
         source,

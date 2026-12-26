@@ -15,13 +15,10 @@ use super::index_head::load_index_head;
 use super::invalid;
 use super::providers::{load_provider, space_id_for_provider, validate_provider_id};
 use super::switch_apply::conflict_error;
-use crate::auth::sha256_hex;
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::now_rfc3339;
+use crate::process::auth::sha256_hex;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::now_rfc3339;
 
 struct ResolvedCompareSpace {
     info: AnalysisCompareSpaceInfo,
@@ -379,12 +376,12 @@ pub(crate) fn index_compare(
 ) -> (Result<Value, ApiError>, bool) {
     const METHOD: &str = "admin.analysis.index.compare";
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(
+        crate::process::params::check_known_keys(
             values,
             &["task_kind", "from", "to", "samples", "limit"],
             "index compare params",
         )?;
-        let parsed: AnalysisCompareParams = params::deserialize(values)?;
+        let parsed: AnalysisCompareParams = crate::process::params::deserialize(values)?;
         let k = validate_compare_params(&parsed)?;
         let (from_space, to_space) = {
             let conn = state.db.lock();
@@ -394,8 +391,8 @@ pub(crate) fn index_compare(
             )
         };
         let samples_value = serde_json::to_value(&parsed.samples)
-            .map_err(|error| db::internal_error("samples encode", error))?;
-        let sample_hash = sha256_hex(store::canonical_json(&samples_value));
+            .map_err(|error| crate::storage::db::internal_error("samples encode", error))?;
+        let sample_hash = sha256_hex(crate::storage::store::canonical_json(&samples_value));
         let mut from_results = Vec::with_capacity(parsed.samples.len());
         let mut to_results = Vec::with_capacity(parsed.samples.len());
         for sample in &parsed.samples {
@@ -445,7 +442,7 @@ pub(crate) fn index_compare(
             notes,
         };
         let value = serde_json::to_value(&result)
-            .map_err(|error| db::internal_error("result encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
         let now_text = now_rfc3339();
         let conn = state.db.lock();
         let detail = json!({
@@ -486,7 +483,7 @@ pub(crate) fn index_compare(
                 "cost_cents": result.to_metrics.cost_cents,
             },
         });
-        store::insert_audit(
+        crate::storage::store::insert_audit(
             &conn,
             &auth.audit_record(
                 &now_text,
@@ -498,7 +495,7 @@ pub(crate) fn index_compare(
                 detail,
             ),
         )
-        .map_err(|error| db::internal_error("audit insert", error))?;
+        .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
         Ok(value)
     })();
     let audit_written = result.is_ok();

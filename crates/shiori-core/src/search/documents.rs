@@ -10,11 +10,8 @@ use super::lexical::normalize_text;
 use super::snapshot::{AliasGroup, LexicalDoc, primary_filename};
 use crate::analysis;
 use crate::assets::{self};
-use crate::db;
-use crate::derived::{self};
-use crate::state::CoreState;
-use crate::store;
-use crate::time::now_rfc3339;
+use crate::process::state::CoreState;
+use crate::storage::time::now_rfc3339;
 
 pub(super) struct IndexedSearchDoc {
     pub(super) version_id: String,
@@ -28,18 +25,18 @@ pub(super) struct IndexedSearchDoc {
 
 pub(super) fn canonical_json_opt(raw: &str) -> String {
     serde_json::from_str::<Value>(raw)
-        .map(|value| store::canonical_json(&value))
+        .map(|value| crate::storage::store::canonical_json(&value))
         .unwrap_or_else(|_| raw.to_string())
 }
 
 fn canonical_list_json<T: serde::Serialize>(items: &[T]) -> String {
     serde_json::to_value(items)
-        .map(|value| store::canonical_json(&value))
+        .map(|value| crate::storage::store::canonical_json(&value))
         .unwrap_or_else(|_| "[]".to_string())
 }
 
 pub(super) fn load_alias_groups(conn: &Connection) -> Result<Vec<AliasGroup>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "controlled terms prepare",
         conn.prepare("SELECT canonical, aliases_json FROM controlled_terms ORDER BY canonical ASC"),
     )?;
@@ -48,11 +45,12 @@ pub(super) fn load_alias_groups(conn: &Connection) -> Result<Vec<AliasGroup>, Ap
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    let rows = db::map_db("controlled terms query", rows)?;
+    let rows = crate::storage::db::map_db("controlled terms query", rows)?;
     let mut groups = Vec::with_capacity(rows.len());
     for (canonical, aliases_json) in rows {
-        let aliases: Vec<String> = serde_json::from_str(&aliases_json)
-            .map_err(|error| db::internal_error("controlled terms decode", error))?;
+        let aliases: Vec<String> = serde_json::from_str(&aliases_json).map_err(|error| {
+            crate::storage::db::internal_error("controlled terms decode", error)
+        })?;
         groups.push(AliasGroup { canonical, aliases });
     }
     Ok(groups)
@@ -129,7 +127,9 @@ pub(super) fn ocr_doc_json(entries: &[analysis::OcrTextEntry]) -> Result<String,
             object
         })
         .collect();
-    Ok(store::canonical_json(&Value::Array(payload)))
+    Ok(crate::storage::store::canonical_json(&Value::Array(
+        payload,
+    )))
 }
 
 pub(super) fn apply_semantic_to_doc(
@@ -191,14 +191,14 @@ pub(super) fn semantic_doc_json(
         "tags": value.get("tags").cloned().unwrap_or_else(|| json!([])),
         "applicable_scenes": value.get("applicable_scenes").cloned().unwrap_or_else(|| json!([])),
     });
-    Ok(store::canonical_json(&payload))
+    Ok(crate::storage::store::canonical_json(&payload))
 }
 
 // ---------------------------------------------------------------------------
 // Derived search_documents maintenance (outbox consumer / rebuild)
 // ---------------------------------------------------------------------------
 fn delete_search_document(conn: &Connection, asset_id: &str) -> Result<(), ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "search document delete",
         conn.execute(
             "DELETE FROM search_documents WHERE asset_id = ?1",
@@ -234,10 +234,10 @@ fn upsert_search_document_from_authority(
     let ocr_json = ocr_doc_json(&ocr_entries)?;
     let content_json = crate::content::content_doc_json(conn, &version_id)?;
     let tags_json = serde_json::to_string(&doc.tags)
-        .map_err(|error| db::internal_error("search tags encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("search tags encode", error))?;
     let aliases_json = serde_json::to_string(&doc.aliases)
-        .map_err(|error| db::internal_error("search aliases encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("search aliases encode", error))?;
+    crate::storage::db::map_db(
         "search document upsert",
         conn.execute(
             "INSERT INTO search_documents(
@@ -291,7 +291,7 @@ pub fn refresh_search_document_tx(
 
 #[allow(clippy::type_complexity)]
 fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
-    let active: i64 = db::map_db(
+    let active: i64 = crate::storage::db::map_db(
         "search index active count",
         conn.query_row(
             "SELECT COUNT(*) FROM assets
@@ -300,13 +300,13 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
             |row| row.get(0),
         ),
     )?;
-    let documents: i64 = db::map_db(
+    let documents: i64 = crate::storage::db::map_db(
         "search index document count",
         conn.query_row("SELECT COUNT(*) FROM search_documents", [], |row| {
             row.get(0)
         }),
     )?;
-    let fresh: i64 = db::map_db(
+    let fresh: i64 = crate::storage::db::map_db(
         "search index fresh count",
         conn.query_row(
             "SELECT COUNT(*) FROM assets a
@@ -341,7 +341,7 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
         String,
         String,
     )> = {
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "search index drift documents prepare",
             conn.prepare(
                 "SELECT asset_id, version_id, metadata_revision, filename, title, summary,
@@ -367,7 +367,7 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
                 ))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("search index drift documents", rows)?
+        crate::storage::db::map_db("search index drift documents", rows)?
     };
     for (
         asset_id,
@@ -424,7 +424,7 @@ fn search_index_needs_rebuild(conn: &Connection) -> Result<bool, ApiError> {
 pub fn reconcile_search_index(state: &CoreState) -> Result<bool, ApiError> {
     {
         let conn = state.db.lock();
-        if derived::derived_paused_conn(&conn)? {
+        if crate::jobs::derived::derived_paused_conn(&conn)? {
             return Ok(false);
         }
     }
@@ -432,10 +432,10 @@ pub fn reconcile_search_index(state: &CoreState) -> Result<bool, ApiError> {
     // outside any database lock before synthesizing search documents.
     crate::content::repair_missing_content(state)?;
     let mut conn = state.db.lock();
-    if derived::derived_paused_conn(&conn)? {
+    if crate::jobs::derived::derived_paused_conn(&conn)? {
         return Ok(false);
     }
-    let flagged = store::get_setting(&conn, "search_documents_reconcile")?
+    let flagged = crate::storage::store::get_setting(&conn, "search_documents_reconcile")?
         .map(|value| value == "true")
         .unwrap_or(false);
     if !flagged && !search_index_needs_rebuild(&conn)? {
@@ -443,13 +443,13 @@ pub fn reconcile_search_index(state: &CoreState) -> Result<bool, ApiError> {
     }
     let groups = load_alias_groups(&conn)?;
     let now_text = now_rfc3339();
-    let tx = db::map_db("search index rebuild begin", conn.transaction())?;
-    db::map_db(
+    let tx = crate::storage::db::map_db("search index rebuild begin", conn.transaction())?;
+    crate::storage::db::map_db(
         "search index clear",
         tx.execute("DELETE FROM search_documents", []),
     )?;
     let asset_ids: Vec<String> = {
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "search index rebuild ids prepare",
             tx.prepare(
                 "SELECT asset_id FROM assets
@@ -460,21 +460,23 @@ pub fn reconcile_search_index(state: &CoreState) -> Result<bool, ApiError> {
         let rows = statement
             .query_map([], |row| row.get::<_, String>(0))
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("search index rebuild ids", rows)?
+        crate::storage::db::map_db("search index rebuild ids", rows)?
     };
     for asset_id in asset_ids {
         upsert_search_document_from_authority(&tx, &asset_id, &groups, &now_text)?;
     }
-    store::set_setting(&tx, "search_documents_reconcile", "false")?;
-    store::bump_index_generation(&tx)?;
-    db::map_db("search index rebuild commit", tx.commit())?;
+    crate::storage::store::set_setting(&tx, "search_documents_reconcile", "false")?;
+    crate::storage::store::bump_index_generation(&tx)?;
+    crate::storage::db::map_db("search index rebuild commit", tx.commit())?;
     Ok(true)
 }
 
 /// Convenience helper for tests/other modules: current generation value.
 #[allow(dead_code)]
 pub fn current_index_generation(conn: &Connection) -> Result<u64, ApiError> {
-    Ok(store::get_setting(conn, "index_generation")?
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0))
+    Ok(
+        crate::storage::store::get_setting(conn, "index_generation")?
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0),
+    )
 }

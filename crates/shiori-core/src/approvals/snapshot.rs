@@ -8,10 +8,9 @@ use super::create::try_create_or_reuse_tx;
 use super::policy::load_policy;
 use super::{ACTION_MERGE_METADATA, ACTION_UPDATE_METADATA};
 use crate::assets::{self, AssetRow};
-use crate::dispatch::AuthContext;
-use crate::field_policy;
-use crate::metadata::{self, METADATA_FIELD_ORDER};
-use crate::time::now_epoch;
+use crate::metadata::METADATA_FIELD_ORDER;
+use crate::process::dispatch::AuthContext;
+use crate::storage::time::now_epoch;
 
 // ---------------------------------------------------------------------------
 // Field policy and preview snapshots
@@ -44,7 +43,7 @@ fn field_policies_snapshot(conn: &Connection, fields: &[String]) -> Result<Value
     }
     let mut policies = Vec::with_capacity(ordered.len());
     for field in &ordered {
-        let policy = field_policy::load_policy(conn, field)?;
+        let policy = crate::metadata::field_policy::load_policy(conn, field)?;
         let allowed_kinds: Vec<&str> = policy
             .allowed_kinds
             .iter()
@@ -78,7 +77,7 @@ pub(crate) fn restricted_fields_for(
         if !fields.iter().any(|name| name == field) {
             continue;
         }
-        let policy = field_policy::load_policy(conn, field)?;
+        let policy = crate::metadata::field_policy::load_policy(conn, field)?;
         if policy.mode == FieldPolicyMode::Restricted && !policy.allowed_kinds.contains(&kind) {
             restricted.push((*field).to_string());
         }
@@ -119,7 +118,7 @@ pub(crate) fn metadata_preview_snapshot_for_normalized(
         let Some(patch) = normalized_params.get("patch") else {
             return Ok(None);
         };
-        let Ok(parsed) = metadata::parse_patch(patch) else {
+        let Ok(parsed) = crate::metadata::parse_patch(patch) else {
             return Ok(None);
         };
         let fields: Vec<String> = parsed
@@ -150,7 +149,7 @@ pub(crate) fn metadata_preview_snapshot_for_normalized(
         let Some(patch) = item.get("patch") else {
             return Ok(None);
         };
-        let parsed = match metadata::parse_patch(patch) {
+        let parsed = match crate::metadata::parse_patch(patch) {
             Ok(parsed) => parsed,
             Err(_) => return Ok(None),
         };
@@ -165,19 +164,19 @@ pub(crate) fn metadata_preview_snapshot_for_normalized(
                 let mut names = Vec::new();
                 for field in fields {
                     if let Some(name) = field.as_str()
-                        && metadata::METADATA_FIELD_ORDER.contains(&name)
+                        && crate::metadata::METADATA_FIELD_ORDER.contains(&name)
                         && !names.contains(&name.to_string())
                     {
                         names.push(name.to_string());
                     }
                 }
-                metadata::METADATA_FIELD_ORDER
+                crate::metadata::METADATA_FIELD_ORDER
                     .iter()
                     .filter(|field| names.iter().any(|name| name == *field))
                     .map(|field| (*field).to_string())
                     .collect()
             }
-            None => metadata::METADATA_FIELD_ORDER
+            None => crate::metadata::METADATA_FIELD_ORDER
                 .iter()
                 .map(|field| (*field).to_string())
                 .collect(),

@@ -8,14 +8,18 @@
 //! access / stale-version errors and re-exports the entry points
 //! (`crate::assets::X`).
 
+pub mod detect;
 mod frame_structure;
+pub mod frames;
 mod get;
 mod lifecycle;
+mod move_assets;
 mod names;
 mod persist;
-mod placement;
+pub mod placement;
 mod replace_content;
 mod restore_version;
+pub mod retention;
 mod rows;
 mod update_metadata;
 
@@ -24,9 +28,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use shiori_api::{ApiError, BatchStatus, ErrorCode, MAX_BATCH_ITEMS};
 
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
+use crate::process::dispatch::AuthContext;
 
 pub(crate) use self::frame_structure::{
     compute_frame_structure_diff, set_frame_structure, version_file_infos,
@@ -34,12 +36,12 @@ pub(crate) use self::frame_structure::{
 pub(crate) use self::get::{content_read, get};
 pub use self::lifecycle::LifecycleOp;
 pub(crate) use self::lifecycle::lifecycle_batch;
+pub(crate) use self::move_assets::move_assets;
 pub use self::names::{
     asset_class_as_str, lifecycle_as_str, origin_as_str, parse_asset_class, parse_lifecycle,
     parse_origin, parse_role, role_as_str,
 };
 pub use self::persist::{ensure_blob_row, insert_initial_asset, insert_version_row};
-pub(crate) use self::placement::move_assets;
 pub(crate) use self::replace_content::replace_content;
 pub(crate) use self::restore_version::{
     asset_class_for_frame_map, asset_class_for_version, restore_version,
@@ -122,7 +124,7 @@ pub(crate) fn stale_revision_error(
 ) -> Result<ApiError, ApiError> {
     let metadata = load_metadata_view(conn, asset)?;
     let metadata_value = serde_json::to_value(&metadata)
-        .map_err(|error| db::internal_error("metadata encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("metadata encode", error))?;
     Ok(
         ApiError::new(ErrorCode::StaleRevision, "metadata revision changed").with_detail(
             "current",
@@ -141,32 +143,40 @@ pub(crate) fn validate_batch_items(
 ) -> Result<Vec<Value>, ApiError> {
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     for key in object.keys() {
         if !allowed_keys.contains(&key.as_str()) {
-            return Err(params::unknown_field(key, context));
+            return Err(crate::process::params::unknown_field(key, context));
         }
     }
     let Some(items_value) = object.get("items") else {
-        return Err(params::invalid_params("missing field `items`")
-            .with_detail("field", "items")
-            .with_detail("reason", "missing_field"));
+        return Err(
+            crate::process::params::invalid_params("missing field `items`")
+                .with_detail("field", "items")
+                .with_detail("reason", "missing_field"),
+        );
     };
     let Value::Array(items) = items_value else {
-        return Err(params::invalid_params("items must be an array")
-            .with_detail("field", "items")
-            .with_detail("reason", "invalid_type"));
+        return Err(
+            crate::process::params::invalid_params("items must be an array")
+                .with_detail("field", "items")
+                .with_detail("reason", "invalid_type"),
+        );
     };
     if items.is_empty() {
-        return Err(params::invalid_params("items must not be empty")
-            .with_detail("field", "items")
-            .with_detail("reason", "empty_batch"));
+        return Err(
+            crate::process::params::invalid_params("items must not be empty")
+                .with_detail("field", "items")
+                .with_detail("reason", "empty_batch"),
+        );
     }
     if items.len() > MAX_BATCH_ITEMS {
-        return Err(params::invalid_params("batch exceeds maximum item count")
-            .with_detail("field", "items")
-            .with_detail("reason", "batch_too_large")
-            .with_detail("max_items", MAX_BATCH_ITEMS));
+        return Err(
+            crate::process::params::invalid_params("batch exceeds maximum item count")
+                .with_detail("field", "items")
+                .with_detail("reason", "batch_too_large")
+                .with_detail("max_items", MAX_BATCH_ITEMS),
+        );
     }
     Ok(items.clone())
 }

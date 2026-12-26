@@ -76,7 +76,9 @@ pub(crate) fn on_version_created_tx(
         return Ok(());
     };
     if asset.asset_class == AssetClass::TimedMedia {
-        crate::media_index::enqueue_after_version_created_tx(conn, asset_id, version_id, now_text)?;
+        crate::timed::media_index::enqueue_after_version_created_tx(
+            conn, asset_id, version_id, now_text,
+        )?;
     }
     for task in task_kind_order() {
         enqueue_auto_task_tx(conn, task, &asset, &version, now_text)?;

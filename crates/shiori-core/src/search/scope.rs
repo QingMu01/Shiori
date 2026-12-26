@@ -8,7 +8,6 @@ use shiori_api::{ApiError, ErrorCode, ProcessingState, SearchFilters};
 use super::documents::{apply_ocr_to_doc, apply_semantic_to_doc, build_lexical_doc};
 use super::snapshot::Snapshot;
 use crate::access::AccessScope;
-use crate::store;
 
 // ---------------------------------------------------------------------------
 // Independent read access applied to loaded snapshots
@@ -27,7 +26,7 @@ pub(crate) fn apply_access_to_snapshot(
     snapshot: &mut Snapshot,
     scope: &AccessScope,
 ) -> Result<(), ApiError> {
-    snapshot.access_generation = store::access_generation(conn)?;
+    snapshot.access_generation = crate::storage::store::access_generation(conn)?;
     if scope.is_unrestricted() {
         for candidate in &mut snapshot.candidates {
             candidate.readable_fields = None;

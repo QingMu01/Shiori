@@ -20,10 +20,8 @@ use super::profile::{
 };
 use super::registry::{asset_class_registry, format_descriptor, format_registry};
 use super::store::{ContentUnitRow, StoredContentProfile, load_unit_by_id, load_units_visible};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
-use crate::state::CoreState;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
 
 // ---------------------------------------------------------------------------
 // Public query methods
@@ -34,13 +32,14 @@ pub(crate) fn formats(
     values: &Value,
 ) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(values, &[], "content.formats params")?;
-        let _: shiori_api::EmptyParams = params::deserialize(values)?;
+        crate::process::params::check_known_keys(values, &[], "content.formats params")?;
+        let _: shiori_api::EmptyParams = crate::process::params::deserialize(values)?;
         let result = ContentFormatsResult {
             formats: format_registry(Some(state.library.root())),
             asset_classes: asset_class_registry(),
         };
-        serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+        serde_json::to_value(&result)
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }
@@ -85,7 +84,7 @@ fn derived_paused_conflict() -> ApiError {
 
 pub(super) fn ensure_derived_not_paused(state: &CoreState) -> Result<(), ApiError> {
     let conn = state.db.lock();
-    if crate::derived::derived_paused_conn(&conn)? {
+    if crate::jobs::derived::derived_paused_conn(&conn)? {
         return Err(derived_paused_conflict());
     }
     Ok(())
@@ -160,20 +159,24 @@ pub(super) fn apply_model_capability(
 }
 
 fn inspect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Value, ApiError> {
-    let parsed: ContentInspectParams = params::deserialize(values)?;
+    let parsed: ContentInspectParams = crate::process::params::deserialize(values)?;
     if parsed.asset_id.is_empty() {
-        return Err(params::invalid_params("asset_id must not be empty")
-            .with_detail("field", "asset_id")
-            .with_detail("reason", "invalid_value"));
+        return Err(
+            crate::process::params::invalid_params("asset_id must not be empty")
+                .with_detail("field", "asset_id")
+                .with_detail("reason", "invalid_value"),
+        );
     }
     let include_units = parsed.include_units.unwrap_or(false);
     let limit = parsed.units_limit.unwrap_or(DEFAULT_CONTENT_UNITS_LIMIT);
     if !(1..=MAX_CONTENT_UNITS_LIMIT).contains(&limit) {
-        return Err(params::invalid_params("units_limit is out of range")
-            .with_detail("field", "units_limit")
-            .with_detail("reason", "out_of_range")
-            .with_detail("min", 1)
-            .with_detail("max", MAX_CONTENT_UNITS_LIMIT));
+        return Err(
+            crate::process::params::invalid_params("units_limit is out of range")
+                .with_detail("field", "units_limit")
+                .with_detail("reason", "out_of_range")
+                .with_detail("min", 1)
+                .with_detail("max", MAX_CONTENT_UNITS_LIMIT),
+        );
     }
     let (asset, version) =
         resolve_content_target(state, auth, &parsed.asset_id, parsed.version_id.as_deref())?;
@@ -230,7 +233,7 @@ fn inspect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
     {
         let conn = state.db.lock();
         let tracks = crate::timed::load_timed_tracks(&conn, &version.version_id)?;
-        let index = crate::media_index::load_media_index_state(&conn, &version.version_id)?;
+        let index = crate::timed::media_index::load_media_index_state(&conn, &version.version_id)?;
         (tracks, index)
     } else {
         (Vec::new(), None)
@@ -246,7 +249,8 @@ fn inspect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
         timed_index,
         model: model_summary,
     };
-    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&result)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }
 
 pub(crate) fn units(
@@ -258,19 +262,23 @@ pub(crate) fn units(
 }
 
 fn units_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Value, ApiError> {
-    let parsed: ContentUnitsParams = params::deserialize(values)?;
+    let parsed: ContentUnitsParams = crate::process::params::deserialize(values)?;
     if parsed.asset_id.is_empty() {
-        return Err(params::invalid_params("asset_id must not be empty")
-            .with_detail("field", "asset_id")
-            .with_detail("reason", "invalid_value"));
+        return Err(
+            crate::process::params::invalid_params("asset_id must not be empty")
+                .with_detail("field", "asset_id")
+                .with_detail("reason", "invalid_value"),
+        );
     }
     let limit = parsed.limit.unwrap_or(DEFAULT_CONTENT_UNITS_LIMIT);
     if !(1..=MAX_CONTENT_UNITS_LIMIT).contains(&limit) {
-        return Err(params::invalid_params("limit is out of range")
-            .with_detail("field", "limit")
-            .with_detail("reason", "out_of_range")
-            .with_detail("min", 1)
-            .with_detail("max", MAX_CONTENT_UNITS_LIMIT));
+        return Err(
+            crate::process::params::invalid_params("limit is out of range")
+                .with_detail("field", "limit")
+                .with_detail("reason", "out_of_range")
+                .with_detail("min", 1)
+                .with_detail("max", MAX_CONTENT_UNITS_LIMIT),
+        );
     }
     let (asset, version) =
         resolve_content_target(state, auth, &parsed.asset_id, parsed.version_id.as_deref())?;
@@ -295,7 +303,8 @@ fn units_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<
         parsed.cursor.as_deref(),
         parsed.kind.as_deref(),
     )?;
-    serde_json::to_value(&page).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&page)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }
 
 fn unit_view(unit: &ContentUnitRow) -> ContentUnitView {
@@ -351,7 +360,7 @@ fn decode_units_cursor(
     limit: u32,
 ) -> Result<(u32, String), ApiError> {
     let invalid = || {
-        params::invalid_params("invalid content units cursor")
+        crate::process::params::invalid_params("invalid content units cursor")
             .with_detail("field", "cursor")
             .with_detail("reason", "invalid_cursor")
     };
@@ -441,21 +450,23 @@ fn read_unit_inner(
     auth: &AuthContext,
     values: &Value,
 ) -> Result<Value, ApiError> {
-    let parsed: ContentReadUnitParams = params::deserialize(values)?;
+    let parsed: ContentReadUnitParams = crate::process::params::deserialize(values)?;
     if parsed.asset_id.is_empty() || parsed.unit_id.is_empty() {
-        return Err(
-            params::invalid_params("asset_id and unit_id must not be empty")
-                .with_detail("field", "unit_id")
-                .with_detail("reason", "invalid_value"),
-        );
+        return Err(crate::process::params::invalid_params(
+            "asset_id and unit_id must not be empty",
+        )
+        .with_detail("field", "unit_id")
+        .with_detail("reason", "invalid_value"));
     }
     let max_chars = parsed.max_chars.unwrap_or(DEFAULT_CONTENT_TEXT_CHARS);
     if !(1..=MAX_CONTENT_TEXT_CHARS).contains(&max_chars) {
-        return Err(params::invalid_params("max_chars is out of range")
-            .with_detail("field", "max_chars")
-            .with_detail("reason", "out_of_range")
-            .with_detail("min", 1)
-            .with_detail("max", MAX_CONTENT_TEXT_CHARS));
+        return Err(
+            crate::process::params::invalid_params("max_chars is out of range")
+                .with_detail("field", "max_chars")
+                .with_detail("reason", "out_of_range")
+                .with_detail("min", 1)
+                .with_detail("max", MAX_CONTENT_TEXT_CHARS),
+        );
     }
     let offset = parsed.offset.unwrap_or(0);
     let (asset, version) =
@@ -472,10 +483,12 @@ fn read_unit_inner(
     let text = unit.text.clone().unwrap_or_default();
     let total_chars = text.chars().count() as u32;
     if offset > total_chars {
-        return Err(params::invalid_params("offset exceeds unit text length")
-            .with_detail("field", "offset")
-            .with_detail("reason", "out_of_range")
-            .with_detail("total_chars", total_chars));
+        return Err(
+            crate::process::params::invalid_params("offset exceeds unit text length")
+                .with_detail("field", "offset")
+                .with_detail("reason", "out_of_range")
+                .with_detail("total_chars", total_chars),
+        );
     }
     let slice: String = text
         .chars()
@@ -500,5 +513,6 @@ fn read_unit_inner(
         text: slice,
         text_sha256: unit.text_sha256,
     };
-    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&result)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }

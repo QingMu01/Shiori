@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use shiori_api::*;
 use shiori_core::samples::{self, SampleCode};
-use shiori_core::search_service::{
+use shiori_core::search::search_service::{
     MAX_SERVICE_RESPONSE_BYTES, SNAPSHOT_SCHEMA_VERSION, SnapshotDocument, SnapshotFile,
     load_snapshot_file,
 };
@@ -1133,7 +1133,10 @@ fn search_service_admin_config_sync_idempotency_audit_and_backup_restore() {
     imported_pairs.sort();
     assert_eq!(snapshot_pairs, imported_pairs);
     let bytes = fs::read(ws.snapshot_path()).expect("snapshot bytes");
-    assert_eq!(shiori_core::auth::sha256_hex(&bytes), sync.snapshot_sha256);
+    assert_eq!(
+        shiori_core::process::auth::sha256_hex(&bytes),
+        sync.snapshot_sha256
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2164,9 +2167,9 @@ fn shiori_search_binary_is_isolated_deterministic_and_bounded() {
         "candidate_ids": [{
             "asset_id": "asset-e",
             "version_id": "ver-5",
-            "fields_mask": shiori_core::search_service::ALL_FIELDS_MASK
-                & !(shiori_core::search_service::FIELD_OCR
-                    | shiori_core::search_service::FIELD_OCR_CONTENT)
+            "fields_mask": shiori_core::search::search_service::ALL_FIELDS_MASK
+                & !(shiori_core::search::search_service::FIELD_OCR
+                    | shiori_core::search::search_service::FIELD_OCR_CONTENT)
         }],
         "limit": 10
     }))
@@ -2183,8 +2186,8 @@ fn shiori_search_binary_is_isolated_deterministic_and_bounded() {
         "candidate_ids": [{
             "asset_id": "asset-a",
             "version_id": "ver-1",
-            "fields_mask": shiori_core::search_service::ALL_FIELDS_MASK
-                & !shiori_core::search_service::FIELD_TITLE
+            "fields_mask": shiori_core::search::search_service::ALL_FIELDS_MASK
+                & !shiori_core::search::search_service::FIELD_TITLE
         }],
         "limit": 10
     }))
@@ -2230,7 +2233,8 @@ fn shiori_search_binary_is_isolated_deterministic_and_bounded() {
         ),
         (
             {
-                let long_term = "x".repeat(shiori_core::search_service::MAX_SERVICE_TERM_CHARS + 1);
+                let long_term =
+                    "x".repeat(shiori_core::search::search_service::MAX_SERVICE_TERM_CHARS + 1);
                 serde_json::to_vec(&request(3, &[long_term.as_str()], &all_candidates, 10)).unwrap()
             },
             "invalid_request",
@@ -2244,7 +2248,8 @@ fn shiori_search_binary_is_isolated_deterministic_and_bounded() {
     }
 
     // Oversized request lines are rejected without panicking or echoing data.
-    let mut oversized = vec![b' '; shiori_core::search_service::MAX_SERVICE_REQUEST_BYTES + 32];
+    let mut oversized =
+        vec![b' '; shiori_core::search::search_service::MAX_SERVICE_REQUEST_BYTES + 32];
     oversized.push(b'\n');
     let response = tcp_exchange(&endpoint, &oversized);
     assert_eq!(response["ok"], json!(false));
@@ -2319,7 +2324,7 @@ fn shiori_search_binary_is_isolated_deterministic_and_bounded() {
     // Fill all connection slots with stalled clients, observe server_busy,
     // then confirm slots recover after the deadline.
     let mut stalled = Vec::new();
-    for _ in 0..shiori_core::search_service::MAX_CONCURRENT_CONNECTIONS {
+    for _ in 0..shiori_core::search::search_service::MAX_CONCURRENT_CONNECTIONS {
         let mut stream = TcpStream::connect(address).expect("connect stalled");
         stream.write_all(b"{").unwrap();
         stream.flush().unwrap();

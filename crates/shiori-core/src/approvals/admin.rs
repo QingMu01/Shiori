@@ -9,11 +9,8 @@ use super::rows::{
     APPROVAL_COLUMNS, ApprovalRow, expire_due, parse_approval_status, require_approval,
     row_from_row,
 };
-use crate::auth::{self as auth_mod};
-use crate::db;
-use crate::params;
-use crate::state::CoreState;
-use crate::store::{self};
+use crate::process::auth::{self as auth_mod};
+use crate::process::state::CoreState;
 
 // ---------------------------------------------------------------------------
 // Admin list / get
@@ -23,7 +20,7 @@ fn encode_approval_cursor(library_id: &str, payload: &Value) -> String {
         "d": payload,
         "c": auth_mod::sha256_hex(format!(
             "shiori-approvals-cursor-v1\n{library_id}\n{}",
-            store::canonical_json(payload)
+            crate::storage::store::canonical_json(payload)
         )),
     });
     let bytes = serde_json::to_vec(&envelope).unwrap_or_default();
@@ -48,7 +45,7 @@ fn decode_approval_cursor(
     let payload = value.get("d").ok_or_else(invalid_cursor)?;
     let expected = auth_mod::sha256_hex(format!(
         "shiori-approvals-cursor-v1\n{library_id}\n{}",
-        store::canonical_json(payload)
+        crate::storage::store::canonical_json(payload)
     ));
     if value.get("c").and_then(Value::as_str) != Some(expected.as_str()) {
         return Err(invalid_cursor());
@@ -76,14 +73,14 @@ fn decode_approval_cursor(
 
 pub(crate) fn admin_list(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(
+        crate::process::params::check_known_keys(
             values,
             &["status", "action", "session_id", "limit", "cursor"],
             "approval list params",
         )?;
         let object = values
             .as_object()
-            .ok_or_else(|| params::invalid_params("params must be an object"))?;
+            .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
         if let Some(value) = object.get("status")
             && value.as_str().and_then(parse_approval_status).is_none()
             && value.is_string()
@@ -122,7 +119,7 @@ pub(crate) fn admin_list(state: &CoreState, values: &Value) -> (Result<Value, Ap
         {
             return Err(invalid("cursor must be a string", "cursor", "invalid_type"));
         }
-        let parsed: ApprovalListParams = params::deserialize(values)?;
+        let parsed: ApprovalListParams = crate::process::params::deserialize(values)?;
         let limit = match parsed.limit {
             None => 50,
             Some(raw) if !(1..=200).contains(&raw) => {
@@ -166,11 +163,12 @@ pub(crate) fn admin_list(state: &CoreState, values: &Value) -> (Result<Value, Ap
             sql.push_str(" ORDER BY created_at DESC, approval_id ASC LIMIT ? OFFSET ?");
             binds.push(rusqlite::types::Value::Integer(limit as i64 + 1));
             binds.push(rusqlite::types::Value::Integer(offset as i64));
-            let mut statement = db::map_db("approval list prepare", conn.prepare(&sql))?;
+            let mut statement =
+                crate::storage::db::map_db("approval list prepare", conn.prepare(&sql))?;
             let mapped = statement
                 .query_map(rusqlite::params_from_iter(binds), row_from_row)
                 .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-            db::map_db("approval list query", mapped)?
+            crate::storage::db::map_db("approval list query", mapped)?
         };
         let has_more = rows.len() > limit as usize;
         let approvals = rows
@@ -198,23 +196,24 @@ pub(crate) fn admin_list(state: &CoreState, values: &Value) -> (Result<Value, Ap
             next_cursor,
             has_more,
         };
-        serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+        serde_json::to_value(&result)
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }
 
 pub(crate) fn admin_get(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(values, &["approval_id"], "approval get params")?;
+        crate::process::params::check_known_keys(values, &["approval_id"], "approval get params")?;
         let object = values
             .as_object()
-            .ok_or_else(|| params::invalid_params("params must be an object"))?;
+            .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
         let approval_id = parse_field_string(object, "approval_id")?.to_string();
         let _ = expire_due(state)?;
         let conn = state.db.lock();
         let row = require_approval(&conn, &approval_id)?;
         serde_json::to_value(row.view()?)
-            .map_err(|error| db::internal_error("result encode", error))
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }

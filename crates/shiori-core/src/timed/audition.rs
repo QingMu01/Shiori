@@ -24,14 +24,11 @@ use super::{
     MAX_SUBTITLE_BYTES, SUBTITLE_EXTRACT_TIMEOUT_MS, StoredMediaFrame, TimedMappedTarget,
 };
 use crate::assets::{self, VersionRow};
-use crate::auth::sha256_hex;
 use crate::content::tools::{self, MediaTools};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::now_rfc3339;
+use crate::process::auth::sha256_hex;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::now_rfc3339;
 
 /// Converts a track-relative millisecond offset into the container input
 /// timestamp used by FFmpeg seek (`start_pts * time_base + start_ms`).
@@ -325,7 +322,7 @@ pub(crate) fn audition(
     values: &Value,
 ) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(
+        crate::process::params::check_known_keys(
             values,
             &[
                 "asset_id",
@@ -340,29 +337,35 @@ pub(crate) fn audition(
             ],
             "content.audition params",
         )?;
-        let parsed: ContentAuditionParams = params::deserialize(values)?;
+        let parsed: ContentAuditionParams = crate::process::params::deserialize(values)?;
         if parsed.asset_id.is_empty() {
-            return Err(params::invalid_params("asset_id must not be empty")
-                .with_detail("field", "asset_id")
-                .with_detail("reason", "invalid_value"));
+            return Err(
+                crate::process::params::invalid_params("asset_id must not be empty")
+                    .with_detail("field", "asset_id")
+                    .with_detail("reason", "invalid_value"),
+            );
         }
         let sample_rate_hz = parsed
             .sample_rate_hz
             .unwrap_or(shiori_api::DEFAULT_AUDITION_SAMPLE_RATE_HZ);
         if !(8_000..=48_000).contains(&sample_rate_hz) {
-            return Err(params::invalid_params("sample_rate_hz is out of range")
-                .with_detail("field", "sample_rate_hz")
-                .with_detail("reason", "out_of_range")
-                .with_detail("min", 8000)
-                .with_detail("max", 48000));
+            return Err(
+                crate::process::params::invalid_params("sample_rate_hz is out of range")
+                    .with_detail("field", "sample_rate_hz")
+                    .with_detail("reason", "out_of_range")
+                    .with_detail("min", 8000)
+                    .with_detail("max", 48000),
+            );
         }
         let channels = parsed.channels.unwrap_or(1);
         if !(1..=2).contains(&channels) {
-            return Err(params::invalid_params("channels must be 1 or 2")
-                .with_detail("field", "channels")
-                .with_detail("reason", "out_of_range")
-                .with_detail("min", 1)
-                .with_detail("max", 2));
+            return Err(
+                crate::process::params::invalid_params("channels must be 1 or 2")
+                    .with_detail("field", "channels")
+                    .with_detail("reason", "out_of_range")
+                    .with_detail("min", 1)
+                    .with_detail("max", 2),
+            );
         }
         let (asset, version, version_class) = {
             let conn = state.db.lock();
@@ -417,7 +420,7 @@ pub(crate) fn audition(
                 .iter()
                 .find(|track| &track.track_id == track_id)
                 .ok_or_else(|| {
-                    params::invalid_params("timed track does not exist")
+                    crate::process::params::invalid_params("timed track does not exist")
                         .with_detail("field", "track_id")
                         .with_detail("reason", "track_not_found")
                 })?,
@@ -447,9 +450,11 @@ pub(crate) fn audition(
         let requested_end = match (parsed.end_ms, parsed.duration_ms) {
             (Some(end), Some(duration)) => {
                 if end != parsed.start_ms.saturating_add(duration) {
-                    return Err(params::invalid_params("end_ms and duration_ms disagree")
-                        .with_detail("field", "duration_ms")
-                        .with_detail("reason", "invalid_value"));
+                    return Err(crate::process::params::invalid_params(
+                        "end_ms and duration_ms disagree",
+                    )
+                    .with_detail("field", "duration_ms")
+                    .with_detail("reason", "invalid_value"));
                 }
                 end
             }
@@ -462,30 +467,30 @@ pub(crate) fn audition(
             }
         };
         if requested_end <= parsed.start_ms {
-            return Err(
-                params::invalid_params("end_ms must be greater than start_ms")
-                    .with_detail("field", "end_ms")
-                    .with_detail("reason", "out_of_range"),
-            );
+            return Err(crate::process::params::invalid_params(
+                "end_ms must be greater than start_ms",
+            )
+            .with_detail("field", "end_ms")
+            .with_detail("reason", "out_of_range"));
         }
         let duration_ms = requested_end - parsed.start_ms;
         if duration_ms > MAX_AUDITION_CLIP_MS {
-            return Err(
-                params::invalid_params("audition clip exceeds maximum duration")
-                    .with_detail("field", "end_ms")
-                    .with_detail("reason", "clip_too_long")
-                    .with_detail("max_duration_ms", MAX_AUDITION_CLIP_MS),
-            );
+            return Err(crate::process::params::invalid_params(
+                "audition clip exceeds maximum duration",
+            )
+            .with_detail("field", "end_ms")
+            .with_detail("reason", "clip_too_long")
+            .with_detail("max_duration_ms", MAX_AUDITION_CLIP_MS));
         }
         if let Some(track_end) = track_end
             && (parsed.start_ms >= track_end || requested_end > track_end)
         {
-            return Err(
-                params::invalid_params("audition range is outside the audio track")
-                    .with_detail("field", "end_ms")
-                    .with_detail("reason", "out_of_range")
-                    .with_detail("duration_ms", track_end),
-            );
+            return Err(crate::process::params::invalid_params(
+                "audition range is outside the audio track",
+            )
+            .with_detail("field", "end_ms")
+            .with_detail("reason", "out_of_range")
+            .with_detail("duration_ms", track_end));
         }
         let (blob_path, blob_sha256) = primary_blob_path(state, &version)?;
         if fs::symlink_metadata(&blob_path).is_err() {
@@ -502,7 +507,8 @@ pub(crate) fn audition(
             channels,
             &tools,
         );
-        let cache_key = sha256_hex(store::canonical_json(&cache_key_value).as_bytes());
+        let cache_key =
+            sha256_hex(crate::storage::store::canonical_json(&cache_key_value).as_bytes());
         let relative_path = format!("audition/{cache_key}.wav");
         let cache_path = state.library.root().join("derived").join(&relative_path);
         let expected_sha = {
@@ -513,7 +519,7 @@ pub(crate) fn audition(
                 params![cache_key],
                 |row| row.get::<_, String>(0),
             );
-            db::map_db("audition derived lookup", row.optional())?
+            crate::storage::db::map_db("audition derived lookup", row.optional())?
         };
         let valid_cached = fs::read(&cache_path).ok().and_then(|bytes| {
             if !validate_audition_wav(&bytes, sample_rate_hz, channels) {
@@ -546,8 +552,8 @@ pub(crate) fn audition(
             if let Some(parent) = cache_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            crate::fsutil::write_atomic_private(&cache_path, &bytes)
-                .map_err(|error| db::internal_error("audition cache", error))?;
+            crate::storage::fsutil::write_atomic_private(&cache_path, &bytes)
+                .map_err(|error| crate::storage::db::internal_error("audition cache", error))?;
             (bytes, sha, false)
         };
         // Cache hits still repair a missing derived index row (for example
@@ -572,7 +578,7 @@ pub(crate) fn audition(
         });
         {
             let conn = state.db.lock();
-            db::map_db(
+            crate::storage::db::map_db(
                 "audition derived index upsert",
                 conn.execute(
                     "INSERT INTO derived_outputs(
@@ -630,7 +636,8 @@ pub(crate) fn audition(
                 None
             },
         };
-        serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+        serde_json::to_value(&result)
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }
@@ -643,7 +650,7 @@ pub(crate) fn content_timeline(
 ) -> Result<ContentTimedTimeline, ApiError> {
     let tracks = load_timed_tracks(conn, &version.version_id)?;
     let duration_ms = tracks.iter().filter_map(|track| track.duration_ms).max();
-    let timed_index = crate::media_index::load_media_index_state(conn, &version.version_id)?;
+    let timed_index = crate::timed::media_index::load_media_index_state(conn, &version.version_id)?;
     let units = crate::content::load_units_visible(conn, &version.version_id, None)?;
     let mut counts: BTreeMap<(Option<String>, String), u32> = BTreeMap::new();
     for unit in units {

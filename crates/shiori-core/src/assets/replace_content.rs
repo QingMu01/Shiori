@@ -13,17 +13,11 @@ use super::names::asset_class_as_str;
 use super::persist::{ensure_blob_row, insert_version_row};
 use super::rows::{VersionRow, load_asset, load_version};
 use super::{asset_not_active_error, not_found_error, require_access_asset, stale_version_error};
-use crate::blob::{self, PlacedBlob};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::frames::{self, NormalizedFrameStructure};
-use crate::media;
-use crate::metadata_commands;
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::assets::frames::NormalizedFrameStructure;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::blob::PlacedBlob;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // assets.replace_content
@@ -48,8 +42,8 @@ struct ReplacePrecheck {
 }
 
 enum ReplaceStaged {
-    Png(blob::StagedBlob),
-    Raw(blob::RawStagedBlob),
+    Png(crate::storage::blob::StagedBlob),
+    Raw(crate::storage::blob::RawStagedBlob),
 }
 
 impl ReplaceStaged {
@@ -112,19 +106,19 @@ fn replace_content_inner(
     // expensive file copies and decoding.
     let precheck: ReplacePrecheck = {
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
         if !dry_run
             && let Some(key) = idempotency_key
-            && let Some(replayed) = store::check_idempotency(
+            && let Some(replayed) = crate::storage::store::check_idempotency(
                 &tx,
                 &auth.idempotency_principal(),
                 METHOD,
                 key,
-                &store::params_hash(values),
+                &crate::storage::store::params_hash(values),
                 now,
             )?
         {
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             return Ok(replayed);
         }
         let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
@@ -149,13 +143,13 @@ fn replace_content_inner(
             load_version(&tx, &current_version_id)?.ok_or_else(not_found_error)?;
         let context = match (&parsed.root_id, &parsed.upload_id) {
             (Some(root_id), None) => {
-                let Some(root) = crate::import_roots::find_root(&tx, root_id)? else {
+                let Some(root) = crate::import::roots::find_root(&tx, root_id)? else {
                     return Err(not_found_error());
                 };
                 crate::import::SourceContext::root(root_id.clone(), root.path)
             }
             (None, Some(upload_id)) => {
-                let resolved = crate::upload::resolve_for_use(
+                let resolved = crate::import::upload::resolve_for_use(
                     &tx,
                     state.library.root(),
                     upload_id,
@@ -172,7 +166,7 @@ fn replace_content_inner(
             current_version,
             context,
         };
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         precheck
     };
 
@@ -183,7 +177,7 @@ fn replace_content_inner(
         .context
         .verify_existing_file(&source_path, &parsed.source, FileRole::Primary, 0)?;
     let (primary_peek, primary_peek_sha, primary_peek_size) =
-        media::read_source_bytes(&source_path)?;
+        crate::preview::media::read_source_bytes(&source_path)?;
     let primary_mime = crate::content::mime_for_path_and_bytes(&parsed.source, &primary_peek);
     let primary_is_png = primary_mime == "image/png";
 
@@ -197,8 +191,11 @@ fn replace_content_inner(
     let mut content: Option<crate::content::ParsedContent> = None;
 
     if primary_is_png {
-        let primary_staged =
-            blob::stage_source_file(state.library.root(), &source_path, source_name.clone())?;
+        let primary_staged = crate::storage::blob::stage_source_file(
+            state.library.root(),
+            &source_path,
+            source_name.clone(),
+        )?;
         check_upload_staged(
             &precheck.context,
             &parsed.source,
@@ -229,10 +226,14 @@ fn replace_content_inner(
                 .map_err(|error| {
                     crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
                 })?;
-            let staged = blob::stage_source_file(state.library.root(), &path, spec.name.clone())
-                .map_err(|error| {
-                    crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
-                })?;
+            let staged = crate::storage::blob::stage_source_file(
+                state.library.root(),
+                &path,
+                spec.name.clone(),
+            )
+            .map_err(|error| {
+                crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
+            })?;
             check_upload_staged(
                 &precheck.context,
                 &spec.source,
@@ -251,10 +252,10 @@ fn replace_content_inner(
                 staged: ReplaceStaged::Png(staged),
             });
         }
-        let file_infos: Vec<frames::SourceFileInfo> = replace_files
+        let file_infos: Vec<crate::assets::frames::SourceFileInfo> = replace_files
             .iter()
             .map(|file| match &file.staged {
-                ReplaceStaged::Png(staged) => frames::SourceFileInfo {
+                ReplaceStaged::Png(staged) => crate::assets::frames::SourceFileInfo {
                     role: file.role,
                     ordinal: file.ordinal,
                     width: staged.decoded.width,
@@ -264,11 +265,11 @@ fn replace_content_inner(
             })
             .collect();
         let normalized: NormalizedFrameStructure = if parsed.reuse_frame_structure {
-            let spec = frames::frame_structure_from_normalized(
+            let spec = crate::assets::frames::frame_structure_from_normalized(
                 &precheck.current_version.frame_map,
                 &precheck.current_version.sequences,
             )?;
-            frames::normalize_frame_structure_with_files(&spec, &file_infos)?
+            crate::assets::frames::normalize_frame_structure_with_files(&spec, &file_infos)?
         } else {
             let spec = parsed
                 .frame_structure
@@ -280,7 +281,7 @@ fn replace_content_inner(
                     frames: None,
                     sequences: None,
                 });
-            frames::normalize_frame_structure_with_files(&spec, &file_infos)?
+            crate::assets::frames::normalize_frame_structure_with_files(&spec, &file_infos)?
         };
         normalized_asset_class = normalized.asset_class;
         normalized_frame_map = normalized.frame_map;
@@ -314,11 +315,11 @@ fn replace_content_inner(
                 crate::content::MAX_CONTENT_PACKAGE_FILES,
             ));
         }
-        let source_delay = crate::fault::content_source_delay();
+        let source_delay = crate::process::fault::content_source_delay();
         if !source_delay.is_zero() {
             std::thread::sleep(source_delay);
         }
-        let primary_staged = blob::stage_raw_bytes(
+        let primary_staged = crate::storage::blob::stage_raw_bytes(
             state.library.root(),
             &primary_peek,
             source_name.clone(),
@@ -380,10 +381,11 @@ fn replace_content_inner(
                 .map_err(|error| {
                     crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
                 })?;
-            let (bytes, _, _) = media::read_source_bytes(&path).map_err(|error| {
-                crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
-            })?;
-            let source_delay = crate::fault::content_source_delay();
+            let (bytes, _, _) =
+                crate::preview::media::read_source_bytes(&path).map_err(|error| {
+                    crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
+                })?;
+            let source_delay = crate::process::fault::content_source_delay();
             if !source_delay.is_zero() {
                 std::thread::sleep(source_delay);
             }
@@ -399,7 +401,7 @@ fn replace_content_inner(
                     spec.ordinal,
                 ));
             }
-            let staged = blob::stage_raw_bytes(
+            let staged = crate::storage::blob::stage_raw_bytes(
                 state.library.root(),
                 &bytes,
                 spec.name.clone(),
@@ -418,9 +420,16 @@ fn replace_content_inner(
                 spec.ordinal,
             )?;
             let pixels = if mime == "image/png" {
-                Some(media::decode_png_bytes(&bytes).map_err(|error| {
-                    crate::import::with_file_context(error, &spec.source, spec.role, spec.ordinal)
-                })?)
+                Some(
+                    crate::preview::media::decode_png_bytes(&bytes).map_err(|error| {
+                        crate::import::with_file_context(
+                            error,
+                            &spec.source,
+                            spec.role,
+                            spec.ordinal,
+                        )
+                    })?,
+                )
             } else {
                 None
             };
@@ -517,7 +526,7 @@ fn replace_content_inner(
             warnings,
         };
         let value = serde_json::to_value(&result)
-            .map_err(|error| db::internal_error("result encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
         return Ok(value);
     }
 
@@ -536,13 +545,14 @@ fn replace_content_inner(
     }
 
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
@@ -564,12 +574,19 @@ fn replace_content_inner(
         ));
     }
     let upload_to_consume = if let Some(upload_id) = &parsed.upload_id {
-        crate::upload::resolve_for_use(&tx, state.library.root(), upload_id, auth, now, &now_text)?;
+        crate::import::upload::resolve_for_use(
+            &tx,
+            state.library.root(),
+            upload_id,
+            auth,
+            now,
+            &now_text,
+        )?;
         Some(upload_id.clone())
     } else {
         None
     };
-    let next_version_number: i64 = db::map_db(
+    let next_version_number: i64 = crate::storage::db::map_db(
         "version number query",
         tx.query_row(
             "SELECT COALESCE(MAX(version_number), 0) + 1 FROM asset_versions WHERE asset_id = ?1",
@@ -610,7 +627,7 @@ fn replace_content_inner(
         normalized_default_sequence.as_deref(),
         &normalized_summary,
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "asset current version update",
         tx.execute(
             "UPDATE assets
@@ -625,12 +642,17 @@ fn replace_content_inner(
         ),
     )?;
     if let Some(upload_id) = &upload_to_consume {
-        crate::upload::consume_in_tx(&tx, upload_id, None, &now_text)?;
+        crate::import::upload::consume_in_tx(&tx, upload_id, None, &now_text)?;
     }
     // Invalidation reads the row as it is now so a revision it writes is
     // based on the new current version.
     let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
-    metadata_commands::invalidate_on_version_change_tx(&tx, &asset, &version_id, &now_text)?;
+    crate::metadata::commands::invalidate_on_version_change_tx(
+        &tx,
+        &asset,
+        &version_id,
+        &now_text,
+    )?;
     for file in &placed_files {
         ensure_blob_row(&tx, &file.placed.sha256, file.placed.size_bytes, &now_text)?;
     }
@@ -680,7 +702,7 @@ fn replace_content_inner(
     if parsed.reuse_frame_structure {
         audit_detail.insert("reused_frame_structure".to_string(), json!(true));
     }
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -692,23 +714,23 @@ fn replace_content_inner(
             Value::Object(audit_detail),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     crate::analysis::on_version_created_tx(&tx, &parsed.asset_id, &version_id, &now_text)?;
-    store::insert_outbox(
+    crate::storage::store::insert_outbox(
         &tx,
         "derived.version_stats",
         &json!({ "asset_id": parsed.asset_id, "version_id": version_id }),
         &now_text,
     )
-    .map_err(|error| db::internal_error("outbox insert", error))?;
-    store::insert_outbox(
+    .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
+    crate::storage::store::insert_outbox(
         &tx,
         "derived.preview",
         &json!({ "asset_id": parsed.asset_id, "version_id": version_id }),
         &now_text,
     )
-    .map_err(|error| db::internal_error("outbox insert", error))?;
-    store::insert_event(
+    .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
+    crate::storage::store::insert_event(
         &tx,
         "asset.version_created",
         &now_text,
@@ -720,8 +742,8 @@ fn replace_content_inner(
             "actor": auth.event_actor(),
         }),
     )
-    .map_err(|error| db::internal_error("event insert", error))?;
-    store::bump_index_generation(&tx)?;
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
+    crate::storage::store::bump_index_generation(&tx)?;
 
     let result = ReplaceContentResult {
         asset_id: parsed.asset_id.clone(),
@@ -735,9 +757,9 @@ fn replace_content_inner(
         warnings,
     };
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -748,21 +770,21 @@ fn replace_content_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     drop(placed_files);
     if let Some(upload_id) = &upload_to_consume {
-        crate::upload::remove_upload_dir(state.library.root(), upload_id);
+        crate::import::upload::remove_upload_dir(state.library.root(), upload_id);
     }
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }
 
 fn check_upload_staged(
     context: &crate::import::SourceContext,
     source: &str,
-    staged: &blob::StagedBlob,
+    staged: &crate::storage::blob::StagedBlob,
     role: FileRole,
     ordinal: u32,
 ) -> Result<(), ApiError> {
@@ -796,7 +818,7 @@ struct ParsedReplace {
 fn parse_replace_content(values: &Value) -> Result<ParsedReplace, ApiError> {
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     for key in object.keys() {
         if !matches!(
             key.as_str(),
@@ -810,22 +832,25 @@ fn parse_replace_content(values: &Value) -> Result<ParsedReplace, ApiError> {
                 | "reuse_frame_structure"
                 | "dry_run"
         ) {
-            return Err(params::unknown_field(key, "assets.replace_content params"));
+            return Err(crate::process::params::unknown_field(
+                key,
+                "assets.replace_content params",
+            ));
         }
     }
     let required_string = |field: &str| -> Result<String, ApiError> {
         let value = object.get(field).ok_or_else(|| {
-            params::invalid_params(format!("missing field `{field}`"))
+            crate::process::params::invalid_params(format!("missing field `{field}`"))
                 .with_detail("field", field)
                 .with_detail("reason", "missing_field")
         })?;
-        Ok(params::require_string(value, field, false)?.to_string())
+        Ok(crate::process::params::require_string(value, field, false)?.to_string())
     };
     let optional_string = |field: &str| -> Result<Option<String>, ApiError> {
         match object.get(field) {
             None => Ok(None),
             Some(value) => Ok(Some(
-                params::require_string(value, field, false)?.to_string(),
+                crate::process::params::require_string(value, field, false)?.to_string(),
             )),
         }
     };
@@ -845,11 +870,11 @@ fn parse_replace_content(values: &Value) -> Result<ParsedReplace, ApiError> {
             .with_detail("reason", "conflicting_source"));
         }
         (None, None) => {
-            return Err(
-                params::invalid_params("exactly one of root_id or upload_id is required")
-                    .with_detail("field", "root_id")
-                    .with_detail("reason", "missing_field"),
-            );
+            return Err(crate::process::params::invalid_params(
+                "exactly one of root_id or upload_id is required",
+            )
+            .with_detail("field", "root_id")
+            .with_detail("reason", "missing_field"));
         }
     };
     let source = required_string("source")?;
@@ -857,19 +882,19 @@ fn parse_replace_content(values: &Value) -> Result<ParsedReplace, ApiError> {
         None => None,
         Some(raw) => Some(
             serde_json::from_value::<Vec<FileSpec>>(raw.clone())
-                .map_err(params::map_serde_error)?,
+                .map_err(crate::process::params::map_serde_error)?,
         ),
     };
-    let dry_run = params::optional_bool(object, "dry_run")?.unwrap_or(false);
+    let dry_run = crate::process::params::optional_bool(object, "dry_run")?.unwrap_or(false);
     let frame_structure = match object.get("frame_structure") {
         None => None,
         Some(raw) => Some(
             serde_json::from_value::<FrameStructureSpec>(raw.clone())
-                .map_err(params::map_serde_error)?,
+                .map_err(crate::process::params::map_serde_error)?,
         ),
     };
     let reuse_frame_structure =
-        params::optional_bool(object, "reuse_frame_structure")?.unwrap_or(false);
+        crate::process::params::optional_bool(object, "reuse_frame_structure")?.unwrap_or(false);
     if reuse_frame_structure && frame_structure.is_some() {
         return Err(ApiError::new(
             ErrorCode::InvalidRequest,

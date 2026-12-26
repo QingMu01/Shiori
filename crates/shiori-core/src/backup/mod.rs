@@ -20,8 +20,7 @@ mod validate_rows;
 use serde::{Deserialize, Serialize};
 use shiori_api::ApiError;
 
-use crate::canonical_json::canonical_json_bytes;
-use crate::db::{self};
+use crate::storage::canonical_json::canonical_json_bytes;
 
 pub(crate) use self::create::create;
 pub(crate) use self::inspect::verify;
@@ -84,7 +83,7 @@ pub(super) struct BackupManifest {
 impl BackupManifest {
     fn canonical_bytes(&self) -> Result<Vec<u8>, ApiError> {
         let value = serde_json::to_value(self)
-            .map_err(|error| db::internal_error("backup manifest encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("backup manifest encode", error))?;
         canonical_json_bytes(&value)
     }
 }

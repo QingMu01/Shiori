@@ -20,12 +20,9 @@ use super::paths::validate_package_dir_path;
 use super::receipts::{ReceiptRow, insert_receipt, load_receipt};
 use super::{conflict, not_found, validate_id, validate_transfer_id};
 use crate::assets::{self};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // admin.transfer.export
@@ -51,7 +48,7 @@ fn export_inner(
     request_id: &str,
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "admin.transfer.export";
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &[
             "transfer_id",
@@ -61,7 +58,7 @@ fn export_inner(
         ],
         "transfer export params",
     )?;
-    let parsed: TransferExportParams = params::deserialize(values)?;
+    let parsed: TransferExportParams = crate::process::params::deserialize(values)?;
     let transfer_id = validate_transfer_id(&parsed.transfer_id, "transfer_id")?;
     let asset_id = validate_id(&parsed.asset_id, "asset_id")?;
     let target_library_id = validate_id(&parsed.target_library_id, "target_library_id")?;
@@ -78,7 +75,7 @@ fn export_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
 
     // An existing export receipt is the strongest idempotency signal.
     let existing_receipt = {
@@ -226,11 +223,12 @@ fn export_inner(
     });
 
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         drop(conn);
         // This call created the package but an idempotency replay owns the
         // result; drop our unreferenced package copy.
@@ -238,7 +236,7 @@ fn export_inner(
         return Ok(replayed);
     }
     if let Some(existing) = load_receipt(&tx, &transfer_id, "export")? {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         drop(conn);
         // Another caller won the race with its own receipt/package dir; clean
         // up only the package directory this call published.
@@ -293,9 +291,9 @@ fn export_inner(
         &now_text,
     )?;
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     let resource = format!("asset:{asset_id}");
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -320,8 +318,8 @@ fn export_inner(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    store::insert_event(
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+    crate::storage::store::insert_event(
         &tx,
         "transfer.exported",
         &now_text,
@@ -336,9 +334,9 @@ fn export_inner(
             "actor": auth.event_actor(),
         }),
     )
-    .map_err(|error| db::internal_error("event insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -349,13 +347,13 @@ fn export_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    crate::fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     if let Some(mut guard) = cleanup_guard.take() {
         guard.disarm();
     }
-    crate::fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }
 
@@ -530,7 +528,8 @@ fn replay_export_value(
         state: receipt.state.clone(),
         already_exported: true,
     };
-    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&result)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }
 
 pub(super) fn check_import_version_id_conflicts(
@@ -545,7 +544,7 @@ pub(super) fn check_import_version_id_conflicts(
         .with_detail("asset_id", manifest.asset_id.clone()));
     }
     for version in &manifest.versions {
-        let existing: Option<String> = db::map_db(
+        let existing: Option<String> = crate::storage::db::map_db(
             "transfer version_id conflict lookup",
             conn.query_row(
                 "SELECT asset_id FROM asset_versions WHERE version_id = ?1",

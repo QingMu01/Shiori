@@ -22,13 +22,11 @@ use super::{
     decode_texture_png, parse_model_document,
 };
 use crate::assets::VersionRow;
-use crate::auth::sha256_hex;
 use crate::content::{PackageFile, detect_format, format_descriptor, package_files_for_version};
-use crate::db;
 use crate::preview::{preview_id_from_key, write_preview_cache};
-use crate::processor;
-use crate::state::CoreState;
-use crate::time::now_rfc3339;
+use crate::process::auth::sha256_hex;
+use crate::process::state::CoreState;
+use crate::storage::time::now_rfc3339;
 
 pub(crate) const RENDERER_RASTER_ID: &str = "shiori-model-raster";
 pub(crate) const RENDERER_SPINE_ID: &str = "shiori-spine-collage";
@@ -44,7 +42,7 @@ pub(crate) fn renderer_disabled() -> bool {
 }
 
 fn forced_render_failure() -> bool {
-    crate::fault::model_render_failure()
+    crate::process::fault::model_render_failure()
 }
 
 pub(crate) fn primary_renderer_for_family(family: &str) -> Option<ProcessorRef> {
@@ -655,15 +653,15 @@ fn compose_sheet(
     background: PreviewBackground,
     columns: u32,
     kind: PreviewKind,
-) -> Result<(processor::PreviewLayout, Vec<u8>), ApiError> {
-    let params = processor::LayoutParams::default();
-    let request = processor::LayoutRequest {
+) -> Result<(crate::preview::processor::PreviewLayout, Vec<u8>), ApiError> {
+    let params = crate::preview::processor::LayoutParams::default();
+    let request = crate::preview::processor::LayoutRequest {
         kind,
         background,
         columns,
         frames: cells
             .iter()
-            .map(|cell| processor::FrameLayoutInput {
+            .map(|cell| crate::preview::processor::FrameLayoutInput {
                 frame_key: cell.frame_key.clone(),
                 empty: false,
                 source_rect: cell.source_rect,
@@ -674,7 +672,7 @@ fn compose_sheet(
             })
             .collect(),
     };
-    let layout = processor::compute_layout_for_preview(params, &request)?;
+    let layout = crate::preview::processor::compute_layout_for_preview(params, &request)?;
     let mut image = vec![0u8; (layout.width as usize) * (layout.height as usize) * 4];
     for y in 0..layout.height {
         for x in 0..layout.width {
@@ -724,8 +722,12 @@ fn compose_sheet(
             label_color,
         );
     }
-    let bytes =
-        processor::encode_rgba_png_bounded(layout.width, layout.height, &image, 64 * 1024 * 1024)?;
+    let bytes = crate::preview::processor::encode_rgba_png_bounded(
+        layout.width,
+        layout.height,
+        &image,
+        64 * 1024 * 1024,
+    )?;
     let _ = (kind, image);
     Ok((layout, bytes))
 }
@@ -1083,7 +1085,7 @@ fn obj_as_gltf_scene(scene: &ObjScene) -> GltfScene {
 
 fn load_png_map<'a>(
     files: &'a [PackageFile],
-) -> Result<HashMap<String, Cow<'a, crate::media::DecodedPixels>>, ApiError> {
+) -> Result<HashMap<String, Cow<'a, crate::preview::media::DecodedPixels>>, ApiError> {
     let mut map = HashMap::new();
     let mut budget = TextureBudget::new();
     for file in files {
@@ -1107,7 +1109,7 @@ struct SpineCells {
 fn spine_cells(
     scene: &SpineScene,
     selector: &NormalizedSelector,
-    files_by_path: &HashMap<String, Cow<'_, crate::media::DecodedPixels>>,
+    files_by_path: &HashMap<String, Cow<'_, crate::preview::media::DecodedPixels>>,
 ) -> Result<SpineCells, ApiError> {
     let skin = match &selector.skin {
         Some(name) => scene
@@ -1169,7 +1171,7 @@ fn spine_cells(
         } else {
             region.rect.height
         };
-        let content = processor::compose_frame_pixels(
+        let content = crate::preview::processor::compose_frame_pixels(
             &pixels.rgba,
             pixels.width,
             pixels.height,
@@ -1217,7 +1219,7 @@ fn spine_cells(
 fn live2d_cells(
     scene: &Live2dScene,
     selector: &NormalizedSelector,
-    files_by_path: &HashMap<String, Cow<'_, crate::media::DecodedPixels>>,
+    files_by_path: &HashMap<String, Cow<'_, crate::preview::media::DecodedPixels>>,
 ) -> Result<(Vec<RenderCell>, bool), ApiError> {
     if let Some(animation) = &selector.animation
         && !scene.motion_groups.iter().any(|name| name == animation)
@@ -1291,7 +1293,7 @@ fn fallback_cells(
     scene: &ModelScene,
     selector: &NormalizedSelector,
     files: &[PackageFile],
-    files_by_path: &HashMap<String, Cow<'_, crate::media::DecodedPixels>>,
+    files_by_path: &HashMap<String, Cow<'_, crate::preview::media::DecodedPixels>>,
 ) -> Result<(Vec<RenderCell>, bool), ApiError> {
     let mut cells = Vec::new();
     let mut truncated = false;
@@ -1462,11 +1464,12 @@ fn build_manifest_and_bytes(
         fallback.as_deref(),
         selector,
     );
-    let canonical = crate::store::canonical_json(&cache_key);
+    let canonical = crate::storage::store::canonical_json(&cache_key);
     let preview_id = preview_id_from_key("pv_", &cache_key);
     let (layout, bytes) = compose_sheet(&cells, selector.background, selector.columns, kind)?;
-    let selector_json_text = crate::store::canonical_json(&selector_json(selector));
-    let file_key_text = crate::store::canonical_json(&Value::Array(file_hash_key(version)));
+    let selector_json_text = crate::storage::store::canonical_json(&selector_json(selector));
+    let file_key_text =
+        crate::storage::store::canonical_json(&Value::Array(file_hash_key(version)));
     let mut frames = Vec::with_capacity(cells.len());
     for (index, cell) in cells.iter().enumerate() {
         let pixel_sha = sha256_hex(&cell.pixels);
@@ -1863,10 +1866,9 @@ pub(crate) fn render_cached_model_manifest(
     manifest: &PreviewManifest,
     version: &VersionRow,
 ) -> Result<Vec<u8>, ApiError> {
-    let meta = manifest
-        .model
-        .as_ref()
-        .ok_or_else(|| db::internal_error("model preview", "manifest has no model metadata"))?;
+    let meta = manifest.model.as_ref().ok_or_else(|| {
+        crate::storage::db::internal_error("model preview", "manifest has no model metadata")
+    })?;
     let force_fallback = meta
         .primary_renderer
         .as_ref()
@@ -1889,7 +1891,7 @@ pub(crate) fn render_cached_model_manifest(
         Some(&format_id_from_family_or_manifest(manifest, meta)),
     )?;
     if rebuilt.preview_id != manifest.preview_id {
-        return Err(db::internal_error(
+        return Err(crate::storage::db::internal_error(
             "model preview",
             "rebuilt model preview id does not match the stored manifest",
         ));
@@ -1914,10 +1916,10 @@ pub(crate) fn store_model_preview_index(
     now_text: &str,
 ) -> Result<(), ApiError> {
     let manifest_json = serde_json::to_string(manifest)
-        .map_err(|error| db::internal_error("manifest encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("manifest encode", error))?;
     let relative_path = crate::preview::preview_relative_path(&manifest.preview_id);
     let conn = state.db.lock();
-    db::map_db(
+    crate::storage::db::map_db(
         "model preview manifest index upsert",
         conn.execute(
             "INSERT INTO derived_outputs(
@@ -1956,7 +1958,7 @@ pub(crate) fn write_model_preview_cache(
     manifest: &PreviewManifest,
     bytes: &[u8],
 ) -> Result<String, ApiError> {
-    if crate::derived::derived_paused(state)? {
+    if crate::jobs::derived::derived_paused(state)? {
         return Err(
             ApiError::new(ErrorCode::Conflict, "derived processing is paused")
                 .with_detail("reason", "derived_paused"),

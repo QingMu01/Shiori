@@ -6,7 +6,7 @@ use shiori_api::BackupIssue;
 use super::inspect::{inspect_catalog_references, push_issue};
 use super::validate_restore::{validate_conflict_decision_rows, validate_transfer_receipt_rows};
 use super::{BackupManifest, LibraryMeta};
-use crate::db::CURRENT_SCHEMA_VERSION;
+use crate::storage::db::CURRENT_SCHEMA_VERSION;
 
 pub(super) const SCHEMA_V17_TABLES: [&str; 3] =
     ["asset_rights", "asset_rights_history", "access_rules"];

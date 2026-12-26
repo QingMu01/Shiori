@@ -10,12 +10,9 @@ use shiori_api::{
 use super::receipts::{ReceiptRow, load_receipt, update_receipt_state};
 use super::{conflict, invalid, is_digest, not_found, validate_id, validate_transfer_id};
 use crate::assets::{self};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // admin.transfer.finalize
@@ -41,12 +38,12 @@ fn finalize_inner(
     request_id: &str,
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "admin.transfer.finalize";
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &["transfer_id", "target_library_id", "package_digest"],
         "transfer finalize params",
     )?;
-    let parsed: TransferFinalizeParams = params::deserialize(values)?;
+    let parsed: TransferFinalizeParams = crate::process::params::deserialize(values)?;
     let transfer_id = validate_transfer_id(&parsed.transfer_id, "transfer_id")?;
     let target_library_id = validate_id(&parsed.target_library_id, "target_library_id")?;
     if !is_digest(&parsed.package_digest) {
@@ -65,14 +62,15 @@ fn finalize_inner(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
 
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let Some(receipt) = load_receipt(&tx, &transfer_id, "export")? else {
@@ -109,9 +107,9 @@ fn finalize_inner(
             already_finalized: true,
         };
         let value = serde_json::to_value(&result)
-            .map_err(|error| db::internal_error("result encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
         if let Some(key) = idempotency_key {
-            store::record_idempotency(
+            crate::storage::store::record_idempotency(
                 &tx,
                 &principal,
                 METHOD,
@@ -122,7 +120,7 @@ fn finalize_inner(
                 now + IDEMPOTENCY_RETENTION_SECONDS as i64,
             )?;
         }
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(value);
     }
     let Some(asset) = assets::load_asset(&tx, &receipt.asset_id)? else {
@@ -167,10 +165,10 @@ fn finalize_inner(
             }),
         ));
     }
-    let retention = crate::retention::retention_seconds(&tx)?;
+    let retention = crate::assets::retention::retention_seconds(&tx)?;
     let purge_epoch = now.saturating_add(retention as i64);
-    let purge_after = crate::time::format_epoch(purge_epoch);
-    db::map_db(
+    let purge_after = crate::storage::time::format_epoch(purge_epoch);
+    crate::storage::db::map_db(
         "transfer finalize asset trash",
         tx.execute(
             "UPDATE assets
@@ -204,7 +202,7 @@ fn finalize_inner(
         &now_text,
     )?;
     let resource = format!("asset:{}", receipt.asset_id);
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -226,15 +224,15 @@ fn finalize_inner(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    store::insert_outbox(
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+    crate::storage::store::insert_outbox(
         &tx,
         "derived.lifecycle_stats",
         &json!({ "asset_id": receipt.asset_id, "lifecycle": "trashed" }),
         &now_text,
     )
-    .map_err(|error| db::internal_error("outbox insert", error))?;
-    store::insert_event(
+    .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
+    crate::storage::store::insert_event(
         &tx,
         "asset.trashed",
         &now_text,
@@ -245,8 +243,8 @@ fn finalize_inner(
             "transfer_id": transfer_id,
         }),
     )
-    .map_err(|error| db::internal_error("event insert", error))?;
-    store::bump_index_generation(&tx)?;
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
+    crate::storage::store::bump_index_generation(&tx)?;
     let result = TransferFinalizeResult {
         transfer_id: transfer_id.clone(),
         asset_id: receipt.asset_id.clone(),
@@ -260,9 +258,9 @@ fn finalize_inner(
         already_finalized: false,
     };
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -273,10 +271,10 @@ fn finalize_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    crate::fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
-    crate::fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }
 
@@ -320,8 +318,8 @@ pub(crate) fn status(state: &CoreState, values: &Value) -> (Result<Value, ApiErr
 }
 
 fn status_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
-    params::check_known_keys(values, &["transfer_id"], "transfer status params")?;
-    let parsed: TransferStatusParams = params::deserialize(values)?;
+    crate::process::params::check_known_keys(values, &["transfer_id"], "transfer status params")?;
+    let parsed: TransferStatusParams = crate::process::params::deserialize(values)?;
     let transfer_id = validate_transfer_id(&parsed.transfer_id, "transfer_id")?;
     let conn = state.db.lock();
     let export = load_receipt(&conn, &transfer_id, "export")?;
@@ -339,5 +337,6 @@ fn status_inner(state: &CoreState, values: &Value) -> Result<Value, ApiError> {
         export: export.as_ref().map(ReceiptRow::view),
         import: import.as_ref().map(ReceiptRow::view),
     };
-    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&result)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }

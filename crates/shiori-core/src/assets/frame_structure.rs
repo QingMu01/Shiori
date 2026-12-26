@@ -13,17 +13,9 @@ use super::names::asset_class_as_str;
 use super::persist::insert_version_row;
 use super::rows::{VersionRow, load_asset, load_version};
 use super::{asset_not_active_error, not_found_error, require_access_asset, stale_version_error};
-use crate::blob::{self};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::fault;
-use crate::frames::{self};
-use crate::media;
-use crate::metadata_commands;
-use crate::params;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // Frame structure diff and assets.set_frame_structure
@@ -177,7 +169,7 @@ pub(crate) fn compute_frame_structure_diff(
 pub(crate) fn version_file_infos(
     state: &CoreState,
     version: &VersionRow,
-) -> Result<Vec<frames::SourceFileInfo>, ApiError> {
+) -> Result<Vec<crate::assets::frames::SourceFileInfo>, ApiError> {
     let mut infos = Vec::with_capacity(version.file_refs.len());
     for file_ref in &version.file_refs {
         let (width, height) = if let Some(facts) = &file_ref.technical_facts {
@@ -188,11 +180,11 @@ pub(crate) fn version_file_infos(
                 version.technical_facts.source_height,
             )
         } else {
-            let path = blob::blob_path(state.library.root(), &file_ref.blob_sha256);
-            let decoded = media::decode_blob_png(&path)?;
+            let path = crate::storage::blob::blob_path(state.library.root(), &file_ref.blob_sha256);
+            let decoded = crate::preview::media::decode_blob_png(&path)?;
             (decoded.width, decoded.height)
         };
-        infos.push(frames::SourceFileInfo {
+        infos.push(crate::assets::frames::SourceFileInfo {
             role: file_ref.role,
             ordinal: file_ref.ordinal,
             width,
@@ -223,37 +215,41 @@ fn set_frame_structure_inner(
     request_id: &str,
 ) -> Result<Value, ApiError> {
     const METHOD: &str = "assets.set_frame_structure";
-    params::check_known_keys(
+    crate::process::params::check_known_keys(
         values,
         &["asset_id", "expected_version", "frame_structure", "dry_run"],
         "set_frame_structure params",
     )?;
-    let parsed: SetFrameStructureParams = params::deserialize(values)?;
+    let parsed: SetFrameStructureParams = crate::process::params::deserialize(values)?;
     if parsed.asset_id.is_empty() {
-        return Err(params::invalid_params("asset_id must not be empty")
-            .with_detail("field", "asset_id")
-            .with_detail("reason", "invalid_value"));
+        return Err(
+            crate::process::params::invalid_params("asset_id must not be empty")
+                .with_detail("field", "asset_id")
+                .with_detail("reason", "invalid_value"),
+        );
     }
     if parsed.expected_version.is_empty() {
-        return Err(params::invalid_params("expected_version must not be empty")
-            .with_detail("field", "expected_version")
-            .with_detail("reason", "invalid_value"));
+        return Err(
+            crate::process::params::invalid_params("expected_version must not be empty")
+                .with_detail("field", "expected_version")
+                .with_detail("reason", "invalid_value"),
+        );
     }
     let dry_run = parsed.dry_run.unwrap_or(false);
     let now = now_epoch();
     let now_text = now_rfc3339();
     let principal = auth.idempotency_principal();
-    let hash = store::params_hash(values);
+    let hash = crate::storage::store::params_hash(values);
 
     let (current_version_id, current_version) = {
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
         if !dry_run
             && let Some(key) = idempotency_key
             && let Some(replayed) =
-                store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+                crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
         {
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
             return Ok(replayed);
         }
         let asset = load_asset(&tx, &parsed.asset_id)?;
@@ -280,13 +276,15 @@ fn set_frame_structure_inner(
             ));
         }
         let version = load_version(&tx, &current_version_id)?.ok_or_else(not_found_error)?;
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         (current_version_id, version)
     };
 
     let file_infos = version_file_infos(state, &current_version)?;
-    let normalized =
-        frames::normalize_frame_structure_with_files(&parsed.frame_structure, &file_infos)?;
+    let normalized = crate::assets::frames::normalize_frame_structure_with_files(
+        &parsed.frame_structure,
+        &file_infos,
+    )?;
     let diff = compute_frame_structure_diff(
         &current_version.frame_map,
         &current_version.sequences,
@@ -326,15 +324,16 @@ fn set_frame_structure_inner(
             warnings: normalized.warnings,
         };
         return serde_json::to_value(&result)
-            .map_err(|error| db::internal_error("result encode", error));
+            .map_err(|error| crate::storage::db::internal_error("result encode", error));
     }
 
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     if let Some(key) = idempotency_key
-        && let Some(replayed) = store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
+        && let Some(replayed) =
+            crate::storage::store::check_idempotency(&tx, &principal, METHOD, key, &hash, now)?
     {
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         return Ok(replayed);
     }
     let asset = load_asset(&tx, &parsed.asset_id)?;
@@ -376,10 +375,10 @@ fn set_frame_structure_inner(
             warnings: normalized.warnings,
         };
         let value = serde_json::to_value(&result)
-            .map_err(|error| db::internal_error("result encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
         let mut wrote = false;
         if let Some(key) = idempotency_key {
-            store::record_idempotency(
+            crate::storage::store::record_idempotency(
                 &tx,
                 &principal,
                 METHOD,
@@ -392,15 +391,15 @@ fn set_frame_structure_inner(
             wrote = true;
         }
         if wrote {
-            fault::trigger("tx.after_authority_writes_before_commit");
-            db::map_db("transaction commit", tx.commit())?;
+            crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
         } else {
             drop(tx);
         }
         return Ok(value);
     }
 
-    let next_version_number: i64 = db::map_db(
+    let next_version_number: i64 = crate::storage::db::map_db(
         "version number query",
         tx.query_row(
             "SELECT COALESCE(MAX(version_number), 0) + 1 FROM asset_versions WHERE asset_id = ?1",
@@ -428,7 +427,7 @@ fn set_frame_structure_inner(
         normalized.default_sequence.as_deref(),
         &normalized.summary,
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "asset current version update",
         tx.execute(
             "UPDATE assets
@@ -444,7 +443,12 @@ fn set_frame_structure_inner(
     )?;
     let asset = load_asset(&tx, &parsed.asset_id)?.ok_or_else(not_found_error)?;
     require_access_asset(&tx, auth, &asset)?;
-    metadata_commands::invalidate_on_version_change_tx(&tx, &asset, &version_id, &now_text)?;
+    crate::metadata::commands::invalidate_on_version_change_tx(
+        &tx,
+        &asset,
+        &version_id,
+        &now_text,
+    )?;
     let version_view = VersionRow {
         version_id: version_id.clone(),
         asset_id: parsed.asset_id.clone(),
@@ -461,9 +465,9 @@ fn set_frame_structure_inner(
     }
     .view();
     let resource = format!("asset:{}", parsed.asset_id);
-    let diff_value =
-        serde_json::to_value(&diff).map_err(|error| db::internal_error("diff encode", error))?;
-    store::insert_audit(
+    let diff_value = serde_json::to_value(&diff)
+        .map_err(|error| crate::storage::db::internal_error("diff encode", error))?;
+    crate::storage::store::insert_audit(
         &tx,
         &auth.audit_record(
             &now_text,
@@ -485,23 +489,23 @@ fn set_frame_structure_inner(
             }),
         ),
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     crate::analysis::on_version_created_tx(&tx, &parsed.asset_id, &version_id, &now_text)?;
-    store::insert_outbox(
+    crate::storage::store::insert_outbox(
         &tx,
         "derived.version_stats",
         &json!({ "asset_id": parsed.asset_id, "version_id": version_id }),
         &now_text,
     )
-    .map_err(|error| db::internal_error("outbox insert", error))?;
-    store::insert_outbox(
+    .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
+    crate::storage::store::insert_outbox(
         &tx,
         "derived.preview",
         &json!({ "asset_id": parsed.asset_id, "version_id": version_id }),
         &now_text,
     )
-    .map_err(|error| db::internal_error("outbox insert", error))?;
-    store::insert_event(
+    .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
+    crate::storage::store::insert_event(
         &tx,
         "asset.version_created",
         &now_text,
@@ -513,8 +517,8 @@ fn set_frame_structure_inner(
             "actor": auth.event_actor(),
         }),
     )
-    .map_err(|error| db::internal_error("event insert", error))?;
-    store::bump_index_generation(&tx)?;
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
+    crate::storage::store::bump_index_generation(&tx)?;
     let result = SetFrameStructureResult {
         asset_id: parsed.asset_id.clone(),
         dry_run: false,
@@ -530,9 +534,9 @@ fn set_frame_structure_inner(
         warnings: normalized.warnings,
     };
     let value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("result encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))?;
     if let Some(key) = idempotency_key {
-        store::record_idempotency(
+        crate::storage::store::record_idempotency(
             &tx,
             &principal,
             METHOD,
@@ -543,9 +547,9 @@ fn set_frame_structure_inner(
             now + IDEMPOTENCY_RETENTION_SECONDS as i64,
         )?;
     }
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
-    fault::trigger("response.after_commit_before_send");
+    crate::process::fault::trigger("response.after_commit_before_send");
     Ok(value)
 }

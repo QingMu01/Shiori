@@ -17,10 +17,7 @@ use super::documents::{
 use super::lexical::normalize_text;
 use crate::analysis;
 use crate::assets::{self, VersionRow};
-use crate::db;
-use crate::derived::{self, DerivedFeatures};
-use crate::rights;
-use crate::store;
+use crate::jobs::derived::DerivedFeatures;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AliasGroup {
@@ -106,7 +103,7 @@ pub(crate) struct Candidate {
     pub(crate) format_id: Option<String>,
     pub(crate) format_subtype: Option<String>,
     pub(crate) model_facts: Option<crate::content::ModelSearchFacts>,
-    pub(crate) rights: rights::RightsState,
+    pub(crate) rights: crate::access::rights::RightsState,
     /// `None` when the principal has unrestricted read access; restricted
     /// candidates record exactly which access fields are readable.
     pub(crate) readable_fields: Option<BTreeSet<String>>,
@@ -207,7 +204,7 @@ impl SearchProviders {
 pub(crate) type ActiveRevision = (String, String, u64);
 
 pub(crate) fn active_revisions(conn: &Connection) -> Result<Vec<ActiveRevision>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "active asset revisions prepare",
         conn.prepare(
             "SELECT asset_id, current_version_id, metadata_revision FROM assets
@@ -218,7 +215,7 @@ pub(crate) fn active_revisions(conn: &Connection) -> Result<Vec<ActiveRevision>,
     let rows = statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    db::map_db("active asset revisions query", rows)
+    crate::storage::db::map_db("active asset revisions query", rows)
 }
 
 pub(crate) struct Snapshot {
@@ -238,7 +235,7 @@ pub(crate) struct Snapshot {
     pub(crate) heads: Vec<analysis::IndexHeadRow>,
     pub(crate) revisions: Vec<ActiveRevision>,
     pub(crate) access_generation: u64,
-    pub(crate) search_service: crate::search_service_core::SearchServiceConfig,
+    pub(crate) search_service: crate::search::search_service_core::SearchServiceConfig,
 }
 
 /// Checks the authority/head/alias state a snapshot was built from. Unrelated
@@ -253,15 +250,15 @@ pub(crate) fn snapshot_state_matches(
         && snapshot.providers == SearchProviders::load_with_overrides(conn, overrides)?
         && snapshot.heads == analysis::list_index_heads(conn)?
         && snapshot.aliases == load_alias_groups(conn)?
-        && snapshot.derived_paused == derived::derived_paused_conn(conn)?
-        && snapshot.access_generation == store::access_generation(conn)?)
+        && snapshot.derived_paused == crate::jobs::derived::derived_paused_conn(conn)?
+        && snapshot.access_generation == crate::storage::store::access_generation(conn)?)
 }
 
 fn load_candidate_derived(
     conn: &Connection,
     version_id: &str,
 ) -> Result<Option<DerivedFeatures>, ApiError> {
-    let raw: Option<String> = db::map_db(
+    let raw: Option<String> = crate::storage::db::map_db(
         "derived features lookup",
         conn.query_row(
             "SELECT manifest_json FROM derived_outputs
@@ -271,8 +268,8 @@ fn load_candidate_derived(
              ORDER BY generated_at DESC, cache_key DESC LIMIT 1",
             params![
                 version_id,
-                derived::PROCESSOR_ID,
-                derived::PROCESSOR_VERSION
+                crate::jobs::derived::PROCESSOR_ID,
+                crate::jobs::derived::PROCESSOR_VERSION
             ],
             |row| row.get(0),
         )
@@ -299,7 +296,7 @@ pub(crate) fn load_current_vector(
     input_digest: &str,
     identity: &(String, String, String),
 ) -> Result<Option<Vec<f32>>, ApiError> {
-    let raw: Option<(i64, String)> = db::map_db(
+    let raw: Option<(i64, String)> = crate::storage::db::map_db(
         "analysis vector lookup",
         conn.query_row(
             "SELECT dimensions, vector_json FROM analysis_vectors
@@ -356,12 +353,12 @@ pub(crate) fn load_snapshot_with_overrides(
     overrides: Option<&SnapshotOverrides>,
 ) -> Result<Snapshot, ApiError> {
     let aliases = load_alias_groups(conn)?;
-    let derived_paused = derived::derived_paused_conn(conn)?;
-    let index_generation = store::index_generation(conn)?;
-    let access_generation = store::access_generation(conn)?;
+    let derived_paused = crate::jobs::derived::derived_paused_conn(conn)?;
+    let index_generation = crate::storage::store::index_generation(conn)?;
+    let access_generation = crate::storage::store::access_generation(conn)?;
     let providers = SearchProviders::load_with_overrides(conn, overrides)?;
     let heads = analysis::list_index_heads(conn)?;
-    let search_service = crate::search_service_core::read_config(conn)?;
+    let search_service = crate::search::search_service_core::read_config(conn)?;
 
     let index_rows: Vec<(
         String,
@@ -377,7 +374,7 @@ pub(crate) fn load_snapshot_with_overrides(
         String,
         String,
     )> = {
-        let mut statement = db::map_db(
+        let mut statement = crate::storage::db::map_db(
             "search documents prepare",
             conn.prepare(
                 "SELECT asset_id, version_id, metadata_revision, filename, title, summary,
@@ -403,7 +400,7 @@ pub(crate) fn load_snapshot_with_overrides(
                 ))
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-        db::map_db("search documents query", rows)?
+        crate::storage::db::map_db("search documents query", rows)?
     };
     let mut index_docs: HashMap<String, IndexedSearchDoc> =
         HashMap::with_capacity(index_rows.len());
@@ -423,9 +420,9 @@ pub(crate) fn load_snapshot_with_overrides(
     ) in index_rows
     {
         let tags: Vec<String> = serde_json::from_str(&tags_json)
-            .map_err(|error| db::internal_error("search tags decode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("search tags decode", error))?;
         let doc_aliases: Vec<String> = serde_json::from_str(&aliases_json)
-            .map_err(|error| db::internal_error("search aliases decode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("search aliases decode", error))?;
         let content_entries = crate::content::parse_content_doc_json(&content_json)?;
         index_docs.insert(
             asset_id,
@@ -486,7 +483,7 @@ pub(crate) fn load_snapshot_with_overrides(
         }
         let ocr_entries = analysis::current_ocr_entries(conn, asset_id, &version)?;
         let expected_aliases_json = serde_json::to_string(&authoritative_doc.aliases)
-            .map_err(|error| db::internal_error("search aliases encode", error))?;
+            .map_err(|error| crate::storage::db::internal_error("search aliases encode", error))?;
         let expected_semantic_json = semantic_doc_json(semantic.as_ref())?;
         let expected_ocr_json = ocr_doc_json(&ocr_entries)?;
         let expected_content_json = crate::content::content_doc_json(conn, &version.version_id)?;
@@ -531,7 +528,7 @@ pub(crate) fn load_snapshot_with_overrides(
         } else {
             ProcessingState::Missing
         };
-        let rights_state = rights::load_state_or_unknown(conn, asset_id)?;
+        let rights_state = crate::access::rights::load_state_or_unknown(conn, asset_id)?;
         let (format_id, format_subtype) = crate::content::search_format_identity(conn, &version)?;
         let model_facts = crate::content::load_model_search_facts(conn, &version.version_id)?;
         let derived_features = load_candidate_derived(conn, &version.version_id)?;
@@ -673,7 +670,7 @@ pub(crate) fn load_snapshot_with_overrides(
 /// snapshot shape consumed by `shiori-search` (contract §8.68).
 pub(crate) fn snapshot_documents_from_snapshot(
     snapshot: &Snapshot,
-) -> Vec<crate::search_service::SnapshotDocument> {
+) -> Vec<crate::search::search_service::SnapshotDocument> {
     snapshot
         .candidates
         .iter()
@@ -690,7 +687,7 @@ pub(crate) fn snapshot_documents_from_snapshot(
                     content.push(entry.text.clone());
                 }
             }
-            crate::search_service::SnapshotDocument {
+            crate::search::search_service::SnapshotDocument {
                 asset_id: candidate.asset_id.clone(),
                 version_id: candidate.version.version_id.clone(),
                 filename: candidate.doc.filename.clone(),
@@ -721,7 +718,7 @@ pub(crate) fn snapshot_documents_from_snapshot(
 /// hidden metadata, derived suggestions, OCR and OCR-bearing content units do
 /// not affect service scoring.
 pub(crate) fn service_candidate_fields_mask(candidate: &Candidate) -> u32 {
-    use crate::search_service::*;
+    use crate::search::search_service::*;
     let Some(readable) = candidate.readable_fields.as_ref() else {
         return ALL_FIELDS_MASK;
     };

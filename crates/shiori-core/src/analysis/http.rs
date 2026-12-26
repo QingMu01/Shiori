@@ -6,14 +6,12 @@ use std::net::ToSocketAddrs;
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use crate::fault;
-
 pub(super) const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) fn http_timeout() -> Duration {
-    fault::http_timeout_override().unwrap_or(HTTP_TIMEOUT)
+    crate::process::fault::http_timeout_override().unwrap_or(HTTP_TIMEOUT)
 }
 
 struct ParsedEndpoint {

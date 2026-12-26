@@ -7,10 +7,9 @@ use std::path::{Component, Path, PathBuf};
 use shiori_api::{ApiError, ErrorCode};
 
 use super::io::{conflict, invalid, log_io_error, probe_writable};
-use crate::fsutil;
 
 fn overlaps(path: &Path, other: &Path) -> Result<bool, ApiError> {
-    fsutil::paths_overlap(path, other).map_err(|error| {
+    crate::storage::fsutil::paths_overlap(path, other).map_err(|error| {
         log_io_error("paths_overlap", error);
         ApiError::new(ErrorCode::Internal, "failed to compare paths")
     })
@@ -24,7 +23,8 @@ pub(super) struct ValidatedTarget {
 fn invalid_absolute_path_component(path: &Path) -> bool {
     path.components().any(|component| match component {
         Component::Normal(part) => part.to_str().is_none_or(|text| {
-            fsutil::portable_segment_invalid(text) || fsutil::reserved_shiori_prefix(text)
+            crate::storage::fsutil::portable_segment_invalid(text)
+                || crate::storage::fsutil::reserved_shiori_prefix(text)
         }),
         _ => false,
     })
@@ -148,7 +148,9 @@ pub(super) fn validate_restore_target(
             let Some(text) = part.to_str() else {
                 return Err(invalid_path());
             };
-            if fsutil::portable_segment_invalid(text) || fsutil::reserved_shiori_prefix(text) {
+            if crate::storage::fsutil::portable_segment_invalid(text)
+                || crate::storage::fsutil::reserved_shiori_prefix(text)
+            {
                 return Err(invalid_path());
             }
         }

@@ -19,12 +19,10 @@ use super::store::{
 };
 use super::{FormatDescriptor, MAX_CONTENT_UNITS, PackageFile, model, tools};
 use crate::assets::{self, VersionRow};
-use crate::auth::sha256_hex;
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::now_rfc3339;
+use crate::process::auth::sha256_hex;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
+use crate::storage::time::now_rfc3339;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn replace_timed_units_tx(
@@ -57,8 +55,10 @@ pub(crate) fn replace_timed_units_tx(
         let same_kind = unit.kind == kind;
         let same_track = match_track.is_none_or(|track| unit.track_id.as_deref() == Some(track));
         let same_locator = match_locator.is_none_or(|(key, value)| {
-            unit.locator.get(key).map(crate::store::canonical_json)
-                == Some(crate::store::canonical_json(value))
+            unit.locator
+                .get(key)
+                .map(crate::storage::store::canonical_json)
+                == Some(crate::storage::store::canonical_json(value))
         });
         if same_kind && same_track && same_locator {
             replaced_any = true;
@@ -105,7 +105,7 @@ pub(crate) fn replace_timed_units_tx(
             ))
     });
     for unit_id in &managed_ids {
-        db::map_db(
+        crate::storage::db::map_db(
             "timed content unit delete",
             conn.execute(
                 "DELETE FROM content_units WHERE version_id = ?1 AND unit_id = ?2",
@@ -128,7 +128,7 @@ pub(crate) fn replace_timed_units_tx(
             .text
             .as_ref()
             .map(|text| sha256_hex(text.as_bytes()));
-        db::map_db(
+        crate::storage::db::map_db(
             "timed content unit insert",
             conn.execute(
                 "INSERT OR REPLACE INTO content_units(
@@ -159,7 +159,7 @@ pub(crate) fn replace_timed_units_tx(
         order_index = order_index.saturating_add(1);
     }
     if replacing_count > 0 || replaced_any || !managed_ids.is_empty() {
-        store::set_setting(conn, "search_documents_reconcile", "true")?;
+        crate::storage::store::set_setting(conn, "search_documents_reconcile", "true")?;
     }
     Ok(())
 }
@@ -324,18 +324,18 @@ pub(crate) fn package_files_for_version(
     let mut texture_budget = model::TextureBudget::new();
     for index in order {
         let file_ref = &version.file_refs[index];
-        let path = crate::blob::blob_path(state.library.root(), &file_ref.blob_sha256);
+        let path = crate::storage::blob::blob_path(state.library.root(), &file_ref.blob_sha256);
         let bytes = std::fs::read(&path).map_err(|error| {
             ApiError::new(
                 ErrorCode::Internal,
                 format!("failed to read content blob: {error}"),
             )
         })?;
-        if bytes.len() as u64 > crate::media::MAX_SOURCE_BYTES {
+        if bytes.len() as u64 > crate::preview::media::MAX_SOURCE_BYTES {
             return Err(limit_error(
                 "source_bytes",
                 "source file exceeds the 64 MiB limit",
-                crate::media::MAX_SOURCE_BYTES,
+                crate::preview::media::MAX_SOURCE_BYTES,
             ));
         }
         let actual_sha = sha256_hex(&bytes);
@@ -359,12 +359,14 @@ pub(crate) fn package_files_for_version(
             if model_package {
                 texture_budget.reserve_png_bytes(&bytes)?;
             }
-            Some(crate::media::decode_png_bytes(&bytes).map_err(|_| {
-                ApiError::new(ErrorCode::InvalidRequest, "image file is not a valid PNG")
-                    .with_detail("reason", "invalid_png")
-                    .with_detail("file_role", assets::role_as_str(file_ref.role))
-                    .with_detail("file_ordinal", file_ref.ordinal)
-            })?)
+            Some(
+                crate::preview::media::decode_png_bytes(&bytes).map_err(|_| {
+                    ApiError::new(ErrorCode::InvalidRequest, "image file is not a valid PNG")
+                        .with_detail("reason", "invalid_png")
+                        .with_detail("file_role", assets::role_as_str(file_ref.role))
+                        .with_detail("file_ordinal", file_ref.ordinal)
+                })?,
+            )
         } else {
             None
         };
@@ -571,7 +573,7 @@ pub(crate) fn ensure_profile(
     let now_text = now_rfc3339();
     {
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
         insert_parsed_content_tx(
             &tx,
             &version.version_id,
@@ -579,7 +581,7 @@ pub(crate) fn ensure_profile(
             &parsed,
             &now_text,
         )?;
-        db::map_db("transaction commit", tx.commit())?;
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
     }
     let conn = state.db.lock();
     let stored = load_profile_view(&conn, &version.version_id)?

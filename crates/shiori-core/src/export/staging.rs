@@ -12,10 +12,8 @@ use super::deliveries::DeliveryRow;
 use super::verify::{
     aggregate_verification_failures, missing_candidate_error, verification_error_from_output,
 };
-use crate::auth::sha256_hex;
-use crate::db;
-use crate::fsutil;
-use crate::state::CoreState;
+use crate::process::auth::sha256_hex;
+use crate::process::state::CoreState;
 
 pub(super) const STAGING_PREFIX: &str = ".shiori-export-";
 
@@ -55,7 +53,9 @@ pub(super) fn safe_manifest_relative(path: &str) -> Option<PathBuf> {
     }
     let mut output = PathBuf::new();
     for segment in path.split('/') {
-        if fsutil::portable_segment_invalid(segment) || fsutil::reserved_shiori_prefix(segment) {
+        if crate::storage::fsutil::portable_segment_invalid(segment)
+            || crate::storage::fsutil::reserved_shiori_prefix(segment)
+        {
             return None;
         }
         output.push(segment);
@@ -94,18 +94,20 @@ fn write_staging_file(staging_root: &Path, relative: &Path, bytes: &[u8]) -> Res
     let path = staging_root.join(relative);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
-            db::internal_error("export staging dir", format!("failed: {error}"))
+            crate::storage::db::internal_error("export staging dir", format!("failed: {error}"))
         })?;
     }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    let mut file = options
-        .open(&path)
-        .map_err(|error| db::internal_error("export staging create", format!("{error}")))?;
-    file.write_all(bytes)
-        .map_err(|error| db::internal_error("export staging write", format!("{error}")))?;
-    file.sync_all()
-        .map_err(|error| db::internal_error("export staging sync", format!("{error}")))?;
+    let mut file = options.open(&path).map_err(|error| {
+        crate::storage::db::internal_error("export staging create", format!("{error}"))
+    })?;
+    file.write_all(bytes).map_err(|error| {
+        crate::storage::db::internal_error("export staging write", format!("{error}"))
+    })?;
+    file.sync_all().map_err(|error| {
+        crate::storage::db::internal_error("export staging sync", format!("{error}"))
+    })?;
     Ok(())
 }
 
@@ -136,7 +138,7 @@ pub(super) fn stage_export_dir(
                     continue 'items;
                 }
                 Err(error) => {
-                    return Err(db::internal_error(
+                    return Err(crate::storage::db::internal_error(
                         "export candidate inspect",
                         format!("{error}"),
                     ));
@@ -158,7 +160,7 @@ pub(super) fn stage_export_dir(
                     continue 'items;
                 }
                 Err(error) => {
-                    return Err(db::internal_error(
+                    return Err(crate::storage::db::internal_error(
                         "export candidate read",
                         format!("{error}"),
                     ));
@@ -174,8 +176,9 @@ pub(super) fn stage_export_dir(
                 continue 'items;
             }
             write_staging_file(staging, &relative, &bytes)?;
-            let written = fs::read(staging.join(&relative))
-                .map_err(|error| db::internal_error("export staging read", format!("{error}")))?;
+            let written = fs::read(staging.join(&relative)).map_err(|error| {
+                crate::storage::db::internal_error("export staging read", format!("{error}"))
+            })?;
             if written.len() as u64 != output.size_bytes || sha256_hex(&written) != output.sha256 {
                 return Err(ApiError::new(
                     ErrorCode::Internal,
@@ -189,8 +192,9 @@ pub(super) fn stage_export_dir(
     }
     let manifest_relative = Path::new("manifest.json");
     write_staging_file(staging, manifest_relative, manifest_bytes)?;
-    let written_manifest = fs::read(staging.join(manifest_relative))
-        .map_err(|error| db::internal_error("manifest read back", format!("{error}")))?;
+    let written_manifest = fs::read(staging.join(manifest_relative)).map_err(|error| {
+        crate::storage::db::internal_error("manifest read back", format!("{error}"))
+    })?;
     if written_manifest != manifest_bytes || sha256_hex(&written_manifest) != manifest_sha256 {
         return Err(ApiError::new(
             ErrorCode::Internal,

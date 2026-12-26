@@ -86,7 +86,7 @@ fn assert_manifest_hashes(target_dir: &Path, manifest_json: &str) {
                 path.display()
             );
             assert_eq!(
-                shiori_core::auth::sha256_hex(&bytes),
+                shiori_core::process::auth::sha256_hex(&bytes),
                 output["sha256"].as_str().expect("output sha"),
                 "hash mismatch for {}",
                 path.display()
@@ -116,13 +116,13 @@ fn verify_delivery(
     );
     let manifest_json = delivery.manifest_json.clone().expect("manifest json");
     assert_eq!(
-        shiori_core::auth::sha256_hex(manifest_json.as_bytes()),
+        shiori_core::process::auth::sha256_hex(manifest_json.as_bytes()),
         expected_manifest_sha
     );
     assert_manifest_hashes(&target, &manifest_json);
     let manifest_file = fs::read(target.join("manifest.json")).expect("manifest file");
     assert_eq!(
-        shiori_core::auth::sha256_hex(&manifest_file),
+        shiori_core::process::auth::sha256_hex(&manifest_file),
         expected_manifest_sha
     );
     delivery
@@ -914,7 +914,7 @@ fn historical_mvp_v4_library_upgrades_to_v23_with_backup_and_new_capabilities() 
         .decode(&preview_read.data_base64)
         .expect("decode preview");
     assert_eq!(
-        shiori_core::auth::sha256_hex(&image_bytes),
+        shiori_core::process::auth::sha256_hex(&image_bytes),
         preview_read.image_sha256
     );
     let export = export_and_verify(
@@ -2297,7 +2297,10 @@ fn run_joint_workflow(upgraded: bool) {
             .decode(audition.data_base64.as_deref().expect("inline audition"))
             .expect("decode audition");
         assert_eq!(&audio_bytes[0..4], b"RIFF");
-        assert_eq!(shiori_core::auth::sha256_hex(&audio_bytes), audition.sha256);
+        assert_eq!(
+            shiori_core::process::auth::sha256_hex(&audio_bytes),
+            audition.sha256
+        );
         let timed_preview = ai
             .previews_timed(&PreviewsTimedParams {
                 asset_id: clip_id.clone(),
@@ -3097,7 +3100,7 @@ fn run_joint_workflow(upgraded: bool) {
         })
         .expect("historical frame read");
     assert_eq!(
-        shiori_core::auth::sha256_hex(
+        shiori_core::process::auth::sha256_hex(
             base64::engine::general_purpose::STANDARD
                 .decode(&frame_read.data_base64)
                 .expect("preview png")

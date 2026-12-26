@@ -12,7 +12,7 @@ use super::{
     LOW_CONFIDENCE_VECTOR_SIMILARITY,
 };
 use crate::analysis;
-use crate::state::CoreState;
+use crate::process::state::CoreState;
 
 pub(super) struct CachedEmbedding {
     provider: analysis::ProviderIdentity,

@@ -6,13 +6,13 @@ use serde_json::Value;
 use shiori_api::{HitReason, HitReasonKind, TimedHitBasis, TimedMatch, TimedTrackKind};
 
 use super::snapshot::{AliasGroup, Candidate, ocr_entry_key};
-use crate::search_service::MAX_MATCHED_TERMS;
+use crate::search::search_service::MAX_MATCHED_TERMS;
 
 // ---------------------------------------------------------------------------
 // Lexical matching
 // ---------------------------------------------------------------------------
 pub(super) fn normalize_text(input: &str) -> String {
-    crate::search_service::normalize_text(input)
+    crate::search::search_service::normalize_text(input)
 }
 
 pub(super) fn is_query_delimiter(ch: char) -> bool {

@@ -16,8 +16,6 @@ use super::timed_units::{
 use super::units::applicable_frames;
 use super::{unit_error, unit_error_json};
 use crate::assets::{AssetRow, VersionRow};
-use crate::db;
-use crate::jobs::{self};
 
 // ---------------------------------------------------------------------------
 // Background scheduler
@@ -44,7 +42,7 @@ pub(super) fn load_unit_by_id(
     conn: &Connection,
     unit_id: i64,
 ) -> Result<Option<UnitSnapshot>, ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis unit snapshot",
         conn.query_row(
             "SELECT unit_id, task_kind, asset_id, version_id, frame_key, input_digest,
@@ -136,7 +134,7 @@ pub(super) fn fail_pinned_provider_changed(
         "provider_changed",
         "pinned provider identity changed or unavailable",
     );
-    db::map_db(
+    crate::storage::db::map_db(
         "pinned analysis unit fail",
         conn.execute(
             "UPDATE analysis_units
@@ -157,7 +155,7 @@ pub(super) fn fail_pinned_provider_changed(
         unit.provider_id.as_deref(),
         unit.model.as_deref(),
     );
-    jobs::mark_items_for_unit(
+    crate::jobs::mark_items_for_unit(
         conn,
         unit.unit_id.max(0) as u64,
         "failed",

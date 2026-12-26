@@ -14,11 +14,9 @@ use super::tracks::{
     load_media_frames, load_timed_tracks, replace_media_frames_tx, resolve_video_track,
 };
 use crate::assets::{self, VersionRow};
-use crate::blob;
 use crate::content::tools::{self, MediaTools};
-use crate::db;
-use crate::state::CoreState;
-use crate::time::now_rfc3339;
+use crate::process::state::CoreState;
+use crate::storage::time::now_rfc3339;
 
 // ---------------------------------------------------------------------------
 // Resolution with lazy re-probe (outside database locks)
@@ -44,7 +42,7 @@ pub fn primary_blob_path(
         .iter()
         .find(|file_ref| file_ref.role == FileRole::Primary)
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
-    let path = blob::blob_path(state.library.root(), &primary.blob_sha256);
+    let path = crate::storage::blob::blob_path(state.library.root(), &primary.blob_sha256);
     Ok((path, primary.blob_sha256.clone()))
 }
 
@@ -129,7 +127,7 @@ pub fn resolve_timed_track(
         let now_text = now_rfc3339();
         {
             let mut conn = state.db.lock();
-            let tx = db::map_db("transaction begin", conn.transaction())?;
+            let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
             replace_media_frames_tx(
                 &tx,
                 &version.version_id,
@@ -137,7 +135,7 @@ pub fn resolve_timed_track(
                 &probed,
                 &now_text,
             )?;
-            db::map_db("transaction commit", tx.commit())?;
+            crate::storage::db::map_db("transaction commit", tx.commit())?;
         }
         frames = probed;
     }

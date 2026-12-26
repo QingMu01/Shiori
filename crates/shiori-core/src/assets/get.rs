@@ -18,11 +18,8 @@ use shiori_api::{
 use super::names::parse_role;
 use super::rows::{load_asset, load_asset_view, load_version};
 use super::{batch_status, not_found_error, validate_batch_items};
-use crate::blob::{self};
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
-use crate::state::CoreState;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
 
 // ---------------------------------------------------------------------------
 // assets.get
@@ -48,14 +45,14 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
     let include_suggestions = {
         let object = values
             .as_object()
-            .ok_or_else(|| params::invalid_params("params must be an object"))?;
-        params::optional_bool(object, "include_suggestions")?.unwrap_or(false)
+            .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
+        crate::process::params::optional_bool(object, "include_suggestions")?.unwrap_or(false)
     };
     let mut requests: Vec<(String, Result<(String, Option<String>), ApiError>)> =
         Vec::with_capacity(items_raw.len());
     for raw in &items_raw {
         let Some(object) = raw.as_object() else {
-            let error = params::invalid_params("item must be an object")
+            let error = crate::process::params::invalid_params("item must be an object")
                 .with_detail("field", "items")
                 .with_detail("reason", "invalid_type");
             requests.push((String::new(), Err(error)));
@@ -63,7 +60,10 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
         };
         for key in object.keys() {
             if !matches!(key.as_str(), "asset_id" | "version_id") {
-                return Err(params::unknown_field(key, "assets.get item"));
+                return Err(crate::process::params::unknown_field(
+                    key,
+                    "assets.get item",
+                ));
             }
         }
         let display_id = object
@@ -73,18 +73,20 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
             .to_string();
         let parsed_item = (|| -> Result<(String, Option<String>), ApiError> {
             let asset_id_value = object.get("asset_id").ok_or_else(|| {
-                params::invalid_params("missing field `asset_id`")
+                crate::process::params::invalid_params("missing field `asset_id`")
                     .with_detail("field", "asset_id")
                     .with_detail("reason", "missing_field")
             })?;
-            let asset_id = params::require_string(asset_id_value, "asset_id", false)?.to_string();
+            let asset_id =
+                crate::process::params::require_string(asset_id_value, "asset_id", false)?
+                    .to_string();
             let version_id = match object.get("version_id") {
                 None => None,
-                Some(value) => {
-                    Some(params::require_string(value, "version_id", false)?.to_string())
-                }
+                Some(value) => Some(
+                    crate::process::params::require_string(value, "version_id", false)?.to_string(),
+                ),
             };
-            let _: AssetGetRequest = params::deserialize(raw)?;
+            let _: AssetGetRequest = crate::process::params::deserialize(raw)?;
             Ok((asset_id, version_id))
         })();
         requests.push((display_id, parsed_item));
@@ -176,7 +178,8 @@ fn get_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Va
         failure_count,
         status: batch_status(success_count, failure_count),
     };
-    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&result)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }
 
 // ---------------------------------------------------------------------------
@@ -293,36 +296,44 @@ fn content_read_inner(
 ) -> Result<Value, ApiError> {
     let object = values
         .as_object()
-        .ok_or_else(|| params::invalid_params("params must be an object"))?;
+        .ok_or_else(|| crate::process::params::invalid_params("params must be an object"))?;
     for key in object.keys() {
         if !matches!(
             key.as_str(),
             "asset_id" | "version_id" | "file_role" | "ordinal" | "offset" | "max_bytes"
         ) {
-            return Err(params::unknown_field(key, "content.read params"));
+            return Err(crate::process::params::unknown_field(
+                key,
+                "content.read params",
+            ));
         }
     }
     let asset_id_value = object.get("asset_id").ok_or_else(|| {
-        params::invalid_params("missing field `asset_id`")
+        crate::process::params::invalid_params("missing field `asset_id`")
             .with_detail("field", "asset_id")
             .with_detail("reason", "missing_field")
     })?;
-    let asset_id = params::require_string(asset_id_value, "asset_id", false)?.to_string();
+    let asset_id =
+        crate::process::params::require_string(asset_id_value, "asset_id", false)?.to_string();
     let version_id = match object.get("version_id") {
         None => None,
-        Some(value) => Some(params::require_string(value, "version_id", false)?.to_string()),
+        Some(value) => {
+            Some(crate::process::params::require_string(value, "version_id", false)?.to_string())
+        }
     };
     let file_role = match object.get("file_role") {
         None => FileRole::Primary,
         Some(Value::String(text)) => parse_role(text).ok_or_else(|| {
-            params::invalid_params("file_role is not a valid role")
+            crate::process::params::invalid_params("file_role is not a valid role")
                 .with_detail("field", "file_role")
                 .with_detail("reason", "invalid_value")
         })?,
         Some(_) => {
-            return Err(params::invalid_params("file_role must be a string")
-                .with_detail("field", "file_role")
-                .with_detail("reason", "invalid_type"));
+            return Err(
+                crate::process::params::invalid_params("file_role must be a string")
+                    .with_detail("field", "file_role")
+                    .with_detail("reason", "invalid_type"),
+            );
         }
     };
     let ordinal = match object.get("ordinal") {
@@ -330,18 +341,18 @@ fn content_read_inner(
         Some(value) => match value.as_u64() {
             Some(raw) if raw <= u32::MAX as u64 => raw as u32,
             _ => {
-                return Err(
-                    params::invalid_params("ordinal must be a non-negative integer")
-                        .with_detail("field", "ordinal")
-                        .with_detail("reason", "invalid_type"),
-                );
+                return Err(crate::process::params::invalid_params(
+                    "ordinal must be a non-negative integer",
+                )
+                .with_detail("field", "ordinal")
+                .with_detail("reason", "invalid_type"));
             }
         },
     };
     let offset = match object.get("offset") {
         None => 0u64,
         Some(value) => value.as_u64().ok_or_else(|| {
-            params::invalid_params("offset must be a non-negative integer")
+            crate::process::params::invalid_params("offset must be a non-negative integer")
                 .with_detail("field", "offset")
                 .with_detail("reason", "invalid_type")
         })?,
@@ -350,11 +361,11 @@ fn content_read_inner(
         None => DEFAULT_CONTENT_READ_BYTES,
         Some(value) => {
             let Some(raw) = value.as_u64() else {
-                return Err(
-                    params::invalid_params("max_bytes must be a non-negative integer")
-                        .with_detail("field", "max_bytes")
-                        .with_detail("reason", "invalid_type"),
-                );
+                return Err(crate::process::params::invalid_params(
+                    "max_bytes must be a non-negative integer",
+                )
+                .with_detail("field", "max_bytes")
+                .with_detail("reason", "invalid_type"));
             };
             if !(1..=MAX_CONTENT_READ_BYTES).contains(&raw) {
                 return Err(ApiError::new(
@@ -368,7 +379,7 @@ fn content_read_inner(
             raw
         }
     };
-    let _: ContentReadParams = params::deserialize(values)?;
+    let _: ContentReadParams = crate::process::params::deserialize(values)?;
 
     let (version_id, file_ref) = {
         let conn = state.db.lock();
@@ -417,21 +428,21 @@ fn content_read_inner(
     }
     let mut bytes = Vec::new();
     if offset < total_size {
-        let path = blob::blob_path(state.library.root(), &file_ref.blob_sha256);
+        let path = crate::storage::blob::blob_path(state.library.root(), &file_ref.blob_sha256);
         let mut file = File::open(&path).map_err(|error| {
-            crate::log::error(
+            crate::process::log::error(
                 "content_blob_open_failed",
                 &[("detail", Value::String(error.to_string()))],
             );
             ApiError::new(ErrorCode::Internal, "failed to read content")
         })?;
         file.seek(SeekFrom::Start(offset))
-            .map_err(|error| db::internal_error("content seek", error))?;
+            .map_err(|error| crate::storage::db::internal_error("content seek", error))?;
         let remaining = total_size - offset;
         let to_read = remaining.min(max_bytes);
         bytes.resize(to_read as usize, 0);
         file.read_exact(&mut bytes)
-            .map_err(|error| db::internal_error("content read", error))?;
+            .map_err(|error| crate::storage::db::internal_error("content read", error))?;
     }
     let bytes_returned = bytes.len() as u64;
     let truncated = offset + bytes_returned < total_size;
@@ -451,5 +462,6 @@ fn content_read_inner(
         encoding: "base64".to_string(),
         data_base64: encoded,
     };
-    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&result)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }

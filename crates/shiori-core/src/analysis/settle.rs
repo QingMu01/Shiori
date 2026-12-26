@@ -13,11 +13,8 @@ use super::unit_snapshot::current_unit_digest;
 use super::validate::ValidatedOutput;
 use super::{mark_analysis_dirty, unit_error, unit_error_json};
 use crate::assets::{self};
-use crate::db;
-use crate::jobs::{self};
-use crate::state::CoreState;
-use crate::store;
-use crate::time::now_rfc3339;
+use crate::process::state::CoreState;
+use crate::storage::time::now_rfc3339;
 
 pub(super) const PROVIDER_CALL_COMMAND: &str = "analysis.provider.call";
 
@@ -126,9 +123,9 @@ fn insert_provider_call_audit(
     detail.insert("request_bytes".to_string(), Value::from(request_bytes));
     detail.insert("response_bytes".to_string(), Value::from(response_bytes));
     detail.insert("external".to_string(), Value::from(reservation.external));
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         conn,
-        &store::AuditRecord {
+        &crate::storage::store::AuditRecord {
             at,
             principal_kind: Some("system"),
             principal_id: Some("core-analysis"),
@@ -142,7 +139,7 @@ fn insert_provider_call_audit(
             detail: Value::Object(detail),
         },
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     Ok(())
 }
 
@@ -158,7 +155,7 @@ fn insert_outbound_log(
     request_bytes: u64,
     response_bytes: u64,
 ) -> Result<(), ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis outbound log insert",
         conn.execute(
             "INSERT INTO analysis_outbound_log(
@@ -201,7 +198,7 @@ pub(super) fn update_usage(
     at: &str,
     failure_reason: Option<&str>,
 ) -> Result<(), ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis usage settle",
         conn.execute(
             "UPDATE analysis_usage
@@ -482,8 +479,8 @@ pub(super) fn settle_call(
 ) -> Result<(), ApiError> {
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
-    db::map_db(
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
+    crate::storage::db::map_db(
         "analysis usage external sync",
         tx.execute(
             "UPDATE analysis_usage SET external = ?1 WHERE entry_id = ?2",
@@ -536,9 +533,10 @@ pub(super) fn settle_call(
             )?;
             match &output {
                 ValidatedOutput::Semantic(value) => {
-                    let result_json = serde_json::to_string(value)
-                        .map_err(|error| db::internal_error("semantic result encode", error))?;
-                    db::map_db(
+                    let result_json = serde_json::to_string(value).map_err(|error| {
+                        crate::storage::db::internal_error("semantic result encode", error)
+                    })?;
+                    crate::storage::db::map_db(
                         "semantic result insert",
                         tx.execute(
                             "INSERT INTO analysis_results(
@@ -564,9 +562,10 @@ pub(super) fn settle_call(
                     )?;
                 }
                 ValidatedOutput::Ocr(value) => {
-                    let result_json = serde_json::to_string(value)
-                        .map_err(|error| db::internal_error("ocr result encode", error))?;
-                    db::map_db(
+                    let result_json = serde_json::to_string(value).map_err(|error| {
+                        crate::storage::db::internal_error("ocr result encode", error)
+                    })?;
+                    crate::storage::db::map_db(
                         "ocr result insert",
                         tx.execute(
                             "INSERT INTO analysis_results(
@@ -594,9 +593,9 @@ pub(super) fn settle_call(
                 }
                 ValidatedOutput::Transcription(value) => {
                     let result_json = serde_json::to_string(value).map_err(|error| {
-                        db::internal_error("transcription result encode", error)
+                        crate::storage::db::internal_error("transcription result encode", error)
                     })?;
-                    db::map_db(
+                    crate::storage::db::map_db(
                         "transcription result insert",
                         tx.execute(
                             "INSERT INTO analysis_results(
@@ -625,9 +624,10 @@ pub(super) fn settle_call(
                     }
                 }
                 ValidatedOutput::Embedding(vector) => {
-                    let vector_json = serde_json::to_string(vector)
-                        .map_err(|error| db::internal_error("vector encode", error))?;
-                    db::map_db(
+                    let vector_json = serde_json::to_string(vector).map_err(|error| {
+                        crate::storage::db::internal_error("vector encode", error)
+                    })?;
+                    crate::storage::db::map_db(
                         "analysis vector insert",
                         tx.execute(
                             "INSERT INTO analysis_vectors(
@@ -660,7 +660,7 @@ pub(super) fn settle_call(
             let stale = authority_current_error(&tx, reservation)?;
             match stale {
                 None => {
-                    db::map_db(
+                    crate::storage::db::map_db(
                         "analysis unit succeed",
                         tx.execute(
                             "UPDATE analysis_units
@@ -688,20 +688,20 @@ pub(super) fn settle_call(
                         Some(&reservation.provider.provider_id),
                         Some(&reservation.provider.model),
                     );
-                    jobs::mark_items_for_unit(
+                    crate::jobs::mark_items_for_unit(
                         &tx,
                         reservation.unit_id.max(0) as u64,
                         "succeeded",
                         &outcome_value,
                         &now_text,
                     )?;
-                    store::bump_index_generation(&tx)?;
+                    crate::storage::store::bump_index_generation(&tx)?;
                     let feeds_search_and_text = matches!(
                         reservation.task_kind,
                         TaskKind::SemanticAnalysis | TaskKind::Ocr | TaskKind::Transcription
                     );
                     if feeds_search_and_text {
-                        store::insert_outbox(
+                        crate::storage::store::insert_outbox(
                             &tx,
                             "derived.search_document",
                             &json!({
@@ -710,7 +710,9 @@ pub(super) fn settle_call(
                             }),
                             &now_text,
                         )
-                        .map_err(|error| db::internal_error("outbox insert", error))?;
+                        .map_err(|error| {
+                            crate::storage::db::internal_error("outbox insert", error)
+                        })?;
                     }
                     if feeds_search_and_text
                         && let Some(asset) = assets::load_asset(&tx, &reservation.asset_id)?
@@ -720,7 +722,7 @@ pub(super) fn settle_call(
                         && let Some(version) = assets::load_version(&tx, &reservation.version_id)?
                     {
                         let promoted = if reservation.task_kind == TaskKind::SemanticAnalysis {
-                            crate::tag_promotion::promote_after_semantic_tx(
+                            crate::metadata::tag_promotion::promote_after_semantic_tx(
                                 &tx,
                                 &reservation.asset_id,
                                 &reservation.version_id,
@@ -749,7 +751,7 @@ pub(super) fn settle_call(
                     }
                 }
                 Some(stale_error) => {
-                    db::map_db(
+                    crate::storage::db::map_db(
                         "analysis unit stale",
                         tx.execute(
                             "UPDATE analysis_units
@@ -778,7 +780,7 @@ pub(super) fn settle_call(
                         Some(&reservation.provider.provider_id),
                         Some(&reservation.provider.model),
                     );
-                    jobs::mark_items_for_unit(
+                    crate::jobs::mark_items_for_unit(
                         &tx,
                         reservation.unit_id.max(0) as u64,
                         "failed",
@@ -835,7 +837,7 @@ pub(super) fn settle_call(
                 request_bytes,
                 response_bytes,
             )?;
-            db::map_db(
+            crate::storage::db::map_db(
                 "analysis unit fail",
                 tx.execute(
                     "UPDATE analysis_units
@@ -864,7 +866,7 @@ pub(super) fn settle_call(
                 Some(&reservation.provider.provider_id),
                 Some(&reservation.provider.model),
             );
-            jobs::mark_items_for_unit(
+            crate::jobs::mark_items_for_unit(
                 &tx,
                 reservation.unit_id.max(0) as u64,
                 "failed",
@@ -893,7 +895,7 @@ pub(super) fn settle_call(
                 0,
                 0,
             )?;
-            db::map_db(
+            crate::storage::db::map_db(
                 "analysis unit skipped",
                 tx.execute(
                     "UPDATE analysis_units
@@ -922,7 +924,7 @@ pub(super) fn settle_call(
                 Some(&reservation.provider.provider_id),
                 Some(&reservation.provider.model),
             );
-            jobs::mark_items_for_unit(
+            crate::jobs::mark_items_for_unit(
                 &tx,
                 reservation.unit_id.max(0) as u64,
                 "failed",
@@ -952,7 +954,7 @@ pub(super) fn settle_call(
                 0,
                 0,
             )?;
-            db::map_db(
+            crate::storage::db::map_db(
                 "analysis unit requeue",
                 tx.execute(
                     "UPDATE analysis_units
@@ -964,7 +966,7 @@ pub(super) fn settle_call(
             )?;
         }
     }
-    db::map_db("transaction commit", tx.commit())?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     if dirty_after {
         mark_analysis_dirty();

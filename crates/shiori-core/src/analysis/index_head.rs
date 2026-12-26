@@ -16,9 +16,7 @@ use super::policy::{PolicyRow, load_policy, parse_task_kind, task_kind_order};
 use super::providers::{ProviderRow, list_providers, load_provider, space_id_for_provider};
 use super::report::compute_coverage;
 use super::switch_apply::count_assets_with_any_valid_spec;
-use crate::db;
-use crate::params;
-use crate::state::CoreState;
+use crate::process::state::CoreState;
 
 // ---------------------------------------------------------------------------
 // Unit inputs, digests and result reuse
@@ -123,7 +121,7 @@ pub(crate) fn load_index_head(
     conn: &Connection,
     task: TaskKind,
 ) -> Result<Option<IndexHeadRow>, ApiError> {
-    db::map_db(
+    crate::storage::db::map_db(
         "analysis index head lookup",
         conn.query_row(
             "SELECT task_kind, provider_id, model, model_version, generation, space_id,
@@ -138,7 +136,7 @@ pub(crate) fn load_index_head(
 }
 
 pub(crate) fn list_index_heads(conn: &Connection) -> Result<Vec<IndexHeadRow>, ApiError> {
-    let mut statement = db::map_db(
+    let mut statement = crate::storage::db::map_db(
         "analysis index heads prepare",
         conn.prepare(
             "SELECT task_kind, provider_id, model, model_version, generation, space_id,
@@ -156,7 +154,7 @@ pub(crate) fn list_index_heads(conn: &Connection) -> Result<Vec<IndexHeadRow>, A
     let rows = statement
         .query_map([], index_head_from_row)
         .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
-    db::map_db("analysis index heads query", rows)
+    crate::storage::db::map_db("analysis index heads query", rows)
 }
 
 #[derive(Debug, Clone)]
@@ -453,8 +451,8 @@ pub(crate) fn effective_provider_view(
 
 pub(crate) fn capabilities(state: &CoreState, values: &Value) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        params::check_known_keys(values, &[], "analysis capabilities params")?;
-        let _: AnalysisCapabilitiesParams = params::deserialize(values)?;
+        crate::process::params::check_known_keys(values, &[], "analysis capabilities params")?;
+        let _: AnalysisCapabilitiesParams = crate::process::params::deserialize(values)?;
         let conn = state.db.lock();
         let providers = list_providers(&conn)?;
         let mut provider_views = Vec::with_capacity(providers.len());
@@ -613,7 +611,8 @@ pub(crate) fn capabilities(state: &CoreState, values: &Value) -> (Result<Value, 
                 task_coverage,
             },
         };
-        serde_json::to_value(result).map_err(|error| db::internal_error("result encode", error))
+        serde_json::to_value(result)
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }

@@ -20,10 +20,8 @@ use super::registry::format_descriptor;
 use super::store::{ContentUnitRow, load_profile_view, load_units_visible};
 use super::{FormatDescriptor, MAX_PREVIEW_CHARS, MAX_TABLE_COLUMNS, model};
 use crate::assets::VersionRow;
-use crate::db;
-use crate::dispatch::AuthContext;
-use crate::params;
-use crate::state::CoreState;
+use crate::process::dispatch::AuthContext;
+use crate::process::state::CoreState;
 
 pub(crate) fn preview(
     state: &CoreState,
@@ -34,27 +32,33 @@ pub(crate) fn preview(
 }
 
 fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<Value, ApiError> {
-    let parsed: ContentPreviewParams = params::deserialize(values)?;
+    let parsed: ContentPreviewParams = crate::process::params::deserialize(values)?;
     if parsed.asset_id.is_empty() {
-        return Err(params::invalid_params("asset_id must not be empty")
-            .with_detail("field", "asset_id")
-            .with_detail("reason", "invalid_value"));
+        return Err(
+            crate::process::params::invalid_params("asset_id must not be empty")
+                .with_detail("field", "asset_id")
+                .with_detail("reason", "invalid_value"),
+        );
     }
     let max_chars = parsed.max_chars.unwrap_or(DEFAULT_CONTENT_TEXT_CHARS);
     if !(1..=MAX_CONTENT_TEXT_CHARS).contains(&max_chars) {
-        return Err(params::invalid_params("max_chars is out of range")
-            .with_detail("field", "max_chars")
-            .with_detail("reason", "out_of_range")
-            .with_detail("min", 1)
-            .with_detail("max", MAX_CONTENT_TEXT_CHARS));
+        return Err(
+            crate::process::params::invalid_params("max_chars is out of range")
+                .with_detail("field", "max_chars")
+                .with_detail("reason", "out_of_range")
+                .with_detail("min", 1)
+                .with_detail("max", MAX_CONTENT_TEXT_CHARS),
+        );
     }
     let limit = parsed.limit.unwrap_or(50);
     if limit == 0 || limit > MAX_CONTENT_UNITS_LIMIT {
-        return Err(params::invalid_params("limit is out of range")
-            .with_detail("field", "limit")
-            .with_detail("reason", "out_of_range")
-            .with_detail("min", 1)
-            .with_detail("max", MAX_CONTENT_UNITS_LIMIT));
+        return Err(
+            crate::process::params::invalid_params("limit is out of range")
+                .with_detail("field", "limit")
+                .with_detail("reason", "out_of_range")
+                .with_detail("min", 1)
+                .with_detail("max", MAX_CONTENT_UNITS_LIMIT),
+        );
     }
     let (asset, version) =
         resolve_content_target(state, auth, &parsed.asset_id, parsed.version_id.as_deref())?;
@@ -85,17 +89,18 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
         if let Some(kind) = parsed.kind
             && kind != ContentPreviewKind::Model
         {
-            return Err(
-                params::invalid_params("model assets only support kind=model")
-                    .with_detail("field", "kind")
-                    .with_detail("reason", "unsupported_preview_kind"),
-            );
+            return Err(crate::process::params::invalid_params(
+                "model assets only support kind=model",
+            )
+            .with_detail("field", "kind")
+            .with_detail("reason", "unsupported_preview_kind"));
         }
         ensure_derived_not_paused(state)?;
         let selector = parsed.selector.clone().unwrap_or_default();
         let mut stored_for_model = stored.clone();
-        let summary_base = model_summary_for_stored(&stored_for_model)
-            .ok_or_else(|| db::internal_error("model preview", "model summary missing"))?;
+        let summary_base = model_summary_for_stored(&stored_for_model).ok_or_else(|| {
+            crate::storage::db::internal_error("model preview", "model summary missing")
+        })?;
         let mut capability = capability.clone();
         apply_model_capability(
             &mut capability,
@@ -192,14 +197,14 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
             capability,
         };
         return serde_json::to_value(&result)
-            .map_err(|error| db::internal_error("result encode", error));
+            .map_err(|error| crate::storage::db::internal_error("result encode", error));
     }
     if parsed.selector.is_some() {
-        return Err(
-            params::invalid_params("selector is only applicable to model assets")
-                .with_detail("field", "selector")
-                .with_detail("reason", "selector_not_supported"),
-        );
+        return Err(crate::process::params::invalid_params(
+            "selector is only applicable to model assets",
+        )
+        .with_detail("field", "selector")
+        .with_detail("reason", "selector_not_supported"));
     }
     let frame_format = format_id == "png"
         || matches!(
@@ -346,12 +351,12 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
             capability,
         };
         return serde_json::to_value(&result)
-            .map_err(|error| db::internal_error("result encode", error));
+            .map_err(|error| crate::storage::db::internal_error("result encode", error));
     }
     if frame_format || parse_state == ContentParseState::Unsupported {
         let result = unsupported_result(capability);
         return serde_json::to_value(&result)
-            .map_err(|error| db::internal_error("result encode", error));
+            .map_err(|error| crate::storage::db::internal_error("result encode", error));
     }
     let units: Vec<ContentUnitRow> = {
         let conn = state.db.lock();
@@ -679,7 +684,8 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
             }
         }
     };
-    serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+    serde_json::to_value(&result)
+        .map_err(|error| crate::storage::db::internal_error("result encode", error))
 }
 
 pub(crate) fn previews_model(
@@ -688,18 +694,22 @@ pub(crate) fn previews_model(
     values: &Value,
 ) -> (Result<Value, ApiError>, bool) {
     let result = (|| -> Result<Value, ApiError> {
-        let parsed: shiori_api::PreviewsModelParams = params::deserialize(values)?;
+        let parsed: shiori_api::PreviewsModelParams = crate::process::params::deserialize(values)?;
         if parsed.asset_id.is_empty() {
-            return Err(params::invalid_params("asset_id must not be empty")
-                .with_detail("field", "asset_id")
-                .with_detail("reason", "invalid_value"));
+            return Err(
+                crate::process::params::invalid_params("asset_id must not be empty")
+                    .with_detail("field", "asset_id")
+                    .with_detail("reason", "invalid_value"),
+            );
         }
         if let Some(version_id) = &parsed.version_id
             && version_id.is_empty()
         {
-            return Err(params::invalid_params("version_id must not be empty")
-                .with_detail("field", "version_id")
-                .with_detail("reason", "invalid_value"));
+            return Err(
+                crate::process::params::invalid_params("version_id must not be empty")
+                    .with_detail("field", "version_id")
+                    .with_detail("reason", "invalid_value"),
+            );
         }
         let (asset, version) =
             resolve_content_target(state, auth, &parsed.asset_id, parsed.version_id.as_deref())?;
@@ -749,7 +759,8 @@ pub(crate) fn previews_model(
             preview: manifest,
             inline,
         };
-        serde_json::to_value(&result).map_err(|error| db::internal_error("result encode", error))
+        serde_json::to_value(&result)
+            .map_err(|error| crate::storage::db::internal_error("result encode", error))
     })();
     (result, false)
 }

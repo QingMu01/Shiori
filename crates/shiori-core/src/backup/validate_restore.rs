@@ -17,7 +17,7 @@ use super::validate_rows::{
     FileRefValidation, VersionValidation, parse_file_role, validate_approvals, validate_deliveries,
     validate_tag_promotions, validate_version_structure,
 };
-use crate::db::{self, CURRENT_SCHEMA_VERSION};
+use crate::storage::db::CURRENT_SCHEMA_VERSION;
 
 // ---------------------------------------------------------------------------
 // Restored catalog validation
@@ -266,10 +266,11 @@ pub(super) fn validate_restored_catalog(
         });
     }
 
-    let schema = db::applied_schema_version(conn).map_err(|error| ValidationFailure {
-        code: "catalog_integrity_failed",
-        detail: error.to_string(),
-    })?;
+    let schema =
+        crate::storage::db::applied_schema_version(conn).map_err(|error| ValidationFailure {
+            code: "catalog_integrity_failed",
+            detail: error.to_string(),
+        })?;
     if schema != CURRENT_SCHEMA_VERSION {
         return Err(reference_failure(format!(
             "staged catalog schema {schema} is not current schema {CURRENT_SCHEMA_VERSION}"
@@ -903,7 +904,8 @@ pub(super) fn validate_restored_catalog(
                             expected_size
                         )));
                     }
-                    let staged_blob = crate::blob::blob_path(staging_root, &file_ref.blob_sha256);
+                    let staged_blob =
+                        crate::storage::blob::blob_path(staging_root, &file_ref.blob_sha256);
                     let meta = fs::symlink_metadata(&staged_blob).map_err(|_| {
                         reference_failure(format!(
                             "version {} references missing staged blob {}",

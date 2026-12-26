@@ -17,12 +17,9 @@ use super::settle::{PROVIDER_CALL_COMMAND, unit_outcome, update_usage};
 use super::validate::{ValidatedOutput, validate_embedding_response};
 use super::{ProviderIdentity, unit_error, unit_error_json};
 use crate::assets::{self, VersionRow};
-use crate::auth::sha256_hex;
-use crate::db;
-use crate::jobs::{self};
-use crate::state::CoreState;
-use crate::store;
-use crate::time::{now_epoch, now_rfc3339};
+use crate::process::auth::sha256_hex;
+use crate::process::state::CoreState;
+use crate::storage::time::{now_epoch, now_rfc3339};
 
 // ---------------------------------------------------------------------------
 // Read-time search provider calls
@@ -179,7 +176,7 @@ fn query_input_digest(
                 .collect(),
         );
     }
-    sha256_hex(store::canonical_json(&payload))
+    sha256_hex(crate::storage::store::canonical_json(&payload))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -198,8 +195,8 @@ fn reserve_query_call(
     let now = now_epoch();
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
-    crate::dispatch::recheck_session(&tx, state.library_id(), session_id)?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
+    crate::process::dispatch::recheck_session(&tx, state.library_id(), session_id)?;
     let settings = load_settings(&tx)?;
     let offset = parse_timezone_offset(&settings.timezone)?;
     let (day, _) = local_date_and_minutes(now, offset);
@@ -292,7 +289,7 @@ fn reserve_query_call(
         frames,
     );
     let external = !local;
-    db::map_db(
+    crate::storage::db::map_db(
         "query embedding usage reserve",
         tx.execute(
             "INSERT INTO analysis_usage(
@@ -314,11 +311,11 @@ fn reserve_query_call(
             ],
         ),
     )?;
-    let entry_id: i64 = db::map_db(
+    let entry_id: i64 = crate::storage::db::map_db(
         "query embedding usage entry id",
         tx.query_row("SELECT last_insert_rowid()", [], |row| row.get(0)),
     )?;
-    db::map_db("transaction commit", tx.commit())?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     Ok(QueryReserveOutcome::Reserved(Box::new(QueryReservation {
         entry_id,
         frame_refs,
@@ -339,7 +336,7 @@ fn settle_query_call(
     let now_text = now_rfc3339();
     let cost = reservation.provider.cost_cents_per_call;
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     let (
         usage_status,
         outcome_text,
@@ -401,7 +398,7 @@ fn settle_query_call(
         error_reason,
     )?;
     if attempted {
-        db::map_db(
+        crate::storage::db::map_db(
             "query outbound log insert",
             tx.execute(
                 "INSERT INTO analysis_outbound_log(
@@ -502,9 +499,9 @@ fn settle_query_call(
         );
     }
     let resource = format!("query:{}", reservation.input_digest);
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         &tx,
-        &store::AuditRecord {
+        &crate::storage::store::AuditRecord {
             at: &now_text,
             principal_kind: Some("system"),
             principal_id: Some("core-search"),
@@ -518,8 +515,8 @@ fn settle_query_call(
             detail: Value::Object(detail),
         },
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
-    db::map_db("transaction commit", tx.commit())?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     Ok(vector)
 }
 
@@ -799,9 +796,9 @@ pub(super) fn settle_call_fallback(
 ) -> Result<(), ApiError> {
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     let error = unit_error("result_unknown", "analysis settlement failed");
-    db::map_db(
+    crate::storage::db::map_db(
         "fallback usage settle",
         tx.execute(
             "UPDATE analysis_usage
@@ -810,7 +807,7 @@ pub(super) fn settle_call_fallback(
             params![now_text, reservation.entry_id],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "fallback unit fail",
         tx.execute(
             "UPDATE analysis_units
@@ -839,13 +836,13 @@ pub(super) fn settle_call_fallback(
         Some(&reservation.provider.provider_id),
         Some(&reservation.provider.model),
     );
-    jobs::mark_items_for_unit(
+    crate::jobs::mark_items_for_unit(
         &tx,
         reservation.unit_id.max(0) as u64,
         "failed",
         &outcome_value,
         &now_text,
     )?;
-    db::map_db("transaction commit", tx.commit())?;
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     Ok(())
 }

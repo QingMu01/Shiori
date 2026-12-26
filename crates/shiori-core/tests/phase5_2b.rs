@@ -900,9 +900,9 @@ fn transcription_response(input: &Value) -> Value {
     json!({"language": "en", "segments": segments})
 }
 
-fn decode_png_input(input: &Value) -> Option<shiori_core::media::DecodedPixels> {
+fn decode_png_input(input: &Value) -> Option<shiori_core::preview::media::DecodedPixels> {
     let bytes = decode_base64(input, "image_base64");
-    shiori_core::media::decode_png_bytes(&bytes).ok()
+    shiori_core::preview::media::decode_png_bytes(&bytes).ok()
 }
 
 fn ocr_response(input: &Value) -> Value {
@@ -1618,7 +1618,10 @@ fn media_index_subtitles_transcription_ocr_search_audition_and_version_isolation
         .unwrap();
     assert_eq!(&decoded[0..4], b"RIFF");
     assert_eq!(decoded.len() as u64, audition.byte_length);
-    assert_eq!(shiori_core::auth::sha256_hex(&decoded), audition.sha256);
+    assert_eq!(
+        shiori_core::process::auth::sha256_hex(&decoded),
+        audition.sha256
+    );
     let audition_again = ws
         .admin
         .content_audition(&ContentAuditionParams {

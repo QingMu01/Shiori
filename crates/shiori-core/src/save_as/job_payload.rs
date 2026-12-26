@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use shiori_api::{ActorRef, ApiError, ErrorCode, FieldSourceKind, MetadataFields};
 
 use crate::assets::{self, VersionRow};
-use crate::db;
 use crate::jobs::ClaimedJob;
 
 // ---------------------------------------------------------------------------
@@ -55,7 +54,7 @@ fn parse_actor_payload(raw: &Value) -> Result<SaveAsActorPayload, ApiError> {
         .cloned()
         .ok_or_else(|| ApiError::new(ErrorCode::Internal, "save_as actor_ref is missing"))?;
     let created_by: ActorRef = serde_json::from_value(actor_ref_value)
-        .map_err(|error| db::internal_error("save_as actor decode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("save_as actor decode", error))?;
     let session_id = raw
         .get("session_id")
         .and_then(Value::as_str)
@@ -104,7 +103,7 @@ pub(super) fn parse_plan_payload(job: &ClaimedJob) -> Result<SaveAsPlanPayload, 
         .cloned()
         .unwrap_or_else(|| json!({}));
     let metadata: MetadataFields = serde_json::from_value(metadata_value)
-        .map_err(|error| db::internal_error("save_as metadata decode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("save_as metadata decode", error))?;
     let metadata_provided = payload
         .get("metadata_provided")
         .and_then(Value::as_bool)
@@ -140,7 +139,7 @@ pub(super) fn save_as_stale_error(
     asset_id: &str,
     current_version_id: &str,
 ) -> ApiError {
-    let version_number: i64 = db::map_db(
+    let version_number: i64 = crate::storage::db::map_db(
         "save_as stale version read",
         conn.query_row(
             "SELECT version_number FROM asset_versions WHERE version_id = ?1",

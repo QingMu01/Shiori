@@ -2884,7 +2884,7 @@ fn model_export_package_roundtrip_preserves_roles_hashes_and_preview() {
         let path = output["path"].as_str().unwrap();
         let bytes = fs::read(exported_root.join(path)).expect("exported output");
         assert_eq!(
-            shiori_core::auth::sha256_hex(&bytes),
+            shiori_core::process::auth::sha256_hex(&bytes),
             output["sha256"].as_str().unwrap()
         );
     }

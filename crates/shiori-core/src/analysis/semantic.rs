@@ -11,11 +11,9 @@ use super::index_head::resolve_effective_provider;
 use super::providers::ProviderRow;
 use super::serialize_value;
 use crate::assets::VersionRow;
-use crate::auth::sha256_hex;
-use crate::db;
-use crate::preview::{self, SelectedFrame};
-use crate::processor::{self, FrameLayoutInput, LayoutRequest};
-use crate::store;
+use crate::preview::SelectedFrame;
+use crate::preview::processor::{FrameLayoutInput, LayoutRequest};
+use crate::process::auth::sha256_hex;
 
 pub(super) const MAX_SEMANTIC_SEGMENT_FRAMES: usize = 64;
 
@@ -38,7 +36,8 @@ const MAX_AGGREGATED_DESCRIPTION_CHARS: usize = 65_536;
 pub(crate) fn semantic_digest(version: &VersionRow) -> Result<String, ApiError> {
     let mut refs = Vec::with_capacity(version.file_refs.len());
     for file_ref in &version.file_refs {
-        let facts = preview::file_ref_facts(version, file_ref).unwrap_or(&version.technical_facts);
+        let facts =
+            crate::preview::file_ref_facts(version, file_ref).unwrap_or(&version.technical_facts);
         refs.push(json!({
             "role": crate::assets::role_as_str(file_ref.role),
             "blob_sha256": file_ref.blob_sha256,
@@ -58,7 +57,7 @@ pub(crate) fn semantic_digest(version: &VersionRow) -> Result<String, ApiError> 
         "sequences": serialize_value(&version.sequences)?,
         "default_sequence": version.default_sequence,
     });
-    Ok(sha256_hex(store::canonical_json(&payload)))
+    Ok(sha256_hex(crate::storage::store::canonical_json(&payload)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,13 +94,13 @@ pub(super) struct SemanticSegment {
 pub(super) struct SemanticPlan {
     base_digest: String,
     pub(super) target_frame_keys: Vec<String>,
-    pub(super) sequence: Option<preview::SequenceContext>,
+    pub(super) sequence: Option<crate::preview::SequenceContext>,
     pub(super) manifest_sequence: Option<String>,
     pub(super) segments: Vec<SemanticSegment>,
 }
 
 fn preview_layout_for(
-    params: processor::LayoutParams,
+    params: crate::preview::processor::LayoutParams,
     kind: PreviewKind,
     columns: u32,
     frames: &[SelectedFrame],
@@ -123,7 +122,7 @@ fn preview_layout_for(
             })
             .collect(),
     };
-    processor::compute_layout_with_limits(
+    crate::preview::processor::compute_layout_with_limits(
         params,
         &request,
         SEMANTIC_PREVIEW_MAX_DIMENSION,
@@ -133,7 +132,10 @@ fn preview_layout_for(
     .map(|layout| (layout.width, layout.height))
 }
 
-fn contact_sheet_columns(params: processor::LayoutParams, frames: &[SelectedFrame]) -> Option<u32> {
+fn contact_sheet_columns(
+    params: crate::preview::processor::LayoutParams,
+    frames: &[SelectedFrame],
+) -> Option<u32> {
     if frames.is_empty() {
         return None;
     }
@@ -158,7 +160,7 @@ fn contact_sheet_columns(params: processor::LayoutParams, frames: &[SelectedFram
 }
 
 fn max_contact_sheet_prefix(
-    params: processor::LayoutParams,
+    params: crate::preview::processor::LayoutParams,
     frames: &[SelectedFrame],
     max_len: usize,
 ) -> Option<(usize, u32)> {
@@ -230,7 +232,7 @@ fn semantic_segment_digest(
         "frame_indices": target_indices,
         "frame_keys": frame_keys,
     });
-    Ok(sha256_hex(store::canonical_json(&payload)))
+    Ok(sha256_hex(crate::storage::store::canonical_json(&payload)))
 }
 
 pub(super) fn semantic_plan(version: &VersionRow) -> Result<SemanticPlan, ApiError> {
@@ -244,7 +246,7 @@ pub(super) fn semantic_plan(version: &VersionRow) -> Result<SemanticPlan, ApiErr
         let slots = version.frame_map.frames.len().max(1) as u32;
         (PreviewKind::ContactSheet, Some(slots.clamp(1, 4)))
     };
-    let selection = preview::select_frames(
+    let selection = crate::preview::select_frames(
         &version.frame_map,
         &version.sequences,
         version.default_sequence.as_deref(),
@@ -274,7 +276,7 @@ pub(super) fn semantic_plan(version: &VersionRow) -> Result<SemanticPlan, ApiErr
     if target_frames.is_empty() {
         return Ok(plan);
     }
-    let base_params = processor::selected_processor(base_kind)?
+    let base_params = crate::preview::processor::selected_processor(base_kind)?
         .descriptor()
         .layout;
     let legacy_fits = target_frames.len() <= MAX_SEMANTIC_SEGMENT_FRAMES
@@ -296,7 +298,7 @@ pub(super) fn semantic_plan(version: &VersionRow) -> Result<SemanticPlan, ApiErr
         return Ok(plan);
     }
 
-    let sheet_params = processor::selected_processor(PreviewKind::ContactSheet)?
+    let sheet_params = crate::preview::processor::selected_processor(PreviewKind::ContactSheet)?
         .descriptor()
         .layout;
     let total = target_frames.len();
@@ -392,7 +394,7 @@ pub(super) fn semantic_segment_blocked(
         return Ok(false);
     };
     for earlier in &plan.segments[..position] {
-        let exists: Option<i64> = db::map_db(
+        let exists: Option<i64> = crate::storage::db::map_db(
             "semantic earlier segment result lookup",
             conn.query_row(
                 "SELECT 1 FROM analysis_results
@@ -416,7 +418,7 @@ pub(super) fn semantic_segment_blocked(
         if exists.is_some() {
             continue;
         }
-        let status: Option<String> = db::map_db(
+        let status: Option<String> = crate::storage::db::map_db(
             "semantic earlier segment status lookup",
             conn.query_row(
                 "SELECT status FROM analysis_units
@@ -544,7 +546,7 @@ fn load_semantic_segment_results(
     let target_set: HashSet<&str> = plan.target_frame_keys.iter().map(String::as_str).collect();
     let mut results = Vec::with_capacity(plan.segments.len());
     for segment in &plan.segments {
-        let raw: Option<String> = db::map_db(
+        let raw: Option<String> = crate::storage::db::map_db(
             "semantic segment result lookup",
             conn.query_row(
                 "SELECT result_json FROM analysis_results
@@ -696,7 +698,7 @@ fn aggregate_semantic_results(
                 if stages.len() >= MAX_AGGREGATED_STAGES {
                     break;
                 }
-                let canonical = store::canonical_json(item);
+                let canonical = crate::storage::store::canonical_json(item);
                 if stage_keys.insert(canonical) {
                     stages.push(item.clone());
                 }

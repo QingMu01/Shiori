@@ -21,15 +21,10 @@ use super::job_payload::{
 use super::params::METHOD_COMMIT;
 use super::selection::ResolvedSaveAsSelection;
 use crate::assets::{self};
-use crate::canonical_json::canonical_json_string;
-use crate::db;
-use crate::fault;
-use crate::jobs::{self, ClaimedJob};
-use crate::metadata::{self};
-use crate::placement;
-use crate::state::CoreState;
-use crate::store;
-use crate::time::now_rfc3339;
+use crate::jobs::ClaimedJob;
+use crate::process::state::CoreState;
+use crate::storage::canonical_json::canonical_json_string;
+use crate::storage::time::now_rfc3339;
 
 fn finalize_save_as_failure(
     state: &CoreState,
@@ -37,18 +32,18 @@ fn finalize_save_as_failure(
     reason: &str,
     current: Option<Value>,
 ) -> Result<(), ApiError> {
-    let mut error = jobs::job_failed_error(&job.job_id, reason);
+    let mut error = crate::jobs::job_failed_error(&job.job_id, reason);
     if let Some(current) = current {
         error.details.insert("current".to_string(), current);
     }
     let now_text = now_rfc3339();
     let mut conn = state.db.lock();
-    let tx = db::map_db("transaction begin", conn.transaction())?;
+    let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
     let item_value = json!({ "ok": false, "error": error });
-    jobs::mark_item_failed(&tx, &job.job_id, 0, &item_value, &now_text)?;
-    jobs::finish_job(&tx, &job.job_id, None, Some(&error), &now_text)?;
-    fault::trigger("tx.after_authority_writes_before_commit");
-    db::map_db("transaction commit", tx.commit())?;
+    crate::jobs::mark_item_failed(&tx, &job.job_id, 0, &item_value, &now_text)?;
+    crate::jobs::finish_job(&tx, &job.job_id, None, Some(&error), &now_text)?;
+    crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+    crate::storage::db::map_db("transaction commit", tx.commit())?;
     drop(conn);
     let _ = fs::remove_dir_all(save_as_derived_dir(state.library.root(), &job.job_id));
     Ok(())
@@ -61,11 +56,11 @@ pub(crate) fn finalize_cancelled_save_as_job_tx(
     job_id: &str,
     now_text: &str,
 ) -> Result<Option<Value>, ApiError> {
-    let cancel_error = jobs::job_failed_error(job_id, "job_cancelled");
-    jobs::fail_pending_items_quiet(conn, job_id, now_text, |_index, _payload| {
+    let cancel_error = crate::jobs::job_failed_error(job_id, "job_cancelled");
+    crate::jobs::fail_pending_items_quiet(conn, job_id, now_text, |_index, _payload| {
         Ok(json!({ "ok": false, "error": cancel_error }))
     })?;
-    let item: Option<(String, Option<String>)> = db::map_db(
+    let item: Option<(String, Option<String>)> = crate::storage::db::map_db(
         "save_as cancel result read",
         conn.query_row(
             "SELECT status, result_json FROM job_items
@@ -89,7 +84,7 @@ pub(crate) fn finalize_cancelled_save_as_job_tx(
     };
     serde_json::to_value(JobResult::SaveAs(result))
         .map(Some)
-        .map_err(|error| db::internal_error("job result encode", error))
+        .map_err(|error| crate::storage::db::internal_error("job result encode", error))
 }
 
 fn insert_save_as_commit(
@@ -99,7 +94,7 @@ fn insert_save_as_commit(
     plan: &SaveAsPlanPayload,
     built: &BuiltSaveAsFiles,
 ) -> Result<Option<SaveAsJobResult>, ApiError> {
-    let item_status: Option<String> = db::map_db(
+    let item_status: Option<String> = crate::storage::db::map_db(
         "save_as job item status",
         tx.query_row(
             "SELECT status FROM job_items WHERE job_id = ?1 AND item_index = 0",
@@ -111,11 +106,12 @@ fn insert_save_as_commit(
     if item_status.as_deref() != Some("pending") {
         return Ok(None);
     }
-    placement::validate_placement_path(&plan.placement_path, "placement.path")?;
-    if !placement::is_root(&plan.placement_path)
-        && let Some(owner) = placement::find_active_placement_owner(tx, &plan.placement_path, None)?
+    crate::assets::placement::validate_placement_path(&plan.placement_path, "placement.path")?;
+    if !crate::assets::placement::is_root(&plan.placement_path)
+        && let Some(owner) =
+            crate::assets::placement::find_active_placement_owner(tx, &plan.placement_path, None)?
     {
-        return Err(placement::placement_conflict_error(
+        return Err(crate::assets::placement::placement_conflict_error(
             &owner,
             &plan.placement_path,
         ));
@@ -129,7 +125,7 @@ fn insert_save_as_commit(
         kind: RelationKind::DerivedFrom,
         asset_id: plan.source_asset_id.clone(),
     }];
-    metadata::sort_relations(&mut final_metadata.relations);
+    crate::metadata::sort_relations(&mut final_metadata.relations);
     let field_source = FieldSource {
         kind: plan.actor.field_source_kind,
         principal_id: plan.actor.created_by.principal_id.clone(),
@@ -137,7 +133,7 @@ fn insert_save_as_commit(
         adapter: plan.actor.adapter.clone(),
         written_at: now_text.clone(),
         based_on_version_id: Some(new_version_id.clone()),
-        review_status: Some(metadata::default_review_status(
+        review_status: Some(crate::metadata::default_review_status(
             plan.actor.field_source_kind,
         )),
         reviewed_at: None,
@@ -146,16 +142,16 @@ fn insert_save_as_commit(
         promotion_batch: None,
     };
     let source_json = serde_json::to_string(&field_source)
-        .map_err(|error| db::internal_error("field source encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("field source encode", error))?;
     let created_by_json = serde_json::to_string(&plan.actor.created_by)
-        .map_err(|error| db::internal_error("created_by encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("created_by encode", error))?;
     let scenes_a = serde_json::to_string(&final_metadata.applicable_scenes)
-        .map_err(|error| db::internal_error("scenes encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("scenes encode", error))?;
     let scenes_b = serde_json::to_string(&final_metadata.avoid_scenes)
-        .map_err(|error| db::internal_error("scenes encode", error))?;
+        .map_err(|error| crate::storage::db::internal_error("scenes encode", error))?;
     let tags_json = serde_json::to_string(&final_metadata.tags)
-        .map_err(|error| db::internal_error("tags encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("tags encode", error))?;
+    crate::storage::db::map_db(
         "save_as asset insert",
         tx.execute(
             "INSERT INTO assets(
@@ -203,10 +199,10 @@ fn insert_save_as_commit(
     for file_ref in &built.file_refs {
         assets::ensure_blob_row(tx, &file_ref.blob_sha256, file_ref.size_bytes, &now_text)?;
     }
-    crate::rights::seed_for_new_asset(tx, &new_asset_id, &now_text)?;
-    for field in metadata::METADATA_FIELD_ORDER {
-        if metadata::field_value_json(&final_metadata, field).is_some() {
-            db::map_db(
+    crate::access::rights::seed_for_new_asset(tx, &new_asset_id, &now_text)?;
+    for field in crate::metadata::METADATA_FIELD_ORDER {
+        if crate::metadata::field_value_json(&final_metadata, field).is_some() {
+            crate::storage::db::map_db(
                 "save_as field source insert",
                 tx.execute(
                     "INSERT INTO metadata_field_sources(asset_id, field, source_json)
@@ -217,13 +213,13 @@ fn insert_save_as_commit(
         }
     }
     let changes: Vec<MetadataChange> = if plan.metadata_provided {
-        metadata::initial_history_changes(&plan.metadata)
+        crate::metadata::initial_history_changes(&plan.metadata)
     } else {
         Vec::new()
     };
     let changes_json = serde_json::to_string(&changes)
-        .map_err(|error| db::internal_error("history changes encode", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("history changes encode", error))?;
+    crate::storage::db::map_db(
         "save_as history insert",
         tx.execute(
             "INSERT INTO metadata_history(asset_id, revision, at, source_json, changes_json)
@@ -231,7 +227,7 @@ fn insert_save_as_commit(
             params![new_asset_id, now_text, source_json, changes_json],
         ),
     )?;
-    db::map_db(
+    crate::storage::db::map_db(
         "save_as derived_from relation insert",
         tx.execute(
             "INSERT INTO asset_relations(asset_id, kind, target_asset_id, source_json)
@@ -244,7 +240,7 @@ fn insert_save_as_commit(
         .clone()
         .unwrap_or_else(|| plan.selection.clone());
     let selection_json = canonical_json_string(&committed_selection)
-        .map_err(|error| db::internal_error("selection canonical", error))?;
+        .map_err(|error| crate::storage::db::internal_error("selection canonical", error))?;
     let (processor_id, processor_version, params_value) = match &built.derivation_processor {
         Some((id, version, params)) => (id.clone(), version.clone(), params.clone()),
         None => (
@@ -254,8 +250,8 @@ fn insert_save_as_commit(
         ),
     };
     let params_json = canonical_json_string(&params_value)
-        .map_err(|error| db::internal_error("save_as params canonical", error))?;
-    db::map_db(
+        .map_err(|error| crate::storage::db::internal_error("save_as params canonical", error))?;
+    crate::storage::db::map_db(
         "save_as derivation insert",
         tx.execute(
             "INSERT INTO asset_derivations(
@@ -290,27 +286,27 @@ fn insert_save_as_commit(
         created_blob_count: built.created_blob_count,
         total_bytes: built.total_bytes,
     };
-    store::insert_outbox(
+    crate::storage::store::insert_outbox(
         tx,
         "derived.version_stats",
         &json!({ "asset_id": new_asset_id, "version_id": new_version_id }),
         &now_text,
     )
-    .map_err(|error| db::internal_error("outbox insert", error))?;
-    store::insert_outbox(
+    .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
+    crate::storage::store::insert_outbox(
         tx,
         "derived.preview",
         &json!({ "asset_id": new_asset_id, "version_id": new_version_id }),
         &now_text,
     )
-    .map_err(|error| db::internal_error("outbox insert", error))?;
-    store::insert_outbox(
+    .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
+    crate::storage::store::insert_outbox(
         tx,
         "derived.metadata_stats",
         &json!({ "asset_id": new_asset_id, "metadata_revision": 1 }),
         &now_text,
     )
-    .map_err(|error| db::internal_error("outbox insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("outbox insert", error))?;
     crate::analysis::on_version_created_tx(tx, &new_asset_id, &new_version_id, &now_text)?;
     let event_actor = json!({
         "principal_kind": match plan.actor.field_source_kind {
@@ -324,7 +320,7 @@ fn insert_save_as_commit(
         "session_id": plan.actor.session_id,
         "adapter": plan.actor.adapter,
     });
-    store::insert_event(
+    crate::storage::store::insert_event(
         tx,
         "asset.created",
         &now_text,
@@ -337,8 +333,8 @@ fn insert_save_as_commit(
             "actor": event_actor,
         }),
     )
-    .map_err(|error| db::internal_error("event insert", error))?;
-    store::bump_index_generation(tx)?;
+    .map_err(|error| crate::storage::db::internal_error("event insert", error))?;
+    crate::storage::store::bump_index_generation(tx)?;
     let resource = format!("asset:{new_asset_id}");
     let principal_kind = match plan.actor.field_source_kind {
         FieldSourceKind::Ai => "ai",
@@ -376,9 +372,9 @@ fn insert_save_as_commit(
     if let Some(item_index) = plan.delivery_item_index {
         detail.insert("source_delivery_item_index".to_string(), json!(item_index));
     }
-    store::insert_audit(
+    crate::storage::store::insert_audit(
         tx,
-        &store::AuditRecord {
+        &crate::storage::store::AuditRecord {
             at: &now_text,
             principal_kind: Some(principal_kind),
             principal_id: plan.actor.created_by.principal_id.as_deref(),
@@ -392,10 +388,10 @@ fn insert_save_as_commit(
             detail: Value::Object(detail),
         },
     )
-    .map_err(|error| db::internal_error("audit insert", error))?;
+    .map_err(|error| crate::storage::db::internal_error("audit insert", error))?;
     let item_result_value = serde_json::to_value(&result)
-        .map_err(|error| db::internal_error("job item result encode", error))?;
-    jobs::mark_item_succeeded(
+        .map_err(|error| crate::storage::db::internal_error("job item result encode", error))?;
+    crate::jobs::mark_item_succeeded(
         tx,
         &job.job_id,
         0,
@@ -404,16 +400,16 @@ fn insert_save_as_commit(
         &now_text,
     )?;
     let job_result_value = serde_json::to_value(JobResult::SaveAs(result.clone()))
-        .map_err(|error| db::internal_error("job result encode", error))?;
-    jobs::finish_job(tx, &job.job_id, Some(&job_result_value), None, &now_text)?;
+        .map_err(|error| crate::storage::db::internal_error("job result encode", error))?;
+    crate::jobs::finish_job(tx, &job.job_id, Some(&job_result_value), None, &now_text)?;
     let _ = state;
     Ok(Some(result))
 }
 
 fn run_save_as_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, ApiError> {
-    if jobs::is_cancel_requested(state, &job.job_id) {
+    if crate::jobs::is_cancel_requested(state, &job.job_id) {
         let _ = fs::remove_dir_all(save_as_derived_dir(state.library.root(), &job.job_id));
-        return Err(jobs::job_cancelled_error(&job.job_id));
+        return Err(crate::jobs::job_cancelled_error(&job.job_id));
     }
     let plan = parse_plan_payload(job)?;
     let _ = fs::remove_dir_all(save_as_derived_dir(state.library.root(), &job.job_id));
@@ -498,11 +494,11 @@ fn run_save_as_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, A
         return Ok(Value::Null);
     }
     let commit_result: Result<Option<SaveAsJobResult>, ApiError> = (|| {
-        if jobs::is_cancel_requested(state, &job.job_id) {
-            return Err(jobs::job_cancelled_error(&job.job_id));
+        if crate::jobs::is_cancel_requested(state, &job.job_id) {
+            return Err(crate::jobs::job_cancelled_error(&job.job_id));
         }
         let mut conn = state.db.lock();
-        let tx = db::map_db("transaction begin", conn.transaction())?;
+        let tx = crate::storage::db::map_db("transaction begin", conn.transaction())?;
         recheck_source_version(
             &tx,
             &plan.source_asset_id,
@@ -510,8 +506,8 @@ fn run_save_as_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, A
             plan.bind_current,
         )?;
         let result = insert_save_as_commit(&tx, state, job, &plan, &built)?;
-        fault::trigger("tx.after_authority_writes_before_commit");
-        db::map_db("transaction commit", tx.commit())?;
+        crate::process::fault::trigger("tx.after_authority_writes_before_commit");
+        crate::storage::db::map_db("transaction commit", tx.commit())?;
         drop(conn);
         Ok(result)
     })();
@@ -519,7 +515,7 @@ fn run_save_as_job_inner(state: &CoreState, job: &ClaimedJob) -> Result<Value, A
         Ok(Some(_)) => {
             drop(built);
             let _ = fs::remove_dir_all(save_as_derived_dir(state.library.root(), &job.job_id));
-            fault::trigger("response.after_commit_before_send");
+            crate::process::fault::trigger("response.after_commit_before_send");
             Ok(Value::Null)
         }
         Ok(None) => {
@@ -553,7 +549,7 @@ pub(super) fn run_save_as_job(state: &CoreState, job: &ClaimedJob) -> Result<Val
         Err(error)
             if error.code == ErrorCode::Internal
                 && job.attempts >= 3
-                && !jobs::is_cancel_requested(state, &job.job_id) =>
+                && !crate::jobs::is_cancel_requested(state, &job.job_id) =>
         {
             finalize_save_as_failure(state, job, "internal", None)?;
             Ok(Value::Null)
@@ -565,5 +561,5 @@ pub(super) fn run_save_as_job(state: &CoreState, job: &ClaimedJob) -> Result<Val
 pub struct SaveAsRunner;
 
 pub fn register_default_runner() {
-    jobs::register_runner(Arc::new(SaveAsRunner));
+    crate::jobs::register_runner(Arc::new(SaveAsRunner));
 }

@@ -18,7 +18,7 @@ use shiori_api::ApiError;
 
 use self::job::run_save_as_job;
 use crate::jobs::{ClaimedJob, JobRunner};
-use crate::state::CoreState;
+use crate::process::state::CoreState;
 
 pub(crate) use self::job::finalize_cancelled_save_as_job_tx;
 pub use self::job::{SaveAsRunner, register_default_runner};

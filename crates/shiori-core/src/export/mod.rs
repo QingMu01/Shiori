@@ -5,14 +5,16 @@
 //! directories: items are staged, verified and then published all-or-nothing by
 //! the job runner. Stages live in sibling files: `spec` / `submit` (request side),
 //! `job_items` / `staging` / `verify` / `finalize` / `job` (execution side),
-//! `deliveries` (records) and `maintenance`. This file re-exports the entry
-//! points other modules call (`crate::export::X`).
+//! `deliveries` (records), `manifest` (manifest construction and verification)
+//! and `maintenance`. This file re-exports the entry points other modules call
+//! (`crate::export::X`).
 
 mod deliveries;
 mod finalize;
 mod job;
 mod job_items;
 mod maintenance;
+pub mod manifest;
 mod spec;
 mod staging;
 mod submit;
