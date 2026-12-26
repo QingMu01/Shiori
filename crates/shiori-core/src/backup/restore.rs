@@ -1,8 +1,8 @@
 //! `admin.backup.restore` into a new library path with forward migration and post-processing.
 
 use std::collections::BTreeMap;
-use std::fs::{self};
-use std::io::{self};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

@@ -17,7 +17,7 @@ use super::probe::{
     run_probe_streams,
 };
 use super::sampling::invalid_spec;
-use crate::content::tools::{self};
+use crate::content::tools;
 use crate::content::{FormatDescriptor, PackageFile, ParsedContent, warning, warning_with};
 
 /// Parses a timed media package (probe-only, never decodes to PNG). Tool

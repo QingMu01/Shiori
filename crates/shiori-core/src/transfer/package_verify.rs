@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self};
+use std::io;
 use std::path::Path;
 
 use serde_json::Value;
@@ -17,7 +17,7 @@ use super::{
     MAX_MANIFEST_BYTES, TRANSFER_PACKAGE_SCHEMA_VERSION, conflict, invalid, is_digest, log_io,
     validate_id, validate_transfer_id,
 };
-use crate::assets::{self};
+use crate::assets;
 use crate::process::state::CoreState;
 
 pub(super) fn publish_package(

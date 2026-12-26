@@ -1,6 +1,6 @@
 //! `shiori search` and `shiori find-similar`.
 
-use std::fs::{self};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;

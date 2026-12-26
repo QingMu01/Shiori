@@ -1,7 +1,7 @@
 //! Garbage collection of terminal delivery staging and job directories.
 
 use std::collections::BTreeSet;
-use std::fs::{self};
+use std::fs;
 use std::path::Path;
 
 use shiori_api::{ApiError, DeliveryStatus};

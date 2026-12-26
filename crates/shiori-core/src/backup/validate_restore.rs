@@ -1,7 +1,7 @@
 //! Authoritative consistency checks over a restored catalog.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self};
+use std::fs;
 use std::path::Path;
 
 use rusqlite::{Connection, params};

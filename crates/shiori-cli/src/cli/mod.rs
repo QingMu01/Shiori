@@ -27,7 +27,7 @@ pub(crate) mod search;
 pub(crate) mod session;
 pub(crate) mod upload;
 
-use std::fs::{self};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;

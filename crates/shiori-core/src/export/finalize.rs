@@ -1,6 +1,6 @@
 //! Job finalization: cancelled / failed / delivered outcomes, recovery and audit owner.
 
-use std::fs::{self};
+use std::fs;
 use std::path::PathBuf;
 
 use rusqlite::{Connection, params};

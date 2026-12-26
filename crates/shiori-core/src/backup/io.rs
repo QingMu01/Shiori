@@ -1,9 +1,9 @@
 //! Private, fsync-backed file operations shared by backup creation and restore.
 
 use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::io::Read;
 use std::io::Write;
-use std::io::{self};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 

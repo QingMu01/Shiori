@@ -19,7 +19,7 @@ use super::package_verify::{manifest_source_changes, publish_package, read_verif
 use super::paths::validate_package_dir_path;
 use super::receipts::{ReceiptRow, insert_receipt, load_receipt};
 use super::{conflict, not_found, validate_id, validate_transfer_id};
-use crate::assets::{self};
+use crate::assets;
 use crate::process::dispatch::AuthContext;
 use crate::process::state::CoreState;
 use crate::storage::time::{now_epoch, now_rfc3339};

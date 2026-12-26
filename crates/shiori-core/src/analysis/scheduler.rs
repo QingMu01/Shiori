@@ -33,7 +33,7 @@ use super::unit_snapshot::{
 };
 use super::units::{UnitSpec, asset_unit_specs, result_is_valid};
 use super::{mark_analysis_dirty, take_analysis_dirty, unit_error, unit_error_json};
-use crate::assets::{self};
+use crate::assets;
 use crate::process::state::CoreState;
 use crate::storage::time::{now_epoch, now_rfc3339};
 

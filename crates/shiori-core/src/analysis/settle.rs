@@ -12,7 +12,7 @@ use super::timed_units::split_timed_analysis_frame_key;
 use super::unit_snapshot::current_unit_digest;
 use super::validate::ValidatedOutput;
 use super::{mark_analysis_dirty, unit_error, unit_error_json};
-use crate::assets::{self};
+use crate::assets;
 use crate::process::state::CoreState;
 use crate::storage::time::now_rfc3339;
 

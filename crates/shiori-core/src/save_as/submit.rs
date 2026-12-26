@@ -12,7 +12,7 @@ use shiori_api::{
 use super::job_payload::save_as_stale_error;
 use super::params::{METHOD_SUBMIT, RawSaveAs, invalid, parse_raw_params, parse_save_as_metadata};
 use super::selection::{PreparedTimedSaveAs, ResolvedSaveAsSelection, resolve_save_as_selection};
-use crate::assets::{self};
+use crate::assets;
 use crate::jobs::NewJob;
 use crate::process::dispatch::AuthContext;
 use crate::process::state::CoreState;

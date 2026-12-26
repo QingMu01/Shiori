@@ -1,8 +1,8 @@
 //! `admin.backup.create`: consistent SQLite snapshot and verified blob copy.
 
 use std::collections::BTreeMap;
-use std::fs::{self};
-use std::io::{self};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, params};

@@ -18,7 +18,7 @@ use super::scope::{
 };
 use super::snapshot::{AliasGroup, Candidate, load_snapshot};
 use crate::access::AccessScope;
-use crate::assets::{self};
+use crate::assets;
 use crate::process::state::CoreState;
 use crate::storage::time::now_epoch;
 

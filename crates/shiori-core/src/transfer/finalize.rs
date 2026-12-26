@@ -9,7 +9,7 @@ use shiori_api::{
 
 use super::receipts::{ReceiptRow, load_receipt, update_receipt_state};
 use super::{conflict, invalid, is_digest, not_found, validate_id, validate_transfer_id};
-use crate::assets::{self};
+use crate::assets;
 use crate::process::dispatch::AuthContext;
 use crate::process::state::CoreState;
 use crate::storage::time::{now_epoch, now_rfc3339};

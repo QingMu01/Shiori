@@ -1,6 +1,6 @@
 //! `shiori import-root add|list|remove` and `shiori import plan|commit` (import-root source).
 
-use std::fs::{self};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 

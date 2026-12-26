@@ -7,7 +7,7 @@ use shiori_api::{
 };
 
 use super::invalid;
-use crate::assets::{self};
+use crate::assets;
 
 const MISSING_FIELD_NAMES: &[&str] = &[
     "title",

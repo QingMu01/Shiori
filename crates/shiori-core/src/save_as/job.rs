@@ -1,6 +1,6 @@
 //! The save-as job runner: commit, failure classification and cancellation.
 
-use std::fs::{self};
+use std::fs;
 use std::sync::Arc;
 
 use rusqlite::OptionalExtension;
@@ -20,7 +20,7 @@ use super::job_payload::{
 };
 use super::params::METHOD_COMMIT;
 use super::selection::ResolvedSaveAsSelection;
-use crate::assets::{self};
+use crate::assets;
 use crate::jobs::ClaimedJob;
 use crate::process::state::CoreState;
 use crate::storage::canonical_json::canonical_json_string;

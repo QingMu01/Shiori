@@ -9,7 +9,7 @@ use shiori_api::{ApiError, LifecycleState, MetadataFields};
 use super::lexical::normalize_text;
 use super::snapshot::{AliasGroup, LexicalDoc, primary_filename};
 use crate::analysis;
-use crate::assets::{self};
+use crate::assets;
 use crate::process::state::CoreState;
 use crate::storage::time::now_rfc3339;
 

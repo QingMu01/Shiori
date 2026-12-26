@@ -1,7 +1,7 @@
 //! Path safety for package directories and relative package paths.
 
-use std::fs::{self};
-use std::io::{self};
+use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use shiori_api::ApiError;

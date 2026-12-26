@@ -2,7 +2,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::thread::{self};
+use std::thread;
 use std::time::Instant;
 
 use serde_json::{Map, Value, json};
@@ -26,7 +26,7 @@ use super::validate::{
     validate_transcription_response,
 };
 use super::{unit_error, unit_error_with_status};
-use crate::assets::{self};
+use crate::assets;
 use crate::process::state::CoreState;
 use crate::storage::time::now_epoch;
 

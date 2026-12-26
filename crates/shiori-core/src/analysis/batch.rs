@@ -22,7 +22,7 @@ use super::units::{
     ScopeAsset, UnitSpec, asset_unit_specs, load_active_asset_version, result_is_valid,
 };
 use super::{invalid, mark_analysis_dirty};
-use crate::assets::{self};
+use crate::assets;
 use crate::jobs::{JobItemInput, NewJob};
 use crate::process::dispatch::AuthContext;
 use crate::process::state::CoreState;

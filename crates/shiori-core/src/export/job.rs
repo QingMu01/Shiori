@@ -1,6 +1,6 @@
 //! The export job runner (`JobRunner` impl) driving stage, verify and publish.
 
-use std::fs::{self};
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 

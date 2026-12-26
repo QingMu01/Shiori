@@ -9,7 +9,7 @@ use shiori_api::{
 };
 
 use super::{MAX_CONTENT_UNITS, ParsedContent};
-use crate::assets::{self};
+use crate::assets;
 use crate::process::auth::sha256_hex;
 
 #[derive(Debug, Clone)]

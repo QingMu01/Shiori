@@ -1,8 +1,8 @@
 //! `admin.backup.verify`: read-only inspection of a self-contained backup.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self};
-use std::io::{self};
+use std::fs;
+use std::io;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};

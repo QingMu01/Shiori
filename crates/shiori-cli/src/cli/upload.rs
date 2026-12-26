@@ -1,6 +1,6 @@
 //! `shiori upload` — controlled upload sessions.
 
-use std::fs::{self};
+use std::fs;
 use std::path::Path;
 
 use shiori_api::{

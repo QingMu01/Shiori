@@ -20,7 +20,7 @@ use super::{
     ACTION_SESSION_SET_TIER, ACTION_UPDATE_METADATA, ALL_ACTIONS, invalid, is_admin_only_action,
     is_session_action, not_found,
 };
-use crate::assets::{self};
+use crate::assets;
 use crate::process::auth::{
     self as auth_mod, capability_error, parse_tier, tier_as_str, tier_rank,
 };

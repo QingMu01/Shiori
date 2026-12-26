@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use shiori_api::{ApiError, LifecycleState};
 
 use super::not_found;
-use crate::assets::{self};
+use crate::assets;
 
 // ---------------------------------------------------------------------------
 // Trash simulation used by approval preview and threshold checks
