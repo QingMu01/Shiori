@@ -34,7 +34,7 @@ use crate::store;
 use crate::time::{now_epoch, now_rfc3339};
 
 pub(crate) const SEARCH_SERVICE_SETTING: &str = "search_service";
-pub(crate) const SNAPSHOT_DIR_RELATIVE: &str = "derived/search_service";
+pub(crate) const SNAPSHOT_DIR_NAME: &str = "search_service";
 pub(crate) const SNAPSHOT_FILE_NAME: &str = "snapshot.json";
 pub(crate) const ALLOW_REMOTE_ENV: &str = "SHIORI_ALLOW_REMOTE_SEARCH_SERVICE";
 
@@ -53,7 +53,8 @@ pub(crate) struct SearchServiceConfig {
 
 pub(crate) fn snapshot_path(library_root: &Path) -> PathBuf {
     library_root
-        .join(SNAPSHOT_DIR_RELATIVE)
+        .join("derived")
+        .join(SNAPSHOT_DIR_NAME)
         .join(SNAPSHOT_FILE_NAME)
 }
 
