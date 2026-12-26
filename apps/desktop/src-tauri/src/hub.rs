@@ -14,7 +14,7 @@ use shiori_api::{ApiError, ErrorCode};
 use shiori_hub::library::probe_library_record;
 use shiori_hub::{Hub, HubError, HubSearchParams, HubSearchResult};
 
-use crate::worker_error;
+use crate::core::errors::worker_error;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct HubLibraryView {

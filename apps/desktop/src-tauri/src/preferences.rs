@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shiori_api::ApiError;
 
+use crate::core::errors::internal_error;
 use crate::fsutil::write_atomic;
-use crate::internal_error;
 use crate::timeutil::{now_unix_seconds, parse_rfc3339_seconds, unix_to_rfc3339};
 
 pub(crate) const MAX_RECENT_LIBRARIES: usize = 8;

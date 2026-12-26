@@ -19,7 +19,7 @@ use shiori_api::{
     UploadPutParams, UploadSealParams,
 };
 
-use crate::{internal_error, invalid_request, transport_error};
+use crate::core::errors::{internal_error, invalid_request, transport_error};
 
 pub(crate) const UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
 const UPLOAD_TTL_SECONDS: u64 = 3600;

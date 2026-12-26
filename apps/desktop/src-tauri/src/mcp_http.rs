@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shiori_api::ApiError;
 
-use crate::{internal_error, invalid_request};
+use crate::core::errors::{internal_error, invalid_request};
 
 const START_TIMEOUT: Duration = Duration::from_secs(8);
 const READY_POLL: Duration = Duration::from_millis(40);

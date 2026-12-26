@@ -5,6 +5,8 @@ import { test } from "node:test";
 import { CORE_METHODS, isCoreMethod } from "./methods.ts";
 
 const rustSource = readFileSync(new URL("../../src-tauri/src/lib.rs", import.meta.url), "utf8");
+// stop / restart issue `admin.shutdown` from the Core-process module, not from the command handlers
+const coreProcessSource = readFileSync(new URL("../../src-tauri/src/core/mod.rs", import.meta.url), "utf8");
 const viteConfig = readFileSync(new URL("../../vite.config.ts", import.meta.url), "utf8");
 
 function rustWhitelist(): string[] {
@@ -196,5 +198,5 @@ test("Core lifecycle operations are Tauri commands, not relayed Core methods", (
   for (const command of ["core_start", "core_stop", "core_restart"]) {
     assert.match(rustSource, new RegExp(`\\b${command},`), command);
   }
-  assert.match(rustSource, /client\s*\.\s*admin_shutdown\(\)/);
+  assert.match(coreProcessSource, /client\s*\.\s*admin_shutdown\(\)/);
 });

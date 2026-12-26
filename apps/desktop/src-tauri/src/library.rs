@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use shiori_api::ApiError;
 
-use crate::invalid_request;
+use crate::core::errors::invalid_request;
 
 fn absolute_library_path(path: &str) -> Result<PathBuf, ApiError> {
     let trimmed = path.trim();
