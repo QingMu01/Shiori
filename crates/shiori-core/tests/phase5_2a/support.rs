@@ -476,10 +476,26 @@ pub(crate) fn restricted_tool_dir(base: &Path, tools: &[&str]) -> PathBuf {
         }
         #[cfg(not(unix))]
         {
+            // Chocolatey shims embed paths relative to their own directory, so a
+            // copied shim cannot find its target. Copy the resolved binary instead.
+            let source = shimgen_target(&source).unwrap_or(source);
             fs::copy(&source, &destination).unwrap();
         }
     }
     dir
+}
+
+#[cfg(not(unix))]
+fn shimgen_target(source: &Path) -> Option<PathBuf> {
+    let output = Command::new(source).arg("shimgen-help").output().ok()?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let marker = "Target: '";
+    let start = text.find(marker)? + marker.len();
+    let rest = &text[start..];
+    let end = rest.find('\'')?;
+    let target = PathBuf::from(&rest[..end]);
+    target.is_file().then_some(target)
 }
 
 pub(crate) fn set_workspace_path(ws: &mut Workspace, path: &str) {
