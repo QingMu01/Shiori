@@ -2,6 +2,19 @@ use super::provider_stub::*;
 use super::support::*;
 use super::*;
 
+fn wait_ocr_search_ready(admin: &mut ApiClient, asset_id: &str) {
+    wait_until("search document indexed with OCR", || {
+        let result = search_assets(admin, "OCR f02");
+        result
+            .items
+            .iter()
+            .any(|card| {
+                card.asset_id == asset_id && card.processing.search_index == ProcessingState::Ready
+            })
+            .then_some(())
+    });
+}
+
 #[test]
 fn ocr_batch_protocol_storage_and_coverage() {
     let (_tmp, library, runtime, log, samples_root) = make_workspace();
@@ -785,17 +798,7 @@ fn ocr_lexical_search_index_scope_versions_trash_and_sessions() {
     let job = submit_batch(&mut admin, TaskKind::Ocr, &asset_a, false);
     assert_eq!(job.status, JobStatus::Succeeded, "ocr job: {job:?}");
 
-    wait_until("search document indexed with OCR", || {
-        let db = db_conn(&library);
-        let ocr_json: Option<String> = db
-            .query_row(
-                "SELECT ocr_json FROM search_documents WHERE asset_id = ?1",
-                [&asset_a],
-                |row| row.get(0),
-            )
-            .ok();
-        ocr_json.filter(|raw| raw.contains("OCR f02")).map(|_| ())
-    });
+    wait_ocr_search_ready(&mut admin, &asset_a);
     let result = search_assets(&mut admin, "OCR f02");
     let card = result
         .items
@@ -880,6 +883,7 @@ fn ocr_lexical_search_index_scope_versions_trash_and_sessions() {
             .then_some(())
             .filter(|_| ocr_json.is_some_and(|raw| raw.contains("OCR f02")))
     });
+    wait_ocr_search_ready(&mut admin, &asset_a);
     let rebuilt = search_assets(&mut admin, "OCR f02");
     assert_eq!(
         rebuilt
