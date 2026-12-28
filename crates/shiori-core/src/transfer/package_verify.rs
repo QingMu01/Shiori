@@ -1,7 +1,7 @@
 //! Reading, verifying and validating an incoming package against its manifest.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -75,7 +75,7 @@ pub(super) fn publish_package(
     })?;
     guard.armed = false;
     #[cfg(unix)]
-    if let Ok(dir) = File::open(parent) {
+    if let Ok(dir) = fs::File::open(parent) {
         let _ = dir.sync_all();
     }
     Ok(())
