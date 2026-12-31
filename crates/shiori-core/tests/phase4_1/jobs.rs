@@ -466,7 +466,9 @@ fn job_history_records_retry_on_restart_recovery() {
 fn analysis_job_started_history_records_real_attempt() {
     let mut ws = Workspace::start();
     let job_id = "018f4c2a-0000-7000-8000-000000000602";
-    insert_job_row(
+    // Seed the attempt count atomically so the worker cannot claim the job
+    // between insert and UPDATE on a slower runner.
+    insert_job_row_with_attempts(
         &ws.library,
         job_id,
         "analysis_batch",
@@ -476,16 +478,9 @@ fn analysis_job_started_history_records_real_attempt() {
         true,
         json!({ "task_kind": "visual_embedding", "reused_count": 0 }),
         None,
+        2,
         &[],
     );
-    {
-        let db = open_db(&ws.library);
-        db.execute(
-            "UPDATE jobs SET attempts = 2 WHERE job_id = ?1",
-            rusqlite::params![job_id],
-        )
-        .unwrap();
-    }
     let job = ws.wait_job(job_id);
     assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
     let started = job

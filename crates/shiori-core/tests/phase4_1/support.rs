@@ -557,6 +557,35 @@ pub(crate) fn insert_job_row(
     result: Option<Value>,
     job_items: &[(u32, Option<u64>)],
 ) {
+    insert_job_row_with_attempts(
+        library,
+        job_id,
+        kind,
+        status,
+        owner_kind,
+        owner_session_id,
+        library_visible,
+        payload,
+        result,
+        0,
+        job_items,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_job_row_with_attempts(
+    library: &Path,
+    job_id: &str,
+    kind: &str,
+    status: &str,
+    owner_kind: &str,
+    owner_session_id: Option<&str>,
+    library_visible: bool,
+    payload: Value,
+    result: Option<Value>,
+    attempts: i64,
+    job_items: &[(u32, Option<u64>)],
+) {
     let mut db = open_db(library);
     let tx = db.transaction().expect("db tx");
     let now = "2026-12-23T10:00:00Z";
@@ -565,7 +594,7 @@ pub(crate) fn insert_job_row(
             job_id, kind, status, owner_kind, owner_session_id, library_visible,
             progress_completed, progress_total, result_json, error_json, attempts,
             payload_json, created_at, started_at, finished_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, NULL, 0, ?9, ?10, NULL, NULL, ?10)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, NULL, ?11, ?9, ?10, NULL, NULL, ?10)",
         rusqlite::params![
             job_id,
             kind,
@@ -577,6 +606,7 @@ pub(crate) fn insert_job_row(
             result.map(|value| value.to_string()),
             payload.to_string(),
             now,
+            attempts,
         ],
     )
     .expect("insert job");
