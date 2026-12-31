@@ -305,3 +305,9 @@ pub(crate) fn wait_search(core: &Core, query: &str, minimum: usize) -> Vec<Searc
         },
     )
 }
+
+/// Waits until background derived jobs stop bumping the index generation.
+pub(crate) fn wait_index_settled(core: &Core) {
+    let mut admin = core.admin();
+    shiori_testkit::wait::wait_index_settled(&mut admin);
+}

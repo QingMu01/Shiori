@@ -59,6 +59,7 @@ fn workspace_data_only_search_merges_paginates_and_reports_coverage() {
         "/hero/two",
     );
     assert_eq!(wait_search(&main_core, "Hero", 2).len(), 2);
+    wait_index_settled(&main_core);
 
     let hub = Hub::with_tenant(&hub_dir, "default");
     let principal = test_principal();

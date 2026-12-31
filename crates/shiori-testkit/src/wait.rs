@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use shiori_api::{ApiClient, GetJobParams, JobView};
+use shiori_api::{ApiClient, DiagnoseJobsParams, GetJobParams, JobView};
 
 const READY_TIMEOUT_BASE: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT_BASE: Duration = Duration::from_secs(10);
@@ -118,6 +118,41 @@ pub fn wait_job_terminal_with_timeout(
         assert!(
             !deadline.expired(),
             "job {job_id} did not finish within {timeout:?}: {job:?}"
+        );
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Waits until derived outbox, reconcile and jobs are idle and the index
+/// generation stays stable across a short window, so paged search cursors
+/// are not invalidated by background index bumps.
+pub fn wait_index_settled(admin: &mut ApiClient) {
+    let timeout = job_timeout();
+    let deadline = Deadline::new(timeout);
+    loop {
+        let diag = admin
+            .admin_jobs_diagnose(&DiagnoseJobsParams::default())
+            .expect("admin.jobs.diagnose");
+        if diag.outbox.pending == 0
+            && !diag.reconcile.search_documents_reconcile
+            && diag.jobs.is_empty()
+        {
+            let generation = diag.server.index_generation;
+            std::thread::sleep(Duration::from_millis(60));
+            let again = admin
+                .admin_jobs_diagnose(&DiagnoseJobsParams::default())
+                .expect("admin.jobs.diagnose");
+            if again.server.index_generation == generation
+                && again.outbox.pending == 0
+                && !again.reconcile.search_documents_reconcile
+                && again.jobs.is_empty()
+            {
+                return;
+            }
+        }
+        assert!(
+            !deadline.expired(),
+            "index did not settle within {timeout:?}: {diag:?}"
         );
         std::thread::sleep(POLL_INTERVAL);
     }

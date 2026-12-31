@@ -293,6 +293,7 @@ pub(crate) fn wait_search(core: &Core, query: &str, minimum: usize) -> Vec<Searc
             })
             .expect("search");
         if result.items.len() >= minimum {
+            shiori_testkit::wait::wait_index_settled(&mut admin);
             return result.items;
         }
         if Instant::now() >= deadline {
