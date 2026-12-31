@@ -9,7 +9,8 @@ use shiori_api::{
 use super::import::{format_planned_version, format_version_summary, format_warnings};
 use super::text::arguments_object;
 use super::{ToolOutput, text_block};
-use crate::core_client::{CoreConfig, CoreError, parse_result};
+use crate::context::CallContext;
+use crate::core_client::{CoreError, parse_result};
 
 fn format_replace_content_text(
     result: &ReplaceContentResult,
@@ -40,7 +41,7 @@ fn format_replace_content_text(
 }
 
 pub(super) fn replace_asset_content(
-    config: &CoreConfig,
+    ctx: &CallContext,
     arguments: &Value,
 ) -> Result<ToolOutput, CoreError> {
     let object = arguments_object(arguments)?;
@@ -48,7 +49,7 @@ pub(super) fn replace_asset_content(
     let reused_frame_structure = object.get("reuse_frame_structure").and_then(Value::as_bool);
     let mut params = object.clone();
     params.remove("idempotency_key");
-    let raw = config.call_value_with_key(
+    let raw = ctx.call_value_with_key(
         "assets.replace_content",
         Value::Object(params),
         idempotency_key,
@@ -123,14 +124,14 @@ fn format_set_frame_structure_text(result: &SetFrameStructureResult) -> String {
 }
 
 pub(super) fn set_frame_structure(
-    config: &CoreConfig,
+    ctx: &CallContext,
     arguments: &Value,
 ) -> Result<ToolOutput, CoreError> {
     let object = arguments_object(arguments)?;
     let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
     let mut params = object.clone();
     params.remove("idempotency_key");
-    let raw = config.call_value_with_key(
+    let raw = ctx.call_value_with_key(
         "assets.set_frame_structure",
         Value::Object(params),
         idempotency_key,

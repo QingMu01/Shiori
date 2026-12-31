@@ -17,8 +17,8 @@ use shiori_api::ApiError;
 
 use crate::core_client::{CoreConfig, CoreError, LibraryBinding};
 
-const START_TIMEOUT: Duration = Duration::from_secs(10);
-const READY_POLL: Duration = Duration::from_millis(40);
+pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const READY_POLL: Duration = Duration::from_millis(40);
 
 pub(crate) enum EnsureError {
     Config(String),
@@ -217,7 +217,7 @@ pub(crate) fn ensure_core(config: &CoreConfig) -> Result<(), EnsureError> {
     }
 }
 
-fn detach_child(child: Option<Child>) {
+pub(crate) fn detach_child(child: Option<Child>) {
     if let Some(child) = child {
         spawn_reaper(child);
     }
@@ -239,7 +239,7 @@ fn describe_core_error(error: &ApiError) -> String {
     }
 }
 
-fn describe_exit(status: std::process::ExitStatus) -> String {
+pub(crate) fn describe_exit(status: std::process::ExitStatus) -> String {
     let Some(code) = status.code() else {
         return "terminated by signal".to_string();
     };
@@ -255,7 +255,7 @@ fn describe_exit(status: std::process::ExitStatus) -> String {
     format!("exit code {code}: {label}")
 }
 
-fn ensure_runtime_dir(runtime: &Path) -> io::Result<()> {
+pub(crate) fn ensure_runtime_dir(runtime: &Path) -> io::Result<()> {
     fs::create_dir_all(runtime)?;
     #[cfg(unix)]
     {
@@ -268,7 +268,7 @@ fn ensure_runtime_dir(runtime: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn open_log(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn open_log(path: &Path) -> io::Result<fs::File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -279,7 +279,7 @@ fn open_log(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
-fn core_binary() -> Result<PathBuf, String> {
+pub(crate) fn core_binary() -> Result<PathBuf, String> {
     if let Some(binary) = env::var_os("SHIORI_CORE_BIN") {
         let path = PathBuf::from(binary);
         if path.is_file() {
@@ -305,7 +305,7 @@ fn core_binary() -> Result<PathBuf, String> {
     }
 }
 
-fn configure_detached(command: &mut Command) {
+pub(crate) fn configure_detached(command: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -332,7 +332,7 @@ fn configure_detached(command: &mut Command) {
     let _ = command;
 }
 
-fn spawn_detached_child(command: &mut Command) -> io::Result<Child> {
+pub(crate) fn spawn_detached_child(command: &mut Command) -> io::Result<Child> {
     #[cfg(not(windows))]
     {
         command.spawn()

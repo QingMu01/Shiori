@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { defineAsyncComponent, ref, watch } from "vue";
+import { computed, defineAsyncComponent, ref, watch } from "vue";
 
 import StepIndicator from "../components/ui/StepIndicator.vue";
 import ChooseFilesStep from "../components/import/ChooseFilesStep.vue";
@@ -8,6 +8,7 @@ import MetadataStep from "../components/import/MetadataStep.vue";
 import ResultStep from "../components/import/ResultStep.vue";
 import { WIZARD_STEPS } from "../components/import/importWizard.ts";
 import { useImportWizard } from "../components/import/useImportWizard.ts";
+import { connection, libraryDisplayName } from "../stores/connection.ts";
 import { importDrop, takeImportDropPaths } from "../stores/importDrop.ts";
 import { navigation } from "../stores/navigation.ts";
 import { notify } from "../stores/notice.ts";
@@ -15,6 +16,15 @@ import { notify } from "../stores/notice.ts";
 const wizard = useImportWizard();
 const ImportViewLegacy = defineAsyncComponent(() => import("./ImportViewLegacy.vue"));
 const advancedOpen = ref(false);
+const currentLibraryLabel = computed(() => {
+  const name = connection.activeLibraryName?.trim();
+  const alias = connection.activeLibraryAlias?.trim();
+  if (name && alias) return `${name}（${alias}）`;
+  return name || alias || libraryDisplayName.value;
+});
+const importTargetLabel = computed(() =>
+  wizard.targetLibraryId ? wizard.targetLibraryLabel : currentLibraryLabel.value,
+);
 
 watch(
   () => [navigation.active, importDrop.pendingPaths.length] as const,
@@ -53,6 +63,10 @@ function resetImport(): void {
         <h2 class="text-lg font-semibold">导入素材</h2>
         <p class="text-sm text-base-content/60">
           选择 PNG 文件或文件夹，确认帧结构与预览，补充可选信息后导入素材库。
+        </p>
+        <p class="mt-0.5 text-xs text-base-content/60">
+          目标素材库：<span class="font-medium text-base-content">{{ importTargetLabel }}</span>
+          <span v-if="wizard.targetLibraryId" class="ml-1">（本次导入已固定目标库；上传/提交期间禁止切换素材库）</span>
         </p>
       </div>
       <button

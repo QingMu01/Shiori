@@ -2,13 +2,13 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.33 |
-| 日期 | 2026-12-26 |
-| 依据 | [设计书 v0.40](../DESIGN.md) · [实现与交付计划 v0.38](../IMPLEMENTATION.md) |
+| 版本 | v0.34 |
+| 日期 | 2026-12-30 |
+| 依据 | [设计书 v0.42](../DESIGN.md) · [实现与交付计划 v0.40](../IMPLEMENTATION.md) |
 
 每次发布从空环境运行一遍，再用前一交付点的合成库升级复测。首轮验收从 MVP 的 A 至 D 四份素材开始。使用真实 SQLite、文件系统、Core API 与独立进程，保存能让下一位开发者重做同一实验的输入和结果。
 
-**完整版签收状态（2026-12-24）**：阶段 0.1–3.3 与阶段 4.1–4.3、5.1–5.3、6.1–6.3、7 的本地 Linux 自动验收证据已齐；2026-12-24 对阶段 4.1–7 进行独立复验并修复审查缺陷（候选隐藏优先级与契约一致、标签/集合访问不变、表格预览内存界限、Spine 缺页样本、试听缓存校验、真实 MOC3 公共头与二进制贴图降级、failover 写权证明、数据库未来版本检查），应用版本升级至 0.3.0，复验记录与命令见[0.3.0 完整版复验记录](#030-完整版复验记录2026-12-24)；阶段 7 见[阶段 7 联合验收记录](#阶段-7-联合验收记录2026-12-24)，完整版设计条目逐行证据见[设计覆盖表](#设计覆盖表)。以下条件仍未验证，不得标记为已验证：Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工点击走查、完整版 release profile 发布工件重建。各阶段记录保留阶段签收时的测试计数快照；2026-12-24 阶段 7 复跑后的当前计数见阶段 7 记录与设计覆盖表。2026-12-26 的代码结构重构复验见[结构重构复验记录](#代码结构重构复验2026-12-26)，应用版本 0.3.1 的优化迭代见[0.3.1 优化迭代验收记录](#031-优化迭代验收记录2026-12-26)。
+**完整版签收状态（2026-12-24）**：阶段 0.1–3.3 与阶段 4.1–4.3、5.1–5.3、6.1–6.3、7 的本地 Linux 自动验收证据已齐；2026-12-24 对阶段 4.1–7 进行独立复验并修复审查缺陷（候选隐藏优先级与契约一致、标签/集合访问不变、表格预览内存界限、Spine 缺页样本、试听缓存校验、真实 MOC3 公共头与二进制贴图降级、failover 写权证明、数据库未来版本检查），应用版本升级至 0.3.0，复验记录与命令见[0.3.0 完整版复验记录](#030-完整版复验记录2026-12-24)；阶段 7 见[阶段 7 联合验收记录](#阶段-7-联合验收记录2026-12-24)，完整版设计条目逐行证据见[设计覆盖表](#设计覆盖表)。以下条件仍未验证，不得标记为已验证：Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工点击走查、完整版 release profile 发布工件重建。各阶段记录保留阶段签收时的测试计数快照；2026-12-24 阶段 7 复跑后的当前计数见阶段 7 记录与设计覆盖表。2026-12-26 的代码结构重构复验见[结构重构复验记录](#代码结构重构复验2026-12-26)，应用版本 0.3.1 的优化迭代见[0.3.1 优化迭代验收记录](#031-优化迭代验收记录2026-12-26)。 2026-12-30 完成应用版本 0.4.0 多库工作区与控制层的本地 Linux 自动验收（应用版本 0.4.0；库 schema 保持 v23；Hub state schema v2；MCP 工具面保持 21 个与档位 13/15/21、工作区模式只读 13 个），见[0.4.0 多库工作区与控制层验收记录](#040-多库工作区与控制层验收记录2026-12-30)；未验证平台与实机项继续保留。
 
 | 交付点 | 执行范围 | 发布证据 |
 |---|---|---|
@@ -93,7 +93,7 @@
 | `get_rights` | 4.3 | `read_only` | 已知/未知字段、派生状态、复核值、来源与可选历史；字段过滤、隐藏资产 `not_found`、不可读字段 `out_of_scope`，不泄露不可读字段；未知字段/非法参数 schema 拒绝 |
 | `inspect_content` | 5.1 | `read_only` | `formats`/`inspect`/`units`/`read_unit`/`preview` 按动作严格校验；返回 Core `content.*` DTO 与格式/解析状态/工具版本/定位符/截断摘要；HTML/SVG 只输出静态文本；隐藏资产/版本/单元 `not_found`；非帧 `get_previews` 保持 `unsupported_type` 且不伪造预览；阶段 5.2 增加 `audition`（映射 `content.audition`，音频 base64 仅在 `structuredContent.data_base64`、文本不回显大对象），`inspect`/`units`/`preview` 展示轨道、`timed_index`、时间线与时间定位（`tool_missing`/`no_audio_track`/`unsupported_asset_class` 原样透传）；阶段 5.3 扩展 `formats` 渲染器可用性/降级、`inspect` 模型摘要/`render_state`/材质/动作/皮肤/表情/动作组/贴图/依赖文本、`units` 按模型 kind 过滤、`preview` 的 `kind = "model"`/`selector`（返回摘要与 `previews[]` 引用、不内嵌图片；非模型提供 `selector` 稳定 `selector_not_supported`） |
 
-在完整授权条件下，当前完整版工具面共 21 个工具，三档分别可见 13、15、21 个工具：13 个只读工具（`search_assets`、`get_assets`、`get_previews`、`read_content`、`list_facets`、`get_job`、`export_assets`、`find_similar`、`manage_candidates`、`cancel_job`、`get_capabilities`、`get_rights`、`inspect_content`）、2 个元数据写工具（`update_metadata`、`update_collections`）与 6 个内容写工具（`import_assets`、`replace_asset_content`、`set_frame_structure`、`move_assets`、`delete_assets`、`restore_assets`）。历史演进：v1 完整授权为 7/9/15；阶段 4.1 扩展为 11/13/19；阶段 4.3 为 12/14/20；阶段 5.1 起为 13/15/21，阶段 5.2/5.3/6.x/7 档位与工具数保持不变。阶段 5.2 扩展 `inspect_content`（`audition` 试听与时间线/轨道/索引输出）、`get_previews`（可选 `timed` 定时预览）、`export_assets`（`spec.mode = "timed_frames"` 与 `spec.timed`）、`find_similar`（`track_id`/`time_ms` 时间参考与 `timed_match(s)`）、`search_assets`（时间定位文本）与 `get_job`（`media_index` 阶段/检查点摘要）。阶段 5.3 扩展 `get_previews`（模型模式与 `ModelPreviewSelector`）、`inspect_content`（`formats` 渲染器、`inspect` 模型摘要、`units` 模型 kind、`preview` `kind = "model"`/`selector`）、`search_assets`（六个模型过滤字段与模型 `content_locations` 文本）与 `list_facets`（六个显式模型 facet，默认 12 项不变）。阶段 6.1 保持 21 个工具与 13/15/21，不新增 MCP 工具：MCP 为单库绑定，跨库注册、检索与移动由 `shiori-hub`、CLI `shiori hub` 与桌面只读“多库”视图提供，`admin.transfer.*` 与 `transfer.exported`/`transfer.imported` 不改变工具 schema。阶段 6.2 保持 21 个工具与 13/15/21，不新增 MCP 工具：远程 TCP、租户归属、主机接管与独立只读检索服务由 Core 管理通道（`admin.tenant.*`/`admin.search_service.*`）、Hub、CLI 与桌面只读状态提供，远程 MCP 经本地运行时或 TLS/SSH 受保护入口。阶段 6.3 保持 21 个工具与 13/15/21，不新增 MCP 工具：`events.watch`、`assets.merge_metadata`、`assets.merge_frame_structure` 与仅 admin 的 `admin.conflict_decisions.list` 面向人类 CLI/桌面与适配器，AI 继续用 `update_metadata`/`set_frame_structure` 接收 `stale_revision`/`stale_version`，合并入口在 CLI/桌面而非新增 MCP 工具；阶段 7 联合验收无工具面变化。验证能力变动通知、旧列表调用、短期资源、分页及批量部分成功。对写命令重放相同幂等请求，检查重复效果、跨会话隔离和并发冲突。HTTP 传输除工具矩阵外，核对回环绑定、Host/Origin/Authorization 校验、4 MiB/媒体类型/方法/路径拒绝、batch 与 SSE 通知顺序、202 无体和无 GET/DELETE 端点（见 [MCP 契约 §8](../contracts/mcp.md)）。
+在完整授权条件下，当前完整版工具面共 21 个工具，三档分别可见 13、15、21 个工具：13 个只读工具（`search_assets`、`get_assets`、`get_previews`、`read_content`、`list_facets`、`get_job`、`export_assets`、`find_similar`、`manage_candidates`、`cancel_job`、`get_capabilities`、`get_rights`、`inspect_content`）、2 个元数据写工具（`update_metadata`、`update_collections`）与 6 个内容写工具（`import_assets`、`replace_asset_content`、`set_frame_structure`、`move_assets`、`delete_assets`、`restore_assets`）。历史演进：v1 完整授权为 7/9/15；阶段 4.1 扩展为 11/13/19；阶段 4.3 为 12/14/20；阶段 5.1 起为 13/15/21，阶段 5.2/5.3/6.x/7 档位与工具数保持不变。阶段 5.2 扩展 `inspect_content`（`audition` 试听与时间线/轨道/索引输出）、`get_previews`（可选 `timed` 定时预览）、`export_assets`（`spec.mode = "timed_frames"` 与 `spec.timed`）、`find_similar`（`track_id`/`time_ms` 时间参考与 `timed_match(s)`）、`search_assets`（时间定位文本）与 `get_job`（`media_index` 阶段/检查点摘要）。阶段 5.3 扩展 `get_previews`（模型模式与 `ModelPreviewSelector`）、`inspect_content`（`formats` 渲染器、`inspect` 模型摘要、`units` 模型 kind、`preview` `kind = "model"`/`selector`）、`search_assets`（六个模型过滤字段与模型 `content_locations` 文本）与 `list_facets`（六个显式模型 facet，默认 12 项不变）。阶段 6.1 保持 21 个工具与 13/15/21，不新增 MCP 工具：MCP 为单库绑定，跨库注册、检索与移动由 `shiori-hub`、CLI `shiori hub` 与桌面只读“多库”视图提供，`admin.transfer.*` 与 `transfer.exported`/`transfer.imported` 不改变工具 schema。阶段 6.2 保持 21 个工具与 13/15/21，不新增 MCP 工具：远程 TCP、租户归属、主机接管与独立只读检索服务由 Core 管理通道（`admin.tenant.*`/`admin.search_service.*`）、Hub、CLI 与桌面只读状态提供，远程 MCP 经本地运行时或 TLS/SSH 受保护入口。阶段 6.3 保持 21 个工具与 13/15/21，不新增 MCP 工具：`events.watch`、`assets.merge_metadata`、`assets.merge_frame_structure` 与仅 admin 的 `admin.conflict_decisions.list` 面向人类 CLI/桌面与适配器，AI 继续用 `update_metadata`/`set_frame_structure` 接收 `stale_revision`/`stale_version`，合并入口在 CLI/桌面而非新增 MCP 工具；阶段 7 联合验收无工具面变化。应用版本 0.4.0 工作区模式保持工具表 21 个与档位 13/15/21 不变，仅由适配器固定暴露/允许 13 个只读工具（写工具返回 `capability_required`/`workspace_read_only`），只读工具可选 `library`、`search_assets` 可选 `libraries`，单库模式不变。验证能力变动通知、旧列表调用、短期资源、分页及批量部分成功。对写命令重放相同幂等请求，检查重复效果、跨会话隔离和并发冲突。HTTP 传输除工具矩阵外，核对回环绑定、Host/Origin/Authorization 校验、4 MiB/媒体类型/方法/路径拒绝、batch 与 SSE 通知顺序、202 无体和无 GET/DELETE 端点（见 [MCP 契约 §8](../contracts/mcp.md)）。
 
 按设计书 §7.4 逐族复验错误与调用者的下一步。检查参数修正、重新读取、申请授权、退避和终止的提示是否对应。记录错误码、重试属性与允许披露的资源信息。
 
@@ -1370,6 +1370,59 @@ CLI 演练固定库时钟为 02:00 UTC，日预算 1000 分、并发上限 3，�
 - GitHub Actions 上的 Linux/Windows `Build` 矩阵、PR 范围/并发取消/外部工具安装与 Windows 强制工具运行未在本次本地验证中实际触发，需推送主题分支后在 Actions 观察；Windows 原生、Arch 实机、真实外部模型、真实专用模型运行时、真实跨主机/TLS、发布版桌面二进制与原生 GUI 手工走查仍沿用此前未验证口径。
 - 历史大文件与主要重复 helper 已全部迁移/拆分；后续新测试须按 `docs/testing.md` 放入模块，不允许新增超限基线项。
 
+## 0.4.0 多库工作区与控制层验收记录（2026-12-30）
+
+### 范围与基线
+
+- 分支基线：`feat/0.4.0-workspaces`；应用版本 `0.4.0`；库 schema 保持 v23（无迁移）；MCP 工具表保持 21 个与档位 13/15/21（工作区模式固定只读 13 个）；Hub 状态 schema v2（`HUB_STATE_SCHEMA_VERSION = 2`）。
+- 文档版本：设计书 v0.42、Core API v0.53、MCP v0.44、实现与交付计划 v0.40、验收记录 v0.34。
+- 范围：W1 Hub 状态 v2/工作区控制层/CLI `workspace`；W2 MCP 工作区只读模式（13 只读工具、多库 `search_assets`、工作区资源 URI、独立 HTTP Bearer）；W3 桌面 Rust 多 Core 监督/Hub 与工作区命令/上传按库路由/偏好 v2/MCP HTTP 按 `(workspace_id, principal_id)` 键；W4 前端工作区/库/多 Core 控制台与按活动库上下文隔离；最终文档/版本与验收同步。
+- 边界：Core API 方法/通道/DTO 与库 schema v23 不变；单库模式行为、输出、ready-file 与令牌语义不变；工作区控制层不是第二权威，库级 allowlist 不是安全 ACL。
+
+### 实现要点
+
+| 层 | 实现要点 | 代表性测试/证据 |
+|---|---|---|
+| Hub 控制层 | `hub.json` schema v2 新增 `workspaces`（`WorkspaceRecord`/`WorkspaceLibrary`）；v1 状态与备份迁移到 v2，旧版 Hub 拒绝 v2；工作区 CRUD 校验（ID/名称/成员/身份快照/默认库/租户隔离）、审计 `workspace.created/updated/deleted`、`library_remove` 返回 `conflict`/`workspace_reference`；`open_data_only_session` 仅本地 data 端点且不读 admin token；跨库聚合抽为 `SearchCursor`/`WorkspaceSearchScope`/`search_libraries`/`Hub::search_workspace_with_provider`/`Hub::search_workspace_data_only` | Hub 单元/集成 22 项（`workspace`/state v1↔v2/`open_data_only_session`/`search` 工作区游标与 provider）；CLI `workspace` suite 5 项 |
+| CLI `workspace` | 顶层 `shiori workspace list|get|create|update|delete|status`；全局 `--hub-dir`/`--tenant`/`--json`；`create <ID> --libraries ...`（`--id` 亦可），`update/get/delete/status` 位置参数或 `--workspace`/`--id` 别名；`--libraries` 逗号/重复、`--default`、`--name`；校验错误退出码 `2`，Hub 操作失败退出码 `1`；既有 `shiori hub ...` 不变 | `crates/shiori-cli/tests/workspace/` 5 项（帮助/用法与校验、CRUD/状态/`library_remove` 保护、租户隔离、data-only 工作区检索/分页/覆盖） |
+| MCP 工作区模式 | `--workspace`/`SHIORI_WORKSPACE` + `--hub-dir`/`SHIORI_HUB_DIR`，默认租户 `default`；与单库参数互斥且单库 `--hub-dir` 亦报配置错误（退出码 2）；固定 13 只读工具、写工具 `capability_required`/`workspace_read_only`；只读工具可选 `library`（除 `get_capabilities`），`search_assets` 可选 `libraries`；纯 data 自动只读会话（MCP 身份/adapter、进程内令牌缓存、不读 admin token、不用 `SHIORI_SESSION_TOKEN`），身份/范围/主体校验与 `library_mismatch`/`library_offline`/`data_only_unsupported`；本地 Core 按需启动且退出不停止；多库搜索复用 Hub 聚合（归属/`duplicate_sources`/`shared_version_id`/`coverage`/`index_generations`/游标）；限定资源 URI `shiori://library/<alias>/...` 与旧式 URI 默认库解析；`get_capabilities` 空输入返回 `mode=workspace`/工作区/逐库 `alias/library_id/name?/default/online/effective_tier/error?`/13 个 `visible_tools`；HTTP 独立进程级 Bearer（`SHIORI_MCP_HTTP_TOKEN` 或自动生成仅写 ready-file）；单库模式 21 工具与 ready-file/输出回归 | `crates/shiori-mcp/tests/workspace/` 13 项（配置冲突/离线仍启动、工具面与写拒绝、单库选择器与限定 URI、离线/身份/按需 Core/撤销重开、多库合并/去重/分页/归属与游标冲突、`get_capabilities`、HTTP 显式/自动令牌与 stdio 一致）；MCP 总 86 项 |
+| 桌面 Rust | `core/supervisor.rs` 多 Core 监督（每库独立锁/状态）；`core_connect/start/stop/restart/list/status` 按库/runtime；`core_request`/`core_events`/上传命令带 `libraryId`（进度事件与取消代际按库隔离）；`workspace_*`/`hub_library_register/list/probe/remove`/`workspace_search`/`hub_libraries`/`desktop_info.hub_dir`；admin token 仅 Rust 内部；`mcp_http_start/status/stop/stop_principal/stop_workspace/list` 以 `(workspace_id, principal_id)` 键管理并启动 `shiori-mcp http --workspace ... --hub-dir ...`，移除 `mcp_http_stop_all`（仅退出停止）；偏好 v2（`AgentProfile.workspace_id`、`last_workspace`、`active_library_by_workspace`、`mcp_bin_override`，兼容 v1、不保存令牌）；`mcp_config_preview/install` 支持工作区唯一 `serverKey`（缺省 `shiori`，冲突不落盘） | 桌面 Rust 67 项（多 Core、Hub/工作区命令、上传按库、MCP HTTP workspace/principal、偏好 v1→v2 迁移、配置合并） |
+| 桌面前端 | Welcome 工作区入口与工作区管理、主界面工作区/活动库切换器、`WorkspaceManager`/`WorkspaceSearchDialog`、设置“工作区与库”；删除 `LibraryHubTab`，跨库搜索移至工作区；按活动库上下文隔离缓存/事件/KeepAlive/导航/导入目标/集合/facets/预览与待办审批（审批按活动库路由、不跨库汇总）；连接守卫按库；Agent 连接向导工作区只读 stdio/HTTP 配置与唯一 server key，单库配置保留高级兼容 | 前端 198 项与 `pnpm build`（工作区上下文键/路由/导入目标/上传事件/审批目标/导航/集合与事件按库、偏好 v2、MCP 配置唯一 key） |
+| 文档/版本 | 应用版本 0.4.0 同步 Cargo workspace/Cargo.lock/package.json/tauri.conf/PKGBUILD；设计书 v0.42/Core API v0.53/MCP v0.44/实现计划 v0.40/验收 v0.34 与 AGENTS/README/INSTALL/testing/03-full 同步 | `node scripts/check-versions.mjs --json` 39 项通过 |
+
+### 自动验证结果
+
+| 命令 | 结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 通过（退出码 0） |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过（退出码 0，无警告失败） |
+| `node scripts/check-test-layout.mjs` | 通过（321 个 Rust 测试文件、562 个测试函数、0 errors、103 条软目标警告；基线 0 文件/0 函数） |
+| `node scripts/check-versions.mjs --json` | 通过（39 项检查，0 errors；应用 0.4.0，契约 v0.53/v0.44/v0.42/v0.40/v0.34，库 schema 23，工具面 21/13/15/21，Hub state v2 不参与版本脚本） |
+| `cargo test --workspace --locked --no-fail-fast` | 709 项全部通过（`shiori-api` 31、`shiori-core` 430、`shiori-cli` 66、`shiori-desktop` 67、`shiori-hub` 22、`shiori-mcp` 86、`shiori-testkit` 7） |
+| `SHIORI_REQUIRE_FFMPEG_TESTS=1 SHIORI_REQUIRE_EXTERNAL_TOOLS=1 cargo test --workspace --locked --no-fail-fast` | 709 项全部通过，日志 0 个 `SHIORI_TEST_SKIP`（严格外部工具模式） |
+| `pnpm --dir apps/desktop test` | 198 项通过（0 failed / 0 skipped） |
+| `pnpm --dir apps/desktop build` | 通过（`vue-tsc --noEmit` + Vite 构建；仅有 chunk 大小与 `INEFFECTIVE_DYNAMIC_IMPORT` 非阻塞构建警告） |
+| `cargo test -p shiori-desktop --locked` | 67 项通过（其余 0 项文档测试） |
+| `pnpm --dir apps/desktop tauri build --debug --no-bundle` | 通过，构建 `target/debug/shiori-desktop`（debug，无 bundle；release profile 工件未重建） |
+
+### 覆盖与回归说明
+
+- 单库兼容：MCP 既有 21 工具/13/15/21 档位、stdio/HTTP、ready-file 与单库输出回归由 MCP 全量 86 项覆盖；CLI 既有 `hub` 与其他命令回归在 CLI 66 项中通过。
+- Hub 状态迁移：v1 主状态加载迁移、v1 备份恢复迁移、v2 workspace 备份恢复与未来 schema 拒绝由 Hub 22 项覆盖；旧版 Hub 拒绝 v2 以 schema 上限实现（`schema_version > 1` 返回 unsupported）。
+- 工作区只读与选择器：13 只读工具、写工具拒绝、`library`/`libraries` 解析剥离、单库模式匹配校验、多库聚合/游标冲突、导出目标不重叠、限定/未限定资源 URI、HTTP 显式与自动令牌由 13 项 MCP workspace suite 覆盖。
+- 桌面多库：多 Core 独立锁/启停不停止其他 Core/MCP、Hub 注册与工作区命令、上传按库路由与取消代际、偏好 v1→v2、MCP HTTP `(workspace_id, principal_id)` 键、工作区唯一 server key 由桌面 Rust 67 项与前端 198 项覆盖。
+- 已知限制：0.4.0 工作区 MCP 与桌面控制台默认使用 Hub 默认租户 `default`（其他租户经 CLI `--tenant` 管理）；工作区 MCP 仅支持本地 data 端点，仅 TCP 注册/描述符库返回 `data_only_unsupported` 且不自动启动；桌面多库同时使用需各库独立运行时目录；无跨库待办汇总（待办按活动库路由）；无 Vue 组件挂载与浏览器 E2E 测试。
+
+### 未验证项
+
+- Windows 原生构建/运行、Arch 实机 makepkg/pacman 安装、GitHub Actions 实跑未在本地执行。
+- 真实原生 GUI 手工点击走查未执行（仅有前端单元测试与构建、Tauri debug 构建）；无 Vue 组件挂载/E2E 测试。
+- 完整版/0.4.0 release profile 发布工件未重建（本次仅 `tauri build --debug --no-bundle`，未生成发布归档/安装包）。
+- 工作区 MCP 远程 TCP 不支持/不自动启动；桌面跨主机部署、真实 TLS 终止代理与 SSH 隧道未验证。
+- 真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实多进程桌面 UI 手工走查沿用未验证口径。
+- 以上未验证项不得标记为已验证；本地 Linux 自动结果不代表未执行平台。
+
+
 ## 发布检查
 
 在仓库根目录运行现有构建命令。Linux 与 Windows 分别执行，记录 runner、工具链版本、实际执行的测试数和失败项。
@@ -1410,6 +1463,7 @@ node scripts/release-smoke.mjs --bin-dir <解压目录> --platform linux --outpu
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.34 | 2026-12-30 | 0.4.0 多库工作区与控制层验收（应用版本 0.4.0，库 schema v23，Hub state schema v2，MCP 工具面 21/13/15/21、工作区只读 13；设计书 v0.42、Core API v0.53、MCP v0.44、实现计划 v0.40）：新增[0.4.0 多库工作区与控制层验收记录](#040-多库工作区与控制层验收记录2026-12-30)，记录 Hub state v1→v2/工作区 CRUD/CLI `workspace`、MCP 工作区配置/13 只读工具/写拒绝/纯 data 会话/多库聚合/资源 URI/独立 HTTP Bearer、桌面多 Core 监督/工作区控制台/偏好 v2/MCP HTTP 键、前端按库上下文隔离与工作区控制台；本地 Linux 验证 workspace 709 项（api 31、core 430、cli 66、desktop 67、hub 22、mcp 86、testkit 7）、严格外部工具 709 项 0 跳过、前端 198 项与构建、桌面 Rust 67 项、Tauri debug 构建、版本检查 39 项、布局 321 文件/562 函数/0 errors；未验证项与已知限制如实保留。 |
 | v0.33 | 2026-12-26 | 测试稳定性与结构治理复验（不改产品契约/schema，应用版本 0.3.1）：CI 并发取消/PR 范围/`--no-fail-fast`/外部工具强制与布局检查；新增 `crates/shiori-testkit` 与 `docs/testing.md`；修复 P0 Workspace/Fixture 生命周期、统一外部工具探测并迁移试点；全量拆分 28 个历史超大测试文件与 55 个超长测试函数（`phase7` 联合工作流拆阶段模块），新增 `docs/testing.md` 与布局检查预算（基线清零）；workspace 663 项严格外部工具模式下全部通过且 0 跳过（新增 testkit 7 项），`fmt`/`clippy`/版本检查 39 项/布局检查通过；Windows Actions 实跑等待验证。 |
 | v0.32 | 2026-12-26 | 0.3.1 优化迭代验收（应用版本 0.3.1，库 schema 保持 v23，MCP 工具面保持 21/13/15/21，设计书 v0.40、Core API v0.51、MCP v0.42、实现计划 v0.37）：新增[0.3.1 优化迭代验收记录](#031-优化迭代验收记录2026-12-26)，覆盖 P0-1 MCP `_meta` 兼容、P0-2 worker 空闲轮询降频与集合 SQL 对账、P0-3a 快照批量读取/轻量 facets、P1-1 中文停用词分隔、P1-2a 桌面 facets/事件去抖/缩略图懒加载与预览读取、P1-2b `max_size` 缩略图与缓存、P1-3 工具描述与可操作补丁提示、P1-4 `category` 过滤/显式 facet、P1-5 集合结果 `name`（方案 B 不新增 MCP 工具）、P1-6 内联预览计数与 instructions/资源说明、P2-1 `frame_selector = representative`、P2-3 `resources/list` 静态空列表同步；记录 P2-2 `category` 词法索引（schema v24/快照 v3）延后与 P0-3b 读池/跨请求快照缓存暂不引入；性能 before/after（空闲 worker CPU 67.19%→0.4–1.2%、search 95.38ms→5.1–10.2ms、facets 95.75ms→4.6–5.1ms、8 张 previews.read 117.60ms→40.7–41.0ms，脚本 `.scratch/perf/bench.py`）与独立 P0-3a 测量口径；全量 workspace 656 项（`shiori-api` 31、`shiori-core` 430、`shiori-cli` 61、`shiori-desktop` 50、`shiori-hub` 11、`shiori-mcp` 73）、前端 179 项与构建、`fmt`/`clippy`、版本检查 38 项通过；未验证项沿用。 |
 | v0.31 | 2026-12-26 | 代码结构重构复验：不改功能，拆分 `shiori-api/src/methods.rs`、`shiori-cli/src/main.rs`、`shiori-mcp` 的 `tools.rs`/`schema.rs`、`shiori-core` 的 11 个命令族单文件与桌面端 `core/types.ts`、Tauri `lib.rs`，并把 `shiori-core/src` 与桌面 `components/`、`core/` 的平铺模块按领域归组；删除 4 个无引用的桌面前端文件；记录旧路径到现行位置的对照、测试与脚本的路径调整及验证计数（workspace 619 项、前端 169 项、桌面 Rust 50 项、版本检查 38 项）。 |

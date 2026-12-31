@@ -8,7 +8,8 @@ use shiori_api::{
 
 use super::text::{class_str, compact_json, error_reason_or_message};
 use super::{ToolOutput, text_block};
-use crate::core_client::{CoreConfig, CoreError, parse_result};
+use crate::context::CallContext;
+use crate::core_client::{CoreError, parse_result};
 
 fn capability_tier_str(tier: CapabilityTier) -> &'static str {
     match tier {
@@ -75,8 +76,8 @@ fn format_media_index_job_text(result: &MediaIndexJobResult) -> String {
     lines.join("\n")
 }
 
-pub(super) fn get_job(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
-    let raw = config.call_value("jobs.get", arguments.clone())?;
+pub(super) fn get_job(ctx: &CallContext, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let raw = ctx.call_value("jobs.get", arguments.clone())?;
     let job: JobView = parse_result(raw.clone())?;
     let mut lines = vec![
         format!("job_id: {}", job.job_id),
@@ -237,8 +238,8 @@ pub(super) fn get_job(config: &CoreConfig, arguments: &Value) -> Result<ToolOutp
     })
 }
 
-pub(super) fn cancel_job(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
-    let raw = config.call_value("jobs.cancel", arguments.clone())?;
+pub(super) fn cancel_job(ctx: &CallContext, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let raw = ctx.call_value("jobs.cancel", arguments.clone())?;
     let result: JobCancelResult = parse_result(raw.clone())?;
     let mut lines = vec![
         format!("job_id: {}", result.job_id),
@@ -276,10 +277,10 @@ pub(super) fn cancel_job(config: &CoreConfig, arguments: &Value) -> Result<ToolO
 }
 
 pub(super) fn get_capabilities(
-    config: &CoreConfig,
+    ctx: &CallContext,
     _arguments: &Value,
 ) -> Result<ToolOutput, CoreError> {
-    let raw = config.call_value("session.capabilities", json!({}))?;
+    let raw = ctx.call_value("session.capabilities", json!({}))?;
     let capabilities: SessionCapabilities = parse_result(raw.clone())?;
     let tier = capabilities
         .effective_tier

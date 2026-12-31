@@ -186,6 +186,14 @@ pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
         _ => left == right,
     }
 }
+/// Stable map key for a runtime/library path across symlinked or relative
+/// spellings, matching how `same_path` compares paths.
+pub(crate) fn normalized_path_key(path: &Path) -> String {
+    match canonicalize_lenient(path) {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => path.to_string_lossy().into_owned(),
+    }
+}
 pub(crate) fn already_running_error(runtime: &Path, info: &AdminServerInfo) -> ApiError {
     let runtime_dir = if info.runtime_dir.is_empty() {
         runtime.display().to_string()

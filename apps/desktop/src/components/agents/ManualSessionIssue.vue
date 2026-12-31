@@ -6,7 +6,7 @@ import ErrorNotice from "../ui/ErrorNotice.vue";
 import { api } from "../../core/api.ts";
 import { PRINCIPAL_KIND_LABELS, TIER_LABELS, label } from "../../core/labels.ts";
 import { shortId } from "../../core/format.ts";
-import { normalizeError } from "../../core/transport.ts";
+import { getActiveLibraryId, normalizeError } from "../../core/transport.ts";
 import type { ApiError, IssueSessionResult } from "../../core/types/index.ts";
 import { notify } from "../../stores/notice.ts";
 
@@ -67,18 +67,21 @@ async function issue(): Promise<void> {
   if (bytes !== undefined) quota.max_content_bytes = bytes;
   const adapter = form.adapter === "other" ? form.custom_adapter.trim() : form.adapter;
   try {
-    const result = await api.adminSessionIssue({
-      principal: {
-        kind: form.principal_kind,
-        id: form.principal_id.trim(),
-        ...(form.display_name.trim() ? { display_name: form.display_name.trim() } : {}),
+    const result = await api.adminSessionIssue(
+      {
+        principal: {
+          kind: form.principal_kind,
+          id: form.principal_id.trim(),
+          ...(form.display_name.trim() ? { display_name: form.display_name.trim() } : {}),
+        },
+        adapter,
+        ...(form.client_name.trim() ? { client_name: form.client_name.trim() } : {}),
+        tier: form.tier,
+        ttl_seconds: Number(form.ttl_seconds),
+        ...(Object.keys(quota).length > 0 ? { quota } : {}),
       },
-      adapter,
-      ...(form.client_name.trim() ? { client_name: form.client_name.trim() } : {}),
-      tier: form.tier,
-      ttl_seconds: Number(form.ttl_seconds),
-      ...(Object.keys(quota).length > 0 ? { quota } : {}),
-    });
+      getActiveLibraryId() ?? undefined,
+    );
     issued.value = result;
     copied.value = false;
     notify({ kind: "success", title: "会话令牌已签发" });

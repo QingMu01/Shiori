@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.5 |
-| 日期 | 2026-12-24 |
+| 版本 | v0.6 |
+| 日期 | 2026-12-30 |
 | 阶段 | 4.1 至 7，完整版 |
 | 输入 | [v1 交付物](./02-v1.md) · [完整交付范围](../IMPLEMENTATION.md) |
 
@@ -153,3 +153,11 @@ flowchart TD
 将联合流程与每个格式的独立验收记录关联到设计覆盖表。逐项附上可运行的版本、复现入口、实测结果和报告位置。[验收与设计覆盖表](./04-acceptance.md)
 
 > 阶段 7 已实现并完成本地自动验收（库 schema v23、Core API v0.45、MCP v0.36、设计书 v0.35、实现与交付计划 v0.34）：`crates/shiori-core/tests/phase7.rs`（5 项）覆盖 MVP schema v4 与 v1 schema v14 历史样本库自动迁移与旧任务/旧资产复跑、迁移失败回滚与未来 schema 退出码 4，以及 `joint_workflow_fresh_environment`/`joint_workflow_upgraded_v14_environment` 对上述三步的联合工作流（双库+真实 Hub+两租户、权利/访问控制、检索/`find_similar`/候选集/时间媒体/转写/试听、人类确认/帧结构合并、模型与 Spine/glTF 选定、Hub 跨库移动中断恢复、frames/timed_frames/source_files 导出与清单哈希、模型切换/回滚、Core kill/restart 恢复、`events.watch` 断线重连/epoch/审计、备份恢复与历史帧/媒体重定位、Hub failover）；ffmpeg 缺失时按条件跳过并保留无 PATH 跳过验证。记录、命令、测试计数与未验证项（Windows/Arch/CI 实跑、真实外部模型、真实专用 3D/Spine/Live2D 运行时、真实跨主机/TLS 代理、发布版桌面二进制与原生 GUI 手工走查、完整版 release 工件未重建）见[阶段 7 联合验收记录](./04-acceptance.md#阶段-7-联合验收记录2026-12-24)与[设计覆盖表](./04-acceptance.md#设计覆盖表)。
+
+## 0.4.0 多库工作区与控制台
+
+1. 在 Hub 状态目录注册多个独立素材库（各库独立 Core 与运行时目录），用 `shiori workspace create <ID> --libraries <A,B> --default <A>` 创建工作区；用 `shiori workspace list/get/status` 核对成员、默认库与在线/身份状态，用 `shiori hub library remove` 验证被引用库被拒绝（`stale`/`conflict`/`workspace_reference`）。
+2. 通过工作区模式启动只读 MCP（`SHIORI_WORKSPACE=<ID> SHIORI_HUB_DIR=<HUB> shiori-mcp` 或 `shiori-mcp http --workspace <ID> --hub-dir <HUB> ...`）。核对 `tools/list` 固定 13 个只读工具、写工具返回 `capability_required`/`workspace_read_only`、`get_capabilities` 返回工作区与逐库状态；用 `library` 选择成员库、用 `search_assets` 的 `libraries` 执行显式多库搜索（归属/去重/覆盖/游标），并验证工作区资源 URI 与 HTTP 独立 Bearer/ready-file。
+3. 在桌面端使用 Welcome 工作区入口、主界面工作区/活动库切换器与“设置 → 工作区与库”注册库/管理工作区；同时启动多个库的 Core，切换活动库不停止其他 Core；切换库后检查缓存/事件/导入目标/待办审批按活动库隔离，并在“连接 AI”向导生成工作区只读 stdio/HTTP 配置（唯一 server key）。
+
+**验收**　使用两个真实素材库与独立运行时复跑单库与工作区模式：单库 MCP/CLI/桌面行为保持不变；工作区只读 13 工具与纯 data 自动只读会话不读取 admin token；远程 TCP 库返回明确 `data_only_unsupported`；桌面多 Core 启停互不影响且按 `library_id` 路由请求/上传。自动验证与未验证项（Windows/Arch/CI、真实原生 GUI 手工走查、release profile 工件、无 Vue 挂载/E2E）见[0.4.0 多库工作区与控制层验收记录](./04-acceptance.md#040-多库工作区与控制层验收记录2026-12-30)。

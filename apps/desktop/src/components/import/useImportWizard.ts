@@ -14,7 +14,12 @@ import { shortId } from "../../core/format.ts";
 import { defaultFrameStructureForm, formFromSpec } from "../../core/assets/frameStructure.ts";
 import { batchItemOffset, flattenUploadBatches } from "../../core/import/importSources.ts";
 import { buildPreviewOptions } from "../../core/import/import.ts";
-import { makeError, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
+import { getActiveLibraryId, makeError, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
+import { resolveImportTargetLibrary, uploadProgressMatchesLibrary } from "../../core/workspace.ts";
+import { connection, libraryDisplayName } from "../../stores/connection.ts";
+import { registerLibrarySwitchGuard } from "../../stores/librarySwitchGuard.ts";
+import { notify } from "../../stores/notice.ts";
+import { workspace } from "../../stores/workspace.ts";
 import type {
   ApiError,
   DetectFrameStructureCandidate,
@@ -94,6 +99,9 @@ export function useImportWizard() {
   const jobs = ref<ImportJobState[]>([]);
   const commitKeys = new Map<number, string>();
 
+  let wizardLibraryId: string | null = null;
+  let unregisterGuard: (() => void) | null = null;
+  const targetLibraryId = ref<string | null>(null);
   let uploadGeneration = 0;
   let uploadRequestGeneration = 0;
   let detectionToken = 0;
@@ -103,6 +111,40 @@ export function useImportWizard() {
   let jobTimer: ReturnType<typeof setTimeout> | null = null;
   const planRequests = new Map<string, Promise<ImportPlanItemResult | null>>();
   const planTokens = new Map<string, number>();
+
+  const targetLibraryLabel = computed(() => {
+    const id = targetLibraryId.value;
+    if (!id) return "";
+    const library = workspace.libraries.find((item) => item.library_id === id);
+    if (library) {
+      const name = library.name?.trim();
+      return name ? `${name}（${library.alias}）` : library.alias;
+    }
+    return libraryDisplayName.value || id.slice(0, 8);
+  });
+
+  function resolveUploadTarget(): string | null {
+    const hasActiveWizard = uploading.value || committing.value || step.value !== 0 || batches.value.length > 0;
+    const resolved = resolveImportTargetLibrary({
+      wizardLibraryId: hasActiveWizard ? wizardLibraryId : null,
+      activeLibraryId: getActiveLibraryId(),
+    });
+    if (resolved.error || !resolved.libraryId) {
+      uploadError.value = makeError("invalid_request", "未选择目标素材库，无法开始导入。", {
+        field: "library_id",
+        reason: resolved.error ?? "missing_target_library",
+      });
+      return null;
+    }
+    wizardLibraryId = resolved.libraryId;
+    targetLibraryId.value = resolved.libraryId;
+    return resolved.libraryId;
+  }
+
+  function clearUploadTarget(): void {
+    wizardLibraryId = null;
+    targetLibraryId.value = null;
+  }
 
   const uploadExpiresAt = computed<string | null>(() => {
     const times = batches.value
@@ -310,10 +352,13 @@ export function useImportWizard() {
       return;
     }
     try {
-      const outcome = await api.detectFrameStructure({
-        upload_id: id,
-        source: target.uploadFile.path,
-      });
+      const outcome = await api.detectFrameStructure(
+        {
+          upload_id: id,
+          source: target.uploadFile.path,
+        },
+        wizardLibraryId ?? undefined,
+      );
       if (
         uploadGeneration !== generation ||
         uploadIdForItem(target) !== id ||
@@ -399,7 +444,7 @@ export function useImportWizard() {
   // --- upload ----------------------------------------------------------------
 
   function cancelUploadBestEffort(id: string): void {
-    void importUploadCancel(id).catch(() => undefined);
+    void importUploadCancel(id, wizardLibraryId).catch(() => undefined);
   }
 
   function acceptUploadResult(result: ImportUploadResult): void {
@@ -426,6 +471,8 @@ export function useImportWizard() {
 
   async function uploadSelection(paths: readonly string[]): Promise<void> {
     if (uploading.value || paths.length === 0) return;
+    const target = resolveUploadTarget();
+    if (!target) return;
     const generation = ++uploadRequestGeneration;
     uploading.value = true;
     uploadError.value = null;
@@ -433,9 +480,11 @@ export function useImportWizard() {
     let unlisten: (() => void) | null = null;
     try {
       unlisten = await subscribeImportUploadProgress((progress) => {
-        if (generation === uploadRequestGeneration) uploadProgress.value = progress;
+        if (generation !== uploadRequestGeneration) return;
+        if (!uploadProgressMatchesLibrary(progress.libraryId, target)) return;
+        uploadProgress.value = progress;
       });
-      const result = await importUploadPrepare({ paths: [...paths] });
+      const result = await importUploadPrepare({ paths: [...paths], libraryId: target });
       if (generation !== uploadRequestGeneration) {
         // Reset happened while preparing; discard the created sessions politely.
         for (const batch of result.batches) cancelUploadBestEffort(batch.upload_id);
@@ -522,6 +571,7 @@ export function useImportWizard() {
             preview_options: requestPreviewOptions,
           },
           newIdempotencyKey("assets.import.plan"),
+          wizardLibraryId ?? undefined,
         );
         if (uploadGeneration !== generation) return null;
         const stillPresent = items.value.some((candidate) => planKeyFor(candidate) === key);
@@ -715,6 +765,7 @@ export function useImportWizard() {
           preview_options: { ...previewOptions.value, render_previews: false },
         },
         newIdempotencyKey("assets.import.plan"),
+        wizardLibraryId ?? undefined,
       );
       if (uploadGeneration !== uploadToken) return null;
       next.push({
@@ -765,7 +816,11 @@ export function useImportWizard() {
           key = newIdempotencyKey("assets.import.commit");
           commitKeys.set(plan.batchIndex, key);
         }
-        const commit = await api.assetsImportCommit({ draft_id: plan.result.draft_id }, key);
+        const commit = await api.assetsImportCommit(
+          { draft_id: plan.result.draft_id },
+          key,
+          wizardLibraryId ?? undefined,
+        );
         if (uploadGeneration !== uploadToken) return;
         const state: ImportJobState = {
           batchIndex: plan.batchIndex,
@@ -803,7 +858,7 @@ export function useImportWizard() {
     if (generation !== jobGeneration) return;
     state.loading = true;
     try {
-      const result = await api.jobsGet(state.jobId);
+      const result = await api.jobsGet(state.jobId, wizardLibraryId ?? undefined);
       if (generation === jobGeneration) {
         state.job = result;
         state.error = null;
@@ -848,6 +903,7 @@ export function useImportWizard() {
 
   function resetWizard(options: { cancelUpload?: boolean } = {}): void {
     const uploadIds = batches.value.map((batch) => batch.upload_id);
+    const uploadLibrary = wizardLibraryId;
     const shouldCancel =
       options.cancelUpload !== false &&
       uploadIds.length > 0 &&
@@ -860,10 +916,13 @@ export function useImportWizard() {
     jobGeneration += 1;
     clearAutoPlanTimer();
     stopJobTimer();
-    if (uploadingNow) void importUploadAbort().catch(() => undefined);
+    if (uploadingNow) void importUploadAbort(uploadLibrary).catch(() => undefined);
     if (shouldCancel) {
-      for (const id of uploadIds) cancelUploadBestEffort(id);
+      for (const id of uploadIds) {
+        void importUploadCancel(id, uploadLibrary).catch(() => undefined);
+      }
     }
+    clearUploadTarget();
     step.value = 0;
     batches.value = [];
     items.value = [];
@@ -964,14 +1023,50 @@ export function useImportWizard() {
       !commitAttempted.value &&
       !committing.value
     ) {
-      for (const id of uploadIds) cancelUploadBestEffort(id);
+      for (const id of uploadIds) {
+        void importUploadCancel(id, wizardLibraryId).catch(() => undefined);
+      }
     }
     batches.value = [];
+    unregisterGuard?.();
+    unregisterGuard = null;
   });
+
+  function connectionActiveLibraryId(): string | null {
+    return connection.activeLibraryId;
+  }
+
+  unregisterGuard = registerLibrarySwitchGuard({
+    reason: () => {
+      if (uploading.value || committing.value) return "当前正在上传或提交导入，切换素材库会中断操作。";
+      if (step.value !== 0 && batches.value.length > 0 && !uploadCommitted.value) {
+        return "当前导入尚未完成，切换素材库会取消上传草稿。";
+      }
+      return null;
+    },
+    abort: () => resetWizard({ cancelUpload: true }),
+  });
+
+  watch(
+    () => connectionActiveLibraryId(),
+    (next) => {
+      if (!wizardLibraryId || next === wizardLibraryId) return;
+      if (
+        uploading.value ||
+        committing.value ||
+        (step.value !== 0 && batches.value.length > 0 && !uploadCommitted.value)
+      ) {
+        notify({ kind: "warning", title: "已切换素材库，取消未完成的导入" });
+        resetWizard({ cancelUpload: true });
+      }
+    },
+  );
 
   return reactive({
     step,
     items,
+    targetLibraryId,
+    targetLibraryLabel,
     batches,
     batchCount,
     selectedIndex,

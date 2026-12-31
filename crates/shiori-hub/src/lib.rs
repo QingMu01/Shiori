@@ -12,6 +12,7 @@ pub mod session;
 pub mod state;
 pub mod tenant;
 pub mod transfer;
+pub mod workspace;
 
 use std::path::PathBuf;
 
@@ -23,15 +24,22 @@ pub use library::{
 pub use search::{
     HubAssetGetResult, HubContentInspectResult, HubContentReadResult, HubCoverage,
     HubDuplicateSource, HubIndexGeneration, HubLibraryCoverage, HubPreviewGetResult,
-    HubPreviewReadResult, HubSearchCard, HubSearchParams, HubSearchResult,
+    HubPreviewReadResult, HubSearchCard, HubSearchParams, HubSearchResult, SearchCursor,
+    WorkspaceSearchScope, decode_search_cursor, encode_search_cursor, search_libraries,
 };
 pub use state::{
-    HubState, LibraryRecord, LibraryRef, StateAuditEntry, TenantQuota, TransferRecord, TransferStep,
+    HubState, LibraryRecord, LibraryRef, StateAuditEntry, TenantQuota, TransferRecord,
+    TransferStep, WorkspaceLibrary, WorkspaceRecord,
 };
 pub use tenant::{TenantGetResult, TenantListResult, TenantSetQuotaResult, TenantSummary};
 pub use transfer::{
     TransferCommitParams, TransferCommitResult, TransferListResult, TransferPlanParams,
     TransferPlanResult, TransferResumeItem, TransferResumeResult, TransferStatusView,
+};
+pub use workspace::{
+    WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceDeleteResult, WorkspaceGetResult,
+    WorkspaceLibraryStatus, WorkspaceListResult, WorkspaceStatusResult, WorkspaceUpdateParams,
+    WorkspaceUpdateResult,
 };
 
 use state::{HubState as HubStateType, load_state, save_state};

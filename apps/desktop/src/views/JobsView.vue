@@ -6,7 +6,9 @@ import ErrorNotice from "../components/ui/ErrorNotice.vue";
 import JsonDetails from "../components/ui/JsonDetails.vue";
 import { useLoader } from "../composables/useLoader.ts";
 import { api } from "../core/api.ts";
+import { getActiveLibraryId } from "../core/transport.ts";
 import { formatBytes, formatTime, shortId } from "../core/format.ts";
+import { libraryHandoffMatches } from "../core/workspace.ts";
 import {
   ASSET_CLASS_LABELS,
   EXPORT_ITEM_STATUS_LABELS,
@@ -45,7 +47,9 @@ const selectedId = ref<string | null>(null);
 const detail = ref<JobView | null>(null);
 const detailLoader = useLoader();
 
+const viewActive = ref(false);
 const hasActive = computed(() => rows.value.some((job) => job.status === "queued" || job.status === "running"));
+const libraryId = () => getActiveLibraryId() ?? undefined;
 
 function listParams(cursor?: string): Record<string, unknown> {
   const params: Record<string, unknown> = { limit: Number(limit.value) };
@@ -56,7 +60,7 @@ function listParams(cursor?: string): Record<string, unknown> {
 }
 
 async function loadPage(cursor?: string): Promise<void> {
-  const result = await listLoader.run(() => api.jobsList(listParams(cursor)));
+  const result = await listLoader.run(() => api.jobsList(listParams(cursor), libraryId()));
   if (!result) return;
   rows.value = result.jobs;
   nextCursor.value = result.next_cursor;
@@ -87,7 +91,7 @@ function resetToFirst(): void {
 
 async function open(jobId: string): Promise<void> {
   selectedId.value = jobId;
-  const result = await detailLoader.run(() => api.jobsGet(jobId));
+  const result = await detailLoader.run(() => api.jobsGet(jobId, libraryId()));
   if (result) detail.value = result;
 }
 
@@ -102,28 +106,33 @@ function retryFailed(result: AnalysisBatchJobResult): void {
   presetBatch({ task_kind: result.task_kind, asset_ids: assetIds, retry_failed: true });
 }
 
+function consumeOpenJob(): void {
+  const jobId = navigation.openJobId;
+  if (!jobId) return;
+  if (!libraryHandoffMatches(navigation.openJobLibraryId, getActiveLibraryId())) return;
+  navigation.openJobId = null;
+  navigation.openJobLibraryId = null;
+  void open(jobId);
+}
+
 onMounted(() => {
+  viewActive.value = true;
   void loadPage();
   startTimer();
-  if (navigation.openJobId) {
-    void open(navigation.openJobId);
-    navigation.openJobId = null;
-  }
+  consumeOpenJob();
 });
 
 watch(
   () => navigation.openJobId,
-  (jobId) => {
-    if (jobId) {
-      void open(jobId);
-      navigation.openJobId = null;
-    }
+  () => {
+    if (viewActive.value) consumeOpenJob();
   },
 );
 
 watch(
   () => events.jobs,
   () => {
+    if (!viewActive.value) return;
     void refresh();
     if (selectedId.value) void open(selectedId.value);
   },
@@ -148,11 +157,18 @@ function stopTimer(): void {
   }
 }
 onActivated(() => {
+  viewActive.value = true;
   void refresh();
   startTimer();
 });
-onDeactivated(stopTimer);
-onBeforeUnmount(stopTimer);
+onDeactivated(() => {
+  viewActive.value = false;
+  stopTimer();
+});
+onBeforeUnmount(() => {
+  viewActive.value = false;
+  stopTimer();
+});
 
 const progressPercent = computed(() => {
   const progress = detail.value?.progress;

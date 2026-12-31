@@ -2,6 +2,10 @@
  * Pure normalization and immutable mutations for local desktop preferences.
  * The Rust store is authoritative on disk; these helpers keep the in-memory
  * view state predictable and make the rules testable under node:test.
+ *
+ * Preferences version 2 adds workspace state (`last_workspace`,
+ * `active_library_by_workspace`) and optional agent `workspace_id`. Version 1
+ * documents are migrated by filling defaults; new v2 fields are always kept.
  */
 
 import { libraryNameFromPath } from "../library.ts";
@@ -13,6 +17,7 @@ import type {
 } from "../types/index.ts";
 
 export const MAX_RECENT_LIBRARIES = 8;
+export const PREFERENCES_VERSION = 2;
 export const PREFERENCES_STORAGE_KEY = "shiori.desktop.preferences.v1";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -74,6 +79,7 @@ export function normalizeAgentProfile(value: unknown): AgentProfile | null {
   const clientPreset = text(raw.client_preset) ?? text(raw.clientPreset) ?? "generic";
   const createdAt = text(raw.created_at) ?? text(raw.createdAt) ?? "";
   const transport = raw.transport === "http" ? "http" : undefined;
+  const workspaceId = text(raw.workspace_id) ?? text(raw.workspaceId) ?? undefined;
   return {
     id,
     name,
@@ -81,6 +87,7 @@ export function normalizeAgentProfile(value: unknown): AgentProfile | null {
     client_preset: clientPreset,
     created_at: createdAt,
     ...(transport ? { transport } : {}),
+    ...(workspaceId ? { workspace_id: workspaceId } : {}),
   };
 }
 
@@ -108,13 +115,29 @@ function normalizeHints(value: unknown): Record<string, boolean> {
   return hints;
 }
 
+function normalizeActiveLibraries(value: unknown): Record<string, string> {
+  const raw = asRecord(value);
+  if (!raw) return {};
+  const map: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(raw)) {
+    const workspaceId = key.trim();
+    const library = text(entry);
+    if (workspaceId && library) map[workspaceId] = library;
+  }
+  return map;
+}
+
 export function emptyPreferences(): Preferences {
   return {
+    version: PREFERENCES_VERSION,
     last_library: null,
     last_runtime_dir: null,
+    last_workspace: null,
+    active_library_by_workspace: {},
     recent_libraries: [],
     agents: [],
     hints: {},
+    mcp_bin_override: null,
   };
 }
 
@@ -123,11 +146,17 @@ export function normalizePreferences(value: unknown): Preferences {
   const raw = asRecord(value);
   if (!raw) return emptyPreferences();
   return {
+    version: PREFERENCES_VERSION,
     last_library: text(raw.last_library) ?? text(raw.lastLibrary),
     last_runtime_dir: text(raw.last_runtime_dir) ?? text(raw.lastRuntimeDir),
+    last_workspace: text(raw.last_workspace) ?? text(raw.lastWorkspace),
+    active_library_by_workspace: normalizeActiveLibraries(
+      raw.active_library_by_workspace ?? raw.activeLibraryByWorkspace,
+    ),
     recent_libraries: normalizeRecentLibraries(raw.recent_libraries ?? raw.recentLibraries),
     agents: normalizeAgentProfiles(raw.agents),
     hints: normalizeHints(raw.hints),
+    mcp_bin_override: text(raw.mcp_bin_override) ?? text(raw.mcpBinOverride),
   };
 }
 
@@ -183,6 +212,42 @@ export function removeRecentLibraryIn(preferences: Preferences, path: string): P
     ...current,
     last_library: current.last_library === trimmedPath ? null : current.last_library,
     recent_libraries: recent,
+  };
+}
+
+export function setLastWorkspaceIn(preferences: Preferences, workspaceId: string | null): Preferences {
+  const current = normalizePreferences(preferences);
+  const trimmed = workspaceId?.trim() || null;
+  if (current.last_workspace === trimmed) return current;
+  return { ...current, last_workspace: trimmed };
+}
+
+/** Records the preferred library (alias or library id) for one workspace. */
+export function setActiveLibraryForWorkspaceIn(
+  preferences: Preferences,
+  workspaceId: string,
+  libraryRef: string | null,
+): Preferences {
+  const current = normalizePreferences(preferences);
+  const id = workspaceId.trim();
+  if (!id) return current;
+  const nextMap = { ...current.active_library_by_workspace };
+  const trimmedRef = libraryRef?.trim() || "";
+  if (trimmedRef) nextMap[id] = trimmedRef;
+  else delete nextMap[id];
+  return { ...current, active_library_by_workspace: nextMap };
+}
+
+export function clearWorkspacePreferencesIn(preferences: Preferences, workspaceId: string): Preferences {
+  const current = normalizePreferences(preferences);
+  const id = workspaceId.trim();
+  if (!id) return current;
+  const nextMap = { ...current.active_library_by_workspace };
+  delete nextMap[id];
+  return {
+    ...current,
+    last_workspace: current.last_workspace === id ? null : current.last_workspace,
+    active_library_by_workspace: nextMap,
   };
 }
 

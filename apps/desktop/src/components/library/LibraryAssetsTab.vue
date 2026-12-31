@@ -14,7 +14,8 @@ import { createDebounced } from "../../core/debounce.ts";
 import { formatTime, shortId } from "../../core/format.ts";
 import { ASSET_CLASS_LABELS, FRAME_MODE_LABELS, PROCESSING_LABELS, label } from "../../core/labels.ts";
 import { emptySearchParams } from "../../core/library.ts";
-import { makeError, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
+import { getActiveLibraryId, makeError, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
+import { libraryHandoffMatches } from "../../core/workspace.ts";
 import type {
   ApiError,
   LifecycleItemResult,
@@ -131,7 +132,9 @@ const interpretationText = computed(() => {
 function consumeOpenAsset(): void {
   const assetId = navigation.openAssetId;
   if (!assetId) return;
+  if (!libraryHandoffMatches(navigation.openAssetLibraryId, getActiveLibraryId())) return;
   navigation.openAssetId = null;
+  navigation.openAssetLibraryId = null;
   selectAsset(assetId);
 }
 
@@ -180,9 +183,10 @@ onBeforeUnmount(() => {
 });
 
 watch(
-  () => navigation.openAssetId,
-  (assetId) => {
-    if (assetId) consumeOpenAsset();
+  () => [navigation.openAssetId, navigation.openAssetLibraryId] as const,
+  ([assetId]) => {
+    if (!active || !assetId) return;
+    consumeOpenAsset();
   },
 );
 

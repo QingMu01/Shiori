@@ -652,6 +652,23 @@ impl Hub {
         let tenant = self.tenant_id.clone();
         self.update_state(|state| {
             let index = find_library_index_for_tenant(state, spec, &tenant)?;
+            let referenced_by =
+                crate::workspace::workspace_references_for_library(state, &state.libraries[index]);
+            if !referenced_by.is_empty() {
+                return Err(HubError::new(
+                    "conflict",
+                    format!(
+                        "library `{}` is referenced by workspace(s): {}",
+                        state.libraries[index].alias,
+                        referenced_by.join(", ")
+                    ),
+                )
+                .with_detail("reason", "workspace_reference")
+                .with_detail("workspace_ids", json!(referenced_by))
+                .with_detail("workspaces", json!(referenced_by))
+                .with_detail("library_alias", state.libraries[index].alias.clone())
+                .with_detail("library_id", state.libraries[index].library_id.clone()));
+            }
             let removed = state.libraries.remove(index);
             push_audit_for_tenant(
                 state,

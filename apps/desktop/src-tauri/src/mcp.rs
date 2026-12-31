@@ -178,15 +178,44 @@ fn read_existing_config(
     }
 }
 
-fn build_new_document(entry: &Value) -> Value {
+const DEFAULT_SERVER_KEY: &str = "shiori";
+const MAX_SERVER_KEY_CHARS: usize = 128;
+
+fn resolve_server_key(server_key: Option<&str>) -> Result<String, ApiError> {
+    let trimmed = server_key.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_SERVER_KEY.to_string());
+    }
+    if trimmed.chars().count() > MAX_SERVER_KEY_CHARS {
+        return Err(invalid_request(
+            "invalid_value",
+            "server_key",
+            format!("MCP server key must be at most {MAX_SERVER_KEY_CHARS} characters."),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(invalid_request(
+            "invalid_value",
+            "server_key",
+            "MCP server key contains control characters.",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_new_document(entry: &Value, server_key: &str) -> Value {
     let mut servers = Map::new();
-    servers.insert("shiori".to_string(), entry.clone());
+    servers.insert(server_key.to_string(), entry.clone());
     let mut root = Map::new();
     root.insert("mcpServers".to_string(), Value::Object(servers));
     Value::Object(root)
 }
 
-fn merge_existing_document(existing: &Value, entry: &Value) -> Result<Value, ApiError> {
+fn merge_existing_document(
+    existing: &Value,
+    entry: &Value,
+    server_key: &str,
+) -> Result<Value, ApiError> {
     let Some(root) = existing.as_object() else {
         return Err(invalid_request(
             "invalid_config",
@@ -206,7 +235,7 @@ fn merge_existing_document(existing: &Value, entry: &Value) -> Result<Value, Api
             ));
         }
     };
-    servers.insert("shiori".to_string(), entry.clone());
+    servers.insert(server_key.to_string(), entry.clone());
     merged_root.insert("mcpServers".to_string(), Value::Object(servers));
     Ok(Value::Object(merged_root))
 }
@@ -267,6 +296,7 @@ fn create_backup(config_path: &Path, bytes: &[u8], timestamp: i64) -> Result<Pat
 pub(crate) fn preview_mcp_config_at(
     config_path: &Path,
     entry: &Value,
+    server_key: Option<&str>,
 ) -> Result<McpConfigPreviewResult, ApiError> {
     validate_config_path(config_path)?;
     if !entry.is_object() {
@@ -276,10 +306,11 @@ pub(crate) fn preview_mcp_config_at(
             "MCP 服务器配置必须是 JSON 对象。",
         ));
     }
+    let server_key = resolve_server_key(server_key)?;
     let display_path = path_to_string(config_path);
     match read_existing_config(config_path)? {
         None => {
-            let document = build_new_document(entry);
+            let document = build_new_document(entry, &server_key);
             let merged_text = encode_document(&document)?;
             Ok(McpConfigPreviewResult {
                 config_path: display_path,
@@ -295,7 +326,7 @@ pub(crate) fn preview_mcp_config_at(
             let existing_value: Value = serde_json::from_str(text).map_err(|_| {
                 invalid_request("invalid_json", "config_path", "现有配置不是合法的 JSON。")
             })?;
-            let merged = merge_existing_document(&existing_value, entry)?;
+            let merged = merge_existing_document(&existing_value, entry, &server_key)?;
             let changed = merged != existing_value;
             let merged_text = if changed {
                 encode_document(&merged)?
@@ -317,6 +348,7 @@ pub(crate) fn install_mcp_config_at(
     config_path: &Path,
     entry: &Value,
     timestamp: i64,
+    server_key: Option<&str>,
 ) -> Result<McpConfigInstallResult, ApiError> {
     validate_config_path(config_path)?;
     if !entry.is_object() {
@@ -326,10 +358,11 @@ pub(crate) fn install_mcp_config_at(
             "MCP 服务器配置必须是 JSON 对象。",
         ));
     }
+    let server_key = resolve_server_key(server_key)?;
     let display_path = path_to_string(config_path);
     match read_existing_config(config_path)? {
         None => {
-            let document = build_new_document(entry);
+            let document = build_new_document(entry, &server_key);
             let text = encode_document(&document)?;
             write_atomic(config_path, text.as_bytes(), false).map_err(|error| {
                 internal_error("config_write_failed", format!("写入 MCP 配置失败：{error}"))
@@ -350,7 +383,7 @@ pub(crate) fn install_mcp_config_at(
             let existing_value: Value = serde_json::from_str(text).map_err(|_| {
                 invalid_request("invalid_json", "config_path", "现有配置不是合法的 JSON。")
             })?;
-            let merged = merge_existing_document(&existing_value, entry)?;
+            let merged = merge_existing_document(&existing_value, entry, &server_key)?;
             if merged == existing_value {
                 return Ok(McpConfigInstallResult {
                     written_path: display_path.clone(),
@@ -447,7 +480,7 @@ mod tests {
             "args": [],
             "env": {"SHIORI_RUNTIME_DIR": "/run/shiori"}
         });
-        let result = install_mcp_config_at(&config, &entry, 1_000).unwrap();
+        let result = install_mcp_config_at(&config, &entry, 1_000, None).unwrap();
         assert!(result.created);
         assert!(result.changed);
         assert!(result.written);
@@ -459,7 +492,7 @@ mod tests {
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed, json!({ "mcpServers": { "shiori": entry } }));
 
-        let again = install_mcp_config_at(&config, &entry, 1_001).unwrap();
+        let again = install_mcp_config_at(&config, &entry, 1_001, None).unwrap();
         assert!(!again.created);
         assert!(!again.changed);
         assert!(!again.written);
@@ -493,7 +526,7 @@ mod tests {
             "args": [],
             "env": {"SHIORI_ADAPTER": "mcp"}
         });
-        let result = install_mcp_config_at(&config, &entry, 123_456).unwrap();
+        let result = install_mcp_config_at(&config, &entry, 123_456, None).unwrap();
         assert!(!result.created);
         assert!(result.changed);
         assert!(result.written);
@@ -517,7 +550,7 @@ mod tests {
         }))
         .unwrap();
         fs::write(&compact, &compact_text).unwrap();
-        let noop = install_mcp_config_at(&compact, &entry, 123_456).unwrap();
+        let noop = install_mcp_config_at(&compact, &entry, 123_456, None).unwrap();
         assert!(!noop.changed);
         assert_eq!(noop.backup_path, None);
         assert_eq!(fs::read_to_string(&compact).unwrap(), compact_text);
@@ -531,7 +564,7 @@ mod tests {
             "{\"theme\":\"dark\",\"mcpServers\":{\"other\":{\"command\":\"/bin/other\"}}}\n";
         fs::write(&config, original).unwrap();
         let entry = json!({"command": "/opt/shiori/bin/shiori-mcp", "args": [], "env": {}});
-        let preview = preview_mcp_config_at(&config, &entry).unwrap();
+        let preview = preview_mcp_config_at(&config, &entry, None).unwrap();
         assert_eq!(preview.config_path, config.to_string_lossy());
         assert!(preview.changed);
         assert!(!preview.created);
@@ -542,7 +575,7 @@ mod tests {
         assert_eq!(parsed["mcpServers"]["shiori"], entry);
 
         let missing = dir.path().join("new.json");
-        let created_preview = preview_mcp_config_at(&missing, &entry).unwrap();
+        let created_preview = preview_mcp_config_at(&missing, &entry, None).unwrap();
         assert!(created_preview.changed);
         assert!(created_preview.created);
         assert!(!missing.exists());
@@ -555,7 +588,7 @@ mod tests {
         fs::write(&config, "{\"mcpServers\":{}}").unwrap();
         let existing_backup = dir.path().join("settings.json.bak-42");
         fs::write(&existing_backup, b"old backup").unwrap();
-        let result = install_mcp_config_at(&config, &json!({"command": "mcp"}), 42).unwrap();
+        let result = install_mcp_config_at(&config, &json!({"command": "mcp"}), 42, None).unwrap();
         assert_eq!(
             result.backup_path.as_deref(),
             Some(
@@ -584,28 +617,126 @@ mod tests {
             ("{\"mcpServers\":[]}", "invalid_config"),
         ] {
             fs::write(&config, content).unwrap();
-            let error = install_mcp_config_at(&config, &entry, 100).unwrap_err();
+            let error = install_mcp_config_at(&config, &entry, 100, None).unwrap_err();
             assert_eq!(error.code, shiori_api::ErrorCode::InvalidRequest);
             assert_eq!(detail(&error, "field"), Some("config_path"));
             assert_eq!(detail(&error, "reason"), Some(reason));
             assert_eq!(fs::read_to_string(&config).unwrap(), content);
         }
 
-        let error = install_mcp_config_at(&config, &json!(["bad"]), 100).unwrap_err();
+        let error = install_mcp_config_at(&config, &json!(["bad"]), 100, None).unwrap_err();
         assert_eq!(detail(&error, "field"), Some("entry"));
         assert_eq!(detail(&error, "reason"), Some("invalid_type"));
 
         let relative = PathBuf::from("relative/client.json");
-        let error = install_mcp_config_at(&relative, &entry, 100).unwrap_err();
+        let error = install_mcp_config_at(&relative, &entry, 100, None).unwrap_err();
         assert_eq!(detail(&error, "reason"), Some("not_absolute"));
 
         let missing_parent = dir.path().join("missing/client.json");
-        let error = install_mcp_config_at(&missing_parent, &entry, 100).unwrap_err();
+        let error = install_mcp_config_at(&missing_parent, &entry, 100, None).unwrap_err();
         assert_eq!(detail(&error, "reason"), Some("parent_missing"));
 
         let folder = dir.path().join("folder");
         fs::create_dir_all(&folder).unwrap();
-        let error = install_mcp_config_at(&folder, &entry, 100).unwrap_err();
+        let error = install_mcp_config_at(&folder, &entry, 100, None).unwrap_err();
         assert_eq!(detail(&error, "reason"), Some("is_directory"));
+    }
+
+    #[test]
+    fn custom_server_key_creates_merges_and_overwrites_only_its_entry() {
+        let dir = TempDir::new("mcp-custom-key");
+        let config = dir.path().join("settings.json");
+        let entry = json!({
+            "command": "/opt/shiori/bin/shiori-mcp",
+            "args": ["--workspace", "ws-alpha"],
+            "env": {"SHIORI_HUB_DIR": "/state/hub"}
+        });
+
+        let created = preview_mcp_config_at(&config, &entry, Some("  shiori-ws-alpha  ")).unwrap();
+        assert!(created.changed && created.created);
+        let parsed: Value = serde_json::from_str(&created.merged_text).unwrap();
+        assert_eq!(parsed["mcpServers"].as_object().unwrap().len(), 1);
+        assert_eq!(parsed["mcpServers"]["shiori-ws-alpha"], entry);
+        assert!(parsed["mcpServers"].get("shiori").is_none());
+
+        let installed =
+            install_mcp_config_at(&config, &entry, 10, Some("shiori-ws-alpha")).unwrap();
+        assert!(installed.created && installed.written);
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["shiori-ws-alpha"], entry);
+
+        // Existing unrelated servers and the legacy default key stay intact.
+        let existing = json!({
+            "theme": "dark",
+            "mcpServers": {
+                "other": {"command": "/bin/other"},
+                "shiori": {"command": "/old/shiori"},
+                "shiori-ws-alpha": {"command": "/old/workspace", "args": []}
+            }
+        });
+        fs::write(&config, serde_json::to_string_pretty(&existing).unwrap()).unwrap();
+        let merged_entry =
+            json!({"command": "/new/shiori-mcp", "args": ["--workspace", "ws-alpha"]});
+        let preview =
+            preview_mcp_config_at(&config, &merged_entry, Some("shiori-ws-alpha")).unwrap();
+        assert!(preview.changed);
+        let parsed: Value = serde_json::from_str(&preview.merged_text).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["mcpServers"]["other"]["command"], "/bin/other");
+        assert_eq!(parsed["mcpServers"]["shiori"]["command"], "/old/shiori");
+        assert_eq!(parsed["mcpServers"]["shiori-ws-alpha"], merged_entry);
+
+        let installed =
+            install_mcp_config_at(&config, &merged_entry, 20, Some("shiori-ws-alpha")).unwrap();
+        assert!(installed.changed && installed.written);
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["other"]["command"], "/bin/other");
+        assert_eq!(parsed["mcpServers"]["shiori"]["command"], "/old/shiori");
+        assert_eq!(parsed["mcpServers"]["shiori-ws-alpha"], merged_entry);
+
+        let noop =
+            install_mcp_config_at(&config, &merged_entry, 21, Some("shiori-ws-alpha")).unwrap();
+        assert!(!noop.changed && !noop.written && noop.backup_path.is_none());
+    }
+
+    #[test]
+    fn server_key_defaults_to_shiori_when_missing_or_blank() {
+        let dir = TempDir::new("mcp-default-key");
+        let entry = json!({"command": "/opt/shiori/bin/shiori-mcp", "args": []});
+        for (index, key) in [None, Some(""), Some("   ")].into_iter().enumerate() {
+            let config = dir.path().join(format!("settings-{index}.json"));
+            let preview = preview_mcp_config_at(&config, &entry, key).unwrap();
+            let parsed: Value = serde_json::from_str(&preview.merged_text).unwrap();
+            assert_eq!(parsed["mcpServers"]["shiori"], entry);
+            assert_eq!(parsed["mcpServers"].as_object().unwrap().len(), 1);
+            let installed = install_mcp_config_at(&config, &entry, 1, key).unwrap();
+            assert!(installed.created);
+            let parsed: Value =
+                serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+            assert_eq!(parsed["mcpServers"]["shiori"], entry);
+        }
+    }
+
+    #[test]
+    fn invalid_server_keys_are_rejected_without_writing() {
+        let dir = TempDir::new("mcp-invalid-key");
+        let config = dir.path().join("settings.json");
+        let entry = json!({"command": "/opt/shiori/bin/shiori-mcp"});
+        let too_long = "k".repeat(MAX_SERVER_KEY_CHARS + 1);
+        for bad in ["bad\nkey", "bad\tkey", too_long.as_str()] {
+            let preview_error = preview_mcp_config_at(&config, &entry, Some(bad)).unwrap_err();
+            assert_eq!(preview_error.code, shiori_api::ErrorCode::InvalidRequest);
+            assert_eq!(detail(&preview_error, "field"), Some("server_key"));
+            assert_eq!(detail(&preview_error, "reason"), Some("invalid_value"));
+            let install_error = install_mcp_config_at(&config, &entry, 1, Some(bad)).unwrap_err();
+            assert_eq!(install_error.code, shiori_api::ErrorCode::InvalidRequest);
+            assert_eq!(detail(&install_error, "field"), Some("server_key"));
+            assert_eq!(detail(&install_error, "reason"), Some("invalid_value"));
+            assert!(!config.exists());
+        }
+        let max_key = "k".repeat(MAX_SERVER_KEY_CHARS);
+        let preview = preview_mcp_config_at(&config, &entry, Some(&max_key)).unwrap();
+        let parsed: Value = serde_json::from_str(&preview.merged_text).unwrap();
+        assert_eq!(parsed["mcpServers"][max_key.as_str()], entry);
     }
 }

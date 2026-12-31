@@ -8,12 +8,16 @@ import {
   buildMcpHttpServerEntry,
   buildMcpInstallCommand,
   buildMcpServerEntry,
+  buildWorkspaceMcpConfigDocument,
+  buildWorkspaceMcpServerEntry,
   findMcpClientPreset,
+  mcpServerKeyForProfile,
   maskTokenInConfig,
   mergeMcpConfigJson,
   needsExplicitRuntimeDir,
   suggestAgentName,
   suggestPrincipalId,
+  workspaceServerKey,
 } from "./mcpConfig.ts";
 
 const input = {
@@ -196,4 +200,106 @@ test("merge rejects invalid JSON and non-object roots", () => {
   assert.match(arrayRoot.error ?? "", /根节点/);
   const badServers = mergeMcpConfigJson('{"mcpServers":[]}', "shiori", entry);
   assert.match(badServers.error ?? "", /mcpServers/);
+});
+
+
+test("workspace stdio entries carry workspace and hub dir but no library, runtime or token", () => {
+  const entry = buildWorkspaceMcpServerEntry({
+    mcpBin: "/opt/shiori/bin/shiori-mcp",
+    workspaceId: "ws-main",
+    hubDir: "/home/user/.local/state/shiori-hub",
+    principalId: "agent-helper",
+    displayName: "素材助手",
+    clientName: "dsh",
+  });
+  assert.deepEqual(entry, {
+    command: "/opt/shiori/bin/shiori-mcp",
+    args: [],
+    env: {
+      SHIORI_WORKSPACE: "ws-main",
+      SHIORI_HUB_DIR: "/home/user/.local/state/shiori-hub",
+      SHIORI_PRINCIPAL_ID: "agent-helper",
+      SHIORI_PRINCIPAL_DISPLAY_NAME: "素材助手",
+      SHIORI_CLIENT_NAME: "dsh",
+      SHIORI_ADAPTER: "mcp",
+    },
+  });
+  for (const forbidden of ["SHIORI_LIBRARY_DIR", "SHIORI_RUNTIME_DIR", "SHIORI_SESSION_TOKEN"]) {
+    assert.equal(forbidden in entry.env, false, forbidden);
+  }
+  const minimal = buildWorkspaceMcpServerEntry({
+    mcpBin: "shiori-mcp",
+    workspaceId: " ws-min ",
+    principalId: "agent-a",
+  });
+  assert.deepEqual(Object.keys(minimal.env), ["SHIORI_WORKSPACE", "SHIORI_PRINCIPAL_ID", "SHIORI_ADAPTER"]);
+  assert.equal(minimal.env.SHIORI_WORKSPACE, "ws-min");
+});
+
+test("workspace server keys are unique per workspace/agent and never overwrite shiori", () => {
+  const keyA = workspaceServerKey("ws-main", "agent-helper");
+  const keyB = workspaceServerKey("ws-other", "agent-helper");
+  const keyC = workspaceServerKey("ws-main", "agent-other");
+  assert.equal(keyA, workspaceServerKey("ws-main", "agent-helper"));
+  assert.notEqual(keyA, "shiori");
+  assert.notEqual(keyA, keyB);
+  assert.notEqual(keyA, keyC);
+  assert.notEqual(keyB, keyC);
+  assert.match(keyA, /^[a-z0-9-]+$/);
+  assert.equal(workspaceServerKey(" 素材 工作区 ", "助手"), "shiori-workspace");
+  assert.equal(workspaceServerKey("ws-main", "助手"), "shiori-ws-main");
+  assert.equal(mcpServerKeyForProfile(null, "agent-helper"), "shiori");
+  assert.equal(mcpServerKeyForProfile(undefined, "agent-helper", "local"), "local");
+  assert.equal(mcpServerKeyForProfile("ws-main", "agent-helper"), keyA);
+
+  const doc = buildWorkspaceMcpConfigDocument({
+    mcpBin: "shiori-mcp",
+    workspaceId: "ws-main",
+    hubDir: "/hub",
+    principalId: "agent-helper",
+  });
+  assert.equal(doc.serverKey, keyA);
+  assert.deepEqual(Object.keys(doc.document.mcpServers), [keyA]);
+  assert.equal(doc.jsonText.includes("SHIORI_LIBRARY_DIR"), false);
+  assert.equal(doc.jsonText.includes("TOKEN"), false);
+
+  const merged = mergeMcpConfigJson(
+    JSON.stringify({ mcpServers: { shiori: { command: "/bin/legacy", args: [], env: {} } } }),
+    doc.serverKey,
+    doc.document.mcpServers[doc.serverKey],
+  );
+  const parsed = JSON.parse(merged.text) as { mcpServers: Record<string, unknown> };
+  assert.ok(parsed.mcpServers.shiori, "legacy shiori entry remains intact");
+  assert.ok(parsed.mcpServers[doc.serverKey], "workspace entry is added under its own key");
+});
+
+
+test("workspace server key stays aligned between config document and install payload", () => {
+  const input = {
+    mcpBin: "/opt/shiori/bin/shiori-mcp",
+    workspaceId: "ws-main",
+    hubDir: "/home/user/.local/state/shiori-hub",
+    principalId: "agent-helper",
+  };
+  const doc = buildWorkspaceMcpConfigDocument(input);
+  assert.equal(doc.serverKey, workspaceServerKey("ws-main", "agent-helper"));
+  assert.equal(mcpServerKeyForProfile("ws-main", "agent-helper"), doc.serverKey);
+  const entry = doc.document.mcpServers[doc.serverKey];
+  const merged = mergeMcpConfigJson(
+    JSON.stringify({
+      mcpServers: {
+        shiori: buildMcpServerEntry({
+          mcpBin: "/opt/shiori/bin/shiori-mcp",
+          libraryDir: "/libs/legacy",
+          principalId: "agent-helper",
+        }),
+      },
+    }),
+    doc.serverKey,
+    entry,
+  );
+  const parsed = JSON.parse(merged.text) as { mcpServers: Record<string, { env?: Record<string, string> }> };
+  assert.equal(parsed.mcpServers.shiori.env?.SHIORI_LIBRARY_DIR, "/libs/legacy");
+  assert.equal(parsed.mcpServers[doc.serverKey].env?.SHIORI_WORKSPACE, "ws-main");
+  assert.equal(parsed.mcpServers[doc.serverKey].env?.SHIORI_HUB_DIR, "/home/user/.local/state/shiori-hub");
 });

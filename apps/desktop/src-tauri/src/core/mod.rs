@@ -7,6 +7,7 @@
 
 pub(crate) mod errors;
 pub(crate) mod paths;
+pub(crate) mod supervisor;
 
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -31,11 +32,11 @@ use self::paths::{
 use crate::{StartResult, StopResult, read_copy, write_lock};
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 // Endpoints vanish just before the daemon drops the library lock; give the
 // exiting process time to release it before a replacement opens the library.
-const LOCK_RELEASE_DELAY: Duration = Duration::from_millis(150);
-const LOCK_RELEASE_RETRY_DELAY: Duration = Duration::from_millis(300);
+pub(crate) const LOCK_RELEASE_DELAY: Duration = Duration::from_millis(150);
+pub(crate) const LOCK_RELEASE_RETRY_DELAY: Duration = Duration::from_millis(300);
 const LOG_TAIL_BYTES: u64 = 2048;
 
 pub(crate) fn call_core(
@@ -98,6 +99,7 @@ fn is_disconnected_io(error: &io::Error) -> bool {
             | ErrorKind::UnexpectedEof
     )
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn start_core_blocking(
     library_dir: &str,
     runtime_dir: Option<&str>,
@@ -111,6 +113,58 @@ pub(crate) fn start_core_blocking(
     }
     launch_core(&library, &runtime, runtime_state)
 }
+/// Stop the Core serving `runtime` (or report it already stopped). Never kills
+/// the process directly; Core shuts down through its admin channel.
+pub(crate) fn stop_core_at(runtime: &Path) -> Result<StopResult, ApiError> {
+    if probe_optional(runtime)?.is_none() {
+        return Ok(StopResult {
+            runtime_dir: runtime.display().to_string(),
+            stopped: true,
+            already_stopped: true,
+        });
+    }
+    shutdown_core_at(runtime)?;
+    wait_endpoints_gone(runtime, SHUTDOWN_TIMEOUT)?;
+    Ok(StopResult {
+        runtime_dir: runtime.display().to_string(),
+        stopped: true,
+        already_stopped: false,
+    })
+}
+/// Launch a Core at an explicit runtime using an optional binary override.
+pub(crate) fn launch_core_at(
+    library: &Path,
+    runtime: &Path,
+    binary: Option<&Path>,
+) -> Result<StartResult, ApiError> {
+    let log_path = runtime.join("core.log");
+    let resolved;
+    let binary = match binary {
+        Some(binary) => binary,
+        None => {
+            resolved = find_core_binary()
+                .map_err(|error| with_start_details(error, library, runtime, &log_path))?;
+            &resolved
+        }
+    };
+    let mut child = spawn_core_process(binary, library, runtime, &log_path)
+        .map_err(|error| with_start_details(error, library, runtime, &log_path))?;
+    let mut info = wait_core_ready(&mut child, library, runtime, &log_path, START_TIMEOUT)
+        .map_err(|error| with_start_details(error, library, runtime, &log_path))?;
+    spawn_reaper(child);
+    if info.runtime_dir.is_empty() {
+        info.runtime_dir = runtime.display().to_string();
+    }
+    if info.library_path.is_empty() {
+        info.library_path = library.display().to_string();
+    }
+    Ok(StartResult {
+        library_dir: info.library_path.clone(),
+        runtime_dir: info.runtime_dir.clone(),
+        server: info,
+    })
+}
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn stop_core_blocking(
     runtime_state: &RwLock<Option<PathBuf>>,
 ) -> Result<StopResult, ApiError> {
@@ -121,23 +175,11 @@ pub(crate) fn stop_core_blocking(
         )
         .with_detail("reason", "not_connected"));
     };
-    if probe_optional(&runtime_dir)?.is_none() {
-        *write_lock(runtime_state) = None;
-        return Ok(StopResult {
-            runtime_dir: runtime_dir.display().to_string(),
-            stopped: true,
-            already_stopped: true,
-        });
-    }
-    shutdown_core_at(&runtime_dir)?;
-    wait_endpoints_gone(&runtime_dir, SHUTDOWN_TIMEOUT)?;
+    let result = stop_core_at(&runtime_dir)?;
     *write_lock(runtime_state) = None;
-    Ok(StopResult {
-        runtime_dir: runtime_dir.display().to_string(),
-        stopped: true,
-        already_stopped: false,
-    })
+    Ok(result)
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn restart_core_blocking(
     library_dir: Option<&str>,
     runtime_dir: Option<&str>,
@@ -145,6 +187,7 @@ pub(crate) fn restart_core_blocking(
 ) -> Result<StartResult, ApiError> {
     restart_core_with_binary(library_dir, runtime_dir, runtime_state, None)
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn restart_core_with_binary(
     library_dir: Option<&str>,
     runtime_dir: Option<&str>,
@@ -257,40 +300,26 @@ pub(crate) fn restart_core_with_binary(
         attach_restart_details(error, stopped, &library_path, &target_runtime, &log_path)
     })
 }
+#[cfg_attr(not(test), allow(dead_code))]
 fn launch_core(
     library: &Path,
     runtime: &Path,
     runtime_state: &RwLock<Option<PathBuf>>,
 ) -> Result<StartResult, ApiError> {
-    let log_path = runtime.join("core.log");
-    let binary = find_core_binary()
-        .map_err(|error| with_start_details(error, library, runtime, &log_path))?;
-    launch_core_with_binary(library, runtime, runtime_state, &binary)
+    let result = launch_core_at(library, runtime, None)?;
+    *write_lock(runtime_state) = Some(PathBuf::from(&result.runtime_dir));
+    Ok(result)
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn launch_core_with_binary(
     library: &Path,
     runtime: &Path,
     runtime_state: &RwLock<Option<PathBuf>>,
     binary: &Path,
 ) -> Result<StartResult, ApiError> {
-    let log_path = runtime.join("core.log");
-    let mut child = spawn_core_process(binary, library, runtime, &log_path)
-        .map_err(|error| with_start_details(error, library, runtime, &log_path))?;
-    let mut info = wait_core_ready(&mut child, library, runtime, &log_path, START_TIMEOUT)
-        .map_err(|error| with_start_details(error, library, runtime, &log_path))?;
-    spawn_reaper(child);
-    if info.runtime_dir.is_empty() {
-        info.runtime_dir = runtime.display().to_string();
-    }
-    if info.library_path.is_empty() {
-        info.library_path = library.display().to_string();
-    }
-    *write_lock(runtime_state) = Some(PathBuf::from(&info.runtime_dir));
-    Ok(StartResult {
-        library_dir: info.library_path.clone(),
-        runtime_dir: info.runtime_dir.clone(),
-        server: info,
-    })
+    let result = launch_core_at(library, runtime, Some(binary))?;
+    *write_lock(runtime_state) = Some(PathBuf::from(&result.runtime_dir));
+    Ok(result)
 }
 fn spawn_reaper(mut child: Child) {
     // Reap the process when it eventually exits; failure to spawn the reaper
@@ -594,7 +623,7 @@ fn exit_status_error(
         .with_detail("log_path", log_path.display().to_string())
         .with_detail("log_tail", tail)
 }
-fn shutdown_core_at(runtime_dir: &Path) -> Result<(), ApiError> {
+pub(crate) fn shutdown_core_at(runtime_dir: &Path) -> Result<(), ApiError> {
     let mut client = match ApiClient::connect_admin(runtime_dir) {
         Ok(client) => client,
         Err(ClientError::Api(api)) => return Err(api),
@@ -608,7 +637,7 @@ fn shutdown_core_at(runtime_dir: &Path) -> Result<(), ApiError> {
         Err(other) => Err(transport_error(other)),
     }
 }
-fn wait_endpoints_gone(runtime_dir: &Path, timeout: Duration) -> Result<(), ApiError> {
+pub(crate) fn wait_endpoints_gone(runtime_dir: &Path, timeout: Duration) -> Result<(), ApiError> {
     let deadline = Instant::now() + timeout;
     while endpoints_present(runtime_dir) {
         if Instant::now() >= deadline {

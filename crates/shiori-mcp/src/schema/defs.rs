@@ -7,8 +7,9 @@ use shiori_api::CapabilityTier;
 
 use super::ToolDef;
 use super::fragments::{
-    candidate_ref_schema, model_preview_selector_schema, placement_schema, rights_fields_schema,
-    search_filters_schema, search_preview_schema, timed_preview_schema, timed_sampling_spec_schema,
+    candidate_ref_schema, libraries_selector_schema, library_selector_schema,
+    model_preview_selector_schema, placement_schema, rights_fields_schema, search_filters_schema,
+    search_preview_schema, timed_preview_schema, timed_sampling_spec_schema,
 };
 
 pub fn tool_defs() -> Vec<ToolDef> {
@@ -21,6 +22,8 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "library": library_selector_schema(),
+                    "libraries": libraries_selector_schema(),
                     "query": {
                         "type": "string",
                         "description": "Free-text query (titles, tags, aliases, OCR/content text, filenames). Omit with filters.missing_fields to page assets whose metadata is missing."
@@ -53,6 +56,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "library": library_selector_schema(),
                     "items": {
                         "type": "array",
                         "minItems": 1,
@@ -91,6 +95,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "library": library_selector_schema(),
                     "asset_id": { "type": "string", "description": "Asset UUID; required in asset, timed and model modes, forbidden in candidate mode." },
                     "version_id": { "type": "string", "description": "Optional explicit version UUID; defaults to the current version." },
                     "kind": {
@@ -138,6 +143,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "library": library_selector_schema(),
                     "asset_id": { "type": "string", "description": "Asset UUID." },
                     "version_id": { "type": "string", "description": "Optional explicit version UUID; defaults to the current version." },
                     "file_role": {
@@ -160,6 +166,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "library": library_selector_schema(),
                     "filters": search_filters_schema(),
                     "fields": {
                         "type": "array",
@@ -189,6 +196,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "library": library_selector_schema(),
                     "job_id": { "type": "string", "description": "Job UUID returned by asynchronous commands (import commit, export, media index, analysis, save_as)." }
                 },
                 "required": ["job_id"]
@@ -607,6 +615,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "library": library_selector_schema(),
                     "target_dir": {
                         "type": "string",
                         "minLength": 1,
@@ -688,6 +697,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "library": library_selector_schema(),
                     "reference": {
                         "type": "object",
                         "additionalProperties": false,
@@ -740,6 +750,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "library": library_selector_schema(),
                     "action": {
                         "type": "string",
                         "enum": ["create", "get", "update", "delete", "list", "preview"],
@@ -781,6 +792,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "library": library_selector_schema(),
                     "job_id": { "type": "string", "description": "Job UUID to cancel or inspect." },
                     "reason": { "type": "string", "description": "Optional human-readable cancellation reason (max 512 chars)." }
                 },
@@ -805,6 +817,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "library": library_selector_schema(),
                     "asset_id": { "type": "string", "description": "Asset UUID." },
                     "fields": rights_fields_schema(),
                     "include_history": { "type": "boolean", "description": "Include revision history filtered to currently readable fields." }
@@ -820,6 +833,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "library": library_selector_schema(),
                     "action": {
                         "type": "string",
                         "enum": ["formats", "inspect", "units", "read_unit", "preview", "audition"],

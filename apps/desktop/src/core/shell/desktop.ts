@@ -118,6 +118,8 @@ function normalizeDesktopInfo(value: unknown): DesktopInfo {
   if (homeDir) info.home_dir = homeDir;
   const dshConfigPath = text(raw.dsh_config_path) ?? text(raw.dshConfigPath);
   if (dshConfigPath) info.dsh_config_path = dshConfigPath;
+  const hubDir = text(raw.hub_dir) ?? text(raw.hubDir);
+  if (hubDir) info.hub_dir = hubDir;
   const configPaths = asRecord(raw.config_paths ?? raw.configPaths);
   if (configPaths) {
     const paths: Record<string, string> = {};
@@ -239,6 +241,7 @@ export function libraryCreate(path: string): Promise<CoreStartResult> {
 export interface ImportUploadPrepareOptions {
   paths: string[];
   targetPlacement?: Placement;
+  libraryId?: string | null;
 }
 
 export async function importUploadPrepare(options: ImportUploadPrepareOptions): Promise<ImportUploadResult> {
@@ -248,25 +251,34 @@ export async function importUploadPrepare(options: ImportUploadPrepareOptions): 
   return desktopInvoke<ImportUploadResult>("import_upload_prepare", {
     paths: options.paths,
     targetPlacement: options.targetPlacement ?? null,
+    libraryId: options.libraryId?.trim() || null,
   });
 }
 
-export async function importUploadAbort(): Promise<void> {
+export async function importUploadAbort(libraryId?: string | null): Promise<void> {
   if (!isDesktopAvailable()) return;
-  await desktopInvoke<unknown>("import_upload_abort");
+  await desktopInvoke<unknown>("import_upload_abort", { libraryId: libraryId?.trim() || null });
 }
 
-export async function importUploadCancel(uploadId: string): Promise<void> {
+export async function importUploadCancel(
+  uploadId: string,
+  libraryId?: string | null,
+): Promise<void> {
   if (!isDesktopAvailable()) {
     throw desktopUnavailableError("当前环境不能取消本地导入上传；请使用桌面应用。");
   }
-  await desktopInvoke<unknown>("import_upload_cancel", { uploadId });
+  await desktopInvoke<unknown>("import_upload_cancel", {
+    uploadId,
+    libraryId: libraryId?.trim() || null,
+  });
 }
 
 export interface ImportUploadProgress {
   doneBytes: number;
   totalBytes: number;
   stage: string;
+  /** Present for multi-library uploads; legacy single-Core events omit it. */
+  libraryId?: string;
 }
 
 /** Subscribe to upload progress events; returns a no-op unlisten outside Tauri. */
@@ -282,10 +294,12 @@ export async function subscribeImportUploadProgress(
       const doneBytes = Number(payload.doneBytes ?? payload.done_bytes ?? 0);
       const totalBytes = Number(payload.totalBytes ?? payload.total_bytes ?? 0);
       const stage = typeof payload.stage === "string" ? payload.stage : "";
+      const libraryId = text(payload.library_id ?? payload.libraryId);
       handler({
         doneBytes: Number.isFinite(doneBytes) ? doneBytes : 0,
         totalBytes: Number.isFinite(totalBytes) ? totalBytes : 0,
         stage,
+        ...(libraryId ? { libraryId } : {}),
       });
     });
   } catch {
@@ -298,6 +312,23 @@ export async function subscribeImportUploadProgress(
 export interface McpConfigInstallInput {
   configPath: string;
   entry: McpServerConfigEntry;
+  /** mcpServers key to merge; defaults to the legacy `shiori` entry. */
+  serverKey?: string;
+}
+
+export interface McpConfigInvokePayload {
+  configPath: string;
+  entry: McpServerConfigEntry;
+  serverKey: string;
+}
+
+/** Builds the Tauri command payload shared by preview and install. */
+export function buildMcpConfigPayload(input: McpConfigInstallInput): McpConfigInvokePayload {
+  return {
+    configPath: input.configPath.trim(),
+    entry: input.entry,
+    serverKey: input.serverKey?.trim() || "shiori",
+  };
 }
 
 function normalizeInstallResult(value: unknown, fallbackPath: string): McpConfigInstallResult {
@@ -317,20 +348,17 @@ export async function mcpConfigPreview(input: McpConfigInstallInput): Promise<Mc
   if (!isDesktopAvailable()) {
     throw desktopUnavailableError("当前环境不能预览本地 MCP 配置；请使用桌面应用。");
   }
-  const configPath = input.configPath.trim();
-  if (!configPath) {
+  const payload = buildMcpConfigPayload(input);
+  if (!payload.configPath) {
     throw makeError("invalid_request", "请填写 MCP 配置文件路径。", {
       field: "configPath",
       reason: "missing_field",
     });
   }
-  const raw = await desktopInvoke<unknown>("mcp_config_preview", {
-    configPath,
-    entry: input.entry,
-  });
+  const raw = await desktopInvoke<unknown>("mcp_config_preview", { ...payload });
   const record = asRecord(raw) ?? {};
   return {
-    config_path: text(record.config_path) ?? configPath,
+    config_path: text(record.config_path) ?? payload.configPath,
     merged_text: typeof record.merged_text === "string" ? record.merged_text : "",
     changed: record.changed === true,
     created: record.created === true,
@@ -341,33 +369,36 @@ export async function mcpConfigInstall(input: McpConfigInstallInput): Promise<Mc
   if (!isDesktopAvailable()) {
     throw desktopUnavailableError("当前环境不能写入本地 MCP 配置；请使用桌面应用。");
   }
-  const configPath = input.configPath.trim();
-  if (!configPath) {
+  const payload = buildMcpConfigPayload(input);
+  if (!payload.configPath) {
     throw makeError("invalid_request", "请填写 MCP 配置文件路径。", {
       field: "configPath",
       reason: "missing_field",
     });
   }
-  const raw = await desktopInvoke<unknown>("mcp_config_install", {
-    configPath,
-    entry: input.entry,
-  });
-  return normalizeInstallResult(raw, configPath);
+  const raw = await desktopInvoke<unknown>("mcp_config_install", { ...payload });
+  return normalizeInstallResult(raw, payload.configPath);
 }
 
-// --- desktop-managed loopback HTTP MCP endpoint ------------------------------
+// --- desktop-managed loopback HTTP MCP endpoints ----------------------------
 
-function normalizeMcpHttpEndpoint(value: unknown): McpHttpEndpoint | null {
+function normalizeMcpHttpEndpoint(
+  value: unknown,
+  requireToken = true,
+): McpHttpEndpoint | null {
   const raw = asRecord(value);
   if (!raw) return null;
   const principalId = text(raw.principal_id) ?? text(raw.principalId);
   const url = text(raw.url);
   const listen = text(raw.listen);
-  const token = text(raw.token);
-  if (!principalId || !url || !listen || !token) return null;
+  const token = typeof raw.token === "string" ? raw.token.trim() : "";
+  if (!principalId || !url || !listen) return null;
+  if (requireToken && !token) return null;
   const pidValue = Number(raw.pid ?? 0);
+  const workspaceId = text(raw.workspace_id) ?? text(raw.workspaceId);
   return {
     running: raw.running !== false,
+    ...(workspaceId ? { workspace_id: workspaceId } : {}),
     principal_id: principalId,
     listen,
     url,
@@ -380,6 +411,7 @@ export interface McpHttpStartOptions {
   principalId: string;
   displayName?: string;
   clientName?: string;
+  workspaceId?: string | null;
 }
 
 export async function mcpHttpStart(options: McpHttpStartOptions): Promise<McpHttpEndpoint> {
@@ -390,6 +422,7 @@ export async function mcpHttpStart(options: McpHttpStartOptions): Promise<McpHtt
     principalId: options.principalId,
     displayName: options.displayName ?? null,
     clientName: options.clientName ?? null,
+    workspaceId: options.workspaceId?.trim() || null,
   });
   const endpoint = normalizeMcpHttpEndpoint(raw);
   if (!endpoint) {
@@ -400,18 +433,47 @@ export async function mcpHttpStart(options: McpHttpStartOptions): Promise<McpHtt
   return endpoint;
 }
 
-export async function mcpHttpStatus(principalId: string): Promise<McpHttpEndpoint | null> {
+export async function mcpHttpStatus(
+  principalId: string,
+  workspaceId?: string | null,
+): Promise<McpHttpEndpoint | null> {
   if (!isDesktopAvailable() || !principalId.trim()) return null;
-  const raw = await desktopInvoke<unknown>("mcp_http_status", { principalId: principalId.trim() });
+  const raw = await desktopInvoke<unknown>("mcp_http_status", {
+    principalId: principalId.trim(),
+    workspaceId: workspaceId?.trim() || null,
+  });
   return normalizeMcpHttpEndpoint(raw);
 }
 
-export async function mcpHttpStop(principalId: string): Promise<void> {
+export async function mcpHttpStop(
+  principalId: string,
+  workspaceId?: string | null,
+): Promise<void> {
   if (!isDesktopAvailable() || !principalId.trim()) return;
-  await desktopInvoke<unknown>("mcp_http_stop", { principalId: principalId.trim() });
+  await desktopInvoke<unknown>("mcp_http_stop", {
+    principalId: principalId.trim(),
+    workspaceId: workspaceId?.trim() || null,
+  });
 }
 
-export async function mcpHttpStopAll(): Promise<void> {
-  if (!isDesktopAvailable()) return;
-  await desktopInvoke<unknown>("mcp_http_stop_all");
+export async function mcpHttpStopPrincipal(principalId: string): Promise<void> {
+  if (!isDesktopAvailable() || !principalId.trim()) return;
+  await desktopInvoke<unknown>("mcp_http_stop_principal", { principalId: principalId.trim() });
+}
+
+export async function mcpHttpStopWorkspace(workspaceId: string): Promise<void> {
+  if (!isDesktopAvailable() || !workspaceId.trim()) return;
+  await desktopInvoke<unknown>("mcp_http_stop_workspace", { workspaceId: workspaceId.trim() });
+}
+
+export async function mcpHttpList(): Promise<McpHttpEndpoint[]> {
+  if (!isDesktopAvailable()) return [];
+  const raw = await desktopInvoke<unknown>("mcp_http_list");
+  if (!Array.isArray(raw)) return [];
+  const endpoints: McpHttpEndpoint[] = [];
+  for (const item of raw) {
+    const endpoint = normalizeMcpHttpEndpoint(item, false);
+    if (endpoint) endpoints.push(endpoint);
+  }
+  return endpoints;
 }

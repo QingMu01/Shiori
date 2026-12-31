@@ -288,3 +288,75 @@ export function mergeMcpConfigJson(
     created: false,
   };
 }
+
+// --- workspace mode (0.4.0) --------------------------------------------------
+
+export interface McpWorkspaceEntryInput {
+  mcpBin: string;
+  workspaceId: string;
+  /** Hub state directory; omitted when the platform default should be used. */
+  hubDir?: string;
+  principalId: string;
+  displayName?: string;
+  clientName?: string;
+}
+
+/**
+ * Workspace-mode stdio entry. It never carries SHIORI_LIBRARY_DIR,
+ * SHIORI_RUNTIME_DIR or a session token: the adapter resolves workspace member
+ * libraries from Hub state and opens read-only sessions per library on demand.
+ */
+export function buildWorkspaceMcpServerEntry(input: McpWorkspaceEntryInput): McpServerEntry {
+  const env: Record<string, string> = {
+    SHIORI_WORKSPACE: input.workspaceId.trim(),
+  };
+  const hubDir = input.hubDir?.trim();
+  if (hubDir) env.SHIORI_HUB_DIR = hubDir;
+  env.SHIORI_PRINCIPAL_ID = input.principalId.trim();
+  const displayName = input.displayName?.trim();
+  if (displayName) env.SHIORI_PRINCIPAL_DISPLAY_NAME = displayName;
+  const clientName = input.clientName?.trim();
+  if (clientName) env.SHIORI_CLIENT_NAME = clientName;
+  env.SHIORI_ADAPTER = "mcp";
+  return {
+    command: input.mcpBin.trim(),
+    args: [],
+    env,
+  };
+}
+
+/**
+ * Deterministic mcpServers key for a workspace agent. Including both the
+ * workspace and principal keeps multiple workspaces/agents from overwriting
+ * each other or the legacy `shiori` entry.
+ */
+export function workspaceServerKey(workspaceId: string, principalId?: string): string {
+  const workspace = slugify(workspaceId ?? "") || "workspace";
+  const principal = slugify(principalId ?? "");
+  const base = principal ? `shiori-${workspace}-${principal}` : `shiori-${workspace}`;
+  return base.slice(0, 64).replace(/-+$/g, "") || "shiori-workspace";
+}
+
+export function mcpServerKeyForProfile(
+  workspaceId: string | null | undefined,
+  principalId?: string,
+  fallback = "shiori",
+): string {
+  const workspace = (workspaceId ?? "").trim();
+  if (!workspace) return fallback.trim() || "shiori";
+  return workspaceServerKey(workspace, principalId);
+}
+
+export function buildWorkspaceMcpConfigDocument(
+  input: McpWorkspaceEntryInput,
+  serverKey?: string,
+): { serverKey: string; document: McpConfigDocument; jsonText: string } {
+  const key = (serverKey?.trim() || workspaceServerKey(input.workspaceId, input.principalId));
+  const entry = buildWorkspaceMcpServerEntry(input);
+  const document: McpConfigDocument = { mcpServers: { [key]: entry } };
+  return {
+    serverKey: key,
+    document,
+    jsonText: `${JSON.stringify(document, null, 2)}\n`,
+  };
+}

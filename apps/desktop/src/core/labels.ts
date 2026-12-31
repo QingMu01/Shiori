@@ -90,6 +90,7 @@ export const AGENT_GROUP_STATUS_LABELS: LabelMap = {
 };
 
 export const SETTINGS_SECTION_LABELS: LabelMap = {
+  workspace: "工作区与库",
   ai: "AI 与分析",
   delivery: "导出与交付",
   backup: "数据与备份",

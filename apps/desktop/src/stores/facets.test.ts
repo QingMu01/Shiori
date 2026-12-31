@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { api } from "../core/api.ts";
 import type { FacetsListResult } from "../core/types/index.ts";
 import { events } from "./events.ts";
-import { facets, loadFacets, resetFacets } from "./facets.ts";
+import { activateFacetsLibrary, facets, loadFacets, resetFacets } from "./facets.ts";
 
 function result(...names: string[]): FacetsListResult {
   return {
@@ -93,6 +93,53 @@ test("a newer event generation is not swallowed by a slow in-flight request", as
     // A later call for the same generation is a cache hit.
     await loadFacets();
     assert.equal(calls, 2);
+  } finally {
+    resetFacets();
+    api.facetsList = original;
+  }
+});
+
+
+test("facets cache is namespaced per library and reset only clears the target library", async () => {
+  const original = api.facetsList;
+  const calls: Array<{ libraryId: string | undefined; fields: string[] | undefined }> = [];
+  api.facetsList = async (params: Record<string, unknown> = {}, libraryId?: string) => {
+    const fields = (params.fields as string[] | undefined) ?? [];
+    calls.push({ libraryId, fields });
+    return result(...fields);
+  };
+  try {
+    resetFacets();
+    events.assets = 50;
+    events.collections = 5;
+    activateFacetsLibrary("lib-a");
+    await loadFacets();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].libraryId, "lib-a");
+    assert.equal(facets.fields?.length, 3);
+
+    activateFacetsLibrary("lib-b");
+    assert.equal(facets.fields, null, "switching to an uncached library does not show another library's facets");
+    await loadFacets();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].libraryId, "lib-b");
+
+    // Both libraries cache their own response.
+    activateFacetsLibrary("lib-a");
+    await loadFacets();
+    activateFacetsLibrary("lib-b");
+    await loadFacets();
+    assert.equal(calls.length, 2);
+
+    // Resetting lib-a keeps lib-b cached.
+    resetFacets("lib-a");
+    activateFacetsLibrary("lib-b");
+    await loadFacets();
+    assert.equal(calls.length, 2);
+    activateFacetsLibrary("lib-a");
+    await loadFacets();
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].libraryId, "lib-a");
   } finally {
     resetFacets();
     api.facetsList = original;

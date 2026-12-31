@@ -16,7 +16,8 @@ use super::text::{
     timed_tools_text, timed_track_kind_str,
 };
 use super::{ToolOutput, text_block};
-use crate::core_client::{CoreConfig, CoreError, parse_result};
+use crate::context::CallContext;
+use crate::core_client::{CoreError, parse_result};
 
 fn timed_track_text(track: &TimedTrackView) -> String {
     let mut text = format!(
@@ -634,7 +635,7 @@ fn action_params(arguments: &Value, keys: &[&str]) -> Value {
 }
 
 pub(super) fn inspect_content(
-    config: &CoreConfig,
+    ctx: &CallContext,
     arguments: &Value,
 ) -> Result<ToolOutput, CoreError> {
     let action = arguments
@@ -643,7 +644,7 @@ pub(super) fn inspect_content(
         .unwrap_or("");
     match action {
         "formats" => {
-            let raw = config.call_value("content.formats", json!({}))?;
+            let raw = ctx.call_value("content.formats", json!({}))?;
             let result: ContentFormatsResult = parse_result(raw.clone())?;
             Ok(ToolOutput {
                 content: vec![text_block(format_content_formats_text(&result))],
@@ -661,7 +662,7 @@ pub(super) fn inspect_content(
                     "units_cursor",
                 ],
             );
-            let raw = config.call_value("content.inspect", params)?;
+            let raw = ctx.call_value("content.inspect", params)?;
             let result: ContentInspectResult = parse_result(raw.clone())?;
             Ok(ToolOutput {
                 content: vec![text_block(format_content_inspect_text(&result))],
@@ -673,7 +674,7 @@ pub(super) fn inspect_content(
                 arguments,
                 &["asset_id", "version_id", "kind", "limit", "cursor"],
             );
-            let raw = config.call_value("content.units", params)?;
+            let raw = ctx.call_value("content.units", params)?;
             let result: ContentUnitsPage = parse_result(raw.clone())?;
             Ok(ToolOutput {
                 content: vec![text_block(format_content_units_text(&result))],
@@ -685,7 +686,7 @@ pub(super) fn inspect_content(
                 arguments,
                 &["asset_id", "version_id", "unit_id", "offset", "max_chars"],
             );
-            let raw = config.call_value("content.read_unit", params)?;
+            let raw = ctx.call_value("content.read_unit", params)?;
             let result: ContentReadUnitResult = parse_result(raw.clone())?;
             Ok(ToolOutput {
                 content: vec![text_block(format_content_read_unit_text(&result))],
@@ -722,7 +723,7 @@ pub(super) fn inspect_content(
                     object.insert("selector".to_string(), selector);
                 }
             }
-            let raw = config.call_value("content.preview", params)?;
+            let raw = ctx.call_value("content.preview", params)?;
             let result: ContentPreviewResult = parse_result(raw.clone())?;
             Ok(ToolOutput {
                 content: vec![text_block(format_content_preview_text(&result))],
@@ -744,7 +745,7 @@ pub(super) fn inspect_content(
                     "inline",
                 ],
             );
-            let raw = config.call_value("content.audition", params)?;
+            let raw = ctx.call_value("content.audition", params)?;
             let result: ContentAuditionResult = parse_result(raw.clone())?;
             let mut text = format!(
                 "asset_id: {}\nversion_id: {}\ntrack_id: {}\nformat: {} mime: {} sample_rate_hz: {} channels: {}\nstart_ms: {} end_ms: {} duration_ms: {}\nbyte_length: {} sha256: {}\ncache_key: {}\nprocessor: {}@{}\ntools: [{}]",

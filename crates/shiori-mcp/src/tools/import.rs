@@ -11,7 +11,8 @@ use super::text::{
     arguments_object, class_str, error_reason_or_message, preview_background_str, preview_kind_str,
 };
 use super::{ToolOutput, text_block};
-use crate::core_client::{CoreConfig, CoreError, parse_result};
+use crate::context::CallContext;
+use crate::core_client::{CoreError, parse_result};
 
 fn warning_codes(warnings: &[ImportWarning]) -> String {
     warnings
@@ -147,14 +148,11 @@ fn format_import_queued_text(job_id: &str, draft_id: &str, status: &str) -> Stri
     )
 }
 
-pub(super) fn import_assets(
-    config: &CoreConfig,
-    arguments: &Value,
-) -> Result<ToolOutput, CoreError> {
+pub(super) fn import_assets(ctx: &CallContext, arguments: &Value) -> Result<ToolOutput, CoreError> {
     let object = arguments_object(arguments)?;
     let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
     if let Some(draft_id) = object.get("draft_id").and_then(Value::as_str) {
-        let raw_commit = config.call_value_with_key(
+        let raw_commit = ctx.call_value_with_key(
             "assets.import.commit",
             json!({ "draft_id": draft_id }),
             idempotency_key,
@@ -173,7 +171,7 @@ pub(super) fn import_assets(
             plan_params.insert(key.to_string(), value.clone());
         }
     }
-    let raw_plan = config.call_value_with_key(
+    let raw_plan = ctx.call_value_with_key(
         "assets.import.plan",
         Value::Object(plan_params),
         idempotency_key,
@@ -189,7 +187,7 @@ pub(super) fn import_assets(
             structured: json!({ "phase": "planned", "plan": raw_plan }),
         });
     }
-    let raw_commit = config.call_value_with_key(
+    let raw_commit = ctx.call_value_with_key(
         "assets.import.commit",
         json!({ "draft_id": plan.draft_id }),
         idempotency_key,

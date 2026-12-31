@@ -54,7 +54,7 @@
 
 - 2026-12-26 已完成全部历史超大测试文件的目录化拆分：`crates/shiori-core/tests/`、`crates/shiori-cli/tests/`、`crates/shiori-mcp/tests/` 与 `crates/shiori-api/tests/` 的大文件均已改为 `tests/<suite>/main.rs` + 主题模块 + `support.rs`；`phase7` 的巨型联合工作流已拆为阶段 support 函数，`phase7_support` 已按职责拆分；`scripts/test-layout-baseline.json` 当前为空（0 个超限文件、0 个超长测试函数）。
 - 通用 `CoreProc`/`core_bin`/`expect_api_error`/`parse_json`/`shiori_bin`/`which`/`require_ffmpeg_or_skip` 已统一到 testkit；少量 suite 专属薄包装（接收 `runtime` 的 `run_shiori`、固定超时的 `wait_until`）保留但内部委托 testkit。`search`/`import_preview` 中运行中删除 `derived` 的场景已改为停止 Core 后删除并重启；`/tmp` 硬编码改为 `TempDir` 下不存在路径。
-- 新代码必须继续遵守本规则；`node scripts/check-test-layout.mjs` 当前统计 306 个 Rust 测试文件、544 个测试函数、0 errors、103 条软目标（1200/300/800 行）警告。
+- 新代码必须继续遵守本规则；`node scripts/check-test-layout.mjs` 当前统计 321 个 Rust 测试文件、562 个测试函数、0 errors、103 条软目标（1200/300/800 行）警告。2026-12-30 的 0.4.0 工作区迭代新增 `crates/shiori-mcp/tests/workspace/`（13 项：配置冲突/离线仍启动、工具面与写拒绝、单库选择器与限定资源 URI、身份/离线/按需 Core/撤销重开、多库聚合与游标冲突、`get_capabilities`、HTTP 令牌与 stdio 一致）与 `crates/shiori-cli/tests/workspace/`（5 项：帮助/校验退出码、CRUD/状态/`library_remove` 保护、租户隔离、data-only 搜索），Hub 单元测试增至 22 项，桌面 Rust 67 项，前端 198 项；workspace 全量 709 项在默认与严格外部工具模式下均通过且 0 个 `SHIORI_TEST_SKIP`。
 - 暂不引入 `cargo nextest`；先用 `cargo test --no-fail-fast` 与统一 testkit 降低变量。若后续 flaky 仍多，再单独评估 per-test timeout/JUnit 输出。
 
 ## 验证命令速查

@@ -26,6 +26,7 @@ pub(crate) mod rights;
 pub(crate) mod search;
 pub(crate) mod session;
 pub(crate) mod upload;
+pub(crate) mod workspace;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,6 +70,7 @@ use self::session::{
     cmd_session_revoke, cmd_session_set_tier,
 };
 use self::upload::cmd_upload;
+use self::workspace::cmd_workspace;
 
 pub(crate) struct CliError {
     pub(crate) message: String,
@@ -107,6 +109,7 @@ pub(crate) fn run(cli: Cli, runtime_dir: PathBuf, hub_dir: PathBuf) -> Result<()
     let tenant = cli.tenant.clone();
     match cli.command {
         Commands::Hub { command } => cmd_hub(&hub_dir, cli.json, &tenant, command),
+        Commands::Workspace { command } => cmd_workspace(&hub_dir, cli.json, &tenant, command),
         Commands::Core { command } => match command {
             CoreCommands::Start {
                 library,

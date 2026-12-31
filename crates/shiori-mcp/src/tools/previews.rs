@@ -14,7 +14,8 @@ use super::text::{
     preview_kind_str, rational_text, rect_str,
 };
 use super::{ToolOutput, image_block, resource_link, text_block};
-use crate::core_client::{CoreConfig, CoreError, parse_result};
+use crate::context::CallContext;
+use crate::core_client::{CoreError, parse_result};
 
 fn format_preview_frame(frame: &PreviewFrame) -> String {
     let mut text = format!(
@@ -228,10 +229,7 @@ fn preview_read_params(preview_id: &str, object: &Map<String, Value>) -> Value {
     Value::Object(params)
 }
 
-pub(super) fn get_previews(
-    config: &CoreConfig,
-    arguments: &Value,
-) -> Result<ToolOutput, CoreError> {
+pub(super) fn get_previews(ctx: &CallContext, arguments: &Value) -> Result<ToolOutput, CoreError> {
     let object = arguments_object(arguments)?;
     if object.get("kind").and_then(Value::as_str) == Some("model") || object.contains_key("model") {
         let mut params = Map::new();
@@ -254,9 +252,9 @@ pub(super) fn get_previews(
             })?;
             params.insert("selector".to_string(), selector);
         }
-        let raw = config.call_value("previews.model", Value::Object(params))?;
+        let raw = ctx.call_value("previews.model", Value::Object(params))?;
         let result: PreviewsModelResult = parse_result(raw)?;
-        let read_raw = config.call_value(
+        let read_raw = ctx.call_value(
             "previews.read",
             preview_read_params(&result.preview.preview_id, object),
         )?;
@@ -271,7 +269,7 @@ pub(super) fn get_previews(
             text_block(format_preview_manifest(&read.preview)),
             image_block(read.data_base64.clone(), read.mime.clone()),
             resource_link(
-                format!("shiori://preview/{}", read.preview.preview_id),
+                ctx.preview_uri(&read.preview.preview_id),
                 format!("preview {}", read.preview.preview_id),
                 "image/png".to_string(),
             ),
@@ -295,9 +293,9 @@ pub(super) fn get_previews(
         }
         // playback_fps is accepted for schema symmetry with TimedSamplingSpec but
         // previews.timed does not consume it; Core only accepts preview params.
-        let raw = config.call_value("previews.timed", Value::Object(params))?;
+        let raw = ctx.call_value("previews.timed", Value::Object(params))?;
         let result: PreviewsTimedResult = parse_result(raw)?;
-        let read_raw = config.call_value(
+        let read_raw = ctx.call_value(
             "previews.read",
             preview_read_params(&result.preview.preview_id, object),
         )?;
@@ -312,7 +310,7 @@ pub(super) fn get_previews(
             text_block(format_preview_manifest(&read.preview)),
             image_block(read.data_base64.clone(), read.mime.clone()),
             resource_link(
-                format!("shiori://preview/{}", read.preview.preview_id),
+                ctx.preview_uri(&read.preview.preview_id),
                 format!("preview {}", read.preview.preview_id),
                 "image/png".to_string(),
             ),
@@ -340,9 +338,9 @@ pub(super) fn get_previews(
                 params.insert(key.to_string(), value.clone());
             }
         }
-        let raw = config.call_value("candidates.preview", Value::Object(params))?;
+        let raw = ctx.call_value("candidates.preview", Value::Object(params))?;
         let result: CandidatesPreviewResult = parse_result(raw)?;
-        let read_raw = config.call_value(
+        let read_raw = ctx.call_value(
             "previews.read",
             preview_read_params(&result.preview.preview_id, object),
         )?;
@@ -362,7 +360,7 @@ pub(super) fn get_previews(
             text_block(text),
             image_block(read.data_base64.clone(), read.mime.clone()),
             resource_link(
-                format!("shiori://preview/{}", read.preview.preview_id),
+                ctx.preview_uri(&read.preview.preview_id),
                 format!("preview {}", read.preview.preview_id),
                 "image/png".to_string(),
             ),
@@ -374,9 +372,9 @@ pub(super) fn get_previews(
     }
     let mut get_params = object.clone();
     get_params.remove("max_size");
-    let manifest_raw = config.call_value("previews.get", Value::Object(get_params))?;
+    let manifest_raw = ctx.call_value("previews.get", Value::Object(get_params))?;
     let manifest: PreviewManifest = parse_result(manifest_raw)?;
-    let read_raw = config.call_value(
+    let read_raw = ctx.call_value(
         "previews.read",
         preview_read_params(&manifest.preview_id, object),
     )?;
@@ -391,7 +389,7 @@ pub(super) fn get_previews(
         text_block(format_preview_manifest(&read.preview)),
         image_block(read.data_base64.clone(), read.mime.clone()),
         resource_link(
-            format!("shiori://preview/{}", read.preview.preview_id),
+            ctx.preview_uri(&read.preview.preview_id),
             format!("preview {}", read.preview.preview_id),
             "image/png".to_string(),
         ),

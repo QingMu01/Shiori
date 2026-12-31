@@ -30,9 +30,11 @@ use self::jobs::{cancel_job, get_capabilities, get_job};
 use self::lifecycle::{delete_assets, move_assets, restore_assets};
 use self::previews::get_previews;
 use self::rights::get_rights;
+pub(crate) use self::search::execute_workspace_multi_search;
 use self::search::{find_similar, list_facets, search_assets};
 use self::versions::{replace_asset_content, set_frame_structure};
-use crate::core_client::{CoreConfig, CoreError};
+use crate::context::CallContext;
+use crate::core_client::CoreError;
 
 pub struct ToolOutput {
     pub content: Vec<Value>,
@@ -63,45 +65,53 @@ pub fn tool_error(error: &ApiError) -> Value {
     })
 }
 
-pub(super) fn text_block(text: impl Into<String>) -> Value {
+pub(crate) fn text_block(text: impl Into<String>) -> Value {
     json!({ "type": "text", "text": text.into() })
 }
 
-pub(super) fn image_block(data: impl Into<String>, mime: impl Into<String>) -> Value {
+pub(crate) fn image_block(data: impl Into<String>, mime: impl Into<String>) -> Value {
     json!({ "type": "image", "data": data.into(), "mimeType": mime.into() })
 }
 
-pub(super) fn resource_link(uri: String, name: String, mime: String) -> Value {
+pub(crate) fn resource_link(uri: String, name: String, mime: String) -> Value {
     json!({ "type": "resource_link", "uri": uri, "name": name, "mimeType": mime })
 }
 
 pub fn execute_tool(
-    config: &CoreConfig,
+    ctx: &CallContext,
     name: &str,
     arguments: &Value,
 ) -> Result<ToolOutput, CoreError> {
+    // Library selectors are adapter-level routing fields; Core DTOs reject
+    // unknown fields, so strip them before every mapped call.
+    let mut cleaned = arguments.clone();
+    if let Some(object) = cleaned.as_object_mut() {
+        object.remove("library");
+        object.remove("libraries");
+    }
+    let arguments = &cleaned;
     match name {
-        "search_assets" => search_assets(config, arguments),
-        "get_assets" => get_assets(config, arguments),
-        "get_previews" => get_previews(config, arguments),
-        "read_content" => read_content(config, arguments),
-        "list_facets" => list_facets(config, arguments),
-        "get_job" => get_job(config, arguments),
-        "update_metadata" => update_metadata(config, arguments),
-        "update_collections" => update_collections(config, arguments),
-        "import_assets" => import_assets(config, arguments),
-        "replace_asset_content" => replace_asset_content(config, arguments),
-        "set_frame_structure" => set_frame_structure(config, arguments),
-        "move_assets" => move_assets(config, arguments),
-        "delete_assets" => delete_assets(config, arguments),
-        "restore_assets" => restore_assets(config, arguments),
-        "export_assets" => export_assets(config, arguments),
-        "find_similar" => find_similar(config, arguments),
-        "manage_candidates" => manage_candidates(config, arguments),
-        "cancel_job" => cancel_job(config, arguments),
-        "get_capabilities" => get_capabilities(config, arguments),
-        "get_rights" => get_rights(config, arguments),
-        "inspect_content" => inspect_content(config, arguments),
+        "search_assets" => search_assets(ctx, arguments),
+        "get_assets" => get_assets(ctx, arguments),
+        "get_previews" => get_previews(ctx, arguments),
+        "read_content" => read_content(ctx, arguments),
+        "list_facets" => list_facets(ctx, arguments),
+        "get_job" => get_job(ctx, arguments),
+        "update_metadata" => update_metadata(ctx, arguments),
+        "update_collections" => update_collections(ctx, arguments),
+        "import_assets" => import_assets(ctx, arguments),
+        "replace_asset_content" => replace_asset_content(ctx, arguments),
+        "set_frame_structure" => set_frame_structure(ctx, arguments),
+        "move_assets" => move_assets(ctx, arguments),
+        "delete_assets" => delete_assets(ctx, arguments),
+        "restore_assets" => restore_assets(ctx, arguments),
+        "export_assets" => export_assets(ctx, arguments),
+        "find_similar" => find_similar(ctx, arguments),
+        "manage_candidates" => manage_candidates(ctx, arguments),
+        "cancel_job" => cancel_job(ctx, arguments),
+        "get_capabilities" => get_capabilities(ctx, arguments),
+        "get_rights" => get_rights(ctx, arguments),
+        "inspect_content" => inspect_content(ctx, arguments),
         _ => Err(CoreError::Api(unknown_tool_error(name))),
     }
 }

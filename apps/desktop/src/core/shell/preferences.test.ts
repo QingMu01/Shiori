@@ -4,12 +4,15 @@ import { test } from "node:test";
 import {
   MAX_RECENT_LIBRARIES,
   applyPreferencesPatch,
+  clearWorkspacePreferencesIn,
   emptyPreferences,
   normalizePreferences,
   recordRecentLibraryIn,
   removeAgentProfileIn,
   removeRecentLibraryIn,
+  setActiveLibraryForWorkspaceIn,
   setHintIn,
+  setLastWorkspaceIn,
   upsertAgentProfileIn,
 } from "./preferences.ts";
 import type { AgentProfile, Preferences, RecentLibrary } from "../types/index.ts";
@@ -133,4 +136,86 @@ test("hints and patches produce new normalized preferences", () => {
   assert.deepEqual(patched.hints, { "connect-ai": true });
   const unchanged = applyPreferencesPatch(patched, { last_library: undefined });
   assert.equal(unchanged.last_library, "/libs/demo");
+});
+
+
+test("v1 preferences migrate to v2 with empty workspace fields and keep existing data", () => {
+  const normalized = normalizePreferences({
+    last_library: "/libs/demo",
+    last_runtime_dir: "/run/demo",
+    recent_libraries: [recent("/libs/demo", "2026-12-01T00:00:00Z")],
+    agents: [profile()],
+    hints: { seen: true },
+  });
+  assert.equal(normalized.version, 2);
+  assert.equal(normalized.last_library, "/libs/demo");
+  assert.equal(normalized.last_workspace, null);
+  assert.deepEqual(normalized.active_library_by_workspace, {});
+  assert.equal(normalized.agents[0].principal_id, "agent-helper");
+  assert.equal(normalized.mcp_bin_override, null);
+  assert.deepEqual(normalized.hints, { seen: true });
+});
+
+test("v2 preferences preserve workspace fields and agent workspace bindings", () => {
+  const normalized = normalizePreferences({
+    version: 2,
+    last_library: "/libs/demo",
+    last_runtime_dir: null,
+    last_workspace: " ws-main ",
+    active_library_by_workspace: {
+      "ws-main": " lib-a ",
+      "ws-empty": "  ",
+      " ": "lib-b",
+    },
+    recent_libraries: [],
+    agents: [
+      {
+        id: "agent-helper",
+        name: "助手",
+        principal_id: "agent-helper",
+        client_preset: "dsh",
+        created_at: "t1",
+        transport: "http",
+        workspace_id: " ws-main ",
+      },
+      {
+        id: "legacy",
+        name: "旧助手",
+        principal_id: "p-legacy",
+        workspaceId: "ws-legacy",
+      },
+    ],
+    hints: {},
+    mcp_bin_override: " /opt/shiori/shiori-mcp ",
+  });
+  assert.equal(normalized.version, 2);
+  assert.equal(normalized.last_workspace, "ws-main");
+  assert.deepEqual(normalized.active_library_by_workspace, { "ws-main": "lib-a" });
+  assert.equal(normalized.agents[0].workspace_id, "ws-main");
+  assert.equal(normalized.agents[1].workspace_id, "ws-legacy");
+  assert.equal(normalized.mcp_bin_override, "/opt/shiori/shiori-mcp");
+});
+
+test("workspace preference mutations preserve other v2 fields", () => {
+  const start: Preferences = {
+    ...emptyPreferences(),
+    last_library: "/libs/demo",
+    last_workspace: "ws-a",
+    active_library_by_workspace: { "ws-a": "lib-a", "ws-b": "lib-b" },
+    agents: [{ ...profile(), workspace_id: "ws-a" }],
+  };
+  const switched = setLastWorkspaceIn(start, "ws-b");
+  assert.equal(switched.last_workspace, "ws-b");
+  assert.equal(switched.last_library, "/libs/demo");
+  assert.deepEqual(switched.active_library_by_workspace, { "ws-a": "lib-a", "ws-b": "lib-b" });
+
+  const bound = setActiveLibraryForWorkspaceIn(switched, "ws-b", "lib-c");
+  assert.equal(bound.active_library_by_workspace["ws-b"], "lib-c");
+  assert.equal(bound.agents[0].workspace_id, "ws-a");
+
+  const cleared = clearWorkspacePreferencesIn(bound, "ws-b");
+  assert.equal(cleared.last_workspace, null);
+  assert.deepEqual(cleared.active_library_by_workspace, { "ws-a": "lib-a" });
+  assert.equal(cleared.last_library, "/libs/demo");
+  assert.equal(start.active_library_by_workspace["ws-b"], "lib-b", "inputs must not be mutated");
 });

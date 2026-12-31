@@ -5,7 +5,9 @@ use shiori_api::{
     ApiError, ContentReadResult, ErrorCode, FileRole, MAX_CONTENT_READ_BYTES, PreviewReadResult,
 };
 
-use crate::core_client::CoreConfig;
+use crate::context::CallContext;
+use crate::core_client::parse_result;
+use crate::server::ServerConfig;
 
 pub enum ResourceReadError {
     InvalidUri,
@@ -64,7 +66,7 @@ fn parse_file_role(text: &str) -> Option<(FileRole, &'static str)> {
     }
 }
 
-fn parse_uri(uri: &str) -> Result<ParsedUri, ResourceReadError> {
+fn prevalidate_uri(uri: &str) -> Result<(), ResourceReadError> {
     if uri.is_empty()
         || uri.contains('?')
         || uri.contains('#')
@@ -74,6 +76,11 @@ fn parse_uri(uri: &str) -> Result<ParsedUri, ResourceReadError> {
     {
         return Err(ResourceReadError::InvalidUri);
     }
+    Ok(())
+}
+
+fn parse_unqualified_uri(uri: &str) -> Result<ParsedUri, ResourceReadError> {
+    prevalidate_uri(uri)?;
     if let Some(rest) = uri.strip_prefix("shiori://content/") {
         let segments: Vec<&str> = rest.split('/').collect();
         if !(3..=4).contains(&segments.len()) || segments.iter().any(|segment| segment.is_empty()) {
@@ -123,17 +130,35 @@ fn parse_uri(uri: &str) -> Result<ParsedUri, ResourceReadError> {
     Err(ResourceReadError::InvalidUri)
 }
 
+/// Parses a workspace resource URI: either qualified
+/// `shiori://library/<alias>/content/...` / `.../preview/<id>` or the legacy
+/// unqualified form (which resolves to the workspace default library).
+fn parse_workspace_uri(uri: &str) -> Result<(Option<String>, ParsedUri), ResourceReadError> {
+    prevalidate_uri(uri)?;
+    if let Some(rest) = uri.strip_prefix("shiori://library/") {
+        let Some((alias, tail)) = rest.split_once('/') else {
+            return Err(ResourceReadError::InvalidUri);
+        };
+        if alias.is_empty() || tail.is_empty() {
+            return Err(ResourceReadError::InvalidUri);
+        }
+        let synthetic = format!("shiori://{tail}");
+        let parsed = parse_unqualified_uri(&synthetic)?;
+        return Ok((Some(alias.to_string()), parsed));
+    }
+    Ok((None, parse_unqualified_uri(uri)?))
+}
+
 pub fn list_resources() -> Value {
     json!({ "resources": [] })
 }
 
-pub fn read_resource(config: &CoreConfig, uri: &str) -> Result<Value, ResourceReadError> {
-    let parsed = parse_uri(uri)?;
-    // Every resource read verifies the session (and configured library)
-    // before touching Core content, matching tools/list and tools/call.
-    config
-        .session_info()
-        .map_err(|error| ResourceReadError::Core(error.into_api()))?;
+fn read_parsed(
+    ctx: &CallContext,
+    uri: &str,
+    parsed: ParsedUri,
+    attribution: Option<(&str, &str)>,
+) -> Result<Value, ResourceReadError> {
     match parsed {
         ParsedUri::Content {
             asset_id,
@@ -150,9 +175,11 @@ pub fn read_resource(config: &CoreConfig, uri: &str) -> Result<Value, ResourceRe
                 "offset": 0,
                 "max_bytes": MAX_CONTENT_READ_BYTES,
             });
-            let result: ContentReadResult = config
-                .call_typed("content.read", params)
+            let raw = ctx
+                .call_value("content.read", params)
                 .map_err(|error| ResourceReadError::Core(error.into_api()))?;
+            let result: ContentReadResult =
+                parse_result(raw).map_err(|error| ResourceReadError::Core(error.into_api()))?;
             if result.truncated {
                 let error = ApiError::new(
                     ErrorCode::InvalidRequest,
@@ -164,38 +191,84 @@ pub fn read_resource(config: &CoreConfig, uri: &str) -> Result<Value, ResourceRe
                 return Err(ResourceReadError::Core(error));
             }
             let _ = file_role;
+            let mut shiori = json!({
+                "asset_id": result.asset_id,
+                "version_id": result.version_id,
+                "file_role": role_text,
+                "ordinal": result.ordinal,
+                "sha256": result.sha256,
+                "size_bytes": result.total_size,
+            });
+            if let Some((alias, library_id)) = attribution
+                && let Some(object) = shiori.as_object_mut()
+            {
+                object.insert("library_alias".to_string(), json!(alias));
+                object.insert("library_id".to_string(), json!(library_id));
+            }
             Ok(json!({
                 "contents": [{
                     "uri": uri,
                     "mimeType": result.mime,
                     "blob": result.data_base64,
-                    "_meta": {
-                        "shiori": {
-                            "asset_id": result.asset_id,
-                            "version_id": result.version_id,
-                            "file_role": role_text,
-                            "ordinal": result.ordinal,
-                            "sha256": result.sha256,
-                            "size_bytes": result.total_size,
-                        }
-                    }
+                    "_meta": { "shiori": shiori }
                 }]
             }))
         }
         ParsedUri::Preview { preview_id } => {
-            let result: PreviewReadResult = config
-                .call_typed("previews.read", json!({ "preview_id": preview_id }))
+            let raw = ctx
+                .call_value("previews.read", json!({ "preview_id": preview_id }))
                 .map_err(|error| ResourceReadError::Core(error.into_api()))?;
+            let result: PreviewReadResult =
+                parse_result(raw).map_err(|error| ResourceReadError::Core(error.into_api()))?;
+            let mut shiori = json!({ "preview": result.preview });
+            if let Some((alias, library_id)) = attribution
+                && let Some(object) = shiori.as_object_mut()
+            {
+                object.insert("library_alias".to_string(), json!(alias));
+                object.insert("library_id".to_string(), json!(library_id));
+            }
             Ok(json!({
                 "contents": [{
                     "uri": uri,
                     "mimeType": "image/png",
                     "blob": result.data_base64,
-                    "_meta": {
-                        "shiori": { "preview": result.preview }
-                    }
+                    "_meta": { "shiori": shiori }
                 }]
             }))
+        }
+    }
+}
+
+pub fn read_resource(config: &ServerConfig, uri: &str) -> Result<Value, ResourceReadError> {
+    match config {
+        ServerConfig::Single(core) => {
+            let parsed = parse_unqualified_uri(uri)?;
+            // Every resource read verifies the session (and configured
+            // library) before touching Core content, matching tools/list and
+            // tools/call.
+            core.session_info()
+                .map_err(|error| ResourceReadError::Core(error.into_api()))?;
+            let ctx = CallContext::single(core.clone());
+            read_parsed(&ctx, uri, parsed, None)
+        }
+        ServerConfig::Workspace(workspace) => {
+            let (alias, parsed) = parse_workspace_uri(uri)?;
+            let snapshot = workspace.load_snapshot().map_err(ResourceReadError::Core)?;
+            let selected = match alias {
+                Some(alias) => snapshot.select_by_resource_alias(&alias),
+                None => snapshot.select(None, "library"),
+            }
+            .map_err(ResourceReadError::Core)?;
+            workspace
+                .ensure_session(&selected)
+                .map_err(ResourceReadError::Core)?;
+            let ctx = CallContext::workspace(workspace.clone(), selected.clone());
+            read_parsed(
+                &ctx,
+                uri,
+                parsed,
+                Some((selected.alias.as_str(), selected.library_id.as_str())),
+            )
         }
     }
 }

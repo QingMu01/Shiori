@@ -1,8 +1,10 @@
-# Shiori 0.3.1 预发布版安装与使用说明
+# Shiori 0.4.0 预发布版安装与使用说明
 
-本文对应 Shiori 0.3.1 预发布版（0.3.1 测试版；完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已完成本地开发与自动验收，并完成 0.3.0 独立复验与 2026-12-26 的 0.3.1 优化迭代本地验收；0.3.0 加入导入帧结构检测/草稿预演优化与桌面素材库缩略图/详情弹窗播放改版；0.3.1 优化 MCP `_meta` 传输兼容、worker 对账/检索快照/预览读取性能与桌面缩略图懒加载，并补充预览缩略图 `max_size`、`category` 过滤/显式 facet、集合结果 `name`、内联预览返回/省略计数与 `frame_selector = representative` 代表性帧选择；`category` 词法索引延后为独立里程碑；完整版 release profile 工件尚未重建，应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI（内置多库协调器 `shiori-hub` 库），`shiori-mcp` 是独立 MCP 适配器（21 个工具、档位 13/15/21），`shiori-search` 是可选独立只读检索服务，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI、MCP 与只读检索服务不依赖 UI 运行。
+本文对应 Shiori 0.4.0 预发布版（0.4.0 测试版；完整版阶段 0.1–3.3 与 4.1–4.3、5.1–5.3、6.1–6.3、7 已完成本地开发与自动验收，并完成 0.3.0 独立复验、2026-12-26 的 0.3.1 优化迭代与 2026-12-30 的 0.4.0 多库工作区与控制层本地验收；0.3.0 加入导入帧结构检测/草稿预演优化与桌面素材库缩略图/详情弹窗播放改版；0.3.1 优化 MCP `_meta` 传输兼容、worker 对账/检索快照/预览读取性能与桌面缩略图懒加载，并补充预览缩略图 `max_size`、`category` 过滤/显式 facet、集合结果 `name`、内联预览返回/省略计数与 `frame_selector = representative`；0.4.0 增加 Hub 状态 schema v2 库级工作区、CLI `shiori workspace`、工作区只读 MCP（13 只读工具、多库 `search_assets`、限定资源 URI、独立 HTTP Bearer）与桌面工作区/Hub 库注册/多 Core 监督控制台、偏好 v2 与工作区只读连接向导；`category` 词法索引延后为独立里程碑；完整版/0.4.0 release profile 工件尚未重建，应用版本与契约版本以 `RELEASE.json` 为准）。Shiori 是面向 AI 的本地资产库：`shiori-core` 常驻进程持有唯一权威状态，`shiori` 是管理/脚本 CLI（内置多库协调器与工作区控制层 `shiori-hub` 库），`shiori-mcp` 是独立 MCP 适配器（21 个工具、档位 13/15/21；工作区模式固定只读 13 个），`shiori-search` 是可选独立只读检索服务，`shiori-desktop` 是 Tauri 2 桌面界面。Core、CLI、MCP 与只读检索服务不依赖 UI 运行。
 
-> **0.3.1 兼容性说明**：不改变库 schema（v23）、MCP 工具面（21 个、档位 13/15/21）与既有字段语义；`tools/call`/`resources/read` 接受并忽略可选 `_meta`、预览 `max_size`（16–2048）、`frame_selector = representative`、`category` 精确过滤/显式 facet、集合结果 `name` 与 `inline_preview_returned`/`inline_preview_omitted` 均为可选参数或向后兼容的字段扩展，旧客户端可忽略。预览缩略图是读取时派生的确定性变体，不改变预览清单、`preview_id` 或完整缓存 PNG；草稿预览仅在内存降采样、不持久化。
+> **0.4.0 兼容性说明**：不改变库 schema（v23）、Core API 方法/语义与 MCP 工具面（21 个、档位 13/15/21）；Hub 状态 `hub.json` 升级为 schema v2（新增 `workspaces`，v1 状态/备份由新版兼容迁移，旧版 Hub 拒绝 v2 而不静默丢字段）。单库 MCP/CLI/桌面行为、输出、ready-file 与令牌语义保持不变；工作区模式为增量只读能力（固定 13 个只读工具、`library`/`libraries` 可选参数、工作区资源 URI 限定形式、独立进程级 HTTP Bearer）。工作区是库级 allowlist 与默认库（不是第二权威或安全 ACL），工作区 MCP/桌面默认 Hub 租户 `default`，仅本地 data 端点（远程 TCP 返回 `data_only_unsupported` 且不自动启动）。
+>
+> **0.3.1 兼容性说明**：`tools/call`/`resources/read` 接受并忽略可选 `_meta`、预览 `max_size`（16–2048）、`frame_selector = representative`、`category` 精确过滤/显式 facet、集合结果 `name` 与 `inline_preview_returned`/`inline_preview_omitted` 为可选参数或向后兼容扩展；预览缩略图为读取时派生确定性变体，不改变预览清单、`preview_id` 或完整缓存 PNG。
 
 > 平台验证状态以仓库 `docs/handbook/04-acceptance.md` 的验收记录为准；本文说明安装与操作方式，不替代发布验收记录。
 
@@ -220,13 +222,13 @@ shiori --runtime-dir "$RUNTIME" approval revoke --approval-id <APPROVAL_ID> --re
 - Linux：运行 `shiori-desktop`（或桌面菜单中的 Shiori）。
 - Windows：运行 `shiori-desktop.exe`。
 
-桌面端首次打开进入欢迎页：可创建新素材库、打开已有素材库或从最近使用的素材库直接打开，并自动连接或启动独立 Core（默认使用与 `shiori-desktop` 同目录的 `shiori-core`；调试构建可用 `SHIORI_CORE_BIN` 覆盖，日志写入运行时目录 `core.log`）；切换素材库会先停止当前 Core。主界面按 **素材库 / 导入 / 智能体 / 待处理 / 设置** 五个视图组织：
+桌面端首次打开进入欢迎页：可创建/打开/从最近列表打开单库（单库模式保留，旧流程兼容），或进入工作区控制台（管理工作区与 Hub 已注册素材库、进入工作区并选择活动库）；默认使用与 `shiori-desktop` 同目录的 `shiori-core`，调试构建可用 `SHIORI_CORE_BIN` 覆盖。0.4.0 多 Core 监督为每库独立锁与生命周期：打开/启动/停止/重启按库或 runtime 目标工作，切换活动库不会停止其他 Core，也不会全局停止托管 MCP。主界面按 **素材库 / 导入 / 智能体 / 待处理 / 设置** 五个视图组织，并带工作区/活动库切换器：
 
-- **素材库**：浏览、搜索与整理素材；回收站分页浏览，支持单选/批量恢复与目标位置冲突处理（保留期配置与提前清除在“设置 → 数据与备份”中管理）；管理集合；“多库”标签只读展示 Hub 已注册库的在线/离线、身份与 schema 状态，并可跨库检索与查看结果来源库、重复来源与覆盖说明（库注册与跨库移动使用 CLI `shiori hub`）。
-- **导入**：拖拽或选择文件/文件夹（也可把 PNG 或文件夹拖到已连接窗口的任意位置），经受控上传会话上传；单次超过 100 个文件或 256 MiB 时自动拆分为多个上传会话与导入批次（单次最多 1000 个文件、总计 2 GiB，单个文件不超过 64 MiB），自动检测帧结构，在预览中修正帧结构/序列与元数据后提交导入任务，结果按批次汇总展示。
-- **智能体**：按主体查看和管理连接（档位、有效期、撤销连接），并可在卡片上直接“删除智能体/连接”（移除本机档案并撤销当前有效会话）；“连接 AI”向导支持 DSH 与通用 MCP 客户端预设，并可选 **本地 stdio**（生成含素材库目录 `SHIORI_LIBRARY_DIR` 与主体 ID、不含令牌的配置；适配器按需启动或复用 Core，桌面未运行时网关也可用）或 **回环 HTTP**（桌面启动 `shiori-mcp http`，展示本机 URL 与只读会话 Bearer 令牌并生成含 `Authorization` 头的配置，可手动停止）。两种方式都可复制、另存 JSON，或选择已有配置文件后先查看合并预览（HTTP 隐藏令牌），再自动备份原文件并合并写入。
-- **待处理**：集中展示审批卡片（区分“批准并执行”与“批准，等待 AI 重试”）以及失败/部分成功任务；侧边栏显示待处理计数徽标。
-- **设置**：按 AI 与分析、导出与交付、数据与备份、规则、系统与诊断分组；系统与诊断保留 Core 停止/重启、维护开关、索引重建与任务诊断。
+- **素材库**：浏览、搜索与整理素材；回收站分页浏览与恢复（保留期在“设置 → 数据与备份”管理）；管理集合；旧只读“多库”标签已移除，跨库搜索移至工作区（结果按来源库归属，展示重复来源/覆盖说明并路由到所属库）。
+- **导入**：拖拽或选择文件/文件夹，经受控上传会话上传；单次拆分规则与自动帧结构检测/草稿预演保留；上传目标绑定活动库（进度事件与取消按 `library_id` 隔离，切换活动库有守卫）。
+- **智能体**：按主体管理连接；“连接 AI”向导支持 DSH 与通用 MCP 预设，并可选 **单库本地 stdio**（`SHIORI_LIBRARY_DIR`）、**单库回环 HTTP** 或 **工作区只读 stdio/HTTP**（`--workspace <id>` + `--hub-dir`，HTTP 由桌面启动 `shiori-mcp http --workspace ... --hub-dir ...` 并按 `(workspace_id, principal_id)` 键管理）；工作区配置使用唯一 server key（默认 `shiori`，冲突不落盘），单库配置保留为高级兼容。可复制/另存 JSON 或预览合并后备份写入。
+- **待处理**：集中展示审批卡片与失败/部分任务，按活动库路由展示与操作（不做跨库汇总）；侧边栏计数按活动库隔离。
+- **设置**：按应用级/当前库级分区；新增“工作区与库”（注册 Hub 素材库、创建工作区、选择默认库/成员、查看多 Core 状态与启停，核心事实来自 `shiori-hub`）；系统与诊断按活动库显示 Core/搜索服务状态；保留维护、索引重建与任务诊断。
 
 窗口默认 1120×720（最小 860×600）。桌面端不内嵌 Core，通过 Core API 访问管理通道；关闭窗口不会停止 Core、MCP 或后台任务。原生文件/文件夹对话框、拖拽与窗口交互依赖图形平台会话（Linux 需可用的 GTK/WebKitGTK 会话，Windows 使用 WebView2）。若桌面端无法连接，可在欢迎页打开素材库以启动 Core，或确认 Core 已用相同运行时目录启动并检查 `shiori core status` 与 `<RUNTIME>/core.log`；已连接后可在“设置 → 系统与诊断”停止或重启 Core，也可在终端用 `shiori core start`/`core stop` 管理同一 Core，CLI 仍可用。
 
@@ -277,7 +279,13 @@ shiori --runtime-dir "$RUNTIME" --json session issue \
 - `SHIORI_SESSION_TOKEN`：显式会话 token（可选；省略即自动只读会话）
 - `SHIORI_PRINCIPAL_ID`、`SHIORI_PRINCIPAL_KIND`（`ai`/`human`）、`SHIORI_PRINCIPAL_DISPLAY_NAME`、`SHIORI_ADAPTER`、`SHIORI_CLIENT_NAME`：可选自动会话身份
 
-MCP 客户端配置示例（路径按实际安装位置修改）：
+工作区模式启动配置（0.4.0；与上述单库环境互斥）：
+
+- `SHIORI_WORKSPACE` / `--workspace <ID>`：Hub 工作区 ID（默认租户 `default`）
+- `SHIORI_HUB_DIR` / `--hub-dir <DIR>`：Hub 状态目录（默认与 `shiori-hub` 相同的平台默认目录）
+- 自动会话令牌仅存于 `shiori-mcp` 进程内；不读取 `admin.token`，不使用 `SHIORI_SESSION_TOKEN`；工作区 HTTP 的进程级 Bearer 由 `SHIORI_MCP_HTTP_TOKEN` 或自动生成仅写 ready-file 提供，不接受任一 Core 会话 token。
+
+MCP 客户端配置示例（单库 stdio；路径按实际安装位置修改）：
 
 ```json
 {
@@ -369,7 +377,29 @@ shiori --hub-dir /var/lib/shiori-hub --tenant alpha hub library failover --alias
 
 非环回 Core 监听需显式 `SHIORI_ALLOW_REMOTE_BIND=1`，Hub 非环回直连需 `SHIORI_ALLOW_REMOTE_HUB_CONNECT=1`，且都应置于 TLS 终止代理或 SSH 隧道之后（Core 不内置 TLS）。`core restart`/`core upgrade` 保留原 TCP 监听地址；若原监听为非环回，会向后继 Core 传递该显式开关。Hub 全部库/检索/路由/转移/接管命令按租户范围隔离，令牌值不会出现在状态、日志、JSON 或错误中。
 
-跨库检索由各库按自身权限/生命周期过滤和召回，协调器以库权重 RRF 合并、按内容指纹去重并绑定各库索引代次分页；离线库在 `coverage` 中说明。跨库移动按 `export → import → finalize` 执行：目标库先校验自包含包（`transfer.json` + `blobs/<sha256>`）并接收，源库随后在版本/元数据修订核对一致后移入回收站（版本与 Blob 保留，可用 `asset restore` 恢复）。MCP 保持单库绑定与 21 个工具（档位 13/15/21），多库操作不经 MCP。
+跨库检索由各库按自身权限/生命周期过滤和召回，协调器以库权重 RRF 合并、按内容指纹去重并绑定各库索引代次分页；离线库在 `coverage` 中说明。跨库移动按 `export → import → finalize` 执行：目标库先校验自包含包（`transfer.json` + `blobs/<sha256>`）并接收，源库随后在版本/元数据修订核对一致后移入回收站（版本与 Blob 保留，可用 `asset restore` 恢复）。单库 MCP 保持单库绑定与 21 个工具（档位 13/15/21）；多库只读经工作区 MCP（见上）或 CLI/桌面工作区提供，跨库移动/写操作不经 MCP。
+
+### 多库工作区（`shiori workspace` 与工作区 MCP，0.4.0）
+
+工作区是 Hub 状态（schema v2）中的库级 allowlist 与默认库，不是第二权威也不是安全 ACL；每库权限/生命周期仍由独立 Core 校验。CLI 支持全局 `--hub-dir`/`--tenant`/`--json`，工作区 MCP/桌面默认租户 `default`（其他租户用 CLI `--tenant` 管理）：
+
+```bash
+shiori --hub-dir "$HUB_DIR" workspace list
+shiori --hub-dir "$HUB_DIR" workspace create demo --libraries a,b --default a --name "Demo" --json
+shiori --hub-dir "$HUB_DIR" workspace get demo --json
+shiori --hub-dir "$HUB_DIR" workspace status demo --json
+shiori --hub-dir "$HUB_DIR" workspace update demo --default b --name "Demo 2" --json
+shiori --hub-dir "$HUB_DIR" workspace delete demo --json
+
+# 工作区只读 MCP（stdio；固定 13 个只读工具，不读 admin token）
+SHIORI_WORKSPACE=demo SHIORI_HUB_DIR="$HUB_DIR" shiori-mcp
+# 工作区回环 HTTP（独立进程级 Bearer；未设置 SHIORI_MCP_HTTP_TOKEN 时自动生成仅写 ready-file）
+SHIORI_MCP_HTTP_TOKEN="<secret>" shiori-mcp http --workspace demo --hub-dir "$HUB_DIR"   --listen 127.0.0.1:0 --ready-file "<PRIVATE_DIR>/mcp-ws-ready.json"
+```
+
+- `workspace` ID 可作位置参数，也可用 `--id`（create）或 `--workspace`/`--id`（get/update/delete/status）别名；`--libraries` 接受别名或库 ID（逗号分隔或重复），`--default` 归一化为成员别名。校验类错误退出码 `2`，其余 Hub 操作失败退出码 `1`。
+- 工作区 MCP 固定只暴露/允许 13 个只读工具；写工具由适配器返回 `capability_required`/`workspace_read_only`；除 `get_capabilities` 外只读工具可用 `library` 选择成员库，`search_assets` 可用 `libraries` 显式多库（Hub RRF/去重/`coverage`/`index_generations`/游标）。每库经本地 data 通道自动只读会话（主体/适配器环境变量），不读取 `admin.token` 或使用 `SHIORI_SESSION_TOKEN` 作多库凭证；校验 `library_id`/范围/主体，失配 `library_mismatch`、离线 `library_offline`；本地库按需启动独立 Core（退出不停止），仅 TCP 注册/描述符库返回 `data_only_unsupported`。工作区资源 URI 为 `shiori://library/<alias>/content/...` 与 `.../preview/...`（旧式未限定 URI 解析到默认库）。
+- 工作区模式与单库参数（`--library`/`SHIORI_LIBRARY_DIR`/`--runtime-dir`/`SHIORI_RUNTIME_DIR`/`SHIORI_SESSION_TOKEN`）互斥；单库模式提供 `--hub-dir` 亦为配置错误（`SHIORI_HUB_DIR` 单库忽略）；冲突/未知工作区/无效 Hub 状态退出码 `2`。
 
 ## 6. 升级、迁移与备份恢复
 
@@ -455,19 +485,19 @@ shiori --runtime-dir <NEW_RUNTIME> job diagnose
 
 ## 8. 已知限制与能力边界
 
-- 当前 0.3.1 测试版运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）、文档/表格/字幕/归档文件包、`timed_media` 视频/音频容器（受控 FFmpeg/ffprobe），以及模型/骨骼动画文件包（glTF/GLB、OBJ/MTL、Spine 3.8/4.x 骨架+图集、Live2D model3；`spine_skel`/`moc3`/`fbx`/`blend` 仅识别与头部报告，不在内置渲染器中解码，专用运行时加载未验证）。模型预览使用内置确定性渲染器，不等同于完整 3D/Spine/Live2D 运行时（不模拟 IK/约束/网格变形或 moc3 姿态）。
-- 多库与远程多租户：每个 Core 仍只服务一个库；可通过 `shiori hub` 向协调器注册多个独立 Core、按租户隔离地跨库检索与跨库移动、租户配额与主机接管（`library failover`），桌面“素材库 > 多库”提供只读库状态与跨库检索（不含库注册或跨库移动/租户 UI）。Core/CLI/Hub 支持可选环回 TCP 与显式非环回开关，但不内置 TLS；真实 TLS 终止代理、SSH 隧道与跨主机部署不在当前验证范围。多人实时协作（阶段 6.3）已提供 `events.watch` 长轮询、`asset merge-metadata`/`merge-frame-structure`、`conflict-decisions list` 与桌面事件流/元数据冲突合并面板（帧结构合并仅 CLI/API）；阶段 7 历史库升级与联合工作流已通过本地自动测试，完整版 release profile 工件尚未重建；真实多进程桌面 UI 手工走查与 Windows/Arch/CI 实跑未验证。
+- 当前 0.4.0 测试版运行时支持 PNG 静态图与帧序列（`single`、`grid`、`explicit`、`files` 帧模式与多命名序列）、文档/表格/字幕/归档文件包、`timed_media` 视频/音频容器（受控 FFmpeg/ffprobe），以及模型/骨骼动画文件包（glTF/GLB、OBJ/MTL、Spine 3.8/4.x 骨架+图集、Live2D model3；`spine_skel`/`moc3`/`fbx`/`blend` 仅识别与头部报告，不在内置渲染器中解码，专用运行时加载未验证）。模型预览使用内置确定性渲染器，不等同于完整 3D/Spine/Live2D 运行时（不模拟 IK/约束/网格变形或 moc3 姿态）。
+- 多库与远程多租户：每个 Core 仍只服务一个库；可通过 `shiori hub` 注册多个独立 Core、按租户隔离地跨库检索与跨库移动、租户配额与主机接管（`library failover`），0.4.0 桌面端“设置 → 工作区与库”与 Welcome/切换器提供 Hub 库注册、工作区管理与多 Core 监督，跨库搜索在工作区执行（跨库移动/租户 UI 仍使用 CLI）。工作区 MCP 固定只读 13 个工具、默认租户 `default`、仅本地 data 端点（远程 TCP 返回 `data_only_unsupported` 且不自动启动）；桌面多库同时使用需各库独立运行时目录，无跨库待办汇总；单库旧流程保留。Core/CLI/Hub 支持可选环回 TCP 与显式非环回开关，但不内置 TLS；真实 TLS 终止代理、SSH 隧道与跨主机部署不在当前验证范围。多人实时协作（阶段 6.3）已提供 `events.watch` 长轮询、`asset merge-metadata`/`merge-frame-structure`、`conflict-decisions list` 与桌面事件流/元数据冲突合并面板（帧结构合并仅 CLI/API）；阶段 7 历史库升级/联合工作流与 0.4.0 工作区已通过本地自动测试，完整版/0.4.0 release profile 工件尚未重建；真实原生 GUI 手工走查（无 Vue 挂载/E2E）与 Windows/Arch/CI 实跑未验证。
 - 权限为三档会话能力 + 字段策略 + 权利事实与独立读取访问规则 + 直接导出目标路径安全 + 人工审批；资源/字段/集合读取隔离由独立访问规则实现（Collection/Tag 本身仍为元数据，不参与访问控制），系统不提供 DRM 或自动合规裁决。
 - 独立只读检索服务 `shiori-search` 为可选部署（默认关闭），只计算词法候选并始终经 Core 复核；不可用/超时/截断/复核不一致时自动降级进程内词法检索。
 - 模型提供方当前通过 HTTP 接口接入；真实外部模型未在发布冒烟中验证，需按实际配置评估。
 - 桌面端使用系统 WebView（Linux WebKitGTK / Windows WebView2）；原生窗口行为、文件对话框、拖拽与浅色/深色等系统主题依赖平台组件，需在真实图形桌面会话中验证；浏览器联调环境不能使用本地素材库创建/打开与原生对话框。
-- Linux 与 Windows 原生构建/冒烟、Arch 包安装验证以 `docs/handbook/04-acceptance.md` 的验收记录和 CI 运行结果为准（2026-12-24 已记录 0.3.0 完整版本地 Linux 自动测试、debug 工件校验与首搜冒烟；2026-12-26 已记录 0.3.1 优化迭代本地 Linux 自动测试、版本检查与文档同步；原生对话框/拖拽/Tauri 窗口点击、Windows 原生、Arch 实装、CI 实跑、真实外部模型与 release profile 工件重建待验证）；本地开发环境验证不代表未执行平台的最终结果。
+- Linux 与 Windows 原生构建/冒烟、Arch 包安装验证以 `docs/handbook/04-acceptance.md` 的验收记录和 CI 运行结果为准（2026-12-24 已记录 0.3.0 完整版本地 Linux 自动测试、debug 工件校验与首搜冒烟；2026-12-26 已记录 0.3.1 优化迭代本地 Linux 自动测试、版本检查与文档同步；2026-12-30 已记录 0.4.0 多库工作区与控制层本地 Linux 自动测试、前端 198 项与构建、桌面 Rust 67 项、Tauri debug 构建与版本检查 39 项；原生对话框/拖拽/Tauri 窗口点击、Windows 原生、Arch 实装、CI 实跑、真实外部模型与 release profile 工件重建待验证）；本地开发环境验证不代表未执行平台的最终结果。
 
 ## 9. 故障排查
 
 - **Core 启动退出码**：`1` 内部错误、`2` 参数错误、`3` 已有实例（库锁/同运行时）、`4` 不支持的库 schema（高于当前 Core）、`5` 权限、`6` 运行时/IO。查看 `<RUNTIME>/core.log`（不包含 token 或内容）。
 - **CLI 退出码**：`0` 成功；`1` Core API 错误/操作失败/超时；`2` 命令行语法或配置错误；`core start/restart/upgrade` 传播 Core 启动阶段退出码。
-- **MCP 配置失败**：缺少库目录与运行时目录（`SHIORI_LIBRARY_DIR`/`--library` 与 `SHIORI_RUNTIME_DIR`/`--runtime-dir` 均未提供）、空 `--runtime-dir`、库目录非绝对路径或 `library.json` 缺失/不可读/非法 JSON/`library_id` 非法、非法 `SHIORI_PRINCIPAL_KIND`、非法 `--listen`/`--allow-origin` 时 `shiori-mcp` 不进入协议循环、不写 ready-file，向 stderr 报错并以退出码 `2` 退出；配置库目录后 Core 启动失败/超时（含库 schema 不兼容）、已有 Core 服务另一库或库身份不匹配时退出码 `1`；若同库 Core 运行在自定义运行时目录而 MCP 未提供相同 `SHIORI_RUNTIME_DIR`/`--runtime-dir`，会因库锁在等待后以退出码 `1` 报错并提示检查自定义运行时；`SHIORI_SESSION_TOKEN` 可省略（自动只读会话），仅配置运行时目录时 HTTP 自动模式在 Core 不可达时退出码 `1`。自动只读会话模式在运行期间 Core 切库时返回 `conflict`/`library_mismatch`，显式固定 token 跨库返回 `unauthenticated`/`invalid_token`。stderr 不包含库路径、运行时路径或 token。
+- **MCP 配置失败**：缺少库目录与运行时目录（`SHIORI_LIBRARY_DIR`/`--library` 与 `SHIORI_RUNTIME_DIR`/`--runtime-dir` 均未提供）、空 `--runtime-dir`、库目录非绝对路径或 `library.json` 缺失/不可读/非法 JSON/`library_id` 非法、非法 `SHIORI_PRINCIPAL_KIND`、非法 `--listen`/`--allow-origin`、工作区模式与单库参数冲突（含单库 `--hub-dir`）、未知工作区或 Hub 状态无效时 `shiori-mcp` 不进入协议循环、不写 ready-file，向 stderr 报错并以退出码 `2` 退出；配置库目录后 Core 启动失败/超时（含库 schema 不兼容）、已有 Core 服务另一库或库身份不匹配时退出码 `1`；若同库 Core 运行在自定义运行时目录而 MCP 未提供相同 `SHIORI_RUNTIME_DIR`/`--runtime-dir`，会因库锁在等待后以退出码 `1` 报错并提示检查自定义运行时；`SHIORI_SESSION_TOKEN` 可省略（自动只读会话），仅配置运行时目录时 HTTP 自动模式在 Core 不可达时退出码 `1`。自动只读会话模式在运行期间 Core 切库时返回 `conflict`/`library_mismatch`，显式固定 token 跨库返回 `unauthenticated`/`invalid_token`。stderr 不包含库路径、运行时路径或 token。
 - **HTTP 403/401/406/415**：分别检查 Host 是否为回环实际端口、`Authorization: Bearer` 是否为当前会话 token、`Accept` 是否允许 JSON 或 `text/event-stream`、`Content-Type` 是否为 `application/json`。
 - **桌面无法连接 Core**：确认 Core 已启动且运行时目录与桌面端设置一致；可在桌面欢迎页打开素材库以启动 Core，或使用 `shiori core start`；已连接后可在“设置 → 系统与诊断”停止或重启 Core；Core 退出不会影响已提交数据，重启后自动恢复。
 - **检索无结果**：确认资产处于 active、索引未被暂停（`maintenance pause-index`/`resume-index`）、导入任务已终态；可用 `job diagnose` 与 `maintenance rebuild-index` 检查并重建派生层。

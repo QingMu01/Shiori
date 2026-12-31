@@ -1,7 +1,11 @@
 /**
- * Connection to a Core runtime and the library boot flow. The window only
- * stores which runtime directory it is attached to and the server info Core
- * returned; the admin token and socket live in the Rust bridge.
+ * Connection to Core runtimes and library boot flow (0.4.0 multi-core aware).
+ *
+ * The window stores which runtime/library context it displays and the server
+ * info Core returned; admin tokens and sockets live in the Rust bridge. A
+ * workspace context can stay selected even while its Core is offline, and
+ * switching libraries only changes request routing — it never stops other
+ * Cores or managed MCP endpoints.
  */
 
 import { computed, reactive } from "vue";
@@ -16,6 +20,7 @@ import {
   makeError,
   normalizeError,
   onTransportFailure,
+  setActiveLibraryId,
   transportKind,
   type CoreStartResult,
   type CoreStopResult,
@@ -32,10 +37,16 @@ export interface ConnectionState {
   runtimeDir: string;
   server: AdminServerInfo | null;
   error: ApiError | null;
-  /** Bumped on every successful (re)connect; work started in an older epoch is stale. */
+  /** Bumped on every (re)connect/context switch; older work is stale. */
   epoch: number;
   bootState: BootState;
   bootError: ApiError | null;
+  /** Active workspace context (null in legacy single-library mode). */
+  workspaceId: string | null;
+  activeLibraryId: string | null;
+  activeLibraryAlias: string | null;
+  activeLibraryName: string | null;
+  activeLibraryDir: string | null;
 }
 
 export const connection = reactive<ConnectionState>({
@@ -47,6 +58,11 @@ export const connection = reactive<ConnectionState>({
   epoch: 0,
   bootState: "idle",
   bootError: null,
+  workspaceId: null,
+  activeLibraryId: null,
+  activeLibraryAlias: null,
+  activeLibraryName: null,
+  activeLibraryDir: null,
 });
 
 /** Mirrors `resolve_runtime_dir` in the Rust bridge so the guidance stays true. */
@@ -66,7 +82,92 @@ function recordConnectedLibrary(libraryPath: string | undefined, runtimeDir: str
   void recordRecentLibrary(path, undefined, runtimeDir);
 }
 
-function applyConnected(runtimeDir: string, server: AdminServerInfo, libraryPath?: string): void {
+function setTransportLibrary(libraryId: string | null | undefined): void {
+  setActiveLibraryId(libraryId);
+}
+
+export interface ActiveContext {
+  workspaceId: string | null;
+  libraryId: string | null;
+  libraryAlias?: string | null;
+  libraryName?: string | null;
+  libraryDir?: string | null;
+}
+
+/**
+ * Begins switching the UI context to a workspace/library. Requests route to
+ * the new library immediately; the previous Core keeps running.
+ */
+export function prepareContext(context: ActiveContext): void {
+  const workspaceId = context.workspaceId?.trim() || null;
+  const libraryId = context.libraryId?.trim() || null;
+  const changed =
+    connection.workspaceId !== workspaceId || connection.activeLibraryId !== libraryId;
+  connection.workspaceId = workspaceId;
+  connection.activeLibraryId = libraryId;
+  connection.activeLibraryAlias = context.libraryAlias?.trim() || null;
+  connection.activeLibraryName = context.libraryName?.trim() || null;
+  connection.activeLibraryDir = context.libraryDir?.trim() || null;
+  setTransportLibrary(libraryId);
+  if (changed) {
+    connection.server = null;
+    connection.runtimeDir = "";
+    connection.error = null;
+    connection.status = "connecting";
+    connection.epoch += 1;
+  }
+}
+
+/** Applies a successful `core_start`/`core_connect` result to the active context. */
+export function applyStartResult(result: CoreStartResult): void {
+  const serverLibraryId = result.server.server.library_id;
+  if (!connection.activeLibraryId && serverLibraryId) {
+    connection.activeLibraryId = serverLibraryId;
+  }
+  setTransportLibrary(connection.activeLibraryId ?? serverLibraryId);
+  connection.runtimeDir = result.runtime_dir;
+  connection.server = result.server;
+  connection.status = "connected";
+  connection.error = null;
+  connection.bootState = "ready";
+  connection.bootError = null;
+  connection.activeLibraryDir = result.library_dir || result.server.library_path || connection.activeLibraryDir;
+  connection.epoch += 1;
+  recordConnectedLibrary(result.library_dir || result.server.library_path, result.runtime_dir);
+}
+
+/** Marks the active workspace library offline while keeping its context. */
+export function markContextOffline(error: ApiError | null, libraryId?: string | null): void {
+  if (libraryId !== undefined && libraryId !== null) {
+    connection.activeLibraryId = libraryId;
+    setTransportLibrary(libraryId);
+  }
+  connection.server = null;
+  connection.runtimeDir = "";
+  connection.status = "degraded";
+  connection.error = error;
+  connection.bootState = "ready";
+}
+
+export function clearContext(): void {
+  connection.workspaceId = null;
+  connection.activeLibraryId = null;
+  connection.activeLibraryAlias = null;
+  connection.activeLibraryName = null;
+  connection.activeLibraryDir = null;
+  connection.server = null;
+  connection.runtimeDir = "";
+  connection.status = "idle";
+  connection.error = null;
+  setTransportLibrary(null);
+}
+
+function applyConnected(
+  runtimeDir: string,
+  server: AdminServerInfo,
+  libraryPath?: string,
+  libraryId?: string | null,
+): void {
   connection.runtimeDir = runtimeDir;
   connection.server = server;
   connection.status = "connected";
@@ -74,6 +175,13 @@ function applyConnected(runtimeDir: string, server: AdminServerInfo, libraryPath
   connection.bootState = "ready";
   connection.bootError = null;
   connection.epoch += 1;
+  const resolvedId = libraryId?.trim() || server.server.library_id;
+  connection.activeLibraryId = resolvedId || null;
+  connection.activeLibraryDir = libraryPath?.trim() || server.library_path || null;
+  connection.workspaceId = null;
+  connection.activeLibraryAlias = null;
+  connection.activeLibraryName = null;
+  setTransportLibrary(resolvedId || null);
   recordConnectedLibrary(libraryPath ?? server.library_path, runtimeDir);
 }
 
@@ -84,7 +192,7 @@ export async function connect(runtimeDir?: string): Promise<boolean> {
   try {
     const result = await api.connect(runtimeDir);
     if (current !== attempt) return false;
-    applyConnected(result.runtime_dir, result.server);
+    applyConnected(result.runtime_dir, result.server, undefined, result.library_id);
     return true;
   } catch (error) {
     if (current !== attempt) return false;
@@ -109,6 +217,8 @@ export async function disconnect(): Promise<void> {
     connection.error = null;
     connection.bootState = "ready";
     connection.bootError = null;
+    connection.runtimeDir = "";
+    setTransportLibrary(connection.activeLibraryId);
   }
 }
 
@@ -143,21 +253,30 @@ export async function startCore(libraryDir: string, runtimeDir?: string): Promis
   }
 }
 
-/** Stop the connected Core through the bridge's `admin.shutdown` flow. */
-export async function stopCore(): Promise<CoreStopResult> {
+/**
+ * Stop one Core through the bridge's `admin.shutdown` flow. Without a library
+ * id this targets the currently routed Core. Other Cores stay running.
+ */
+export async function stopCore(libraryId?: string): Promise<CoreStopResult> {
   let result: CoreStopResult;
   try {
-    result = await api.stopCore();
+    result = await api.stopCore(libraryId);
   } catch (error) {
     throw normalizeError(error);
   }
   attempt += 1;
-  connection.runtimeDir = result.runtime_dir;
-  connection.server = null;
-  connection.status = "idle";
-  connection.error = null;
-  connection.bootState = "ready";
-  connection.bootError = null;
+  const stoppedActive =
+    !libraryId || !connection.activeLibraryId || libraryId.trim() === connection.activeLibraryId;
+  if (stoppedActive) {
+    connection.runtimeDir = result.runtime_dir;
+    connection.server = null;
+    connection.status = connection.workspaceId ? "degraded" : "idle";
+    connection.error = null;
+    if (!connection.workspaceId) {
+      connection.activeLibraryId = null;
+      setTransportLibrary(null);
+    }
+  }
   return result;
 }
 
@@ -170,6 +289,7 @@ export async function stopCore(): Promise<CoreStopResult> {
 export async function restartCore(
   libraryDir?: string,
   runtimeDir?: string,
+  libraryId?: string,
 ): Promise<CoreStartResult> {
   const current = ++attempt;
   const previousStatus = connection.status;
@@ -177,15 +297,15 @@ export async function restartCore(
   connection.status = "connecting";
   connection.error = null;
   try {
-    const result = await api.restartCore(libraryDir, runtimeDir);
-    if (current === attempt) applyConnected(result.runtime_dir, result.server, result.library_dir);
+    const result = await api.restartCore(libraryDir, runtimeDir, libraryId);
+    if (current === attempt) applyConnected(result.runtime_dir, result.server, result.library_dir, libraryId);
     return result;
   } catch (error) {
     const apiError = normalizeError(error);
     if (current === attempt) {
       if (apiError.details.stopped === true) {
         connection.server = null;
-        connection.status = "idle";
+        connection.status = connection.workspaceId ? "degraded" : "idle";
         connection.error = apiError;
       } else if (hadServer) {
         connection.status = previousStatus === "degraded" ? "degraded" : "connected";
@@ -212,7 +332,12 @@ async function openOrCreate(
     const result =
       command === "open" ? await desktopLibraryOpen(path) : await desktopLibraryCreate(path);
     if (current === attempt) {
-      applyConnected(result.runtime_dir, result.server, result.library_dir || path.trim());
+      applyConnected(
+        result.runtime_dir,
+        result.server,
+        result.library_dir || path.trim(),
+        result.server.server.library_id,
+      );
     }
     return result;
   } catch (error) {
@@ -237,8 +362,8 @@ export function createLibrary(path: string): Promise<CoreStartResult> {
 }
 
 /**
- * Stop the current Core (if attached) and start the target library. Failures
- * after stopping surface as boot errors so the welcome page can offer retry.
+ * Switches the legacy single-library view to the target library without
+ * stopping any other Core; the bridge starts or adopts the target Core.
  */
 export async function switchLibrary(path: string): Promise<CoreStartResult> {
   const target = path.trim();
@@ -251,8 +376,6 @@ export async function switchLibrary(path: string): Promise<CoreStartResult> {
   connection.bootState = "booting";
   connection.bootError = null;
   try {
-    if (connection.server) await stopCore();
-    connection.bootState = "booting";
     return await openLibrary(target);
   } catch (error) {
     const apiError = normalizeError(error);
@@ -267,9 +390,8 @@ export async function switchLibrary(path: string): Promise<CoreStartResult> {
 }
 
 /**
- * Startup flow: load local preferences, attach to the last running runtime,
- * then open/start the last library if needed. With no saved library, boot
- * finishes ready with `connection.server === null` so WelcomeView is shown.
+ * Startup flow: load preferences and delegate to the workspace-aware context
+ * boot (last workspace first, then legacy last library).
  */
 export function boot(): Promise<void> {
   if (bootPromise) return bootPromise;
@@ -277,29 +399,8 @@ export function boot(): Promise<void> {
     connection.bootState = "booting";
     connection.bootError = null;
     await loadPreferences();
-    const lastLibrary = preferences.last_library?.trim() || "";
-    const lastRuntime = preferences.last_runtime_dir?.trim() || "";
-    const connected = await connect(lastRuntime || undefined);
-    if (connected) return;
-    if (lastLibrary) {
-      try {
-        await openLibrary(lastLibrary);
-        return;
-      } catch (error) {
-        const apiError = normalizeError(error);
-        connection.bootState = "error";
-        connection.bootError = apiError;
-        connection.error = apiError;
-        connection.server = null;
-        connection.status = "idle";
-        return;
-      }
-    }
-    connection.bootState = "ready";
-    connection.bootError = null;
-    connection.error = null;
-    connection.server = null;
-    connection.status = "idle";
+    const { bootContext } = await import("./workspace.ts");
+    await bootContext();
   })();
   bootPromise = run.finally(() => {
     bootPromise = null;
@@ -309,13 +410,32 @@ export function boot(): Promise<void> {
 
 // --- derived display helpers ------------------------------------------------
 
-export const libraryPath = computed(() => connection.server?.library_path?.trim() || "");
+export const libraryPath = computed(
+  () =>
+    connection.server?.library_path?.trim() ||
+    connection.activeLibraryDir?.trim() ||
+    preferences.last_library?.trim() ||
+    "",
+);
 
 export const libraryDisplayName = computed(() => {
-  const path = libraryPath.value || preferences.last_library?.trim() || "";
+  const name = connection.activeLibraryName?.trim();
+  if (name) return name;
+  const alias = connection.activeLibraryAlias?.trim();
+  if (alias) return alias;
+  const path = libraryPath.value;
   if (!path) return "素材库";
   return libraryNameFromPath(path);
 });
+
+/** Workspace context selected but its active library's Core is not reachable. */
+export const workspaceLibraryOffline = computed(
+  () =>
+    connection.workspaceId !== null &&
+    connection.activeLibraryId !== null &&
+    connection.server === null &&
+    connection.status !== "connecting",
+);
 
 /**
  * A transport failure means the admin socket is gone (Core stopped or the

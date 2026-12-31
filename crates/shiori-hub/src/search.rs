@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shiori_api::{
-    AssetGetRequest, AssetView, AssetsGetParams, AssetsGetResult, ContentInspectParams,
+    ApiClient, AssetGetRequest, AssetView, AssetsGetParams, AssetsGetResult, ContentInspectParams,
     ContentInspectResult, ContentReadParams, ContentReadResult, FileRole, MAX_SEARCH_LIMIT,
     PreviewManifest, PreviewReadParams, PreviewReadResult, PreviewsGetParams, PrincipalRef,
     SearchCard, SearchFilters, SearchParams, SearchPreviewRequest, SearchResult, SearchResultLevel,
@@ -16,7 +16,8 @@ use crate::Hub;
 use crate::error::{HubError, core_client_error};
 use crate::library::resolve_library_for_tenant;
 use crate::session::open_data_session;
-use crate::state::{HubState, LibraryRecord, LibraryRef};
+use crate::state::{HubState, LibraryRecord, LibraryRef, WorkspaceRecord};
+use crate::workspace::find_workspace_index;
 
 const RRF_K: f64 = 60.0;
 const MAX_LIBRARY_PAGES: usize = 10;
@@ -203,13 +204,24 @@ struct LibraryOutcome {
     notes: Vec<String>,
 }
 
+/// Cursor payload shared by hub search and workspace data-only search. Older
+/// hub cursors without `workspace_id` remain decodable.
 #[derive(Debug, Clone)]
-struct CursorPayload {
-    fingerprint: String,
-    limit: u32,
-    offset: usize,
-    library_ids: Vec<String>,
-    generations: BTreeMap<String, Option<u64>>,
+pub struct SearchCursor {
+    pub fingerprint: String,
+    pub limit: u32,
+    pub offset: usize,
+    pub library_ids: Vec<String>,
+    pub generations: BTreeMap<String, Option<u64>>,
+    pub workspace_id: Option<String>,
+}
+
+/// Binds a workspace cursor to the workspace id and its full member library
+/// set so membership changes invalidate outstanding cursors.
+#[derive(Debug, Clone)]
+pub struct WorkspaceSearchScope {
+    pub workspace_id: String,
+    pub member_library_ids: Vec<String>,
 }
 
 fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
@@ -263,8 +275,9 @@ fn fingerprint_value(
     params: &HubSearchParams,
     limit: u32,
     library_ids: &[String],
+    workspace: Option<&WorkspaceSearchScope>,
 ) -> String {
-    let value = json!({
+    let mut value = json!({
         "v": CURSOR_VERSION,
         "tenant": tenant_id,
         "principal": principal,
@@ -275,11 +288,17 @@ fn fingerprint_value(
         "preview": params.preview,
         "result_level": params.effective_result_level(),
     });
+    if let Some(scope) = workspace {
+        value["workspace"] = json!({
+            "id": scope.workspace_id,
+            "members": scope.member_library_ids,
+        });
+    }
     sha256_hex(serde_json::to_string(&value).unwrap_or_default())
 }
 
-fn encode_cursor(payload: &CursorPayload) -> String {
-    let value = json!({
+pub fn encode_search_cursor(payload: &SearchCursor) -> String {
+    let mut value = json!({
         "v": CURSOR_VERSION,
         "fp": payload.fingerprint,
         "limit": payload.limit,
@@ -287,12 +306,15 @@ fn encode_cursor(payload: &CursorPayload) -> String {
         "libraries": payload.library_ids,
         "generations": payload.generations,
     });
+    if let Some(workspace_id) = &payload.workspace_id {
+        value["workspace_id"] = json!(workspace_id);
+    }
     let data = hex::encode(serde_json::to_vec(&value).unwrap_or_default());
     let checksum = sha256_hex(format!("shiori-hub-cursor-v1\n{data}"));
     format!("{data}.{checksum}")
 }
 
-fn decode_cursor(cursor: &str) -> Result<CursorPayload, HubError> {
+pub fn decode_search_cursor(cursor: &str) -> Result<SearchCursor, HubError> {
     let invalid = |reason: &str, message: &str| {
         HubError::new("invalid_request", message)
             .with_detail("field", "cursor")
@@ -356,12 +378,18 @@ fn decode_cursor(cursor: &str) -> Result<CursorPayload, HubError> {
         };
         generations.insert(key.clone(), parsed);
     }
-    Ok(CursorPayload {
+    let workspace_id = match value.get("workspace_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(_) => return Err(invalid("invalid_cursor", "cursor is malformed")),
+    };
+    Ok(SearchCursor {
         fingerprint,
         limit,
         offset,
         library_ids,
         generations,
+        workspace_id,
     })
 }
 
@@ -369,7 +397,7 @@ fn select_libraries(
     state: &HubState,
     tenant_id: &str,
     params: &HubSearchParams,
-    cursor: Option<&CursorPayload>,
+    cursor: Option<&SearchCursor>,
 ) -> Result<(Vec<LibraryRecord>, bool), HubError> {
     let tenant_libraries: Vec<LibraryRecord> = state
         .libraries
@@ -448,13 +476,16 @@ fn select_libraries(
     Ok((records, used_cursor_libs))
 }
 
-fn search_one_library(
+fn search_one_library<F>(
     record: &LibraryRecord,
     principal: &PrincipalRef,
     params: &HubSearchParams,
-    cursor_mode: &str,
-) -> Result<LibraryOutcome, HubError> {
-    let mut client = open_data_session(record, principal)?;
+    open_session: &mut F,
+) -> Result<LibraryOutcome, HubError>
+where
+    F: FnMut(&LibraryRecord, &PrincipalRef) -> Result<ApiClient, HubError>,
+{
+    let mut client = open_session(record, principal)?;
     let mut hits = Vec::new();
     let mut page_cursor: Option<String> = None;
     let mut rank_offset: u32 = 0;
@@ -571,7 +602,6 @@ fn search_one_library(
             );
         }
     }
-    let _ = cursor_mode;
     Ok(LibraryOutcome {
         library: record.clone(),
         online: true,
@@ -597,6 +627,396 @@ fn failed_library_outcome(record: &LibraryRecord, error: HubError) -> LibraryOut
     }
 }
 
+fn validate_hub_search_limit(limit: Option<u32>) -> Result<u32, HubError> {
+    match limit {
+        None => Ok(DEFAULT_HUB_LIMIT),
+        Some(value) if !(1..=MAX_HUB_LIMIT).contains(&value) => Err(HubError::new(
+            "invalid_request",
+            format!("limit must be between 1 and {MAX_HUB_LIMIT}"),
+        )
+        .with_detail("field", "limit")
+        .with_detail("reason", "out_of_range")),
+        Some(value) => Ok(value),
+    }
+}
+
+fn cursor_mismatch(message: &str) -> HubError {
+    HubError::new("invalid_request", message)
+        .with_detail("field", "cursor")
+        .with_detail("reason", "cursor_mismatch")
+}
+
+/// Runs cross-library search over already-selected library records using an
+/// injectable per-library data session provider. The hub's own search passes
+/// the admin-verified session helper; workspace data-only search passes a
+/// local-only session opener.
+#[allow(clippy::too_many_arguments)]
+pub fn search_libraries<F>(
+    tenant_id: &str,
+    principal: &PrincipalRef,
+    params: &HubSearchParams,
+    limit: u32,
+    workspace: Option<&WorkspaceSearchScope>,
+    selected: &[LibraryRecord],
+    decoded_cursor: Option<&SearchCursor>,
+    mut open_session: F,
+) -> Result<HubSearchResult, HubError>
+where
+    F: FnMut(&LibraryRecord, &PrincipalRef) -> Result<ApiClient, HubError>,
+{
+    let library_ids: Vec<String> = selected
+        .iter()
+        .map(|record| record.library_id.clone())
+        .collect();
+    let fingerprint =
+        fingerprint_value(tenant_id, principal, params, limit, &library_ids, workspace);
+    let offset = match decoded_cursor {
+        Some(payload) => {
+            if payload.fingerprint != fingerprint || payload.limit != limit {
+                return Err(cursor_mismatch(
+                    "cursor does not match query, filters, limit or libraries",
+                ));
+            }
+            if payload.library_ids != library_ids {
+                return Err(cursor_mismatch("cursor library selection differs"));
+            }
+            if payload.workspace_id.as_deref() != workspace.map(|scope| scope.workspace_id.as_str())
+            {
+                return Err(cursor_mismatch("cursor workspace scope differs"));
+            }
+            payload.offset
+        }
+        None => 0,
+    };
+
+    let mut outcomes = Vec::with_capacity(selected.len());
+    for record in selected {
+        match search_one_library(record, principal, params, &mut open_session) {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(error) if is_unavailable(&error) => {
+                outcomes.push(failed_library_outcome(record, error));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    // Cursor safety: every selected library must have the same index
+    // generation as when the cursor was issued, and online/offline status
+    // must not silently change the merged offset space.
+    let mut current_generations: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    let mut online = 0u32;
+    let mut offline = 0u32;
+    let mut coverage_libraries = Vec::with_capacity(outcomes.len());
+    for outcome in &outcomes {
+        current_generations.insert(outcome.library.library_id.clone(), outcome.index_generation);
+        if outcome.online {
+            online += 1;
+        } else {
+            offline += 1;
+        }
+        coverage_libraries.push(HubLibraryCoverage {
+            library_id: outcome.library.library_id.clone(),
+            library_alias: outcome.library.alias.clone(),
+            library_name: outcome.library.name.clone(),
+            online: outcome.online,
+            index_generation: outcome.index_generation,
+            error_code: outcome.error_code.clone(),
+            error: outcome.error.clone(),
+        });
+    }
+    if let Some(payload) = decoded_cursor {
+        for (library_id, previous) in &payload.generations {
+            let current = current_generations.get(library_id).cloned().flatten();
+            match (previous, current) {
+                (Some(previous), Some(current)) if *previous == current => {}
+                (Some(previous), Some(current)) => {
+                    return Err(HubError::new(
+                        "conflict",
+                        "index generation changed since the cursor was issued",
+                    )
+                    .with_detail("reason", "index_generation_changed")
+                    .with_detail("library_id", library_id.clone())
+                    .with_detail("previous", *previous)
+                    .with_detail("current", current));
+                }
+                (Some(previous), None) => {
+                    return Err(HubError::new(
+                        "conflict",
+                        "a library became unavailable since the cursor was issued",
+                    )
+                    .with_detail("reason", "library_offline")
+                    .with_detail("library_id", library_id.clone())
+                    .with_detail("previous_index_generation", *previous));
+                }
+                (None, Some(current)) => {
+                    return Err(HubError::new(
+                        "conflict",
+                        "a previously offline library is now available",
+                    )
+                    .with_detail("reason", "index_generation_changed")
+                    .with_detail("library_id", library_id.clone())
+                    .with_detail("previous", Value::Null)
+                    .with_detail("current", current));
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    let mut capped = false;
+    let mut notes: Vec<String> = Vec::new();
+    for outcome in &outcomes {
+        capped |= outcome.capped;
+        notes.extend(outcome.notes.iter().cloned());
+    }
+
+    // Merge by content fingerprint; each source rank contributes an RRF score
+    // so raw scores from different model spaces are never compared. Frame-level
+    // results also include frame_key so distinct frames of the same version
+    // stay separate while identical frames still deduplicate.
+    let result_level = params.effective_result_level();
+    let mut groups: BTreeMap<String, Vec<LibraryHit>> = BTreeMap::new();
+    for outcome in outcomes {
+        for hit in outcome.hits {
+            let key = if result_level == SearchResultLevel::Frame {
+                format!(
+                    "{}|{}",
+                    hit.fingerprint,
+                    hit.card.frame_key.as_deref().unwrap_or("")
+                )
+            } else {
+                hit.fingerprint.clone()
+            };
+            groups.entry(key).or_default().push(hit);
+        }
+    }
+    let mut merged: Vec<(LibraryHit, Vec<LibraryHit>)> = Vec::with_capacity(groups.len());
+    for (_, mut hits) in groups {
+        hits.sort_by(compare_hits);
+        let representative = hits.remove(0);
+        merged.push((representative, hits));
+    }
+    merged.sort_by(|left, right| compare_representatives(&left.0, &right.0));
+
+    let total = merged.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit as usize).min(total);
+    let page = &merged[start..end];
+    let items: Vec<HubSearchCard> = page
+        .iter()
+        .map(|(representative, duplicates)| {
+            let shared_version_id = duplicates
+                .iter()
+                .any(|dup| dup.card.version_id == representative.card.version_id);
+            HubSearchCard {
+                card: representative.card.clone(),
+                library_id: representative.library.library_id.clone(),
+                library_alias: representative.library.alias.clone(),
+                library_name: representative.library.name.clone(),
+                duplicate_sources: duplicates
+                    .iter()
+                    .map(|dup| HubDuplicateSource {
+                        library_id: dup.library.library_id.clone(),
+                        library_alias: dup.library.alias.clone(),
+                        library_name: dup.library.name.clone(),
+                        asset_id: dup.card.asset_id.clone(),
+                        version_id: dup.card.version_id.clone(),
+                        title: dup.card.title.clone(),
+                        rank: dup.rank,
+                        score: dup.score,
+                    })
+                    .collect(),
+                rank: representative.rank,
+                score: representative.score,
+                shared_version_id,
+            }
+        })
+        .collect();
+
+    let requested = selected.len() as u32;
+    let partial = offline > 0;
+    let coverage = HubCoverage {
+        requested,
+        online,
+        offline,
+        partial,
+        libraries: coverage_libraries,
+    };
+    let mut index_generations = BTreeMap::new();
+    for (library_id, generation) in &current_generations {
+        if let Some(generation) = generation {
+            index_generations.insert(library_id.clone(), *generation);
+        }
+    }
+    let mut truncation_reasons = Vec::new();
+    if offline > 0 {
+        truncation_reasons.push("offline_libraries".to_string());
+    }
+    if capped {
+        truncation_reasons.push("library_result_limit".to_string());
+    }
+    if online > 1 {
+        notes.push("hub_rrf_merge".to_string());
+        notes.push("mixed_model_spaces".to_string());
+    }
+    if offline > 0 && online == 0 {
+        notes.push("all_libraries_offline".to_string());
+    }
+    notes.sort();
+    notes.dedup();
+
+    let has_more = end < total;
+    let next_cursor = if has_more {
+        Some(encode_search_cursor(&SearchCursor {
+            fingerprint: fingerprint.clone(),
+            limit,
+            offset: end,
+            library_ids: library_ids.clone(),
+            generations: current_generations.clone(),
+            workspace_id: workspace.map(|scope| scope.workspace_id.clone()),
+        }))
+    } else {
+        None
+    };
+    let truncated = partial || capped;
+    Ok(HubSearchResult {
+        query: params.query.clone(),
+        filters: params.filters.clone(),
+        items,
+        coverage,
+        index_generations,
+        has_more,
+        next_cursor,
+        truncated,
+        truncation_reasons,
+        notes,
+    })
+}
+
+fn workspace_member_records(
+    state: &HubState,
+    tenant: &str,
+    workspace: &WorkspaceRecord,
+) -> Result<Vec<LibraryRecord>, HubError> {
+    if workspace.libraries.is_empty() {
+        return Err(
+            HubError::new("invalid_request", "workspace has no libraries")
+                .with_detail("field", "libraries")
+                .with_detail("reason", "empty_libraries")
+                .with_detail("workspace_id", workspace.id.clone()),
+        );
+    }
+    let mut records = Vec::with_capacity(workspace.libraries.len());
+    for member in &workspace.libraries {
+        let record = state
+            .libraries
+            .iter()
+            .find(|library| {
+                library.tenant_id_or_default() == tenant
+                    && library.library_id == member.library_id
+            })
+            .ok_or_else(|| {
+                HubError::new(
+                    "library_mismatch",
+                    format!(
+                        "workspace `{}` references library {} which is no longer registered in tenant `{tenant}`",
+                        workspace.id, member.library_id
+                    ),
+                )
+                .with_detail("reason", "workspace_library_missing")
+                .with_detail("workspace_id", workspace.id.clone())
+                .with_detail("library_alias", member.library_alias.clone())
+                .with_detail("library_id", member.library_id.clone())
+            })?;
+        if record.alias != member.library_alias {
+            return Err(HubError::new(
+                "library_mismatch",
+                format!(
+                    "workspace `{}` snapshot alias `{}` does not match registered alias `{}`",
+                    workspace.id, member.library_alias, record.alias
+                ),
+            )
+            .with_detail("reason", "workspace_library_alias_changed")
+            .with_detail("workspace_id", workspace.id.clone())
+            .with_detail("expected_alias", member.library_alias.clone())
+            .with_detail("actual_alias", record.alias.clone())
+            .with_detail("library_id", member.library_id.clone()));
+        }
+        records.push(record.clone());
+    }
+    Ok(records)
+}
+
+fn select_workspace_libraries(
+    members: &[LibraryRecord],
+    workspace_id: &str,
+    params: &HubSearchParams,
+    cursor: Option<&SearchCursor>,
+) -> Result<Vec<LibraryRecord>, HubError> {
+    let explicit = params.libraries.as_ref().filter(|items| !items.is_empty());
+    match (explicit, cursor) {
+        (Some(specs), _) => {
+            let mut selected = Vec::new();
+            let mut seen = BTreeSet::new();
+            for raw in specs {
+                let spec = raw.trim();
+                let record = members
+                    .iter()
+                    .find(|record| record.alias == spec || record.library_id == spec)
+                    .ok_or_else(|| {
+                        HubError::new(
+                            "invalid_request",
+                            format!("library `{raw}` is not part of workspace `{workspace_id}`"),
+                        )
+                        .with_detail("field", "libraries")
+                        .with_detail("reason", "library_not_in_workspace")
+                        .with_detail("workspace_id", workspace_id.to_string())
+                        .with_detail("library", raw.clone())
+                    })?;
+                if seen.insert(record.library_id.clone()) {
+                    selected.push(record.clone());
+                }
+            }
+            if let Some(payload) = cursor {
+                let selected_ids: Vec<String> = selected
+                    .iter()
+                    .map(|record| record.library_id.clone())
+                    .collect();
+                if selected_ids != payload.library_ids {
+                    return Err(cursor_mismatch("cursor library selection differs"));
+                }
+            }
+            Ok(selected)
+        }
+        (None, Some(payload)) => {
+            let mut selected = Vec::new();
+            for id in &payload.library_ids {
+                let record = members
+                    .iter()
+                    .find(|record| record.library_id == *id)
+                    .ok_or_else(|| {
+                        cursor_mismatch(
+                            "cursor references a library that is no longer in the workspace",
+                        )
+                    })?;
+                selected.push(record.clone());
+            }
+            Ok(selected)
+        }
+        (None, None) => {
+            if params.libraries.is_some() {
+                return Err(HubError::new(
+                    "invalid_request",
+                    "libraries selection must not be empty",
+                )
+                .with_detail("field", "libraries")
+                .with_detail("reason", "empty_selection"));
+            }
+            Ok(members.to_vec())
+        }
+    }
+}
+
 impl Hub {
     pub fn search(&self, params: HubSearchParams) -> Result<HubSearchResult, HubError> {
         let state = self.load_state()?;
@@ -604,254 +1024,82 @@ impl Hub {
             .principal
             .clone()
             .unwrap_or_else(|| state.principal.clone());
-        let limit = match params.limit {
-            None => DEFAULT_HUB_LIMIT,
-            Some(value) if !(1..=MAX_HUB_LIMIT).contains(&value) => {
-                return Err(HubError::new(
-                    "invalid_request",
-                    format!("limit must be between 1 and {MAX_HUB_LIMIT}"),
-                )
-                .with_detail("field", "limit")
-                .with_detail("reason", "out_of_range"));
-            }
-            Some(value) => value,
-        };
+        let limit = validate_hub_search_limit(params.limit)?;
         let decoded_cursor = match params.cursor.as_deref() {
             None => None,
-            Some(cursor) => Some(decode_cursor(cursor)?),
+            Some(cursor) => Some(decode_search_cursor(cursor)?),
         };
         let tenant_id = self.tenant_id.clone();
         let (selected, _) = select_libraries(&state, &tenant_id, &params, decoded_cursor.as_ref())?;
-        let library_ids: Vec<String> = selected
+        search_libraries(
+            &tenant_id,
+            &principal,
+            &params,
+            limit,
+            None,
+            &selected,
+            decoded_cursor.as_ref(),
+            open_data_session,
+        )
+    }
+
+    /// Searches the workspace's member libraries using local data-only
+    /// sessions (no admin channel, no admin token). Explicit `libraries` are
+    /// restricted to workspace members; omitting them selects every member.
+    pub fn search_workspace_data_only(
+        &self,
+        workspace_id: &str,
+        principal: &PrincipalRef,
+        params: HubSearchParams,
+    ) -> Result<HubSearchResult, HubError> {
+        self.search_workspace_with_provider(workspace_id, principal, params, |record, principal| {
+            crate::session::open_data_only_session(record, principal)
+        })
+    }
+
+    /// Workspace search with an injectable per-library session provider so
+    /// callers can ensure local Cores or substitute a different data opener.
+    pub fn search_workspace_with_provider<F>(
+        &self,
+        workspace_id: &str,
+        principal: &PrincipalRef,
+        params: HubSearchParams,
+        open_session: F,
+    ) -> Result<HubSearchResult, HubError>
+    where
+        F: FnMut(&LibraryRecord, &PrincipalRef) -> Result<ApiClient, HubError>,
+    {
+        let workspace_id = crate::workspace::validate_workspace_id(workspace_id)?;
+        let state = self.load_state()?;
+        let tenant_id = self.tenant_id.clone();
+        let index = find_workspace_index(&state, &tenant_id, &workspace_id)?;
+        let workspace = state.workspaces[index].clone();
+        let members = workspace_member_records(&state, &tenant_id, &workspace)?;
+        let member_library_ids: Vec<String> = members
             .iter()
             .map(|record| record.library_id.clone())
             .collect();
-        let fingerprint = fingerprint_value(&tenant_id, &principal, &params, limit, &library_ids);
-        let offset = match &decoded_cursor {
-            Some(payload) => {
-                if payload.fingerprint != fingerprint || payload.limit != limit {
-                    return Err(HubError::new(
-                        "invalid_request",
-                        "cursor does not match query, filters, limit or libraries",
-                    )
-                    .with_detail("field", "cursor")
-                    .with_detail("reason", "cursor_mismatch"));
-                }
-                if payload.library_ids != library_ids {
-                    return Err(HubError::new(
-                        "invalid_request",
-                        "cursor library selection differs",
-                    )
-                    .with_detail("field", "cursor")
-                    .with_detail("reason", "cursor_mismatch"));
-                }
-                payload.offset
-            }
-            None => 0,
+        let limit = validate_hub_search_limit(params.limit)?;
+        let decoded_cursor = match params.cursor.as_deref() {
+            None => None,
+            Some(cursor) => Some(decode_search_cursor(cursor)?),
         };
-
-        let mut outcomes = Vec::with_capacity(selected.len());
-        for record in &selected {
-            match search_one_library(record, &principal, &params, "search") {
-                Ok(outcome) => outcomes.push(outcome),
-                Err(error) if is_unavailable(&error) => {
-                    outcomes.push(failed_library_outcome(record, error));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-
-        // Cursor safety: every selected library must have the same index
-        // generation as when the cursor was issued, and online/offline status
-        // must not silently change the merged offset space.
-        let mut current_generations: BTreeMap<String, Option<u64>> = BTreeMap::new();
-        let mut online = 0u32;
-        let mut offline = 0u32;
-        let mut coverage_libraries = Vec::with_capacity(outcomes.len());
-        for outcome in &outcomes {
-            current_generations
-                .insert(outcome.library.library_id.clone(), outcome.index_generation);
-            if outcome.online {
-                online += 1;
-            } else {
-                offline += 1;
-            }
-            coverage_libraries.push(HubLibraryCoverage {
-                library_id: outcome.library.library_id.clone(),
-                library_alias: outcome.library.alias.clone(),
-                library_name: outcome.library.name.clone(),
-                online: outcome.online,
-                index_generation: outcome.index_generation,
-                error_code: outcome.error_code.clone(),
-                error: outcome.error.clone(),
-            });
-        }
-        if let Some(payload) = &decoded_cursor {
-            for (library_id, previous) in &payload.generations {
-                let current = current_generations.get(library_id).cloned().flatten();
-                match (previous, current) {
-                    (Some(previous), Some(current)) if *previous == current => {}
-                    (Some(previous), Some(current)) => {
-                        return Err(HubError::new(
-                            "conflict",
-                            "index generation changed since the cursor was issued",
-                        )
-                        .with_detail("reason", "index_generation_changed")
-                        .with_detail("library_id", library_id.clone())
-                        .with_detail("previous", *previous)
-                        .with_detail("current", current));
-                    }
-                    (Some(previous), None) => {
-                        return Err(HubError::new(
-                            "conflict",
-                            "a library became unavailable since the cursor was issued",
-                        )
-                        .with_detail("reason", "library_offline")
-                        .with_detail("library_id", library_id.clone())
-                        .with_detail("previous_index_generation", *previous));
-                    }
-                    (None, Some(current)) => {
-                        return Err(HubError::new(
-                            "conflict",
-                            "a previously offline library is now available",
-                        )
-                        .with_detail("reason", "index_generation_changed")
-                        .with_detail("library_id", library_id.clone())
-                        .with_detail("previous", Value::Null)
-                        .with_detail("current", current));
-                    }
-                    (None, None) => {}
-                }
-            }
-        }
-
-        let mut capped = false;
-        let mut notes: Vec<String> = Vec::new();
-        for outcome in &outcomes {
-            capped |= outcome.capped;
-            notes.extend(outcome.notes.iter().cloned());
-        }
-
-        // Merge by content fingerprint; each source rank contributes an RRF
-        // score so raw scores from different model spaces are never compared.
-        // Frame-level results also include frame_key so distinct frames of the
-        // same version stay separate while identical frames still deduplicate.
-        let result_level = params.effective_result_level();
-        let mut groups: BTreeMap<String, Vec<LibraryHit>> = BTreeMap::new();
-        for outcome in outcomes {
-            for hit in outcome.hits {
-                let key = if result_level == SearchResultLevel::Frame {
-                    format!(
-                        "{}|{}",
-                        hit.fingerprint,
-                        hit.card.frame_key.as_deref().unwrap_or("")
-                    )
-                } else {
-                    hit.fingerprint.clone()
-                };
-                groups.entry(key).or_default().push(hit);
-            }
-        }
-        let mut merged: Vec<(LibraryHit, Vec<LibraryHit>)> = Vec::with_capacity(groups.len());
-        for (_, mut hits) in groups {
-            hits.sort_by(compare_hits);
-            let representative = hits.remove(0);
-            merged.push((representative, hits));
-        }
-        merged.sort_by(|left, right| compare_representatives(&left.0, &right.0));
-
-        let total = merged.len();
-        let start = offset.min(total);
-        let end = start.saturating_add(limit as usize).min(total);
-        let page = &merged[start..end];
-        let items: Vec<HubSearchCard> = page
-            .iter()
-            .map(|(representative, duplicates)| {
-                let shared_version_id = duplicates
-                    .iter()
-                    .any(|dup| dup.card.version_id == representative.card.version_id);
-                HubSearchCard {
-                    card: representative.card.clone(),
-                    library_id: representative.library.library_id.clone(),
-                    library_alias: representative.library.alias.clone(),
-                    library_name: representative.library.name.clone(),
-                    duplicate_sources: duplicates
-                        .iter()
-                        .map(|dup| HubDuplicateSource {
-                            library_id: dup.library.library_id.clone(),
-                            library_alias: dup.library.alias.clone(),
-                            library_name: dup.library.name.clone(),
-                            asset_id: dup.card.asset_id.clone(),
-                            version_id: dup.card.version_id.clone(),
-                            title: dup.card.title.clone(),
-                            rank: dup.rank,
-                            score: dup.score,
-                        })
-                        .collect(),
-                    rank: representative.rank,
-                    score: representative.score,
-                    shared_version_id,
-                }
-            })
-            .collect();
-
-        let requested = selected.len() as u32;
-        let partial = offline > 0;
-        let coverage = HubCoverage {
-            requested,
-            online,
-            offline,
-            partial,
-            libraries: coverage_libraries,
+        let selected =
+            select_workspace_libraries(&members, &workspace.id, &params, decoded_cursor.as_ref())?;
+        let scope = WorkspaceSearchScope {
+            workspace_id: workspace.id,
+            member_library_ids,
         };
-        let mut index_generations = BTreeMap::new();
-        for (library_id, generation) in &current_generations {
-            if let Some(generation) = generation {
-                index_generations.insert(library_id.clone(), *generation);
-            }
-        }
-        let mut truncation_reasons = Vec::new();
-        if offline > 0 {
-            truncation_reasons.push("offline_libraries".to_string());
-        }
-        if capped {
-            truncation_reasons.push("library_result_limit".to_string());
-        }
-        if online > 1 {
-            notes.push("hub_rrf_merge".to_string());
-            notes.push("mixed_model_spaces".to_string());
-        }
-        if offline > 0 && online == 0 {
-            notes.push("all_libraries_offline".to_string());
-        }
-        notes.sort();
-        notes.dedup();
-
-        let has_more = end < total;
-        let next_cursor = if has_more {
-            Some(encode_cursor(&CursorPayload {
-                fingerprint: fingerprint.clone(),
-                limit,
-                offset: end,
-                library_ids: library_ids.clone(),
-                generations: current_generations.clone(),
-            }))
-        } else {
-            None
-        };
-        let truncated = partial || capped;
-        Ok(HubSearchResult {
-            query: params.query.clone(),
-            filters: params.filters.clone(),
-            items,
-            coverage,
-            index_generations,
-            has_more,
-            next_cursor,
-            truncated,
-            truncation_reasons,
-            notes,
-        })
+        search_libraries(
+            &tenant_id,
+            principal,
+            &params,
+            limit,
+            Some(&scope),
+            &selected,
+            decoded_cursor.as_ref(),
+            open_session,
+        )
     }
 
     pub fn asset_get(
@@ -1028,26 +1276,81 @@ mod tests {
         let mut generations = BTreeMap::new();
         generations.insert("lib-a".to_string(), Some(7));
         generations.insert("lib-b".to_string(), None);
-        let payload = CursorPayload {
+        let payload = SearchCursor {
             fingerprint: "fp".to_string(),
             limit: 10,
             offset: 20,
             library_ids: vec!["lib-a".to_string(), "lib-b".to_string()],
-            generations,
+            generations: generations.clone(),
+            workspace_id: None,
         };
-        let cursor = encode_cursor(&payload);
-        let decoded = decode_cursor(&cursor).expect("decode cursor");
+        let cursor = encode_search_cursor(&payload);
+        let decoded = decode_search_cursor(&cursor).expect("decode cursor");
         assert_eq!(decoded.fingerprint, "fp");
         assert_eq!(decoded.limit, 10);
         assert_eq!(decoded.offset, 20);
         assert_eq!(decoded.library_ids, vec!["lib-a", "lib-b"]);
         assert_eq!(decoded.generations["lib-a"], Some(7));
         assert_eq!(decoded.generations["lib-b"], None);
+        assert_eq!(decoded.workspace_id, None);
         let tampered = format!("{}0", cursor);
-        let error = decode_cursor(&tampered).expect_err("tampered cursor");
+        let error = decode_search_cursor(&tampered).expect_err("tampered cursor");
         assert_eq!(error.code, "invalid_request");
         assert_eq!(error.details["reason"], json!("invalid_cursor"));
-        assert!(decode_cursor("not-a-cursor").is_err());
+        assert!(decode_search_cursor("not-a-cursor").is_err());
+
+        let workspace_payload = SearchCursor {
+            fingerprint: "fp2".to_string(),
+            limit: 5,
+            offset: 0,
+            library_ids: vec!["lib-a".to_string()],
+            generations,
+            workspace_id: Some("ws-1".to_string()),
+        };
+        let workspace_cursor = encode_search_cursor(&workspace_payload);
+        let decoded = decode_search_cursor(&workspace_cursor).expect("decode workspace cursor");
+        assert_eq!(decoded.workspace_id.as_deref(), Some("ws-1"));
+        assert_eq!(decoded.library_ids, vec!["lib-a"]);
+    }
+
+    #[test]
+    fn fingerprint_binds_workspace_scope_without_changing_legacy_hub_cursors() {
+        let principal = PrincipalRef {
+            kind: shiori_api::PrincipalKind::Ai,
+            id: "shiori-hub".to_string(),
+            display_name: None,
+        };
+        let params = HubSearchParams {
+            query: Some("hero".to_string()),
+            ..HubSearchParams::default()
+        };
+        let ids = vec!["lib-a".to_string()];
+        let legacy = fingerprint_value("default", &principal, &params, 10, &ids, None);
+        let scope = WorkspaceSearchScope {
+            workspace_id: "ws-1".to_string(),
+            member_library_ids: ids.clone(),
+        };
+        let workspace = fingerprint_value("default", &principal, &params, 10, &ids, Some(&scope));
+        assert_ne!(legacy, workspace);
+        let changed_scope = WorkspaceSearchScope {
+            workspace_id: "ws-1".to_string(),
+            member_library_ids: vec!["lib-a".to_string(), "lib-b".to_string()],
+        };
+        let changed = fingerprint_value(
+            "default",
+            &principal,
+            &params,
+            10,
+            &ids,
+            Some(&changed_scope),
+        );
+        assert_ne!(workspace, changed);
+        // Same inputs stay deterministic; workspace scope addition does not
+        // alter the legacy digest when workspace is None.
+        assert_eq!(
+            legacy,
+            fingerprint_value("default", &principal, &params, 10, &ids, None)
+        );
     }
 
     #[test]

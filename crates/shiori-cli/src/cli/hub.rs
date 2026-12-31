@@ -31,7 +31,7 @@ use super::{CliError, client_error_message, load_json_or_file, print_json};
 // ---------------------------------------------------------------------------
 // Hub (multi-library coordinator) commands
 // ---------------------------------------------------------------------------
-fn hub_error_message(error: &shiori_hub::HubError) -> String {
+pub(crate) fn hub_error_message(error: &shiori_hub::HubError) -> String {
     let mut message = format!("{}: {}", error.code, error.message);
     if error
         .details
@@ -49,7 +49,7 @@ fn hub_error_message(error: &shiori_hub::HubError) -> String {
     message
 }
 
-fn hub_print_json<T: serde::Serialize>(value: &T) -> Result<(), CliError> {
+pub(crate) fn hub_print_json<T: serde::Serialize>(value: &T) -> Result<(), CliError> {
     let value = serde_json::to_value(value)
         .map_err(|error| CliError::new(format!("JSON encode failed: {error}")))?;
     print_json(&value)

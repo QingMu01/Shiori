@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from "vue";
 
 import ErrorNotice from "../components/ui/ErrorNotice.vue";
 import PathField from "../components/ui/PathField.vue";
+import WorkspaceManager from "../components/workspace/WorkspaceManager.vue";
 import {
   desktopInfo as fetchDesktopInfo,
   isDesktopAvailable,
@@ -21,6 +22,14 @@ import {
 } from "../stores/connection.ts";
 import { notifyError } from "../stores/notice.ts";
 import { preferences, removeRecentLibrary } from "../stores/preferences.ts";
+import {
+  activeWorkspaceLibrary,
+  enterWorkspace,
+  leaveWorkspace,
+  refreshWorkspaces,
+  workspace,
+} from "../stores/workspace.ts";
+import { hubLibraryTitle } from "../core/shell/hub.ts";
 
 const desktopAvailable = isDesktopAvailable();
 
@@ -43,6 +52,11 @@ const createError = ref<ApiError | null>(null);
 const runtimeDir = ref("");
 const connectBusy = ref(false);
 const connectError = ref<ApiError | null>(null);
+
+const workspaceManagerOpen = ref(false);
+const workspaceEntering = ref("");
+const workspaceEnterError = ref<ApiError | null>(null);
+const workspaceListLoading = ref(false);
 
 const defaultParent = computed(() => info.value?.default_library_parent ?? "");
 
@@ -171,6 +185,7 @@ async function submitCreate(): Promise<void> {
   const target = resolvedTarget.value;
   if (!target) return;
   dismissStartupError();
+  leaveWorkspace();
   createBusy.value = true;
   createError.value = null;
   try {
@@ -192,6 +207,7 @@ async function openExisting(): Promise<void> {
     const picked = await pickDirectory({ title: "选择已有素材库文件夹" });
     if (!picked) return;
     openExistingStage.value = "opening";
+    leaveWorkspace();
     await openLibrary(picked);
   } catch (caught) {
     openError.value = normalizeError(caught);
@@ -206,6 +222,7 @@ async function openRecent(entry: RecentLibrary): Promise<void> {
   openError.value = null;
   openingPath.value = entry.path;
   try {
+    leaveWorkspace();
     await openLibrary(entry.path);
   } catch (caught) {
     openError.value = normalizeError(caught);
@@ -232,6 +249,7 @@ async function submitConnect(): Promise<void> {
   connectBusy.value = true;
   connectError.value = null;
   try {
+    leaveWorkspace();
     const connected = await connectRunning(runtimeDir.value.trim() || undefined);
     if (!connected) connectError.value = connection.error;
   } catch (caught) {
@@ -241,8 +259,39 @@ async function submitConnect(): Promise<void> {
   }
 }
 
+async function loadWorkspaceList(): Promise<void> {
+  if (!desktopAvailable) return;
+  workspaceListLoading.value = true;
+  try {
+    await refreshWorkspaces();
+  } finally {
+    workspaceListLoading.value = false;
+  }
+}
+
+async function openWorkspace(workspaceId: string): Promise<void> {
+  if (workspaceEntering.value) return;
+  workspaceEntering.value = workspaceId;
+  workspaceEnterError.value = null;
+  try {
+    const entered = await enterWorkspace(workspaceId);
+    if (!entered) {
+      workspaceEnterError.value =
+        workspace.statusError ??
+        normalizeError(new Error("无法进入工作区，请检查工作区成员与 Hub 状态。"));
+    }
+  } catch (caught) {
+    workspaceEnterError.value = normalizeError(caught);
+  } finally {
+    workspaceEntering.value = "";
+  }
+}
+
 onMounted(() => {
-  if (desktopAvailable) void loadDesktopInfo();
+  if (desktopAvailable) {
+    void loadDesktopInfo();
+    void loadWorkspaceList();
+  }
 });
 </script>
 
@@ -297,6 +346,80 @@ onMounted(() => {
             </div>
           </div>
 
+          <div class="flex flex-col gap-2 rounded-box border border-base-300 bg-base-200/40 p-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 class="text-base font-semibold">工作区（多库只读控制台）</h2>
+                <p class="text-xs text-base-content/70">
+                  工作区组合多个已注册素材库并提供默认库；关闭桌面后各库 Core 仍独立运行。AI 可通过工作区只读模式跨库检索，写操作仍按单库会话权限执行。
+                </p>
+              </div>
+              <div class="flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  :disabled="!desktopAvailable || workspaceListLoading"
+                  @click="loadWorkspaceList"
+                >
+                  {{ workspaceListLoading ? "刷新中…" : "刷新" }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-outline btn-xs"
+                  :disabled="!desktopAvailable"
+                  @click="workspaceManagerOpen = true"
+                >
+                  管理工作区与素材库…
+                </button>
+              </div>
+            </div>
+            <ErrorNotice v-if="workspace.error" :error="workspace.error" title="读取工作区失败" compact />
+            <ErrorNotice v-if="workspaceEnterError" :error="workspaceEnterError" title="进入工作区失败" compact />
+            <div v-if="!desktopAvailable" class="text-xs text-base-content/50">
+              工作区与多库管理仅在桌面应用中可用。
+            </div>
+            <div v-else-if="workspace.workspaces.length === 0 && !workspace.loading" class="text-xs text-base-content/60">
+              还没有工作区。可先打开「管理工作区与素材库…」注册素材库并创建工作区；下方单库模式仍可正常使用。
+            </div>
+            <ul v-else class="flex flex-col gap-1.5">
+              <li
+                v-for="item in workspace.workspaces"
+                :key="item.id"
+                class="flex min-w-0 flex-wrap items-center gap-2 rounded-box border border-base-300 bg-base-100 px-2.5 py-2"
+              >
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="truncate text-sm font-medium">{{ item.name || item.id }}</span>
+                    <span class="font-mono text-[11px] text-base-content/50">{{ item.id }}</span>
+                    <span class="badge badge-ghost badge-xs">默认 {{ item.default_library }}</span>
+                  </div>
+                  <div class="mt-0.5 flex flex-wrap gap-1 text-[11px] text-base-content/60">
+                    <span
+                      v-for="member in item.libraries"
+                      :key="`${member.library_alias}:${member.library_id}`"
+                      class="font-mono"
+                    >
+                      {{ member.library_alias }}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-xs shrink-0"
+                  :disabled="workspaceEntering !== ''"
+                  @click="openWorkspace(item.id)"
+                >
+                  <span v-if="workspaceEntering === item.id" class="loading loading-spinner loading-xs"></span>
+                  {{ workspaceEntering === item.id ? "进入中…" : "进入工作区" }}
+                </button>
+              </li>
+            </ul>
+            <div v-if="workspace.activeWorkspaceId && activeWorkspaceLibrary" class="text-xs text-base-content/60">
+              上次活动工作区：<span class="font-mono">{{ workspace.activeWorkspaceId }}</span>
+              · 活动库：{{ hubLibraryTitle({ alias: activeWorkspaceLibrary.alias, name: activeWorkspaceLibrary.name }) }}
+            </div>
+          </div>
+
           <div class="grid gap-3 sm:grid-cols-2">
             <div class="flex flex-col gap-2 rounded-box border border-base-300 bg-base-200/40 p-4">
               <h2 class="text-base font-semibold">创建新素材库</h2>
@@ -314,9 +437,9 @@ onMounted(() => {
               </button>
             </div>
             <div class="flex flex-col gap-2 rounded-box border border-base-300 bg-base-200/40 p-4">
-              <h2 class="text-base font-semibold">打开已有素材库</h2>
+              <h2 class="text-base font-semibold">打开已有素材库（单库兼容）</h2>
               <p class="text-xs text-base-content/70">
-                选择一个已有的 Shiori 素材库文件夹，Core 会在后台启动并保持运行。
+                选择一个已有的 Shiori 素材库文件夹，Core 会在后台启动并保持运行；切换库不会停止其他库的 Core。
               </p>
               <button
                 type="button"
@@ -444,6 +567,17 @@ onMounted(() => {
         关闭窗口后 Core 可继续在后台为 AI 服务；可在「设置 > 系统与诊断」停止 Core 或切换素材库。
       </p>
     </div>
+
+    <dialog class="modal" :class="{ 'modal-open': workspaceManagerOpen }" aria-label="工作区与素材库管理">
+      <div class="modal-box max-h-[92vh] w-[min(72rem,calc(100vw-2rem))] max-w-none overflow-y-auto">
+        <div class="mb-2 flex items-center justify-between gap-2">
+          <h3 class="text-lg font-semibold">工作区与素材库管理</h3>
+          <button type="button" class="btn btn-ghost btn-sm" @click="workspaceManagerOpen = false">关闭</button>
+        </div>
+        <WorkspaceManager v-if="workspaceManagerOpen" />
+      </div>
+      <div class="modal-backdrop" @click="workspaceManagerOpen = false"></div>
+    </dialog>
 
     <dialog class="modal" :class="{ 'modal-open': createOpen }">
       <div class="modal-box max-w-xl">

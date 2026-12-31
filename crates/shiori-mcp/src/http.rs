@@ -13,8 +13,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use shiori_api::{ApiError, ErrorCode};
 
-use crate::core_client::CoreConfig;
-use crate::server::{McpServer, is_server_notification, rpc_error};
+use crate::server::{McpServer, ServerConfig, is_server_notification, rpc_error};
 
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BATCH_ITEMS: usize = 32;
@@ -158,7 +157,7 @@ fn parse_origin(value: &str) -> Result<(String, String, u16), ()> {
 }
 
 pub struct HttpOptions {
-    pub core: CoreConfig,
+    pub config: ServerConfig,
     pub listen: SocketAddr,
     pub allowed_origins: Vec<AllowedOrigin>,
     pub ready_file: Option<PathBuf>,
@@ -247,18 +246,45 @@ impl Drop for ReadyFileGuard {
     }
 }
 
+/// Workspace mode uses a process-level bearer token independent of any Core
+/// session token. An explicit `SHIORI_MCP_HTTP_TOKEN` is honoured (and never
+/// written to the ready-file); otherwise a high-entropy token is generated and
+/// exposed only through the private ready-file `token` field.
+fn workspace_http_token() -> Result<(String, bool), ()> {
+    if let Ok(value) = std::env::var("SHIORI_MCP_HTTP_TOKEN") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Ok((trimmed.to_string(), false));
+        }
+    }
+    let first = uuid::Uuid::new_v4().simple().to_string();
+    let second = uuid::Uuid::new_v4().simple().to_string();
+    Ok((format!("shiori_mcp_{first}{second}"), true))
+}
+
 /// Runs the HTTP listener until a shutdown signal or a fatal accept error.
 pub fn serve(options: HttpOptions) -> i32 {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     install_signal_handlers();
-    let bearer_token = match options.core.resolve_http_token() {
-        Ok(token) => token,
-        Err(_) => {
-            eprintln!("shiori-mcp: failed to open session with Core");
-            return 1;
+    let (bearer_token, expose_token) = match &options.config {
+        ServerConfig::Single(core) => {
+            let token = match core.resolve_http_token() {
+                Ok(token) => token,
+                Err(_) => {
+                    eprintln!("shiori-mcp: failed to open session with Core");
+                    return 1;
+                }
+            };
+            (token, core.is_auto())
         }
+        ServerConfig::Workspace(_) => match workspace_http_token() {
+            Ok(pair) => pair,
+            Err(_) => {
+                eprintln!("shiori-mcp: failed to initialize workspace HTTP token");
+                return 1;
+            }
+        },
     };
-    let expose_token = options.core.is_auto();
     let listener = match TcpListener::bind(options.listen) {
         Ok(listener) => listener,
         Err(_) => {
@@ -303,7 +329,7 @@ pub fn serve(options: HttpOptions) -> i32 {
         token: bearer_token,
         host: HostMatcher::new(bound),
         allowed_origins: options.allowed_origins,
-        server: Mutex::new(McpServer::new(options.core)),
+        server: Mutex::new(McpServer::new(options.config)),
     });
     let mut handles: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut exit_code = 0;

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 
+import Badge from "../ui/Badge.vue";
 import ErrorNotice from "../ui/ErrorNotice.vue";
 import StepIndicator from "../ui/StepIndicator.vue";
 import {
@@ -21,8 +22,11 @@ import {
   buildMcpHttpConfigDocument,
   buildMcpHttpServerEntry,
   buildMcpServerEntry,
+  buildWorkspaceMcpConfigDocument,
+  buildWorkspaceMcpServerEntry,
   findMcpClientPreset,
   maskTokenInConfig,
+  mcpServerKeyForProfile,
   needsExplicitRuntimeDir,
   suggestAgentName,
   suggestPrincipalId,
@@ -45,6 +49,9 @@ import type {
 import { connection, libraryPath } from "../../stores/connection.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
 import { preferences, upsertAgentProfile } from "../../stores/preferences.ts";
+import { activeWorkspace, refreshWorkspaces, workspace } from "../../stores/workspace.ts";
+
+type ConnectScope = "workspace" | "library";
 
 const props = defineProps<{
   open: boolean;
@@ -55,11 +62,13 @@ const props = defineProps<{
 const emit = defineEmits<{ close: []; saved: [profile: AgentProfile] }>();
 
 const STEPS = [
-  { label: "命名与客户端", hint: "选择客户端并起个名字" },
+  { label: "命名与客户端", hint: "选择范围、客户端并起个名字" },
   { label: "配置客户端", hint: "复制或写入配置" },
 ] as const;
 
 const step = ref<0 | 1>(0);
+const targetMode = ref<ConnectScope>("workspace");
+const selectedWorkspaceId = ref("");
 const transport = ref<McpTransport>("stdio");
 const presetId = ref(MCP_CLIENT_PRESETS[0]?.id ?? "dsh");
 const name = ref("");
@@ -95,17 +104,21 @@ const httpBusy = ref(false);
 const httpError = ref<ApiError | null>(null);
 const showHttpToken = ref(false);
 
+const workspaceMode = computed(() => targetMode.value === "workspace");
+const workspaceOptions = computed(() => workspace.workspaces);
+const hasWorkspaces = computed(() => workspaceOptions.value.length > 0);
 const preset = computed<McpClientPreset>(
   () => findMcpClientPreset(presetId.value) ?? MCP_CLIENT_PRESETS[MCP_CLIENT_PRESETS.length - 1],
 );
 const runtimeDir = computed(() => connection.runtimeDir.trim());
 const libraryDir = computed(() => libraryPath.value.trim());
+const hubDir = computed(() => workspace.hubDir.trim() || info.value?.hub_dir?.trim() || "");
 const explicitRuntimeDir = computed(() =>
   needsExplicitRuntimeDir(runtimeDir.value, info.value?.default_runtime_dir)
     ? runtimeDir.value
     : "",
 );
-const configInput = computed(() => ({
+const libraryConfigInput = computed(() => ({
   mcpBin: mcpBin.value.trim(),
   libraryDir: libraryDir.value,
   runtimeDir: explicitRuntimeDir.value,
@@ -113,13 +126,33 @@ const configInput = computed(() => ({
   displayName: name.value.trim() || savedProfile.value?.name || "",
   clientName: preset.value.id,
 }));
-const stdioConfig = computed(() => buildMcpConfigDocument(configInput.value));
+const workspaceConfigInput = computed(() => ({
+  mcpBin: mcpBin.value.trim(),
+  workspaceId: selectedWorkspaceId.value.trim(),
+  hubDir: hubDir.value,
+  principalId: principalId.value,
+  displayName: name.value.trim() || savedProfile.value?.name || "",
+  clientName: preset.value.id,
+}));
+const serverKey = computed(() =>
+  workspaceMode.value
+    ? mcpServerKeyForProfile(selectedWorkspaceId.value, principalId.value)
+    : "shiori",
+);
+const stdioConfig = computed(() =>
+  workspaceMode.value
+    ? buildWorkspaceMcpConfigDocument(workspaceConfigInput.value, serverKey.value)
+    : buildMcpConfigDocument(libraryConfigInput.value, "shiori"),
+);
 const httpConfig = computed(() =>
   httpEndpoint.value
-    ? buildMcpHttpConfigDocument({
-        url: httpEndpoint.value.url,
-        token: httpEndpoint.value.token,
-      })
+    ? buildMcpHttpConfigDocument(
+        {
+          url: httpEndpoint.value.url,
+          token: httpEndpoint.value.token,
+        },
+        serverKey.value,
+      )
     : null,
 );
 const configJson = computed(() =>
@@ -135,11 +168,20 @@ const currentEntry = computed<McpServerConfigEntry | null>(() => {
       token: httpEndpoint.value.token,
     });
   }
-  return buildMcpServerEntry(configInput.value);
+  return workspaceMode.value
+    ? buildWorkspaceMcpServerEntry(workspaceConfigInput.value)
+    : buildMcpServerEntry(libraryConfigInput.value);
 });
 const configReady = computed(() => {
   if (transport.value === "http") return httpEndpoint.value !== null;
-  return Boolean(configInput.value.mcpBin && configInput.value.libraryDir && configInput.value.principalId);
+  if (workspaceMode.value) {
+    return Boolean(
+      libraryConfigInput.value.mcpBin && selectedWorkspaceId.value.trim() && principalId.value,
+    );
+  }
+  return Boolean(
+    libraryConfigInput.value.mcpBin && libraryConfigInput.value.libraryDir && principalId.value,
+  );
 });
 const installPreviewText = computed(() => {
   const preview = installPreview.value;
@@ -149,13 +191,38 @@ const installPreviewText = computed(() => {
   }
   return preview.merged_text;
 });
-const transportGuidance = computed(() =>
-  transport.value === "http"
-    ? `在 ${preset.value.label} 的 MCP 配置中加入下方 HTTP 服务条目，或分别填写 URL 与 Authorization 请求头。桌面端只监听本机回环地址。`
-    : preset.value.guidance,
-);
-const nextSteps = computed(() =>
-  transport.value === "http"
+const workspaceLabel = computed(() => {
+  const record = workspace.workspaces.find((item) => item.id === selectedWorkspaceId.value);
+  if (!record) return selectedWorkspaceId.value || "未选择工作区";
+  return record.name && record.name !== record.id ? `${record.name}（${record.id}）` : record.id;
+});
+const transportGuidance = computed(() => {
+  if (transport.value === "http") {
+    return workspaceMode.value
+      ? `在 ${preset.value.label} 的 MCP 配置中加入下方 HTTP 服务条目，或分别填写 URL 与 Authorization 请求头。工作区模式为只读（13 个只读工具），各库权限仍由各自 Core 校验。桌面端只监听本机回环地址。`
+      : `在 ${preset.value.label} 的 MCP 配置中加入下方 HTTP 服务条目，或分别填写 URL 与 Authorization 请求头。桌面端只监听本机回环地址。`;
+  }
+  return workspaceMode.value
+    ? preset.value.guidance
+    : preset.value.guidance;
+});
+const nextSteps = computed(() => {
+  if (workspaceMode.value) {
+    return transport.value === "http"
+      ? [
+          "保持桌面端和本地 HTTP MCP 服务运行（关闭桌面端会停止该服务）。",
+          `启动或重启 ${preset.value.label} 客户端并填入上面的 URL 与 Bearer 令牌。`,
+          "客户端连接后按工作区只读模式运行：只能读取工作区成员库，写工具不可用。",
+          "如需修改素材，请在单库模式配置中连接对应素材库并按需授权。",
+        ]
+      : [
+          `启动或重启 ${preset.value.label} 客户端，让它读取新配置。`,
+          "客户端连接后按工作区只读模式运行：只能读取工作区成员库，写工具不可用。",
+          "工作区成员库的在线状态与只读会话仍由各库 Core 独立校验。",
+          "如需修改素材，请在「高级：单库配置」中连接对应素材库并按需授权。",
+        ];
+  }
+  return transport.value === "http"
     ? [
         "保持桌面端和本地 HTTP MCP 服务运行（关闭桌面端会停止该服务）。",
         `启动或重启 ${preset.value.label} 客户端并填入上面的 URL 与 Bearer 令牌。`,
@@ -166,14 +233,19 @@ const nextSteps = computed(() =>
         `启动或重启 ${preset.value.label} 客户端，让它读取新配置。`,
         "客户端首次连接后会以“只读”权限出现在“智能体”列表。",
         "回到“智能体”卡片，按需调整权限与允许导出的目录。",
-      ],
-);
+      ];
+});
 const mcpBinMissing = computed(() => info.value?.mcp_bin_exists === false);
 const configPathHint = computed(
   () =>
     preset.value.configPathHint ??
     info.value?.config_paths?.[preset.value.id] ??
     (preset.value.id === "dsh" ? info.value?.dsh_config_path : undefined),
+);
+const scopeNote = computed(() =>
+  workspaceMode.value
+    ? "工作区模式固定只读（13 个只读工具），只经各库 data 通道自动打开只读会话；不包含写工具。"
+    : "单库模式为兼容配置：可连接指定素材库并按会话档位授权（stdio 不含令牌，HTTP 使用会话令牌）。",
 );
 
 function otherProfileIds(): string[] {
@@ -186,6 +258,13 @@ function otherProfileIds(): string[] {
 function recomputePrincipalId(): void {
   if (editingExisting.value) return;
   principalId.value = suggestPrincipalId(name.value.trim(), otherProfileIds());
+}
+
+function defaultWorkspaceId(): string {
+  const active = activeWorkspace.value?.id;
+  if (active) return active;
+  if (selectedWorkspaceId.value.trim()) return selectedWorkspaceId.value.trim();
+  return workspaceOptions.value[0]?.id ?? "";
 }
 
 watch(name, () => recomputePrincipalId());
@@ -216,6 +295,8 @@ function initialize(): void {
   httpEndpoint.value = null;
   const profile = props.existingProfile ?? null;
   if (profile) {
+    targetMode.value = profile.workspace_id ? "workspace" : "library";
+    selectedWorkspaceId.value = profile.workspace_id ?? "";
     transport.value = profile.transport === "http" ? "http" : "stdio";
     presetId.value = findMcpClientPreset(profile.client_preset)?.id ?? "generic";
     name.value = profile.name;
@@ -227,6 +308,8 @@ function initialize(): void {
     savedProfile.value = profile;
     step.value = 1;
   } else {
+    targetMode.value = workspace.activeWorkspaceId || hasWorkspaces.value ? "workspace" : "library";
+    selectedWorkspaceId.value = defaultWorkspaceId();
     transport.value = "stdio";
     const base = MCP_CLIENT_PRESETS[0];
     presetId.value = base?.id ?? "dsh";
@@ -272,15 +355,46 @@ watch(
   () => props.open,
   (isOpen) => {
     if (!isOpen) return;
+    if (!workspace.loaded) void refreshWorkspaces();
     initialize();
     void loadDesktopInfo();
   },
   { immediate: true },
 );
 
+watch(
+  () => workspace.workspaces,
+  () => {
+    if (!props.open) return;
+    if (workspaceMode.value && !selectedWorkspaceId.value.trim()) {
+      selectedWorkspaceId.value = defaultWorkspaceId();
+    }
+  },
+);
+
+watch(selectedWorkspaceId, () => {
+  if (props.open && step.value === 1) {
+    httpEndpoint.value = null;
+    installPreview.value = null;
+    installResult.value = null;
+    if (transport.value === "http") void refreshHttpStatus();
+  }
+});
+
 function close(): void {
   if (saving.value || installing.value || savingFile.value || httpBusy.value) return;
   emit("close");
+}
+
+async function stopOldEndpoint(
+  principal: string,
+  previousDoc: AgentProfile | null | undefined,
+  previousTransport: McpTransport,
+): Promise<void> {
+  if (!principal.trim()) return;
+  if (previousTransport === "http" && previousDoc) {
+    await mcpHttpStop(principal, previousDoc.workspace_id ?? null).catch(() => undefined);
+  }
 }
 
 async function saveNaming(): Promise<void> {
@@ -289,6 +403,10 @@ async function saveNaming(): Promise<void> {
   const trimmed = name.value.trim();
   if (!trimmed) {
     namingError.value = "请填写智能体名称。";
+    return;
+  }
+  if (workspaceMode.value && !selectedWorkspaceId.value.trim()) {
+    namingError.value = "请选择工作区，或切换到旧版单库配置。";
     return;
   }
   const current = savedProfile.value ?? props.existingProfile ?? null;
@@ -301,13 +419,16 @@ async function saveNaming(): Promise<void> {
     client_preset: presetId.value,
     created_at: current?.created_at || createdAt.value || new Date().toISOString(),
     ...(transport.value === "http" ? { transport: "http" as const } : {}),
+    ...(workspaceMode.value ? { workspace_id: selectedWorkspaceId.value.trim() } : {}),
   };
   saving.value = true;
   try {
-    const previousTransport = current?.transport ?? "stdio";
+    const previousTransport: McpTransport = current?.transport ?? "stdio";
+    const scopeChanged = (current?.workspace_id ?? null) !== (profile.workspace_id ?? null);
+    const transportChanged = previousTransport === "http" && transport.value !== "http";
     await upsertAgentProfile(profile);
-    if (previousTransport === "http" && transport.value !== "http") {
-      void mcpHttpStop(pid).catch(() => undefined);
+    if (transportChanged || (previousTransport === "http" && scopeChanged)) {
+      await stopOldEndpoint(pid, current, previousTransport);
       httpEndpoint.value = null;
     }
     savedProfile.value = profile;
@@ -328,11 +449,15 @@ async function saveNaming(): Promise<void> {
   }
 }
 
+function endpointScopeId(): string | null {
+  return workspaceMode.value ? selectedWorkspaceId.value.trim() || null : null;
+}
+
 async function refreshHttpStatus(): Promise<void> {
   if (transport.value !== "http" || !principalId.value.trim() || !isDesktopAvailable()) return;
   httpError.value = null;
   try {
-    httpEndpoint.value = await mcpHttpStatus(principalId.value.trim());
+    httpEndpoint.value = await mcpHttpStatus(principalId.value.trim(), endpointScopeId());
   } catch (caught) {
     httpError.value = normalizeError(caught);
   }
@@ -349,7 +474,16 @@ async function startHttpService(): Promise<void> {
     notify({ kind: "warning", title: "当前环境不能启动本地 HTTP MCP 服务，请使用桌面应用" });
     return;
   }
-  if (!runtimeDir.value) {
+  if (workspaceMode.value) {
+    if (!selectedWorkspaceId.value.trim()) {
+      httpError.value = desktopUnavailableError("尚未选择工作区。");
+      return;
+    }
+    if (!hasWorkspaces.value) {
+      httpError.value = desktopUnavailableError("还没有工作区，请先在设置中创建。");
+      return;
+    }
+  } else if (!runtimeDir.value) {
     httpError.value = desktopUnavailableError("尚未连接素材库。");
     return;
   }
@@ -360,6 +494,7 @@ async function startHttpService(): Promise<void> {
       principalId: principalId.value.trim(),
       displayName: name.value.trim() || savedProfile.value?.name,
       clientName: preset.value.id,
+      workspaceId: workspaceMode.value ? selectedWorkspaceId.value.trim() : null,
     });
     httpEndpoint.value = endpoint;
     notify({ kind: "success", title: `本地 HTTP MCP 服务已启动：${endpoint.url}` });
@@ -377,7 +512,10 @@ async function stopHttpService(): Promise<void> {
   httpBusy.value = true;
   httpError.value = null;
   try {
-    await mcpHttpStop(principalId.value.trim());
+    await mcpHttpStop(
+      principalId.value.trim(),
+      httpEndpoint.value?.workspace_id ?? endpointScopeId(),
+    );
     httpEndpoint.value = null;
     installPreview.value = null;
     installResult.value = null;
@@ -440,11 +578,14 @@ async function saveConfigFile(): Promise<void> {
   }
   savingFile.value = true;
   try {
+    const suffix = workspaceMode.value
+      ? `ws-${selectedWorkspaceId.value || "workspace"}`
+      : principalId.value || "agent";
     const path = await saveTextFile({
       defaultName:
         transport.value === "http"
-          ? `shiori-mcp-http-${principalId.value || "agent"}.json`
-          : `shiori-mcp-${principalId.value || "agent"}.json`,
+          ? `shiori-mcp-http-${suffix}.json`
+          : `shiori-mcp-${suffix}.json`,
       contents: configJson.value,
       extensions: ["json"],
     });
@@ -475,7 +616,11 @@ async function chooseInstallTarget(): Promise<void> {
     if (!path) return;
     const entry = currentEntry.value;
     if (!entry) return;
-    installPreview.value = await mcpConfigPreview({ configPath: path, entry });
+    installPreview.value = await mcpConfigPreview({
+      configPath: path,
+      entry,
+      serverKey: serverKey.value,
+    });
   } catch (caught) {
     actionError.value = normalizeError(caught);
   } finally {
@@ -495,7 +640,11 @@ async function installConfirmed(): Promise<void> {
     return;
   }
   try {
-    const result = await mcpConfigInstall({ configPath: preview.config_path, entry });
+    const result = await mcpConfigInstall({
+      configPath: preview.config_path,
+      entry,
+      serverKey: serverKey.value,
+    });
     installResult.value = result;
     installPreview.value = null;
     notify({ kind: "success", title: `已写入配置文件 ${result.config_path}` });
@@ -515,7 +664,7 @@ async function installConfirmed(): Promise<void> {
         <div class="min-w-0 flex-1">
           <h3 class="text-lg font-semibold">{{ existingProfile ? "连接配置" : "连接 AI" }}</h3>
           <p class="mt-1 text-xs text-base-content/60">
-            生成 MCP 客户端配置：stdio 通过本机程序连接；HTTP 由桌面启动本地回环服务并向客户端提供 URL 与令牌。客户端连接后会自动以只读方式打开会话。
+            生成 MCP 客户端配置：推荐工作区只读模式（跨库读取、固定 13 个只读工具）；单库模式保留为高级兼容。stdio 通过本机程序连接；HTTP 由桌面启动本地回环服务并向客户端提供 URL 与令牌。
           </p>
         </div>
         <button
@@ -534,6 +683,52 @@ async function installConfirmed(): Promise<void> {
 
       <template v-if="step === 0">
         <div class="mt-4 flex flex-col gap-3">
+          <div>
+            <div class="mb-1 text-xs font-medium text-base-content/70">连接范围</div>
+            <div class="grid gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                class="btn h-auto min-h-0 flex-col items-start gap-1 p-3 text-left whitespace-normal"
+                :class="targetMode === 'workspace' ? 'btn-primary' : 'btn-outline'"
+                :aria-pressed="targetMode === 'workspace'"
+                :disabled="!hasWorkspaces"
+                @click="targetMode = 'workspace'; selectedWorkspaceId = defaultWorkspaceId()"
+              >
+                <span class="text-sm font-semibold">工作区（推荐，只读）</span>
+                <span class="text-xs font-normal opacity-80">
+                  只读访问工作区成员库；stdio 使用 SHIORI_WORKSPACE 与 SHIORI_HUB_DIR，不含令牌。
+                </span>
+              </button>
+              <button
+                type="button"
+                class="btn h-auto min-h-0 flex-col items-start gap-1 p-3 text-left whitespace-normal"
+                :class="targetMode === 'library' ? 'btn-primary' : 'btn-outline'"
+                :aria-pressed="targetMode === 'library'"
+                @click="targetMode = 'library'"
+              >
+                <span class="text-sm font-semibold">单库（高级兼容）</span>
+                <span class="text-xs font-normal opacity-80">
+                  连接当前活动的单个素材库，可按会话档位授权写操作。
+                </span>
+              </button>
+            </div>
+            <p class="mt-1 text-[11px] text-base-content/60">{{ scopeNote }}</p>
+            <div v-if="workspaceMode && !hasWorkspaces" class="mt-1 text-xs text-warning">
+              尚未注册可用工作区；请先在「设置 &gt; 工作区与库」中创建工作区，或改用单库兼容模式。
+            </div>
+            <label v-if="workspaceMode && hasWorkspaces" class="form-control mt-2">
+              <span class="mb-1 text-xs text-base-content/60">目标工作区</span>
+              <select v-model="selectedWorkspaceId" class="select select-sm w-full">
+                <option v-for="item in workspaceOptions" :key="item.id" :value="item.id">
+                  {{ item.name && item.name !== item.id ? `${item.name}（${item.id}）` : item.id }}
+                </option>
+              </select>
+            </label>
+            <div v-if="workspaceMode" class="mt-1 text-[11px] text-base-content/60">
+              Hub 状态目录：<span class="break-all font-mono">{{ hubDir || "（使用默认目录）" }}</span>
+            </div>
+          </div>
+
           <div>
             <div class="mb-1 text-xs font-medium text-base-content/70">连接方式</div>
             <div class="grid gap-2 sm:grid-cols-2">
@@ -598,6 +793,9 @@ async function installConfirmed(): Promise<void> {
             <span class="text-base-content/60">内部标识：</span>
             <span class="break-all font-mono">{{ principalId || "（由名称生成）" }}</span>
             <span class="ml-1 text-base-content/50">保存后固定，用于把客户端的连接归到这张卡片。</span>
+            <div class="mt-1 text-base-content/60">
+              绑定范围：{{ workspaceMode ? `工作区 ${workspaceLabel}` : `单库 ${libraryDir || "（当前活动素材库）"}` }}
+            </div>
           </div>
 
           <ErrorNotice v-if="saveError" :error="saveError" title="保存智能体信息失败" compact />
@@ -618,11 +816,25 @@ async function installConfirmed(): Promise<void> {
             <span class="font-medium">{{ name || savedProfile?.name }}</span>
             <span class="badge badge-ghost badge-sm">{{ preset.label }}</span>
             <span class="badge badge-outline badge-sm">{{ transport === "http" ? "HTTP" : "stdio" }}</span>
+            <Badge :text="workspaceMode ? '工作区只读' : '单库兼容'" :tone="workspaceMode ? 'success' : 'ghost'" />
             <span class="font-mono text-[11px] text-base-content/50">{{ principalId }}</span>
           </div>
 
           <template v-if="transport === 'stdio'">
-            <div class="rounded-box border border-base-300 p-2 text-xs">
+            <div v-if="workspaceMode" class="rounded-box border border-base-300 p-2 text-xs">
+              <div>
+                <span class="text-base-content/60">工作区：</span>
+                <span class="font-mono">{{ selectedWorkspaceId || "未选择" }}</span>
+              </div>
+              <div class="mt-0.5">
+                <span class="text-base-content/60">Hub 状态目录：</span>
+                <span class="break-all font-mono">{{ hubDir || "（使用默认 Hub 目录，仅写入 SHIORI_WORKSPACE）" }}</span>
+              </div>
+              <div class="mt-1 text-base-content/60">
+                配置不含素材库目录与任何会话令牌；mcpServers 键：<span class="font-mono">{{ serverKey }}</span>
+              </div>
+            </div>
+            <div v-else class="rounded-box border border-base-300 p-2 text-xs">
               <span class="text-base-content/60">素材库目录：</span>
               <span v-if="libraryDir" class="break-all font-mono">{{ libraryDir }}</span>
               <span v-else class="text-warning">尚未连接素材库</span>
@@ -672,12 +884,16 @@ async function installConfirmed(): Promise<void> {
           <template v-else>
             <div class="rounded-box border border-base-300 bg-base-200/50 p-3 text-xs text-base-content/75">
               <div class="mb-1 text-sm font-medium text-base-content">本地 HTTP MCP 服务</div>
-              <p>
+              <p v-if="workspaceMode">
+                桌面端会启动独立的 <code class="rounded bg-base-100 px-1">shiori-mcp http --workspace</code>
+                进程，仅监听本机回环地址，并使用独立的进程级 Bearer 令牌；工作区模式固定只读（13 个只读工具），各成员库仍由各自 Core 校验权限与生命周期。服务按（工作区、主体）独立管理，不会与其他工作区端点串扰。
+              </p>
+              <p v-else>
                 桌面端会启动独立的 <code class="rounded bg-base-100 px-1">shiori-mcp http</code>
                 进程，仅监听本机回环地址，并自动以只读会话生成 Bearer 令牌。服务会一直运行到手动停止、删除/撤销该智能体或关闭桌面端。
               </p>
               <p class="mt-1 text-warning">
-                配置包含会话令牌，请只保存到受保护的位置，不要提交到仓库或分享到聊天；重新启动服务后端口或令牌可能变化，需要更新客户端配置。
+                配置包含{{ workspaceMode ? "进程级 Bearer 令牌" : "会话令牌" }}，请只保存到受保护的位置，不要提交到仓库或分享到聊天；重新启动服务后端口或令牌可能变化，需要更新客户端配置。
               </p>
             </div>
 
@@ -756,14 +972,15 @@ async function installConfirmed(): Promise<void> {
                 <button
                   type="button"
                   class="btn btn-primary btn-sm"
-                  :disabled="httpBusy || !isDesktopAvailable() || !runtimeDir"
+                  :disabled="httpBusy || !isDesktopAvailable() || (workspaceMode ? !selectedWorkspaceId : !runtimeDir)"
                   @click="startHttpService"
                 >
                   <span v-if="httpBusy" class="loading loading-spinner loading-xs"></span>
                   {{ httpBusy ? "正在启动…" : "启动本地 HTTP 服务" }}
                 </button>
                 <span v-if="!isDesktopAvailable()" class="text-warning">请在桌面应用中使用</span>
-                <span v-else-if="!runtimeDir" class="text-warning">尚未连接素材库</span>
+                <span v-else-if="workspaceMode && !selectedWorkspaceId" class="text-warning">尚未选择工作区</span>
+                <span v-else-if="!workspaceMode && !runtimeDir" class="text-warning">尚未连接素材库</span>
               </div>
             </div>
           </template>
@@ -772,9 +989,9 @@ async function installConfirmed(): Promise<void> {
 
           <template v-if="transport === 'stdio' || configReady">
             <div>
-              <div class="mb-1 flex items-center justify-between text-xs text-base-content/60">
-                <span>生成的配置（mcpServers JSON）</span>
-                <span>{{ transport === "http" ? "包含会话令牌" : "不含任何令牌" }}</span>
+              <div class="mb-1 flex flex-wrap items-center justify-between gap-1 text-xs text-base-content/60">
+                <span>生成的配置（mcpServers JSON · 键 <span class="font-mono">{{ serverKey }}</span>）</span>
+                <span>{{ transport === "http" ? "包含令牌" : "不含任何令牌" }}</span>
               </div>
               <pre class="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-box bg-base-200 p-3 font-mono text-xs">{{ configJson }}</pre>
             </div>
@@ -787,7 +1004,9 @@ async function installConfirmed(): Promise<void> {
             {{
               transport === "http"
                 ? "请先启动本地 HTTP 服务，再复制或写入配置。"
-                : "请先连接素材库并补全 MCP 程序路径，再复制或写入配置。"
+                : workspaceMode
+                  ? "请先选择工作区并补全 MCP 程序路径，再复制或写入配置。"
+                  : "请先连接素材库并补全 MCP 程序路径，再复制或写入配置。"
             }}
           </div>
 
@@ -832,17 +1051,21 @@ async function installConfirmed(): Promise<void> {
             <div class="text-base-content/70">
               {{
                 installPreview.created
-                  ? "将新建配置文件。"
+                  ? `将新建配置文件，写入 mcpServers.${serverKey}。`
                   : installPreview.changed
-                    ? "只会合并 mcpServers.shiori，其他配置保持不变；写入前会自动备份原文件。"
+                    ? `只会合并 mcpServers.${serverKey}，其他配置与服务器条目保持不变；写入前会自动备份原文件。`
                     : "现有配置已包含相同条目，无需写入。"
               }}
+            </div>
+            <div v-if="workspaceMode" class="text-base-content/60">
+              使用工作区/智能体唯一键 <span class="font-mono">{{ serverKey }}</span> 写入，不会覆盖已有
+              <span class="font-mono">shiori</span> 单库条目。
             </div>
             <div v-if="installPreview.changed" class="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-box bg-base-200 p-2 font-mono">
               {{ installPreviewText }}
             </div>
             <div v-if="installPreview.changed && transport === 'http'" class="text-base-content/60">
-              预览中已隐藏会话令牌；确认写入时配置文件会包含完整令牌。
+              预览中已隐藏令牌；确认写入时配置文件会包含完整令牌。
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <button

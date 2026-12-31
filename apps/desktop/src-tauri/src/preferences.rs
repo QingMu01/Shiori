@@ -20,7 +20,7 @@ use crate::timeutil::{now_unix_seconds, parse_rfc3339_seconds, unix_to_rfc3339};
 
 pub(crate) const MAX_RECENT_LIBRARIES: usize = 8;
 pub(crate) const MAX_AGENT_PROFILES: usize = 100;
-const PREFERENCES_VERSION: u32 = 1;
+const PREFERENCES_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,6 +28,10 @@ pub(crate) struct Preferences {
     pub version: u32,
     pub last_library: Option<String>,
     pub last_runtime_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub active_library_by_workspace: BTreeMap<String, String>,
     pub recent_libraries: Vec<RecentLibrary>,
     pub agents: Vec<AgentProfile>,
     pub hints: BTreeMap<String, bool>,
@@ -40,6 +44,8 @@ impl Default for Preferences {
             version: PREFERENCES_VERSION,
             last_library: None,
             last_runtime_dir: None,
+            last_workspace: None,
+            active_library_by_workspace: BTreeMap::new(),
             recent_libraries: Vec::new(),
             agents: Vec::new(),
             hints: BTreeMap::new(),
@@ -68,6 +74,8 @@ pub(crate) struct AgentProfile {
     pub created_at: String,
     #[serde(default = "default_agent_transport")]
     pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 
 fn default_agent_transport() -> String {
@@ -81,7 +89,17 @@ impl Preferences {
         self.version = PREFERENCES_VERSION;
         self.last_library = trimmed_option(self.last_library.take());
         self.last_runtime_dir = trimmed_option(self.last_runtime_dir.take());
+        self.last_workspace = trimmed_option(self.last_workspace.take());
         self.mcp_bin_override = trimmed_option(self.mcp_bin_override.take());
+        let mut active_libraries = BTreeMap::new();
+        for (workspace_id, library) in self.active_library_by_workspace {
+            let workspace_id = workspace_id.trim();
+            let library = library.trim();
+            if !workspace_id.is_empty() && !library.is_empty() {
+                active_libraries.insert(workspace_id.to_string(), library.to_string());
+            }
+        }
+        self.active_library_by_workspace = active_libraries;
 
         let mut recent = Vec::new();
         for entry in self.recent_libraries {
@@ -141,6 +159,7 @@ impl Preferences {
                 client_preset,
                 created_at: agent.created_at.trim().to_string(),
                 transport: transport.to_string(),
+                workspace_id: trimmed_option(agent.workspace_id),
             });
             if agents.len() >= MAX_AGENT_PROFILES {
                 break;
@@ -307,6 +326,19 @@ fn parse_preferences_value(value: &Value) -> Preferences {
     let last_library = find_string(map, &["last_library", "lastLibrary"]);
     let last_runtime_dir = find_string(map, &["last_runtime_dir", "lastRuntimeDir"]);
     let mcp_bin_override = find_string(map, &["mcp_bin_override", "mcpBinOverride"]);
+    let last_workspace = find_string(map, &["last_workspace", "lastWorkspace"]);
+    let mut active_library_by_workspace = BTreeMap::new();
+    if let Some(entries) = map
+        .get("active_library_by_workspace")
+        .or_else(|| map.get("activeLibraryByWorkspace"))
+        .and_then(Value::as_object)
+    {
+        for (key, value) in entries {
+            if let Some(library) = value.as_str() {
+                active_library_by_workspace.insert(key.clone(), library.to_string());
+            }
+        }
+    }
     let recent_libraries = map
         .get("recent_libraries")
         .or_else(|| map.get("recentLibraries"))
@@ -330,6 +362,8 @@ fn parse_preferences_value(value: &Value) -> Preferences {
         version: PREFERENCES_VERSION,
         last_library,
         last_runtime_dir,
+        last_workspace,
+        active_library_by_workspace,
         recent_libraries,
         agents,
         hints,
@@ -360,6 +394,7 @@ fn parse_agent_profile(value: &Value) -> Option<AgentProfile> {
     let client_preset = find_string(map, &["client_preset", "clientPreset"]).unwrap_or_default();
     let created_at = find_string(map, &["created_at", "createdAt"]).unwrap_or_default();
     let transport = find_string(map, &["transport"]).unwrap_or_else(default_agent_transport);
+    let workspace_id = find_string(map, &["workspace_id", "workspaceId"]);
     Some(AgentProfile {
         id,
         name,
@@ -367,6 +402,7 @@ fn parse_agent_profile(value: &Value) -> Option<AgentProfile> {
         client_preset,
         created_at,
         transport,
+        workspace_id,
     })
 }
 
@@ -408,6 +444,7 @@ mod tests {
             client_preset: "dsh".to_string(),
             created_at: "2026-12-01T00:00:00Z".to_string(),
             transport: "stdio".to_string(),
+            workspace_id: None,
         }
     }
 
@@ -446,20 +483,39 @@ mod tests {
             version: 0,
             last_library: Some("  /libs/demo  ".to_string()),
             last_runtime_dir: Some(" /run/demo ".to_string()),
+            last_workspace: Some("  ws-demo  ".to_string()),
+            active_library_by_workspace: BTreeMap::from([
+                (" ws-demo ".to_string(), " main ".to_string()),
+                ("   ".to_string(), "dropped".to_string()),
+            ]),
             recent_libraries: vec![recent(" /libs/demo ", "2026-12-20T10:00:00Z", " demo ")],
-            agents: vec![profile("agent-helper", "agent-helper")],
+            agents: vec![AgentProfile {
+                workspace_id: Some(" ws-demo ".to_string()),
+                ..profile("agent-helper", "agent-helper")
+            }],
             hints,
             mcp_bin_override: Some(" /opt/shiori-mcp ".to_string()),
         };
         let saved = store.save(&input).unwrap();
-        assert_eq!(saved.version, 1);
+        assert_eq!(saved.version, 2);
         assert_eq!(saved.last_library.as_deref(), Some("/libs/demo"));
         assert_eq!(saved.mcp_bin_override.as_deref(), Some("/opt/shiori-mcp"));
+        assert_eq!(saved.last_workspace.as_deref(), Some("ws-demo"));
+        assert_eq!(
+            saved
+                .active_library_by_workspace
+                .get("ws-demo")
+                .map(String::as_str),
+            Some("main")
+        );
+        assert_eq!(saved.agents[0].workspace_id.as_deref(), Some("ws-demo"));
         let loaded = store.load();
         assert_eq!(loaded, saved);
         let raw: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
-        assert_eq!(raw["version"], 1);
+        assert_eq!(raw["version"], 2);
         assert_eq!(raw["agents"][0]["principal_id"], "agent-helper");
+        assert_eq!(raw["agents"][0]["workspace_id"], "ws-demo");
+        assert_eq!(raw["last_workspace"], "ws-demo");
         assert_eq!(raw["hints"]["connect-ai"], true);
     }
 
@@ -513,6 +569,7 @@ mod tests {
             client_preset: String::new(),
             created_at: " t ".to_string(),
             transport: "stdio".to_string(),
+            workspace_id: None,
         });
         agents.push(AgentProfile {
             id: "broken".to_string(),
@@ -521,6 +578,7 @@ mod tests {
             client_preset: "generic".to_string(),
             created_at: String::new(),
             transport: "stdio".to_string(),
+            workspace_id: None,
         });
         let normalized = Preferences {
             agents,
@@ -540,6 +598,7 @@ mod tests {
                 client_preset: " ".to_string(),
                 created_at: " ta ".to_string(),
                 transport: "http".to_string(),
+                workspace_id: Some("  ".to_string()),
             }],
             ..Preferences::default()
         }
@@ -550,6 +609,7 @@ mod tests {
         assert_eq!(sparse.agents[0].client_preset, "generic");
         assert_eq!(sparse.agents[0].created_at, "ta");
         assert_eq!(sparse.agents[0].transport, "http");
+        assert_eq!(sparse.agents[0].workspace_id, None);
     }
 
     #[test]
@@ -624,6 +684,78 @@ mod tests {
         assert_eq!(library_name_from_path("/"), "素材库");
         assert_eq!(library_name_from_path("C:\\"), "素材库");
         assert_eq!(library_name_from_path("   "), "素材库");
+    }
+
+    #[test]
+    fn v1_preferences_migrate_to_v2_preserving_fields() {
+        let dir = TempDir::new("prefs-migrate");
+        let store = PreferencesStore::new(dir.path().join("settings.json"));
+        let v1 = serde_json::json!({
+            "version": 1,
+            "last_library": "/libs/legacy",
+            "last_runtime_dir": "/run/legacy",
+            "recent_libraries": [{
+                "path": "/libs/legacy",
+                "name": "legacy",
+                "runtime_dir": "/run/legacy",
+                "last_opened_at": "2026-12-20T10:00:00Z"
+            }],
+            "agents": [{
+                "id": "agent-legacy",
+                "name": "Legacy Agent",
+                "principal_id": "agent-legacy",
+                "client_preset": "generic",
+                "created_at": "2026-12-01T00:00:00Z",
+                "transport": "stdio"
+            }],
+            "hints": {"welcome": true},
+            "mcp_bin_override": "/opt/shiori-mcp"
+        });
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        fs::write(store.path(), serde_json::to_vec(&v1).unwrap()).unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded.version, 2);
+        assert_eq!(loaded.last_library.as_deref(), Some("/libs/legacy"));
+        assert_eq!(loaded.last_runtime_dir.as_deref(), Some("/run/legacy"));
+        assert_eq!(loaded.last_workspace, None);
+        assert!(loaded.active_library_by_workspace.is_empty());
+        assert_eq!(loaded.recent_libraries.len(), 1);
+        assert_eq!(loaded.recent_libraries[0].name, "legacy");
+        assert_eq!(loaded.agents.len(), 1);
+        assert_eq!(loaded.agents[0].principal_id, "agent-legacy");
+        assert_eq!(loaded.agents[0].workspace_id, None);
+        assert_eq!(loaded.hints.get("welcome"), Some(&true));
+        assert_eq!(loaded.mcp_bin_override.as_deref(), Some("/opt/shiori-mcp"));
+        let saved = store.save(&loaded).unwrap();
+        assert_eq!(saved.version, 2);
+        let raw: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(raw["version"], 2);
+        assert!(raw["agents"][0].get("workspace_id").is_none());
+        assert!(raw.get("last_workspace").is_none());
+    }
+
+    #[test]
+    fn v2_workspace_fields_parse_camel_case_and_drop_empty_values() {
+        let loaded = parse_preferences_value(&serde_json::json!({
+            "lastWorkspace": "  ws-1 ",
+            "activeLibraryByWorkspace": {" ws-1": " main ", "ws-2": " ", " ": "x"},
+            "agents": [{
+                "id": "a1",
+                "principal_id": "p1",
+                "workspaceId": " ws-1 "
+            }]
+        }));
+        assert_eq!(loaded.version, 2);
+        assert_eq!(loaded.last_workspace.as_deref(), Some("ws-1"));
+        assert_eq!(
+            loaded
+                .active_library_by_workspace
+                .get("ws-1")
+                .map(String::as_str),
+            Some("main")
+        );
+        assert!(!loaded.active_library_by_workspace.contains_key("ws-2"));
+        assert_eq!(loaded.agents[0].workspace_id.as_deref(), Some("ws-1"));
     }
 
     #[cfg(unix)]

@@ -2,12 +2,12 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.38 |
-| 日期 | 2026-12-26 |
+| 版本 | v0.40 |
+| 日期 | 2026-12-30 |
 | 状态 | 从工程骨架到完整交付的实施计划 |
-| 设计依据 | [设计书](./DESIGN.md) v0.40 |
+| 设计依据 | [设计书](./DESIGN.md) v0.42 |
 
-当前已完成阶段 0.1–3.3（MVP 与 v1 单机版；0.1.1 会话自助与 0.2.0 桌面五视图迭代）以及阶段 4.1–4.3、5.1–5.3、6.1–6.3 与阶段 7 联合验收（完整版本地开发与自动验收完成）：连续选材（会话候选集、`find_similar`、能力查询、任务取消/历史）、模型切换与索引代次、权利事实与独立读取访问控制、格式适配与内容定位、时间媒体采样/检索/字幕/转写/试听、模型与骨骼动画、多库协调与跨库移动（`crates/shiori-hub`）、远程 TCP/多租户与主机接管、独立只读检索服务 `shiori-search`、实时协作与冲突合并以及历史库升级/联合验收均已实现并经本地 Linux 自动测试验证；库 schema 为 v23（阶段 7 未变更 schema），MCP 工具面 21 个（档位 13/15/21，阶段 6.x/7 不新增工具），二进制为 `shiori-core`、`shiori-search`、`shiori`、`shiori-mcp` 与桌面 `shiori-desktop`。当前接口与文档版本为 Core API v0.51、MCP v0.42、设计书 v0.40、实现计划 v0.38 与验收记录 v0.33（应用版本 0.3.1；完整版阶段 4.1–7 独立复验通过；0.3.0 补入导入检测/预演优化与桌面素材库缩略图/详情播放改版；2026-12-26 的 0.3.1 优化迭代提升 MCP `_meta` 兼容、检索/快照/预览读取性能与桌面缩略图懒加载，并补充中文停用词、`category` 过滤/facet、集合返回 `name`、内联预览计数与代表性帧选择）。各阶段实测结果、测试计数、设计覆盖表与未验证项见[验收与设计覆盖表](./handbook/04-acceptance.md)（阶段 7 见[阶段 7 联合验收记录](./handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)，0.3.1 见[0.3.1 优化迭代验收记录](./handbook/04-acceptance.md#031-优化迭代验收记录2026-12-26)）。尚未验证项包括 Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查，且完整版 release profile 发布工件尚未重建。
+当前已完成阶段 0.1–3.3（MVP 与 v1 单机版；0.1.1 会话自助与 0.2.0 桌面五视图迭代）以及阶段 4.1–4.3、5.1–5.3、6.1–6.3 与阶段 7 联合验收（完整版本地开发与自动验收完成）：连续选材（会话候选集、`find_similar`、能力查询、任务取消/历史）、模型切换与索引代次、权利事实与独立读取访问控制、格式适配与内容定位、时间媒体采样/检索/字幕/转写/试听、模型与骨骼动画、多库协调与跨库移动（`crates/shiori-hub`）、远程 TCP/多租户与主机接管、独立只读检索服务 `shiori-search`、实时协作与冲突合并以及历史库升级/联合验收均已实现并经本地 Linux 自动测试验证；库 schema 为 v23（阶段 7 未变更 schema），MCP 工具面 21 个（档位 13/15/21，阶段 6.x/7 不新增工具），二进制为 `shiori-core`、`shiori-search`、`shiori`、`shiori-mcp` 与桌面 `shiori-desktop`。当前接口与文档版本为 Core API v0.53、MCP v0.44、设计书 v0.42、实现计划 v0.40 与验收记录 v0.34（应用版本 0.4.0；0.4.0 多库工作区与控制层已实现并完成 2026-12-30 本地 Linux 自动验收，应用版本与契约/实现/验收文档同步升级；此前应用版本 0.3.1：完整版阶段 4.1–7 独立复验通过；0.3.0 补入导入检测/预演优化与桌面素材库缩略图/详情播放改版；2026-12-26 的 0.3.1 优化迭代提升 MCP `_meta` 兼容、检索/快照/预览读取性能与桌面缩略图懒加载，并补充中文停用词、`category` 过滤/facet、集合返回 `name`、内联预览计数与代表性帧选择）。各阶段实测结果、测试计数、设计覆盖表与未验证项见[验收与设计覆盖表](./handbook/04-acceptance.md)（阶段 7 见[阶段 7 联合验收记录](./handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)，0.3.1 见[0.3.1 优化迭代验收记录](./handbook/04-acceptance.md#031-优化迭代验收记录2026-12-26)，0.4.0 见[0.4.0 多库工作区与控制层验收记录](./handbook/04-acceptance.md#040-多库工作区与控制层验收记录2026-12-30)）。尚未验证项包括 Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工走查，且完整版 release profile 发布工件尚未重建。
 
 | 交付点 | 用户此时能完成的事 | 实施手册 |
 |---|---|---|
@@ -127,7 +127,7 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 - **库格式与二进制**：库 schema 为 v23（阶段 4.1–6.3 依次迁移 v15→v23；阶段 7 无 schema 变更）；可执行文件/组件为 `shiori-core`（含独立只读检索服务二进制 `shiori-search`）、`shiori`（链接 `shiori-hub` 协调器库，不单独发布二进制）、`shiori-mcp` 与桌面 `shiori-desktop`；发布归档与 Arch 包脚本包含 `shiori-search`。
 - **MCP 工具面**：21 个工具、档位可见 13/15/21（13 个只读、2 个元数据写、6 个内容写），stdio 与鉴权回环 HTTP 行为一致；阶段 6.x/7 不新增 MCP 工具，多库/远程租户/主机接管/只读检索服务/协作合并入口位于 Core API、CLI、Hub 与桌面。
 - **完整版能力**：连续选材与任务控制（4.1）、模型切换与索引代次（4.2）、权利事实与独立读取访问控制（4.3）、格式适配与内容定位（5.1）、时间媒体采样/检索/字幕/转写/试听（5.2A/5.2B）、模型与骨骼动画（5.3）、多库协调/跨库检索/移动（6.1）、远程 TCP/多租户/主机接管/独立只读检索服务（6.2）、实时协作与冲突合并（6.3）以及历史库升级与联合验收（7）均已实现。
-- **Hub 与桌面**：`crates/shiori-hub` 提供库注册/探测/租户配额/跨库检索 RRF 合并与内容去重/绑定索引代次游标/路由读取/传输状态机/主机接管；桌面保持素材库/导入/智能体/待处理/设置五视图，并新增只读“多库”标签、只读搜索服务状态、`events.watch` 长轮询与元数据冲突合并面板（无库注册、跨库移动、租户或帧结构合并 UI）。
+- **Hub 与桌面**：`crates/shiori-hub` 提供库注册/探测/租户配额/跨库检索 RRF 合并与内容去重/绑定索引代次游标/路由读取/传输状态机/主机接管；桌面保持素材库/导入/智能体/待处理/设置五视图，并新增只读搜索服务状态、`events.watch` 长轮询与元数据冲突合并面板（2026-12-24 完整版快照；0.4.0 起以工作区控制台取代旧只读“多库”标签，见本节 0.4.0 章节；跨库移动、租户与帧结构合并仍无桌面 UI）。
 - **验收与未验证项**：本地 Linux 自动验收（workspace 测试、前端测试/构建、桌面 Rust 测试、`fmt`/`clippy`、版本对齐检查与阶段 7 联合流程）见[验收与设计覆盖表](./handbook/04-acceptance.md)与[阶段 7 联合验收记录](./handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)；Windows 原生、Arch 实机、GitHub Actions 实跑、真实外部模型质量/计费、真实专用模型运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制/原生 GUI 手工走查与完整版 release profile 工件重建仍为未验证项。
 
 ### 阶段 5.1 格式适配交付
@@ -204,6 +204,28 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 
 验收：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（656 项）、`pnpm --dir apps/desktop test`（179 项）与构建、`node scripts/check-versions.mjs --json`（38 项）通过。Core 新增测试文件 `worker_reconcile`（4）、`snapshot_batching`（1）、`preview_read_cache`（1）、`preview_thumbnail`（4）、`preview_frame_selector`（1）、`search_preview_counts`（3）、`category_filter_facets`（5）、`collections_result_name`（1）；MCP `params_meta`（1）、`collections_name`（1）、`frame_selector`（1）、`category_filter_facet`（2）、`preview_observability`（2）；CLI `frame_selector`（1）、`phase031_collections`（1）；前端新增 facets/debounce/preview 缓存与懒加载用例。性能 before/after、范围与未验证项见[0.3.1 优化迭代验收记录](./handbook/04-acceptance.md#031-优化迭代验收记录2026-12-26)。
 
+
+### 0.4.0 多库工作区与控制层（应用版本 0.4.0）
+
+此处的 0.4.0 是应用版本，不是工程阶段；在保留 Core 单一权威的前提下增加本地控制层 `shiori-hub` 的库级工作区能力、CLI `workspace` 命令、工作区模式只读 MCP 与桌面多库控制台。该迭代已按 W1–W4 完成实现，并于 2026-12-30 完成本地 Linux 自动验收（设计书 v0.42、Core API v0.53、MCP v0.44、实现计划 v0.40、验收记录 v0.34）；未验证平台与实机项见验收记录。
+
+实现范围：
+
+- **Core 不变与兼容边界**：库 schema 保持 v23，不新增/修改 Core API 方法、通道、会话、权限、访问规则、字段策略或检索语义；单库 MCP、CLI、桌面既有业务路径的行为、输出、ready-file 与令牌语义保持不变；MCP 工具表保持 21 个与档位 13/15/21。
+- **控制层 `shiori-hub`**：`hub.json` 状态升级为 schema v2（`HUB_STATE_SCHEMA_VERSION = 2`），新增库级 `workspaces`；`WorkspaceRecord` 含 `id`（`[A-Za-z0-9._-]{1,64}`）、`name`（1–120 字符）、`tenant_id`、`libraries: WorkspaceLibrary[]`（`{library_alias, library_id}`）、`default_library`、`created_at`、`updated_at`。v1 状态与备份兼容迁移到 v2，旧版 Hub 拒绝 v2 而非静默丢字段；校验当前租户已注册库、库身份快照、默认库属于列表、空/重复列表与别名变化；提供 `workspace_list/get/create/update/delete/status`，审计 `workspace.created/updated/deleted`，`library_remove` 被工作区引用时拒绝并返回 `conflict`/`workspace_reference`（`workspace_ids`/`workspaces`）；`open_data_only_session` 仅使用本地 data 端点且不读 admin 令牌；跨库检索聚合（RRF/内容指纹去重/`duplicate_sources`/`coverage`/`index_generations`/工作区绑定游标）抽成 `SearchCursor`/`WorkspaceSearchScope`/`search_libraries` 与 `Hub::search_workspace_with_provider`/`Hub::search_workspace_data_only` 共享函数。
+- **CLI**：新增顶层 `shiori workspace list|get|create|update|delete|status`，全局 `--hub-dir`、`--tenant`、`--json` 生效；`create <ID> --libraries ...`（ID 亦可用 `--id`）与 `update`/`get`/`delete`/`status`（位置参数或 `--workspace`/`--id` 别名）；create/update 支持 `--libraries`（别名或库 ID，可重复/逗号分隔）、`--default`、`--name`；参数/校验错误退出码 `2`、其余 Hub 操作失败退出码 `1`；既有 `shiori hub ...` 行为不变。工作区 MCP 与桌面默认使用 Hub 默认租户 `default`，其他租户工作区经 CLI `--tenant` 管理。
+- **工作区模式 MCP（只读）**：以 `--workspace ID`/`SHIORI_WORKSPACE` 与 `--hub-dir`/`SHIORI_HUB_DIR`（默认 Hub 目录）启动，与单库参数 `--library`/`SHIORI_LIBRARY_DIR`/`--runtime-dir`/`SHIORI_RUNTIME_DIR`/`SHIORI_SESSION_TOKEN` 互斥（单库 `--hub-dir` 也报配置错误，`SHIORI_HUB_DIR` 单库忽略；配置错误退出码 2）。仅用各库 data 通道的自动只读会话，不读取/使用 admin token 或 `SHIORI_SESSION_TOKEN` 作为多库凭证；校验 `server.info`/`session.info` 的 `library_id`、会话范围、主体/适配器与注册记录（失配 `library_mismatch`、离线 `library_offline`），自动会话令牌仅进程内缓存；本地库按需启动独立 Core（每库独立运行时目录，退出不停止），仅 TCP 注册/描述符库返回 `data_only_unsupported`。`tools/list` 固定只暴露 13 个只读工具，写工具不可见且适配器返回 `capability_required`/`workspace_read_only`；除 `get_capabilities` 外只读工具增加可选 `library` 选择器，`search_assets` 增加可选 `libraries` 显式多库搜索（Hub 的 `duplicate_sources`/`coverage`/`index_generations`/游标，绑定工作区、库集合、主体、查询/过滤与各库 `index_generation`）；`list_facets`/`find_similar`/候选集/任务/导出只针对单库；`get_capabilities` 保持空输入并返回 `mode = workspace`、工作区元信息与各库 `alias/library_id/name?/default/online/effective_tier/error?`；结果附 `library_alias`/`library_id` 归属；工作区资源 URI 使用 `shiori://library/<alias>/content/...` 与 `.../preview/...`；HTTP 使用独立进程级 Bearer（`SHIORI_MCP_HTTP_TOKEN` 显式不进 ready-file 或自动生成仅写 ready-file），不以 Core 会话 token 作 HTTP bearer；`export_assets` 目标不得与工作区任一库/运行时目录重叠。
+- **桌面控制台**：Workspace/Hub 库注册管理经 `shiori-hub`（`workspace_*`、`hub_library_register/list/probe/remove`、`workspace_search`、`hub_libraries`，不建第二份真相，库分配独立 runtime 目录，单库旧流程保留）；`core/supervisor.rs` 多 Core 监督（每库独立锁，`core_connect/start/stop/restart/list/status` 按库/runtime 目标，切换活动库不停止其他 Core，启动/停止不再全局停止 MCP）；Core 请求/上传命令按 `library_id` 路由（上传进度带 `library_id`、取消代际按库隔离）；MCP HTTP 按 `(workspace_id, principal_id)` 键管理（`mcp_http_start/status/stop/stop_principal/stop_workspace/list`，移除 `mcp_http_stop_all`）并启动 `shiori-mcp http --workspace <id> --hub-dir ...`；本地偏好 v2 兼容迁移（`AgentProfile.workspace_id`、`last_workspace`、`active_library_by_workspace`、`mcp_bin_override`，不保存令牌）；前端新增工作区管理/跨库搜索与设置“工作区与库”、Welcome 工作区入口与主界面工作区/活动库切换，删除旧 `LibraryHubTab`，按活动库上下文隔离缓存/事件/KeepAlive/导航/导入/集合/facets/预览与待办审批（待办审批按活动库路由，不做跨库汇总）；Agent 连接向导提供工作区只读 stdio/HTTP 配置与唯一 server key（缺省 `shiori`，冲突不落盘），单库配置保留为高级兼容；`desktop_info.hub_dir`、默认 Hub 目录/租户与 admin token 仅 Rust 内部处理。
+
+边界：控制层不是第二权威；库级 allowlist 与默认库不是安全 ACL，不授予权限，也不替代 Core 的会话、档位、访问规则、字段策略与生命周期过滤；工作区不引入 placement/collection/category 库内作用域；单库模式与 Core 语义不变。
+
+验收条件与结果（2026-12-30 本地 Linux 自动验收已完成，详见[0.4.0 多库工作区与控制层验收记录](./handbook/04-acceptance.md#040-多库工作区与控制层验收记录2026-12-30)）：
+
+- 文档与版本：设计书 v0.42、Core API v0.53、MCP v0.44、实现计划 v0.40 与验收记录 v0.34 互相引用一致；Hub state schema v2、库 schema v23 与 MCP 工具面 21/13/15/21 不变；应用版本 0.4.0 同步根 `Cargo.toml`、`apps/desktop/package.json`、`apps/desktop/src-tauri/tauri.conf.json`、`packaging/arch/PKGBUILD` 与 `Cargo.lock`；`node scripts/check-versions.mjs --json` 39 项通过。
+- Hub 与 CLI：Hub 单元/集成 22 项、CLI `workspace` suite 5 项通过，覆盖 v1 状态/备份迁移到 v2、旧版拒绝 v2、工作区 CRUD/校验/审计/身份快照/默认库、`library_remove` 引用拒绝与 `workspace_search`/生产 Provider；CLI `workspace` 命令、标志别名与退出码稳定，既有 `hub` 回归通过。
+- MCP：MCP 86 项（新增 `crates/shiori-mcp/tests/workspace/` 13 项）通过，单库模式 21 工具/档位 13/15/21 与输出/ready-file 回归不变；工作区启动互斥与退出码、固定 13 只读工具及写拒绝、纯 data 自动只读会话与身份校验/按需本地 Core/远程不支持、`library`/`libraries` 解析剥离与不泄露错误、多库 RRF/去重/覆盖/游标冲突、工作区资源 URI 与 `_meta` 归属、HTTP 独立 Bearer 与 ready-file、`get_capabilities` 工作区返回、导出目标不重叠任一工作区库/运行时目录均经 stdio/HTTP 验证。
+- 桌面：桌面 Rust 67 项（新增多 Core 监督、Hub/工作区命令、上传按库隔离、偏好 v2、MCP HTTP 按 workspace/principal 键）、前端 198 项与构建、Tauri debug `--no-bundle` 构建通过；未验证项（Windows 原生、Arch 实机、GitHub Actions 实跑、真实原生 GUI 手工走查、release profile 发布工件、工作区 MCP 远程 TCP 不支持/不自动启动、多库同时使用需独立 runtime、无跨库待办汇总、无 Vue 组件挂载/E2E 测试）按验收记录如实保留。
+
 ## 4. 架构验收条件
 
 1. **单权威**：在代码权限和运行时验证上都只有 Core 可以修改权威库；MCP/UI 适配器不读写权威数据库或 Blob（库目录优先启动时仅读取 `library.json` 标记核对库身份，MCP 启动的 Core 仍独立运行并执行全部权限校验）。
@@ -258,7 +280,7 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 
 ## 7. 完整交付判定
 
-以设计书 v0.35 的功能、本文第 5 节和后续经设计书确认的细化要求为验收范围。涉及产品行为、权限、数据模型和 MCP 变化的阶段先更新设计书，再落接口契约、实现与测试。格式适配按设计书列举的格式族逐个登记实际支持的版本、样本和测试结果。
+以设计书 v0.42 的功能（含 §16.8 的 0.4.0 多库工作区与控制层增量）、本文第 5 节和后续经设计书确认的细化要求为验收范围。涉及产品行为、权限、数据模型和 MCP 变化的阶段先更新设计书，再落接口契约、实现与测试。格式适配按设计书列举的格式族逐个登记实际支持的版本、样本和测试结果。
 
 每个交付点都要能在新环境复现前序能力。阶段 7 汇总设计覆盖表、工具实测、各格式往返样本、检索评估、迁移恢复报告与历史库升级/联合流程证据。2026-12-24 完整版本地开发与自动验收完成：阶段 4.1–7 各阶段记录、测试计数、设计覆盖表与阶段 7 联合验收（MVP v4 与 v1 v14 历史样本库升级、空环境与升级环境联合流程）见[验收手册](./handbook/04-acceptance.md)，其中阶段 7 见[阶段 7 联合验收记录](./handbook/04-acceptance.md#阶段-7-联合验收记录2026-12-24)。签收结论：设计覆盖表的本地自动运行证据已补齐；仍未验证的外部条件（Windows 原生构建/运行、Arch 实机 makepkg/pacman、GitHub Actions 实跑、真实外部模型质量/计费、真实专用 3D/Spine/Live2D 运行时加载、真实跨主机/TLS 终止代理、发布版桌面二进制与原生 GUI 手工点击走查、release profile 发布工件重建）保留在记录中，不以本地结果代替。详见[验收手册](./handbook/04-acceptance.md)。
 
@@ -266,6 +288,8 @@ v1 在 `shiori-core` 内定义 Rust `Processor` 接口，随构建注册受信�
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.40 | 2026-12-30 | 0.4.0 多库工作区与控制层实现与验收收尾（应用版本 0.4.0，设计书 v0.42、Core API v0.53、MCP v0.44、验收记录 v0.34）：将 §3 0.4.0 章节由计划/Wave 基线更新为已实现状态（Hub state v2/工作区与共享检索/`open_data_only_session`、CLI `workspace`、MCP 只读 13 工具与多库搜索/资源/HTTP、桌面多 Core/工作区控制台/偏好 v2/连接向导），记录本地 Linux 自动验收结果（workspace 709 项、严格外部工具 709 项 0 跳过、前端 198 项与构建、桌面 Rust 67 项、Tauri debug 构建、版本检查 39 项、布局检查 321 文件/562 函数/0 errors）与未验证项；文头与 §7 引用升级，保留范围与边界。 |
+| v0.39 | 2026-12-30 | 0.4.0 多库工作区与控制层 Wave 0 基线（应用版本 0.4.0，设计书 v0.41、Core API v0.52、MCP v0.43）：新增 §3 0.4.0 章节（范围、边界与验收条件）；明确 Core 方法/库 schema v23 不变、MCP 工具面 21/13/15/21 保持不变、单库模式兼容；补充 Hub 状态 schema v2 与库级 `workspace` 控制层、`shiori workspace` CLI、工作区模式只读 MCP（13 只读工具、纯 data 通道、本地库按需 Core、多库 `search_assets`、选择器/归属/资源 URI、独立 HTTP Bearer、`get_capabilities`）与桌面控制台/多 Core/上下文隔离范围；同步应用版本与 Cargo.lock；文头引用更新为设计书 v0.41；实现与验收留待后续 Wave。 |
 | v0.38 | 2026-12-26 | 测试稳定性与结构治理：CI 增加同分支并发取消、PR 仅运行 build 矩阵（release/release-smoke/arch-package 限 main/tag）、`--no-fail-fast`、Linux/Windows 显式安装并强制外部工具、测试布局检查；新增内部 dev-only crate `crates/shiori-testkit`（进程/临时目录/等待/CLI/工具探测/断言，7 项单元测试）；修复缺失 Drop 的 Workspace/Fixture 与 `/tmp` 硬编码；外部工具探测统一；全量拆分 28 个历史超大测试文件与 55 个超长测试函数为 suite 目录模块（含 `analysis`/`hybrid_search`/`storage`/`phase4_*`/`phase5_*`/`phase6_*`/`phase7` 与 CLI/MCP/API 大文件；`phase7` 联合工作流拆阶段模块），新增 `scripts/check-test-layout.mjs` 与增长预算基线（当前 0 文件/0 函数）；`search`/`import_preview` 运行中目录删除改为停止 Core 后重建；`/tmp` 硬编码修复；路径/期限/进程参数硬化；新增 `docs/testing.md`。本地 workspace 663 项（含 testkit 7）严格外部工具模式下全部通过、0 跳过，`fmt`/`clippy`/`check-versions` 39 项/布局检查通过；未改产品契约与库 schema。 |
 | v0.37 | 2026-12-26 | 0.3.1 优化迭代（应用版本 0.3.1，设计依据 v0.40、Core API v0.51、MCP v0.42、验收记录 v0.32）：库 schema 保持 v23、MCP 工具面保持 21/13/15/21；P0-1 传输接受并忽略 `_meta`；P0-2 worker 空闲轮询降频与版本统计/预览对账集合 SQL、媒体修复排除 primary PNG；P0-3a 检索快照批量读取/无 provider 跳过/轻量 facets/批量预览状态；P1-1 中文停用词分隔并保留停用词切出单字片段；P1-2a 桌面预览按 `preview_id:max_size` 缓存、卡片默认 256、Thumbnail 懒加载、facets 单请求按事件代际缓存与 200ms 去抖、`previews.read` 摘要已记录不重复写；P1-2b `max_size` 缩略图与缩略缓存（`preview_thumbnail`、绑定完整预览摘要、参与 GC 与索引重建清空）；P1-3 工具 property description 与 `parse_patch` 可操作提示；P1-4 `category` 精确过滤/显式 facet/CLI/桌面；P1-5 集合结果返回 `name`（方案 B 不新增 MCP 工具）；P1-6 内联预览 `inline_preview_returned`/`inline_preview_omitted` 与 instructions/资源说明；P2-1 `frame_selector = representative`；P2-3 `resources/list` 静态空列表同步；P2-2 `category` 词法索引（schema v24/快照 v3）延后，P0-3b 读池/跨请求快照缓存暂不引入。新增 Core 8 文件、MCP 5 文件、CLI 2 文件与前端 facets/debounce/preview 缓存测试；workspace 656 项（`shiori-api` 31、`shiori-core` 430、`shiori-cli` 61、`shiori-desktop` 50、`shiori-hub` 11、`shiori-mcp` 73）、前端 179 项与构建、`fmt`/`clippy`、版本检查 38 项通过。 |
 | v0.36 | 2026-12-25 | 自动检测与预演交互优化（设计依据 v0.39、Core API v0.50、MCP v0.41、验收记录 v0.29）：`assets.frame_structure.detect` 改为透明 Alpha/不透明背景亮度前景投影与单元格一致性检测，规则网格仅按整图行列均分（`origin [0,0]`、`gap [0,0]`、`cell` 向下取整），不生成偏移/间隙候选，支持不透明黑底网格并减少误检；桌面规则网格编辑仅需行列/顺序并自动计算单元格，手动页签随输入防抖自动刷新草稿预览；新增 Core 不透明网格检测测试与前端自动单元格测试，更新既有检测断言；库 schema 与 MCP 工具面保持不变，未验证项沿用。 |

@@ -61,6 +61,8 @@ pub(crate) struct ImportUploadProgress {
     pub stage: &'static str,
     pub done_bytes: u64,
     pub total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_id: Option<String>,
 }
 
 fn has_png_extension(path: &Path) -> bool {
@@ -477,18 +479,28 @@ fn map_read_error(name: &str, error: io::Error) -> shiori_api::ApiError {
     }
 }
 
+struct UploadChunkContext<'a, F> {
+    upload_id: &'a str,
+    total_bytes: u64,
+    library_id: Option<&'a str>,
+    progress: &'a mut F,
+    should_cancel: &'a dyn Fn() -> bool,
+}
+
 fn upload_file_chunks<F>(
     client: &mut ApiClient,
-    upload_id: &str,
     file: &PreparedUploadFile,
     done_bytes: &mut u64,
-    total_bytes: u64,
-    progress: &mut F,
-    should_cancel: &dyn Fn() -> bool,
+    context: &mut UploadChunkContext<'_, F>,
 ) -> Result<(), shiori_api::ApiError>
 where
     F: FnMut(ImportUploadProgress),
 {
+    let upload_id = context.upload_id;
+    let total_bytes = context.total_bytes;
+    let library_id = context.library_id;
+    let progress = &mut *context.progress;
+    let should_cancel = context.should_cancel;
     let mut handle = File::open(&file.source).map_err(|error| {
         invalid_request(
             "not_readable",
@@ -543,6 +555,7 @@ where
             stage: "uploading",
             done_bytes: *done_bytes,
             total_bytes,
+            library_id: library_id.map(str::to_string),
         });
     }
     let mut extra = [0u8; 1];
@@ -570,8 +583,34 @@ fn cancel_best_effort(runtime_dir: &Path, upload_id: &str) {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn upload_prepare_blocking<F, C>(
     runtime_dir: &Path,
+    paths: &[String],
+    placement: Placement,
+    progress: F,
+    should_cancel: C,
+) -> Result<ImportUploadResult, shiori_api::ApiError>
+where
+    F: FnMut(ImportUploadProgress),
+    C: Fn() -> bool,
+{
+    upload_prepare_for_library_blocking(
+        runtime_dir,
+        None,
+        paths,
+        placement,
+        progress,
+        should_cancel,
+    )
+}
+
+/// Prepare an upload against a specific library target, tagging every progress
+/// event with `library_id` so concurrent imports from different libraries stay
+/// isolated in the window.
+pub(crate) fn upload_prepare_for_library_blocking<F, C>(
+    runtime_dir: &Path,
+    library_id: Option<&str>,
     paths: &[String],
     placement: Placement,
     mut progress: F,
@@ -581,6 +620,7 @@ where
     F: FnMut(ImportUploadProgress),
     C: Fn() -> bool,
 {
+    let library_id = library_id.map(str::to_string);
     let files = validate_upload_paths(paths)?;
     let batches = partition_upload_batches(files);
     let total_bytes: u64 = batches.iter().flatten().map(|file| file.size_bytes).sum();
@@ -588,6 +628,7 @@ where
         stage: "creating",
         done_bytes: 0,
         total_bytes,
+        library_id: library_id.clone(),
     });
     let mut client = ApiClient::connect_admin(runtime_dir).map_err(transport_error)?;
     let create_params = CreateUploadSessionParams {
@@ -613,20 +654,20 @@ where
                 stage: "uploading",
                 done_bytes,
                 total_bytes,
+                library_id: library_id.clone(),
             });
             for file in batch_files {
                 if should_cancel() {
                     return Err(cancelled_error());
                 }
-                upload_file_chunks(
-                    &mut client,
-                    &upload_id,
-                    file,
-                    &mut done_bytes,
+                let mut context = UploadChunkContext {
+                    upload_id: &upload_id,
                     total_bytes,
-                    &mut progress,
-                    &should_cancel,
-                )?;
+                    library_id: library_id.as_deref(),
+                    progress: &mut progress,
+                    should_cancel: &should_cancel,
+                };
+                upload_file_chunks(&mut client, file, &mut done_bytes, &mut context)?;
             }
             if should_cancel() {
                 return Err(cancelled_error());
@@ -635,6 +676,7 @@ where
                 stage: "sealing",
                 done_bytes,
                 total_bytes,
+                library_id: library_id.clone(),
             });
             client
                 .admin_upload_session_seal(
@@ -712,6 +754,27 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn progress_serializes_target_library_id() {
+        let with_target = serde_json::to_value(ImportUploadProgress {
+            stage: "uploading",
+            done_bytes: 12,
+            total_bytes: 24,
+            library_id: Some("lib-a".to_string()),
+        })
+        .unwrap();
+        assert_eq!(with_target["stage"], "uploading");
+        assert_eq!(with_target["library_id"], "lib-a");
+        let legacy = serde_json::to_value(ImportUploadProgress {
+            stage: "sealing",
+            done_bytes: 24,
+            total_bytes: 24,
+            library_id: None,
+        })
+        .unwrap();
+        assert!(legacy.get("library_id").is_none());
     }
 
     #[test]

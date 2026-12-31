@@ -1,5 +1,5 @@
 /**
- * Read-only multi-library coordinator access for the desktop shell.
+ * Multi-library coordinator and workspace access for the desktop shell.
  *
  * The Rust bridge resolves the hub state directory from the user environment
  * and talks to each registered Core through `shiori-api`; the window never
@@ -9,28 +9,33 @@
 
 import { isDesktopAvailable } from "./desktop.ts";
 import { desktopInvoke, desktopUnavailableError } from "../transport.ts";
-import type { SearchCard, SearchFacts } from "../types/index.ts";
+import type {
+  ApiError,
+  HubLibrary,
+  HubLibraryProbeListResult,
+  HubStatusResult,
+  LibraryRegisterResult,
+  LibraryRemoveResult,
+  SearchCard,
+  SearchFacts,
+  WorkspaceDeleteResult,
+  WorkspaceGetResult,
+  WorkspaceListResult,
+  WorkspaceStatus,
+} from "../types/index.ts";
 
-export interface HubLibrary {
-  alias: string;
-  library_id: string;
-  name?: string | null;
-  weight: number;
-  library_dir: string;
-  runtime_dir: string;
-  added_at: string;
-  online: boolean;
-  schema_version?: number | null;
-  served_library_id?: string | null;
-  matches_registration?: boolean | null;
-  error_code?: string | null;
-  error?: string | null;
-}
-
-export interface HubStatusResult {
-  hub_dir: string;
-  libraries: HubLibrary[];
-}
+export type {
+  HubLibrary,
+  HubLibraryProbeListResult,
+  HubStatusResult,
+  LibraryRegisterResult,
+  LibraryRemoveResult,
+  WorkspaceDeleteResult,
+  WorkspaceGetResult,
+  WorkspaceListResult,
+  WorkspaceRecord,
+  WorkspaceStatus,
+} from "../types/index.ts";
 
 export interface HubDuplicateSource {
   library_id: string;
@@ -96,6 +101,14 @@ export interface HubSearchOptions {
   limit?: number;
 }
 
+export interface WorkspaceSearchOptions {
+  workspaceId: string;
+  query: string;
+  libraries?: string[];
+  limit?: number;
+  cursor?: string | null;
+}
+
 export function hubLibraryTitle(library: Pick<HubLibrary, "alias" | "name">): string {
   const name = library.name?.trim();
   return name ? `${name}（${library.alias}）` : library.alias;
@@ -123,17 +136,19 @@ export function hubSourceLabel(item: Pick<HubSearchItem, "library_alias" | "libr
   return name ? `${name}（${item.library_alias}）` : item.library_alias;
 }
 
+function requireDesktop(message: string): void {
+  if (!isDesktopAvailable()) throw desktopUnavailableError(message);
+}
+
+// --- legacy read-only hub status/search -------------------------------------
+
 export async function listHubLibraries(): Promise<HubStatusResult> {
-  if (!isDesktopAvailable()) {
-    throw desktopUnavailableError("多库状态需要在桌面应用中使用；浏览器联调模式不能读取 Hub 状态。");
-  }
+  requireDesktop("多库状态需要在桌面应用中使用；浏览器联调模式不能读取 Hub 状态。");
   return desktopInvoke<HubStatusResult>("hub_libraries");
 }
 
 export async function searchHub(options: HubSearchOptions): Promise<HubSearchResult> {
-  if (!isDesktopAvailable()) {
-    throw desktopUnavailableError("跨库检索需要在桌面应用中使用；浏览器联调模式不能调用 Hub。");
-  }
+  requireDesktop("跨库检索需要在桌面应用中使用；浏览器联调模式不能调用 Hub。");
   const query = options.query.trim();
   const libraries = options.libraries?.map((item) => item.trim()).filter(Boolean) ?? [];
   return desktopInvoke<HubSearchResult>("hub_search", {
@@ -141,4 +156,120 @@ export async function searchHub(options: HubSearchOptions): Promise<HubSearchRes
     libraries: libraries.length > 0 ? libraries : null,
     limit: options.limit ?? null,
   });
+}
+
+// --- workspaces -------------------------------------------------------------
+
+export async function listWorkspaces(): Promise<WorkspaceListResult> {
+  requireDesktop("工作区管理需要在桌面应用中使用；浏览器联调模式不能读取 Hub 状态。");
+  return desktopInvoke<WorkspaceListResult>("workspace_list");
+}
+
+export async function getWorkspace(workspaceId: string): Promise<WorkspaceGetResult> {
+  requireDesktop("工作区管理需要在桌面应用中使用。");
+  return desktopInvoke<WorkspaceGetResult>("workspace_get", { workspaceId: workspaceId.trim() });
+}
+
+export interface WorkspaceCreateInput {
+  id: string;
+  name?: string;
+  libraries: string[];
+  defaultLibrary?: string;
+}
+
+export async function createWorkspace(input: WorkspaceCreateInput): Promise<WorkspaceGetResult> {
+  requireDesktop("工作区管理需要在桌面应用中使用。");
+  return desktopInvoke<WorkspaceGetResult>("workspace_create", {
+    id: input.id.trim(),
+    name: input.name?.trim() || null,
+    libraries: input.libraries.map((item) => item.trim()).filter(Boolean),
+    defaultLibrary: input.defaultLibrary?.trim() || null,
+  });
+}
+
+export interface WorkspaceUpdateInput {
+  name?: string;
+  libraries?: string[];
+  defaultLibrary?: string;
+}
+
+export async function updateWorkspace(
+  workspaceId: string,
+  input: WorkspaceUpdateInput,
+): Promise<WorkspaceGetResult> {
+  requireDesktop("工作区管理需要在桌面应用中使用。");
+  return desktopInvoke<WorkspaceGetResult>("workspace_update", {
+    workspaceId: workspaceId.trim(),
+    name: input.name?.trim() || null,
+    libraries: input.libraries ? input.libraries.map((item) => item.trim()).filter(Boolean) : null,
+    defaultLibrary: input.defaultLibrary?.trim() || null,
+  });
+}
+
+export async function deleteWorkspace(workspaceId: string): Promise<WorkspaceDeleteResult> {
+  requireDesktop("工作区管理需要在桌面应用中使用。");
+  return desktopInvoke<WorkspaceDeleteResult>("workspace_delete", { workspaceId: workspaceId.trim() });
+}
+
+export async function workspaceStatus(workspaceId: string): Promise<WorkspaceStatus> {
+  requireDesktop("工作区状态需要在桌面应用中使用。");
+  return desktopInvoke<WorkspaceStatus>("workspace_status", { workspaceId: workspaceId.trim() });
+}
+
+export async function searchWorkspace(options: WorkspaceSearchOptions): Promise<HubSearchResult> {
+  requireDesktop("工作区检索需要在桌面应用中使用；浏览器联调模式不能调用 Hub。");
+  const query = options.query.trim();
+  const libraries = options.libraries?.map((item) => item.trim()).filter(Boolean) ?? [];
+  return desktopInvoke<HubSearchResult>("workspace_search", {
+    workspaceId: options.workspaceId.trim(),
+    query: query || null,
+    libraries: libraries.length > 0 ? libraries : null,
+    limit: options.limit ?? null,
+    cursor: options.cursor ?? null,
+  });
+}
+
+// --- hub library registration ----------------------------------------------
+
+export interface HubLibraryRegisterInput {
+  alias: string;
+  libraryDir: string;
+  name?: string;
+  weight?: number;
+  create?: boolean;
+}
+
+export async function registerHubLibrary(
+  input: HubLibraryRegisterInput,
+): Promise<LibraryRegisterResult> {
+  requireDesktop("注册素材库需要在桌面应用中使用。");
+  return desktopInvoke<LibraryRegisterResult>("hub_library_register", {
+    alias: input.alias.trim(),
+    libraryDir: input.libraryDir.trim(),
+    name: input.name?.trim() || null,
+    weight: input.weight ?? null,
+    create: input.create ?? false,
+  });
+}
+
+export async function probeHubLibrary(alias?: string): Promise<HubLibraryProbeListResult> {
+  requireDesktop("探测素材库需要在桌面应用中使用。");
+  return desktopInvoke<HubLibraryProbeListResult>("hub_library_probe", {
+    alias: alias?.trim() || null,
+  });
+}
+
+export async function removeHubLibrary(alias: string): Promise<LibraryRemoveResult> {
+  requireDesktop("移除素材库需要在桌面应用中使用。");
+  return desktopInvoke<LibraryRemoveResult>("hub_library_remove", { alias: alias.trim() });
+}
+
+
+/** Workspace ids listed by a `library_remove` workspace_reference conflict. */
+export function workspaceReferenceIds(error: ApiError | null | undefined): string[] {
+  if (!error) return [];
+  const details = error.details as Record<string, unknown>;
+  const raw = details.workspaces ?? details.workspace_ids;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string" && item.trim() !== "");
 }

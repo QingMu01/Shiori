@@ -9,6 +9,7 @@ pub(crate) mod content;
 pub(crate) mod governance;
 pub(crate) mod hub;
 pub(crate) mod library;
+pub(crate) mod workspace;
 
 use std::path::PathBuf;
 
@@ -34,6 +35,7 @@ pub(crate) use self::library::{
     ImportRootCommands, JobCommands, MaintenanceCommands, MediaCommands, MediaIndexCommands,
     RetentionCommands, SessionCommands, UploadCommands,
 };
+pub(crate) use self::workspace::WorkspaceCommands;
 
 #[derive(Parser)]
 #[command(name = "shiori", version, about = "Shiori local asset library CLI")]
@@ -268,5 +270,10 @@ pub(crate) enum Commands {
     Hub {
         #[command(subcommand)]
         command: HubCommands,
+    },
+    /// Manage tenant-scoped workspaces of registered libraries
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommands,
     },
 }

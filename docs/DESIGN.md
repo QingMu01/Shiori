@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.40 |
-| 日期 | 2026-12-26 |
+| 版本 | v0.42 |
+| 日期 | 2026-12-30 |
 | 状态 | 设计基准 |
 | 项目 | Shiori |
-| 范围 | 产品定位、进程架构、数据模型、帧与序列、能力分级、MCP 接口、AI 检索与素材交付、连续选材与任务控制、模型切换与索引代次、权利事实与独立读取访问控制、格式适配与内容定位、时间媒体与采样交付、时间媒体检索与转写试听、模型与骨骼动画、多库协调与跨库移动、远程部署与多租户归属/主机接管、独立只读检索服务、实时协作与冲突处理 |
+| 范围 | 产品定位、进程架构、数据模型、帧与序列、能力分级、MCP 接口、AI 检索与素材交付、连续选材与任务控制、模型切换与索引代次、权利事实与独立读取访问控制、格式适配与内容定位、时间媒体与采样交付、时间媒体检索与转写试听、模型与骨骼动画、多库协调与跨库移动、远程部署与多租户归属/主机接管、独立只读检索服务、实时协作与冲突处理、多库工作区与控制层 |
 
 > 本文定义 Shiori 的产品与系统设计；接口字段、错误码和 MCP 参数由契约文档细化。技术选型、交付范围和验收见[实现与交付计划](./IMPLEMENTATION.md)。
 
@@ -38,6 +38,9 @@ Shiori 是一个面向 AI 的资产存储、理解、检索与交付系统。AI 
 
 
 完整版阶段 6.2A 增加**远程部署、多租户范围与主机接管/恢复**：Core 可选启用环回 TCP 数据/管理入口（默认仅字面量环回地址，非环回须显式设置 `SHIORI_ALLOW_REMOTE_BIND=1` 并置于 TLS 终止代理或 SSH/隧道等受保护传输之后；Core 不内置 TLS，令牌与帧上限保持不变）；库设置保存租户归属并由 `admin.tenant.get/set/stats` 读写、审计与备份保留。Hub 引入租户模型与配额（`tenant_quotas` 的 `max_libraries`/`max_transfer_bytes`），全部库、检索、路由与跨库转移按当前租户过滤，跨租户引用返回 `out_of_scope` 或不泄露资源，库注册与 Core 租户对齐并可经 TCP 地址与外部令牌来源连接（令牌值不进入状态、日志或 JSON）；`library failover` 在确认旧 Core 优雅停止、端点离线且本地库锁释放后，验证替换 Core 的库标识、租户与 schema 兼容性，再原子更新注册与审计，支持单租户备份恢复到新路径后的主机接管，同时其他租户持续读写与查询。
+
+应用版本 0.4.0 增加**多库工作区与控制层**：在 Core 之上由独立协调器 `shiori-hub` 管理库级工作区（允许访问的已注册库列表与默认库），不替代 Core、不成为第二权威；工作区模式 MCP 仅使用各库 data 通道的自动只读会话，固定暴露 13 个只读工具，支持按库选择与显式多库 `search_assets`（复用协调器 RRF/去重/代次游标）；单库模式行为保持不变，桌面端提供工作区/Hub 库注册与多 Core 监督控制台。Core 方法、库 schema（v23）与权限/ACL/检索语义不因工作区改变，库级列表只是控制层导航范围，不是安全 ACL。
+
 ---
 
 ## 1. 产品定位与目标
@@ -86,6 +89,7 @@ AI 所需的普通能力都能通过 MCP 在对应权限档位内完成；人类
 - MCP 不提供 shell、SQL、任意文件路径或管理员能力。
 - 图集和引擎格式适配器按实际素材逐个接入；第一版不覆盖所有游戏引擎的私有格式。
 - 阶段 6.1 实现单机多库、协调器、跨库检索与跨库移动；阶段 6.2A 实现远程部署的环回 TCP 受保护入口、多租户归属/配额/范围与主机接管/单租户恢复；阶段 6.2B 实现可选独立只读检索服务：Core 物化只读派生快照，独立进程 `shiori-search` 在 Core 给定的可见候选范围与当前版本内计算词法候选，Core 复核并整合检索（§16.7）；多人实时协作（6.3）由 §17 定义（事件长轮询、操作人与修订差异、元数据与播放语义三方合并及冲突决定记录、断线重连与范围变化）；阶段 7 已实现并完成本地联合验收（见验收手册）。
+- 应用版本 0.4.0 在 `shiori-hub` 之上增加本地多库控制层（库级工作区）：工作区只定义允许访问的已注册库集合与默认库，不定义库内 placement/collection/category 作用域；Core 方法与库 schema 不变，工作区模式 MCP 只读（13 个只读工具）且仅用 data 通道，单库模式保持兼容；库级列表是控制层导航范围而非安全 ACL（§16.8）。
 - 访问控制独立于普通元数据；系统不承担数字版权管理（DRM）。
 - 权威内容只通过 Core 修改；外部修改作为导入内容生成新版本。
 
@@ -596,6 +600,8 @@ Sequence:
 
 阶段 4.1 在 MCP 工具面增加连续选材与任务控制能力（工具名与 schema 以 `docs/contracts/mcp.md` 为准）：`find_similar` 按参考资产/指定帧/候选集项检索视觉相近素材，支持资产或帧粒度、硬过滤、近似副本合并和编号预览；`manage_candidates` 管理当前会话的有序候选集（创建、读取、更新、删除、列表、预览，以及按候选引用写回元数据；写回需要 `metadata_write` 并重新校验会话、权限、生命周期、版本和元数据修订）；`cancel_job` 取消任务并返回排队中/执行中/终态的不同结果与已发布输出摘要；`get_capabilities` 查询当前会话的主体、档位、库、允许方法、任务范围、候选集限额与支持类型。候选集管理与相似检索/取消/能力查询属于 `read_only`，其他会话的候选集与任务不可见。多库选择仍由后续工具或管理员入口提供。
 
+应用版本 0.4.0 的工作区模式（§16.8）不新增工具，保持 21 个工具与档位 13/15/21 的工具表；工作区模式 `tools/list` 固定只显示 13 个只读工具，写工具不可见且调用被适配器拒绝。其余只读工具（除 `get_capabilities`）增加可选 `library` 选择器，`search_assets` 增加可选 `libraries` 显式多库搜索；参数、结果归属与资源 URI 以 `docs/contracts/mcp.md` 为准。
+
 ### 7.3 参数与结果约定
 
 - `search_assets` 的核心参数是自然语言 `query` 和少量结构化约束，例如类型、标签/集合、尺寸、透明、帧数、时长、FPS、循环、帧结构模式、是否需要帧级结果、分页游标和预览模式。精确的过滤条件可以由服务端从查询中解析，但调用方显式传入的约束优先。
@@ -647,6 +653,8 @@ Sequence:
 桌面界面为人类提供连接 AI 客户端的引导，生成的本机 stdio 配置包含适配器可执行文件路径、素材库目录（`SHIORI_LIBRARY_DIR`）和主体 ID（如 `SHIORI_PRINCIPAL_ID`），不包含会话令牌；仅当桌面当前连接的 Core 使用非默认运行时目录时才额外写入 `SHIORI_RUNTIME_DIR`。适配器以素材库目录为入口，自动解析并管理内部运行时目录，在 Core 未运行时按需启动或复用独立 Core（默认运行时环境只需库目录；若 Core 已运行在自定义运行时时配置携带相同运行时覆盖），客户端首次调用时自动打开只读自助会话，之后由人类在界面授权。预设至少覆盖开源智能体 DSH 与使用标准 `mcpServers` JSON 配置的通用 MCP 客户端；可复制配置、另存为 JSON 文件，或对由人类通过文件选择器选中的标准 `mcpServers` 文档先展示合并预览，确认后合并到已有配置文件；合并保留其他字段与服务器条目并在写入前自动备份原文件。仅文件选择器选中的配置文件路径可作为写入目标，界面和配置生成流程都不保存、展示或写入令牌。
 
 桌面连接引导同时支持由桌面托管的本地回环 HTTP MCP 服务：桌面以当前智能体主体启动 `shiori-mcp http` 子进程，仅监听字面量回环地址，使用自动只读会话并通过私有 ready-file 取得实际地址与 Bearer 令牌；界面展示 URL 与令牌，生成包含 `url` 与 `Authorization` 请求头的 HTTP 客户端配置。该服务只在本机桌面进程管理期间运行；停止、撤销/删除智能体或关闭桌面端时停止服务，重启后端口与令牌可能变化并需更新客户端配置。令牌不进入本地偏好、命令行参数或日志；包含令牌的客户端配置由人类显式复制或写入受保护位置。独立运行 `shiori-mcp http` 的 CLI 方式与桌面托管服务互不依赖。
+
+应用版本 0.4.0 起桌面连接引导同时支持工作区只读配置（stdio 与桌面托管的回环 HTTP 均使用 `--workspace <id>` 与 `--hub-dir`），与单库配置并存；工作区 HTTP 使用独立进程级 Bearer 令牌，不复用任何 Core 会话令牌。工作区控制台、库注册与多 Core 监督见 §16.8。
 
 ---
 
@@ -1079,6 +1087,19 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 - **协议与校验**：TCP 单行 NDJSON 请求/响应，仅绑定字面量环回地址（`127.0.0.0/8`、`::1`，端口 0 可由私有 ready-file 交付实际地址）；Unix 由 `SIGINT`/`SIGTERM`、跨平台（含 Windows）由 `--shutdown-on-stdin-eof` 监听标准输入 EOF 触发优雅关闭并清理 ready-file。请求携带 `library_id`、`index_generation`、Core 准备的词法查询单元（带 Core 词项/短语/别名因子的 `query_units` 及兼容 `terms`）、可选字面文件名排序规则、可见候选 `candidate_ids[{asset_id, version_id, fields_mask}]` 与 `limit`；服务校验快照标识与代次及请求大小/字段/数量限制，仅在精确匹配的候选范围内、按允许字段评分并按 Core 的字面文件名排序与 `score`/`asset_id`/`version_id` 顺序返回结果与 `total_matched`/`truncated`，不返回范围外或版本不符资产，不在日志记录查询内容。快照缺失/损坏、标识或代次不匹配返回稳定错误 `snapshot_unavailable`/`snapshot_stale`；畸形/超限请求返回 `invalid_request`/`request_too_large`；并发连接有限额，服务端每请求总 deadline 与响应写超时、客户端连接/写入/整个响应读取共享 2 秒总时限，超时返回稳定 `timeout` 并断开、释放连接槽位，不得误报 `request_too_large`/`response_too_large`。服务启动前校验快照可读合法，之后按文件指纹在加载前后比对并回收解析/归一化索引（加载期间被替换则闭环重试），锁外加载后原子交换，避免旧内容绑定新指纹。
 - **Core 配置与整合**：设置 `search_service = {enabled, endpoint?}` 默认关闭；仅 admin 的 `admin.search_service.get` 返回配置与快照状态，`admin.search_service.set` 校验字面量环回 endpoint（非环回默认拒绝，需与 Core 一致的显式环境开关并置于受保护代理/隧道之后），`admin.search_service.sync` 重建并原子写快照、校验快照上限并复核当前非环回开关。非环回开关在每次查询与同步时重新复核，修改配置、关闭开关或从备份恢复遗留的非环回 endpoint 会被拒绝并降级，不得绕过。服务关闭或未配置时 `assets.search` 行为与进程内检索完全一致；启用且有查询词时，Core 在完成查询理解、访问范围、生命周期与过滤后按候选可读字段计算掩码并调用服务，快照缺失或代次/库标识不一致（或服务返回 stale/unavailable）时若服务可达则锁外重建快照并重试一次；服务不可达、超时、慢滴字节、坏协议、非法/超大/不一致响应、结果截断、本地复核不一致、非环回不允许或持续陈旧时降级使用进程内词法路径，只读查询不失败，`RetrievalInfo.notes` 记录稳定说明（`search_service_used` / `search_service_fallback: <reason>`，reason 含 `truncated`、`review_mismatch`、`endpoint_not_allowed` 等），可选的 `retrieval.search_service` 包含 `used`/`fallback` 状态、索引代次、快照摘要与原因；关闭时字段省略。服务响应严格校验字段、`matched_terms` 上限/长度/控制字符/去重/属于请求词项及 `total_matched`/`truncated` 计数一致性；范围外、隐藏、已删除、旧版本、未知资产及本地词法复核不一致/被丢弃的结果使整次查询回退进程内路径，命中理由只保留经本地复核存在的词项；会话撤销、访问代次/索引代次变化复用现有快照复核/重试/冲突语义。查询不写审计或索引代次（仅可能重建派生快照）。发布归档与 Arch 包均包含 `shiori-search`。
 
+
+### 16.8 多库工作区与控制层（应用版本 0.4.0）
+
+应用版本 0.4.0 在 Core 之上增加本地控制层：`shiori-hub` 管理库级工作区（允许访问的已注册库列表与默认库），`shiori` CLI 提供工作区命令，`shiori-mcp` 增加工作区只读模式，桌面端提供工作区/Hub 库注册与多 Core 监督控制台。它不改变 Core 的权威边界、库 schema、权限模型或检索语义。实现已完成并通过 2026-12-30 本地 Linux 自动验收（见验收手册 0.4.0 验收记录）。
+
+- **控制层不是第二权威**：工作区只保存在 `shiori-hub` 的本地状态（`hub.json`）中，记录工作区标识、名称、租户归属、允许库别名/库 ID 快照、默认库与时间戳，不保存权威内容、元数据、版本、任务、权限或审计；不替代任何 Core，也不直接打开库数据库或 Blob。所有内容、元数据、生命周期、任务、审计与权限判断仍在各库 Core 内完成，工作区只决定控制层寻址哪些已注册库、默认落在哪个库。工作区是库级定义：不引入 placement/collection/category 等库内作用域。
+- **库级 allowlist 不是安全 ACL**：工作区列出的库只是控制层导航与路由范围，不构成授权或权限提升；把库加入/移出工作区不改变该库 Core 的会话、档位、访问规则、字段策略或生命周期过滤。工作区模式访问每个库时仍以配置主体经 data 通道打开只读会话，由该库 Core 独立校验并过滤结果；未列入工作区不可经该工作区寻址，但已由 Core 规则允许的其他入口（单库 MCP/CLI/桌面）不受影响。
+- **Hub 状态 schema v2 与工作区记录**：`hub.json` 的 schema 升级为 2（`HUB_STATE_SCHEMA_VERSION = 2`），新增 `workspaces` 数组；既有库注册、租户配额、传输记录、主体配置与审计字段保留。`WorkspaceRecord` 包含 `id`（`[A-Za-z0-9._-]{1,64}`，当前租户内唯一，跨租户工作区相互隔离）、`name`（trim 后 1–120 字符，缺省取 ID）、`tenant_id`、`libraries: WorkspaceLibrary[]`（`{library_alias, library_id}`）、`default_library`、`created_at`、`updated_at`。创建/更新校验：`libraries` 非空且别名/库 ID 无重复；每个库属于当前租户且已注册，别名与 `library_id` 与当前注册一致（库身份快照）；`default_library` 必须属于列表（创建缺省取列表首项，更新缺省保留原默认库）；非法 ID（`invalid_workspace_id`）、重复工作区（`conflict`/`workspace_exists`）、空/重复库列表（`empty_libraries`/`duplicate_library`）、未注册或身份不匹配（`library_mismatch`/`workspace_library_missing`/`workspace_library_alias_changed`）、默认库不属于列表（`default_library_not_member`）分别返回稳定错误，不泄露其他租户工作区。v1 状态与 v1 备份由新版本兼容迁移到 v2（内存补 `workspaces: []`，下次写入保存 v2）；旧版 Hub 遇到 v2 必须明确拒绝而不是回退旧备份或静默丢失 `workspaces`。Hub 操作 `workspace_list/get/create/update/delete/status` 按当前租户隔离；创建/更新/删除写 Hub 审计 `workspace.created`/`workspace.updated`/`workspace.deleted`（detail 含 `workspace_id`/`tenant_id`/`name`/`default_library`/`libraries`，不记录令牌）；`library_remove` 被任一工作区引用时必须拒绝（`conflict`，`reason = workspace_reference`，列出 `workspace_ids`/`workspaces`），防止工作区指向悬空注册。`workspace_status` 返回 `WorkspaceStatusResult`，逐库报告 `alias`/`library_id`/`name?`/`default`/`online`/`library_path`/`runtime_dir`/`served_library_id?`/`schema_version?`/`server?`/`matches_registration?`/`error_code?`/`error?`，不读取 admin 令牌。
+- **CLI**：顶层 `shiori workspace list|get|create|update|delete|status`，全局 `--hub-dir`、`--tenant`、`--json` 生效；`create <ID> --libraries ...`（ID 亦可用 `--id`）与 `update <ID>`/`get/delete/status <ID>`（ID 位置参数或 `--workspace`/`--id` 别名）；`create`/`update` 支持 `--libraries`（别名或库 ID，可重复/逗号分隔，保存别名与库 ID 快照；create 必填）、`--default`（别名或库 ID，归一化为成员别名）与 `--name`；参数/校验失败退出码 `2`，其余 Hub 操作失败退出码 `1`。既有 `shiori hub ...` 命令与状态兼容行为不变。
+- **工作区 MCP 启动与只读边界**：`shiori-mcp` 工作区模式以 `--workspace ID`/`SHIORI_WORKSPACE` 与 `--hub-dir DIR`/`SHIORI_HUB_DIR`（默认 Hub 状态目录）启动，与单库模式 `--library`/`SHIORI_LIBRARY_DIR`/`--runtime-dir`/`SHIORI_RUNTIME_DIR`/`SHIORI_SESSION_TOKEN` 互斥；单库模式提供 `--hub-dir` 亦为配置错误（`SHIORI_HUB_DIR` 在单库模式忽略）；冲突/未知工作区/无效 Hub 状态退出码 `2`。工作区按 Hub 默认租户 `default` 解析（0.4.0 MCP/桌面无租户参数，其他租户经 CLI `--tenant` 管理）。单库模式的启动、工具面、输出、ready-file 与令牌语义保持不变。工作区模式只暴露/允许 13 个 `read_only` 工具（写工具不可见且适配器返回 `capability_required`/`workspace_read_only`），固定 `tools/list`；每库经本地 data 通道自动打开只读会话（MCP 主体/adapters 环境变量），不读取/使用 admin token 或 `SHIORI_SESSION_TOKEN` 作为多库凭证，并校验 `server.info`/`session.info` 的 `library_id`、会话范围、主体/适配器与工作区注册记录，失配返回 `library_mismatch`、离线返回 `library_offline`；自动会话令牌仅保存在进程内缓存，撤销/过期自动重开并重试一次。本地库可按需启动独立 Core（每库独立运行时目录与库锁，适配器退出不停止）；仅 TCP 注册或运行时暴露 TCP 描述符的库不在 0.4.0 工作区 MCP 自动启动范围，返回 `data_only_unsupported`（Hub 对应 `library_offline`/`data_only_unsupported`）。工作区模式复用 Hub 的 `search_workspace_with_provider`/`search_libraries` 共享 RRF 合并、内容去重、离线覆盖与索引代次游标，多库搜索游标绑定工作区、库集合、主体、查询/过滤与各库 `index_generation`。`list_facets`/`find_similar`/候选集/任务/导出只针对单库、不做跨库合并；`export_assets` 目标目录不得与工作区任一库目录或运行时目录重叠。
+- **选择器、归属与资源 URI**：工作区模式除 `get_capabilities` 外的 12 个只读工具接受可选 `library` 选择器（别名或库 ID；缺省工作区默认库；未知/非成员库返回同一 `invalid_request`/`library_not_found` 不泄露错误；单库模式提供时必须匹配绑定库 `library_id`，否则 `library_mismatch`；单库模式 `libraries` 返回 `workspace_mode_required`），`search_assets` 额外接受可选 `libraries` 显式多库搜索（非空、成员别名/库 ID、与 `library` 互斥、仅工作区模式；空/重复/未知分别 `empty_selection`/`duplicate_library`/`library_not_found`）。适配器剥离 `library`/`libraries` 后调用 Core（Core DTO 拒绝未知字段）。结果在单库工具顶层附加 `library_alias`/`library_id` 归属（文本块含 `library:` 行），显式多库搜索返回协调器外层结果（`query?`、`filters`、`duplicate_sources`、`shared_version_id`、`coverage`、`index_generations`、游标与逐卡库归属）；分页游标冲突与库离线/代次变化返回 `cursor_mismatch`/`index_generation_changed`/`library_offline`。工作区资源 URI 使用 `shiori://library/<alias>/content/...` 与 `shiori://library/<alias>/preview/...`（资源别名解析仅按成员别名，未知别名通用 `not_found`）；单库模式沿用旧式未限定 URI 并拒绝限定 URI（`-32602`），工作区旧式未限定 URI 解析到默认库，`_meta.shiori` 附库归属，`resources/list` 仍为静态空列表。工作区 HTTP 使用独立的进程级 MCP Bearer 令牌（`SHIORI_MCP_HTTP_TOKEN` 显式不进 ready-file，或自动生成仅写入 private ready-file），不得以任一 Core 会话 token 作 HTTP Bearer；单库模式 ready-file/令牌语义不变。`get_capabilities` 保持空输入 schema，工作区模式返回 `mode = workspace`、工作区元信息与各库 `alias/library_id/name?/default/online/effective_tier/error?`（离线 `effective_tier = null`，`error` 为 `{code, message, details?}` 且不泄露令牌/路径），`visible_tools` 固定为 13 个只读工具。
+- **桌面控制台与多 Core（0.4.0）**：桌面端已实现完整控制台。Workspace 与 Hub 库注册管理经 `shiori-hub`（`workspace_list/get/create/update/delete/status`、`hub_library_register/list/probe/remove`、`workspace_search`、`hub_libraries`；不建立第二份真相，库分配独立运行时目录，单库旧流程保留）；`core/supervisor.rs` 为每库独立锁与生命周期，`core_connect/start/stop/restart/list/status` 按库/运行时目标工作，切换活动库不停止其他 Core，启动/停止不再全局停止 MCP；`core_request`/`core_events`/上传命令按 `library_id` 路由（上传进度事件带 `library_id`，取消代际按库隔离）；回环 HTTP MCP 按 `(workspace_id, principal_id)` 键管理（`mcp_http_start/status/stop/stop_principal/stop_workspace/list`，已移除 `mcp_http_stop_all`，仅桌面退出自动停止），启动 `shiori-mcp http --workspace <id> --hub-dir ...`；本地偏好 v2 兼容迁移（`AgentProfile.workspace_id`、`last_workspace`、`active_library_by_workspace`、`mcp_bin_override`，不保存令牌，兼容 v1）；前端新增工作区管理/搜索与设置“工作区与库”、Welcome 工作区入口与主界面工作区/活动库切换器，删除旧 `LibraryHubTab`（跨库搜索移至工作区），按活动库上下文隔离缓存、事件、KeepAlive、导航、导入、集合/facets/预览与待办审批（待办审批以活动库为单位路由，不做跨库汇总），连接守卫按库校验；Agent 连接向导提供工作区只读 stdio/HTTP 配置与唯一 server key（冲突不落盘），单库配置保留为高级兼容。默认 Hub 目录/默认租户 `default`，admin token 仅桌面 Rust 内部读取；多库同时使用需各库独立运行时目录。未验证项见验收记录（Windows/Arch/CI、真实原生 GUI 手工走查、无 Vue 组件挂载/E2E 测试）。
+
 ---
 
 ## 17. 实时协作与冲突处理
@@ -1121,6 +1142,8 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.42 | 2026-12-30 | 0.4.0 多库工作区与控制层实现与验收收尾：§16.8 对齐实际实现（`WorkspaceLibrary`/`WorkspaceStatusResult` 字段与错误、工作区名称 1–120 字符与默认库规则、`library_remove` 的 `workspace_reference`、CLI `--workspace`/`--id` 别名与退出码、工作区 MCP 默认租户 `default`/单库 `--hub-dir` 冲突/进程内会话缓存/`search_workspace_with_provider` 共享聚合/`get_capabilities` 工作区结构与错误、限定资源 URI、独立 HTTP Bearer；桌面多 Core 监督、Hub/工作区/上传路由命令、MCP HTTP `(workspace_id, principal_id)` 键与命令、偏好 v2 字段、前端工作区控制台与按库上下文隔离、连接向导唯一 server key）；明确验收状态与未验证项，更新变更记录。 |
+| v0.41 | 2026-12-30 | 应用版本 0.4.0 多库工作区与控制层：新增 §16.8（`shiori-hub` 库级工作区、Hub 状态 schema v2 与 v1 兼容迁移/旧版拒绝、工作区校验与审计/`library_remove` 保护、`shiori workspace` CLI、工作区模式 MCP 13 只读工具/纯 data 通道自动只读会话/本地库按需确保 Core/远程 TCP 不支持、`library`/`libraries` 选择器与归属、多库搜索复用 Hub RRF/去重/游标、工作区资源 URI 与独立 HTTP Bearer 令牌、`get_capabilities` 工作区返回、桌面控制台与多 Core/上下文隔离语义）；明确控制层不是第二权威、库级列表不是安全 ACL、单库模式与 Core 方法/库 schema v23 不变；更新摘要、§1.4、§7.2、§7.7 与变更记录。 |
 | v0.40 | 2026-12-26 | 0.3.1 优化迭代：§8.4 中文停用词（`与`/`和`/`或`/`的` 等）作为片段分隔符并保留停用词切出的单字片段、受控别名残留单字仍丢弃，结构化过滤与显式 facet 支持 `category`；§5.4 预览读取 `max_size` 缩略变体（确定性下采样、不改变清单/`preview_id`/完整缓存 PNG）与 `frame_selector = representative` 代表性帧回退、桌面按需懒加载与缩略图缓存；§7.3/§8.5 每卡独立预览、内联预算与已返回/已省略计数、`resource_link` 可经 `resources/read` 读取及 `resources/list` 静态空列表说明；§3.2/§8.6 后台派生对账与检索快照批量读取优化不改变契约与权威状态；集合操作结果补充 name、MCP 传输接受 `_meta`、可操作元数据补丁提示（契约 v0.51、MCP v0.42）。 |
 | v0.39 | 2026-12-25 | 自动检测与预演交互优化：§5.3 自动检测改为 Alpha/背景亮度前景投影缝隙与单元格一致性判定，规则网格仅按整图行列均分（原点/间隙为 0，单元格向下取整），不生成偏移/间隙候选并支持不透明黑底网格；手动微调规则网格仅需列/行/顺序，自动计算单元格与余量；手动编辑页签不再暂停预演，编辑后防抖自动刷新当前条目草稿预览。 |
 | v0.38 | 2026-12-25 | 导入预演按条目解耦：每个条目使用独立预演草稿，只为当前选中/变更条目生成预览；需要校验但不展示的条目与提交前批次草稿可跳过草稿预览渲染（`preview_options.render_previews = false`），正式提交仍按上传批次生成批次草稿并提交任务。 |

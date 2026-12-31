@@ -6,7 +6,11 @@ import {
   buildBridgeRequest,
   buildCoreRestartArgs,
   buildCoreStartArgs,
+  buildCoreStatusArgs,
+  buildCoreStopArgs,
   buildInvokeArgs,
+  getActiveLibraryId,
+  setActiveLibraryId,
   coreRequest,
   coreRestart,
   coreStart,
@@ -35,7 +39,12 @@ test("the transport is chosen from the runtime signals", () => {
 
 test("Tauri command arguments use camelCase keys and explicit defaults", () => {
   const args = buildInvokeArgs({ method: "assets.search", params: { query: "爆发" } });
-  assert.deepEqual(args, { method: "assets.search", params: { query: "爆发" }, idempotencyKey: null });
+  assert.deepEqual(args, {
+    method: "assets.search",
+    params: { query: "爆发" },
+    idempotencyKey: null,
+    libraryId: null,
+  });
   const withKey = buildInvokeArgs({
     method: "assets.update_metadata",
     params: { items: [] },
@@ -43,9 +52,28 @@ test("Tauri command arguments use camelCase keys and explicit defaults", () => {
   });
   assert.equal(withKey.idempotencyKey, "ui.assets.update_metadata.abc");
   assert.deepEqual(buildInvokeArgs({ method: "server.info" }).params, {});
+  assert.equal(buildInvokeArgs({ method: "server.info" }).libraryId, null);
+});
+
+test("the active library context is attached to requests and explicit targets win", () => {
+  try {
+    setActiveLibraryId(" lib-active ");
+    assert.equal(getActiveLibraryId(), "lib-active");
+    assert.equal(buildInvokeArgs({ method: "assets.search" }).libraryId, "lib-active");
+    assert.equal(
+      buildInvokeArgs({ method: "assets.search", libraryId: "lib-target" }).libraryId,
+      "lib-target",
+    );
+    assert.equal(buildInvokeArgs({ method: "assets.search", libraryId: null }).libraryId, null);
+    const body = JSON.parse(buildBridgeBody({ method: "events.watch", params: { after_seq: 0 } })) as Record<string, unknown>;
+    assert.equal(body.library_id, "lib-active");
+  } finally {
+    setActiveLibraryId(null);
+  }
 });
 
 test("the dev bridge body uses Core wire field names and omits an absent key", () => {
+  setActiveLibraryId(null);
   assert.deepEqual(JSON.parse(buildBridgeBody({ method: "events.read", params: { after_seq: 3 } })), {
     method: "events.read",
     params: { after_seq: 3 },
@@ -132,17 +160,33 @@ test("lifecycle invoke arguments trim paths and send null for omitted fields", (
   assert.deepEqual(buildCoreStartArgs("  /srv/shiori/library  ", "  /run/user/1000/shiori "), {
     libraryDir: "/srv/shiori/library",
     runtimeDir: "/run/user/1000/shiori",
+    libraryId: null,
   });
   assert.deepEqual(buildCoreStartArgs(" /srv/shiori/library ", "   "), {
     libraryDir: "/srv/shiori/library",
     runtimeDir: null,
+    libraryId: null,
   });
-  assert.deepEqual(buildCoreRestartArgs(), { libraryDir: null, runtimeDir: null });
+  assert.deepEqual(buildCoreStartArgs(null, undefined, " lib-1 "), {
+    libraryDir: null,
+    runtimeDir: null,
+    libraryId: "lib-1",
+  });
+  assert.deepEqual(buildCoreRestartArgs(), { libraryDir: null, runtimeDir: null, libraryId: null });
   assert.deepEqual(buildCoreRestartArgs(" /lib ", " /run "), {
     libraryDir: "/lib",
     runtimeDir: "/run",
+    libraryId: null,
   });
-  assert.deepEqual(buildCoreRestartArgs("", "  "), { libraryDir: null, runtimeDir: null });
+  assert.deepEqual(buildCoreRestartArgs("", "  "), { libraryDir: null, runtimeDir: null, libraryId: null });
+  assert.deepEqual(buildCoreRestartArgs(undefined, undefined, "lib-2"), {
+    libraryDir: null,
+    runtimeDir: null,
+    libraryId: "lib-2",
+  });
+  assert.deepEqual(buildCoreStopArgs("lib-1"), { libraryId: "lib-1" });
+  assert.deepEqual(buildCoreStopArgs(), {});
+  assert.deepEqual(buildCoreStatusArgs("lib-1", "/run/s"), { libraryId: "lib-1", runtimeDir: "/run/s" });
 });
 
 test("Core process lifecycle is only available through the desktop transport", () => {

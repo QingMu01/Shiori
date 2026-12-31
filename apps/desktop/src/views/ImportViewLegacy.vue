@@ -43,7 +43,12 @@ import {
   label,
   warningLabel,
 } from "../core/labels.ts";
-import { newIdempotencyKey, normalizeError } from "../core/transport.ts";
+import {
+  getActiveLibraryId,
+  newIdempotencyKey,
+  normalizeError,
+} from "../core/transport.ts";
+import { resolveImportTargetLibrary } from "../core/workspace.ts";
 import type {
   ApiError,
   DetectFrameStructureCandidate,
@@ -57,13 +62,44 @@ import type {
   JobView,
   PreviewBackground,
 } from "../core/types/index.ts";
+import { connection, libraryDisplayName } from "../stores/connection.ts";
+import { registerLibrarySwitchGuard } from "../stores/librarySwitchGuard.ts";
 import { goTo, openAsset, openJob } from "../stores/navigation.ts";
 import { notify, notifyError } from "../stores/notice.ts";
+import { workspace } from "../stores/workspace.ts";
 
 const FRAME_SOURCE_ROLES = ["primary", ...ADDITIONAL_FILE_ROLES] as const;
 const FRAME_MODES = ["single", "grid", "explicit", "files"] as const;
 const BACKGROUNDS: readonly PreviewBackground[] = ["checkerboard", "light", "dark"];
 const JOB_POLL_MS = 1500;
+
+// --- target library ---------------------------------------------------------
+
+const legacyLibraryId = ref<string | null>(getActiveLibraryId());
+let switchAbortGeneration = 0;
+
+/** Pins the legacy root-import flow to the library active when it started. */
+function targetLibrary(): string | null {
+  const resolved = resolveImportTargetLibrary({
+    wizardLibraryId: legacyLibraryId.value,
+    activeLibraryId: getActiveLibraryId(),
+  });
+  if (!resolved.libraryId) return null;
+  if (!legacyLibraryId.value) legacyLibraryId.value = resolved.libraryId;
+  return resolved.libraryId;
+}
+
+const targetLibraryLabel = computed(() => {
+  const id = legacyLibraryId.value;
+  if (!id) return "未选择素材库";
+  const library = workspace.libraries.find((item) => item.library_id === id);
+  if (library) {
+    const name = library.name?.trim();
+    return name ? `${name}（${library.alias}）` : library.alias;
+  }
+  if (connection.activeLibraryId === id) return libraryDisplayName.value;
+  return id.slice(0, 8);
+});
 
 // --- import roots and source -------------------------------------------------
 
@@ -78,7 +114,7 @@ async function loadRoots(): Promise<void> {
   rootsLoading.value = true;
   rootsError.value = null;
   try {
-    const result = await api.adminImportRootList();
+    const result = await api.adminImportRootList(targetLibrary() ?? undefined);
     roots.value = result.roots;
     if (!result.roots.some((root) => root.root_id === rootId.value)) {
       rootId.value = result.roots[0]?.root_id ?? "";
@@ -122,13 +158,14 @@ async function detect(): Promise<void> {
     return;
   }
   const current = ++detectGeneration;
+  const target = targetLibrary();
   detectLoading.value = true;
   detectError.value = null;
   clearPlan();
   detection.value = null;
   selectedCandidateId.value = "";
   try {
-    const outcome = await api.detectFrameStructure({ root_id: root, source });
+    const outcome = await api.detectFrameStructure({ root_id: root, source }, target ?? undefined);
     if (current !== detectGeneration) return;
     if (rootId.value !== root || manifestForm.source.trim() !== source) return;
     detection.value = outcome;
@@ -288,6 +325,7 @@ async function runPlan(): Promise<void> {
     const outcome = await api.assetsImportPlan(
       params,
       newIdempotencyKey("assets.import.plan"),
+      targetLibrary() ?? undefined,
     );
     if (current !== planGeneration) return;
     planResult.value = outcome;
@@ -460,7 +498,7 @@ function isTerminalJob(status: JobStatus): boolean {
 async function loadJob(id: string): Promise<void> {
   jobLoading.value = true;
   try {
-    const result = await api.jobsGet(id);
+    const result = await api.jobsGet(id, targetLibrary() ?? undefined);
     if (jobId.value === id) {
       job.value = result;
       jobError.value = null;
@@ -496,7 +534,7 @@ function refreshCurrentJob(): void {
 }
 
 function openCurrentJob(): void {
-  if (jobId.value) openJob(jobId.value);
+  if (jobId.value) openJob(jobId.value, legacyLibraryId.value);
 }
 
 async function commitImport(): Promise<void> {
@@ -508,8 +546,14 @@ async function commitImport(): Promise<void> {
     commitKey.value = newIdempotencyKey("assets.import.commit");
     commitDraftId.value = id;
   }
+  const abortAt = switchAbortGeneration;
   try {
-    const result = await api.assetsImportCommit({ draft_id: id }, commitKey.value ?? undefined);
+    const result = await api.assetsImportCommit(
+      { draft_id: id },
+      commitKey.value ?? undefined,
+      targetLibrary() ?? undefined,
+    );
+    if (switchAbortGeneration !== abortAt) return;
     committedDraftId.value = result.draft_id;
     notify({ kind: "success", title: `导入已提交，任务 ${shortId(result.job_id)} 已排队` });
     await startJob(result.job_id);
@@ -538,9 +582,40 @@ function jobStatusTone(status: JobStatus): "ghost" | "info" | "success" | "warni
   }
 }
 
-// --- lifecycle of the kept-alive view ----------------------------------------
+// --- target-switch guard and lifecycle --------------------------------------
+
+let unregisterGuard: (() => void) | null = null;
+
+function pendingLegacyImportWork(): string | null {
+  if (committing.value) return "当前高级导入正在提交，切换素材库会中断提交确认。";
+  if (detectLoading.value || planLoading.value) {
+    return "当前高级导入正在检测或预演，切换素材库会取消未完成操作。";
+  }
+  if (planResult.value && !committed.value) {
+    return "当前高级导入草稿尚未提交，切换素材库会丢弃草稿预演。";
+  }
+  return null;
+}
+
+function abortPendingLegacyWork(): void {
+  switchAbortGeneration += 1;
+  detectGeneration += 1;
+  planGeneration += 1;
+  detectLoading.value = false;
+  planLoading.value = false;
+  detectError.value = null;
+  detection.value = null;
+  selectedCandidateId.value = "";
+  clearPlan();
+  // A committed job keeps running on its own library Core; only local draft
+  // preview and detection state are discarded here.
+}
 
 onMounted(() => {
+  unregisterGuard = registerLibrarySwitchGuard({
+    reason: pendingLegacyImportWork,
+    abort: abortPendingLegacyWork,
+  });
   void loadRoots();
 });
 
@@ -561,6 +636,8 @@ onBeforeUnmount(() => {
   viewActive = false;
   stopJobTimer();
   stopPlayback();
+  unregisterGuard?.();
+  unregisterGuard = null;
 });
 
 // A different source or root invalidates detection and any draft preview.
@@ -589,6 +666,14 @@ watch(
 
 <template>
   <div class="mx-auto flex max-w-6xl flex-col gap-4">
+    <div class="rounded-box border border-base-300 bg-base-100 px-3 py-2 text-xs text-base-content/70">
+      目标素材库：
+      <span class="font-medium text-base-content">{{ targetLibraryLabel }}</span>
+      <span v-if="legacyLibraryId" class="ml-1 font-mono text-[11px] text-base-content/60" :title="legacyLibraryId">
+        {{ legacyLibraryId }}
+      </span>
+      <span class="ml-2">检测、预演、提交与任务进度均固定在该库；切换素材库前会要求确认并中止未提交的本地草稿。</span>
+    </div>
     <div class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
       <div class="flex flex-col gap-4">
         <section class="card bg-base-100 shadow-sm">

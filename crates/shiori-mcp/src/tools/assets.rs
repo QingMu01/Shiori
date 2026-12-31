@@ -12,7 +12,8 @@ use shiori_api::{
 use super::candidates::format_candidate_update_metadata_text;
 use super::text::{arguments_object, error_reason_or_message};
 use super::{ToolOutput, text_block};
-use crate::core_client::{CoreConfig, CoreError, parse_result};
+use crate::context::CallContext;
+use crate::core_client::{CoreError, parse_result};
 
 fn format_technical_facts(facts: &TechnicalFacts) -> String {
     format!(
@@ -136,10 +137,10 @@ fn format_assets_get_text(result: &AssetsGetResult) -> String {
     lines.join("\n")
 }
 
-pub(super) fn get_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+pub(super) fn get_assets(ctx: &CallContext, arguments: &Value) -> Result<ToolOutput, CoreError> {
     let object = arguments_object(arguments)?;
     if let Some(candidate_set_id) = object.get("candidate_set_id").and_then(Value::as_str) {
-        let raw_get = config.call_value(
+        let raw_get = ctx.call_value(
             "candidates.get",
             json!({ "candidate_set_id": candidate_set_id, "include_assets": true }),
         )?;
@@ -208,7 +209,7 @@ pub(super) fn get_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolO
             structured: raw,
         });
     }
-    let raw = config.call_value("assets.get", arguments.clone())?;
+    let raw = ctx.call_value("assets.get", arguments.clone())?;
     let result: AssetsGetResult = parse_result(raw.clone())?;
     Ok(ToolOutput {
         content: vec![text_block(format_assets_get_text(&result))],
@@ -296,7 +297,7 @@ fn format_update_metadata_text(result: &UpdateMetadataResult) -> String {
 }
 
 pub(super) fn update_metadata(
-    config: &CoreConfig,
+    ctx: &CallContext,
     arguments: &Value,
 ) -> Result<ToolOutput, CoreError> {
     let Some(object) = arguments.as_object() else {
@@ -337,7 +338,7 @@ pub(super) fn update_metadata(
             .collect();
         params.insert("items".to_string(), Value::Array(mapped_items));
         let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
-        let raw = config.call_value_with_key(
+        let raw = ctx.call_value_with_key(
             "candidates.update_metadata",
             Value::Object(params),
             idempotency_key,
@@ -398,7 +399,7 @@ pub(super) fn update_metadata(
     } else {
         "assets.update_metadata"
     };
-    let raw = config.call_value_with_key(method, Value::Object(params), idempotency_key)?;
+    let raw = ctx.call_value_with_key(method, Value::Object(params), idempotency_key)?;
     let result: UpdateMetadataResult = parse_result(raw.clone())?;
     Ok(ToolOutput {
         content: vec![text_block(format_update_metadata_text(&result))],
@@ -503,7 +504,7 @@ fn format_collections_update_text(result: &CollectionsUpdateResult) -> String {
 }
 
 pub(super) fn update_collections(
-    config: &CoreConfig,
+    ctx: &CallContext,
     arguments: &Value,
 ) -> Result<ToolOutput, CoreError> {
     let Some(object) = arguments.as_object() else {
@@ -524,7 +525,7 @@ pub(super) fn update_collections(
     }
     let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
     let raw =
-        config.call_value_with_key("collections.update", Value::Object(params), idempotency_key)?;
+        ctx.call_value_with_key("collections.update", Value::Object(params), idempotency_key)?;
     let result: CollectionsUpdateResult = parse_result(raw.clone())?;
     Ok(ToolOutput {
         content: vec![text_block(format_collections_update_text(&result))],

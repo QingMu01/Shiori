@@ -656,3 +656,26 @@ pub(super) fn timed_preview_schema() -> Value {
         ("required", json!(["start_ms", "end_ms", "sample_rate_hz"])),
     ])
 }
+
+/// Optional library selector shared by read-only tools (except
+/// `get_capabilities`). In workspace mode it selects a member library by alias
+/// or library_id; in single-library mode it must equal the bound library_id.
+pub(super) fn library_selector_schema() -> Value {
+    described(
+        json!({ "type": "string", "minLength": 1 }),
+        "Optional library selector: workspace member alias or library_id. Omit to use the workspace default library. In single-library mode it must equal the bound library_id; unknown or non-member libraries return invalid_request with reason library_not_found.",
+    )
+}
+
+/// Explicit multi-library selection for `search_assets` (workspace mode only).
+pub(super) fn libraries_selector_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "Workspace mode only: explicit multi-library search over 1 or more member aliases or library_ids; mutually exclusive with library. Runs the shared multi-library aggregation and returns per-card library attribution. Single-library mode rejects this field.",
+        "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Workspace member alias or library_id."
+        }
+    })
+}

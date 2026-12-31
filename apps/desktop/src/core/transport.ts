@@ -7,12 +7,23 @@
  * bridge in `vite.config.ts`; that bridge is a development aid only and is not
  * part of the desktop build. Anywhere else there is simply no transport.
  *
+ * Every request can carry a target `libraryId`. The active UI library context
+ * is kept here so business views that do not pass one explicitly still route
+ * to the current library while other Cores remain untouched.
+ *
  * Errors always surface as Core's `ApiError` shape so views can explain them
  * uniformly.
  */
 
 import { isCoreMethod, type CoreMethod } from "./methods.ts";
-import type { AdminServerInfo, ApiError, JsonObject, Params } from "./types/index.ts";
+import type {
+  AdminServerInfo,
+  ApiError,
+  CoreListResult,
+  CoreStatus,
+  JsonObject,
+  Params,
+} from "./types/index.ts";
 
 export type TransportKind = "tauri" | "dev-bridge" | "none";
 
@@ -20,11 +31,14 @@ export interface CoreCall {
   method: CoreMethod;
   params?: Params;
   idempotencyKey?: string;
+  /** Explicit target library; `undefined` falls back to the active library. */
+  libraryId?: string | null;
 }
 
 export interface ConnectResult {
   runtime_dir: string;
   server: AdminServerInfo;
+  library_id?: string | null;
 }
 
 export interface CoreStartResult {
@@ -40,13 +54,15 @@ export interface CoreStopResult {
 }
 
 export type CoreStartArgs = {
-  libraryDir: string;
+  libraryDir: string | null;
   runtimeDir: string | null;
+  libraryId: string | null;
 };
 
 export type CoreRestartArgs = {
   libraryDir: string | null;
   runtimeDir: string | null;
+  libraryId: string | null;
 };
 
 interface RuntimeSignals {
@@ -82,6 +98,29 @@ export function detectTransport(signals: RuntimeSignals): TransportKind {
 }
 
 export const transportKind: TransportKind = detectTransport(readRuntimeSignals());
+
+// --- active library context -------------------------------------------------
+
+let activeLibraryId: string | null = null;
+
+function normalizeLibraryId(value: string | null | undefined): string | null {
+  const trimmed = (value ?? "").trim();
+  return trimmed ? trimmed : null;
+}
+
+/** Sets the active library target used by requests that omit an explicit id. */
+export function setActiveLibraryId(libraryId: string | null | undefined): void {
+  activeLibraryId = normalizeLibraryId(libraryId);
+}
+
+export function getActiveLibraryId(): string | null {
+  return activeLibraryId;
+}
+
+export function resolveCallLibraryId(call: Pick<CoreCall, "libraryId">): string | null {
+  if (call.libraryId !== undefined) return normalizeLibraryId(call.libraryId);
+  return activeLibraryId;
+}
 
 export function makeError(code: string, message: string, details: Params = {}): ApiError {
   return { code, message, retryable: false, details: details as JsonObject };
@@ -148,6 +187,7 @@ export function buildInvokeArgs(call: CoreCall): Record<string, unknown> {
     method: call.method,
     params: call.params ?? {},
     idempotencyKey: call.idempotencyKey ?? null,
+    libraryId: resolveCallLibraryId(call),
   };
 }
 
@@ -155,6 +195,8 @@ export function buildInvokeArgs(call: CoreCall): Record<string, unknown> {
 export function buildBridgeBody(call: CoreCall): string {
   const body: Record<string, unknown> = { method: call.method, params: call.params ?? {} };
   if (call.idempotencyKey) body.idempotency_key = call.idempotencyKey;
+  const libraryId = resolveCallLibraryId(call);
+  if (libraryId) body.library_id = libraryId;
   return JSON.stringify(body);
 }
 
@@ -281,7 +323,7 @@ export async function coreConnect(runtimeDir?: string): Promise<ConnectResult> {
     if (transportKind === "dev-bridge") {
       // The bridge is stateless; Core reports which runtime directory it owns.
       const server = await coreRequest<AdminServerInfo>({ method: "admin.server.info", params: {} });
-      return { runtime_dir: server.runtime_dir, server };
+      return { runtime_dir: server.runtime_dir, server, library_id: server.server.library_id };
     }
     throw noTransport();
   } catch (error) {
@@ -298,18 +340,46 @@ export async function coreDisconnect(): Promise<void> {
 // Only the Tauri shell can do that; the browser dev bridge relays Core RPC
 // calls and cannot manage processes.
 
-export function buildCoreStartArgs(libraryDir: string, runtimeDir?: string): CoreStartArgs {
-  return {
-    libraryDir: libraryDir.trim(),
-    runtimeDir: runtimeDir?.trim() || null,
-  };
-}
-
-export function buildCoreRestartArgs(libraryDir?: string, runtimeDir?: string): CoreRestartArgs {
+export function buildCoreStartArgs(
+  libraryDir?: string | null,
+  runtimeDir?: string,
+  libraryId?: string,
+): CoreStartArgs {
   return {
     libraryDir: libraryDir?.trim() || null,
     runtimeDir: runtimeDir?.trim() || null,
+    libraryId: libraryId?.trim() || null,
   };
+}
+
+export function buildCoreRestartArgs(
+  libraryDir?: string,
+  runtimeDir?: string,
+  libraryId?: string,
+): CoreRestartArgs {
+  return {
+    libraryDir: libraryDir?.trim() || null,
+    runtimeDir: runtimeDir?.trim() || null,
+    libraryId: libraryId?.trim() || null,
+  };
+}
+
+export function buildCoreStopArgs(libraryId?: string, runtimeDir?: string): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  const id = libraryId?.trim();
+  const runtime = runtimeDir?.trim();
+  if (id) args.libraryId = id;
+  if (runtime) args.runtimeDir = runtime;
+  return args;
+}
+
+export function buildCoreStatusArgs(libraryId?: string, runtimeDir?: string): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  const id = libraryId?.trim();
+  const runtime = runtimeDir?.trim();
+  if (id) args.libraryId = id;
+  if (runtime) args.runtimeDir = runtime;
+  return args;
 }
 
 export function lifecycleTransportError(kind: TransportKind): ApiError | null {
@@ -341,9 +411,20 @@ export async function coreStart(libraryDir: string, runtimeDir?: string): Promis
   }
 }
 
-export async function coreStop(): Promise<CoreStopResult> {
+export async function coreStartByLibrary(libraryId: string): Promise<CoreStartResult> {
   try {
-    return await lifecycleInvoke<CoreStopResult>("core_stop", {});
+    return await lifecycleInvoke<CoreStartResult>(
+      "core_start",
+      buildCoreStartArgs(null, undefined, libraryId),
+    );
+  } catch (error) {
+    throw normalizeError(error);
+  }
+}
+
+export async function coreStop(libraryId?: string, runtimeDir?: string): Promise<CoreStopResult> {
+  try {
+    return await lifecycleInvoke<CoreStopResult>("core_stop", buildCoreStopArgs(libraryId, runtimeDir));
   } catch (error) {
     throw normalizeError(error);
   }
@@ -352,12 +433,40 @@ export async function coreStop(): Promise<CoreStopResult> {
 export async function coreRestart(
   libraryDir?: string,
   runtimeDir?: string,
+  libraryId?: string,
 ): Promise<CoreStartResult> {
   try {
     return await lifecycleInvoke<CoreStartResult>(
       "core_restart",
-      buildCoreRestartArgs(libraryDir, runtimeDir),
+      buildCoreRestartArgs(libraryDir, runtimeDir, libraryId),
     );
+  } catch (error) {
+    throw normalizeError(error);
+  }
+}
+
+export async function coreRestartByLibrary(libraryId: string): Promise<CoreStartResult> {
+  try {
+    return await lifecycleInvoke<CoreStartResult>(
+      "core_restart",
+      buildCoreRestartArgs(undefined, undefined, libraryId),
+    );
+  } catch (error) {
+    throw normalizeError(error);
+  }
+}
+
+export async function coreList(): Promise<CoreListResult> {
+  try {
+    return await lifecycleInvoke<CoreListResult>("core_list", {});
+  } catch (error) {
+    throw normalizeError(error);
+  }
+}
+
+export async function coreStatus(libraryId?: string, runtimeDir?: string): Promise<CoreStatus> {
+  try {
+    return await lifecycleInvoke<CoreStatus>("core_status", buildCoreStatusArgs(libraryId, runtimeDir));
   } catch (error) {
     throw normalizeError(error);
   }

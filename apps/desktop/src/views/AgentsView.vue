@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, onActivated, onDeactivated, onMounted, reactive, ref, watch } from "vue";
 
 import Badge from "../components/ui/Badge.vue";
 import ConfirmDialog from "../components/ui/ConfirmDialog.vue";
@@ -10,7 +10,7 @@ import AgentConnectDialog from "../components/agents/AgentConnectDialog.vue";
 import ManualSessionIssue from "../components/agents/ManualSessionIssue.vue";
 import { useLoader } from "../composables/useLoader.ts";
 import { api } from "../core/api.ts";
-import { mcpHttpStop } from "../core/shell/desktop.ts";
+import { mcpHttpStopPrincipal } from "../core/shell/desktop.ts";
 import {
   createProfileForPrincipal,
   groupAgentSessions,
@@ -27,7 +27,7 @@ import {
   label,
 } from "../core/labels.ts";
 import { MCP_CLIENT_PRESETS, findMcpClientPreset } from "../core/agents/mcpConfig.ts";
-import { newIdempotencyKey, normalizeError } from "../core/transport.ts";
+import { getActiveLibraryId, newIdempotencyKey, normalizeError } from "../core/transport.ts";
 import type {
   AgentProfile,
   ApiError,
@@ -36,10 +36,12 @@ import type {
   SessionInfo,
   SessionStatus,
 } from "../core/types/index.ts";
+import { connection, libraryDisplayName } from "../stores/connection.ts";
 import { events } from "../stores/events.ts";
 import { AGENTS_TABS, navigation, openAgents } from "../stores/navigation.ts";
 import { notify, notifyError } from "../stores/notice.ts";
 import { preferences, removeAgentProfile, upsertAgentProfile } from "../stores/preferences.ts";
+import { workspace } from "../stores/workspace.ts";
 import ActivityView from "./ActivityView.vue";
 
 const TIERS: readonly CapabilityTier[] = ["read_only", "metadata_write", "full_content_write"];
@@ -67,6 +69,7 @@ const GROUP_STATUS_TONE: Record<AgentGroupStatus, "ghost" | "success" | "neutral
   unnamed: "warning",
 };
 
+const viewActive = ref(true);
 const sessions = ref<SessionInfo[]>([]);
 const loader = useLoader();
 const busyGroups = reactive(new Set<string>());
@@ -88,6 +91,13 @@ const deleteTarget = ref<AgentSessionGroup | null>(null);
 const pendingTierConfirm = ref<{ groupKey: string; tier: CapabilityTier } | null>(null);
 const sessionRevokeTarget = ref<{ groupKey: string; session: SessionInfo } | null>(null);
 
+const libraryId = () => getActiveLibraryId() ?? undefined;
+const currentLibraryLabel = computed(() => {
+  const name = connection.activeLibraryName?.trim();
+  const alias = connection.activeLibraryAlias?.trim();
+  if (name && alias) return `${name}（${alias}）`;
+  return name || alias || libraryDisplayName.value;
+});
 const groups = computed(() => groupAgentSessions(sessions.value, preferences.agents));
 const visibleGroups = computed(() =>
   groups.value.filter((group) => group.matched || group.active_count > 0),
@@ -124,20 +134,38 @@ function syncSessionControls(list: readonly SessionInfo[]): void {
   }
 }
 
+function workspaceLabel(workspaceId: string | undefined): string {
+  if (!workspaceId) return "";
+  const record = workspace.workspaces.find((item) => item.id === workspaceId);
+  if (!record) return workspaceId;
+  return record.name && record.name !== record.id ? `${record.name}（${record.id}）` : record.id;
+}
+
 async function load(): Promise<void> {
-  const result = await loader.run(() => api.adminSessionList({ include_revoked: true }));
+  const result = await loader.run(() => api.adminSessionList({ include_revoked: true }, libraryId()));
   if (!result) return;
   sessions.value = result.sessions;
   syncSessionControls(result.sessions);
 }
 
 onMounted(() => {
+  viewActive.value = true;
   void load();
+});
+
+onActivated(() => {
+  viewActive.value = true;
+});
+
+onDeactivated(() => {
+  viewActive.value = false;
 });
 
 watch(
   () => events.sessions,
-  () => void load(),
+  () => {
+    if (viewActive.value) void load();
+  },
 );
 
 function displayName(group: AgentSessionGroup): string {
@@ -250,10 +278,13 @@ async function saveNaming(): Promise<void> {
   const preset = MCP_CLIENT_PRESETS.find(
     (item) => item.id === (group.client_name ?? "").trim().toLowerCase(),
   );
-  const profile = createProfileForPrincipal(principal, preferences.agents, {
+  const baseProfile = createProfileForPrincipal(principal, preferences.agents, {
     name: trimmed,
     clientPreset: preset?.id ?? "generic",
   });
+  const profile: AgentProfile = workspace.activeWorkspaceId
+    ? { ...baseProfile, workspace_id: workspace.activeWorkspaceId }
+    : baseProfile;
   namingBusy.value = true;
   try {
     await upsertAgentProfile(profile);
@@ -290,6 +321,7 @@ async function applyGroupTier(group: AgentSessionGroup, tier: CapabilityTier): P
         await api.adminSessionSetTier(
           { session_id: session.session_id, tier },
           newIdempotencyKey("admin.session.set_tier"),
+          libraryId(),
         );
         succeeded += 1;
       } catch (caught) {
@@ -332,14 +364,13 @@ async function revokeGroup(group: AgentSessionGroup): Promise<void> {
   let succeeded = 0;
   let firstError: unknown = null;
   try {
-    if (group.profile?.transport === "http") {
-      await mcpHttpStop(group.principal_id).catch(() => undefined);
-    }
+    await mcpHttpStopPrincipal(group.principal_id).catch(() => undefined);
     for (const session of targets) {
       try {
         await api.adminSessionRevoke(
           { session_id: session.session_id },
           newIdempotencyKey("admin.session.revoke"),
+          libraryId(),
         );
         succeeded += 1;
       } catch (caught) {
@@ -386,12 +417,13 @@ async function confirmDeleteGroup(): Promise<void> {
   let revoked = 0;
   const targets = activeSessions(group);
   try {
-    await mcpHttpStop(group.principal_id).catch(() => undefined);
+    await mcpHttpStopPrincipal(group.principal_id).catch(() => undefined);
     for (const session of targets) {
       try {
         await api.adminSessionRevoke(
           { session_id: session.session_id },
           newIdempotencyKey("admin.session.revoke"),
+          libraryId(),
         );
         revoked += 1;
       } catch (caught) {
@@ -436,6 +468,7 @@ async function refreshSession(group: AgentSessionGroup, session: SessionInfo): P
     await api.adminSessionRefresh(
       { session_id: session.session_id, ttl_seconds: ttl },
       newIdempotencyKey("admin.session.refresh"),
+      libraryId(),
     );
     notify({
       kind: "success",
@@ -459,6 +492,7 @@ async function setSessionTier(group: AgentSessionGroup, session: SessionInfo): P
     await api.adminSessionSetTier(
       { session_id: session.session_id, tier },
       newIdempotencyKey("admin.session.set_tier"),
+      libraryId(),
     );
     notify({ kind: "success", title: `已将该会话权限设为「${label(TIER_LABELS, tier)}」` });
     await load();
@@ -478,6 +512,7 @@ async function confirmRevokeSession(): Promise<void> {
     await api.adminSessionRevoke(
       { session_id: target.session.session_id },
       newIdempotencyKey("admin.session.revoke"),
+      libraryId(),
     );
     notify({ kind: "success", title: "会话已撤销" });
     await load();
@@ -512,13 +547,15 @@ async function confirmRevokeSession(): Promise<void> {
 
     <template v-if="navigation.agentsTab === 'agents'">
       <div class="alert alert-info alert-soft text-sm">
-        <span>本机 AI 可以自动以只读方式连接素材库（可导出到指定目录，但不会修改库内内容）；修改内容需要你授权。请只连接你信任的 AI 客户端。</span>
+        <span>本机 AI 可以自动以只读方式连接素材库（可导出到指定目录，但不会修改库内内容）；修改内容需要你授权。请只连接你信任的 AI 客户端。工作区只读会话与单库会话均由各素材库 Core 独立校验。</span>
       </div>
 
       <div class="flex flex-wrap items-center gap-2 text-xs text-base-content/60">
         <span>{{ visibleGroups.length }} 个智能体</span>
         <span>·</span>
-        <span>{{ visibleSessionCount }} 条会话记录</span>
+        <span>{{ visibleSessionCount }} 条活动库会话记录</span>
+        <span>·</span>
+        <span>当前活动素材库：{{ currentLibraryLabel }}</span>
         <button type="button" class="btn btn-ghost btn-xs" :disabled="loader.loading.value" @click="load">
           刷新
         </button>
@@ -562,6 +599,10 @@ async function confirmRevokeSession(): Promise<void> {
                 <div class="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-base-content/60">
                   <span>{{ clientLabel(group) }}</span>
                   <span>{{ lastUsedText(group) }}</span>
+                  <span v-if="group.profile?.workspace_id">
+                    工作区：{{ workspaceLabel(group.profile.workspace_id) }}
+                  </span>
+                  <span v-else-if="group.profile">未绑定工作区（单库/兼容）</span>
                 </div>
                 <div v-if="!group.matched" class="mt-0.5 text-xs text-warning">
                   尚未保存名称的匿名连接；保存后可生成或更新客户端配置。
@@ -656,6 +697,12 @@ async function confirmRevokeSession(): Promise<void> {
                 <div class="grid grid-cols-1 gap-x-3 gap-y-1 sm:grid-cols-[auto_1fr]">
                   <span class="text-base-content/60">主体 ID</span>
                   <span class="break-all font-mono">{{ group.principal_id }}</span>
+                  <span class="text-base-content/60">绑定工作区</span>
+                  <span>
+                    {{ group.profile?.workspace_id ? workspaceLabel(group.profile.workspace_id) : "未绑定（单库兼容）" }}
+                  </span>
+                  <span class="text-base-content/60">活动库会话</span>
+                  <span>{{ currentLibraryLabel }}</span>
                   <span class="text-base-content/60">主体类型</span>
                   <span>{{ label(PRINCIPAL_KIND_LABELS, group.principal_kind) }}</span>
                   <span class="text-base-content/60">客户端 / 适配器</span>

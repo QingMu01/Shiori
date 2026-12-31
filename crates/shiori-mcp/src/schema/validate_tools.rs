@@ -230,15 +230,17 @@ pub(super) fn validate_manage_candidates(arguments: &Value) -> Result<(), ApiErr
     let allowed: &[&str] = match action {
         "create" => &[
             "action",
+            "library",
             "name",
             "capacity",
             "ttl_seconds",
             "items",
             "idempotency_key",
         ],
-        "get" => &["action", "candidate_set_id", "include_assets"],
+        "get" => &["action", "library", "candidate_set_id", "include_assets"],
         "update" => &[
             "action",
+            "library",
             "candidate_set_id",
             "expected_revision",
             "name",
@@ -248,10 +250,11 @@ pub(super) fn validate_manage_candidates(arguments: &Value) -> Result<(), ApiErr
             "items",
             "idempotency_key",
         ],
-        "delete" => &["action", "candidate_set_id", "idempotency_key"],
-        "list" => &["action", "include_assets"],
+        "delete" => &["action", "library", "candidate_set_id", "idempotency_key"],
+        "list" => &["action", "library", "include_assets"],
         "preview" => &[
             "action",
+            "library",
             "candidate_set_id",
             "index",
             "kind",
@@ -544,9 +547,10 @@ pub(super) fn validate_inspect_content(arguments: &Value) -> Result<(), ApiError
         return Ok(());
     };
     let allowed: &[&str] = match action {
-        "formats" => &["action"],
+        "formats" => &["action", "library"],
         "inspect" => &[
             "action",
+            "library",
             "asset_id",
             "version_id",
             "include_units",
@@ -555,6 +559,7 @@ pub(super) fn validate_inspect_content(arguments: &Value) -> Result<(), ApiError
         ],
         "units" => &[
             "action",
+            "library",
             "asset_id",
             "version_id",
             "kind",
@@ -563,6 +568,7 @@ pub(super) fn validate_inspect_content(arguments: &Value) -> Result<(), ApiError
         ],
         "read_unit" => &[
             "action",
+            "library",
             "asset_id",
             "version_id",
             "unit_id",
@@ -571,6 +577,7 @@ pub(super) fn validate_inspect_content(arguments: &Value) -> Result<(), ApiError
         ],
         "preview" => &[
             "action",
+            "library",
             "asset_id",
             "version_id",
             "unit_id",
@@ -583,6 +590,7 @@ pub(super) fn validate_inspect_content(arguments: &Value) -> Result<(), ApiError
         ],
         "audition" => &[
             "action",
+            "library",
             "asset_id",
             "version_id",
             "track_id",

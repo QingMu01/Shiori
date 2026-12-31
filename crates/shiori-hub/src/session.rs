@@ -523,6 +523,151 @@ pub fn open_data_session(
     Ok(data)
 }
 
+fn data_only_unsupported(record: &LibraryRecord, message: impl Into<String>) -> HubError {
+    library_offline(record, message).with_detail("reason", "data_only_unsupported")
+}
+
+/// Opens a read-only data session using only the local data endpoint. Unlike
+/// [`open_data_session`] this never contacts the admin channel and never reads
+/// an admin token, so it works for callers that only hold a hub registration.
+/// TCP registrations and runtimes exposing TCP descriptors are rejected with a
+/// stable `library_offline` / `data_only_unsupported` error.
+pub fn open_data_only_session(
+    record: &LibraryRecord,
+    principal: &PrincipalRef,
+) -> Result<ApiClient, HubError> {
+    if record.data_address.is_some() || record.admin_address.is_some() {
+        return Err(data_only_unsupported(
+            record,
+            format!(
+                "library uses a configured TCP transport; data-only sessions require the local endpoint at {}",
+                record.runtime_dir
+            ),
+        ));
+    }
+    let runtime = Path::new(&record.runtime_dir);
+    let mut public = match ApiClient::connect_data_public(runtime) {
+        Ok(client) => client,
+        Err(error) => {
+            // Local endpoint unavailable: if the runtime only exposes TCP
+            // descriptors, data-only access is unsupported rather than merely
+            // offline (MCP never falls back to admin-issued TCP sessions).
+            for channel in [Channel::Data, Channel::Admin] {
+                let descriptor = shiori_api::tcp_descriptor_path(runtime, channel);
+                match shiori_api::read_tcp_descriptor(runtime, channel) {
+                    Ok(Some(_)) => {
+                        return Err(data_only_unsupported(
+                            record,
+                            format!(
+                                "local data endpoint at {} is unavailable and the runtime only exposes TCP descriptor {}",
+                                record.runtime_dir,
+                                descriptor.display()
+                            ),
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(descriptor_error) => {
+                        return Err(library_offline(
+                            record,
+                            format!(
+                                "failed to read TCP descriptor {}: {descriptor_error}",
+                                descriptor.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+            let outcome = connect_failure_outcome(&error);
+            return Err(library_offline(
+                record,
+                format!(
+                    "failed to connect to local Core data endpoint at {}: {error}",
+                    record.runtime_dir
+                ),
+            )
+            .with_detail("connect_outcome", outcome));
+        }
+    };
+    let params = OpenSessionParams {
+        principal: principal.clone(),
+        adapter: "shiori-hub".to_string(),
+        client_name: Some("shiori-hub".to_string()),
+    };
+    let issued = public.session_open(&params).map_err(|error| {
+        core_client_error(&record.alias, &record.library_id, "session.open", error)
+    })?;
+    if issued.session.scope.library_id != record.library_id {
+        return Err(library_unavailable(
+            record,
+            "library_mismatch",
+            format!(
+                "data session at {} is scoped to library {} but registration expects {}",
+                record.runtime_dir, issued.session.scope.library_id, record.library_id
+            ),
+        )
+        .with_detail("reason", "data_library_mismatch")
+        .with_detail("served_library_id", issued.session.scope.library_id.clone()));
+    }
+    let mut data = ApiClient::connect_data(runtime, issued.token.clone()).map_err(|error| {
+        let outcome = connect_failure_outcome(&error);
+        library_offline(
+            record,
+            format!(
+                "failed to connect to local Core data endpoint at {}: {error}",
+                record.runtime_dir
+            ),
+        )
+        .with_detail("connect_outcome", outcome)
+    })?;
+    let server = data
+        .server_info()
+        .map_err(|error| data_identity_error(record, "server.info", error))?;
+    if server.library_id != record.library_id {
+        return Err(HubError::new(
+            "library_mismatch",
+            format!(
+                "data channel serves library {} but registration expects {}",
+                server.library_id, record.library_id
+            ),
+        )
+        .with_detail("reason", "data_library_mismatch")
+        .with_detail("expected_library_id", record.library_id.clone())
+        .with_detail("served_library_id", server.library_id.clone()));
+    }
+    let who = data
+        .session_info()
+        .map_err(|error| data_identity_error(record, "session.info", error))?;
+    let Some(session) = who.session else {
+        return Err(HubError::new(
+            "library_mismatch",
+            "data channel did not report the opened session",
+        )
+        .with_detail("reason", "data_session_mismatch"));
+    };
+    if who.is_admin
+        || session.session_id != issued.session.session_id
+        || session.scope.library_id != record.library_id
+    {
+        return Err(HubError::new(
+            "library_mismatch",
+            "data channel session identity does not match the opened session",
+        )
+        .with_detail("reason", "data_session_mismatch")
+        .with_detail("expected_session_id", issued.session.session_id.clone())
+        .with_detail("actual_session_id", session.session_id.clone())
+        .with_detail("expected_library_id", record.library_id.clone())
+        .with_detail("actual_library_id", session.scope.library_id.clone()));
+    }
+    if session.principal != *principal || who.principal != *principal {
+        return Err(HubError::new(
+            "library_mismatch",
+            "data channel session principal does not match the requested principal",
+        )
+        .with_detail("reason", "data_session_mismatch"));
+    }
+    Ok(data)
+}
+
 pub fn call_admin_value(
     record: &LibraryRecord,
     method: &str,
@@ -613,5 +758,60 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(connect_failure_outcome(&error), "connection_refused");
+    }
+
+    fn sample_record(runtime_dir: &str, data_address: Option<&str>) -> LibraryRecord {
+        LibraryRecord {
+            alias: "main".to_string(),
+            library_id: "lib-1".to_string(),
+            library_dir: "/tmp/lib-1/library".to_string(),
+            runtime_dir: runtime_dir.to_string(),
+            tenant_id: "default".to_string(),
+            name: None,
+            weight: 1.0,
+            added_at: "2026-12-24T00:00:00Z".to_string(),
+            data_address: data_address.map(str::to_string),
+            admin_address: None,
+            admin_token_env: None,
+            admin_token_file: None,
+        }
+    }
+
+    fn sample_principal() -> PrincipalRef {
+        PrincipalRef {
+            kind: shiori_api::PrincipalKind::Ai,
+            id: "shiori-hub".to_string(),
+            display_name: None,
+        }
+    }
+
+    #[test]
+    fn data_only_session_rejects_tcp_registrations_and_descriptors() {
+        let principal = sample_principal();
+        let tcp_record = sample_record("/tmp/runtime", Some("127.0.0.1:41000"));
+        let error = match open_data_only_session(&tcp_record, &principal) {
+            Ok(_) => panic!("tcp registration must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "library_offline");
+        assert_eq!(
+            error.details["reason"],
+            serde_json::json!("data_only_unsupported")
+        );
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let runtime = tmp.path().join("runtime");
+        std::fs::create_dir_all(&runtime).expect("runtime");
+        std::fs::write(runtime.join("data.tcp"), "127.0.0.1:41000\n").expect("descriptor");
+        let descriptor_record = sample_record(&runtime.to_string_lossy(), None);
+        let error = match open_data_only_session(&descriptor_record, &principal) {
+            Ok(_) => panic!("TCP descriptor must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "library_offline");
+        assert_eq!(
+            error.details["reason"],
+            serde_json::json!("data_only_unsupported")
+        );
     }
 }

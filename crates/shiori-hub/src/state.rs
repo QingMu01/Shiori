@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shiori_api::{PrincipalKind, PrincipalRef, TransferBlocker};
 
-pub const HUB_STATE_SCHEMA_VERSION: u32 = 1;
+pub const HUB_STATE_SCHEMA_VERSION: u32 = 2;
+pub use crate::workspace::{WorkspaceLibrary, WorkspaceRecord};
 const MAX_AUDIT_ENTRIES: usize = 500;
 
 pub fn default_tenant_id() -> String {
@@ -197,6 +198,8 @@ pub struct HubState {
     #[serde(default)]
     pub transfers: Vec<TransferRecord>,
     #[serde(default)]
+    pub workspaces: Vec<WorkspaceRecord>,
+    #[serde(default)]
     pub tenant_quotas: std::collections::BTreeMap<String, TenantQuota>,
     #[serde(default)]
     pub audit: Vec<StateAuditEntry>,
@@ -211,6 +214,7 @@ impl Default for HubState {
             principal,
             libraries: Vec::new(),
             transfers: Vec::new(),
+            workspaces: Vec::new(),
             tenant_quotas: std::collections::BTreeMap::new(),
             audit: Vec::new(),
             updated_at: now_rfc3339(),
@@ -380,7 +384,7 @@ fn apply_principal_overrides(state: &mut HubState) {
 
 enum StateCandidate {
     Missing,
-    Valid(HubState, Vec<u8>),
+    Valid(Box<HubState>, Vec<u8>),
     Invalid(String),
     Unsupported(String),
 }
@@ -397,8 +401,13 @@ fn read_state_candidate(path: &Path) -> StateCandidate {
         }
     };
     match serde_json::from_slice::<HubState>(&bytes) {
-        Ok(state) if state.schema_version == HUB_STATE_SCHEMA_VERSION => {
-            StateCandidate::Valid(state, bytes)
+        Ok(mut state)
+            if state.schema_version >= 1 && state.schema_version <= HUB_STATE_SCHEMA_VERSION =>
+        {
+            // Older state files are migrated in memory; the next save writes
+            // the current schema version.
+            state.schema_version = HUB_STATE_SCHEMA_VERSION;
+            StateCandidate::Valid(Box::new(state), bytes)
         }
         Ok(state) => StateCandidate::Unsupported(format!(
             "unsupported hub state schema version {}",
@@ -433,7 +442,7 @@ fn recover_previous_state(hub_dir: &Path, target: &Path) -> Option<HubState> {
         if let StateCandidate::Valid(mut state, bytes) = read_state_candidate(&candidate_path) {
             let _ = restore_state_file(hub_dir, target, &bytes);
             apply_principal_overrides(&mut state);
-            return Some(state);
+            return Some(*state);
         }
     }
     None
@@ -444,7 +453,7 @@ pub(crate) fn load_state_unlocked(hub_dir: &Path) -> Result<HubState, String> {
     match read_state_candidate(&target) {
         StateCandidate::Valid(mut state, _) => {
             apply_principal_overrides(&mut state);
-            Ok(state)
+            Ok(*state)
         }
         StateCandidate::Invalid(message) => {
             if let Some(state) = recover_previous_state(hub_dir, &target) {
@@ -784,5 +793,133 @@ mod tests {
         // we only assert the default returns an absolute path.
         let path = default_hub_dir();
         assert!(path.is_absolute() || !path.as_os_str().is_empty());
+    }
+
+    fn v1_state_value() -> Value {
+        json!({
+            "schema_version": 1,
+            "principal": { "kind": "ai", "id": "shiori-hub" },
+            "libraries": [],
+            "transfers": [],
+            "tenant_quotas": {},
+            "audit": [{ "at": "2026-12-24T00:00:00Z", "op": "legacy", "detail": {} }],
+            "updated_at": "2026-12-24T00:00:00Z"
+        })
+    }
+
+    #[test]
+    fn v1_state_loads_as_v2_in_memory_and_saves_as_v2() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("hub");
+        fs::create_dir_all(&dir).expect("hub dir");
+        fs::write(
+            state_file(&dir),
+            serde_json::to_vec_pretty(&v1_state_value()).expect("encode v1"),
+        )
+        .expect("write v1 state");
+
+        let loaded = load_state(&dir).expect("load v1 state");
+        assert_eq!(loaded.schema_version, HUB_STATE_SCHEMA_VERSION);
+        assert!(loaded.workspaces.is_empty());
+        assert_eq!(loaded.audit.len(), 1);
+        assert_eq!(loaded.audit[0].op, "legacy");
+
+        let mut migrated = loaded;
+        migrated.workspaces.push(WorkspaceRecord {
+            id: "ws-1".to_string(),
+            name: "Workspace".to_string(),
+            tenant_id: "default".to_string(),
+            libraries: vec![WorkspaceLibrary {
+                library_alias: "main".to_string(),
+                library_id: "lib-1".to_string(),
+            }],
+            default_library: "main".to_string(),
+            created_at: "2026-12-24T00:00:00Z".to_string(),
+            updated_at: "2026-12-24T00:00:00Z".to_string(),
+        });
+        save_state(&dir, &mut migrated).expect("save migrated state");
+        let raw: Value =
+            serde_json::from_slice(&fs::read(state_file(&dir)).expect("read saved state"))
+                .expect("parse saved state");
+        assert_eq!(raw["schema_version"], json!(HUB_STATE_SCHEMA_VERSION));
+        assert_eq!(raw["workspaces"][0]["id"], json!("ws-1"));
+        let reloaded = load_state(&dir).expect("reload");
+        assert_eq!(reloaded.workspaces.len(), 1);
+        assert_eq!(reloaded.workspaces[0].id, "ws-1");
+    }
+
+    #[test]
+    fn v1_backup_recovers_and_migrates_to_v2() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("hub");
+        fs::create_dir_all(&dir).expect("hub dir");
+        fs::write(
+            backup_file(&dir),
+            serde_json::to_vec_pretty(&v1_state_value()).expect("encode v1 backup"),
+        )
+        .expect("write v1 backup");
+        fs::write(state_file(&dir), b"{not valid json").expect("corrupt primary");
+
+        let recovered = load_state(&dir).expect("recover v1 backup");
+        assert_eq!(recovered.schema_version, HUB_STATE_SCHEMA_VERSION);
+        assert!(recovered.workspaces.is_empty());
+        assert_eq!(recovered.audit.len(), 1);
+        assert_eq!(recovered.audit[0].op, "legacy");
+        // The restored raw file is still v1 and migrates on the next save.
+        let repaired: Value =
+            serde_json::from_slice(&fs::read(state_file(&dir)).expect("read repaired"))
+                .expect("parse repaired");
+        assert_eq!(repaired["schema_version"], json!(1));
+
+        let mut state = recovered;
+        save_state(&dir, &mut state).expect("save v2");
+        let saved: Value = serde_json::from_slice(&fs::read(state_file(&dir)).expect("read saved"))
+            .expect("parse saved");
+        assert_eq!(saved["schema_version"], json!(2));
+        assert_eq!(saved["workspaces"], json!([]));
+    }
+
+    #[test]
+    fn v2_workspace_state_recovers_from_backup() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("hub");
+        let mut state = HubState::default();
+        save_state(&dir, &mut state).expect("save baseline");
+        state.workspaces.push(WorkspaceRecord {
+            id: "ws-1".to_string(),
+            name: "Workspace".to_string(),
+            tenant_id: "default".to_string(),
+            libraries: vec![WorkspaceLibrary {
+                library_alias: "main".to_string(),
+                library_id: "lib-1".to_string(),
+            }],
+            default_library: "main".to_string(),
+            created_at: "2026-12-24T00:00:00Z".to_string(),
+            updated_at: "2026-12-24T00:00:00Z".to_string(),
+        });
+        save_state(&dir, &mut state).expect("save with workspace");
+        // A second save rotates the workspace-bearing state into hub.json.bak.
+        save_state(&dir, &mut state).expect("rotate backup with workspace");
+        fs::write(state_file(&dir), b"corrupt").expect("corrupt primary");
+        let recovered = load_state(&dir).expect("recover v2 backup");
+        assert_eq!(recovered.schema_version, 2);
+        assert_eq!(recovered.workspaces.len(), 1);
+        assert_eq!(recovered.workspaces[0].id, "ws-1");
+    }
+
+    #[test]
+    fn future_state_schema_is_rejected() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("hub");
+        fs::create_dir_all(&dir).expect("hub dir");
+        let mut future = v1_state_value();
+        future["schema_version"] = json!(HUB_STATE_SCHEMA_VERSION + 1);
+        fs::write(
+            state_file(&dir),
+            serde_json::to_vec_pretty(&future).expect("encode future"),
+        )
+        .expect("write future");
+        let error = load_state(&dir).expect_err("unsupported schema");
+        assert!(error.contains("unsupported hub state schema version"));
     }
 }

@@ -12,7 +12,8 @@ use super::assets::update_status_str;
 use super::previews::format_preview_manifest;
 use super::text::{arguments_object, error_reason_or_message};
 use super::{ToolOutput, image_block, resource_link, text_block};
-use crate::core_client::{CoreConfig, CoreError, parse_result};
+use crate::context::CallContext;
+use crate::core_client::{CoreError, parse_result};
 
 fn format_candidate_item(item: &CandidateItemView) -> String {
     let mut line = format!(
@@ -174,7 +175,7 @@ pub(super) fn format_candidate_update_metadata_text(
 }
 
 pub(super) fn manage_candidates(
-    config: &CoreConfig,
+    ctx: &CallContext,
     arguments: &Value,
 ) -> Result<ToolOutput, CoreError> {
     let object = arguments_object(arguments)?;
@@ -191,7 +192,7 @@ pub(super) fn manage_candidates(
                     params.insert(key.to_string(), value.clone());
                 }
             }
-            let raw = config.call_value_with_key(
+            let raw = ctx.call_value_with_key(
                 "candidates.create",
                 Value::Object(params),
                 idempotency_key,
@@ -214,7 +215,7 @@ pub(super) fn manage_candidates(
             if let Some(include_assets) = object.get("include_assets") {
                 params.insert("include_assets".to_string(), include_assets.clone());
             }
-            let raw = config.call_value("candidates.get", Value::Object(params))?;
+            let raw = ctx.call_value("candidates.get", Value::Object(params))?;
             let view: CandidateSetView = parse_result(raw.clone())?;
             Ok(ToolOutput {
                 content: vec![text_block(format_candidate_set_text(&view))],
@@ -236,7 +237,7 @@ pub(super) fn manage_candidates(
                     params.insert(key.to_string(), value.clone());
                 }
             }
-            let raw = config.call_value_with_key(
+            let raw = ctx.call_value_with_key(
                 "candidates.update",
                 Value::Object(params),
                 idempotency_key,
@@ -251,7 +252,7 @@ pub(super) fn manage_candidates(
             let params = json!({
                 "candidate_set_id": object.get("candidate_set_id").cloned().unwrap_or(Value::Null),
             });
-            let raw = config.call_value_with_key("candidates.delete", params, idempotency_key)?;
+            let raw = ctx.call_value_with_key("candidates.delete", params, idempotency_key)?;
             let result: CandidateDeleteResult = parse_result(raw.clone())?;
             let text = format!(
                 "candidate_set_id={} deleted={}",
@@ -267,7 +268,7 @@ pub(super) fn manage_candidates(
             if let Some(include_assets) = object.get("include_assets") {
                 params.insert("include_assets".to_string(), include_assets.clone());
             }
-            let raw = config.call_value("candidates.list", Value::Object(params))?;
+            let raw = ctx.call_value("candidates.list", Value::Object(params))?;
             let result: CandidateSetListResult = parse_result(raw.clone())?;
             let mut lines = vec![format!("candidate_sets: {}", result.sets.len())];
             for set in &result.sets {
@@ -294,9 +295,9 @@ pub(super) fn manage_candidates(
                     params.insert(key.to_string(), value.clone());
                 }
             }
-            let raw = config.call_value("candidates.preview", Value::Object(params))?;
+            let raw = ctx.call_value("candidates.preview", Value::Object(params))?;
             let result: CandidatesPreviewResult = parse_result(raw.clone())?;
-            let read_raw = config.call_value(
+            let read_raw = ctx.call_value(
                 "previews.read",
                 json!({ "preview_id": result.preview.preview_id }),
             )?;
@@ -312,7 +313,7 @@ pub(super) fn manage_candidates(
                 text_block(text),
                 image_block(read.data_base64.clone(), read.mime.clone()),
                 resource_link(
-                    format!("shiori://preview/{}", read.preview.preview_id),
+                    ctx.preview_uri(&read.preview.preview_id),
                     format!("preview {}", read.preview.preview_id),
                     "image/png".to_string(),
                 ),

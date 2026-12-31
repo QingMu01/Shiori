@@ -19,17 +19,31 @@ import {
   searchServiceSnapshotSummary,
   searchServiceStateLabel,
 } from "../../core/searchService.ts";
-import { makeError, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
+import { getActiveLibraryId, makeError, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
 import type {
   AdminServerInfo,
   ApiError,
+  CoreStatus,
   DiagnoseJobsParams,
   GcResult,
   JobDiagnoseResult,
   RebuildIndexResult,
   SearchServiceStatus,
 } from "../../core/types/index.ts";
-import { connection, restartCore, stopCore } from "../../stores/connection.ts";
+import {
+  connection,
+  libraryDisplayName,
+  restartCore as restartLegacyCore,
+  stopCore,
+} from "../../stores/connection.ts";
+import {
+  refreshCoreList,
+  refreshWorkspaceStatus,
+  restartLibraryCoreAction,
+  startLibraryCoreAction,
+  stopLibraryCoreAction,
+  workspace,
+} from "../../stores/workspace.ts";
 import { POLL_INTERVAL_MS, events } from "../../stores/events.ts";
 import { openJob } from "../../stores/navigation.ts";
 import { notify, notifyError } from "../../stores/notice.ts";
@@ -64,8 +78,37 @@ const diagnoseLimit = ref("50");
 const diagnoseLoading = ref(false);
 const diagnoseError = ref<ApiError | null>(null);
 const diagnoseResult = ref<JobDiagnoseResult | null>(null);
-const confirm = reactive<{ kind: ConfirmKind }>({ kind: null });
+const confirm = reactive<{ kind: ConfirmKind; libraryId?: string | null }>({ kind: null });
+const coreTargetId = ref<string | null>(null);
 const busy = ref(false);
+const activeCoreStatus = ref<CoreStatus | null>(null);
+const coreActionError = ref<ApiError | null>(null);
+
+const libraryId = () => getActiveLibraryId() ?? undefined;
+const activeLibraryLabel = computed(() => {
+  const name = connection.activeLibraryName?.trim();
+  const alias = connection.activeLibraryAlias?.trim();
+  if (name && alias) return `${name}（${alias}）`;
+  return name || alias || libraryDisplayName.value;
+});
+const coreRows = computed(() => workspace.cores);
+
+function requestCoreConfirm(kind: "stop_core" | "restart_core", libraryId: string | null | undefined): void {
+  const id = libraryId ?? null;
+  coreTargetId.value = id;
+  confirm.libraryId = id;
+  confirm.kind = kind;
+}
+
+function startRowCore(libraryId: string | null | undefined): void {
+  const id = libraryId?.trim();
+  if (!id) return;
+  coreActionError.value = null;
+  void startLibraryCoreAction(id).catch((error) => {
+    coreActionError.value = normalizeError(error);
+  });
+}
+const showCoreList = computed(() => workspace.cores.length > 0 || workspace.activeWorkspaceId !== null);
 
 const server = computed(() => info.value?.server ?? null);
 const derivedPaused = computed(() => server.value?.derived_paused ?? null);
@@ -73,18 +116,39 @@ const derivedPaused = computed(() => server.value?.derived_paused ?? null);
 async function refreshSearchService(): Promise<void> {
   searchServiceError.value = null;
   try {
-    searchService.value = await api.adminSearchServiceGet();
+    searchService.value = await api.adminSearchServiceGet({}, libraryId());
   } catch (error) {
     searchServiceError.value = normalizeError(error);
   }
 }
 
+async function refreshCoreStatus(): Promise<void> {
+  const id = connection.activeLibraryId ?? undefined;
+  if (!id) {
+    activeCoreStatus.value = null;
+    return;
+  }
+  try {
+    activeCoreStatus.value = await api.coreStatus(id);
+  } catch {
+    activeCoreStatus.value = null;
+  }
+}
+
+async function refreshCores(): Promise<void> {
+  await Promise.all([refreshCoreList(), refreshWorkspaceStatus(), refreshCoreStatus()]);
+}
+
 async function refresh(): Promise<void> {
-  const result = await loader.run(() => api.adminServerInfo());
-  if (!result) return;
+  const result = await loader.run(() => api.adminServerInfo(libraryId()));
+  if (!result) {
+    void refreshCores();
+    return;
+  }
   info.value = result;
   connection.server = result;
   void refreshSearchService();
+  void refreshCores();
 }
 
 onMounted(() => {
@@ -138,13 +202,13 @@ const CONFIRM_TEXT: Record<Exclude<ConfirmKind, null>, { title: string; message:
   },
   stop_core: {
     title: "停止 Core",
-    message: "将通过管理通道调用 admin.shutdown，等待 Core 结束已提交的请求并退出。停止后界面会回到打开素材库的界面，正在进行的 AI 会话与任务也会中止；Core 是独立进程，不会随桌面窗口退出而停止。确定停止吗？",
+    message: "将通过管理通道调用 admin.shutdown，只停止目标素材库的 Core 并等待其结束已提交的请求后退出；其他库的 Core 与桌面托管的 MCP 端点不会被全局停止。停止当前活动库后界面会显示离线状态并可手动启动。正在进行的目标库 AI 会话与任务也会中止。确定停止吗？",
     label: "停止 Core",
     danger: true,
   },
   restart_core: {
     title: "重启 Core",
-    message: "将先停止当前 Core 并等待端点消失，再以相同或缓存的库目录/运行时目录启动新的独立 shiori-core 进程；期间界面会短暂显示“连接中”。重启不会删除权威数据，但会中断进行中的请求。确定重启吗？",
+    message: "将先停止目标素材库的 Core 并等待端点消失，再以相同或缓存的库目录/运行时目录启动新的独立 shiori-core 进程；其他库的 Core 不受影响。重启不会删除权威数据，但会中断目标库进行中的请求。确定重启吗？",
     label: "重启 Core",
     danger: false,
   },
@@ -154,6 +218,7 @@ const confirmText = computed(() => (confirm.kind ? CONFIRM_TEXT[confirm.kind] : 
 
 async function runConfirmed(): Promise<void> {
   const kind = confirm.kind;
+  const targetId = confirm.libraryId ?? coreTargetId.value ?? null;
   if (!kind) return;
   confirm.kind = null;
   busy.value = true;
@@ -161,34 +226,43 @@ async function runConfirmed(): Promise<void> {
   try {
     const key = newIdempotencyKey(`admin.maintenance.${kind}`);
     if (kind === "stop_core") {
-      await stopCore();
-      notify({ kind: "success", title: "Core 已停止" });
+      if (targetId) {
+        await stopLibraryCoreAction(targetId);
+      } else {
+        await stopCore();
+      }
+      notify({ kind: "success", title: targetId ? "目标素材库 Core 已停止" : "Core 已停止" });
+      await refreshCores();
       return;
     } else if (kind === "restart_core") {
-      const libraryDir = info.value?.library_path ?? connection.server?.library_path;
-      const runtimeDir = connection.runtimeDir || info.value?.runtime_dir;
-      await restartCore(libraryDir || undefined, runtimeDir || undefined);
+      if (targetId) {
+        await restartLibraryCoreAction(targetId);
+      } else {
+        const libraryDir = info.value?.library_path ?? connection.server?.library_path;
+        const runtimeDir = connection.runtimeDir || info.value?.runtime_dir;
+        await restartLegacyCore(libraryDir || undefined, runtimeDir || undefined);
+      }
       await refresh();
-      notify({ kind: "success", title: "Core 已重启" });
+      notify({ kind: "success", title: targetId ? "目标素材库 Core 已重启" : "Core 已重启" });
       return;
     } else if (kind === "pause_derived") {
-      const result = await api.adminPauseDerived(key);
+      const result = await api.adminPauseDerived(key, libraryId());
       notify({ kind: "success", title: `派生处理已${result.derived_paused ? "暂停" : "恢复"}` });
     } else if (kind === "resume_derived") {
-      const result = await api.adminResumeDerived(key);
+      const result = await api.adminResumeDerived(key, libraryId());
       notify({ kind: "success", title: `派生处理已${result.derived_paused ? "暂停" : "恢复"}` });
     } else if (kind === "pause_index") {
-      const result = await api.adminPauseIndex(key);
+      const result = await api.adminPauseIndex(key, libraryId());
       indexPaused.value = result.index_paused;
       notify({ kind: "success", title: `索引消费已${result.index_paused ? "暂停" : "恢复"}` });
     } else if (kind === "resume_index") {
-      const result = await api.adminResumeIndex(key);
+      const result = await api.adminResumeIndex(key, libraryId());
       indexPaused.value = result.index_paused;
       notify({ kind: "success", title: `索引消费已${result.index_paused ? "暂停" : "恢复"}` });
     } else if (kind === "rebuild_index") {
       rebuildError.value = null;
       rebuildResult.value = null;
-      const result = await api.adminRebuildIndex({ scope: rebuildScope.value }, key);
+      const result = await api.adminRebuildIndex({ scope: rebuildScope.value }, key, libraryId());
       rebuildResult.value = result;
       notify({
         kind: "success",
@@ -200,7 +274,7 @@ async function runConfirmed(): Promise<void> {
         notify({ kind: "warning", title: "最小保留秒数必须是非负整数" });
         return;
       }
-      const result = await api.adminGc({ min_age_seconds: minAge }, key);
+      const result = await api.adminGc({ min_age_seconds: minAge }, key, libraryId());
       gcResult.value = result;
       notify({ kind: "success", title: `GC 完成：删除 ${result.removed_blobs} 个 Blob` });
     }
@@ -249,7 +323,7 @@ async function runDiagnose(): Promise<void> {
   params.limit = limit;
   diagnoseLoading.value = true;
   try {
-    diagnoseResult.value = await api.adminJobsDiagnose(params);
+    diagnoseResult.value = await api.adminJobsDiagnose(params, libraryId());
   } catch (caught) {
     diagnoseError.value = normalizeError(caught);
   } finally {
@@ -295,6 +369,12 @@ const cursorRows = computed(() => [
 <template>
   <div class="flex min-w-0 flex-col gap-4">
     <ErrorNotice v-if="loader.error.value" :error="loader.error.value" title="读取服务器信息失败" />
+
+    <div class="rounded-box border border-base-300 bg-base-100 px-3 py-2 text-xs text-base-content/70">
+      当前活动素材库：<span class="font-medium text-base-content">{{ activeLibraryLabel }}</span>
+      <span v-if="connection.activeLibraryId" class="ml-2 font-mono text-base-content/60">{{ connection.activeLibraryId }}</span>
+      <span class="ml-2">本页的服务器信息、搜索服务、维护与诊断均针对该活动素材库；切换素材库后请重新查看。</span>
+    </div>
 
     <section class="card bg-base-100 shadow-sm">
       <div class="card-body gap-3">
@@ -393,24 +473,106 @@ const cursorRows = computed(() => [
           <button
             type="button"
             class="btn btn-sm btn-outline btn-error"
-            :disabled="busy"
-            @click="confirm.kind = 'stop_core'"
+            :disabled="busy || !connection.server"
+            @click="requestCoreConfirm('stop_core', connection.activeLibraryId)"
           >
-            停止 Core…
+            停止当前库 Core…
           </button>
           <button
             type="button"
             class="btn btn-sm btn-outline"
             :disabled="busy"
-            @click="confirm.kind = 'restart_core'"
+            @click="requestCoreConfirm('restart_core', connection.activeLibraryId)"
           >
-            重启 Core…
+            重启当前库 Core…
+          </button>
+          <button type="button" class="btn btn-ghost btn-xs" :disabled="loader.loading.value" @click="refreshCores">
+            刷新 Core 列表
           </button>
           <span v-if="connection.status === 'degraded'" class="text-xs text-warning">
-            连接已中断；重启会使用缓存的库目录与运行时目录尝试恢复。
+            当前素材库 Core 离线或连接已中断；可在下方列表启动，重启会使用缓存的库目录与运行时目录尝试恢复。
           </span>
         </div>
         <ErrorNotice v-if="lifecycleError" :error="lifecycleError" title="Core 生命周期操作失败" />
+        <ErrorNotice v-if="coreActionError" :error="coreActionError" title="Core 操作失败" compact />
+        <ErrorNotice v-if="workspace.coreError" :error="workspace.coreError" title="Core 状态读取失败" compact />
+
+        <div v-if="showCoreList" class="overflow-x-auto">
+          <table class="table table-xs">
+            <thead>
+              <tr>
+                <th>素材库</th>
+                <th>状态</th>
+                <th>活动</th>
+                <th>运行时目录</th>
+                <th>PID / Schema</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="coreRows.length === 0">
+                <td colspan="6" class="text-base-content/60">尚未读取到已注册库的 Core 状态。</td>
+              </tr>
+              <tr v-for="core in coreRows" :key="core.library_id ?? core.runtime_dir">
+                <td>
+                  <div class="font-medium">{{ core.alias || core.library_id || "（未注册）" }}</div>
+                  <div class="font-mono text-[10px] text-base-content/60" :title="core.library_dir ?? ''">
+                    {{ core.library_id || core.runtime_dir }}
+                  </div>
+                </td>
+                <td>
+                  <Badge :text="core.online ? '在线' : '离线'" :tone="core.online ? 'success' : 'error'" />
+                  <div v-if="core.error" class="mt-0.5 max-w-56 text-[11px] text-error">{{ core.error }}</div>
+                </td>
+                <td>
+                  <Badge v-if="core.active" text="当前" tone="primary" />
+                  <Badge v-if="core.owned" text="桌面启动" tone="ghost" />
+                </td>
+                <td class="max-w-56 truncate font-mono text-[11px]" :title="core.runtime_dir">{{ core.runtime_dir }}</td>
+                <td class="text-[11px]">
+                  {{ core.pid ?? "—" }} / {{ core.schema_version ? `v${core.schema_version}` : "—" }}
+                </td>
+                <td>
+                  <div class="flex flex-wrap gap-1">
+                    <button
+                      v-if="!core.online && core.library_id"
+                      type="button"
+                      class="btn btn-primary btn-xs"
+                      :disabled="busy"
+                      @click="startRowCore(core.library_id)"
+                    >
+                      启动
+                    </button>
+                    <button
+                      v-if="core.online && core.library_id"
+                      type="button"
+                      class="btn btn-outline btn-error btn-xs"
+                      :disabled="busy"
+                      @click="requestCoreConfirm('stop_core', core.library_id)"
+                    >
+                      停止
+                    </button>
+                    <button
+                      v-if="core.library_id"
+                      type="button"
+                      class="btn btn-outline btn-xs"
+                      :disabled="busy"
+                      @click="requestCoreConfirm('restart_core', core.library_id)"
+                    >
+                      重启
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-if="activeCoreStatus" class="text-xs text-base-content/60">
+          当前活动库 Core：{{ activeCoreStatus.online ? "在线" : "离线" }}
+          <template v-if="activeCoreStatus.pid"> · PID {{ activeCoreStatus.pid }}</template>
+          <template v-if="activeCoreStatus.schema_version"> · schema v{{ activeCoreStatus.schema_version }}</template>
+          <template v-if="activeCoreStatus.runtime_dir"> · 运行时 <span class="font-mono">{{ activeCoreStatus.runtime_dir }}</span></template>
+        </div>
       </div>
     </section>
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, onActivated, onDeactivated, onMounted, reactive, ref, watch } from "vue";
 
 import Badge from "../components/ui/Badge.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
@@ -17,7 +17,7 @@ import {
   PRINCIPAL_KIND_LABELS,
   label,
 } from "../core/labels.ts";
-import { newIdempotencyKey, normalizeError } from "../core/transport.ts";
+import { getActiveLibraryId, newIdempotencyKey, normalizeError } from "../core/transport.ts";
 import type {
   ApiError,
   ApprovalDecideParams,
@@ -29,6 +29,7 @@ import type {
   SessionInfo,
 } from "../core/types/index.ts";
 import { attention } from "../stores/attention.ts";
+import { connection, libraryDisplayName } from "../stores/connection.ts";
 import { events } from "../stores/events.ts";
 import { INBOX_TABS, navigation } from "../stores/navigation.ts";
 import { notify, notifyError } from "../stores/notice.ts";
@@ -96,6 +97,15 @@ let detailSeq = 0;
 
 const busyApprovals = reactive(new Set<string>());
 const actionErrors = reactive<Record<string, ApiError>>({});
+
+const viewActive = ref(true);
+const libraryId = () => getActiveLibraryId() ?? undefined;
+const currentLibraryLabel = computed(() => {
+  const name = connection.activeLibraryName?.trim();
+  const alias = connection.activeLibraryAlias?.trim();
+  if (name && alias) return `${name}（${alias}）`;
+  return name || alias || libraryDisplayName.value;
+});
 
 const presentationContext = computed<ApprovalPresentationContext>(() => ({
   sessions: approvalSessions.value,
@@ -173,10 +183,13 @@ async function loadAssetTitles(ids: readonly string[]): Promise<void> {
   for (let index = 0; index < unique.length; index += 100) {
     const chunk = unique.slice(index, index + 100);
     try {
-      const result = await api.assetsGet({
-        items: chunk.map((asset_id) => ({ asset_id })),
-        include_suggestions: false,
-      });
+      const result = await api.assetsGet(
+        {
+          items: chunk.map((asset_id) => ({ asset_id })),
+          include_suggestions: false,
+        },
+        libraryId(),
+      );
       for (const item of result.items) {
         if (!item.ok || !item.asset) continue;
         const title = item.asset.metadata?.fields?.title?.trim();
@@ -191,7 +204,7 @@ async function loadAssetTitles(ids: readonly string[]): Promise<void> {
 
 async function loadApprovalSessions(): Promise<void> {
   try {
-    const result = await api.adminSessionList({ include_revoked: true });
+    const result = await api.adminSessionList({ include_revoked: true }, libraryId());
     approvalSessions.value = result.sessions;
   } catch {
     // Requester labels fall back to the principal id carried by the approval.
@@ -210,15 +223,18 @@ async function loadPending(reset = true): Promise<void> {
     pendingMoreLoading.value = true;
   }
   try {
-    const result = await api.adminApprovalList({
-      status: "pending",
-      limit: 50,
-      ...(reset ? {} : { cursor: pendingNextCursor.value }),
-    });
+    const result = await api.adminApprovalList(
+      {
+        status: "pending",
+        limit: 50,
+        ...(reset ? {} : { cursor: pendingNextCursor.value }),
+      },
+      libraryId(),
+    );
     if (current !== pendingSeq) return;
     const fetched = await mapLimit(result.approvals, 6, async (summary) => {
       try {
-        const detail = await api.adminApprovalGet(summary.approval_id);
+        const detail = await api.adminApprovalGet(summary.approval_id, libraryId());
         return { summary, detail } as PendingItem;
       } catch (caught) {
         return { summary, error: normalizeError(caught) } as PendingItem;
@@ -265,7 +281,7 @@ async function loadHistory(reset: boolean): Promise<void> {
   if (reset) historyError.value = null;
   const cursor = reset ? undefined : historyNextCursor.value;
   try {
-    const result = await api.adminApprovalList(historyParams(cursor));
+    const result = await api.adminApprovalList(historyParams(cursor), libraryId());
     if (current !== historySeq) return;
     historySummaries.value = reset ? result.approvals : [...historySummaries.value, ...result.approvals];
     historyNextCursor.value = result.next_cursor;
@@ -293,7 +309,7 @@ async function openHistoryDetail(approvalId: string): Promise<void> {
   selectedDetail.value = null;
   delete actionErrors[approvalId];
   try {
-    const detail = await api.adminApprovalGet(approvalId);
+    const detail = await api.adminApprovalGet(approvalId, libraryId());
     if (current !== detailSeq || selectedId.value !== approvalId) return;
     selectedDetail.value = detail;
     void loadAssetTitles(collectAssetIds(detail));
@@ -314,7 +330,7 @@ async function refreshSelectedDetail(keepVisible = false): Promise<void> {
   selectedError.value = null;
   if (!keepVisible) selectedDetail.value = null;
   try {
-    const detail = await api.adminApprovalGet(approvalId);
+    const detail = await api.adminApprovalGet(approvalId, libraryId());
     if (current !== detailSeq || selectedId.value !== approvalId) return;
     selectedDetail.value = detail;
     void loadAssetTitles(collectAssetIds(detail));
@@ -357,7 +373,23 @@ function refreshCurrentView(): void {
   }
 }
 
+function resetLibrarySelection(): void {
+  clearSelection();
+  pendingItems.value = [];
+  pendingFailed.value = [];
+  pendingNextCursor.value = undefined;
+  pendingHasMore.value = false;
+  pendingError.value = null;
+  historySummaries.value = [];
+  historyNextCursor.value = undefined;
+  historyHasMore.value = false;
+  historyError.value = null;
+  approvalSessions.value = [];
+  assetTitles.value = {};
+}
+
 onMounted(() => {
+  viewActive.value = true;
   void loadApprovalSessions();
   if (navigation.inboxTab === "approvals") {
     if (approvalView.value === "pending") void loadPending();
@@ -365,23 +397,44 @@ onMounted(() => {
   }
 });
 
+onActivated(() => {
+  viewActive.value = true;
+});
+
+onDeactivated(() => {
+  viewActive.value = false;
+});
+
+watch(
+  () => connection.activeLibraryId,
+  () => {
+    clearSelection();
+    resetLibrarySelection();
+    if (!viewActive.value) return;
+    void loadApprovalSessions();
+    if (navigation.inboxTab === "approvals") refreshCurrentView();
+  },
+);
+
 watch(
   () => events.approvals,
   () => {
-    if (navigation.inboxTab !== "approvals") return;
+    if (!viewActive.value || navigation.inboxTab !== "approvals") return;
     refreshCurrentView();
   },
 );
 
 watch(
   () => events.sessions,
-  () => void loadApprovalSessions(),
+  () => {
+    if (viewActive.value) void loadApprovalSessions();
+  },
 );
 
 watch(
   () => navigation.inboxTab,
   (tab) => {
-    if (tab !== "approvals") return;
+    if (!viewActive.value || tab !== "approvals") return;
     void loadApprovalSessions();
     refreshCurrentView();
   },
@@ -390,6 +443,7 @@ watch(
 watch(
   () => navigation.active,
   (view) => {
+    if (!viewActive.value) return;
     if (view === "inbox" && navigation.inboxTab === "approvals") refreshCurrentView();
   },
 );
@@ -447,7 +501,7 @@ function removeSticky(approvalId: string): void {
 
 async function fetchDetailQuiet(approvalId: string): Promise<ApprovalView | null> {
   try {
-    return await api.adminApprovalGet(approvalId);
+    return await api.adminApprovalGet(approvalId, libraryId());
   } catch {
     return null;
   }
@@ -465,7 +519,11 @@ async function onDecide(
   try {
     const params: ApprovalDecideParams = { approval_id: id, decision };
     if (reason?.trim()) params.reason = reason.trim();
-    await api.adminApprovalDecide(params, newIdempotencyKey("admin.approval.decide"));
+    await api.adminApprovalDecide(
+      params,
+      newIdempotencyKey("admin.approval.decide"),
+      libraryId(),
+    );
     if (decision === "deny") {
       notify({ kind: "success", title: "审批已拒绝" });
       removeSticky(id);
@@ -482,6 +540,7 @@ async function onDecide(
       await api.adminApprovalExecute(
         { approval_id: id },
         newIdempotencyKey("admin.approval.execute"),
+        libraryId(),
       );
       notify({ kind: "success", title: "审批已批准并执行" });
       removeSticky(id);
@@ -533,7 +592,11 @@ async function onExecute(approval: ApprovalView): Promise<void> {
   busyApprovals.add(id);
   delete actionErrors[id];
   try {
-    await api.adminApprovalExecute({ approval_id: id }, newIdempotencyKey("admin.approval.execute"));
+    await api.adminApprovalExecute(
+      { approval_id: id },
+      newIdempotencyKey("admin.approval.execute"),
+      libraryId(),
+    );
     notify({ kind: "success", title: "审批动作已执行" });
     removeSticky(id);
     await refreshAfterAction();
@@ -569,7 +632,11 @@ async function onRevoke(approval: ApprovalView, reason?: string): Promise<void> 
   try {
     const params: { approval_id: string; reason?: string } = { approval_id: id };
     if (reason?.trim()) params.reason = reason.trim();
-    await api.adminApprovalRevoke(params, newIdempotencyKey("admin.approval.revoke"));
+    await api.adminApprovalRevoke(
+      params,
+      newIdempotencyKey("admin.approval.revoke"),
+      libraryId(),
+    );
     notify({ kind: "success", title: "审批已撤销" });
     removeSticky(id);
     await refreshAfterAction();
@@ -641,6 +708,9 @@ function cardRevoke(approval: ApprovalView | null | undefined, reason?: string):
           </span>
         </button>
       </div>
+      <span class="text-xs text-base-content/60" title="待处理仅显示当前活动素材库的审批与任务">
+        当前素材库：{{ currentLibraryLabel }}
+      </span>
     </div>
 
     <div v-if="navigation.inboxTab === 'approvals'" class="flex min-w-0 flex-col gap-4">

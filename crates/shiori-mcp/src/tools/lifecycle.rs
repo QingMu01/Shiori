@@ -8,7 +8,8 @@ use shiori_api::{
 
 use super::text::{arguments_object, error_reason_or_message};
 use super::{ToolOutput, text_block};
-use crate::core_client::{CoreConfig, CoreError, parse_result};
+use crate::context::CallContext;
+use crate::core_client::{CoreError, parse_result};
 
 fn move_status_str(status: MoveAssetItemStatus) -> &'static str {
     match status {
@@ -91,12 +92,12 @@ fn format_move_assets_text(result: &MoveAssetsResult) -> String {
     lines.join("\n")
 }
 
-pub(super) fn move_assets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
+pub(super) fn move_assets(ctx: &CallContext, arguments: &Value) -> Result<ToolOutput, CoreError> {
     let object = arguments_object(arguments)?;
     let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
     let mut params = object.clone();
     params.remove("idempotency_key");
-    let raw = config.call_value_with_key("assets.move", Value::Object(params), idempotency_key)?;
+    let raw = ctx.call_value_with_key("assets.move", Value::Object(params), idempotency_key)?;
     let result: MoveAssetsResult = parse_result(raw.clone())?;
     Ok(ToolOutput {
         content: vec![text_block(format_move_assets_text(&result))],
@@ -175,15 +176,12 @@ fn format_trash_assets_text(result: &LifecycleBatchResult) -> String {
     lines.join("\n")
 }
 
-pub(super) fn delete_assets(
-    config: &CoreConfig,
-    arguments: &Value,
-) -> Result<ToolOutput, CoreError> {
+pub(super) fn delete_assets(ctx: &CallContext, arguments: &Value) -> Result<ToolOutput, CoreError> {
     let object = arguments_object(arguments)?;
     let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
     let mut params = object.clone();
     params.remove("idempotency_key");
-    let raw = config.call_value_with_key("assets.trash", Value::Object(params), idempotency_key)?;
+    let raw = ctx.call_value_with_key("assets.trash", Value::Object(params), idempotency_key)?;
     let result: LifecycleBatchResult = parse_result(raw.clone())?;
     Ok(ToolOutput {
         content: vec![text_block(format_trash_assets_text(&result))],
@@ -221,15 +219,14 @@ fn format_restore_assets_text(result: &LifecycleBatchResult) -> String {
 }
 
 pub(super) fn restore_assets(
-    config: &CoreConfig,
+    ctx: &CallContext,
     arguments: &Value,
 ) -> Result<ToolOutput, CoreError> {
     let object = arguments_object(arguments)?;
     let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
     let mut params = object.clone();
     params.remove("idempotency_key");
-    let raw =
-        config.call_value_with_key("assets.restore", Value::Object(params), idempotency_key)?;
+    let raw = ctx.call_value_with_key("assets.restore", Value::Object(params), idempotency_key)?;
     let result: LifecycleBatchResult = parse_result(raw.clone())?;
     Ok(ToolOutput {
         content: vec![text_block(format_restore_assets_text(&result))],

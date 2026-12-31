@@ -5,7 +5,8 @@ use serde_json::Value;
 use shiori_api::{RightsField, RightsFieldValue, RightsSource, RightsView};
 
 use super::{ToolOutput, text_block};
-use crate::core_client::{CoreConfig, CoreError, parse_result};
+use crate::context::CallContext;
+use crate::core_client::{CoreError, parse_result};
 
 fn serde_enum_text<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_value(value)
@@ -111,8 +112,8 @@ fn format_rights_view_text(view: &RightsView) -> String {
     lines.join("\n")
 }
 
-pub(super) fn get_rights(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
-    let raw = config.call_value("assets.rights.get", arguments.clone())?;
+pub(super) fn get_rights(ctx: &CallContext, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let raw = ctx.call_value("assets.rights.get", arguments.clone())?;
     let view: RightsView = parse_result(raw.clone())?;
     let text = format_rights_view_text(&view);
     Ok(ToolOutput {

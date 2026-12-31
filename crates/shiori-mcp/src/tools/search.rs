@@ -3,16 +3,21 @@
 
 use serde_json::Value;
 use shiori_api::{
-    FacetField, FacetsListResult, FindSimilarResult, PreviewManifest, SearchCard, SearchResult,
-    SimilarReferenceInfo,
+    ApiError, FacetField, FacetsListResult, FindSimilarResult, PreviewManifest, SearchCard,
+    SearchFilters, SearchPreviewRequest, SearchResult, SearchResultLevel, SimilarReferenceInfo,
 };
+use shiori_hub::HubSearchParams;
 
 use super::text::{
     class_str, compact_json, file_role_str, format_facts, format_reason, format_timed_match,
     preview_background_str, preview_kind_str, processing_state_str, single_line,
 };
 use super::{ToolOutput, image_block, resource_link, text_block};
-use crate::core_client::{CoreConfig, CoreError, parse_result};
+use crate::context::CallContext;
+use crate::core_client::{CoreError, parse_result};
+use crate::workspace::{
+    WorkspaceConfig, WorkspaceSnapshot, hub_error_to_api, invalid_request_error,
+};
 
 fn format_inline_mapping(preview: &PreviewManifest) -> String {
     preview
@@ -34,7 +39,7 @@ fn append_inline_preview_counts(summary: &mut String, returned: Option<u32>, omi
     }
 }
 
-fn format_card(index: usize, card: &SearchCard) -> String {
+pub(crate) fn format_card(index: usize, card: &SearchCard) -> String {
     let mut lines = Vec::new();
     lines.push(format!("Card {}", index + 1));
     lines.push(format!("asset_id: {}", card.asset_id));
@@ -180,11 +185,8 @@ fn format_card(index: usize, card: &SearchCard) -> String {
     lines.join("\n")
 }
 
-pub(super) fn search_assets(
-    config: &CoreConfig,
-    arguments: &Value,
-) -> Result<ToolOutput, CoreError> {
-    let raw = config.call_value("assets.search", arguments.clone())?;
+pub(super) fn search_assets(ctx: &CallContext, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let raw = ctx.call_value("assets.search", arguments.clone())?;
     let result: SearchResult = parse_result(raw.clone())?;
     let interpretation = serde_json::to_string(&result.interpretation).unwrap_or_default();
     let modes = result
@@ -222,7 +224,7 @@ pub(super) fn search_assets(
     }
     let mut content = vec![text_block(summary)];
     for (index, card) in result.items.iter().enumerate() {
-        append_card_content(&mut content, index, card);
+        append_card_content(&mut content, index, card, ctx);
     }
     Ok(ToolOutput {
         content,
@@ -230,14 +232,19 @@ pub(super) fn search_assets(
     })
 }
 
-fn append_card_content(content: &mut Vec<Value>, index: usize, card: &SearchCard) {
+fn append_card_content(
+    content: &mut Vec<Value>,
+    index: usize,
+    card: &SearchCard,
+    ctx: &CallContext,
+) {
     content.push(text_block(format_card(index, card)));
     if let Some(inline) = &card.inline_preview {
         content.push(image_block(inline.data_base64.clone(), "image/png"));
     }
     if let Some(preview_ref) = &card.preview_ref {
         content.push(resource_link(
-            format!("shiori://preview/{}", preview_ref.preview_id),
+            ctx.preview_uri(&preview_ref.preview_id),
             format!("preview {}", preview_ref.preview_id),
             "image/png".to_string(),
         ));
@@ -279,8 +286,8 @@ fn format_facet_field(field: &FacetField) -> String {
     )
 }
 
-pub(super) fn list_facets(config: &CoreConfig, arguments: &Value) -> Result<ToolOutput, CoreError> {
-    let raw = config.call_value("facets.list", arguments.clone())?;
+pub(super) fn list_facets(ctx: &CallContext, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let raw = ctx.call_value("facets.list", arguments.clone())?;
     let result: FacetsListResult = parse_result(raw.clone())?;
     let mut lines = vec![format!("index_generation: {}", result.index_generation)];
     for field in &result.fields {
@@ -335,11 +342,8 @@ fn format_similar_reference_text(reference: &SimilarReferenceInfo) -> String {
     line
 }
 
-pub(super) fn find_similar(
-    config: &CoreConfig,
-    arguments: &Value,
-) -> Result<ToolOutput, CoreError> {
-    let raw = config.call_value("assets.find_similar", arguments.clone())?;
+pub(super) fn find_similar(ctx: &CallContext, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let raw = ctx.call_value("assets.find_similar", arguments.clone())?;
     let result: FindSimilarResult = parse_result(raw.clone())?;
     let modes = result
         .retrieval
@@ -377,10 +381,199 @@ pub(super) fn find_similar(
     }
     let mut content = vec![text_block(summary)];
     for (index, card) in result.items.iter().enumerate() {
-        append_card_content(&mut content, index, card);
+        append_card_content(&mut content, index, card, ctx);
     }
     Ok(ToolOutput {
         content,
         structured: raw,
+    })
+}
+
+/// Explicit multi-library workspace search through the hub's shared RRF and
+/// deduplication pipeline. Cards keep their own library attribution; preview
+/// resources use workspace-qualified URIs.
+pub(crate) fn execute_workspace_multi_search(
+    config: &WorkspaceConfig,
+    snapshot: &WorkspaceSnapshot,
+    arguments: &Value,
+) -> Result<ToolOutput, ApiError> {
+    let raw_libraries: Vec<String> = arguments
+        .get("libraries")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let libraries = snapshot.resolve_explicit_libraries(&raw_libraries)?;
+    let query = arguments
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let filters = match arguments.get("filters") {
+        None | Some(Value::Null) => SearchFilters::default(),
+        Some(value) => serde_json::from_value::<SearchFilters>(value.clone())
+            .map_err(|_| invalid_request_error("filters", "invalid_value", "filters is invalid"))?,
+    };
+    let limit = arguments
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|value| value as u32);
+    let cursor = arguments
+        .get("cursor")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let preview = match arguments.get("preview") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            serde_json::from_value::<SearchPreviewRequest>(value.clone()).map_err(|_| {
+                invalid_request_error("preview", "invalid_value", "preview is invalid")
+            })?,
+        ),
+    };
+    let result_level = match arguments.get("result_level").and_then(Value::as_str) {
+        None => None,
+        Some("asset") => Some(SearchResultLevel::Asset),
+        Some("frame") => Some(SearchResultLevel::Frame),
+        Some(_) => {
+            return Err(invalid_request_error(
+                "result_level",
+                "invalid_value",
+                "result_level is invalid",
+            ));
+        }
+    };
+    let params = HubSearchParams {
+        query,
+        filters,
+        limit,
+        cursor,
+        libraries: Some(libraries),
+        principal: None,
+        preview,
+        result_level,
+    };
+    let hub = shiori_hub::Hub::new(config.hub_dir());
+    let result = hub
+        .search_workspace_with_provider(
+            config.workspace_id(),
+            config.principal(),
+            params,
+            |record, principal| config.provider_client(record, principal),
+        )
+        .map_err(|error| hub_error_to_api(error, Some(snapshot)))?;
+
+    let structured = serde_json::to_value(&result).unwrap_or(Value::Null);
+    let filters_text = serde_json::to_string(&result.filters).unwrap_or_default();
+    let mut summary_lines = vec![
+        format!(
+            "Search workspace: {}",
+            result.query.as_deref().unwrap_or("-")
+        ),
+        format!(
+            "cards: {} (has_more={}, truncated={}, truncation_reasons={}, notes={})",
+            result.items.len(),
+            result.has_more,
+            result.truncated,
+            result.truncation_reasons.join(","),
+            result.notes.join("; ")
+        ),
+        format!("filters: {filters_text}"),
+        format!(
+            "coverage: requested={} online={} offline={} partial={}",
+            result.coverage.requested,
+            result.coverage.online,
+            result.coverage.offline,
+            result.coverage.partial
+        ),
+        format!(
+            "index_generations: {}",
+            if result.index_generations.is_empty() {
+                "none".to_string()
+            } else {
+                result
+                    .index_generations
+                    .iter()
+                    .map(|(library_id, generation)| format!("{library_id}={generation}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+        ),
+    ];
+    for library in &result.coverage.libraries {
+        summary_lines.push(format!(
+            "coverage_library: alias={} library_id={} name={} online={} index_generation={} error_code={} error={}",
+            library.library_alias,
+            library.library_id,
+            library.library_name.as_deref().unwrap_or("-"),
+            library.online,
+            library
+                .index_generation
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            library.error_code.as_deref().unwrap_or("-"),
+            library.error.as_deref().unwrap_or("-")
+        ));
+    }
+    if let Some(cursor) = &result.next_cursor {
+        summary_lines.push(format!("next_cursor: {cursor}"));
+    }
+    let mut content = vec![text_block(summary_lines.join("\n"))];
+    for (index, card) in result.items.iter().enumerate() {
+        let mut text = format_card(index, &card.card);
+        text.push_str(&format!(
+            "\nlibrary: alias={} library_id={}",
+            card.library_alias, card.library_id
+        ));
+        if let Some(name) = &card.library_name {
+            text.push_str(&format!(" name={name}"));
+        }
+        text.push_str(&format!("\nrank: {} score: {}", card.rank, card.score));
+        text.push_str(&format!("\nshared_version_id: {}", card.shared_version_id));
+        if !card.duplicate_sources.is_empty() {
+            text.push_str(&format!(
+                "\nduplicate_sources: {}",
+                card.duplicate_sources.len()
+            ));
+            for (dup_index, source) in card.duplicate_sources.iter().enumerate() {
+                let mut line = format!(
+                    "duplicate_source[{dup_index}]: alias={} library_id={} asset_id={} version_id={} rank={} score={}",
+                    source.library_alias,
+                    source.library_id,
+                    source.asset_id,
+                    source.version_id,
+                    source.rank,
+                    source.score
+                );
+                if let Some(name) = &source.library_name {
+                    line.push_str(&format!(" library_name={name}"));
+                }
+                if let Some(title) = &source.title {
+                    line.push_str(&format!(" title={title}"));
+                }
+                text.push_str(&format!("\n{line}"));
+            }
+        }
+        content.push(text_block(text));
+        if let Some(inline) = &card.card.inline_preview {
+            content.push(image_block(inline.data_base64.clone(), "image/png"));
+        }
+        if let Some(preview_ref) = &card.card.preview_ref {
+            content.push(resource_link(
+                format!(
+                    "shiori://library/{}/preview/{}",
+                    card.library_alias, preview_ref.preview_id
+                ),
+                format!("preview {}", preview_ref.preview_id),
+                "image/png".to_string(),
+            ));
+        }
+    }
+    Ok(ToolOutput {
+        content,
+        structured,
     })
 }

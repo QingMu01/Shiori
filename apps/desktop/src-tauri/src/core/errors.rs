@@ -34,6 +34,7 @@ pub(crate) fn with_start_details(
         .or_insert_with(|| Value::String(log_path.display().to_string()));
     error
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn attach_restart_details(
     error: ApiError,
     stopped: bool,

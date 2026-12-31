@@ -3,11 +3,14 @@
  * Core derives from the cache key), so identical references can be reused
  * freely; failures are returned to the caller and not cached. Thumbnail
  * variants (`max_size`) get their own cache entry because the manifest is
- * identical but the PNG bytes differ.
+ * identical but the PNG bytes differ. Entries are also namespaced by library so
+ * two libraries never share preview bytes.
  */
 
 import { api } from "../core/api.ts";
+import { getActiveLibraryId } from "../core/transport.ts";
 import type { InlinePreview, PreviewManifest, PreviewRef } from "../core/types/index.ts";
+import { libraryContextKey } from "../core/workspace.ts";
 
 const MAX_ENTRIES = 300;
 
@@ -18,16 +21,31 @@ export interface PreviewImage {
 
 const cache = new Map<string, PreviewImage>();
 const pending = new Map<string, Promise<PreviewImage>>();
+const prefixes = new Set<string>();
 
-/** Cache key for a preview and its optional thumbnail size cap. */
-export function previewCacheKey(previewId: string, maxSize?: number): string {
-  return `${previewId}:${maxSize ?? "full"}`;
+/** Cache key for a preview, its optional thumbnail size cap and its library. */
+export function previewCacheKey(previewId: string, maxSize?: number, libraryId?: string | null): string {
+  const key = libraryContextKey(libraryId !== undefined ? libraryId : getActiveLibraryId());
+  prefixes.add(key);
+  return `${key}:${previewId}:${maxSize ?? "full"}`;
 }
 
-/** Clears cached preview images (used by tests). */
-export function resetPreviewCache(): void {
-  cache.clear();
-  pending.clear();
+/** Clears cached preview images; with a library id only that namespace. */
+export function resetPreviewCache(libraryId?: string | null): void {
+  if (libraryId === undefined) {
+    cache.clear();
+    pending.clear();
+    prefixes.clear();
+    return;
+  }
+  const key = libraryContextKey(libraryId);
+  const prefix = `${key}:`;
+  for (const entry of [...cache.keys()]) {
+    if (entry.startsWith(prefix)) cache.delete(entry);
+  }
+  for (const entry of [...pending.keys()]) {
+    if (entry.startsWith(prefix)) pending.delete(entry);
+  }
 }
 
 function dataUrl(mime: string, base64: string): string {
@@ -72,8 +90,10 @@ export function inlinePreviewImage(inline: InlinePreview): PreviewImage {
 /** Load a committed preview by reference; concurrent requests share one call. */
 export function loadPreview(
   ref: Pick<PreviewRef, "preview_id" | "max_size">,
+  libraryId?: string | null,
 ): Promise<PreviewImage> {
-  const key = previewCacheKey(ref.preview_id, ref.max_size);
+  const targetLibrary = libraryId !== undefined ? libraryId : getActiveLibraryId();
+  const key = previewCacheKey(ref.preview_id, ref.max_size, targetLibrary);
   const cached = cache.get(key);
   if (cached) return Promise.resolve(cached);
   const running = pending.get(key);
@@ -81,7 +101,11 @@ export function loadPreview(
   const task = (async () => {
     await acquire();
     try {
-      const result = await api.previewsRead(ref.preview_id, ref.max_size);
+      const result = await api.previewsRead(
+        ref.preview_id,
+        ref.max_size,
+        targetLibrary ?? undefined,
+      );
       const entry: PreviewImage = {
         url: dataUrl(result.mime, result.data_base64),
         manifest: result.preview,
@@ -101,6 +125,7 @@ export function loadPreview(
 /** Resolve only the image data URL when the manifest is not needed. */
 export function loadPreviewImage(
   ref: Pick<PreviewRef, "preview_id" | "max_size">,
+  libraryId?: string | null,
 ): Promise<string> {
-  return loadPreview(ref).then((entry) => entry.url);
+  return loadPreview(ref, libraryId).then((entry) => entry.url);
 }

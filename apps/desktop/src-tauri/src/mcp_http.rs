@@ -26,6 +26,8 @@ const PORT_SPAN: u16 = 1000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct McpHttpEndpoint {
     pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     pub principal_id: String,
     pub listen: String,
     pub url: String,
@@ -62,6 +64,8 @@ impl Drop for HostedServer {
 }
 
 pub(crate) struct McpHttpManager {
+    /// Keyed by the composite `(workspace_id, principal_id)` identity; the
+    /// legacy single-library endpoint uses an empty workspace id.
     servers: Mutex<HashMap<String, HostedServer>>,
 }
 
@@ -84,6 +88,62 @@ impl McpHttpManager {
             server.stop();
         }
     }
+
+    pub(crate) fn stop_workspace(&self, workspace_id: &str) {
+        let workspace_id = workspace_id.trim();
+        let mut servers = self.servers.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys: Vec<String> = servers
+            .iter()
+            .filter(|(_, server)| server.endpoint.workspace_id.as_deref() == Some(workspace_id))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            if let Some(mut server) = servers.remove(&key) {
+                server.stop();
+            }
+        }
+    }
+
+    pub(crate) fn stop_principal(&self, principal_id: &str) {
+        let principal_id = principal_id.trim();
+        let mut servers = self.servers.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys: Vec<String> = servers
+            .iter()
+            .filter(|(_, server)| server.endpoint.principal_id == principal_id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            if let Some(mut server) = servers.remove(&key) {
+                server.stop();
+            }
+        }
+    }
+
+    pub(crate) fn list(&self) -> Vec<McpHttpEndpoint> {
+        let mut servers = self.servers.lock().unwrap_or_else(PoisonError::into_inner);
+        let stale: Vec<String> = servers
+            .iter_mut()
+            .filter_map(|(key, server)| match server.child.try_wait() {
+                Ok(None) => None,
+                _ => Some(key.clone()),
+            })
+            .collect();
+        for key in stale {
+            if let Some(mut server) = servers.remove(&key) {
+                server.stop();
+            }
+        }
+        let mut endpoints: Vec<McpHttpEndpoint> = servers
+            .values()
+            .map(|server| server.endpoint.clone())
+            .collect();
+        endpoints.sort_by(|left, right| {
+            left.workspace_id
+                .cmp(&right.workspace_id)
+                .then(left.principal_id.cmp(&right.principal_id))
+        });
+        endpoints
+    }
 }
 
 fn fnv1a(value: &str) -> u64 {
@@ -95,12 +155,34 @@ fn fnv1a(value: &str) -> u64 {
     hash
 }
 
-fn preferred_port(principal_id: &str) -> u16 {
-    PORT_BASE + (fnv1a(principal_id) % u64::from(PORT_SPAN)) as u16
+fn key_id(workspace_id: Option<&str>, principal_id: &str) -> String {
+    match workspace_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(workspace_id) => format!("{workspace_id}\u{0}{principal_id}"),
+        None => principal_id.to_string(),
+    }
 }
 
+fn preferred_port_for(workspace_id: Option<&str>, principal_id: &str) -> u16 {
+    let key = key_id(workspace_id, principal_id);
+    PORT_BASE + (fnv1a(&key) % u64::from(PORT_SPAN)) as u16
+}
+
+fn ready_file_name_for(workspace_id: Option<&str>, principal_id: &str) -> String {
+    let key = key_id(workspace_id, principal_id);
+    format!("endpoint-{:016x}.json", fnv1a(&key))
+}
+
+#[cfg(test)]
+fn preferred_port(principal_id: &str) -> u16 {
+    preferred_port_for(None, principal_id)
+}
+
+#[cfg(test)]
 fn ready_file_name(principal_id: &str) -> String {
-    format!("endpoint-{:016x}.json", fnv1a(principal_id))
+    ready_file_name_for(None, principal_id)
 }
 
 fn validate_identity_value(value: &str, field: &str) -> Result<String, ApiError> {
@@ -125,7 +207,8 @@ fn optional_identity_value(value: Option<&str>, field: &str) -> Result<Option<St
     }
 }
 
-fn endpoint_from_ready_value(
+fn endpoint_from_ready_value_for(
+    workspace_id: Option<&str>,
     principal_id: &str,
     value: &Value,
     pid: u32,
@@ -152,12 +235,22 @@ fn endpoint_from_ready_value(
     let listen = ready.listen.trim().to_string();
     Ok(McpHttpEndpoint {
         running: true,
+        workspace_id: workspace_id.map(str::to_string),
         principal_id: principal_id.to_string(),
         url: format!("http://{listen}/mcp"),
         listen,
         token,
         pid,
     })
+}
+
+#[cfg(test)]
+fn endpoint_from_ready_value(
+    principal_id: &str,
+    value: &Value,
+    pid: u32,
+) -> Result<McpHttpEndpoint, ApiError> {
+    endpoint_from_ready_value_for(None, principal_id, value, pid)
 }
 
 fn ensure_ready_dir(runtime_dir: &Path) -> Result<PathBuf, ApiError> {
@@ -189,9 +282,17 @@ fn configure_hidden_process(command: &mut Command) {
     }
 }
 
+enum SpawnTarget<'a> {
+    Runtime(&'a Path),
+    Workspace {
+        workspace_id: &'a str,
+        hub_dir: &'a Path,
+    },
+}
+
 fn spawn_endpoint(
     binary: &Path,
-    runtime_dir: &Path,
+    target: &SpawnTarget<'_>,
     ready_file: &Path,
     listen: &str,
     principal_id: &str,
@@ -199,21 +300,47 @@ fn spawn_endpoint(
     client_name: Option<&str>,
 ) -> Result<HostedServer, ApiError> {
     let _ = fs::remove_file(ready_file);
-    let runtime_text = runtime_dir.to_string_lossy().into_owned();
     let ready_text = ready_file.to_string_lossy().into_owned();
     let mut command = Command::new(binary);
+    match target {
+        SpawnTarget::Runtime(runtime_dir) => {
+            let runtime_text = runtime_dir.to_string_lossy().into_owned();
+            command.args([
+                "http",
+                "--runtime-dir",
+                &runtime_text,
+                "--listen",
+                listen,
+                "--ready-file",
+                &ready_text,
+            ]);
+        }
+        SpawnTarget::Workspace {
+            workspace_id,
+            hub_dir,
+        } => {
+            let hub_text = hub_dir.to_string_lossy().into_owned();
+            command
+                .args([
+                    "http",
+                    "--workspace",
+                    workspace_id,
+                    "--hub-dir",
+                    &hub_text,
+                    "--listen",
+                    listen,
+                    "--ready-file",
+                    &ready_text,
+                ])
+                .env("SHIORI_HUB_DIR", &hub_text);
+        }
+    }
     command
-        .args([
-            "http",
-            "--runtime-dir",
-            &runtime_text,
-            "--listen",
-            listen,
-            "--ready-file",
-            &ready_text,
-        ])
         .env_remove("SHIORI_SESSION_TOKEN")
         .env_remove("SHIORI_LIBRARY_DIR")
+        .env_remove("SHIORI_RUNTIME_DIR")
+        .env_remove("SHIORI_WORKSPACE")
+        .env_remove("SHIORI_MCP_HTTP_TOKEN")
         .env_remove("SHIORI_PRINCIPAL_DISPLAY_NAME")
         .env_remove("SHIORI_CLIENT_NAME")
         .env("SHIORI_PRINCIPAL_KIND", "ai")
@@ -233,6 +360,10 @@ fn spawn_endpoint(
         )
     })?;
     let deadline = Instant::now() + START_TIMEOUT;
+    let workspace_id = match target {
+        SpawnTarget::Runtime(_) => None,
+        SpawnTarget::Workspace { workspace_id, .. } => Some(*workspace_id),
+    };
     loop {
         if ready_file.is_file() {
             let parsed = fs::read(ready_file)
@@ -244,7 +375,9 @@ fn spawn_endpoint(
                         "MCP HTTP 服务写入的就绪信息无效。",
                     )
                 })
-                .and_then(|value| endpoint_from_ready_value(principal_id, &value, child.id()));
+                .and_then(|value| {
+                    endpoint_from_ready_value_for(workspace_id, principal_id, &value, child.id())
+                });
             match parsed {
                 Ok(endpoint) => {
                     return Ok(HostedServer {
@@ -294,34 +427,50 @@ fn spawn_endpoint(
     }
 }
 
-pub(crate) fn start(
-    manager: &McpHttpManager,
-    binary: &Path,
-    runtime_dir: &Path,
-    principal_id: &str,
-    display_name: Option<&str>,
-    client_name: Option<&str>,
-) -> Result<McpHttpEndpoint, ApiError> {
-    let principal_id = validate_identity_value(principal_id, "principal_id")?;
-    let display_name = optional_identity_value(display_name, "display_name")?;
-    let client_name = optional_identity_value(client_name, "client_name")?;
-    if !binary.is_file() {
-        return Err(internal_error(
-            "mcp_binary_not_found",
-            format!("找不到独立的 shiori-mcp 可执行文件：{}", binary.display()),
+fn validate_workspace_id_value(value: &str) -> Result<String, ApiError> {
+    let trimmed = validate_identity_value(value, "workspace_id")?;
+    if trimmed.chars().count() > 64
+        || !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+    {
+        return Err(invalid_request(
+            "invalid_value",
+            "workspace_id",
+            "workspace id must be 1-64 characters of A-Za-z0-9._-",
         ));
     }
+    Ok(trimmed)
+}
 
+struct HostIdentity<'a> {
+    principal_id: &'a str,
+    display_name: Option<&'a str>,
+    client_name: Option<&'a str>,
+}
+
+fn start_hosted(
+    manager: &McpHttpManager,
+    binary: &Path,
+    target: SpawnTarget<'_>,
+    ready_base: &Path,
+    workspace_id: Option<&str>,
+    identity: &HostIdentity<'_>,
+) -> Result<McpHttpEndpoint, ApiError> {
+    let principal_id = identity.principal_id;
+    let display_name = identity.display_name;
+    let client_name = identity.client_name;
+    let key = key_id(workspace_id, principal_id);
     {
         let mut servers = manager
             .servers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(server) = servers.get_mut(&principal_id) {
+        if let Some(server) = servers.get_mut(&key) {
             match server.child.try_wait() {
                 Ok(None) => return Ok(server.endpoint.clone()),
                 _ => {
-                    if let Some(mut stale) = servers.remove(&principal_id) {
+                    if let Some(mut stale) = servers.remove(&key) {
                         stale.stop();
                     }
                 }
@@ -329,21 +478,24 @@ pub(crate) fn start(
         }
     }
 
-    let ready_dir = ensure_ready_dir(runtime_dir)?;
-    let ready_file = ready_dir.join(ready_file_name(&principal_id));
-    let preferred = format!("127.0.0.1:{}", preferred_port(&principal_id));
+    let ready_dir = ensure_ready_dir(ready_base)?;
+    let ready_file = ready_dir.join(ready_file_name_for(workspace_id, principal_id));
+    let preferred = format!(
+        "127.0.0.1:{}",
+        preferred_port_for(workspace_id, principal_id)
+    );
     let attempts = [preferred.as_str(), "127.0.0.1:0"];
     let mut last_error = None;
     let mut started: Option<HostedServer> = None;
     for (index, listen) in attempts.iter().enumerate() {
         match spawn_endpoint(
             binary,
-            runtime_dir,
+            &target,
             &ready_file,
             listen,
-            &principal_id,
-            display_name.as_deref(),
-            client_name.as_deref(),
+            principal_id,
+            display_name,
+            client_name,
         ) {
             Ok(server) => {
                 started = Some(server);
@@ -366,51 +518,153 @@ pub(crate) fn start(
         .servers
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(existing) = servers.get_mut(&principal_id) {
+    if let Some(existing) = servers.get_mut(&key) {
         match existing.child.try_wait() {
             Ok(None) => return Ok(existing.endpoint.clone()),
             _ => {
-                if let Some(mut stale) = servers.remove(&principal_id) {
+                if let Some(mut stale) = servers.remove(&key) {
                     stale.stop();
                 }
             }
         }
     }
-    servers.insert(principal_id, server);
+    servers.insert(key, server);
     Ok(endpoint)
 }
 
-pub(crate) fn status(
+pub(crate) fn start(
     manager: &McpHttpManager,
+    binary: &Path,
+    runtime_dir: &Path,
+    principal_id: &str,
+    display_name: Option<&str>,
+    client_name: Option<&str>,
+) -> Result<McpHttpEndpoint, ApiError> {
+    let principal_id = validate_identity_value(principal_id, "principal_id")?;
+    let display_name = optional_identity_value(display_name, "display_name")?;
+    let client_name = optional_identity_value(client_name, "client_name")?;
+    if !binary.is_file() {
+        return Err(internal_error(
+            "mcp_binary_not_found",
+            format!("找不到独立的 shiori-mcp 可执行文件：{}", binary.display()),
+        ));
+    }
+    start_hosted(
+        manager,
+        binary,
+        SpawnTarget::Runtime(runtime_dir),
+        runtime_dir,
+        None,
+        &HostIdentity {
+            principal_id: &principal_id,
+            display_name: display_name.as_deref(),
+            client_name: client_name.as_deref(),
+        },
+    )
+}
+
+pub(crate) fn start_workspace(
+    manager: &McpHttpManager,
+    binary: &Path,
+    workspace_id: &str,
+    hub_dir: &Path,
+    principal_id: &str,
+    display_name: Option<&str>,
+    client_name: Option<&str>,
+) -> Result<McpHttpEndpoint, ApiError> {
+    let workspace_id = validate_workspace_id_value(workspace_id)?;
+    let principal_id = validate_identity_value(principal_id, "principal_id")?;
+    let display_name = optional_identity_value(display_name, "display_name")?;
+    let client_name = optional_identity_value(client_name, "client_name")?;
+    if !binary.is_file() {
+        return Err(internal_error(
+            "mcp_binary_not_found",
+            format!("找不到独立的 shiori-mcp 可执行文件：{}", binary.display()),
+        ));
+    }
+    let hub_dir = std::path::absolute(hub_dir).unwrap_or_else(|_| hub_dir.to_path_buf());
+    start_hosted(
+        manager,
+        binary,
+        SpawnTarget::Workspace {
+            workspace_id: &workspace_id,
+            hub_dir: &hub_dir,
+        },
+        &hub_dir,
+        Some(&workspace_id),
+        &HostIdentity {
+            principal_id: &principal_id,
+            display_name: display_name.as_deref(),
+            client_name: client_name.as_deref(),
+        },
+    )
+}
+
+pub(crate) fn status_for(
+    manager: &McpHttpManager,
+    workspace_id: Option<&str>,
     principal_id: &str,
 ) -> Result<Option<McpHttpEndpoint>, ApiError> {
     let principal_id = validate_identity_value(principal_id, "principal_id")?;
+    let workspace_id = match workspace_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => Some(validate_workspace_id_value(value)?),
+        None => None,
+    };
+    let key = key_id(workspace_id.as_deref(), &principal_id);
     let mut servers = manager
         .servers
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let Some(server) = servers.get_mut(&principal_id) else {
+    let Some(server) = servers.get_mut(&key) else {
         return Ok(None);
     };
     if matches!(server.child.try_wait(), Ok(None)) {
         return Ok(Some(server.endpoint.clone()));
     }
-    if let Some(mut stale) = servers.remove(&principal_id) {
+    if let Some(mut stale) = servers.remove(&key) {
         stale.stop();
     }
     Ok(None)
 }
 
-pub(crate) fn stop(manager: &McpHttpManager, principal_id: &str) -> Result<(), ApiError> {
+pub(crate) fn stop_for(
+    manager: &McpHttpManager,
+    workspace_id: Option<&str>,
+    principal_id: &str,
+) -> Result<(), ApiError> {
     let principal_id = validate_identity_value(principal_id, "principal_id")?;
+    let workspace_id = match workspace_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => Some(validate_workspace_id_value(value)?),
+        None => None,
+    };
+    let key = key_id(workspace_id.as_deref(), &principal_id);
     let mut servers = manager
         .servers
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(mut server) = servers.remove(&principal_id) {
+    if let Some(mut server) = servers.remove(&key) {
         server.stop();
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn status(
+    manager: &McpHttpManager,
+    principal_id: &str,
+) -> Result<Option<McpHttpEndpoint>, ApiError> {
+    status_for(manager, None, principal_id)
+}
+
+#[cfg(test)]
+pub(crate) fn stop(manager: &McpHttpManager, principal_id: &str) -> Result<(), ApiError> {
+    stop_for(manager, None, principal_id)
 }
 
 #[cfg(test)]
@@ -469,6 +723,78 @@ mod tests {
                 .and_then(Value::as_str),
             Some("mcp_http_ready_invalid")
         );
+    }
+
+    #[test]
+    fn workspace_identity_changes_keys_ports_and_ready_files() {
+        let base = key_id(None, "agent-dsh");
+        let alpha = key_id(Some("ws-alpha"), "agent-dsh");
+        let beta = key_id(Some("ws-beta"), "agent-dsh");
+        assert_eq!(base, "agent-dsh");
+        assert_ne!(alpha, base);
+        assert_ne!(alpha, beta);
+        assert_eq!(key_id(Some(" ws-alpha "), "agent-dsh"), alpha);
+        assert_ne!(
+            ready_file_name_for(Some("ws-alpha"), "agent-dsh"),
+            ready_file_name_for(Some("ws-beta"), "agent-dsh")
+        );
+        assert_ne!(
+            ready_file_name_for(Some("ws-alpha"), "agent-dsh"),
+            ready_file_name_for(None, "agent-dsh")
+        );
+        assert_eq!(
+            ready_file_name_for(Some("ws-alpha"), "agent-dsh"),
+            ready_file_name_for(Some("ws-alpha"), "agent-dsh")
+        );
+        for workspace in [None, Some("ws-alpha"), Some("ws-beta")] {
+            let port = preferred_port_for(workspace, "agent-dsh");
+            assert!((PORT_BASE..PORT_BASE + PORT_SPAN).contains(&port));
+            assert_eq!(port, preferred_port_for(workspace, "agent-dsh"));
+        }
+    }
+
+    #[test]
+    fn workspace_id_validation_rejects_bad_values() {
+        assert_eq!(
+            validate_workspace_id_value(" ws-1.a_b ").unwrap(),
+            "ws-1.a_b"
+        );
+        for bad in ["", "  ", "bad id", "bad/id", "bad\nid", &"x".repeat(65)] {
+            let error = validate_workspace_id_value(bad).unwrap_err();
+            assert_eq!(
+                error.details.get("field").and_then(Value::as_str),
+                Some("workspace_id")
+            );
+        }
+    }
+
+    #[test]
+    fn ready_value_carries_workspace_id() {
+        let endpoint = endpoint_from_ready_value_for(
+            Some("ws-alpha"),
+            "agent-dsh",
+            &json!({
+                "transport": "http",
+                "listen": "127.0.0.1:39200",
+                "token": "shiori_test"
+            }),
+            7,
+        )
+        .unwrap();
+        assert_eq!(endpoint.workspace_id.as_deref(), Some("ws-alpha"));
+        assert_eq!(endpoint.principal_id, "agent-dsh");
+        assert_eq!(endpoint.url, "http://127.0.0.1:39200/mcp");
+        let legacy = endpoint_from_ready_value(
+            "agent-dsh",
+            &json!({
+                "transport": "http",
+                "listen": "127.0.0.1:39201",
+                "token": "shiori_test"
+            }),
+            8,
+        )
+        .unwrap();
+        assert_eq!(legacy.workspace_id, None);
     }
 
     #[test]

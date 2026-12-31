@@ -6,7 +6,8 @@ use shiori_api::{ContentReadResult, ExportSubmitResult};
 
 use super::text::{arguments_object, file_role_str};
 use super::{ToolOutput, image_block, resource_link, text_block};
-use crate::core_client::{CoreConfig, CoreError, parse_result};
+use crate::context::CallContext;
+use crate::core_client::{CoreError, parse_result};
 
 fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
     let mut filtered: Vec<u8> = input
@@ -64,24 +65,11 @@ fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
     Some(output)
 }
 
-pub(super) fn read_content(
-    config: &CoreConfig,
-    arguments: &Value,
-) -> Result<ToolOutput, CoreError> {
-    let raw = config.call_value("content.read", arguments.clone())?;
+pub(super) fn read_content(ctx: &CallContext, arguments: &Value) -> Result<ToolOutput, CoreError> {
+    let raw = ctx.call_value("content.read", arguments.clone())?;
     let result: ContentReadResult = parse_result(raw)?;
     let role = file_role_str(result.file_role);
-    let resource_uri = if result.ordinal == 0 {
-        format!(
-            "shiori://content/{}/{}/{}",
-            result.asset_id, result.version_id, role
-        )
-    } else {
-        format!(
-            "shiori://content/{}/{}/{}/{}",
-            result.asset_id, result.version_id, role, result.ordinal
-        )
-    };
+    let resource_uri = ctx.content_uri(&result.asset_id, &result.version_id, role, result.ordinal);
     let full_file =
         result.offset == 0 && result.bytes_returned == result.total_size && !result.truncated;
     let inline_image = full_file && result.mime.starts_with("image/");
@@ -151,16 +139,12 @@ pub(super) fn read_content(
     })
 }
 
-pub(super) fn export_assets(
-    config: &CoreConfig,
-    arguments: &Value,
-) -> Result<ToolOutput, CoreError> {
+pub(super) fn export_assets(ctx: &CallContext, arguments: &Value) -> Result<ToolOutput, CoreError> {
     let object = arguments_object(arguments)?;
     let idempotency_key = object.get("idempotency_key").and_then(Value::as_str);
     let mut params = object.clone();
     params.remove("idempotency_key");
-    let raw =
-        config.call_value_with_key("assets.export", Value::Object(params), idempotency_key)?;
+    let raw = ctx.call_value_with_key("assets.export", Value::Object(params), idempotency_key)?;
     let result: ExportSubmitResult = parse_result(raw.clone())?;
     let output_count: u32 = result.items.iter().map(|item| item.output_count).sum();
     let timed_mode = arguments
