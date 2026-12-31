@@ -208,6 +208,7 @@ fn finish_extracted_pixels(
         .filter(|pixel| pixel[3] < 255)
         .count() as u64;
     Ok(DecodedPixels {
+        mime: "image/png".to_string(),
         width: out_w,
         height: out_h,
         has_alpha_channel: true,

@@ -66,6 +66,10 @@ pub(crate) fn limit_error(
 pub(super) fn detect_format_id_by_magic(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpeg")
+    } else if bytes.starts_with(b"8BPS") {
+        Some("psd")
     } else if bytes.starts_with(b"%PDF-") {
         Some("pdf")
     } else if bytes.starts_with(b"PK\x03\x04") {
@@ -121,6 +125,12 @@ pub fn mime_for_path_and_bytes(path: &str, bytes: &[u8]) -> String {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return "image/png".to_string();
     }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg".to_string();
+    }
+    if bytes.starts_with(b"8BPS") {
+        return "image/vnd.adobe.photoshop".to_string();
+    }
     if bytes.starts_with(b"%PDF-") {
         return "application/pdf".to_string();
     }
@@ -132,7 +142,9 @@ pub fn mime_for_path_and_bytes(path: &str, bytes: &[u8]) -> String {
     }
     match extension {
         "png" => "image/png",
-        "json" => "application/json",
+        "jpg" | "jpeg" => "image/jpeg",
+        "psd" => "image/vnd.adobe.photoshop",
+        "json" | "tpsheet" => "application/json",
         "md" | "markdown" => "text/markdown",
         "txt" | "text" | "log" => "text/plain",
         "html" | "htm" => "text/html",
@@ -199,6 +211,16 @@ pub fn detect_format(primary: &PackageFile, files: &[PackageFile]) -> &'static F
         // descriptor is only used for capability synthesis.
         return opaque_descriptor();
     }
+    if crate::content::is_still_image_mime(&primary.mime)
+        || matches!(extension, "jpg" | "jpeg" | "psd")
+    {
+        let format_id = if matches!(extension, "jpg" | "jpeg") {
+            "jpeg"
+        } else {
+            "psd"
+        };
+        return format_descriptor(format_id).unwrap_or_else(opaque_descriptor);
+    }
     match extension {
         "json" => {
             if let Ok(text) = decode_utf8_lossy_json(&primary.bytes)
@@ -214,10 +236,14 @@ pub fn detect_format(primary: &PackageFile, files: &[PackageFile]) -> &'static F
                     return format_descriptor("texture_packer_json")
                         .unwrap_or_else(opaque_descriptor);
                 }
+                if atlas::looks_like_tpsheet(&value) {
+                    return format_descriptor("tpsheet").unwrap_or_else(opaque_descriptor);
+                }
             }
             format_descriptor("json_document").unwrap_or_else(opaque_descriptor)
         }
         "atlas" => atlas::detect_atlas_format(primary, files),
+        "tpsheet" => format_descriptor("tpsheet").unwrap_or_else(opaque_descriptor),
         "tres" => format_descriptor("godot_tres").unwrap_or_else(opaque_descriptor),
         "meta" => format_descriptor("unity_meta").unwrap_or_else(opaque_descriptor),
         "md" | "markdown" => format_descriptor("markdown").unwrap_or_else(opaque_descriptor),
@@ -250,6 +276,7 @@ pub fn detect_format(primary: &PackageFile, files: &[PackageFile]) -> &'static F
         "moc3" => format_descriptor("moc3").unwrap_or_else(opaque_descriptor),
         "fbx" => format_descriptor("fbx").unwrap_or_else(opaque_descriptor),
         "blend" => format_descriptor("blend").unwrap_or_else(opaque_descriptor),
+        "pmx" => format_descriptor("pmx").unwrap_or_else(opaque_descriptor),
         _ => {
             if let Some(format_id) = detect_format_id_by_magic(&primary.bytes) {
                 if format_id == "png" {
@@ -357,18 +384,19 @@ pub fn parse_package(
     files: &[PackageFile],
     temp_dir: &Path,
 ) -> Result<ParsedContent, ApiError> {
-    if primary.pixels.is_some() || primary.mime == "image/png" {
+    if primary.pixels.is_some() || crate::content::is_still_image_mime(&primary.mime) {
         return Err(ApiError::new(
             ErrorCode::UnsupportedType,
-            "PNG images use the frame preview pipeline",
+            "still images use the frame preview pipeline",
         )
         .with_detail("reason", "unsupported_mime")
-        .with_detail("mime", "image/png"));
+        .with_detail("mime", primary.mime.clone()));
     }
     let descriptor = detect_format(primary, files);
     match descriptor.format_id {
         "aseprite_json" => atlas::parse_aseprite(primary, files),
         "texture_packer_json" => atlas::parse_texture_packer(primary, files),
+        "tpsheet" => atlas::parse_tpsheet(primary, files),
         "libgdx_atlas" => atlas::parse_libgdx_atlas(primary, files),
         "spine_atlas" => atlas::parse_spine_atlas(primary, files),
         "godot_tres" => engine::parse_godot_tres(primary, files),

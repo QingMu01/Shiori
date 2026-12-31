@@ -100,7 +100,7 @@ fn detect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result
     let (source_bytes, source_sha, source_size) =
         crate::preview::media::read_source_bytes(&source_path)?;
     let source_mime = crate::content::mime_for_path_and_bytes(&parsed.source, &source_bytes);
-    if source_mime != "image/png" {
+    if !crate::content::is_still_image_mime(&source_mime) {
         return detect_non_png(
             state,
             &parsed.source,
@@ -114,7 +114,11 @@ fn detect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result
     let decoded = crate::preview::media::DecodedSource {
         sha256: source_sha.clone(),
         size_bytes: source_size,
-        pixels: crate::preview::media::decode_png_bytes_cached(&source_sha, &source_bytes)?,
+        pixels: crate::preview::media::decode_still_image_bytes_cached(
+            &source_sha,
+            &source_mime,
+            &source_bytes,
+        )?,
     };
     source_context.check_upload_content(
         &parsed.source,
@@ -261,8 +265,8 @@ fn detect_non_png(
                 };
                 let rel_path = format!("{dir_prefix}{file_name}");
                 let mime = crate::content::mime_for_path_and_bytes(&rel_path, &bytes);
-                let pixels = if mime == "image/png" {
-                    crate::preview::media::decode_png_bytes(&bytes).ok()
+                let pixels = if crate::content::is_still_image_mime(&mime) {
+                    crate::preview::media::decode_still_image_bytes(&mime, &bytes).ok()
                 } else {
                     None
                 };

@@ -34,6 +34,50 @@ pub(super) const ALL_FORMATS: &[FormatDescriptor] = &[
         ],
     },
     FormatDescriptor {
+        format_id: "jpeg",
+        display_name: "JPEG image",
+        asset_class: AssetClass::StaticImage,
+        subtype: Some("jpeg"),
+        supported_versions: &["1.0"],
+        extensions: &["jpg", "jpeg"],
+        mime_types: &["image/jpeg"],
+        parser_id: "shiori-jpeg-frames",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: true,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &[],
+        required_tools: &[],
+        limitations: &[
+            "JPEG assets use the still-image frame map/preview pipeline; content units are not generated",
+        ],
+    },
+    FormatDescriptor {
+        format_id: "psd",
+        display_name: "Adobe Photoshop PSD composite image",
+        asset_class: AssetClass::StaticImage,
+        subtype: Some("psd"),
+        supported_versions: &["1.0"],
+        extensions: &["psd"],
+        mime_types: &["image/vnd.adobe.photoshop"],
+        parser_id: "shiori-psd-frames",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: true,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &[],
+        required_tools: &[],
+        limitations: &["only the PSD composite image is decoded; layers are not exposed"],
+    },
+    FormatDescriptor {
         format_id: "aseprite_json",
         display_name: "Aseprite JSON spritesheet",
         asset_class: AssetClass::FrameSequence,
@@ -74,6 +118,30 @@ pub(super) const ALL_FORMATS: &[FormatDescriptor] = &[
         tool_ids: &[],
         required_tools: &[],
         limitations: &["normalized pivot is converted to untrimmed frame pixel coordinates"],
+    },
+    FormatDescriptor {
+        format_id: "tpsheet",
+        display_name: "TexturePacker Godot .tpsheet atlas",
+        asset_class: AssetClass::FrameSequence,
+        subtype: Some("tpsheet"),
+        supported_versions: &["1.x"],
+        extensions: &["tpsheet"],
+        mime_types: &["application/json"],
+        parser_id: "shiori-tpsheet",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: true,
+            preview: true,
+            frames: true,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &[],
+        required_tools: &[],
+        limitations: &[
+            "region coordinates use the atlas page top-left origin; margin restores trimmed padding",
+            "animations become named sequences at 12 fps unless no animations are declared",
+        ],
     },
     FormatDescriptor {
         format_id: "libgdx_atlas",
@@ -919,6 +987,30 @@ pub(super) const ALL_FORMATS: &[FormatDescriptor] = &[
         ],
     },
     FormatDescriptor {
+        format_id: "pmx",
+        display_name: "MMD PMX model (package recognition only)",
+        asset_class: AssetClass::Model,
+        subtype: Some("pmx"),
+        supported_versions: &[],
+        extensions: &["pmx"],
+        mime_types: &["application/octet-stream"],
+        parser_id: "shiori-pmx",
+        parser_version: "1",
+        capabilities: ContentFormatCapabilities {
+            parse: false,
+            preview: false,
+            frames: false,
+            locations: false,
+            export_source: true,
+        },
+        tool_ids: &[],
+        required_tools: &[],
+        limitations: &[
+            "recognized as an MMD PMX package and reports header version only",
+            "dedicated MMD runtime decoding is not available; source bytes remain readable and exportable",
+        ],
+    },
+    FormatDescriptor {
         format_id: "opaque",
         display_name: "Unsupported / opaque format",
         asset_class: AssetClass::Opaque,
@@ -974,16 +1066,16 @@ pub(crate) fn asset_class_for_file_ref(
         | "tsv" | "srt" | "vtt" | "ass" | "ssa" | "json" | "xml" | "yaml" | "yml" => {
             AssetClass::Document
         }
-        "atlas" | "tres" | "meta" => AssetClass::FrameSequence,
-        "gltf" | "glb" | "obj" | "skel" | "moc3" | "fbx" | "blend" => AssetClass::Model,
-        "png" => AssetClass::StaticImage,
+        "atlas" | "tpsheet" | "tres" | "meta" => AssetClass::FrameSequence,
+        "gltf" | "glb" | "obj" | "skel" | "moc3" | "fbx" | "blend" | "pmx" => AssetClass::Model,
+        "png" | "jpg" | "jpeg" | "psd" => AssetClass::StaticImage,
         _ => {
             if mime.starts_with("video/") || mime.starts_with("audio/") || mime == "application/ogg"
             {
                 AssetClass::TimedMedia
             } else if mime == "application/zip" || mime == "application/x-zip-compressed" {
                 AssetClass::Bundle
-            } else if mime == "image/png" {
+            } else if crate::content::is_still_image_mime(mime) {
                 AssetClass::StaticImage
             } else if mime == "application/pdf"
                 || mime == "application/json"
@@ -1069,8 +1161,9 @@ pub fn asset_class_registry() -> Vec<ContentClassInfo> {
             label: "Static image".to_string(),
             supported: true,
             frame_based: true,
-            description: "Single static PNG image rendered through previews.get.".to_string(),
-            formats: vec!["png".to_string()],
+            description: "Single static PNG, JPEG or PSD image rendered through previews.get."
+                .to_string(),
+            formats: vec!["png".to_string(), "jpeg".to_string(), "psd".to_string()],
         },
         ContentClassInfo {
             class_id: "frame_sequence".to_string(),
@@ -1083,6 +1176,7 @@ pub fn asset_class_registry() -> Vec<ContentClassInfo> {
                 "png".to_string(),
                 "aseprite_json".to_string(),
                 "texture_packer_json".to_string(),
+                "tpsheet".to_string(),
                 "libgdx_atlas".to_string(),
                 "spine_atlas".to_string(),
                 "godot_tres".to_string(),
@@ -1148,6 +1242,7 @@ pub fn asset_class_registry() -> Vec<ContentClassInfo> {
                 "moc3".to_string(),
                 "fbx".to_string(),
                 "blend".to_string(),
+                "pmx".to_string(),
             ],
         },
         ContentClassInfo {

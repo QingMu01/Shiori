@@ -179,7 +179,7 @@ fn replace_content_inner(
     let (primary_peek, primary_peek_sha, primary_peek_size) =
         crate::preview::media::read_source_bytes(&source_path)?;
     let primary_mime = crate::content::mime_for_path_and_bytes(&parsed.source, &primary_peek);
-    let primary_is_png = primary_mime == "image/png";
+    let primary_is_still_image = crate::content::is_still_image_mime(&primary_mime);
 
     let mut replace_files: Vec<ReplaceFileInput> = Vec::with_capacity(1 + validated_files.len());
     let normalized_asset_class: AssetClass;
@@ -190,7 +190,7 @@ fn replace_content_inner(
     let warnings: Vec<ImportWarning>;
     let mut content: Option<crate::content::ParsedContent> = None;
 
-    if primary_is_png {
+    if primary_is_still_image {
         let primary_staged = crate::storage::blob::stage_source_file(
             state.library.root(),
             &source_path,
@@ -208,7 +208,7 @@ fn replace_content_inner(
             role: FileRole::Primary,
             ordinal: 0,
             name: source_name.clone(),
-            mime: "image/png".to_string(),
+            mime: primary_mime.clone(),
             relative_path: None,
             technical_facts: primary_facts,
             staged: ReplaceStaged::Png(primary_staged),
@@ -246,7 +246,7 @@ fn replace_content_inner(
                 role: spec.role,
                 ordinal: spec.ordinal,
                 name: spec.name.clone(),
-                mime: "image/png".to_string(),
+                mime: staged.technical_facts().mime.clone(),
                 relative_path: None,
                 technical_facts: facts,
                 staged: ReplaceStaged::Png(staged),
@@ -390,9 +390,9 @@ fn replace_content_inner(
                 std::thread::sleep(source_delay);
             }
             let mime = crate::content::mime_for_path_and_bytes(&spec.source, &bytes);
-            if mime == "image/png"
+            if crate::content::is_still_image_mime(&mime)
                 && model_package
-                && let Err(error) = texture_budget.reserve_png_bytes(&bytes)
+                && let Err(error) = texture_budget.reserve_source_bytes(bytes.len() as u64)
             {
                 return Err(crate::import::with_file_context(
                     error,
@@ -419,17 +419,28 @@ fn replace_content_inner(
                 spec.role,
                 spec.ordinal,
             )?;
-            let pixels = if mime == "image/png" {
-                Some(
-                    crate::preview::media::decode_png_bytes(&bytes).map_err(|error| {
+            let pixels = if crate::content::is_still_image_mime(&mime) {
+                let decoded = crate::preview::media::decode_still_image_bytes(&mime, &bytes)
+                    .map_err(|error| {
                         crate::import::with_file_context(
                             error,
                             &spec.source,
                             spec.role,
                             spec.ordinal,
                         )
-                    })?,
-                )
+                    })?;
+                if model_package
+                    && let Err(error) =
+                        texture_budget.reserve_dimensions(decoded.width, decoded.height)
+                {
+                    return Err(crate::import::with_file_context(
+                        error,
+                        &spec.source,
+                        spec.role,
+                        spec.ordinal,
+                    ));
+                }
+                Some(decoded)
             } else {
                 None
             };

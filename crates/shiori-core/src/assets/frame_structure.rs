@@ -181,7 +181,7 @@ pub(crate) fn version_file_infos(
             )
         } else {
             let path = crate::storage::blob::blob_path(state.library.root(), &file_ref.blob_sha256);
-            let decoded = crate::preview::media::decode_blob_png(&path)?;
+            let decoded = crate::preview::media::decode_blob_image(&path)?;
             (decoded.width, decoded.height)
         };
         infos.push(crate::assets::frames::SourceFileInfo {

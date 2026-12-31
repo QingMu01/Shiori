@@ -375,6 +375,22 @@ pub fn looks_like_aseprite(value: &Value) -> bool {
     has_tags || has_aseprite_app || has_duration
 }
 
+pub fn looks_like_tpsheet(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let Some(textures) = object.get("textures").and_then(Value::as_array) else {
+        return false;
+    };
+    !textures.is_empty()
+        && textures.iter().any(|texture| {
+            texture
+                .get("sprites")
+                .and_then(Value::as_array)
+                .is_some_and(|sprites| !sprites.is_empty())
+        })
+}
+
 pub fn looks_like_texture_packer(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
@@ -626,6 +642,266 @@ pub fn parse_aseprite(
         "frames": frame_records,
         "frame_tags": frame_tags,
         "source_rect_convention": "atlas pixels; rotated means 90 degrees clockwise display rotation",
+    });
+    Ok(parsed)
+}
+
+fn parse_tpsheet_rect(value: &Value, reason: &str) -> Result<(u32, u32, u32, u32), ApiError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| parse_error(reason, "tpsheet region must be an object"))?;
+    let number = |key: &str| -> Option<i64> {
+        object.get(key).and_then(|entry| {
+            entry.as_i64().or_else(|| {
+                entry
+                    .as_f64()
+                    .filter(|v| v.fract() == 0.0)
+                    .map(|v| v as i64)
+            })
+        })
+    };
+    let x = number("x").ok_or_else(|| parse_error(reason, "tpsheet region is missing x"))?;
+    let y = number("y").ok_or_else(|| parse_error(reason, "tpsheet region is missing y"))?;
+    let w = number("w").ok_or_else(|| parse_error(reason, "tpsheet region is missing w"))?;
+    let h = number("h").ok_or_else(|| parse_error(reason, "tpsheet region is missing h"))?;
+    if x < 0 || y < 0 || w <= 0 || h <= 0 {
+        return Err(parse_error(
+            reason,
+            "tpsheet region must have non-negative origin and positive size",
+        ));
+    }
+    Ok((x as u32, y as u32, w as u32, h as u32))
+}
+
+pub fn parse_tpsheet(
+    primary: &PackageFile,
+    files: &[PackageFile],
+) -> Result<ParsedContent, ApiError> {
+    let descriptor = format_descriptor("tpsheet").expect("tpsheet descriptor");
+    let mut parsed = ParsedContent::new(
+        AssetClass::FrameSequence,
+        descriptor.format_id,
+        descriptor.subtype,
+        descriptor.parser_id,
+        descriptor.parser_version,
+    );
+    let value: Value = serde_json::from_slice(&primary.bytes).map_err(|error| {
+        parse_error(
+            "invalid_tpsheet_json",
+            format!("invalid .tpsheet JSON: {error}"),
+        )
+    })?;
+    let textures = value
+        .get("textures")
+        .and_then(Value::as_array)
+        .filter(|textures| !textures.is_empty())
+        .ok_or_else(|| parse_error("invalid_tpsheet_json", ".tpsheet has no texture pages"))?;
+    let mut pages: Vec<(FileRole, u32, String)> = Vec::with_capacity(textures.len());
+    for texture in textures {
+        let image = texture
+            .get("image")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| {
+                parse_error("invalid_tpsheet_json", ".tpsheet texture page has no image")
+            })?;
+        let page = resolve_package_dependency(files, primary, image)
+            .ok_or_else(|| dependency_error(image, "texture"))?;
+        if page.role == FileRole::Primary {
+            return Err(dependency_error(image, "texture"));
+        }
+        register_dependency(&mut parsed, "texture", image, page);
+        pages.push((page.role, page.ordinal, page.relative_path.clone()));
+    }
+    let mut used_keys = HashSet::new();
+    let mut frames_spec = Vec::new();
+    let mut keys_in_order = Vec::new();
+    let mut frame_records = Vec::new();
+    let mut key_by_name = BTreeMap::new();
+    for (page_index, texture) in textures.iter().enumerate() {
+        let sprites = texture
+            .get("sprites")
+            .and_then(Value::as_array)
+            .ok_or_else(|| parse_error("invalid_tpsheet_json", ".tpsheet page has no sprites"))?;
+        if sprites.is_empty() {
+            return Err(parse_error(
+                "invalid_tpsheet_json",
+                ".tpsheet texture page has no sprites",
+            ));
+        }
+        let (page_role, page_ordinal, page_path) = &pages[page_index];
+        for sprite in sprites {
+            let filename = sprite
+                .get("filename")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    parse_error("invalid_tpsheet_json", ".tpsheet sprite has no filename")
+                })?;
+            let region = sprite.get("region").ok_or_else(|| {
+                parse_error("invalid_tpsheet_json", ".tpsheet sprite has no region")
+            })?;
+            let (x, y, width, height) = parse_tpsheet_rect(region, "invalid_tpsheet_json")?;
+            let rect = Rect {
+                x,
+                y,
+                width,
+                height,
+            };
+            let mut trim = None;
+            let mut source_size = None;
+            if let Some(margin) = sprite.get("margin").filter(|margin| !margin.is_null()) {
+                let object = margin.as_object().ok_or_else(|| {
+                    parse_error("invalid_tpsheet_json", "tpsheet margin must be an object")
+                })?;
+                let number = |key: &str| -> Option<i64> {
+                    object.get(key).and_then(|entry| {
+                        entry.as_i64().or_else(|| {
+                            entry
+                                .as_f64()
+                                .filter(|v| v.fract() == 0.0)
+                                .map(|v| v as i64)
+                        })
+                    })
+                };
+                let margin_x = number("x").unwrap_or(0).max(0) as u32;
+                let margin_y = number("y").unwrap_or(0).max(0) as u32;
+                let margin_w = number("w").unwrap_or(0).max(0) as u32;
+                let margin_h = number("h").unwrap_or(0).max(0) as u32;
+                if margin_x != 0 || margin_y != 0 || margin_w != 0 || margin_h != 0 {
+                    let out_w = width.saturating_add(margin_w);
+                    let out_h = height.saturating_add(margin_h);
+                    source_size = Some(Size {
+                        width: out_w,
+                        height: out_h,
+                    });
+                    trim = Some(Rect {
+                        x: margin_x,
+                        y: margin_y,
+                        width,
+                        height,
+                    });
+                }
+            }
+            let key = frame_key_from_name(&file_stem(filename), &mut used_keys);
+            let frame = FrameSpec {
+                key: key.clone(),
+                source_file: Some(*page_role),
+                source_file_ordinal: Some(*page_ordinal),
+                rect: Some(rect),
+                rotated: None,
+                trim,
+                source_size,
+                pivot: None,
+                empty: None,
+            };
+            key_by_name.insert(filename.to_string(), key.clone());
+            key_by_name.insert(file_stem(filename), key.clone());
+            key_by_name
+                .entry(filename.rsplit('/').next().unwrap_or(filename).to_string())
+                .or_insert_with(|| key.clone());
+            keys_in_order.push(key.clone());
+            frame_records.push(json!({
+                "key": key,
+                "name": filename,
+                "page_index": page_index,
+                "page": page_path,
+                "rect": frame.rect,
+                "trim": frame.trim,
+                "source_size": frame.source_size,
+            }));
+            frames_spec.push(frame);
+        }
+    }
+    let mut used_sequence_names = HashSet::new();
+    used_sequence_names.insert("default".to_string());
+    let mut sequences_spec = vec![SequenceSpec {
+        name: "default".to_string(),
+        frames: keys_in_order.clone(),
+        fps: Some(12.0),
+        frame_durations_ms: None,
+        loop_play: true,
+        pivot: None,
+    }];
+    let animations = value
+        .get("animations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for (animation_index, animation) in animations.iter().enumerate() {
+        let name = animation
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("animation_{animation_index}"));
+        let mut frames = Vec::new();
+        let mut missing = Vec::new();
+        if let Some(items) = animation.get("frames").and_then(Value::as_array) {
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    continue;
+                };
+                let Some(key) = key_by_name
+                    .get(raw)
+                    .or_else(|| key_by_name.get(&file_stem(raw)))
+                else {
+                    missing.push(raw.to_string());
+                    continue;
+                };
+                frames.push(key.clone());
+            }
+        }
+        if !missing.is_empty() {
+            parsed.warnings.push(warning_with(
+                "tpsheet_animation_frame_missing",
+                format!(
+                    "animation `{name}` references frames missing from the atlas: {}",
+                    missing.join(", ")
+                ),
+                json!({"animation": name, "missing": missing}),
+            ));
+        }
+        if frames.is_empty() {
+            continue;
+        }
+        let sequence_name = frame_key_from_name(&name, &mut used_sequence_names);
+        if sequence_name != name {
+            parsed.warnings.push(warning_with(
+                "duplicate_sequence_name",
+                format!("animation sequence `{name}` disambiguated as `{sequence_name}`"),
+                json!({"sequence": name, "disambiguated": sequence_name}),
+            ));
+        }
+        sequences_spec.push(SequenceSpec {
+            name: sequence_name,
+            frames,
+            fps: Some(12.0),
+            frame_durations_ms: None,
+            loop_play: true,
+            pivot: None,
+        });
+    }
+    let spec = FrameStructureSpec {
+        mode: FrameStructureMode::Explicit,
+        grid: None,
+        empty_keys: None,
+        frames: Some(frames_spec),
+        sequences: Some(sequences_spec),
+    };
+    apply_structure(&mut parsed, &spec, files)?;
+    parsed.statistics = json!({
+        "description_file": primary.relative_path,
+        "page_count": pages.len(),
+        "pages": pages
+            .iter()
+            .map(|(role, ordinal, path)| json!({"role": role, "ordinal": ordinal, "path": path}))
+            .collect::<Vec<_>>(),
+        "frame_count": parsed.frame_map.frames.len(),
+        "sequence_count": parsed.sequences.len(),
+        "frames": frame_records,
+        "source_rect_convention": "atlas page pixels; margin restores trimmed padding",
     });
     Ok(parsed)
 }
@@ -1521,4 +1797,103 @@ fn _grid_placeholder(
     _: SequenceView,
     _: Map<String, Value>,
 ) {
+}
+
+#[cfg(test)]
+mod tpsheet_tests {
+    use super::*;
+
+    fn package_file(
+        role: FileRole,
+        ordinal: u32,
+        relative_path: &str,
+        mime: &str,
+        bytes: Vec<u8>,
+        pixels: Option<crate::preview::media::DecodedPixels>,
+    ) -> PackageFile {
+        let sha = crate::process::auth::sha256_hex(&bytes);
+        let facts = match &pixels {
+            Some(pixels) => pixels
+                .image()
+                .technical_facts(sha.clone(), bytes.len() as u64),
+            None => {
+                crate::content::neutral_facts(mime.to_string(), bytes.len() as u64, sha.clone())
+            }
+        };
+        PackageFile {
+            role,
+            ordinal,
+            relative_path: relative_path.to_string(),
+            name: relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(relative_path)
+                .to_string(),
+            mime: mime.to_string(),
+            size_bytes: bytes.len() as u64,
+            bytes,
+            sha256: sha,
+            technical_facts: facts,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn parses_tpsheet_frames_margins_and_animations() {
+        let sheet = r#"{
+  "textures": [
+    {
+      "image": "sheet.png",
+      "sprites": [
+        { "filename": "hero.png", "region": { "x": 0, "y": 0, "w": 8, "h": 8 }, "margin": { "x": 1, "y": 2, "w": 2, "h": 2 } },
+        { "filename": "tile.png", "region": { "x": 8, "y": 0, "w": 4, "h": 4 } }
+      ]
+    }
+  ],
+  "animations": [ { "name": "run", "frames": ["hero.png", "tile.png"] } ]
+}"#;
+        let primary = package_file(
+            FileRole::Primary,
+            0,
+            "sheet.tpsheet",
+            "application/json",
+            sheet.as_bytes().to_vec(),
+            None,
+        );
+        let page = package_file(
+            FileRole::Texture,
+            0,
+            "sheet.png",
+            "image/png",
+            Vec::new(),
+            Some(crate::preview::media::DecodedPixels {
+                mime: "image/png".to_string(),
+                width: 16,
+                height: 8,
+                has_alpha_channel: true,
+                total_pixel_count: 128,
+                transparent_pixel_count: 0,
+                rgba: vec![0; 16 * 8 * 4],
+            }),
+        );
+        let parsed = parse_tpsheet(&primary, &[page]).expect("parse tpsheet");
+        assert_eq!(parsed.format_id, "tpsheet");
+        assert_eq!(parsed.asset_class, AssetClass::FrameSequence);
+        assert_eq!(parsed.frame_map.frames.len(), 2);
+        let hero = parsed
+            .frame_map
+            .frames
+            .iter()
+            .find(|frame| frame.key == "hero")
+            .expect("hero frame");
+        assert_eq!(hero.source_size.expect("source size").width, 10);
+        let trim = hero.trim.expect("trim");
+        assert_eq!((trim.x, trim.y, trim.width, trim.height), (1, 2, 8, 8));
+        let run = parsed
+            .sequences
+            .iter()
+            .find(|sequence| sequence.name == "run")
+            .expect("run sequence");
+        assert_eq!(run.frames, vec!["hero".to_string(), "tile".to_string()]);
+    }
 }

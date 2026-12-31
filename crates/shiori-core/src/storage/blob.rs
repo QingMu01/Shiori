@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 
 use shiori_api::{ApiError, ErrorCode, TechnicalFacts};
 
-use crate::preview::media::{DecodedImage, MAX_SOURCE_BYTES};
+use crate::preview::media::{DecodedImage, MAX_IMPORT_SOURCE_BYTES, MAX_SOURCE_BYTES};
 use crate::process::auth::sha256_hex;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -314,7 +314,7 @@ pub fn stage_source_file(
         if !staging_delay.is_zero() {
             std::thread::sleep(staging_delay);
         }
-        let decoded = crate::preview::media::inspect_png_file(&temp_path, size_bytes)?;
+        let decoded = crate::preview::media::inspect_still_image_file(&temp_path, size_bytes)?;
         Ok(StagedBlob {
             library_root: library_root.to_path_buf(),
             temp_path: temp_path.clone(),
@@ -489,14 +489,17 @@ pub fn stage_raw_source_file(
                 break;
             }
             size_bytes += read as u64;
-            if size_bytes > MAX_SOURCE_BYTES {
+            if size_bytes > MAX_IMPORT_SOURCE_BYTES {
                 return Err(ApiError::new(
                     ErrorCode::InvalidRequest,
-                    "source file exceeds 64 MiB limit",
+                    format!(
+                        "source file exceeds {} MiB limit",
+                        MAX_IMPORT_SOURCE_BYTES / (1024 * 1024)
+                    ),
                 )
                 .with_detail("reason", "file_too_large")
                 .with_detail("field", "source")
-                .with_detail("max_bytes", MAX_SOURCE_BYTES));
+                .with_detail("max_bytes", MAX_IMPORT_SOURCE_BYTES));
             }
             hasher.update(&buffer[..read]);
             temp.write_all(&buffer[..read])
@@ -536,14 +539,17 @@ pub fn stage_raw_bytes(
     source_name: String,
     mime: String,
 ) -> Result<RawStagedBlob, ApiError> {
-    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+    if bytes.len() as u64 > MAX_IMPORT_SOURCE_BYTES {
         return Err(ApiError::new(
             ErrorCode::InvalidRequest,
-            "source file exceeds 64 MiB limit",
+            format!(
+                "source file exceeds {} MiB limit",
+                MAX_IMPORT_SOURCE_BYTES / (1024 * 1024)
+            ),
         )
         .with_detail("reason", "file_too_large")
         .with_detail("field", "source")
-        .with_detail("max_bytes", MAX_SOURCE_BYTES));
+        .with_detail("max_bytes", MAX_IMPORT_SOURCE_BYTES));
     }
     let tmp_dir = library_root.join("tmp");
     ensure_private_dir(&tmp_dir)?;

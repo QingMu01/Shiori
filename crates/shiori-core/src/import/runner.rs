@@ -409,8 +409,10 @@ fn commit_item(
                         ),
                     ));
                 }
-                let pixels = if file.mime == "image/png" {
-                    if model_package && let Err(error) = texture_budget.reserve_png_bytes(&bytes) {
+                let pixels = if crate::content::is_still_image_mime(&file.mime) {
+                    if model_package
+                        && let Err(error) = texture_budget.reserve_source_bytes(bytes.len() as u64)
+                    {
                         return Err(ItemFailure::Deterministic(with_file_context(
                             error,
                             &file.source,
@@ -418,16 +420,28 @@ fn commit_item(
                             file.ordinal,
                         )));
                     }
-                    Some(
-                        crate::preview::media::decode_png_bytes(&bytes).map_err(|error| {
-                            ItemFailure::Deterministic(with_file_context(
-                                error,
-                                &file.source,
-                                file.role,
-                                file.ordinal,
-                            ))
-                        })?,
-                    )
+                    let decoded =
+                        crate::preview::media::decode_still_image_bytes(&file.mime, &bytes)
+                            .map_err(|error| {
+                                ItemFailure::Deterministic(with_file_context(
+                                    error,
+                                    &file.source,
+                                    file.role,
+                                    file.ordinal,
+                                ))
+                            })?;
+                    if model_package
+                        && let Err(error) =
+                            texture_budget.reserve_dimensions(decoded.width, decoded.height)
+                    {
+                        return Err(ItemFailure::Deterministic(with_file_context(
+                            error,
+                            &file.source,
+                            file.role,
+                            file.ordinal,
+                        )));
+                    }
+                    Some(decoded)
                 } else {
                     None
                 };

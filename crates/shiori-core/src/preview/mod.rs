@@ -1124,7 +1124,7 @@ fn load_blob_pixels(
     expected_height: u32,
 ) -> Result<DecodedPixels, ApiError> {
     let path = crate::storage::blob::blob_path(library_root, blob_sha256);
-    let pixels = crate::preview::media::decode_blob_png(&path)?;
+    let pixels = crate::preview::media::decode_blob_image(&path)?;
     if pixels.width != expected_width || pixels.height != expected_height {
         return Err(ApiError::new(
             ErrorCode::Internal,
@@ -1158,8 +1158,10 @@ pub fn version_preview_file_infos(version: &VersionRow) -> Result<Vec<PreviewFil
             ));
         };
         // Non-raster package files (descriptors, manifests, ...) are not
-        // decoded for frame previews; only PNG pages/textures participate.
-        if file_ref.mime != "image/png" && facts.mime != "image/png" {
+        // decoded for frame previews; only still-image pages/textures participate.
+        if !crate::content::is_still_image_mime(&file_ref.mime)
+            && !crate::content::is_still_image_mime(&facts.mime)
+        {
             continue;
         }
         infos.push(PreviewFileInfo {

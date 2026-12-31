@@ -59,7 +59,7 @@ pub const MAX_TEXT_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 pub const MAX_STRUCTURED_INPUT_BYTES: u64 = 4 * 1024 * 1024;
 
-pub const MAX_CONTENT_PACKAGE_FILES: usize = 128;
+pub const MAX_CONTENT_PACKAGE_FILES: usize = 256;
 
 pub const MAX_CONTENT_UNITS: usize = 50_000;
 
@@ -92,6 +92,29 @@ pub const MAX_ZIP_TEXT_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_ZIP_TEXT_ENTRIES: usize = 512;
 
 pub const MAX_PREVIEW_CHARS: usize = 4096;
+
+/// MIME types served by the raster still-image pipeline (`previews.get`).
+pub fn is_still_image_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/vnd.adobe.photoshop"
+    )
+}
+
+/// Registry format ids served by the still-image pipeline.
+pub fn is_still_image_format_id(format_id: &str) -> bool {
+    matches!(format_id, "png" | "jpeg" | "psd")
+}
+
+/// Registry format id corresponding to a still-image MIME type.
+pub fn still_image_format_id(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpeg"),
+        "image/vnd.adobe.photoshop" => Some("psd"),
+        _ => None,
+    }
+}
 
 /// One file of a version package as loaded for parsing.
 #[derive(Debug, Clone)]
@@ -302,6 +325,34 @@ mod tests {
         assert_eq!(
             asset_class_for_file_ref("image.png", None, "image/png"),
             AssetClass::StaticImage
+        );
+        assert_eq!(
+            asset_class_for_file_ref("image.jpg", None, "image/jpeg"),
+            AssetClass::StaticImage
+        );
+        assert_eq!(
+            asset_class_for_file_ref("image.psd", None, "image/vnd.adobe.photoshop"),
+            AssetClass::StaticImage
+        );
+        assert_eq!(
+            asset_class_for_file_ref("atlas/frame.tpsheet", None, "application/json"),
+            AssetClass::FrameSequence
+        );
+        assert_eq!(
+            asset_class_for_file_ref("model.pmx", None, "application/octet-stream"),
+            AssetClass::Model
+        );
+        assert_eq!(
+            mime_for_path_and_bytes("image.jpg", b"\xff\xd8\xff\xe0"),
+            "image/jpeg"
+        );
+        assert_eq!(
+            mime_for_path_and_bytes("image.psd", b"8BPS"),
+            "image/vnd.adobe.photoshop"
+        );
+        assert_eq!(
+            mime_for_path_and_bytes("sheet.tpsheet", b"{}"),
+            "application/json"
         );
     }
 }

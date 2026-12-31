@@ -181,16 +181,17 @@ fn inspect_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
     let (asset, version) =
         resolve_content_target(state, auth, &parsed.asset_id, parsed.version_id.as_deref())?;
     let (mut stored, synthesized_png) = ensure_profile(state, &asset, &version)?;
-    let mut capability = if synthesized_png && stored.profile.format_id == "png" {
-        png_capability(&stored, asset.asset_class)
-    } else {
-        profile_capability_from_stored(&stored)
-    };
+    let mut capability =
+        if synthesized_png && crate::content::is_still_image_format_id(&stored.profile.format_id) {
+            png_capability(&stored, asset.asset_class)
+        } else {
+            profile_capability_from_stored(&stored)
+        };
     let model_summary = model_summary_for_stored(&stored);
     if let Some(summary) = &model_summary {
         apply_model_capability(&mut capability, &mut stored.profile, summary);
     }
-    let units = if stored.profile.format_id == "png" {
+    let units = if crate::content::is_still_image_format_id(&stored.profile.format_id) {
         Vec::new()
     } else {
         let conn = state.db.lock();
@@ -283,7 +284,7 @@ fn units_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Result<
     let (asset, version) =
         resolve_content_target(state, auth, &parsed.asset_id, parsed.version_id.as_deref())?;
     let (stored, _) = ensure_profile(state, &asset, &version)?;
-    let units = if stored.profile.format_id == "png" {
+    let units = if crate::content::is_still_image_format_id(&stored.profile.format_id) {
         Vec::new()
     } else {
         let conn = state.db.lock();

@@ -246,13 +246,13 @@ pub(crate) fn primary_indicates_model_package(
     mime: &str,
     bytes: &[u8],
 ) -> bool {
-    if mime == "image/png" {
+    if crate::content::is_still_image_mime(mime) {
         return false;
     }
     let lower = relative_path.to_ascii_lowercase();
     let extension = lower.rsplit('.').next().unwrap_or("");
     match extension {
-        "gltf" | "glb" | "obj" | "skel" | "moc3" | "fbx" | "blend" => true,
+        "gltf" | "glb" | "obj" | "skel" | "moc3" | "fbx" | "blend" | "pmx" => true,
         "json" => {
             if bytes.len() as u64 > MAX_MODEL_TEXT_BYTES {
                 // Too large to inspect cheaply; treat as model so package
@@ -400,7 +400,7 @@ pub(crate) fn build_unit(
 
 pub(crate) fn family_for_subtype(subtype: Option<&str>) -> &'static str {
     match subtype {
-        Some("gltf") | Some("obj") | Some("fbx") | Some("blend") => "3d",
+        Some("gltf") | Some("obj") | Some("fbx") | Some("blend") | Some("pmx") => "3d",
         Some("spine") => "spine",
         Some("live2d") => "live2d",
         _ => "model",
@@ -409,7 +409,7 @@ pub(crate) fn family_for_subtype(subtype: Option<&str>) -> &'static str {
 
 pub(crate) fn family_for_format_id(format_id: &str) -> &'static str {
     match format_id {
-        "gltf_json" | "glb" | "obj" | "fbx" | "blend" => "3d",
+        "gltf_json" | "glb" | "obj" | "fbx" | "blend" | "pmx" => "3d",
         "spine_skeleton" | "spine_skel" => "spine",
         "live2d_model3" | "moc3" => "live2d",
         _ => "model",
@@ -468,7 +468,7 @@ pub(crate) fn parse_model_document(
         "obj" => obj::parse(descriptor, primary, files),
         "spine_skeleton" => spine::parse(descriptor, primary, files),
         "live2d_model3" => live2d::parse(descriptor, primary, files),
-        "spine_skel" | "moc3" | "fbx" | "blend" => {
+        "spine_skel" | "moc3" | "fbx" | "blend" | "pmx" => {
             let content = parse_binary_model_report(descriptor, primary, files);
             Ok(ModelDocument {
                 content,
@@ -567,6 +567,25 @@ fn parse_binary_model_report(
                 "sha256": primary.sha256,
             });
         }
+        "pmx" => {
+            let magic_ok = bytes.starts_with(b"PMX ");
+            let version = if magic_ok && bytes.len() >= 5 {
+                Some(f32::from_le_bytes([
+                    bytes[4],
+                    bytes.get(5).copied().unwrap_or(0),
+                    bytes.get(6).copied().unwrap_or(0),
+                    bytes.get(7).copied().unwrap_or(0),
+                ]))
+            } else {
+                None
+            };
+            header = json!({
+                "header_present": magic_ok,
+                "magic": magic_ok.then_some("PMX "),
+                "version": version,
+                "sha256": primary.sha256,
+            });
+        }
         "spine_skel" => {
             let first: Vec<String> = bytes
                 .iter()
@@ -585,9 +604,9 @@ fn parse_binary_model_report(
     let family = family_for_subtype(descriptor.subtype);
     let mut texture_files = Vec::new();
     for file in files {
-        if file.relative_path == primary.relative_path
-            || (file.mime != "image/png" && !file.bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
-        {
+        let is_still_image = crate::content::is_still_image_mime(&file.mime)
+            || crate::preview::media::still_image_mime_from_magic(&file.bytes).is_some();
+        if file.relative_path == primary.relative_path || !is_still_image {
             continue;
         }
         let dims = file
@@ -673,19 +692,22 @@ pub(crate) fn decode_texture_png<'a>(
     {
         return Ok(Cow::Borrowed(pixels));
     }
-    let is_png = file.mime == "image/png" || file.bytes.starts_with(b"\x89PNG\r\n\x1a\n");
-    if !is_png {
-        return Err(parse_error(
-            "unsupported_texture_format",
-            format!("texture `{}` is not a PNG image", file.relative_path),
-        ));
-    }
-    crate::preview::media::decode_png_bytes(&file.bytes)
+    let mime = if crate::content::is_still_image_mime(&file.mime) {
+        file.mime.as_str()
+    } else {
+        crate::preview::media::still_image_mime_from_magic(&file.bytes).ok_or_else(|| {
+            parse_error(
+                "unsupported_texture_format",
+                format!("texture `{}` is not a supported image", file.relative_path),
+            )
+        })?
+    };
+    crate::preview::media::decode_still_image_bytes(mime, &file.bytes)
         .map(Cow::Owned)
         .map_err(|_| {
             parse_error(
                 "invalid_model_texture",
-                format!("texture `{}` is not a valid PNG image", file.relative_path),
+                format!("texture `{}` is not a valid image", file.relative_path),
             )
         })
 }

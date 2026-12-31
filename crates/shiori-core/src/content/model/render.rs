@@ -1089,7 +1089,9 @@ fn load_png_map<'a>(
     let mut map = HashMap::new();
     let mut budget = TextureBudget::new();
     for file in files {
-        if file.mime != "image/png" && !file.bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let is_still_image = crate::content::is_still_image_mime(&file.mime)
+            || crate::preview::media::still_image_mime_from_magic(&file.bytes).is_some();
+        if !is_still_image {
             continue;
         }
         budget.reserve_file(file)?;
@@ -1376,7 +1378,9 @@ fn fallback_cells(
     }
     if cells.is_empty() {
         for file in files {
-            if file.mime != "image/png" {
+            if !crate::content::is_still_image_mime(&file.mime)
+                && crate::preview::media::still_image_mime_from_magic(&file.bytes).is_none()
+            {
                 continue;
             }
             if cells.len() >= MAX_MODEL_PREVIEW_FRAMES {

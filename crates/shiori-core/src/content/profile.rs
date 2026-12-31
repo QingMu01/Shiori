@@ -248,7 +248,33 @@ pub(crate) fn profile_capability_from_stored(
     }
 }
 
-fn synthesize_png_profile(version: &VersionRow, asset_class: AssetClass) -> StoredContentProfile {
+fn synthesize_still_image_profile(
+    version: &VersionRow,
+    asset_class: AssetClass,
+    mime: &str,
+) -> StoredContentProfile {
+    let format_id = crate::content::still_image_format_id(mime).unwrap_or("png");
+    let (parser_id, parser_version, limitation) = match format_id {
+        "jpeg" => (
+            "shiori-jpeg-frames",
+            "1",
+            "JPEG assets are rendered through previews.get; content units are not generated"
+                .to_string(),
+        ),
+        "psd" => (
+            "shiori-psd-frames",
+            "1",
+            "only the PSD composite image is decoded; layers are not exposed".to_string(),
+        ),
+        _ => (
+            "shiori-png-frames",
+            "1",
+            format!(
+                "PNG {} assets are rendered through previews.get; content units are not generated",
+                assets::asset_class_as_str(asset_class)
+            ),
+        ),
+    };
     let mode = version.frame_map.mode;
     let mode_name = match mode {
         FrameStructureMode::Single => "single",
@@ -259,11 +285,11 @@ fn synthesize_png_profile(version: &VersionRow, asset_class: AssetClass) -> Stor
     };
     StoredContentProfile {
         profile: ContentProfileView {
-            format_id: "png".to_string(),
+            format_id: format_id.to_string(),
             format_version: Some("1.0".to_string()),
             subtype: Some(mode_name.to_string()),
-            parser_id: "shiori-png-frames".to_string(),
-            parser_version: "1".to_string(),
+            parser_id: parser_id.to_string(),
+            parser_version: parser_version.to_string(),
             parse_state: ContentParseState::Parsed,
             preview_state: ContentPreviewState::Ready,
             statistics: json!({
@@ -277,10 +303,7 @@ fn synthesize_png_profile(version: &VersionRow, asset_class: AssetClass) -> Stor
             created_at: version.created_at.clone(),
             updated_at: version.created_at.clone(),
         },
-        limitations: vec![format!(
-            "PNG {} assets are rendered through previews.get; content units are not generated",
-            assets::asset_class_as_str(asset_class)
-        )],
+        limitations: vec![limitation],
     }
 }
 
@@ -331,11 +354,14 @@ pub(crate) fn package_files_for_version(
                 format!("failed to read content blob: {error}"),
             )
         })?;
-        if bytes.len() as u64 > crate::preview::media::MAX_SOURCE_BYTES {
+        if bytes.len() as u64 > crate::preview::media::MAX_IMPORT_SOURCE_BYTES {
             return Err(limit_error(
                 "source_bytes",
-                "source file exceeds the 64 MiB limit",
-                crate::preview::media::MAX_SOURCE_BYTES,
+                format!(
+                    "source file exceeds the {} MiB limit",
+                    crate::preview::media::MAX_IMPORT_SOURCE_BYTES / (1024 * 1024)
+                ),
+                crate::preview::media::MAX_IMPORT_SOURCE_BYTES,
             ));
         }
         let actual_sha = sha256_hex(&bytes);
@@ -355,18 +381,24 @@ pub(crate) fn package_files_for_version(
             .technical_facts
             .clone()
             .unwrap_or_else(|| neutral_facts(mime.clone(), bytes.len() as u64, actual_sha.clone()));
-        let pixels = if mime == "image/png" {
+        let pixels = if crate::content::is_still_image_mime(&mime) {
             if model_package {
-                texture_budget.reserve_png_bytes(&bytes)?;
+                texture_budget.reserve_source_bytes(bytes.len() as u64)?;
             }
-            Some(
-                crate::preview::media::decode_png_bytes(&bytes).map_err(|_| {
-                    ApiError::new(ErrorCode::InvalidRequest, "image file is not a valid PNG")
-                        .with_detail("reason", "invalid_png")
-                        .with_detail("file_role", assets::role_as_str(file_ref.role))
-                        .with_detail("file_ordinal", file_ref.ordinal)
-                })?,
-            )
+            let decoded =
+                crate::preview::media::decode_still_image_bytes(&mime, &bytes).map_err(|_| {
+                    ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        "image file is not a valid still image",
+                    )
+                    .with_detail("reason", "invalid_image")
+                    .with_detail("file_role", assets::role_as_str(file_ref.role))
+                    .with_detail("file_ordinal", file_ref.ordinal)
+                })?;
+            if model_package {
+                texture_budget.reserve_dimensions(decoded.width, decoded.height)?;
+            }
+            Some(decoded)
         } else {
             None
         };
@@ -555,8 +587,11 @@ pub(crate) fn ensure_profile(
         .iter()
         .find(|file_ref| file_ref.role == FileRole::Primary)
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
-    if primary_ref.mime == "image/png" {
-        return Ok((synthesize_png_profile(version, asset.asset_class), true));
+    if crate::content::is_still_image_mime(&primary_ref.mime) {
+        return Ok((
+            synthesize_still_image_profile(version, asset.asset_class, &primary_ref.mime),
+            true,
+        ));
     }
     // Derived content is cleared by backup restore; re-derive it lazily from
     // the authoritative immutable version package outside any database lock.

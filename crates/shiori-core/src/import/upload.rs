@@ -867,7 +867,10 @@ fn put_inner(
         if new_size > MAX_UPLOAD_FILE_BYTES {
             return Err(ApiError::new(
                 ErrorCode::InvalidRequest,
-                "upload file exceeds 64 MiB limit",
+                format!(
+                    "upload file exceeds {} MiB limit",
+                    MAX_UPLOAD_FILE_BYTES / (1024 * 1024)
+                ),
             )
             .with_detail("reason", "upload_file_too_large")
             .with_detail("field", "path")

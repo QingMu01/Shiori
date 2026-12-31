@@ -97,9 +97,9 @@ pub const DEFAULT_UPLOAD_SESSION_TTL_SECONDS: u64 = 60 * 60;
 pub const MIN_UPLOAD_SESSION_TTL_SECONDS: u64 = 60;
 pub const MAX_UPLOAD_SESSION_TTL_SECONDS: u64 = 24 * 60 * 60;
 pub const MAX_UPLOAD_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
-pub const MAX_UPLOAD_FILE_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_UPLOAD_FILES_PER_SESSION: usize = 100;
-pub const MAX_UPLOAD_SESSION_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_UPLOAD_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_UPLOAD_FILES_PER_SESSION: usize = 256;
+pub const MAX_UPLOAD_SESSION_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Preview layout limits shared by `previews.get` and draft preview options.
 pub const MIN_PREVIEW_COLUMNS: u32 = 1;

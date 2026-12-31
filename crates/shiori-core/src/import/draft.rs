@@ -206,7 +206,7 @@ pub(super) fn draft_file_refs(files: &[DraftFileData]) -> Vec<FileRefView> {
             role: file.role,
             ordinal: file.ordinal,
             name: file.name.clone(),
-            mime: "image/png".to_string(),
+            mime: file.technical_facts.mime.clone(),
             blob_sha256: file.decoded.sha256.clone(),
             size_bytes: file.decoded.size_bytes,
             relative_path: None,

@@ -15,8 +15,11 @@ use shiori_api::{ApiError, ErrorCode, TechnicalFacts};
 
 use crate::process::auth::sha256_hex;
 
-/// Source file size limit from contract §2.1.
+/// Source still-image file size limit from contract §2.1.
 pub const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+/// Non-raster import/package source limit (timed media packages, large model
+/// archives) while still-image decoding keeps the tighter `MAX_SOURCE_BYTES`.
+pub const MAX_IMPORT_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
 /// Single image dimension limit from contract §2.1.
 pub const MAX_SOURCE_DIMENSION: u32 = 8192;
 /// Total decoded pixel limit from contract §2.1 (8192 × 8192 RGBA8).
@@ -31,6 +34,7 @@ const MAX_PREVIEW_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
+    pub mime: String,
     pub width: u32,
     pub height: u32,
     pub has_alpha_channel: bool,
@@ -41,7 +45,7 @@ pub struct DecodedImage {
 impl DecodedImage {
     pub fn technical_facts(&self, sha256: String, size_bytes: u64) -> TechnicalFacts {
         TechnicalFacts {
-            mime: "image/png".to_string(),
+            mime: self.mime.clone(),
             size_bytes,
             sha256,
             source_width: self.width,
@@ -58,6 +62,7 @@ impl DecodedImage {
 /// digests. `rgba` is row-major, 4 bytes per pixel.
 #[derive(Debug, Clone)]
 pub struct DecodedPixels {
+    pub mime: String,
     pub width: u32,
     pub height: u32,
     pub has_alpha_channel: bool,
@@ -69,6 +74,7 @@ pub struct DecodedPixels {
 impl DecodedPixels {
     pub fn image(&self) -> DecodedImage {
         DecodedImage {
+            mime: self.mime.clone(),
             width: self.width,
             height: self.height,
             has_alpha_channel: self.has_alpha_channel,
@@ -78,7 +84,7 @@ impl DecodedPixels {
     }
 }
 
-/// A source file read into memory, hashed and decoded as PNG.
+/// A source file read into memory, hashed and decoded as a still image.
 #[derive(Debug, Clone)]
 pub struct DecodedSource {
     pub sha256: String,
@@ -143,8 +149,94 @@ pub fn decode_png_bytes_cached(sha256: &str, bytes: &[u8]) -> Result<Arc<Decoded
     Ok(decoded)
 }
 
-/// Reads a source file once (bounded by the 64 MiB limit), hashes its bytes
-/// and decodes it to RGBA8. Runs outside database locks.
+/// Decodes a still image by content hash with a bounded LRU. PNG, JPEG and
+/// PSD share the RGBA8 pipeline so previews and frame maps stay identical.
+pub fn decode_still_image_bytes_cached(
+    sha256: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<Arc<DecodedPixels>, ApiError> {
+    if !sha256.is_empty() {
+        let mut cache = decode_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(position) = cache.iter().position(|entry| entry.sha256 == sha256) {
+            let entry = cache.remove(position).expect("cache position exists");
+            let pixels = entry.pixels.clone();
+            cache.push_back(entry);
+            return Ok(pixels);
+        }
+    }
+    let decoded = Arc::new(decode_still_image_bytes(mime, bytes)?);
+    let entry_bytes = decoded.rgba.len();
+    if !sha256.is_empty() && entry_bytes > 0 && entry_bytes <= DECODE_CACHE_MAX_BYTES {
+        let mut cache = decode_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut total: usize = cache.iter().map(|entry| entry.bytes).sum();
+        while total + entry_bytes > DECODE_CACHE_MAX_BYTES {
+            let Some(evicted) = cache.pop_front() else {
+                break;
+            };
+            total = total.saturating_sub(evicted.bytes);
+        }
+        cache.push_back(CachedDecode {
+            sha256: sha256.to_string(),
+            pixels: decoded.clone(),
+            bytes: entry_bytes,
+        });
+    }
+    Ok(decoded)
+}
+
+/// Decodes a still image (PNG, JPEG or PSD) to straight-alpha RGBA8.
+pub fn decode_still_image_bytes(mime: &str, bytes: &[u8]) -> Result<DecodedPixels, ApiError> {
+    match mime {
+        "image/png" => decode_png_bytes(bytes),
+        "image/jpeg" => decode_jpeg_bytes(bytes),
+        "image/vnd.adobe.photoshop" => decode_psd_bytes(bytes),
+        _ => Err(ApiError::new(
+            ErrorCode::UnsupportedType,
+            "only PNG, JPEG and PSD images are supported",
+        )
+        .with_detail("reason", "unsupported_mime")
+        .with_detail("mime", mime)),
+    }
+}
+
+/// Detects the still-image format from magic bytes.
+pub fn still_image_mime_from_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"8BPS") {
+        Some("image/vnd.adobe.photoshop")
+    } else {
+        None
+    }
+}
+
+/// Decodes a still-image blob from disk without trusting its extension.
+pub fn decode_blob_image(path: &Path) -> Result<DecodedPixels, ApiError> {
+    let size_bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    if size_bytes > MAX_SOURCE_BYTES {
+        return Err(still_image_too_large_error());
+    }
+    let bytes =
+        std::fs::read(path).map_err(|_| ApiError::new(ErrorCode::Internal, "blob missing"))?;
+    let Some(mime) = still_image_mime_from_magic(&bytes) else {
+        return Err(ApiError::new(
+            ErrorCode::UnsupportedType,
+            "blob is not a supported still image",
+        )
+        .with_detail("reason", "unsupported_mime"));
+    };
+    decode_still_image_bytes(mime, &bytes)
+}
+
+/// Reads a source file once (bounded by the still-image limit), hashes its
+/// bytes and decodes it to RGBA8. Runs outside database locks.
 pub fn read_and_decode_source(path: &Path) -> Result<DecodedSource, ApiError> {
     let mut file =
         File::open(path).map_err(|_| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
@@ -159,15 +251,29 @@ pub fn read_and_decode_source(path: &Path) -> Result<DecodedSource, ApiError> {
         if read == 0 {
             break;
         }
-        if bytes.len() as u64 + read as u64 > MAX_SOURCE_BYTES {
-            return Err(file_too_large_error());
+        if bytes.len() as u64 + read as u64 > MAX_IMPORT_SOURCE_BYTES {
+            return Err(import_too_large_error());
         }
         hasher.update(&buffer[..read]);
         bytes.extend_from_slice(&buffer[..read]);
     }
     let size_bytes = bytes.len() as u64;
     let sha256 = hex::encode(hasher.finalize());
-    let pixels = decode_png_bytes_cached(&sha256, &bytes)?;
+    let mime = crate::content::mime_for_path_and_bytes(&path.to_string_lossy(), &bytes);
+    let pixels =
+        if mime == "image/png" || mime == "image/jpeg" || mime == "image/vnd.adobe.photoshop" {
+            decode_still_image_bytes_cached(&sha256, &mime, &bytes)?
+        } else {
+            let Some(detected) = still_image_mime_from_magic(&bytes) else {
+                return Err(ApiError::new(
+                    ErrorCode::UnsupportedType,
+                    "only PNG, JPEG and PSD images are supported",
+                )
+                .with_detail("reason", "unsupported_mime")
+                .with_detail("mime", mime));
+            };
+            decode_still_image_bytes_cached(&sha256, detected, &bytes)?
+        };
     Ok(DecodedSource {
         sha256,
         size_bytes,
@@ -175,7 +281,7 @@ pub fn read_and_decode_source(path: &Path) -> Result<DecodedSource, ApiError> {
     })
 }
 
-fn file_too_large_error() -> ApiError {
+fn still_image_too_large_error() -> ApiError {
     ApiError::new(
         ErrorCode::InvalidRequest,
         "source file exceeds 64 MiB limit",
@@ -183,6 +289,23 @@ fn file_too_large_error() -> ApiError {
     .with_detail("reason", "file_too_large")
     .with_detail("field", "source")
     .with_detail("max_bytes", MAX_SOURCE_BYTES)
+}
+
+fn file_too_large_error() -> ApiError {
+    still_image_too_large_error()
+}
+
+fn import_too_large_error() -> ApiError {
+    ApiError::new(
+        ErrorCode::InvalidRequest,
+        format!(
+            "source file exceeds {} MiB limit",
+            MAX_IMPORT_SOURCE_BYTES / (1024 * 1024)
+        ),
+    )
+    .with_detail("reason", "file_too_large")
+    .with_detail("field", "source")
+    .with_detail("max_bytes", MAX_IMPORT_SOURCE_BYTES)
 }
 
 /// Decodes an already-validated PNG blob from disk to RGBA8 pixels. The blob
@@ -357,6 +480,149 @@ fn decode_png_reader_bounded<R: Read + Seek>(
         }
     }
     Ok(DecodedPixels {
+        mime: "image/png".to_string(),
+        width,
+        height,
+        has_alpha_channel,
+        total_pixel_count: total_pixels,
+        transparent_pixel_count,
+        rgba,
+    })
+}
+
+fn validate_image_dimensions(width: u32, height: u32) -> Result<u64, ApiError> {
+    if width == 0 || height == 0 {
+        return Err(
+            ApiError::new(ErrorCode::InvalidRequest, "source image has zero dimension")
+                .with_detail("reason", "invalid_image")
+                .with_detail("field", "source"),
+        );
+    }
+    if width > MAX_SOURCE_DIMENSION || height > MAX_SOURCE_DIMENSION {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "source image exceeds maximum dimension of 8192 pixels",
+        )
+        .with_detail("reason", "dimension_limit_exceeded")
+        .with_detail("field", "source")
+        .with_detail("max_dimension", MAX_SOURCE_DIMENSION)
+        .with_detail("source_width", width)
+        .with_detail("source_height", height));
+    }
+    let total_pixels = width as u64 * height as u64;
+    if total_pixels > MAX_SOURCE_PIXELS {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            format!("source image exceeds maximum pixel count of {MAX_SOURCE_PIXELS}"),
+        )
+        .with_detail("reason", "pixel_limit_exceeded")
+        .with_detail("field", "source")
+        .with_detail("max_pixels", MAX_SOURCE_PIXELS)
+        .with_detail("source_width", width)
+        .with_detail("source_height", height));
+    }
+    Ok(total_pixels)
+}
+
+fn decode_jpeg_bytes(bytes: &[u8]) -> Result<DecodedPixels, ApiError> {
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(still_image_too_large_error());
+    }
+    use image::ImageDecoder as _;
+    let decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes)).map_err(|error| {
+        ApiError::new(
+            ErrorCode::InvalidRequest,
+            "source is not a valid JPEG image",
+        )
+        .with_detail("reason", "invalid_jpeg")
+        .with_detail("field", "source")
+        .with_detail("detail", error.to_string())
+    })?;
+    let (width, height) = decoder.dimensions();
+    let total_pixels = validate_image_dimensions(width, height)?;
+    let image = image::DynamicImage::from_decoder(decoder).map_err(|error| {
+        ApiError::new(
+            ErrorCode::InvalidRequest,
+            "source is not a valid JPEG image",
+        )
+        .with_detail("reason", "invalid_jpeg")
+        .with_detail("field", "source")
+        .with_detail("detail", error.to_string())
+    })?;
+    let rgba = image.to_rgba8().into_raw();
+    if rgba.len() as u64 != total_pixels * 4 {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            "source is not a valid JPEG image",
+        )
+        .with_detail("reason", "invalid_jpeg")
+        .with_detail("field", "source"));
+    }
+    let transparent_pixel_count = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[3] < 255)
+        .count() as u64;
+    Ok(DecodedPixels {
+        mime: "image/jpeg".to_string(),
+        width,
+        height,
+        has_alpha_channel: false,
+        total_pixel_count: total_pixels,
+        transparent_pixel_count,
+        rgba,
+    })
+}
+
+fn decode_psd_bytes(bytes: &[u8]) -> Result<DecodedPixels, ApiError> {
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(still_image_too_large_error());
+    }
+    if bytes.len() < 26 || !bytes.starts_with(b"8BPS") {
+        return Err(
+            ApiError::new(ErrorCode::InvalidRequest, "source is not a valid PSD image")
+                .with_detail("reason", "invalid_psd")
+                .with_detail("field", "source"),
+        );
+    }
+    let channels = u16::from_be_bytes([bytes[12], bytes[13]]);
+    let height = u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    let width = u32::from_be_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    let total_pixels = validate_image_dimensions(width, height)?;
+    let document = psd::Psd::from_bytes(bytes).map_err(|error| {
+        ApiError::new(ErrorCode::InvalidRequest, "source is not a valid PSD image")
+            .with_detail("reason", "invalid_psd")
+            .with_detail("field", "source")
+            .with_detail("detail", error.to_string())
+    })?;
+    if document.width() != width || document.height() != height {
+        return Err(
+            ApiError::new(ErrorCode::InvalidRequest, "source is not a valid PSD image")
+                .with_detail("reason", "invalid_psd")
+                .with_detail("field", "source"),
+        );
+    }
+    let rgba = document.rgba();
+    if rgba.len() as u64 != total_pixels * 4 {
+        return Err(
+            ApiError::new(ErrorCode::InvalidRequest, "source is not a valid PSD image")
+                .with_detail("reason", "invalid_psd")
+                .with_detail("field", "source"),
+        );
+    }
+    let has_alpha_channel = channels >= 4;
+    let transparent_pixel_count = if has_alpha_channel {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[3] < 255)
+            .count() as u64
+    } else {
+        0
+    };
+    Ok(DecodedPixels {
+        mime: "image/vnd.adobe.photoshop".to_string(),
         width,
         height,
         has_alpha_channel,
@@ -410,17 +676,55 @@ fn to_rgba8(
     Ok(rgba)
 }
 
+/// Validates and decodes a still image file from disk, enforcing all source
+/// limits before allocating the pixel buffer.
+pub fn inspect_still_image_file(path: &Path, size_bytes: u64) -> Result<DecodedImage, ApiError> {
+    if size_bytes > MAX_SOURCE_BYTES {
+        return Err(still_image_too_large_error());
+    }
+    let mut magic = [0u8; 12];
+    let mut file = File::open(path).map_err(|error| {
+        crate::process::log::error(
+            "source_open_failed",
+            &[("detail", serde_json::Value::String(error.to_string()))],
+        );
+        ApiError::new(ErrorCode::Internal, "failed to read source file")
+    })?;
+    let read = file.read(&mut magic).unwrap_or(0);
+    if still_image_mime_from_magic(&magic[..read]) == Some("image/png") {
+        let file = File::open(path).map_err(|error| {
+            crate::process::log::error(
+                "source_open_failed",
+                &[("detail", serde_json::Value::String(error.to_string()))],
+            );
+            ApiError::new(ErrorCode::Internal, "failed to read source file")
+        })?;
+        let mut reader = BufReader::new(file);
+        return inspect_png_reader(&mut reader, size_bytes);
+    }
+    let bytes = std::fs::read(path).map_err(|error| {
+        crate::process::log::error(
+            "source_open_failed",
+            &[("detail", serde_json::Value::String(error.to_string()))],
+        );
+        ApiError::new(ErrorCode::Internal, "failed to read source file")
+    })?;
+    let Some(mime) = still_image_mime_from_magic(&bytes) else {
+        return Err(ApiError::new(
+            ErrorCode::UnsupportedType,
+            "only PNG, JPEG and PSD images are supported",
+        )
+        .with_detail("reason", "unsupported_mime")
+        .with_detail("mime", "unknown"));
+    };
+    Ok(decode_still_image_bytes(mime, &bytes)?.image())
+}
+
 /// Validates and decodes a PNG file from disk, enforcing all source limits
 /// before allocating the pixel buffer.
 pub fn inspect_png_file(path: &Path, size_bytes: u64) -> Result<DecodedImage, ApiError> {
     if size_bytes > MAX_SOURCE_BYTES {
-        return Err(ApiError::new(
-            ErrorCode::InvalidRequest,
-            "source file exceeds 64 MiB limit",
-        )
-        .with_detail("reason", "file_too_large")
-        .with_detail("field", "source")
-        .with_detail("max_bytes", MAX_SOURCE_BYTES));
+        return Err(still_image_too_large_error());
     }
     let file = File::open(path).map_err(|error| {
         crate::process::log::error(
@@ -530,6 +834,7 @@ fn inspect_png_reader<R: Read + Seek>(
         total_pixels,
     )?;
     Ok(DecodedImage {
+        mime: "image/png".to_string(),
         width,
         height,
         has_alpha_channel,
@@ -647,7 +952,7 @@ pub fn sha256_hex_of(data: &[u8]) -> String {
     sha256_hex(data)
 }
 
-/// Reads a source file once bounded by the 64 MiB limit without decoding it.
+/// Reads a source file once bounded by the import source limit without decoding it.
 pub fn read_source_bytes(path: &Path) -> Result<(Vec<u8>, String, u64), ApiError> {
     let mut file =
         File::open(path).map_err(|_| ApiError::new(ErrorCode::NotFound, "resource not found"))?;
@@ -662,8 +967,8 @@ pub fn read_source_bytes(path: &Path) -> Result<(Vec<u8>, String, u64), ApiError
         if read == 0 {
             break;
         }
-        if bytes.len() as u64 + read as u64 > MAX_SOURCE_BYTES {
-            return Err(file_too_large_error());
+        if bytes.len() as u64 + read as u64 > MAX_IMPORT_SOURCE_BYTES {
+            return Err(import_too_large_error());
         }
         hasher.update(&buffer[..read]);
         bytes.extend_from_slice(&buffer[..read]);
@@ -707,6 +1012,45 @@ mod tests {
             error.details.get("source_height").and_then(Value::as_u64),
             Some(1)
         );
+    }
+
+    #[test]
+    fn decodes_jpeg_and_psd_still_images_with_real_mime() {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+            .encode(
+                &[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0],
+                2,
+                2,
+                image::ExtendedColorType::Rgb8,
+            )
+            .expect("encode jpeg");
+        let decoded = decode_still_image_bytes("image/jpeg", &jpeg).expect("decode jpeg");
+        assert_eq!(decoded.mime, "image/jpeg");
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert!(!decoded.has_alpha_channel);
+        assert_eq!(decoded.rgba.len(), 2 * 2 * 4);
+
+        let mut psd = Vec::new();
+        psd.extend_from_slice(b"8BPS");
+        psd.extend_from_slice(&[0, 1]);
+        psd.extend_from_slice(&[0u8; 6]);
+        psd.extend_from_slice(&4u16.to_be_bytes());
+        psd.extend_from_slice(&1u32.to_be_bytes());
+        psd.extend_from_slice(&1u32.to_be_bytes());
+        psd.extend_from_slice(&8u16.to_be_bytes());
+        psd.extend_from_slice(&3u16.to_be_bytes());
+        psd.extend_from_slice(&0u32.to_be_bytes());
+        psd.extend_from_slice(&0u32.to_be_bytes());
+        psd.extend_from_slice(&0u32.to_be_bytes());
+        psd.extend_from_slice(&0u16.to_be_bytes());
+        psd.extend_from_slice(&[10, 20, 30, 128]);
+        let decoded = decode_still_image_bytes("image/vnd.adobe.photoshop", &psd)
+            .expect("decode minimal psd");
+        assert_eq!(decoded.mime, "image/vnd.adobe.photoshop");
+        assert_eq!((decoded.width, decoded.height), (1, 1));
+        assert!(decoded.has_alpha_channel);
+        assert_eq!(decoded.transparent_pixel_count, 1);
     }
 
     #[test]

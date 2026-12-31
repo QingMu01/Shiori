@@ -63,11 +63,12 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
     let (asset, version) =
         resolve_content_target(state, auth, &parsed.asset_id, parsed.version_id.as_deref())?;
     let (stored, synthesized_png) = ensure_profile(state, &asset, &version)?;
-    let capability = if synthesized_png && stored.profile.format_id == "png" {
-        png_capability(&stored, asset.asset_class)
-    } else {
-        profile_capability_from_stored(&stored)
-    };
+    let capability =
+        if synthesized_png && crate::content::is_still_image_format_id(&stored.profile.format_id) {
+            png_capability(&stored, asset.asset_class)
+        } else {
+            profile_capability_from_stored(&stored)
+        };
     let profile = &stored.profile;
     let format_id = profile.format_id.clone();
     let subtype = profile.subtype.clone();
@@ -206,11 +207,12 @@ fn preview_inner(state: &CoreState, auth: &AuthContext, values: &Value) -> Resul
         .with_detail("field", "selector")
         .with_detail("reason", "selector_not_supported"));
     }
-    let frame_format = format_id == "png"
+    let frame_format = matches!(format_id.as_str(), "png" | "jpeg" | "psd")
         || matches!(
             format_id.as_str(),
             "aseprite_json"
                 | "texture_packer_json"
+                | "tpsheet"
                 | "libgdx_atlas"
                 | "spine_atlas"
                 | "godot_tres"

@@ -117,7 +117,7 @@ fn process_plan_item(
             Err(error) => return Ok(fail(error)),
         };
     let primary_mime = crate::content::mime_for_path_and_bytes(&item.source, &primary_bytes);
-    if primary_mime != "image/png" {
+    if !crate::content::is_still_image_mime(&primary_mime) {
         return Ok(process_non_png_plan_item(
             state,
             draft_id,
@@ -135,8 +135,11 @@ fn process_plan_item(
             placement,
         ));
     }
-    let pixels = match crate::preview::media::decode_png_bytes_cached(&primary_sha, &primary_bytes)
-    {
+    let pixels = match crate::preview::media::decode_still_image_bytes_cached(
+        &primary_sha,
+        &primary_mime,
+        &primary_bytes,
+    ) {
         Ok(pixels) => pixels,
         Err(error) => return Ok(fail(error)),
     };
@@ -257,7 +260,7 @@ fn process_plan_item(
             name: file.name.clone(),
             sha256: file.decoded.sha256.clone(),
             size_bytes: file.decoded.size_bytes,
-            mime: "image/png".to_string(),
+            mime: file.decoded.pixels.mime.clone(),
             technical_facts: file.technical_facts.clone(),
         })
         .collect();
@@ -268,7 +271,7 @@ fn process_plan_item(
         asset_class: normalized.asset_class,
         source_sha256: files[0].decoded.sha256.clone(),
         size_bytes: files[0].decoded.size_bytes,
-        mime: "image/png".to_string(),
+        mime: primary_mime.clone(),
         technical_facts: primary_facts.clone(),
         extra_files,
         content: None,
@@ -439,8 +442,10 @@ fn process_non_png_plan_item(
             return fail(error);
         }
         let mime = crate::content::mime_for_path_and_bytes(&spec.source, &bytes);
-        let pixels = if mime == "image/png" {
-            if model_package && let Err(error) = texture_budget.reserve_png_bytes(&bytes) {
+        let pixels = if crate::content::is_still_image_mime(&mime) {
+            if model_package
+                && let Err(error) = texture_budget.reserve_source_bytes(bytes.len() as u64)
+            {
                 return fail(with_file_context(
                     error,
                     &spec.source,
@@ -448,8 +453,21 @@ fn process_non_png_plan_item(
                     spec.ordinal,
                 ));
             }
-            match crate::preview::media::decode_png_bytes(&bytes) {
-                Ok(pixels) => Some(pixels),
+            match crate::preview::media::decode_still_image_bytes(&mime, &bytes) {
+                Ok(pixels) => {
+                    if model_package
+                        && let Err(error) =
+                            texture_budget.reserve_dimensions(pixels.width, pixels.height)
+                    {
+                        return fail(with_file_context(
+                            error,
+                            &spec.source,
+                            spec.role,
+                            spec.ordinal,
+                        ));
+                    }
+                    Some(pixels)
+                }
                 Err(error) => {
                     return fail(with_file_context(
                         error,

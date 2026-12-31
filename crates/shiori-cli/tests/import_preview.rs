@@ -360,3 +360,159 @@ fn cli_import_plan_preview_commit_job_e2e() {
 
     stop_core(&runtime);
 }
+
+fn minimal_psd_1x1() -> Vec<u8> {
+    let mut psd = Vec::new();
+    psd.extend_from_slice(b"8BPS");
+    psd.extend_from_slice(&[0, 1]);
+    psd.extend_from_slice(&[0u8; 6]);
+    psd.extend_from_slice(&4u16.to_be_bytes());
+    psd.extend_from_slice(&1u32.to_be_bytes());
+    psd.extend_from_slice(&1u32.to_be_bytes());
+    psd.extend_from_slice(&8u16.to_be_bytes());
+    psd.extend_from_slice(&3u16.to_be_bytes());
+    psd.extend_from_slice(&0u32.to_be_bytes());
+    psd.extend_from_slice(&0u32.to_be_bytes());
+    psd.extend_from_slice(&0u32.to_be_bytes());
+    psd.extend_from_slice(&0u16.to_be_bytes());
+    psd.extend_from_slice(&[10, 20, 30, 200]);
+    psd
+}
+
+fn wait_import_job(runtime: &Path, job_id: &str) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let job = parse_json(&run_shiori(
+            runtime,
+            &["job", "get", "--job-id", job_id, "--json"],
+        ));
+        if matches!(
+            job["status"].as_str(),
+            Some("succeeded" | "partial" | "failed" | "cancelled")
+        ) {
+            return job;
+        }
+        assert!(Instant::now() < deadline, "job did not finish: {job}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn cli_import_psd_tpsheet_and_live2d_package_e2e() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let runtime = tmp.path().join("runtime");
+    let samples = tmp.path().join("samples");
+    let psd_dir = samples.join("psd");
+    let atlas_dir = samples.join("atlas");
+    let live_dir = samples.join("live2d");
+    let live_tex = live_dir.join("textures");
+    let live_exp = live_dir.join("expressions");
+    for dir in [&psd_dir, &atlas_dir, &live_tex, &live_exp] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(psd_dir.join("hero.psd"), minimal_psd_1x1()).unwrap();
+    fs::write(
+        atlas_dir.join("sheet.tpsheet"),
+        r#"{"textures":[{"image":"sheet.png","sprites":[{"filename":"hero.png","region":{"x":0,"y":0,"w":8,"h":8}}]}],"animations":[{"name":"run","frames":["hero.png"]}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        atlas_dir.join("sheet.png"),
+        make_png(16, 8, &vec![200u8; 16 * 8 * 4]),
+    )
+    .unwrap();
+    fs::write(
+        live_dir.join("model.model3.json"),
+        r#"{"Version":3,"Name":"hero","FileReferences":{"Moc":"model.moc3","Textures":["textures/tex.png"],"Expressions":[{"Name":"happy","File":"expressions/happy.exp3.json"}]}}"#,
+    )
+    .unwrap();
+    let mut moc3 = vec![0u8; 64];
+    moc3[0..4].copy_from_slice(b"MOC3");
+    moc3[4] = 4;
+    fs::write(live_dir.join("model.moc3"), moc3).unwrap();
+    fs::write(
+        live_tex.join("tex.png"),
+        make_png(16, 16, &vec![100u8; 16 * 16 * 4]),
+    )
+    .unwrap();
+    fs::write(live_exp.join("happy.exp3.json"), b"{}").unwrap();
+
+    let manifest_path = tmp.path().join("manifest.json");
+    let manifest = json!({
+        "items": [
+            {
+                "source": "psd/hero.psd",
+                "metadata": {"title": "PSD 封面"},
+                "frame_structure": {"mode": "single"}
+            },
+            {
+                "source": "atlas/sheet.tpsheet",
+                "files": [{"role": "texture", "source": "atlas/sheet.png"}]
+            },
+            {
+                "source": "live2d/model.model3.json",
+                "files": [
+                    {"role": "model", "source": "live2d/model.moc3"},
+                    {"role": "texture", "source": "live2d/textures/tex.png"},
+                    {"role": "expression", "source": "live2d/expressions/happy.exp3.json"}
+                ]
+            }
+        ]
+    });
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let started = parse_json(&run_shiori(
+        &runtime,
+        &[
+            "core",
+            "start",
+            "--library",
+            tmp.path().join("library").to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(started["started"], json!(true));
+    let added = parse_json(&run_shiori(
+        &runtime,
+        &["import-root", "add", samples.to_str().unwrap(), "--json"],
+    ));
+    let root_id = added["root"]["root_id"].as_str().unwrap().to_string();
+    let plan = parse_json(&run_shiori(
+        &runtime,
+        &[
+            "import",
+            "plan",
+            "--root-id",
+            &root_id,
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(plan["status"], json!("succeeded"), "plan: {plan}");
+    let draft_id = plan["draft_id"].as_str().unwrap().to_string();
+    let commit = parse_json(&run_shiori(
+        &runtime,
+        &["import", "commit", "--draft-id", &draft_id, "--json"],
+    ));
+    let job = wait_import_job(&runtime, commit["job_id"].as_str().unwrap());
+    assert_eq!(job["status"], json!("succeeded"), "job: {job}");
+    let items = job["result"]["import_commit"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+
+    let expected = [
+        ("static_image", "psd"),
+        ("frame_sequence", "tpsheet"),
+        ("model", "live2d_model3"),
+    ];
+    for (item, (class, format)) in items.iter().zip(expected) {
+        let asset_id = item["asset_id"].as_str().unwrap();
+        let inspected = parse_json(&run_shiori(
+            &runtime,
+            &["content", "inspect", "--asset-id", asset_id, "--json"],
+        ));
+        assert_eq!(inspected["capability"]["asset_class"], json!(class));
+        assert_eq!(inspected["profile"]["format_id"], json!(format));
+    }
+    stop_core(&runtime);
+}

@@ -415,6 +415,7 @@ fn process_export_item_inner(
                 outputs.push(crate::export::manifest::source_output_entry(
                     next_output_index,
                     path,
+                    file_ref.mime.clone(),
                     size_bytes,
                     sha256,
                     ExportOutputSourceFile {

@@ -30,12 +30,12 @@ pub(crate) fn search_format_identity_from_profile(
             stored.profile.subtype.clone(),
         );
     }
-    let primary_png = version
+    let primary_still_image = version
         .file_refs
         .iter()
         .find(|file_ref| file_ref.role == FileRole::Primary)
-        .is_some_and(|file_ref| file_ref.mime == "image/png");
-    if primary_png {
+        .and_then(|file_ref| crate::content::still_image_format_id(&file_ref.mime));
+    if let Some(format_id) = primary_still_image {
         let subtype = match version.frame_map.mode {
             FrameStructureMode::Single => "single",
             FrameStructureMode::Grid => "grid",
@@ -43,7 +43,7 @@ pub(crate) fn search_format_identity_from_profile(
             FrameStructureMode::Files => "files",
             FrameStructureMode::None => "none",
         };
-        return (Some("png".to_string()), Some(subtype.to_string()));
+        return (Some(format_id.to_string()), Some(subtype.to_string()));
     }
     (None, None)
 }
@@ -263,7 +263,7 @@ fn missing_content_versions(conn: &Connection) -> Result<Vec<(String, String)>, 
                  SELECT 1 FROM version_file_refs f
                  WHERE f.version_id = a.current_version_id
                    AND f.role = 'primary'
-                   AND f.mime = 'image/png'
+                   AND f.mime IN ('image/png', 'image/jpeg', 'image/vnd.adobe.photoshop')
                )
              ORDER BY a.asset_id ASC",
         ),
@@ -298,12 +298,12 @@ pub(crate) fn repair_missing_content(state: &CoreState) -> Result<u64, ApiError>
         let Some((asset, version)) = loaded else {
             continue;
         };
-        let primary_is_png = version
+        let primary_is_still_image = version
             .file_refs
             .iter()
             .find(|file_ref| file_ref.role == FileRole::Primary)
-            .is_some_and(|file_ref| file_ref.mime == "image/png");
-        if primary_is_png {
+            .is_some_and(|file_ref| crate::content::is_still_image_mime(&file_ref.mime));
+        if primary_is_still_image {
             continue;
         }
         let files = package_files_for_version(state, &version)?;

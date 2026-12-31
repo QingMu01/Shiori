@@ -634,8 +634,8 @@ pub fn source_output_path(item_index: u32, file_ref_index: u32) -> String {
     format!("items/{item_index:04}/source/file-{file_ref_index:04}.png")
 }
 
-/// True when the version is a non-PNG package or carries multiple files with
-/// non-image roles; package exports copy files preserving relative paths.
+/// True when the version carries any non-PNG file; package exports copy
+/// files preserving relative paths, filenames and actual MIME types.
 pub fn is_package_version(version: &VersionRow) -> bool {
     version
         .file_refs
@@ -692,6 +692,7 @@ pub fn frame_processor(params: Value) -> ExportManifestProcessor {
 pub fn source_output_entry(
     index: u32,
     path: String,
+    mime: String,
     size_bytes: u64,
     sha256: String,
     source_file: ExportOutputSourceFile,
@@ -699,7 +700,7 @@ pub fn source_output_entry(
     ExportManifestOutput {
         index,
         path,
-        mime: "image/png".to_string(),
+        mime,
         size_bytes,
         sha256,
         source_file: Some(source_file),
