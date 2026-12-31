@@ -12,7 +12,7 @@ import {
 } from "../../core/shell/desktop.ts";
 import { shortId } from "../../core/format.ts";
 import { defaultFrameStructureForm, formFromSpec } from "../../core/assets/frameStructure.ts";
-import { batchItemOffset, flattenUploadBatches } from "../../core/import/importSources.ts";
+import { groupUploadAssets } from "../../core/import/importSources.ts";
 import { buildPreviewOptions } from "../../core/import/import.ts";
 import { getActiveLibraryId, makeError, newIdempotencyKey, normalizeError } from "../../core/transport.ts";
 import { resolveImportTargetLibrary, uploadProgressMatchesLibrary } from "../../core/workspace.ts";
@@ -34,6 +34,7 @@ import type {
 import {
   buildWizardManifestItem,
   createWizardItem,
+  itemUsesFrameStructure,
   DEFAULT_PREVIEW_COLUMNS,
   DETECT_CONCURRENCY,
   isTerminalJobStatus,
@@ -198,8 +199,8 @@ export function useImportWizard() {
   }
 
   function itemForBatchLocal(batchIndex: number, localIndex: number): ImportWizardItem | null {
-    const offset = batchItemOffset(batches.value, batchIndex);
-    return items.value[offset + localIndex] ?? null;
+    const inBatch = items.value.filter((item) => item.batchIndex === batchIndex);
+    return inBatch[localIndex] ?? null;
   }
 
   const builtItems = computed(() =>
@@ -342,6 +343,10 @@ export function useImportWizard() {
   // --- detection -------------------------------------------------------------
 
   async function detectItem(target: ImportWizardItem, generation: number): Promise<void> {
+    if (!itemUsesFrameStructure(target)) {
+      target.detecting = false;
+      return;
+    }
     const token = ++detectionToken;
     target.detectGeneration = token;
     target.detecting = true;
@@ -455,8 +460,8 @@ export function useImportWizard() {
     jobGeneration += 1;
     clearPlanState();
     batches.value = result.batches;
-    items.value = flattenUploadBatches(result.batches).map(({ file, batchIndex }) =>
-      createWizardItem(file, batchIndex),
+    items.value = groupUploadAssets(result.batches).map(({ primary, extraFiles, batchIndex }) =>
+      createWizardItem(primary, batchIndex, extraFiles),
     );
     jobs.value = [];
     commitKeys.clear();
@@ -492,7 +497,7 @@ export function useImportWizard() {
       }
       if (result.batches.every((batch) => batch.files.length === 0)) {
         for (const batch of result.batches) cancelUploadBestEffort(batch.upload_id);
-        uploadError.value = makeError("invalid_request", "没有找到可导入的 PNG 文件。", {
+        uploadError.value = makeError("invalid_request", "没有找到可导入的素材文件。", {
           field: "paths",
           reason: "missing_field",
         });
@@ -678,22 +683,26 @@ export function useImportWizard() {
   function removeItemAt(index: number): boolean {
     const item = items.value[index];
     if (!item) return false;
-    const batch = batches.value[item.batchIndex];
+    const batchIndex = item.batchIndex;
+    const batch = batches.value[batchIndex];
     if (!batch) return false;
-    const localIndex = index - batchItemOffset(batches.value, item.batchIndex);
-    if (localIndex < 0 || localIndex >= batch.files.length) return false;
-    if (batch.files.length <= 1) {
+    const planKey = planKeyFor(item);
+    const removedPaths = new Set(
+      [item.uploadFile, ...item.extraFiles].map((file) => file.path),
+    );
+    const remaining = batch.files.filter((file) => !removedPaths.has(file.path));
+    if (remaining.length === 0) {
       cancelUploadBestEffort(batch.upload_id);
-      batches.value.splice(item.batchIndex, 1);
+      batches.value.splice(batchIndex, 1);
       for (const other of items.value) {
-        if (other.batchIndex > item.batchIndex) other.batchIndex -= 1;
+        if (other.batchIndex > batchIndex) other.batchIndex -= 1;
       }
     } else {
-      batch.files.splice(localIndex, 1);
+      batch.files = remaining;
     }
-    const planKey = planKeyFor(item);
-    items.value.splice(index, 1);
+    item.detectGeneration += 1;
     deleteItemPlanEntry(planKey);
+    items.value.splice(index, 1);
     return true;
   }
 
@@ -744,8 +753,9 @@ export function useImportWizard() {
         continue;
       }
       const batch = batches.value[batchIndex];
-      const offset = batchItemOffset(batches.value, batchIndex);
-      const slice = builtItems.value.slice(offset, offset + batch.files.length);
+      const slice = builtItems.value.filter(
+        (_entry, index) => items.value[index]?.batchIndex === batchIndex,
+      );
       if (slice.length === 0) continue;
       const fingerprint = JSON.stringify(slice.map((entry) => entry.manifestItem));
       const existing = batchPlans.value.find(

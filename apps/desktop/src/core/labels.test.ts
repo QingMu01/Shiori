@@ -178,7 +178,7 @@ test("bridge and library reasons explain the problem and next step", () => {
   assert.equal(reasonLabel("library_exists"), "该位置已有素材库，请直接打开");
   assert.equal(reasonLabel("target_not_empty"), "目标文件夹不为空，请选择空文件夹或新建子文件夹");
   assert.equal(reasonLabel("parent_missing"), "父目录不存在");
-  assert.equal(reasonLabel("unsupported_format"), "仅支持 PNG 图片");
+  assert.equal(reasonLabel("unsupported_format"), "文件格式或路径不受支持");
   assert.equal(reasonLabel("invalid_json"), "文件不是合法的 JSON");
   assert.equal(reasonLabel("invalid_config"), "配置文件格式不正确");
   assert.equal(reasonLabel("dialog_unavailable"), "系统文件对话框不可用");
@@ -187,7 +187,7 @@ test("bridge and library reasons explain the problem and next step", () => {
     ["library_exists", /该位置已有素材库，请直接打开/, /直接打开|空文件夹/],
     ["target_not_empty", /目标文件夹不为空，请选择空文件夹或新建子文件夹/, /空文件夹|子文件夹/],
     ["parent_missing", /父目录不存在/, /创建|检查/],
-    ["unsupported_format", /仅支持 PNG 图片/, /PNG|png/],
+    ["unsupported_format", /不受支持/, /扩展名|路径/],
     ["upload_file_too_large", /上传文件超过大小上限/, /压缩|拆分/],
     ["upload_limit_exceeded", /上传会话超过文件数量或总大小上限/, /减少|分批/],
     ["pixel_limit_exceeded", /源图像素超过解码上限/, /移除|缩小|压缩/],

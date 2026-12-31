@@ -52,12 +52,12 @@ export function defaultImportManifestForm(): ImportManifestForm {
 
 export function buildImportManifestItem(
   form: ImportManifestForm,
-  frameStructure: FrameStructureSpec,
+  frameStructure?: FrameStructureSpec,
 ): ImportManifestItem {
   const item: ImportManifestItem = {
     source: form.source.trim(),
-    frame_structure: frameStructure,
   };
+  if (frameStructure) item.frame_structure = frameStructure;
   const files: ImportManifestFile[] = [];
   for (const file of form.files) {
     const role = file.role.trim();

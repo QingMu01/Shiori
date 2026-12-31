@@ -146,11 +146,14 @@ onBeforeUnmount(() => {
   <div class="flex flex-col gap-2">
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-base-content/60">
       <span>{{ label(ASSET_CLASS_LABELS, draft.asset_class) }} · {{ draft.placement?.path ?? "/" }}</span>
-      <span>
+      <span v-if="draft.technical_facts.source_width > 0">
         {{ draft.technical_facts.source_width }}×{{ draft.technical_facts.source_height }} ·
         {{ draft.technical_facts.mime }} · {{ formatBytes(draft.size_bytes) }}
       </span>
-      <span class="min-w-0 truncate">{{ summarizeFrameStructure(draft.frame_structure_summary) }}</span>
+      <span v-else>{{ draft.technical_facts.mime }} · {{ formatBytes(draft.size_bytes) }}</span>
+      <span v-if="timeline.length > 0" class="min-w-0 truncate">
+        {{ summarizeFrameStructure(draft.frame_structure_summary) }}
+      </span>
     </div>
 
     <div v-if="timeline.length > 0" class="flex flex-col gap-2">
@@ -219,7 +222,9 @@ onBeforeUnmount(() => {
         compact
       />
     </div>
-    <div v-else class="text-xs text-base-content/60">没有生成草稿预览。</div>
+    <div v-else class="text-xs text-base-content/60">
+      {{ timeline.length > 0 ? "没有生成草稿预览。" : "该素材类型由 Core 按格式解析入库，不生成帧预览。" }}
+    </div>
 
     <details class="text-xs">
       <summary class="cursor-pointer text-base-content/60">素材信息与校验</summary>

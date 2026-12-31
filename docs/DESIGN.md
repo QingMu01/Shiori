@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.42 |
-| 日期 | 2026-12-30 |
+| 版本 | v0.43 |
+| 日期 | 2026-12-31 |
 | 状态 | 设计基准 |
 | 项目 | Shiori |
 | 范围 | 产品定位、进程架构、数据模型、帧与序列、能力分级、MCP 接口、AI 检索与素材交付、连续选材与任务控制、模型切换与索引代次、权利事实与独立读取访问控制、格式适配与内容定位、时间媒体与采样交付、时间媒体检索与转写试听、模型与骨骼动画、多库协调与跨库移动、远程部署与多租户归属/主机接管、独立只读检索服务、实时协作与冲突处理、多库工作区与控制层 |
@@ -29,6 +29,8 @@ Shiori 是一个面向 AI 的资产存储、理解、检索与交付系统。AI 
 完整版阶段 4.3 增加**权利事实与独立读取访问控制**：每个资产保存来源凭据、许可范围、适用期限、负责主体、复核状态和备注可按字段区分“已知/未知”的权威权利事实，支持管理员修订、仅补未知字段的补录与按历史修订回退；独立于元数据写策略的访问规则按主体绑定资源、字段和集合可见范围，在全部读取、检索、预览、导出、任务、事件与缓存路径上落实字段级与资源级过滤。
 
 完整版阶段 5.1 增加**格式适配与内容定位**：资产类别注册表登记 `static_image`、`frame_sequence`、`document`、`timed_media`、`model`、`bundle`、`opaque`。PNG 以外的文件以不可变文件包保存，保留文件角色、包内相对路径、MIME 与原始字节；格式解析器按版本化的格式族映射帧结构或生成可定位的内容单元（页/段落/行/单元格/时间码/条目/文本元素），外部工具经受控处理器探测并记录实际版本。未知类型保留为 `opaque` 并返回能力信息；文件可读、可导出。解析、定位和预览均为可重建派生数据，随版本绑定并在恢复后按权威重建。
+
+2026-12-31 导入增强：静态图支持扩展至 JPEG/PSD（PSD 仅解码合成图像），新增 `.tpsheet` 图集帧序列解析器与 PMX 模型包识别；静态图保持 64 MiB 解码上限，非静态图导入/包源读取与单文件上传上限提升至 512 MiB，单会话 256 文件、单包 256 文件；桌面导入向导改为多格式扫描（跳过 `_provenance.json`、`_meta/`、README），对模型/图集目录自动打包并保留包内相对路径、按包原子分批，非静态图条目省略 `frame_structure`，并支持在提交前任意移除单个条目；库 schema v23 与 MCP 工具面 21/13/15/21 不变。
 
 完整版阶段 5.2A 增加**时间媒体与采样交付**：视频和音频容器作为 `timed_media` 资产保留原始文件包，由受控 `ffprobe`/`ffmpeg` 探测轨道、时间基、显示几何与逐帧时间戳；预览、导出与另存使用同一套有理数左闭右开的采样计划，从区间起点按采样率生成目标时刻并映射到源轨道实际显示帧。定时预览生成带编号帧条/联络表，定时导出输出无损 PNG 序列与逐帧来源清单，另存可将同一组源帧交付为 `frame_sequence` 新资产（默认 24fps 或显式播放 FPS）；外部工具缺失或容器损坏时源文件仍可读取、可导出，能力与告警明确记录。
 
@@ -892,14 +894,14 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 ### 12.1 资产类别注册表与文件包
 
 - **注册表**：库 schema v18 增加 `asset_classes` 表（`class_id` 主键、标签、支持状态、是否基于帧、说明），写入 `static_image`、`frame_sequence`、`document`、`timed_media`、`model`、`bundle`、`opaque`。`assets.asset_class` 以外键引用注册表而非固定 CHECK；5.2/5.3 接入时只新增类别/格式行，不改主表结构。`supported` 表示当前运行时支持（阶段 5.3 起为静态图、帧序列、文档、时间媒体、模型、压缩包与不透明类型）；模型格式、解析与预览限制见 §15。
-- **文件包**：一个 Version 仍是文件包，主文件为 `primary`，其余文件通过 `files[]` 以角色与 ordinal 保存。除既有 `attachment`/`atlas_metadata`/`texture`/`skeleton`/`other` 外，角色可表达 `manifest`、`subtitle`、`model`、`material`、`animation`、`motion`、`expression`。每个 FileRef 保存显示名、MIME、哈希、字节数、逐文件技术事实与可选的包内相对路径 `relative_path`（旧行为 NULL，新非 PNG 包写入规范化源相对路径）。MIME 由扩展名与魔数探测（PNG/JSON/文本/Markdown/HTML/SVG/CSV/TSV/SRT/VTT/ASS/PDF/ZIP/atlas 等），不把非图片硬编码为 PNG。
-- **技术事实**：PNG 主文件仍解码校验尺寸/像素并计算完整技术事实；非图像文件不解码为像素，技术事实使用真实 MIME、字节数、哈希与中性零几何，不触发 PNG 解码失败。
+- **文件包**：一个 Version 仍是文件包，主文件为 `primary`，其余文件通过 `files[]` 以角色与 ordinal 保存。除既有 `attachment`/`atlas_metadata`/`texture`/`skeleton`/`other` 外，角色可表达 `manifest`、`subtitle`、`model`、`material`、`animation`、`motion`、`expression`。每个 FileRef 保存显示名、MIME、哈希、字节数、逐文件技术事实与可选的包内相对路径 `relative_path`（旧行为 NULL，新非 PNG 包写入规范化源相对路径）。MIME 由扩展名与魔数探测（PNG/JPEG/PSD/JSON/文本/Markdown/HTML/SVG/CSV/TSV/SRT/VTT/ASS/PDF/ZIP/atlas/tpsheet 等），不把非图片硬编码为 PNG。单包文件数上限 256（覆盖 Live2D 模型包常见规模）。
+- **技术事实**：静态图主文件（PNG/JPEG/PSD）解码校验尺寸/像素并计算完整技术事实（`mime` 取实际格式；PSD 仅解码合成图像、不暴露图层）；非图像文件不解码为像素，技术事实使用真实 MIME、字节数、哈希与中性零几何，不触发图像解码失败。
 - **帧结构模式**：`FrameStructureSpec.mode` 增加 `none`，用于无帧资产；非帧版本的 FrameMap 为空、`slot_count = 0`、无序列，搜索中显式帧/图像事实过滤（`slot_count`、播放帧数、FPS、循环、单元格、透明等）将未知事实排除而非按 0 匹配。
 
 ### 12.2 格式探测、解析与能力信息
 
 - **格式条目与注册表**：每个格式登记 `format_id`、显示名、类别/子类型、支持版本范围、扩展名与 MIME、解析器标识与版本、所需外部工具、能力矩阵（解析/预览/帧/定位/源包导出）与限制。`content.formats` 返回该矩阵、各外部工具的存在性与实际版本，以及类别下已登记格式；`server.info.supported_asset_classes` 列出运行时实际支持类别。
-- **并行管线**：PNG 主文件继续走原解码/帧结构/预览路径，行为与 JSON 不变。非 PNG 主文件由格式探测选择解析器，解析为 `ParsedContent`（类别、格式与解析器身份、帧结构/序列或内容单元、统计、警告、依赖与工具）。解析器是纯计算，不直接写数据库或文件；外部工具调用与文件读取均在数据库事务和全局锁之外完成。
+- **并行管线**：静态图主文件（PNG/JPEG/PSD）走原解码/帧结构/预览路径，行为与 JSON 不变；非静态图主文件由格式探测选择解析器（图集族新增 `tpsheet`，模型族新增 `pmx` 识别），解析为 `ParsedContent`（类别、格式与解析器身份、帧结构/序列或内容单元、统计、警告、依赖与工具）。解析器是纯计算，不直接写数据库或文件；外部工具调用与文件读取均在数据库事务和全局锁之外完成。
 - **图集与引擎族**：Aseprite JSON（帧/帧标签方向与命名序列/逐帧时长/旋转/裁边/源尺寸/pivot）、TexturePacker JSON（对象或数组、hash/array、旋转/裁边/源尺寸/归一化 pivot 转像素）、LibGDX `.atlas`（多页、区域 xy/size/orig/offset/旋转、按 index 生成命名序列，split/pad 仅校验并告警、不进入 FrameMap 几何且标记 partial）与 Spine `.atlas`（多页、重复区域名以 `#<n>` 区分并产生警告、缺贴图报错、旋转支持 0/90 度，其余角度明确拒绝）映射到统一 FrameMap（显式帧、多页纹理使用 `texture` 角色 ordinal）与 Sequence。Godot 3/4 `.tres`（AtlasTexture/SpriteFrames、ext_resource 依赖、动画帧时长/速度/循环）与 Unity 2019.4+ `.meta`（TextureImporter spriteSheet、Unity 左下原点矩形转换为左上源矩形、归一化 pivot 转换）解析依赖与序列并保留源描述文件。描述文件保留为 FileRef，贴图路径按包内相对路径解析；缺失依赖返回逐项 `invalid_request`/`missing_dependency`，不影响同批其他包。
 - **文档与内容单元**：纯文本/JSON 文本（UTF-8、UTF-16LE/BE BOM）、Markdown（标题/段落）、HTML/SVG（仅静态文本与结构，剥离脚本/样式/事件属性/外部引用）、CSV(RFC4180)/TSV（单元格/行/列/sheet）、SRT/WebVTT/ASS（cue 时间与序号）、PDF 1.4–2.0（`pdftotext` 提取并按页/段落定位，加密拒绝）、ZIP/ZIP64（中央目录条目列表与文本条目，拒绝加密/符号链接/路径穿越/嵌套归档与超限压缩比）。定位符以规范 JSON 保存稳定字段（页/段落/行/单元格/sheet/行/列/cue 时间码/条目路径/文本元素及偏移/摘要），相同关键词在不同页、单元格或时间段可返回多个定位。
 - **内容派生表**：`content_profiles`（每版本一行：格式、子类型、解析器身份、解析/预览状态、统计、警告、依赖、工具、限制）与 `content_units`（确定性 `unit_id`、版本/资产、来源文件角色与 ordinal/相对路径、单元种类、定位符、文本与文本 SHA-256、顺序与元数据）是派生缓存，绑定不可变版本，可随内容或版本变化重建。`parse_state` 为 `parsed`/`partial`/`unsupported`/`tool_missing`/`failed`；未知格式导入为 `opaque` 且 `parse_state = unsupported`，同时返回明确的能力信息；缺少外部工具为 `tool_missing`，文件仍可读可导出。
@@ -910,7 +912,7 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 - **预览**：`previews.get` 仅服务帧资产（PNG 帧结构或图集/引擎帧包）；非帧资产返回 `unsupported_type`，`details` 携带能力信息并指向 `content.preview` 或 `previews.timed`（时间媒体见 §13）。`content.preview` 只返回静态文本、表格行、字幕时间片段或归档条目列表等受控摘要，不返回、不执行原始 HTML/SVG 主动内容或脚本，不跨授权范围读取。
 - **读取**：`content.inspect` 返回能力、profile、单位摘要及可选分页单位；`content.units` 按顺序分页单位与定位符；`content.read_unit` 按字符范围读取单元文本并报告总长与截断；`content.read` 继续按字节范围读取原始文件。恢复清空内容派生表后，读取按权威文件包懒重建 profile/units。
 - **检索**：文档/压缩包文本进入派生检索文档（`search_documents.content_json`），随版本/内容变化更新，兼容索引暂停与重建协调器。`assets.search` 可命中内容文本并为卡片返回可选 `content_locations`（`unit_id`、定位符、片段摘要、文件来源）及 `content` 命中理由；同一关键词多处命中返回多处定位。硬过滤增加 `format_id`/`format_subtype`，facet 显式支持对应字段；现有图片搜索排序、游标与行为不变。资源级独立访问控制先于检索应用，文档内容文本属于可读资源范围，字段级 deny 不隐藏内容；隐藏资产在内容查询与搜索中统一不可见。
-- **导出与另存**：`assets.export` 的 `source_files` 对非 PNG/多文件包以 `shiori-export-package` v1 原样导出全部 FileRef，按包内相对路径布局并记录处理器、工具与格式信息；时间媒体的 `timed_frames` 与定时另存见 §13；既有全 PNG 导出清单 v1 与布局保持不变（版本化扩展字段为可选）。`assets.save_as` 对非帧文档/压缩包等返回 `unsupported_type` 与能力信息；图集帧资产继续沿用实体化/另存路径，`timed_media` 使用 `scope = "timed"`。
+- **导出与另存**：`assets.export` 的 `source_files` 对含非 PNG 文件/多文件包以 `shiori-export-package` v1 原样导出全部 FileRef，按包内相对路径布局并记录处理器、工具与格式信息；时间媒体的 `timed_frames` 与定时另存见 §13；既有全 PNG 导出清单 v1 与布局保持不变（版本化扩展字段为可选）。`assets.save_as` 对非帧文档/压缩包等返回 `unsupported_type` 与能力信息；图集帧资产继续沿用实体化/另存路径，`timed_media` 使用 `scope = "timed"`。
 - **备份、恢复与重建**：schema v18 备份校验新表/新列/外键、类别行与数据完整性，缺失表列或外键孤儿使备份无效且恢复拒绝。恢复清空内容派生表与检索文档并标记重建；启动后内容 inspect/查询按权威包重建，索引重建会修复缺失内容 profile/units 并重建检索文档；GC 仅清理派生缓存与无引用 Blob，不删除源文件包。
 
 ### 12.4 外部工具处理器与安全预算
@@ -997,7 +999,7 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 ### 15.1 类别、格式与文件包
 
 - **类别与能力**：`asset_classes.model` 为 `supported`，`server.info.supported_asset_classes` 与 `session.capabilities.supported_asset_classes` 包含 `model`。`content.formats` 列出模型格式的 `format_id`、类别/子类型、支持版本、扩展名/MIME、解析器、解析/预览/定位/源包导出能力、外部工具（均为内置解析器，无外部工具）与渲染器注册（可用性、降级渲染器）。模型版本 `FrameMap.mode = "none"`，`slot_count = 0`，无序列，搜索中的帧/图像事实过滤视为未知并排除。
-- **已登记格式**：`gltf_json` 与 `glb`（子类型 `gltf`，支持 2.0，解析器 `shiori-gltf` v1）、`obj`（子类型 `obj`，`wavefront-obj`，`shiori-obj` v1）、`spine_skeleton`（子类型 `spine`，支持 3.8/4.x，`shiori-spine-skeleton` v1）、`live2d_model3`（子类型 `live2d`，支持 3/4，`shiori-live2d` v1）。独立二进制包 `spine_skel`、`moc3`、`fbx`、`blend` 登记为模型格式但 `parse/preview=false`，仅做包识别与头部版本/大小/摘要报告（`parse_state = preview_state = unsupported`），源字节可读可导出，能力信息说明缺少专用运行时；未知扩展名/魔数保持 `opaque`。
+- **已登记格式**：`gltf_json` 与 `glb`（子类型 `gltf`，支持 2.0，解析器 `shiori-gltf` v1）、`obj`（子类型 `obj`，`wavefront-obj`，`shiori-obj` v1）、`spine_skeleton`（子类型 `spine`，支持 3.8/4.x，`shiori-spine-skeleton` v1）、`live2d_model3`（子类型 `live2d`，支持 3/4，`shiori-live2d` v1）。独立二进制包 `spine_skel`、`moc3`、`fbx`、`blend`、`pmx` 登记为模型格式但 `parse/preview=false`，仅做包识别与头部版本/大小/摘要报告（`parse_state = preview_state = unsupported`），源字节可读可导出，能力信息说明缺少专用运行时；未知扩展名/魔数保持 `opaque`。
 - **文件包角色**：主文件为 `primary`（`.gltf`/`.glb`/`.obj`/骨架或 `model3.json`）；模型、材质、动画、动作、表情、骨架、贴图、图集描述与其它依赖使用既有 `model`/`material`/`animation`/`motion`/`expression`/`skeleton`/`texture`/`atlas_metadata`/`attachment`/`other` 角色与 `ordinal`，每个 FileRef 保存真实 MIME、哈希、字节数与规范化包内 `relative_path`。同名文件按包内相对路径和角色/ordinal 区分；同一文件包内重复 basename 不影响解析与预览帧的源文件绑定。
 - **依赖闭合与安全**：依赖引用必须是包内相对路径；绝对路径、URL（`file:`/`http:`/`https:`）、Windows 盘符路径与任何 `..` 段一律拒绝（`invalid_dependency_path`）。解析只接受规范化后精确的包内路径，或描述文件父目录与引用规范化拼接后的路径，禁止按 basename 或显示名兜底（`textures/missing.png` 不会绑定到 `other/missing.png`）。硬依赖缺失（glTF 外部 buffer；Spine atlas 及页面贴图；Live2D moc3 及贴图）使整包逐项失败（`missing_dependency`），不影响同批其他包；软依赖缺失（glTF 贴图、OBJ MTL/贴图、Spine 缺失区域、Live2D 表情/动作/可选 Physics/Pose/DisplayInfo）产生稳定 warning 并将 `parse_state`/`preview_state` 降为 `partial`。主文件损坏、JSON/GLB 边界或 accessor 越界导致逐项解析错误；同批其他包继续按批次语义成功或失败。
 
@@ -1008,7 +1010,7 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 - **Spine 3.8/4.x 骨架 + atlas**：复用 `spine_atlas` 的区域解析 helper（不改变图集帧包行为），解析 skeleton 版本/hash、bones（父级存在、自引用与任意长度祖先循环校验，循环返回逐项 `invalid_spine_skeleton`）、slots、skins（4.x 数组或 3.8 map，`default`/自定义皮肤）、attachments（region/mesh/linkedmesh/path/point/boundingbox/clipping）、animations/timelines 与约束/物理段。atlas 描述与页面贴图为硬依赖；按页面实际像素尺寸校验 region 矩形，越界 region 产生 `atlas_region_out_of_bounds` 警告且不映射到附件渲染；重复区域名按 `#<n>` 消歧并警告；attachment 引用缺失区域为软警告（`missing_atlas_region`），重复区域名引用取首个并告警；IK/transform/path/physics 约束与 mesh/linkedmesh/deform 标记降级并只生成图集拼图，不模拟完整运行时。
 - **Live2D Cubism 3/4 `model3.json`**：解析 Version（仅 3/4，旧 model.json 或未知版本显式拒绝）、Name、`FileReferences` 的 Moc/Textures/Expressions/Motions/Physics/Pose/DisplayInfo。moc3 仅校验公共头部 magic `MOC3`、版本字节（1–4）与最小 64 字节头部，从不解码负载；moc3 与贴图为硬依赖，表情/动作/可选文档缺失为软警告并保留单元/依赖项。生成贴图/动作/表情单元，统计 moc 版本/摘要、纹理数、表情数、动作组/动作数；同名动作/表情/贴图以 `#<n>` 消歧并警告。
 - **内容单元**：glTF/OBJ 生成 `model_node`/`model_mesh`/`model_material`/`model_texture`/`model_skin`/`model_animation`（OBJ 额外节点/网格对应对象）；Spine 生成 `spine_bone`/`spine_slot`/`spine_skin`/`spine_attachment`/`spine_animation`；Live2D 生成 `live2d_texture`/`live2d_motion`/`live2d_expression`。定位符为稳定 JSON 路径/索引与角色/序号（如 `/nodes/{i}`、`/skins/{i}/slots/{j}/attachments/{k}`、`/animations/{i}`、`/FileReferences/Textures/{i}`），单元文本包含类型与可检索名称/路径/动作/皮肤/表情/材质/来源文件（`model_texture` 文本同时包含规范化 `relative_path` 与 OBJ 原始引用路径），metadata 保存结构细节（关节数、通道数、区域与贴图映射、present 等）。缺失外部贴图保留声明的规范化相对路径（角色 `texture`，不伪装为 `primary`）。同名项追加 `#<n>` 并产生 `duplicate_name` 警告。
-- **集中预算**：模型文本/JSON 8 MiB（含 GLB JSON chunk、OBJ MTL 与 Spine atlas 描述文本）、二进制 buffer/moc3 64 MiB、单包聚合解码贴图像素 16,777,216（64 MiB RGBA，解码前按 PNG 头尺寸/已解码尺寸增量检查）与聚合纹理源字节 64 MiB（`model_texture_bytes`，覆盖导入预检与懒重建）、聚合索引值 1,500,000（跨 primitive 累计，超出按几何截断）、包文件数 128、顶点 200,000、三角形 500,000、节点/骨骼/槽 10,000、mesh/材质/动画/皮肤/动作/表情/贴图/单位各自上限、单元文本 512 字符等常量在解析前或分配前检查；结构/文本/纹理预算超限返回逐项 `invalid_request`（`reason = "content_limit_exceeded"`、`limit` 与 `limit_value`，纹理聚合 limit 为 `model_texture_pixels`），几何与索引超限按上节截断并警告（`model_geometry_truncated`）。
+- **集中预算**：模型文本/JSON 8 MiB（含 GLB JSON chunk、OBJ MTL 与 Spine atlas 描述文本）、二进制 buffer/moc3 64 MiB、单包聚合解码贴图像素 16,777,216（64 MiB RGBA，解码前按 PNG 头尺寸/已解码尺寸增量检查）与聚合纹理源字节 64 MiB（`model_texture_bytes`，覆盖导入预检与懒重建）、聚合索引值 1,500,000（跨 primitive 累计，超出按几何截断）、包文件数 256、顶点 200,000、三角形 500,000、节点/骨骼/槽 10,000、mesh/材质/动画/皮肤/动作/表情/贴图/单位各自上限、单元文本 512 字符等常量在解析前或分配前检查；结构/文本/纹理预算超限返回逐项 `invalid_request`（`reason = "content_limit_exceeded"`、`limit` 与 `limit_value`，纹理聚合 limit 为 `model_texture_pixels`），几何与索引超限按上节截断并警告（`model_geometry_truncated`）。
 
 ### 15.3 受控预览与内置渲染器
 
@@ -1142,6 +1144,7 @@ UI 和 CLI 分别展示基础信息、预览、权威描述与标签、模型建
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.43 | 2026-12-31 | 导入增强（应用版本 0.4.0，库 schema v23，MCP 工具面 21/13/15/21 不变）：静态图扩展至 JPEG/PSD（合成图像解码、真实 MIME/技术事实），新增 `tpsheet` 图集帧序列解析器与 `pmx` 模型包识别；静态图解码保持 64 MiB，非静态图导入/包读取与单文件上传上限 512 MiB，单包文件数 256，单会话 256 文件；桌面导入向导支持多格式扫描、跳过溯源/元数据/README、模型与图集自动打包并保留包内相对路径、按包原子分批、非静态图省略帧结构，并在提交前任意移除单个条目。 |
 | v0.42 | 2026-12-30 | 0.4.0 多库工作区与控制层实现与验收收尾：§16.8 对齐实际实现（`WorkspaceLibrary`/`WorkspaceStatusResult` 字段与错误、工作区名称 1–120 字符与默认库规则、`library_remove` 的 `workspace_reference`、CLI `--workspace`/`--id` 别名与退出码、工作区 MCP 默认租户 `default`/单库 `--hub-dir` 冲突/进程内会话缓存/`search_workspace_with_provider` 共享聚合/`get_capabilities` 工作区结构与错误、限定资源 URI、独立 HTTP Bearer；桌面多 Core 监督、Hub/工作区/上传路由命令、MCP HTTP `(workspace_id, principal_id)` 键与命令、偏好 v2 字段、前端工作区控制台与按库上下文隔离、连接向导唯一 server key）；明确验收状态与未验证项，更新变更记录。 |
 | v0.41 | 2026-12-30 | 应用版本 0.4.0 多库工作区与控制层：新增 §16.8（`shiori-hub` 库级工作区、Hub 状态 schema v2 与 v1 兼容迁移/旧版拒绝、工作区校验与审计/`library_remove` 保护、`shiori workspace` CLI、工作区模式 MCP 13 只读工具/纯 data 通道自动只读会话/本地库按需确保 Core/远程 TCP 不支持、`library`/`libraries` 选择器与归属、多库搜索复用 Hub RRF/去重/游标、工作区资源 URI 与独立 HTTP Bearer 令牌、`get_capabilities` 工作区返回、桌面控制台与多 Core/上下文隔离语义）；明确控制层不是第二权威、库级列表不是安全 ACL、单库模式与 Core 方法/库 schema v23 不变；更新摘要、§1.4、§7.2、§7.7 与变更记录。 |
 | v0.40 | 2026-12-26 | 0.3.1 优化迭代：§8.4 中文停用词（`与`/`和`/`或`/`的` 等）作为片段分隔符并保留停用词切出的单字片段、受控别名残留单字仍丢弃，结构化过滤与显式 facet 支持 `category`；§5.4 预览读取 `max_size` 缩略变体（确定性下采样、不改变清单/`preview_id`/完整缓存 PNG）与 `frame_selector = representative` 代表性帧回退、桌面按需懒加载与缩略图缓存；§7.3/§8.5 每卡独立预览、内联预算与已返回/已省略计数、`resource_link` 可经 `resources/read` 读取及 `resources/list` 静态空列表说明；§3.2/§8.6 后台派生对账与检索快照批量读取优化不改变契约与权威状态；集合操作结果补充 name、MCP 传输接受 `_meta`、可操作元数据补丁提示（契约 v0.51、MCP v0.42）。 |

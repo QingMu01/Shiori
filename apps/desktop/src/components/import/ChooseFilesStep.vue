@@ -7,7 +7,7 @@ import { formatBytes } from "../../core/format.ts";
 import {
   IMPORT_LIMIT_HINT,
   importSelectionIssues,
-  isSupportedImagePath,
+  isSupportedImportPath,
   summarizeImportSelection,
   type ImportSelectionSummary,
 } from "../../core/import/importSources.ts";
@@ -46,7 +46,7 @@ function addPaths(rawPaths: readonly string[], mode: "file" | "folder" | "auto")
     let kind: SelectedEntry["kind"];
     if (mode === "folder") kind = "folder";
     else if (mode === "file") kind = "file";
-    else kind = isSupportedImagePath(path) ? "file" : "folder";
+    else kind = isSupportedImportPath(path) ? "file" : "folder";
     next.push({ path, kind });
     existing.add(path);
   }
@@ -72,7 +72,7 @@ const summary = computed<ImportSelectionSummary>(() => {
 
 const uploadPaths = computed(() =>
   entries.value
-    .filter((entry) => entry.kind === "folder" || isSupportedImagePath(entry.path))
+    .filter((entry) => entry.kind === "folder" || isSupportedImportPath(entry.path))
     .map((entry) => entry.path),
 );
 
@@ -87,12 +87,12 @@ const canUpload = computed(
     summary.value.unsupported.length === 0,
 );
 
-async function chooseImages(): Promise<void> {
+async function chooseFiles(): Promise<void> {
   if (!desktopAvailable || picking.value || wizard.uploading) return;
   pickerError.value = null;
   picking.value = true;
   try {
-    const paths = await pickFiles({ title: "选择 PNG 图片", extensions: ["png"] });
+    const paths = await pickFiles({ title: "选择素材文件" });
     if (paths.length > 0) addPaths(paths, "file");
   } catch (caught) {
     pickerError.value = normalizeError(caught);
@@ -106,7 +106,7 @@ async function chooseFolder(): Promise<void> {
   pickerError.value = null;
   picking.value = true;
   try {
-    const path = await pickDirectory({ title: "选择包含 PNG 图片的文件夹" });
+    const path = await pickDirectory({ title: "选择素材文件夹" });
     if (path) addPaths([path], "folder");
   } catch (caught) {
     pickerError.value = normalizeError(caught);
@@ -175,8 +175,7 @@ onActivated(() => {
         <h2 class="card-title text-base">选择文件</h2>
         <div v-if="!desktopAvailable" class="alert alert-info alert-soft text-sm">
           <div>
-            当前是浏览器联调模式，不能读取本机文件。请在桌面应用中使用导入向导：拖拽 PNG
-            文件或文件夹，或点击下方选择按钮。
+            当前是浏览器联调模式，不能读取本机文件。请在桌面应用中使用导入向导：拖拽素材文件或文件夹，或点击下方选择按钮。
           </div>
         </div>
         <div
@@ -187,10 +186,10 @@ onActivated(() => {
           ]"
         >
           <div class="text-sm font-medium">
-            {{ dropActive ? "松开即可添加文件和文件夹" : "拖拽 PNG 文件或文件夹到窗口任意位置，或使用下方按钮" }}
+            {{ dropActive ? "松开即可添加文件和文件夹" : "拖拽素材文件或文件夹到窗口任意位置，或使用下方按钮" }}
           </div>
           <div class="text-xs text-base-content/60">
-            仅支持 PNG 图片；选择文件夹时会自动展开其中的 PNG。
+            支持图片、视频、音频、模型、图集与文档；选择文件夹时会自动识别模型/图集包并跳过溯源元数据。
           </div>
           <div class="text-xs text-base-content/50">{{ IMPORT_LIMIT_HINT }}</div>
           <div class="mt-2 flex flex-wrap items-center justify-center gap-2">
@@ -198,10 +197,10 @@ onActivated(() => {
               type="button"
               class="btn btn-primary btn-sm"
               :disabled="!desktopAvailable || picking || wizard.uploading"
-              @click="chooseImages"
+              @click="chooseFiles"
             >
               <span v-if="picking" class="loading loading-spinner loading-xs"></span>
-              选择图片…
+              选择文件…
             </button>
             <button
               type="button"
@@ -251,11 +250,11 @@ onActivated(() => {
             class="flex min-w-0 items-center gap-2 rounded border border-base-300 px-2 py-1.5 text-xs"
           >
             <span class="badge badge-ghost badge-xs shrink-0">
-              {{ entry.kind === "folder" ? "文件夹" : "图片" }}
+              {{ entry.kind === "folder" ? "文件夹" : "文件" }}
             </span>
             <span class="min-w-0 flex-1 truncate font-mono" :title="entry.path">{{ entry.path }}</span>
             <span v-if="entry.kind === 'folder'" class="hidden shrink-0 text-base-content/60 sm:inline">
-              递归查找 PNG
+              自动扫描素材
             </span>
             <button
               type="button"

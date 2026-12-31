@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.44 |
-| 日期 | 2026-12-30 |
+| 版本 | v0.45 |
+| 日期 | 2026-12-31 |
 | 状态 | 接口真源（阶段 1.2、1.3a–1.3d、阶段 2、阶段 3.1、阶段 3.2 `export_assets`、阶段 3.3 回环 HTTP、阶段 4.1 连续选材与任务控制、阶段 4.2 模型切换、阶段 4.3 权利事实/独立读取访问控制、阶段 5.1 格式适配与内容定位、阶段 5.2A 时间媒体与采样交付及阶段 5.2B 时间媒体检索/字幕/转写/试听 Core/API 与适配验收、阶段 5.3 模型与骨骼动画 Core/API 与适配验收及阶段 6.1 多库协调/跨库移动 Core/API 与协调器、CLI 及阶段 6.2A 远程 TCP/多租户归属/主机接管 Core/API 与协调器、CLI 及阶段 6.2B 独立只读检索服务 Core/API（MCP 工具面不变，远程访问经本地运行时或 TLS/SSH 隧道）及阶段 6.3 实时协作 Core/API（`events.watch`/合并/决定记录；MCP 工具面不变）与阶段 7 历史库升级/联合验收文档签收均已完成；2026-12-26 的 0.3.1 优化迭代补充传输 `_meta` 兼容、工具属性描述、`previews.read` 缩略 `max_size`、`category` 过滤/显式 facet、`frame_selector = representative`、集合结果 `name`、内联预览返回/省略计数与每卡预览/资源说明；底层 Core API 库 schema v23；工具表覆盖 13 个只读工具（含导出、相似检索、候选集管理、任务取消、能力查询、权利读取与内容格式/单元/受控预览/试听/模型检查）、2 个元数据写工具与 6 个内容工具，共 21 个；工具面与档位 13/15/21 保持不变，阶段 5.3 扩展 `get_previews`（模型预览与选择器）、`inspect_content`（模型摘要/`kind=model`/选择器/渲染器）、`search_assets`（模型过滤与模型内容定位摘要）与 `list_facets`（显式模型 facet）；2026-12-30 的应用版本 0.4.0 多库工作区模式（设计书 §16.8）已实现并完成本地自动验收，保持工具表 21 个与档位 13/15/21 不变，工作区模式仅暴露 13 个只读工具，支持 `--workspace`/`--hub-dir` 启动、只读工具可选 `library`、`search_assets` 可选多库 `libraries`、工作区资源 URI 与独立 HTTP Bearer，单库模式行为与输出不变） |
-| 设计依据 | [设计书 v0.42](../DESIGN.md) · [Core API 契约](./core-api.md) v0.53 · [实现与交付计划 v0.40](../IMPLEMENTATION.md) |
+| 设计依据 | [设计书 v0.43](../DESIGN.md) · [Core API 契约](./core-api.md) v0.54 · [实现与交付计划 v0.41](../IMPLEMENTATION.md) |
 | 实现位置 | `crates/shiori-mcp`（MCP 适配器，独立进程；21 个工具；工作区模式固定只读 13 个） |
 
 本文定义 MCP 适配器与 AI 客户端之间的协议、启动配置、本机 stdio 与鉴权回环 HTTP 传输、`initialize`/`tools/list`/`tools/call`/`resources/list`/`resources/read` 行为、21 个工具 schema、资源 URI 与错误映射。底层请求/响应字段以 [Core API 契约](./core-api.md) 和 `crates/shiori-api` 为准。
@@ -1441,6 +1441,7 @@
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.45 | 2026-12-31 | 同步 Core API v0.54 导入增强（设计书 v0.43、实现计划 v0.41；工具表 21/13/15/21 与适配器行为不变）：静态图导入支持 JPEG/PSD，新增 `.tpsheet` 图集与 `pmx` 包识别，上传单文件上限 512 MiB、单会话 256 文件且总大小 512 MiB、单包 256 文件；桌面导入向导多格式扫描/自动打包/任意条目移除不改变 MCP 工具 schema 与错误语义。 |
 | v0.44 | 2026-12-30 | 0.4.0 多库工作区实现与验收收尾（设计书 v0.42、Core API v0.53、实现与交付计划 v0.40；工具表 21/13/15/21 不变）：§1.1/§1.5 明确单库模式 `--hub-dir` 为配置错误（`SHIORI_HUB_DIR` 忽略）、工作区 MCP 使用 Hub 默认租户 `default`、自动会话令牌仅进程内缓存；§3.1 显式多库 `search_assets` 结果包含 `query`/`filters` 回显；§3.19 `get_capabilities` 工作区错误码说明（`library_mismatch`/`library_offline`/ApiError）；§8 测试矩阵补充工作区 suite（`crates/shiori-mcp/tests/workspace/` 13 项）与默认租户口径。单库模式行为、输出、ready-file 与错误语义不变。 |
 | v0.43 | 2026-12-30 | 应用版本 0.4.0 多库工作区模式（设计书 v0.41、Core API v0.52、实现与交付计划 v0.39；工具表保持 21 个与档位 13/15/21，不新增工具）：§1/§1.1/§1.2 增加单库/工作区模式互斥与工作区运行模式说明，新增 §1.5（`--workspace`/`SHIORI_WORKSPACE` + `--hub-dir`/`SHIORI_HUB_DIR`、启动校验与退出码、库级工作区与只读边界、纯 data 通道自动只读会话与身份/离线错误、本地 Core 按需启动/远程 TCP 不支持、多库 `search_assets` 共享 RRF/去重/游标、`library`/`libraries` 选择器剥离与归属、`get_capabilities` 工作区结构、限定资源 URI、独立进程级 HTTP Bearer 与 ready-file 语义）；§2.1/§2.2/§2.3/§2.4 补充工作区 `initialize`/固定 13 只读工具/写工具适配器拒绝/资源读取；§3 为除 `get_capabilities` 外的 12 个只读工具 schema 增加可选 `library`、为 `search_assets` 增加可选 `libraries` 并补充工作区语义（`search_assets` 多库结果、`export_assets` 目标重叠校验、`get_capabilities` 工作区返回），写工具 schema 不变；§4/§5 增加工作区归属、限定 URI 与 `_meta` 规则；新增 §6.6 工作区错误；§7/§8 增加兼容性与工作区测试矩阵；单库模式行为、输出、ready-file 与错误语义不变。 |
 | v0.42 | 2026-12-26 | 0.3.1 优化迭代（设计书 v0.40、Core API v0.51、实现与交付计划 v0.37；工具面保持 21 个与档位 13/15/21，不新增工具）：§1.4/§2.3/§2.4 `tools/call` 与 `resources/read` 接受并忽略可选 `_meta`（任意值类型、不转发 Core），其余未知 params 键仍 `-32602`，`initialize`/`tools/list`/`resources/list`/`ping` 继续宽容；§2.1/§2.2 同步 `initialize` instructions 与工具/属性 description 样例（完整文本以 `defs.rs`/`fragments.rs` 为准）；§3.1/§3.16 `category` 精确过滤与预览 `max_size`（16–2048）、每卡独立预览与内联预览计数；§3.3/§3.17 `frame_selector = representative` 与顶层 `max_size` 仅透传 `previews.read`；§3.5 显式 `category` facet（默认 12 项不变）与 ACL 错误；§3.7 `patch` 无约束对象描述列出可写字段/增量键/`collections` 限制与可操作错误提示；§3.8 `update_collections` 结果/文本追加 `name`（采用方案 B 不新增 `list_collections`）；§4/§5/§2.1 instructions 补充每卡预览、image/resource_link 顺序、`resources/read` 直接读取与 `resources/list` 静态空列表；§8 新增 0.3.1 传输兼容与可观察性测试要求。 |

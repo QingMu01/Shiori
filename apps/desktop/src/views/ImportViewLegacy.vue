@@ -32,6 +32,7 @@ import {
   defaultImportManifestForm,
   type ImportManifestForm,
 } from "../core/import/import.ts";
+import { isFrameImageUpload } from "../core/import/importSources.ts";
 import { playbackProgress } from "../core/assets/playbackStage.ts";
 import {
   ASSET_CLASS_LABELS,
@@ -318,7 +319,14 @@ async function runPlan(): Promise<void> {
   planError.value = null;
   const params = {
     root_id: rootId.value,
-    manifest: { items: [buildImportManifestItem(manifestForm, built.value.spec)] },
+    manifest: {
+      items: [
+        buildImportManifestItem(
+          manifestForm,
+          isFrameImageUpload(manifestForm.source) ? built.value.spec : undefined,
+        ),
+      ],
+    },
     preview_options: previewOptions.value,
   };
   try {

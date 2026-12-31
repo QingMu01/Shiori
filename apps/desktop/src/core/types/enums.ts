@@ -2,7 +2,14 @@
 // Enums
 // ---------------------------------------------------------------------------
 
-export type AssetClass = "static_image" | "frame_sequence";
+export type AssetClass =
+  | "static_image"
+  | "frame_sequence"
+  | "document"
+  | "timed_media"
+  | "model"
+  | "bundle"
+  | "opaque";
 export type FrameStructureMode = "single" | "grid" | "explicit" | "files";
 export type FileRole =
   | "primary"
@@ -10,7 +17,14 @@ export type FileRole =
   | "atlas_metadata"
   | "texture"
   | "skeleton"
-  | "other";
+  | "other"
+  | "manifest"
+  | "subtitle"
+  | "model"
+  | "material"
+  | "animation"
+  | "motion"
+  | "expression";
 export type LifecycleState = "active" | "trashed" | "purged";
 export type CapabilityTier = "read_only" | "metadata_write" | "full_content_write";
 export type SessionStatus = "active" | "expired" | "revoked";

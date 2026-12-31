@@ -1,26 +1,36 @@
-/** Pure helpers for the desktop import wizard: file names, PNG checks and upload manifest items. */
+/** Pure helpers for the desktop import wizard: file names, selection checks and upload grouping. */
 
 import type {
+  FileRole,
   FrameStructureSpec,
+  ImportManifestFile,
   ImportManifestItem,
   ImportMetadata,
   ImportUploadBatch,
   ImportUploadFile,
 } from "../types/index.ts";
 
-export const SUPPORTED_IMAGE_EXTENSIONS = [".png"] as const;
+/** Still images use the frame-map/preview pipeline; other formats are parsed by Core content parsers. */
+export const SUPPORTED_IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".psd"] as const;
 
 /** Mirrors the desktop batch and controlled-upload limits shown in the wizard. */
 export const MAX_UPLOAD_BATCH_FILES = 100;
-export const MAX_UPLOAD_BATCH_BYTES = 256 * 1024 * 1024;
-export const MAX_IMPORT_FILES = 1000;
-export const MAX_IMPORT_FILE_BYTES = 64 * 1024 * 1024;
-export const MAX_IMPORT_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
+export const MAX_UPLOAD_BATCH_ITEMS = 100;
+export const MAX_UPLOAD_BATCH_BYTES = 512 * 1024 * 1024;
+export const MAX_IMPORT_FILES = 25_000;
+export const MAX_IMPORT_FILE_BYTES = 512 * 1024 * 1024;
+export const MAX_IMPORT_TOTAL_BYTES = 8 * 1024 * 1024 * 1024;
 export const IMPORT_LIMIT_HINT =
-  "超过 100 个文件或 256 MiB 会自动分批上传；单次最多 1000 个文件、总计 2 GiB，单个文件不超过 64 MiB。";
+  "超过 100 个素材或 512 MiB 会自动分批上传；单次最多 25000 个文件、总计 8 GiB，单个文件不超过 512 MiB。";
 
 export interface PreparedImportItem {
   file: ImportUploadFile;
+  batchIndex: number;
+}
+
+export interface UploadAsset {
+  primary: ImportUploadFile;
+  extraFiles: ImportUploadFile[];
   batchIndex: number;
 }
 
@@ -47,6 +57,44 @@ export function batchItemOffset(
   return offset;
 }
 
+/**
+ * Groups uploaded files into manifest assets. Files sharing `package_id`
+ * form one asset (primary first, then companion files); standalone files each
+ * form one asset. A package stays within one upload session by construction.
+ */
+export function groupUploadAssets(batches: readonly ImportUploadBatch[]): UploadAsset[] {
+  const assets: UploadAsset[] = [];
+  batches.forEach((batch, batchIndex) => {
+    const packages = new Map<string, ImportUploadFile[]>();
+    const order: { packageId?: string; file?: ImportUploadFile }[] = [];
+    for (const file of batch.files) {
+      if (file.package_id) {
+        const list = packages.get(file.package_id);
+        if (list) {
+          list.push(file);
+        } else {
+          packages.set(file.package_id, [file]);
+          order.push({ packageId: file.package_id });
+        }
+      } else {
+        order.push({ file });
+      }
+    }
+    for (const entry of order) {
+      if (entry.file) {
+        assets.push({ primary: entry.file, extraFiles: [], batchIndex });
+        continue;
+      }
+      const files = entry.packageId ? packages.get(entry.packageId) : undefined;
+      if (!files || files.length === 0) continue;
+      const primary = files.find((file) => file.role === "primary") ?? files[0];
+      const extraFiles = files.filter((file) => file !== primary);
+      assets.push({ primary, extraFiles, batchIndex });
+    }
+  });
+  return assets;
+}
+
 function baseName(path: string): string {
   const trimmed = path.trim();
   if (!trimmed) return "";
@@ -70,8 +118,20 @@ export function fileExtension(path: string): string {
   return dot > 0 ? base.slice(dot).toLowerCase() : "";
 }
 
+/** Explicit files are accepted with any extension; Core stores unknown formats as opaque. */
+export function isSupportedImportPath(path: string): boolean {
+  return fileExtension(path).length > 0;
+}
+
+/** Backwards-compatible alias for the broadened path check. */
 export function isSupportedImagePath(path: string): boolean {
-  return (SUPPORTED_IMAGE_EXTENSIONS as readonly string[]).includes(fileExtension(path));
+  return isSupportedImportPath(path);
+}
+
+/** Whether the file goes through the still-image frame map pipeline. */
+export function isFrameImageUpload(file: Pick<ImportUploadFile, "name" | "path"> | string): boolean {
+  const name = typeof file === "string" ? file : (file.name ?? file.path);
+  return (SUPPORTED_IMAGE_EXTENSIONS as readonly string[]).includes(fileExtension(name));
 }
 
 export interface ImportSelectionSummary {
@@ -94,7 +154,7 @@ export function summarizeImportSelection(paths: readonly string[]): ImportSelect
       continue;
     }
     seen.add(path);
-    if (isSupportedImagePath(path)) valid.push(path);
+    if (isSupportedImportPath(path)) valid.push(path);
     else unsupported.push(path);
   }
   const supportedKeys = new Set(valid);
@@ -110,12 +170,12 @@ export function summarizeImportSelection(paths: readonly string[]): ImportSelect
 export function importSelectionIssues(summary: ImportSelectionSummary): string[] {
   const issues: string[] = [];
   if (summary.unsupported.length > 0) {
-    issues.push(`当前仅支持 PNG 图片，请移除不支持的条目（${summary.unsupported.length} 个）。`);
+    issues.push(`有 ${summary.unsupported.length} 个条目缺少文件扩展名，无法识别为素材文件。`);
   }
   if (summary.duplicates.length > 0) {
     issues.push(`已忽略 ${summary.duplicates.length} 个重复选择的文件。`);
   }
-  if (summary.total === 0) issues.push("请选择至少一张 PNG 图片。");
+  if (summary.total === 0) issues.push("请选择至少一个素材文件或文件夹。");
   return issues;
 }
 
@@ -145,13 +205,28 @@ export function normalizeImportMetadata(metadata?: ImportMetadata): ImportMetada
 /** Manifest item for a sealed upload file; placement comes from the upload session. */
 export function buildImportManifestItemForUpload(
   uploadFile: ImportUploadFile,
-  frameStructureSpec: FrameStructureSpec,
+  frameStructure?: FrameStructureSpec,
   metadata?: ImportMetadata,
+  extraFiles: readonly ImportUploadFile[] = [],
 ): ImportManifestItem {
   const item: ImportManifestItem = {
     source: uploadFile.path.trim(),
-    frame_structure: frameStructureSpec,
   };
+  if (frameStructure && isFrameImageUpload(uploadFile)) {
+    item.frame_structure = frameStructure;
+  }
+  const files: ImportManifestFile[] = [];
+  for (const file of extraFiles) {
+    const role = (file.role ?? "attachment") as FileRole;
+    const entry: ImportManifestFile = {
+      role,
+      source: file.path.trim(),
+    };
+    const name = (file.name ?? "").trim();
+    if (name) entry.name = name;
+    files.push(entry);
+  }
+  if (files.length > 0) item.files = files;
   const cleaned = normalizeImportMetadata(metadata);
   if (cleaned) item.metadata = cleaned;
   return item;

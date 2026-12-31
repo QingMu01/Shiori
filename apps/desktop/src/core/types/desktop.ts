@@ -2,6 +2,8 @@
 // Desktop shell, local preferences and MCP setup (0.2.0 / 0.4.0)
 // ---------------------------------------------------------------------------
 
+import type { FileRole } from "./enums.ts";
+
 export interface RecentLibrary {
   path: string;
   name: string;
@@ -57,6 +59,8 @@ export interface ImportUploadFile {
   size_bytes: number;
   sha256?: string;
   name?: string;
+  package_id?: string;
+  role?: FileRole;
 }
 
 export interface ImportUploadBatch {

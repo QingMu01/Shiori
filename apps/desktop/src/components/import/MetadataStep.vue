@@ -3,11 +3,12 @@ import { computed, ref } from "vue";
 
 import ErrorNotice from "../ui/ErrorNotice.vue";
 import { formatBytes, formatTime } from "../../core/format.ts";
-import { FRAME_MODE_LABELS, label } from "../../core/labels.ts";
+import { ASSET_CLASS_LABELS, FRAME_MODE_LABELS, label } from "../../core/labels.ts";
 import { splitTags } from "../../core/assets/metadata.ts";
 import type { ApiError } from "../../core/types/index.ts";
 import { notify } from "../../stores/notice.ts";
 import {
+  itemUsesFrameStructure,
   summarizeFrameStructure,
   uploadDisplayName,
   type ImportWizardItem,
@@ -60,6 +61,12 @@ function issuesFor(index: number): string[] {
 }
 
 function structureText(item: ImportWizardItem, index: number): string {
+  if (!itemUsesFrameStructure(item)) {
+    const entry = wizard.planItemFor(index);
+    return entry?.draft
+      ? label(ASSET_CLASS_LABELS, entry.draft.asset_class) || entry.draft.asset_class
+      : "由格式解析器处理";
+  }
   const entry = wizard.planItemFor(index);
   if (entry?.draft) return summarizeFrameStructure(entry.draft.frame_structure_summary);
   const candidate = item.candidates.find(
@@ -146,6 +153,15 @@ function structureText(item: ImportWizardItem, index: number): string {
               <span class="text-xs text-base-content/60">
                 {{ formatBytes(item.uploadFile.size_bytes) }} · {{ structureText(item, index) }}
               </span>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs shrink-0 text-error"
+                :disabled="wizard.committing || wizard.uploading || wizard.jobLoading"
+                title="从本次导入中移除此条目"
+                @click="wizard.removeItem(index)"
+              >
+                移除此条目
+              </button>
             </div>
 
             <div v-if="issuesFor(index).length" class="alert alert-warning alert-soft text-xs">

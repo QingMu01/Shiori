@@ -1416,7 +1416,7 @@ mod tests {
         let folder = base.path().join("folder");
         fs::create_dir_all(folder.join("nested")).unwrap();
         fs::write(folder.join("nested").join("second.PNG"), b"second").unwrap();
-        fs::write(folder.join("ignored.txt"), b"ignored").unwrap();
+        fs::write(folder.join("ignored.bin"), b"ignored").unwrap();
 
         let placement =
             upload::parse_upload_placement(Some(&serde_json::json!({"path": "/heroes"}))).unwrap();
@@ -1514,12 +1514,13 @@ mod tests {
             || false,
         )
         .expect("batched upload prepare");
-        assert_eq!(result.batches.len(), 2);
+        assert_eq!(result.batches.len(), 3);
+        assert_eq!(result.batches[0].files.len(), shiori_api::MAX_BATCH_ITEMS);
+        assert_eq!(result.batches[1].files.len(), shiori_api::MAX_BATCH_ITEMS);
         assert_eq!(
-            result.batches[0].files.len(),
-            shiori_api::MAX_UPLOAD_FILES_PER_SESSION
+            result.batches[2].files.len(),
+            shiori_api::MAX_UPLOAD_FILES_PER_SESSION + 1 - shiori_api::MAX_BATCH_ITEMS * 2
         );
-        assert_eq!(result.batches[1].files.len(), 1);
         assert_ne!(result.batches[0].upload_id, result.batches[1].upload_id);
         assert!(result.batches[0].files[0].path.starts_with("0001-"));
         assert!(result.batches[0].files[99].path.starts_with("0100-"));

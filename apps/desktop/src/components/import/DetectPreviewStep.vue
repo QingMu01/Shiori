@@ -15,6 +15,7 @@ import type { ApiError, CoreWarning } from "../../core/types/index.ts";
 import FrameStructureEditor from "./FrameStructureEditor.vue";
 import ImportDraftPreview from "./ImportDraftPreview.vue";
 import {
+  itemUsesFrameStructure,
   PREVIEW_BACKGROUNDS,
   summarizeFrameStructure,
   uploadDisplayName,
@@ -31,6 +32,7 @@ const activeItem = computed<ImportWizardItem>(() => {
   return item;
 });
 const selectedPlanItem = computed(() => wizard.selectedPlanItem);
+const usesFrame = computed(() => itemUsesFrameStructure(activeItem.value));
 const selectedDraft = computed(() => wizard.selectedDraft);
 
 const adjustTab = ref<"auto" | "manual">("auto");
@@ -126,6 +128,7 @@ function selectRelative(delta: number): void {
 }
 
 function itemModeSummary(item: ImportWizardItem): string {
+  if (!itemUsesFrameStructure(item)) return "由格式解析器处理";
   if (item.detecting) return "正在识别…";
   if (item.detectError) return "识别失败，使用单张图片";
   const candidate = activeCandidate(item);
@@ -181,11 +184,15 @@ function itemWarningCount(item: ImportWizardItem, index: number): number {
             </span>
           </div>
           <ul ref="listRef" class="flex min-h-0 flex-1 flex-col gap-1 overflow-auto pr-1">
-            <li v-for="(item, index) in wizard.items" :key="`${item.uploadFile.path}:${index}`">
+            <li
+              v-for="(item, index) in wizard.items"
+              :key="`${item.uploadFile.path}:${index}`"
+              class="flex min-w-0 items-stretch gap-1"
+            >
               <button
                 type="button"
                 :data-item-index="index"
-                class="flex w-full min-w-0 flex-col gap-1 rounded border p-1.5 text-left transition-colors"
+                class="flex min-w-0 flex-1 flex-col gap-1 rounded border p-1.5 text-left transition-colors"
                 :class="
                   index === wizard.selectedIndex
                     ? 'border-primary bg-primary/5'
@@ -216,6 +223,9 @@ function itemWarningCount(item: ImportWizardItem, index: number): number {
                   <span class="min-w-0 flex-1 truncate text-[11px] text-base-content/70">
                     {{ itemModeSummary(item) }}
                   </span>
+                  <span v-if="item.extraFiles.length > 0" class="shrink-0 text-[10px] text-base-content/50">
+                    +{{ item.extraFiles.length }} 文件
+                  </span>
                   <span
                     v-if="itemWarningCount(item, index) > 0"
                     class="shrink-0 text-[10px] text-warning"
@@ -223,6 +233,15 @@ function itemWarningCount(item: ImportWizardItem, index: number): number {
                     {{ itemWarningCount(item, index) }} 提示
                   </span>
                 </div>
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs h-auto min-h-0 shrink-0 px-1.5 text-error"
+                :disabled="wizard.committing || wizard.uploading || wizard.jobLoading"
+                title="从本次导入中移除此条目"
+                @click="wizard.removeItem(index)"
+              >
+                移除
               </button>
             </li>
           </ul>
@@ -270,6 +289,15 @@ function itemWarningCount(item: ImportWizardItem, index: number): number {
               @click="selectRelative(1)"
             >
               下一条
+            </button>
+            <button
+              type="button"
+              class="btn btn-outline btn-error btn-xs shrink-0"
+              :disabled="wizard.committing || wizard.uploading || wizard.jobLoading"
+              title="从本次导入中移除此条目"
+              @click="wizard.removeItem(wizard.selectedIndex)"
+            >
+              移除此条目
             </button>
           </div>
         </section>
@@ -408,7 +436,16 @@ function itemWarningCount(item: ImportWizardItem, index: number): number {
           </section>
 
           <section class="card flex min-h-0 min-w-0 flex-col bg-base-100 shadow-sm">
-            <div class="card-body min-h-0 flex flex-1 flex-col gap-2 p-2.5">
+            <div class="card-body min-h-0 flex flex-1 flex flex-col gap-2 p-2.5">
+              <div
+                v-if="!usesFrame"
+                class="alert alert-info alert-soft shrink-0 text-xs"
+              >
+                <div>
+                  该条目不是帧图像，由 Core 格式解析器直接处理（视频/音频/模型/图集/文档或不透明文件），无需选择帧结构。可在下一步补充标题与标签后导入。
+                </div>
+              </div>
+              <template v-else>
               <div class="flex shrink-0 items-center gap-1 rounded-box bg-base-200 p-1" role="tablist">
                 <button
                   type="button"
@@ -588,6 +625,7 @@ function itemWarningCount(item: ImportWizardItem, index: number): number {
                   />
                 </template>
               </div>
+              </template>
             </div>
           </section>
         </div>

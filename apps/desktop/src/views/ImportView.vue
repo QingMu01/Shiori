@@ -62,7 +62,7 @@ function resetImport(): void {
       <div>
         <h2 class="text-lg font-semibold">导入素材</h2>
         <p class="text-sm text-base-content/60">
-          选择 PNG 文件或文件夹，确认帧结构与预览，补充可选信息后导入素材库。
+          选择素材文件或文件夹，确认结构与预览，补充可选信息后导入素材库。
         </p>
         <p class="mt-0.5 text-xs text-base-content/60">
           目标素材库：<span class="font-medium text-base-content">{{ importTargetLabel }}</span>

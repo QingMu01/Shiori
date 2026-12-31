@@ -231,6 +231,11 @@ export const RELATION_LABELS: LabelMap = {
 export const ASSET_CLASS_LABELS: LabelMap = {
   static_image: "静态图",
   frame_sequence: "帧序列",
+  document: "文档",
+  timed_media: "音视频",
+  model: "模型",
+  bundle: "压缩包",
+  opaque: "不透明文件",
 };
 
 export const FRAME_MODE_LABELS: LabelMap = {
@@ -531,7 +536,7 @@ export const REASON_LABELS: LabelMap = {
   upload_file_changed: "源文件在上传过程中发生了变化",
   chunk_too_large: "上传分块超过大小上限",
   invalid_base64: "上传数据编码无效",
-  no_files: "未找到可导入的 PNG 图片",
+  no_files: "未找到可导入的素材文件",
   file_empty: "文件内容为空",
   file_changed: "文件在读取过程中发生了变化",
   not_a_file: "路径不是文件",
@@ -548,7 +553,7 @@ export const REASON_LABELS: LabelMap = {
   parent_not_directory: "父路径不是目录",
   symlink_not_allowed: "路径中不允许符号链接",
   output_verification_failed: "导出产物核对失败",
-  unsupported_format: "仅支持 PNG 图片",
+  unsupported_format: "文件格式或路径不受支持",
   sequence_not_available: "该版本没有序列",
   sequence_not_found: "序列不存在",
   empty_frame_keys: "帧键列表不能为空",
@@ -680,8 +685,8 @@ export function describeError(error: ApiError): { title: string; nextStep?: stri
       }
       if (reason === "unsupported_format") {
         return {
-          title: "仅支持 PNG 图片。",
-          nextStep: "请将导出格式改为 PNG（png）后重试。",
+          title: "该文件格式或路径不受支持。",
+          nextStep: "请确认文件带有扩展名且不是受保护的系统路径后重试。",
         };
       }
       if (reason === "upload_file_too_large") {

@@ -9,6 +9,7 @@ import {
 import {
   buildImportManifestItemForUpload,
   defaultAssetTitle,
+  isFrameImageUpload,
   normalizeImportMetadata,
 } from "../../core/import/importSources.ts";
 import { ADDITIONAL_FILE_ROLES } from "../../core/import/import.ts";
@@ -27,8 +28,8 @@ import type {
 } from "../../core/types/index.ts";
 
 export const WIZARD_STEPS: readonly { label: string; hint: string }[] = [
-  { label: "选择文件", hint: "拖入或选择 PNG" },
-  { label: "识别与预览", hint: "确认帧结构和播放" },
+  { label: "选择文件", hint: "拖入或选择素材" },
+  { label: "识别与预览", hint: "确认结构与预览" },
   { label: "补充信息", hint: "标题与标签" },
   { label: "导入完成", hint: "查看结果" },
 ];
@@ -42,6 +43,8 @@ export const DETECT_CONCURRENCY = 4;
 
 export interface ImportWizardItem {
   uploadFile: ImportUploadFile;
+  /** Companion files of a multi-file asset package (textures, models, atlas metadata...). */
+  extraFiles: ImportUploadFile[];
   /** Index into the wizard's upload batch list. */
   batchIndex: number;
   title: string;
@@ -62,9 +65,15 @@ export interface ImportWizardItem {
   detectGeneration: number;
 }
 
-export function createWizardItem(file: ImportUploadFile, batchIndex: number): ImportWizardItem {
+export function createWizardItem(
+  file: ImportUploadFile,
+  batchIndex: number,
+  extraFiles: ImportUploadFile[] = [],
+): ImportWizardItem {
+  const frameImage = isFrameImageUpload(file);
   return {
     uploadFile: file,
+    extraFiles,
     batchIndex,
     title: defaultAssetTitle(file.name ?? file.path),
     tagsText: "",
@@ -78,10 +87,15 @@ export function createWizardItem(file: ImportUploadFile, batchIndex: number): Im
     sourceHeight: null,
     candidates: [],
     selectedCandidateId: "",
-    detecting: true,
+    detecting: frameImage,
     detectError: null,
     detectGeneration: 0,
   };
+}
+
+/** Still images use the frame-map pipeline; other formats are parsed by Core. */
+export function itemUsesFrameStructure(item: ImportWizardItem): boolean {
+  return isFrameImageUpload(item.uploadFile);
 }
 
 export function metadataFromItem(item: ImportWizardItem): ImportMetadata | undefined {
@@ -104,13 +118,15 @@ export interface BuiltWizardItem {
 
 export function buildWizardManifestItem(item: ImportWizardItem): BuiltWizardItem {
   const built = buildFrameStructure(item.frameForm);
+  const usesFrame = itemUsesFrameStructure(item);
   return {
     manifestItem: buildImportManifestItemForUpload(
       item.uploadFile,
-      built.spec,
+      usesFrame ? built.spec : undefined,
       metadataFromItem(item),
+      item.extraFiles,
     ),
-    issues: built.issues,
+    issues: usesFrame ? built.issues : [],
   };
 }
 
